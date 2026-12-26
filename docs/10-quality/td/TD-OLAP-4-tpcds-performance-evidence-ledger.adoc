@@ -13,7 +13,24 @@
 | Relates to | ADR-040 (accuracy harness — the correctness counterpart), TD-158 (per-query I/O trace), ADR-030 (trace/meter seam)
 |===
 
+== Pinned pgwire comparison
+
+Follow the link:../DUCKDB_PINNED_QUALIFICATION.adoc[paired protocol] for the diagnostic.
+Close the reader comparison only with verified route and snapshot evidence, strict results, object counters and separate setup and end-to-end timing.
+
 == Next evidence
+
+link:TD-NPLAN-1-native-plan-evidence.adoc[TD-NPLAN-1] specifies the
+additional inspection and runtime evidence for native published SQL.
+Keep plan-only, actual execution, reference verification and physical
+billing outcomes separate.
+
+Follow the link:../../current/LAKEHOUSE_PLAN.adoc#native-sql-tiles[NE-0 tile qualification]
+for native published SQL. At SF1 and SF10 keep 99-query and 103-statement
+results separate. Preserve original SQL digests, projection and constraint
+receipts, per-tile execution counts and failure stages. Count native only
+when all used operators and answer checks pass. An empty schema probe is
+planning evidence only.
 
 . Use a writable output path outside the worktree for the ledger and partial sidecar. Verify
   that preflight rejects an estimated peak above the effective envelope before server startup.

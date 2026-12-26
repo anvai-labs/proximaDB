@@ -11,7 +11,6 @@ Databases tested:
   - HELIX: Locality-optimized with Hilbert curve indexing
   - NOVA: Columnar Parquet for analytics workloads
   - NOVA: Progressive columnar for mixed workloads
-  - SWIFT: Ultra-low latency for small datasets
   - RAPTOR: Adaptive row-group for dynamic workloads
 - ChromaDB (Python-native with SQLite/HNSW)
 - LanceDB (columnar Arrow format)
@@ -341,7 +340,7 @@ def parse_sizes(raw: str) -> list[int]:
 
 def parse_engines(raw: str) -> list[str]:
     """Parse comma-separated engine names."""
-    all_engines = ["sst", "helix", "nova", "swift", "raptor"]
+    all_engines = ["sst", "helix", "nova", "raptor"]
     if raw.strip().lower() == "all":
         return all_engines
     return [part.strip().lower() for part in raw.split(",") if part.strip()]

@@ -628,6 +628,83 @@ impl LocalFileSystem {
     }
 }
 
+impl LocalFileSystem {
+    /// How often a listing starts over because a file went away under it.
+    const LIST_ATTEMPTS: usize = 8;
+
+    /// One listing of `dir`, started over when a file goes away between the
+    /// directory read and its stat. Leaving that file out is not enough: a
+    /// compaction publishes its output before it deletes its inputs, so a
+    /// directory read from before the output has neither. Failing with "not
+    /// found" is worse, because readers take that for a directory nothing was
+    /// flushed to. `before_stat` is where a test makes files go away.
+    async fn list_unchanged(
+        &self,
+        dir: &Path,
+        before_stat: impl Fn(&Path) + Send + Sync,
+    ) -> FsResult<Vec<DirEntry>> {
+        for _ in 0..Self::LIST_ATTEMPTS {
+            if let Some(entries) = self.list_once(dir, &before_stat).await? {
+                return Ok(entries);
+            }
+        }
+        Err(FilesystemError::Io(std::io::Error::other(format!(
+            "files kept going away while listing {}",
+            dir.display()
+        ))))
+    }
+
+    /// The entries of `dir` by name, or `None` when one of them went away.
+    async fn list_once(
+        &self,
+        dir: &Path,
+        before_stat: &(impl Fn(&Path) + Send + Sync),
+    ) -> FsResult<Option<Vec<DirEntry>>> {
+        let mut entries = Vec::new();
+        let mut dir = fs::read_dir(dir).await.map_err(FilesystemError::Io)?;
+
+        while let Some(entry) = dir.next_entry().await.map_err(FilesystemError::Io)? {
+            let entry_path = entry.path();
+            let name = entry_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| {
+                    FilesystemError::InvalidPath(format!(
+                        "Invalid filename encoding for path: {}",
+                        entry_path.display()
+                    ))
+                })?
+                .to_string();
+
+            before_stat(&entry_path);
+            let metadata = match entry.metadata().await {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                metadata => metadata.map_err(FilesystemError::Io)?,
+            };
+            let file_metadata = self.convert_metadata(&entry_path, &metadata);
+
+            // A listed URL must resolve to this exact entry through any
+            // factory. Relative file:// URLs use CWD, not root_dir, so
+            // returning one for rooted I/O would point at another file.
+            let absolute = std::path::absolute(&entry_path).map_err(FilesystemError::Io)?;
+            let entry_url = format!("file://{}", absolute.display());
+            // Per-file logging removed - too verbose for production
+            // Use trace only if debugging specific file issues
+            trace!("LocalFileSystem entry: '{}' -> {:?}", entry_url, entry_path);
+
+            entries.push(DirEntry {
+                name,
+                url: entry_url, // Use full URL instead of path
+                metadata: file_metadata,
+            });
+        }
+
+        // Sort entries by name for consistent ordering
+        entries.sort_by(|a: &DirEntry, b| a.name.cmp(&b.name));
+        Ok(Some(entries))
+    }
+}
+
 #[async_trait]
 impl FileSystem for LocalFileSystem {
     async fn compare_exchange(
@@ -1189,52 +1266,8 @@ impl FileSystem for LocalFileSystem {
 
     async fn list(&self, path: &str) -> FsResult<Vec<DirEntry>> {
         super::traced_request(super::TracedOp::List, async move {
-            // Extract path from URL
-            let path_str = self.resolve_path(path)?;
-
-            let resolved_path = PathBuf::from(path_str);
-
-            let mut entries = Vec::new();
-            let mut dir = fs::read_dir(&resolved_path)
-                .await
-                .map_err(FilesystemError::Io)?;
-
-            while let Some(entry) = dir.next_entry().await.map_err(FilesystemError::Io)? {
-                let entry_path = entry.path();
-                let name = entry_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or_else(|| {
-                        FilesystemError::InvalidPath(format!(
-                            "Invalid filename encoding for path: {}",
-                            entry_path.display()
-                        ))
-                    })?
-                    .to_string();
-
-                let metadata = entry.metadata().await.map_err(FilesystemError::Io)?;
-                let file_metadata = self.convert_metadata(&entry_path, &metadata);
-
-                // A listed URL must resolve to this exact entry through any
-                // factory. Relative file:// URLs use CWD, not root_dir, so
-                // returning one for rooted I/O would point at another file.
-                let absolute = std::path::absolute(&entry_path).map_err(FilesystemError::Io)?;
-                let entry_url = format!("file://{}", absolute.display());
-                // Per-file logging removed - too verbose for production
-                // Use trace only if debugging specific file issues
-                trace!("LocalFileSystem entry: '{}' -> {:?}", entry_url, entry_path);
-
-                entries.push(DirEntry {
-                    name,
-                    url: entry_url, // Use full URL instead of path
-                    metadata: file_metadata,
-                });
-            }
-
-            // Sort entries by name for consistent ordering
-            entries.sort_by(|a, b| a.name.cmp(&b.name));
-
-            Ok(entries)
+            let resolved_path = PathBuf::from(self.resolve_path(path)?);
+            self.list_unchanged(&resolved_path, |_| {}).await
         })
         .await
     }
@@ -2606,5 +2639,39 @@ mod tests {
             std::fs::read(dir.path().join("lease.meta")).unwrap(),
             b"second"
         );
+    }
+
+    /// A compaction publishes its output, then deletes its inputs. A listing that
+    /// read the directory before that must not answer without either, nor say
+    /// that the directory does not exist.
+    #[tokio::test]
+    async fn a_listing_starts_over_when_a_file_goes_away_under_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["L0_a.pax", "L0_b.pax"] {
+            std::fs::write(dir.path().join(name), b"rows").expect("write");
+        }
+        let fs = LocalFileSystem::new(LocalConfig::default())
+            .await
+            .expect("local filesystem");
+        let compact = |_: &Path| {
+            std::fs::write(dir.path().join("L1_ab.pax"), b"rows").expect("publish");
+            for name in ["L0_a.pax", "L0_b.pax"] {
+                let _ = std::fs::remove_file(dir.path().join(name));
+            }
+        };
+        let listed = fs.list_unchanged(dir.path(), compact).await.expect("list");
+        let names: Vec<_> = listed.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["L1_ab.pax"]);
+
+        // It does not go on for ever, and does not look like an absent directory.
+        let endless = |path: &Path| {
+            std::fs::write(dir.path().join(uuid::Uuid::new_v4().to_string()), b"").expect("write");
+            let _ = std::fs::remove_file(path);
+        };
+        let error = fs.list_unchanged(dir.path(), endless).await;
+        assert!(!error.expect_err("never still").is_not_found());
+
+        let absent = fs.list_unchanged(&dir.path().join("absent"), |_| {}).await;
+        assert!(absent.expect_err("no such directory").is_not_found());
     }
 }

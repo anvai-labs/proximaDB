@@ -3,6 +3,15 @@
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 
 //! Azure Blob Storage [`FileSystem`] backend on the canonical `object_store`
@@ -19,7 +28,7 @@
 //! (HNS-off)**: our workload is flat-key, immutable, ranged-read, so HNS adds
 //! per-operation cost with no benefit. The object-storage **cost lever is the
 //! access tier** (`x-ms-access-tier`: Hot/Cool/Cold/Archive), set per-PUT from
-//! `FileOptions.storage_class` (see [`AzureBlobFileSystem::write`]) — not the
+//! `FileOptions.storage_class` (see [`super::object_store_fs`]) — not the
 //! scheme and not the namespace mode.
 //!
 //! `object_store` is the battle-tested Rust object-store abstraction (Arrow /
@@ -28,26 +37,18 @@
 //! is a **true byte-range read** — the bandwidth-optimal ADR-023 cold-load
 //! primitive — and `with_use_emulator(true)` targets Azurite as well as real
 //! Azure / shared-key accounts.
+//!
+//! The `FileSystem` operations live in [`super::object_store_fs`]; this file is
+//! the Azure configuration, the store builder and the URL schemes.
 
-use async_trait::async_trait;
-use dashmap::DashMap;
-use futures::StreamExt;
-use object_store::ObjectStore;
-// Extension trait providing get/get_range/put/delete/head on the object_store
-// handle. Required in scope here or the bridge calls below fail to resolve
-// (E0599) — this file is feature-gated (`azure`) and not built by default CI.
-use object_store::ObjectStoreExt;
-use object_store::path::Path as ObjPath;
-use object_store::{
-    Attribute, Attributes, PutMode, PutMultipartOptions, PutOptions, PutPayload, UpdateVersion,
-    WriteMultipart,
-};
+use proximadb_storage_filesystem_types::ObjectAccessTier;
+#[cfg(test)]
 use std::sync::Arc;
-use tokio::io::AsyncReadExt;
 
-use super::{
-    DirEntry, FileOptions, FileSystem, FilesystemError, FilesystemFile, FsFileMetadata, FsResult,
+use super::object_store_fs::{
+    ObjectStoreBackend, ObjectStoreBackendSpec, ObjectStoreFileSystem, private,
 };
+use super::{FilesystemError, FsResult};
 
 /// Configuration for [`AzureBlobFileSystem`].
 ///
@@ -100,501 +101,87 @@ impl Default for AzureBlobConfig {
     }
 }
 
+/// The Azure Blob back-end marker: [`AzureBlobFileSystem`] is
+/// `ObjectStoreFileSystem<AzureBlobBackend>`.
+pub struct AzureBlobBackend;
+impl private::Sealed for AzureBlobBackend {}
+impl ObjectStoreBackend for AzureBlobBackend {
+    const TYPE_NAME: &'static str = "AzureBlobFileSystem";
+}
+
 /// Azure Blob `FileSystem` backend over `object_store`. One `ObjectStore` is
 /// built (and cached) per container.
-pub struct AzureBlobFileSystem {
-    config: AzureBlobConfig,
-    stores: DashMap<String, Arc<dyn ObjectStore>>,
-}
-
-impl std::fmt::Debug for AzureBlobFileSystem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AzureBlobFileSystem").finish()
-    }
-}
+pub type AzureBlobFileSystem = ObjectStoreFileSystem<AzureBlobBackend>;
 
 impl AzureBlobFileSystem {
+    /// Accepted path prefixes.
+    const SCHEMES: &'static [&'static str] = &["abfs://", "adls://", "az://", "azure://"];
+    /// `(article, provider, object noun)` for URL errors.
+    const NAMING: (&'static str, &'static str, &'static str) = ("an", "azure", "blob");
+
     pub async fn new(cfg: AzureBlobConfig) -> FsResult<Self> {
-        Ok(Self {
-            config: cfg,
-            stores: DashMap::new(),
-        })
-    }
-
-    /// Parse `abfs://container/blob` (or `adls://`/`az://`/`azure://`).
-    fn parse(path: &str) -> FsResult<(String, String)> {
-        super::split_object_url(
-            path,
-            &["abfs://", "adls://", "az://", "azure://"],
-            ("an", "azure"),
-            "blob",
-        )
-    }
-
-    /// Build (and cache) an `ObjectStore` for a container.
-    fn store_for(&self, container: &str) -> FsResult<Arc<dyn ObjectStore>> {
-        if let Some(s) = self.stores.get(container) {
-            return Ok(s.clone());
-        }
-        let config = &self.config;
-        // ADR-100 D1: built by the one metered factory.
-        let store = proximadb_object_store::provider_store::azure_store(
-            |builder| {
-                let mut builder = builder.with_container_name(container);
-                if config.use_emulator {
-                    // Azurite speaks plaintext HTTP; allow it ONLY for the emulator.
-                    // Real ADLS keeps the object_store default (HTTPS enforced) so MVP
-                    // traffic is never downgraded to cleartext.
-                    builder = builder.with_allow_http(true).with_use_emulator(true);
-                } else {
-                    builder = builder.with_account(config.account.clone());
-                    // Shared key (a secret) — only when explicitly supplied.
-                    if let Some(key) = &config.access_key {
-                        builder = builder.with_access_key(key.clone());
+        let build_store = Box::new(move |container: &str| {
+            let config = &cfg;
+            // ADR-100 D1: built by the one metered factory.
+            proximadb_object_store::provider_store::azure_store(
+                |builder| {
+                    let mut builder = builder.with_container_name(container);
+                    if config.use_emulator {
+                        // Azurite speaks plaintext HTTP; allow it ONLY for the emulator.
+                        // Real ADLS keeps the object_store default (HTTPS enforced) so MVP
+                        // traffic is never downgraded to cleartext.
+                        builder = builder.with_allow_http(true).with_use_emulator(true);
+                    } else {
+                        builder = builder.with_account(config.account.clone());
+                        // Shared key (a secret) — only when explicitly supplied.
+                        if let Some(key) = &config.access_key {
+                            builder = builder.with_access_key(key.clone());
+                        }
+                        // Secret-less identity. object_store's build() resolves credentials
+                        // in this order: access_key → (client_id + tenant_id +
+                        // federated_token_file) Workload Identity → client-secret → Azure
+                        // CLI → IMDS Managed Identity. Setting just `client_id` selects a
+                        // user-assigned MI; setting nothing here leaves the system-assigned
+                        // MI (IMDS) as the default — so an AKS pod with an attached identity
+                        // needs no secret in config.
+                        if let Some(client_id) = &config.client_id {
+                            builder = builder.with_client_id(client_id.clone());
+                        }
+                        if let Some(tenant_id) = &config.tenant_id {
+                            builder = builder.with_tenant_id(tenant_id.clone());
+                        }
+                        if let Some(token_file) = &config.federated_token_file {
+                            builder = builder.with_federated_token_file(token_file.clone());
+                        }
+                        if let Some(ep) = &config.endpoint {
+                            builder = builder.with_endpoint(ep.clone());
+                        }
                     }
-                    // Secret-less identity. object_store's build() resolves credentials
-                    // in this order: access_key → (client_id + tenant_id +
-                    // federated_token_file) Workload Identity → client-secret → Azure
-                    // CLI → IMDS Managed Identity. Setting just `client_id` selects a
-                    // user-assigned MI; setting nothing here leaves the system-assigned
-                    // MI (IMDS) as the default — so an AKS pod with an attached identity
-                    // needs no secret in config.
-                    if let Some(client_id) = &config.client_id {
-                        builder = builder.with_client_id(client_id.clone());
-                    }
-                    if let Some(tenant_id) = &config.tenant_id {
-                        builder = builder.with_tenant_id(tenant_id.clone());
-                    }
-                    if let Some(token_file) = &config.federated_token_file {
-                        builder = builder.with_federated_token_file(token_file.clone());
-                    }
-                    if let Some(ep) = &config.endpoint {
-                        builder = builder.with_endpoint(ep.clone());
-                    }
-                }
-                builder
-            },
-            proximadb_object_store::ProviderStoreOptions::new(),
-        )
-        .map_err(|e| FilesystemError::Config(format!("Azure store build: {e}")))?;
-        self.stores.insert(container.to_string(), store.clone());
-        Ok(store)
-    }
-
-    fn net(ctx: &str, e: impl std::fmt::Display) -> FilesystemError {
-        FilesystemError::Network(format!("{ctx}: {e}"))
+                    builder
+                },
+                proximadb_object_store::ProviderStoreOptions::new(),
+            )
+            .map_err(|e| FilesystemError::Config(format!("Azure store build: {e}")))
+        });
+        Ok(ObjectStoreFileSystem::from_spec(ObjectStoreBackendSpec {
+            schemes: Self::SCHEMES,
+            naming: Self::NAMING,
+            provider: "Azure",
+            identity: ("adls", "az"),
+            append_error: "block blobs do not support append",
+            storage_class: ObjectAccessTier::as_azure_access_tier,
+            copies_objects: false,
+            build_store,
+        }))
     }
 }
 
-#[async_trait]
-impl FileSystem for AzureBlobFileSystem {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    async fn read(&self, path: &str) -> FsResult<Vec<u8>> {
-        let started = std::time::Instant::now();
-        let (container, blob) = Self::parse(path)?;
-        let store = self.store_for(&container)?;
-        let result = store
-            .get(&ObjPath::from(blob))
-            .await
-            .map_err(|e| super::object_store_errors::object_error("Azure get", path, e))?;
-        let bytes = result
-            .bytes()
-            .await
-            .map_err(|e| Self::net("Azure body", e))?;
-        let bytes = bytes.to_vec();
-        super::record_physical_full_read(bytes.len() as u64, started);
-        Ok(bytes)
-    }
-
-    /// ADR-023 cold path: a TRUE ranged blob GET — fetches only `[offset, +length)`.
-    async fn read_range(&self, path: &str, offset: u64, length: u64) -> FsResult<Vec<u8>> {
-        let started = std::time::Instant::now();
-        if length == 0 {
-            return Ok(Vec::new());
-        }
-        let (container, blob) = Self::parse(path)?;
-        let store = self.store_for(&container)?;
-        let bytes = store
-            .get_range(&ObjPath::from(blob), offset..(offset + length))
-            .await
-            .map_err(|e| super::object_store_errors::object_error("Azure get_range", path, e))?;
-        // ADR-030 / TD-158: physical GET boundary — feed the per-query I/O accumulator
-        // (task-local; no-op outside a query scope). Always-on core counters.
-        super::record_physical_range_read(bytes.len() as u64, started);
-        Ok(bytes.to_vec())
-    }
-
-    async fn write(&self, path: &str, data: &[u8], options: Option<FileOptions>) -> FsResult<()> {
-        let (container, blob) = Self::parse(path)?;
-        let store = self.store_for(&container)?;
-        let dst = ObjPath::from(blob);
-        let payload = PutPayload::from(data.to_vec());
-        // Access tier is the object-storage cost lever (ADR-036): map the canonical
-        // `FileOptions.storage_class` to `x-ms-access-tier` on the PUT. Unset/typo ⇒
-        // `None` ⇒ the account default tier (today's behavior, unchanged). The tier
-        // is set per-object on the flat Blob endpoint — no ADLS HNS required.
-        match options.as_ref().and_then(FileOptions::access_tier) {
-            Some(tier) => {
-                let mut attributes = Attributes::new();
-                attributes.insert(Attribute::StorageClass, tier.as_azure_access_tier().into());
-                let opts = PutOptions {
-                    attributes,
-                    ..Default::default()
-                };
-                store
-                    .put_opts(&dst, payload, opts)
-                    .await
-                    .map_err(|e| super::object_store_errors::denied("Azure put_opts", e))?;
-            }
-            None => {
-                store
-                    .put(&dst, payload)
-                    .await
-                    .map_err(|e| super::object_store_errors::denied("Azure put", e))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn supports_bounded_local_file_write(&self) -> bool {
-        true
-    }
-
-    async fn write_local_file(
-        &self,
-        path: &str,
-        local_path: &std::path::Path,
-        options: Option<FileOptions>,
-    ) -> FsResult<u64> {
-        const CHUNK_BYTES: usize = 8 * 1024 * 1024;
-        const MAX_IN_FLIGHT: usize = 4;
-
-        let (container, blob) = Self::parse(path)?;
-        let store = self.store_for(&container)?;
-        let mut attributes = Attributes::new();
-        if let Some(tier) = options.as_ref().and_then(FileOptions::access_tier) {
-            attributes.insert(Attribute::StorageClass, tier.as_azure_access_tier().into());
-        }
-        let mut file = tokio::fs::File::open(local_path).await?;
-        let bytes = file.metadata().await?.len();
-        let upload = store
-            .put_multipart_opts(
-                &ObjPath::from(blob),
-                PutMultipartOptions {
-                    attributes,
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(|error| Self::net("Azure multipart begin", error))?;
-        let mut multipart = WriteMultipart::new_with_chunk_size(upload, CHUNK_BYTES);
-        let mut buffer = vec![0u8; CHUNK_BYTES];
-        loop {
-            if let Err(error) = multipart.wait_for_capacity(MAX_IN_FLIGHT).await {
-                let _ = multipart.abort().await;
-                return Err(Self::net("Azure multipart part", error));
-            }
-            let read = match file.read(&mut buffer).await {
-                Ok(read) => read,
-                Err(error) => {
-                    let _ = multipart.abort().await;
-                    return Err(error.into());
-                }
-            };
-            if read == 0 {
-                break;
-            }
-            multipart.write(&buffer[..read]);
-        }
-        multipart
-            .finish()
-            .await
-            .map_err(|error| Self::net("Azure multipart complete", error))?;
-        Ok(bytes)
-    }
-
-    async fn write_if_absent(
-        &self,
-        path: &str,
-        data: &[u8],
-        options: Option<FileOptions>,
-    ) -> FsResult<()> {
-        let (container, blob) = Self::parse(path)?;
-        let store = self.store_for(&container)?;
-        let dst = ObjPath::from(blob);
-        let mut attributes = Attributes::new();
-        if let Some(tier) = options.as_ref().and_then(FileOptions::access_tier) {
-            attributes.insert(Attribute::StorageClass, tier.as_azure_access_tier().into());
-        }
-        let result = store
-            .put_opts(
-                &dst,
-                PutPayload::from(data.to_vec()),
-                PutOptions {
-                    mode: PutMode::Create,
-                    attributes,
-                    ..Default::default()
-                },
-            )
-            .await;
-        match result {
-            Ok(_) => Ok(()),
-            Err(object_store::Error::AlreadyExists { .. }) => {
-                Err(FilesystemError::AlreadyExists(path.to_string()))
-            }
-            Err(error) => Err(super::object_store_errors::denied(
-                "Azure conditional put",
-                error,
-            )),
-        }
-    }
-
-    /// TD-SEAM-14 S1: conditional replacement for owner marker CAS.
-    ///
-    /// Reads the current value, compares with `expected`, and if it matches,
-    /// writes `replacement` with a conditional PUT using the ETag. Also checks
-    /// `guards` (other files that must match expected values).
-    ///
-    /// Returns `Ok(true)` if the replacement was written, `Ok(false)` if the
-    /// current value didn't match or a guard failed.
-    async fn compare_exchange(
-        &self,
-        path: &str,
-        expected: Option<&[u8]>,
-        replacement: &[u8],
-        guards: &[(&str, Option<&[u8]>)],
-    ) -> FsResult<bool> {
-        let (container, blob) = Self::parse(path)?;
-        let store = self.store_for(&container)?;
-        let dst = ObjPath::from(blob);
-
-        // Check guards first (fail fast if any guard doesn't match).
-        for (guard_path, guard_expected) in guards {
-            let (guard_container, guard_blob) = Self::parse(guard_path)?;
-            let guard_store = self.store_for(&guard_container)?;
-            let guard_dst = ObjPath::from(guard_blob);
-            let guard_current = match guard_store.get(&guard_dst).await {
-                Ok(result) => Some(result.bytes().await.map_err(|e| {
-                    super::object_store_errors::object_error("Azure guard read body", guard_path, e)
-                })?),
-                Err(object_store::Error::NotFound { .. }) => None,
-                Err(e) => {
-                    return Err(super::object_store_errors::denied("Azure guard read", e));
-                }
-            };
-            let guard_matches = match (guard_expected, guard_current.as_deref()) {
-                (None, None) => true,
-                (Some(exp), Some(cur)) => *exp == &cur[..],
-                _ => false,
-            };
-            if !guard_matches {
-                return Ok(false);
-            }
-        }
-
-        // Read current value and ETag.
-        let current = match store.get(&dst).await {
-            Ok(result) => {
-                let meta = result.meta.clone();
-                let bytes = result.bytes().await.map_err(|e| {
-                    super::object_store_errors::object_error("Azure get body", path, e)
-                })?;
-                Some((bytes.to_vec(), meta.e_tag))
-            }
-            Err(object_store::Error::NotFound { .. }) => None,
-            Err(e) => {
-                return Err(super::object_store_errors::denied("Azure get", e));
-            }
-        };
-
-        // Compare with expected.
-        let matches = match (expected, current.as_ref()) {
-            (None, None) => true,
-            (Some(exp), Some((cur, _))) => exp == cur.as_slice(),
-            _ => false,
-        };
-        if !matches {
-            return Ok(false);
-        }
-
-        // Write replacement with conditional PUT using ETag.
-        let etag = current.as_ref().and_then(|(_, etag)| etag.clone());
-        let mode = match (&current, &etag) {
-            (Some(_), Some(etag)) => PutMode::Update(UpdateVersion {
-                e_tag: Some(etag.clone()),
-                version: None,
-            }),
-            (Some(_), None) => {
-                // Object exists but has no ETag — backend didn't return one.
-                // This is an error condition, not a CAS conflict.
-                return Err(FilesystemError::Network(
-                    "Azure get returned object without ETag".into(),
-                ));
-            }
-            (None, _) => PutMode::Create,
-        };
-
-        let result = store
-            .put_opts(
-                &dst,
-                PutPayload::from(replacement.to_vec()),
-                PutOptions {
-                    mode,
-                    ..Default::default()
-                },
-            )
-            .await;
-
-        match result {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::Precondition { .. }) => Ok(false),
-            Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
-            Err(e) => Err(super::object_store_errors::denied(
-                "Azure conditional put",
-                e,
-            )),
-        }
-    }
-
-    fn supports_conditional_replace(&self) -> bool {
-        true
-    }
-
-    async fn append(&self, _path: &str, _data: &[u8]) -> FsResult<()> {
-        Err(FilesystemError::InvalidOperation(
-            "block blobs do not support append".to_string(),
-        ))
-    }
-
-    async fn delete(&self, path: &str) -> FsResult<()> {
-        let (container, blob) = Self::parse(path)?;
-        let store = self.store_for(&container)?;
-        store
-            .delete(&ObjPath::from(blob))
-            .await
-            .map_err(|e| super::object_store_errors::object_error("Azure delete", path, e))?;
-        Ok(())
-    }
-
-    async fn exists(&self, path: &str) -> FsResult<bool> {
-        super::traced_request(super::TracedOp::Head, async move {
-            let (container, blob) = Self::parse(path)?;
-            let store = self.store_for(&container)?;
-            super::object_store_errors::exists_from_head(
-                "Azure head",
-                store.head(&ObjPath::from(blob)).await,
-            )
-        })
-        .await
-    }
-
-    async fn metadata(&self, path: &str) -> FsResult<FsFileMetadata> {
-        super::traced_request(super::TracedOp::Head, async move {
-            let (container, blob) = Self::parse(path)?;
-            let store = self.store_for(&container)?;
-            let meta = store
-                .head(&ObjPath::from(blob))
-                .await
-                .map_err(|e| super::object_store_errors::object_error("Azure head", path, e))?;
-            Ok(FsFileMetadata {
-                path: path.to_string(),
-                size: meta.size,
-                is_directory: false,
-                etag: meta.e_tag,
-                ..Default::default()
-            })
-        })
-        .await
-    }
-
-    async fn list(&self, path: &str) -> FsResult<Vec<DirEntry>> {
-        super::traced_request(super::TracedOp::List, async move {
-            let (container, prefix) = Self::parse(path)?;
-            let store = self.store_for(&container)?;
-            let mut stream = store.list(Some(&ObjPath::from(prefix)));
-            let mut entries = Vec::new();
-            while let Some(meta) = stream.next().await {
-                let meta = meta.map_err(|e| super::object_store_errors::denied("Azure list", e))?;
-                let key = meta.location.to_string();
-                let name = key.rsplit('/').next().unwrap_or(&key).to_string();
-                entries.push(DirEntry {
-                    name,
-                    url: format!("az://{container}/{key}"),
-                    metadata: FsFileMetadata {
-                        path: format!("az://{container}/{key}"),
-                        size: meta.size,
-                        is_directory: false,
-                        etag: meta.e_tag,
-                        ..Default::default()
-                    },
-                });
-            }
-            Ok(entries)
-        })
-        .await
-    }
-
-    async fn create_dir(&self, _path: &str) -> FsResult<()> {
-        Ok(())
-    }
-
-    async fn create_dir_all(&self, _path: &str) -> FsResult<()> {
-        Ok(())
-    }
-
-    fn filesystem_type(&self) -> &'static str {
-        "adls"
-    }
-
-    async fn sync(&self) -> FsResult<()> {
-        Ok(())
-    }
-
-    async fn open_file(&self, _path: &str, _create: bool) -> FsResult<Box<dyn FilesystemFile>> {
-        Err(FilesystemError::InvalidOperation(
-            "streaming open_file is not supported on the Azure backend".to_string(),
-        ))
-    }
-}
-
+// The URL schemes and the error words are checked through the shared
+// implementation, on a built instance of this back-end
+// (`object_store_fs::tests::azure_spec_reaches_the_shared_impl`).
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_accepts_all_azure_schemes() {
-        for path in [
-            "abfs://container/blob.bin",
-            "adls://container/blob.bin",
-            "az://container/blob.bin",
-            "azure://container/blob.bin",
-        ] {
-            assert_eq!(
-                AzureBlobFileSystem::parse(path).unwrap(),
-                ("container".to_string(), "blob.bin".to_string()),
-                "scheme failed: {path}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_keeps_nested_blob_path() {
-        assert_eq!(
-            AzureBlobFileSystem::parse("abfs://c/a/b/c.bin").unwrap(),
-            ("c".to_string(), "a/b/c.bin".to_string())
-        );
-    }
-
-    #[test]
-    fn parse_rejects_non_azure_and_incomplete() {
-        assert!(AzureBlobFileSystem::parse("s3://b/k").is_err());
-        assert!(AzureBlobFileSystem::parse("abfs://container-only").is_err());
-        assert!(AzureBlobFileSystem::parse("abfs://c/").is_err());
-        assert!(AzureBlobFileSystem::parse("abfs:///b").is_err());
-    }
 
     #[test]
     fn config_default_targets_emulator() {
@@ -612,7 +199,7 @@ mod tests {
         let b = fs.store_for("c1").unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         let _ = fs.store_for("c2").unwrap();
-        assert_eq!(fs.stores.len(), 2);
+        assert_eq!(fs.store_count(), 2);
     }
 
     /// Azure-MVP hardening: an AKS Workload Identity config (no shared key,

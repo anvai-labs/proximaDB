@@ -767,6 +767,7 @@ impl MultiModalQueryExecutor {
             scenario: Some("query_execution".to_string()),
             search_mode: crate::core::search::SearchMode::default(),
             freshness_mode: None,
+            shortlist_multiplier: None,
         };
 
         // Execute with VOS - this will use HashMap metadata filtering internally
@@ -1389,53 +1390,55 @@ impl MultiModalQueryExecutor {
         }
     }
 
-    /// Implement Reciprocal Rank Fusion for research-grade hybrid ranking
+    /// Implement Reciprocal Rank Fusion via the canonical
+    /// [`proximadb_cross_modal_fusion::cross_modal_fusion::fuse_ranked_rrf`] primitive
+    /// (`1.0 / (k + rank + 1.0)` with deterministic tie-breaking).
     fn apply_reciprocal_rank_fusion(
         &self,
         vector_results: &[QueryRow],
         graph_results: &[QueryRow],
         k: f64,
     ) -> Result<Vec<QueryRow>> {
-        let mut fused_results = std::collections::HashMap::new();
+        use proximadb_cross_modal_fusion::cross_modal_fusion::{RankedSource, fuse_ranked_rrf};
 
-        // Process vector results with RRF scoring
-        for (rank, result) in vector_results.iter().enumerate() {
-            let rrf_score = 1.0 / (k + rank as f64 + 1.0);
-            let result_id = self.extract_result_id(result);
+        let vector_ids: Vec<String> = vector_results
+            .iter()
+            .map(|r| self.extract_result_id(r))
+            .collect();
+        let graph_ids: Vec<String> = graph_results
+            .iter()
+            .map(|r| self.extract_result_id(r))
+            .collect();
 
-            fused_results
-                .entry(result_id.clone())
-                .or_insert_with(|| result.clone())
-                .similarity_score = Some(rrf_score);
-        }
+        let sources = [
+            RankedSource {
+                weight: 1.0,
+                ranked_ids: vector_ids.iter().map(String::as_str).collect(),
+            },
+            RankedSource {
+                weight: 1.0,
+                ranked_ids: graph_ids.iter().map(String::as_str).collect(),
+            },
+        ];
 
-        // Process graph results and merge scores
-        for (rank, result) in graph_results.iter().enumerate() {
-            let rrf_score = 1.0 / (k + rank as f64 + 1.0);
-            let result_id = self.extract_result_id(result);
-
-            if let Some(existing) = fused_results.get_mut(&result_id) {
-                // Combine RRF scores
-                // TD-007: unwrap_or with safe default - 0.0 for records without similarity score
-                let combined_score = existing.similarity_score.unwrap_or(0.0) + rrf_score;
-                existing.similarity_score = Some(combined_score);
-                existing.graph_distance = result.graph_distance;
-            } else {
-                let mut new_result = result.clone();
-                new_result.similarity_score = Some(rrf_score);
-                fused_results.insert(result_id, new_result);
+        let fused_entries = fuse_ranked_rrf(&sources, k);
+        let mut sorted_results = Vec::with_capacity(fused_entries.len());
+        for entry in fused_entries {
+            let vector_row = entry.source_ranks[0].and_then(|r| vector_results.get(r - 1));
+            let graph_row = entry.source_ranks[1].and_then(|r| graph_results.get(r - 1));
+            if let Some(vec_row) = vector_row {
+                let mut merged = vec_row.clone();
+                merged.similarity_score = Some(entry.score);
+                if let Some(g_row) = graph_row {
+                    merged.graph_distance = g_row.graph_distance;
+                }
+                sorted_results.push(merged);
+            } else if let Some(g_row) = graph_row {
+                let mut merged = g_row.clone();
+                merged.similarity_score = Some(entry.score);
+                sorted_results.push(merged);
             }
         }
-
-        // Sort by combined RRF score
-        let mut sorted_results: Vec<QueryRow> = fused_results.into_values().collect();
-        sorted_results.sort_by(|a, b| {
-            // TD-007: unwrap_or with safe defaults - missing scores default to 0.0, NaN comparisons default to Equal
-            b.similarity_score
-                .unwrap_or(0.0)
-                .partial_cmp(&a.similarity_score.unwrap_or(0.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
 
         Ok(sorted_results)
     }
@@ -2584,5 +2587,39 @@ mod executor_tests {
                 .expect("id should be a string"),
             "1"
         );
+    }
+
+    #[tokio::test]
+    async fn test_apply_reciprocal_rank_fusion_parity_and_deterministic_ties() {
+        let executor = create_test_executor().await;
+
+        let vector_rows = vec![scored_id_row("z", 0.99), scored_id_row("shared", 0.70)];
+        let mut graph_a = scored_id_row("a", 0.50);
+        graph_a.graph_distance = Some(1);
+        let mut graph_shared = scored_id_row("shared", 0.40);
+        graph_shared.graph_distance = Some(2);
+        let graph_rows = vec![graph_a, graph_shared];
+
+        let fused = executor
+            .apply_reciprocal_rank_fusion(&vector_rows, &graph_rows, 60.0)
+            .expect("RRF should succeed");
+
+        let ids: Vec<&str> = fused
+            .iter()
+            .map(|r| {
+                r.fields
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+            })
+            .collect();
+        // "shared" wins (2/62), then exact tie "a" vs "z" (1/61 each) breaks deterministically by ID.
+        assert_eq!(ids, vec!["shared", "a", "z"]);
+        assert!((fused[0].similarity_score.unwrap_or(0.0) - (2.0 / 62.0)).abs() < 1e-12);
+        assert_eq!(fused[0].graph_distance, Some(2));
+        assert!((fused[1].similarity_score.unwrap_or(0.0) - (1.0 / 61.0)).abs() < 1e-12);
+        assert_eq!(fused[1].graph_distance, Some(1));
+        assert!((fused[2].similarity_score.unwrap_or(0.0) - (1.0 / 61.0)).abs() < 1e-12);
+        assert_eq!(fused[2].graph_distance, None);
     }
 }

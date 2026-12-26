@@ -1,0 +1,195 @@
+= TD-QTIER-3: The shortlist is explicit data — the survivor pool and the coarse probe become per-query policy values (ADR-104 D4)
+:status: Implemented (merged)
+:filed: 2026-12-19
+:priority: P2 (a cost lever an owner can set on one collection; no default changes)
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Implemented (2026-12-19).** No query's pool changes until a request or a collection names a multiplier. The formula and its environment overrides remain what every query gets otherwise.
+| Component | `src/storage/engines/sst/shortlist_policy.rs` (new); `…/segment_format.rs`, `…/search/mod.rs`, `…/centroid_directory_reader.rs`; `proto/proximadb/v1/collection_types.proto`, `proto/proximadb/v2/record.proto`; `src/network/rest/v2/collections.rs`, `…/records.rs`, `src/network/grpc/v2/record_service.rs`; `src/services/operations/vectors/config.rs`, `…/legacy.rs`; `crates/foundation/proximadb-search-types`; `crates/modalities/proximadb-observability-engine/src/io_trace.rs`, `…/route_explain.rs`; `src/query/route_cost_model.rs`; `src/observability/io_trace_warehouse.rs`
+| Relates to | link:../../12-design/adr/ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104] (D4); link:TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1] (gate G2); link:TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1]; link:TD-PAXDIR-1-collection-global-centroid-directory.adoc[TD-PAXDIR-1] (D2); link:TD-RDSTRAT-8-two-level-ivf-coarse-probe.adoc[TD-RDSTRAT-8]
+|===
+
+== Problem
+
+The RaBitQ→SQ8 cascade keeps a *survivor pool* of rows from each segment for the rerank.
+Its size was one process-wide function, `pax_rabitq_pool_for_top_k`, with four
+environment overrides. An owner could not trade bytes for recall on one collection
+without moving every collection on the process, and no sweep of it had ever been
+measured: TD-FPRUNE-1's arms varied the k·mult term, which at top-10 never exceeds the
+1,000 floor.
+
+The evidence matrix measured the curve by pinning the pool through the environment
+(TD-QTIER-1, gate G2; ledger row `quant_matrix_shortlist_pinned_sweep`). At top-10,
+keeping 200 survivors per segment instead of the default 1,000 to 1,112 costs between
+0.001 and 0.004 recall for 13%, 21% and 42% fewer bytes per query at 10k, 100k and 1M
+rows; the numbers are in
+link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[the evidence record].
+Recall is flat at and above the 1,000 floor and falls fast below it. Those bytes were
+read through the environment pin; the unit test `a_named_multiplier_is_the_pinned_pool`
+is what lets the typed knob inherit them.
+
+Two fields of `IndexPolicy` were validated by REST and read by nothing: `nprobe` and
+`rehydrate`.
+
+== Change
+
+* One value, `ShortlistPolicy`, resolved once per query by `shortlist_policy_for`, and
+  passed down the cascade explicitly:
+** the pool — a multiplier on the request, else one on the collection's `IndexPolicy`:
+   `top_k × multiplier` survivors from each segment, never fewer than `top_k` and never
+   more than the segment's rows, or the rows a filter admits; with neither named, the
+   legacy formula;
+** the coarse probe's width — a count on the request, else one on the collection
+   (`IndexPolicy.nprobe`); with neither named, the engine's cost-derived rule.
+* The pinned pool (`PROXIMADB_PAX_RABITQ_POOL`) and the formula's three environment
+  terms keep working, below a named multiplier: a pin only sets what neither a request
+  nor a collection named. The G2 evidence was measured through the pin, so it must.
+* On the wire: `IndexPolicy.shortlist_multiplier` (proto tag 5; `0` keeps the formula),
+  REST `index_policy.shortlist_multiplier`, rejected with `mode = "exact"` as `nprobe`
+  is — the exact scan keeps no shortlist. REST v2 `TypedSearchRequest` gains
+  `shortlist_multiplier` and `nprobe`; gRPC v2 `TypedSearchRequest` gains the same two
+  (tags 32 and 33). A request's `nprobe` is the typed `SearchMode::Approximate { nprobe }`:
+  naming a count selects the approximate cascade for that query.
+* `IndexPolicy.nprobe` means coarse cells per segment, exactly as
+  `PROXIMADB_PAX_READ_COARSE_NPROBE` does. A query that names a count does not use the
+  collection-wide directory plan, which has no per-segment count to honour.
+* `IndexPolicy.rehydrate` is reserved: stored and returned, read by no component. It
+  stays accepted, so no client breaks on a field that never had an effect.
+* Observability. `VectorAccessTrace.shortlist` carries the multiplier, its source and
+  the coarse count, with `serde(default)` so traces written before it still read. The
+  trace warehouse gains three nullable columns. The REST debug explain gains a
+  "Shortlist" section. The route cost model's vector cell appends `/shortlist=kxM` and
+  `/nprobe=N` only when a value is named, so every cell observed before either could be
+  named keeps its identity — and a cheaper access under a named multiplier no longer
+  feeds the formula's cell.
+* The query cache names the request's policy. A cached answer is the result of an
+  earlier request, so a request's search mode and shortlist multiplier are part of its
+  key (`request_scope`, in `src/services/operations/vectors/legacy.rs`). The key used to
+  be the collection, the vector, `k` and the filter, which was complete while no surface
+  could set either; with a multiplier on the request it was not: the same vector asked
+  for 5 survivors was answered with the result cached for 20. Found while diagnosing why
+  the end-to-end file's first run saw no shortlist at all.
+* `0` on the wire names nothing, and the rule lives once, where each value is used:
+  `request_nprobe_search_mode` keeps the default mode for a count of zero, and
+  `ShortlistOverride::new` reads a multiplier of zero as unset (`NonZeroU32`), so
+  `ShortlistPolicy::resolve` only ever sees a multiplier that was named. REST v2 passes an explicit
+  `0` through as it is; gRPC v2's proto fields have no presence, so their default arrives as
+  `None`. A count of zero kept as a real value became `SearchMode::Approximate`, which moves
+  a collection the cost model serves exactly onto the approximate route — a recall drop for
+  a value the contract says means "unset" (found by the adversarial review, 2026-12-19).
+
+== What this does not do
+
+* It moves no default. A query whose request and collection name nothing keeps the pool
+  it had, from the same function.
+* It adopts no adaptive policy. Gate G2 found nothing for a recall-target table to map
+  on SIFT; the multiplier is the control owners have.
+* A named multiplier governs the pool, not the probe's width. Where a segment's coarse
+  probe covers fewer rows than `top_k × multiplier`, the pool is what the probe
+  covered; raising the pool above that takes `nprobe` as well.
+* Arrow Flight carries no per-request field; a collection's policy applies to its
+  searches. pgwire's typed-intent rule stands: SQL names no multiplier, and the
+  collection's applies. `EXPLAIN` over pgwire prints no vector plan today, so the
+  policy is read from the REST debug explain and the access trace.
+* A request that names an `nprobe` on a collection pinned `mode = "exact"` is silently
+  ignored (the exact scan keeps no shortlist, so exact runs); the collection-level
+  validator rejects the same combination at create time. This is the pre-existing
+  behavior of `SearchMode::Approximate` against a pinned-exact collection — the request
+  asks for approximate and gets the stricter exact scan — kept rather than surfacing a
+  new request-time error.
+* An answer served from the query cache carries no engine access, so its explain has no
+  Shortlist section. `cache_result` in the plan trace is the *plan* cache's verdict, not
+  the query cache's; the two coincide only when the plan and the result were both reused.
+* A search issued immediately after a flush can come back without an engine access. Seen
+  once, on the first search after `force_flush_collection` in the end-to-end file's first
+  run: 0 ms, a plan-cache hit, no Shortlist section, and ten results; the mechanism was
+  not established. The file now waits for the cascade rather than sleeping past it. A
+  lead for whoever owns the segment listing and the query cache.
+* Two other cached entry points that take a `UnifiedSearchConfig` —
+  `unified_search_with_tenant_context`, and `unified_search_with_hints`, which delegates to it —
+  name the request's scope in their cache key but do not run it: their execution path
+  (`execute_search_internal_with_expiry`) still hands the plan the default search mode and no
+  multiplier. Their only caller today passes no configuration, so nothing reachable is affected. A
+  caller that named a mode or a multiplier on them would get the default-policy result, cached
+  under the named policy; and `unified_search_with_hints_v1`, whose pre-check reads the same keys
+  with no freshness gate, would then be served it. Open (found by the delta review, 2026-12-20).
+* None of those three keys carries the request's distance metric, and a fourth cached site — the
+  execution path itself — keys on the collection, the vector, `k` and the filter alone.
+  Pre-existing; unchanged here beyond the request's scope.
+
+== Verification
+
+The semantics and the boundary are observed at different layers, and the record says where
+each is:
+
+* **The multiplier is the pinned pool** — `a_named_multiplier_is_the_pinned_pool`
+  (block-format tests) runs one coalesced segment twice, once with
+  `ShortlistPolicy::LEGACY` under a pinned `PROXIMADB_PAX_RABITQ_POOL=200` and once with a
+  `shortlist_multiplier` of 20 at top-10, and requires identical hits and an identical
+  per-tier byte trace. This is what lets the typed knob inherit the G2 bytes measured
+  through the pin. It fails without the change: before D4 there was no `ShortlistPolicy` to
+  pass, so the test cannot even name a multiplier.
+* **Precedence** — `a_named_multiplier_outranks_the_pinned_pool_and_the_pin_the_formula`
+  (shortlist-policy unit tests): a multiplier of 20 is 200 survivors under a pin of 400;
+  the pin is read only when nothing is named; `source_for` reports `environment` under a
+  pin and `request`/`collection` when one is named.
+* **Request > collection > engine** — `shortlist_policy_takes_the_request_then_the_collection_
+  then_the_engine` and `a_wire_zero_names_nothing_and_the_approximate_mode_is_a_probe_count`
+  (SST search tests) drive `shortlist_policy_for` from a `StorageQueryContext`: the request
+  outranks the collection; a `0` on either names nothing; a `SearchMode::Approximate {
+  nprobe }` is read as the coarse-probe count.
+* **Boundary** — REST validator tests (`index_policy_keeps_a_shortlist_multiplier`,
+  `index_policy_rejects_shortlist_multiplier_with_exact`), catalog round-trip tests
+  (`index_policy_round_trips_its_shortlist_multiplier`,
+  `an_index_policy_stored_before_the_shortlist_multiplier_reads_as_unset`), and the end-to-end
+  file `tests/sst_shortlist_policy_e2e.rs`: a collection and a search name both fields and are
+  accepted; `mode = "exact"` refuses each; the wire's `0` names nothing.
+* **Trace and explain** — `vector_cost_cells_name_a_shortlist_the_query_named` (route cost
+  model) and `shortlist_section_names_the_pool_and_its_source_only_when_reported` (route
+  explain): a named multiplier or count enters the cost-cell key and the explain's Shortlist
+  section; the legacy policy adds neither, so cells observed before D4 keep their identity.
+* **Over REST, end to end** — `tests/sst_shortlist_policy_e2e.rs`, one server per test from
+  the shared `tests/common/pg_server.rs` fixture (`TestPgServer`, its catalog anchored to
+  its temp dir). A
+  2,000-row collection that names a multiplier of 20 and a count of 4 is flushed to one
+  coalesced segment (`PXH1`) and declares no index. The debug explain's Shortlist section
+  reads `top_k x 20 survivors per segment (collection)` and `coarse probe: 4 cells per
+  segment, named by the query or its collection`. For the same vector, `shortlist_multiplier:
+  5` reads `(request)` with the collection's count standing, and `nprobe: 2` reads `2 cells
+  per segment` with the collection's multiplier standing. The same request again comes from
+  the query cache and has no section — the control that makes the two before it mean
+  something. `mode = "exact"` refuses `shortlist_multiplier` and `nprobe` with 400.
+* **The cache key is load-bearing** — with the request's scope removed from the key, both
+  tests that pin it fail: the request for 5 survivors, and the one for 2 cells, are each
+  answered with the result cached for the plain search (`the engine reported no shortlist`,
+  a plan-cache hit, 0 ms). Observed red before the fix was kept.
+* **The count's rule is load-bearing** — with the `nprobe > 0` guard removed and nothing
+  else changed, `a_zero_on_the_wire_names_nothing` fails and the other two pass:
+  `nprobe: 0 was expected to be answered from the query cache; sections: Some([...])` — the
+  search reached the engine. Observed red on the final test file (2026-12-20, after the
+  `TestPgServer` move), restored from the backup (`cmp` clean) and green again. The boundary
+  passes the zero through, so this one test sees that one rule.
+* **The rules in isolation** — `request_scope_tests`: `None` and `Some(0)` both give the
+  default mode and `Some(4)` gives `Approximate { nprobe: Some(4) }`; a request that names
+  nothing — including a multiplier of `0` — shares a cache entry with an unconfigured one
+  and keeps the key every filterless request had; two requests that differ in their
+  multiplier, or in their mode, are different queries.
+
+
+== Review
+
+* *Adversarial review, 2026-12-19 (zero-context, on the tree before the fixes): NOT CLEAR on
+  one finding.* A REST `nprobe: 0` arrived as `Some(0)`, became `SearchMode::Approximate`, and
+  moved a collection the cost model serves exactly onto the approximate route — fixed above, the
+  rule now living once where the count is used. Two notes: a doc comment naming the old pool
+  function (fixed) and a request `nprobe` on an exact-pinned collection being ignored (recorded
+  under "What this does not do"). The review did not find the cache key; the end-to-end file did.
+* *Delta review, 2026-12-20 (zero-context, on the four commits after those fixes): CLEAR, no
+  finding on behaviour.* Two notes on the record, both corrected here: where the multiplier's
+  zero rule lives (`ShortlistOverride::new`, not `ShortlistPolicy::resolve`), and that the list of
+  what the cache key still ignores was incomplete (the two entry points above). The reviewer also
+  re-derived the four baseline fingerprints: three stand for existing twins this change extended
+  in lock-step, the fourth for the fixture that was later removed when the end-to-end file moved
+  to `TestPgServer`; the baseline is additive, so the stale entry changes no verdict.

@@ -36,8 +36,13 @@ impl AqlSource for ObservabilityAqlSource {
 
     async fn execute(&self, query: &AqlQuery, ctx: &mut AuditContext) -> Result<AqlResult> {
         let namespace = self.extract_obs_params(query);
-        // Fail closed when the execution was never given a scope.
-        ctx.resolution_tenant(&namespace)?;
+        // The storage key is composed within the request tenant (as the
+        // observability surfaces do); internal execution reads it as given.
+        let storage_key = match ctx.resolution_tenant(&namespace)? {
+            Some(tenant) => proximadb_tenant::tenant_qualified_key(tenant, &namespace)
+                .map_err(|_| crate::query::aql::collection_not_found(&namespace))?,
+            None => namespace.clone(),
+        };
         let start = Instant::now();
 
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
@@ -54,7 +59,7 @@ impl AqlSource for ObservabilityAqlSource {
 
         let log_result = self
             .obs_svc
-            .query_logs(&namespace, params)
+            .query_logs(&storage_key, params)
             .await
             .map_err(|e| {
                 // Not an SST engine error — wraps a downstream observability
@@ -104,6 +109,62 @@ mod tests {
     use super::AqlValue;
     use crate::proto::proximadb_v1::sql_value::Value as SqlValueData;
     use crate::query::aql::sources::sql_value_to_aql;
+
+    /// The source reads the namespace the tenant's own writes are stored under.
+    #[tokio::test]
+    async fn a_tenant_reads_only_its_own_logs() {
+        use crate::observability::{ObservabilityService, ObservabilityStorage};
+        use crate::proto::proximadb_v1::{LogEntry, ObservabilityNamespaceConfig};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = ObservabilityStorage::new(&dir.path().to_string_lossy());
+        let service = Arc::new(
+            ObservabilityService::new(Arc::new(storage))
+                .await
+                .expect("service"),
+        );
+        for namespace in [
+            "acme/observability",
+            "globex/observability",
+            "observability",
+        ] {
+            let config = ObservabilityNamespaceConfig {
+                name: namespace.to_string(),
+                ..Default::default()
+            };
+            service.create_namespace(config).await.expect("namespace");
+            let log = LogEntry {
+                timestamp_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+                message: format!("line of {namespace}"),
+                ..Default::default()
+            };
+            service
+                .ingest_logs(namespace, vec![log], None)
+                .await
+                .expect("ingest");
+        }
+        let mut executor = crate::query::aql::executor::AqlExecutor::new();
+        executor.register_source(
+            "observability".to_string(),
+            Arc::new(super::ObservabilityAqlSource::new(service)),
+        );
+        let query: crate::query::aql::AqlQuery = serde_json::from_value(serde_json::json!({
+            "find": { "projections": [] },
+            "from": { "Source": { "name": "observability", "alias": null } },
+            "where_clause": { "predicate": null },
+        }))
+        .expect("query");
+        for tenant in ["acme", "globex"] {
+            let (result, _) = executor
+                .execute_for_tenant(query.clone(), tenant.to_string())
+                .await
+                .expect("query runs");
+            let messages: Vec<_> = result.rows.iter().map(|row| row.get("message")).collect();
+            let own = AqlValue::String(format!("line of {tenant}/observability"));
+            assert_eq!(format!("{messages:?}"), format!("{:?}", [Some(&own)]));
+        }
+    }
 
     #[test]
     fn raw_bytes_follow_the_aql_family_json_heuristic() {

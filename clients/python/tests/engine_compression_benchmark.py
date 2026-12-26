@@ -12,7 +12,6 @@ Engines tested with optimal compression:
 - HELIX: No compression (uses PCA dimensionality reduction)
 - NOVA: ZSTD level 3 (balanced columnar compression)
 - NOVA: ZSTD level 3 (mixed workload optimization)
-- SWIFT: LZ4 level 1 (ultra-low latency)
 - RAPTOR: ZSTD level 3 (adaptive compression)
 """
 
@@ -50,10 +49,6 @@ COMPRESSION_CONFIGS = {
         ("No Compression", None),
         ("ZSTD-3 (Default)", {"algorithm": "zstd", "level": 3}),
         ("LZ4-1", {"algorithm": "lz4", "level": 1}),
-    ],
-    "swift": [
-        ("No Compression", None),
-        ("LZ4-1 (Default)", {"algorithm": "lz4", "level": 1}),
     ],
     "raptor": [
         ("No Compression", None),
@@ -176,7 +171,7 @@ def run_comprehensive_benchmark(batch_sizes: list[int]):
     print("=" * 100)
     print()
     print(
-        "Testing: All 6 storage engines with engine-specific compression configurations"
+        "Testing: The storage engines with engine-specific compression configurations"
     )
     print("Batch sizes:", ", ".join(f"{s:,}" for s in batch_sizes))
     print("Metrics: Insert throughput, search latency, storage size, compression ratio")
@@ -311,7 +306,6 @@ def run_comprehensive_benchmark(batch_sizes: list[int]):
    - NOVA: ZSTD-3 achieves ~3-5x compression, best for columnar data
    - NOVA: ZSTD-3 balances compression and speed for mixed workloads
    - HELIX: Uses PCA dimensionality reduction instead of compression
-   - SWIFT: LZ4-1 maintains ultra-low latency with light compression
    - RAPTOR: ZSTD adaptive compression optimizes per access pattern
 
 2. PERFORMANCE TRADE-OFFS:
@@ -330,7 +324,6 @@ def run_comprehensive_benchmark(batch_sizes: list[int]):
    - Real-time ingestion: SST with LZ4-1 or no compression
    - Analytics workloads: NOVA with ZSTD-3
    - Mixed workloads: NOVA with ZSTD-3
-   - Ultra-low latency: SWIFT with LZ4-1 or no compression
    - High-dimensional data: HELIX (PCA reduction)
    - Adaptive workloads: RAPTOR with ZSTD-3
 """)

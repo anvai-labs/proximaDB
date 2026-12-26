@@ -14,6 +14,11 @@ use proximadb::storage::traits::{FlushParameters, FlushResult, UnifiedStorageEng
 use proximadb_proto::v1::{Collection, CollectionConfig, StorageAssignment};
 use proximadb_records::{EmbeddingCell, ProximaRecord};
 
+#[path = "common/sst_compaction_fixture.rs"]
+mod fixture;
+
+use fixture::{compaction_ran, next_object_id};
+
 const GLOBAL_GATE_ENV: &str = "PROXIMADB_L0_COMPACTION_ENABLED";
 
 fn record(id: &str, seed: f32) -> ProximaRecord {
@@ -30,17 +35,6 @@ fn record(id: &str, seed: f32) -> ProximaRecord {
         )],
         ..ProximaRecord::default()
     }
-}
-
-/// Mint a catalog-style decimal collection object id (ADR-075: `CollectionObjectId = u64`).
-/// The SST flush / compaction-admission path is fail-closed on a decimal id
-/// (`FlushParams::get_collection_object_id`), so a bare-engine test must supply
-/// one — the human name lives in `CollectionConfig.name`. This mirrors the
-/// production catalog's monotonic mint without standing up the full catalog.
-fn next_object_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed).to_string()
 }
 
 fn collection(name: &str, base_location: &str, tags: &[&str]) -> Collection {
@@ -74,14 +68,6 @@ async fn flush_batch(
         ..Default::default()
     };
     engine.do_flush(&params).await
-}
-
-fn compaction_ran(result: &FlushResult) -> bool {
-    result
-        .engine_metrics
-        .get("compaction_ran")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
 }
 
 /// TD-WLP-7 gate: an `AppendBulk` collection at L0 ≥ threshold runs compaction
@@ -173,5 +159,63 @@ async fn test_global_hard_disable_prevents_execution() -> Result<()> {
     unsafe {
         std::env::remove_var(GLOBAL_GATE_ENV);
     }
+    Ok(())
+}
+
+/// TD-MVCCRES-3: a compaction of the newest files must not drop a delete whose row is in a file it does
+/// not read, or the row is back. The same holds for a row that expired.
+#[tokio::test]
+async fn a_compaction_of_some_files_keeps_deletes() -> Result<()> {
+    use fixture::{BATCH, flush_batch, pax_segments, quiesce, search_ids, vector_for};
+
+    unsafe {
+        std::env::remove_var(GLOBAL_GATE_ENV);
+        std::env::remove_var("PROXIMADB_STORAGE_PROFILE");
+    }
+    let engine = SstEngine::new().await?;
+    let dir = tempfile::tempdir()?;
+    let coll = fixture::collection("deletes", dir.path().to_str().expect("utf8 tempdir"));
+
+    // Rows 0..128 end in one compacted file.
+    flush_batch(&engine, &coll, 0..BATCH).await?;
+    flush_batch(&engine, &coll, BATCH..2 * BATCH).await?;
+    quiesce(&engine).await;
+    let compacted = pax_segments(dir.path());
+    assert_eq!(compacted.len(), 1, "one compacted file: {compacted:?}");
+
+    // Row 0 is deleted and row 1 expired; both are in the next flush, beside other rows.
+    let dead = |row: usize, valid_to_ns| {
+        let mut dead = fixture::record(row);
+        dead.updated_at_ns += 1_000_000;
+        dead.valid_to_ns = Some(valid_to_ns);
+        dead
+    };
+    let mut deleted = dead(0, 0);
+    deleted.embeddings.clear();
+    let mut rows: Vec<_> = (2 * BATCH..3 * BATCH).map(fixture::record).collect();
+    rows.extend([deleted, dead(1, 5)]);
+    let params = FlushParameters {
+        collection_id: Some(coll.id.clone()),
+        vector_records: rows,
+        force: true,
+        synchronous: true,
+        collection_config: Some(coll.clone()),
+        ..Default::default()
+    };
+    engine.do_flush(&params).await?;
+    flush_batch(&engine, &coll, 3 * BATCH..4 * BATCH).await?;
+    quiesce(&engine).await;
+
+    for row in [0, 1] {
+        let id = format!("v{row:05}");
+        let found = search_ids(&engine, &coll, vector_for(row)).await;
+        assert!(!found.contains(&id), "{id} is back: {found:?}");
+    }
+    let found = search_ids(&engine, &coll, vector_for(2)).await;
+    assert!(found.contains(&"v00002".to_string()), "{found:?}");
+    // The last compaction read every file, so it removed both rows for good.
+    let files = pax_segments(dir.path());
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(fixture::live_row_total(&files), 4 * BATCH as u64 - 2);
     Ok(())
 }

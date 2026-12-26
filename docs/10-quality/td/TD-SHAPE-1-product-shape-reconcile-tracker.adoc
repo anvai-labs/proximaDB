@@ -1,0 +1,106 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SHAPE-1: product-shape reconcile — the ADR-105 items that no other TD owns
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (filed 2026-12-22).** The owner accepted ADR-105 D1 to D9 on 2026-12-23 (D1 to D3 first, then D4 to D9 and the items of its §3.1 as one set), so every slice can start. Done so far: S7, S10's first part and its SWIFT code removal, S11's status lines (2026-12-23), S6, S9's first step, S14's first step, S3's ratchet and filing rules, S12's seed wording, its format-tag conditions and the env-gate exit rule with its guard, S10's AXIS readme, and S2's list and markers in the support contract (2026-12-24; see the slices). Nothing else here is started.
+| Priority | **HIGH for S1–S3, S7 and S13** (they decide what the next release contains and how work is admitted); MEDIUM for the rest.
+| Component | Build profiles (`Cargo.toml` features, CI lanes), `docs/current/ROADMAP.adoc`, the documentation guards under `scripts/`, `src/query/table_write_plan.rs`
+| Relates to | link:../../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] (the decisions), ADR-096 D5 (the audit this repeats), link:TD-ENVGATE-1-rename-backfill-prune-program.adoc[TD-ENVGATE-1], link:TD-WAL-2-multimodal-wal-convergence.adoc[TD-WAL-2], link:TD-HYBRID-1-cost-based-hybrid-filter-planner.adoc[TD-HYBRID-1], link:TD-CTXCORR-1-context-corridor-evidence-arc.adoc[TD-CTXCORR-1]
+|===
+
+== Why this exists
+
+ADR-105 maps most of its decisions onto TDs that already own the work (its §5). The slices below
+are the remainder. Each names the ADR-105 decision it serves and the check that closes it. Per
+the filing convention, verify each premise against current source before starting a slice.
+
+== Slices
+
+[cols="1,2,4,3", options="header"]
+|===
+| Slice | ADR-105 | Work | Closes when
+
+| S1
+| D3, D2
+| A **corridor profile**: one named feature set that builds what the MVP corridor and the SQL-read slice need. The release smoke and the default CI lanes run on it. When D2's TDs close, the SQL-read slice enters `MVP_TRUST_CORRIDOR.toml` with its suite and its support-contract row.
+| `make release-check` builds and passes on the profile; the profile's feature list is the one the release-build-features guard reads. The default CI lanes run on the profile. Once D2's TDs are closed, the corridor file lists the SQL-read slice with its suite and its support-contract row.
+
+| S2
+| D3
+| A **freeze list** recorded in one place (the support contract's tier notes), with the frozen surfaces out of the default test lanes. Frozen is not deleted. If HELIX recall is not fixed under TD-HELIX-1..3, its demotion is recorded here.
+| Each listed surface carries the marker; `ci-lane-coverage-check` accepts their absence from default lanes by rule, not by baseline entry. HELIX's tier in the support contract matches the outcome of TD-HELIX-1..3. _Done 2026-12-24: the list is in the support contract under "Frozen surfaces", with the word Frozen on the nine rows and list items found for them (MLflow wire and UI, federated SQL, observability, distributed cluster execution in the matrix and in the Experimental list, the three connector items; the query-language row had it already); the RL planner, the ledger modality, the embedded bindings other than Python and distribution design have no row and are named in the list only. HELIX: demoted to Experimental by the owner on 2026-12-24 (ADR-105 §3.2, fourth ruling); the contract, the README and the roadmap say so, with the condition for its return. Ruled the same day: the freeze of the observability engine crate does not cover its I/O-trace, metering and explain modules (TD-OBSXTRACT-1 moves them out), and the tests of frozen surfaces run in the qa→main lane only. Moved on 2026-12-25: four Rust integration targets (`scripts/frozen_surface_tests.txt`) run in the job `rust-integration-test-frozen`, and the connectors contract gates, the Spark JNI smoke test and MLflow conformance run at qa→main; each also runs when the surface's own paths change (the author's reading of R6, not ruled). `scripts/check_frozen_test_lanes.py` is the rule: it fails when a listed target runs in another job or one of the four job conditions changes. Open: unit tests inside frozen crates, the Python and JVM suites, the qa-gate MLflow emulator leg, and a census of the tests of the ledger, observability, UQL/AQL and embedded-binding surfaces; no guard checks the markers._
+
+| S3
+| D3
+| A **work-in-progress ratchet**: the count of Partial TDs only goes down. A **stop rule**: an open P0/P1 defect on a Supported surface blocks merges that do not touch the corridor. Ruled 2026-12-24 (ADR-105 §3.2): a fix does not move a TD from Open to Partial — the fixed part is resolved and the remainder is filed as its own Open TD (R5); a fix for wrong results, lost rows or a broken transaction invariant, shown by a test that fails without it, is never blocked by the stop rule, and work in D2's SQL-read slice counts as touching the corridor (R6). TDs that are Partial today are not re-labelled and a tracker TD that lists slices is not covered; R5 applies to a status move made from now on. The filing guide gains R5 with the two fields. Every TD on a Supported surface carries a P-level, and a new ADR names the corridor gate it advances or says it is frozen work; the filing convention gains both fields.
+| A guard counts Partial TDs against a committed ceiling and fails on a rise; a negative control shows it red. The stop rule is checked by the merge script, which lets a correctness fix through only when the pull request names the test that fails without it. _Done 2026-12-24: the guard (`scripts/check_partial_td_ceiling.py`, ceiling 179, in `make work-commit-check` and the docs CI job, with a test that turns it red) and rules 8 and 9 of the filing guide. The guard counts Partial only, reads neither the legacy table nor the archive, and cannot see a raised ceiling file: review refuses that. Since the owner's ruling of 2026-12-24 it fails when the count differs from the ceiling in either direction, so the change that resolves a Partial TD lowers the ceiling with it. Ruled 2026-12-24: the corridor gate is one of the roadmap's G1 to G4. The `Gate` row of a new ADR (numbered above 105) is checked by `scripts/check_td_adr_unique.py`. Open: the stop rule in the merge script, and a guard for the P-level, which needs a machine-readable mark of which TDs are on a Supported surface._
+
+| S4
+| D5
+| The BM25 index as an **S7 projection built at flush**, with a WAL-tail merge and a covered-LSN stamp. Today it is an in-memory sidecar fed by `POST /api/v2/hybrid/index` only.
+| A document ingested through the record path is found by the text leg after a restart, with no hybrid-index call; a fusion eval compares complete-list and truncated fusion.
+
+| S5
+| D7
+| **Negative controls for access control**: for a principal that cannot read some rows, result counts and object-store request counts do not vary with those rows' presence, on REST, gRPC, Flight and pgwire. First step: observe and record where the access predicate is evaluated today.
+| The controls run in the ABAC ratchet; a mutation that moves the predicate after the shortlist turns them red.
+
+| S6
+| D8
+| Remove `ComputeBackend::PolarsLocal` (`src/query/table_write_plan.rs:147`; no Polars dependency exists). Record the executor rule in the rule seeds, and correct the two places that still say not to build native HashAgg/HashJoin/Sort: the diagram `docs/architecture-diagrams/07-datafusion-integration/01-datafusion-olap-adr052.mermaid` and a paragraph of `docs/architecture-diagrams/atlas.md`. Record in the support contract that UQL and the federated SQL extensions take no new features, that AQL is not started, and that the openCypher subset and PromQL keep their current subsets. Bring ADR-097's open item — whether `MultiModelPlan` and UQL are lowered or deleted — to a decision (the legacy federated path itself is TD-FEDPATH-1's).
+| The variant and its match arms are gone and the server binary builds; the seeds, the diagram, the atlas paragraph and the support contract's query-surface rows state the same rule; ADR-097's open item on `MultiModelPlan` and UQL has a recorded decision. *Done 2026-12-24:* `ComputeBackend::PolarsLocal` and its arms are removed; the three rule seeds, the diagram, the atlas paragraph and the support contract state the rule. `MultiModelPlan` and UQL: the owner decided on 2026-12-24 that both are lowered into the one logical plan, not deleted (ADR-105 D8 and ADR-097's "Not decided here" item carry the ruling, #2790).
+
+| S7
+| D9.1, D1, D2
+| *Done 2026-12-23.* `docs/current/ROADMAP.adoc` names its milestones G1 to G4, states the release proof, the ratchet rule and the order of the SQL-read rows, and carries the gates-closed rule for release notes, which `docs/04-operations/release/release-procedure.md` makes a step of the version PR (the body `release.yml` generates is install instructions and is not changed); the PRD table is reordered and marks the two ratchets; `README.adoc`, `docs/index.md`, the support contract, the corridor file, the vision page, the three rule seeds' RAPTOR sentence, four user pages, five TDs, ADR-006, one dated design note that describes the current roadmap, and the document guard's messages say "gate" where they said a roadmap version; `docs/03-api-reference/postgres.adoc` no longer calls atomic commit unreleased (it is in tag v0.5.0); ADR-096 D4 carries the amendment. No diagram under `docs/architecture-diagrams` quotes a release theme. Not edited: dated snapshots, archived TDs and published release notes. Original slice: Rename the roadmap's milestones to **named gates** and add the gates-closed line to the release-note template. Tags `v0.5.0`–`v0.7.0` exist while roadmap v0.5–v0.7 are open. Apply the reorder D1 and D2 decide: the SQL-read rows move ahead of the remaining OLTP rows, and the PG-OLTP level and the TPC counts are listed as ratchets, not exit criteria, in the roadmap and in the PRD's "Must have for v1.0" table (`docs/00-product/PRD.adoc`).
+| `ROADMAP.adoc` uses gate names; `README.adoc` and the diagrams that quote release themes agree. The roadmap and the PRD table list the PG-OLTP level and the TPC counts as ratchets, and the SQL-read rows precede the remaining OLTP rows. The release procedure requires the gates-closed line in the written release notes.
+
+| S8
+| D9.3, D9.4
+| **Guards derive their pins from the support contract** instead of literal sentences, and the **performance-claims guard** covers `docs/10-quality/benchmarks` and `docs/06-internals`. `check_doc_authority.py` rule 3 still treats SWIFT as an experimental term, so a page that calls the removed engine experimental passes; it should fail.
+| A change to a support-contract row needs no guard edit; the claims guard fails on a number with no ledger entry in those directories (negative control).
+
+| S9
+| D9.4
+| The ANN-benchmarks harness's query-statistics path returns fixed values per algorithm (`src/bench/ann_benchmarks/adapter.rs`, "For now, return placeholder statistics"); the result tables of `PERFORMANCE.md` matched its ratios and were removed with ADR-105. Make the harness measure, or retire it. `docs/10-quality/benchmarks/BENCHMARKS.adoc` still leads with "industry-leading" figures its own note calls unmeasured: delete them or back them from the ledger. The closed-ledger row TD-015 ("Published benchmarks") credits this harness and page.
+| The harness reports measured statistics or is gone; no figure in the benchmarks directory lacks a ledger entry. Decided 2026-12-23 (ADR-105 §3.1) as the first step: the harness returns an error where it returns fixed statistics, and `BENCHMARKS.adoc` keeps only figures that have a ledger entry; real measurement follows under the corridor benchmark (TD-CTXCORR-1). *First step done 2026-12-24:* the runner's `run` returns an error and its fixed index-size, memory and query statistics are deleted; `BENCHMARKS.adoc` keeps the 2026-09-15 baseline and the quantization table, each row naming its ledger entry, and lists what was removed.
+
+| S10
+| §6
+| **Residual drift not fixed with ADR-105.** After #2764 deleted SWIFT, many files that ADR-105's change did not edit still named it as an available or experimental engine.
+
+*Done (2026-12-23):* what a user reads or chooses from. The OpenAPI description of the `engine` field, corrected at its source (`src/network/rest/v2/collections.rs`) and regenerated into the spec and the Go, Node, Python and Rust REST clients; the hand-written SDK documentation and option lists (Go, Java-embedded, Node-embedded, Python, Python-embedded, Rust), where the `swift` constants stay as wire values marked removed, as the VIPER constants are; the Python CLI's `--engine` choices; the UI's engine list; `demo/MIGRATION_GUIDE.md`, whose integer codes now follow the wire enum; `clients/python/ENUM_CONSTANTS_REFERENCE.md`; the comments in `config/cloud-s3.toml`, `config/onprem-nvme.toml` and the root manifest; the READMEs under `src/`; the index list in `docs/12-design/SYSTEM_MAP_2026_05_30.adoc` (the index factory builds HNSW, IVF and EDR; DiskANN, Annoy and LSH are removed). Ledger row TD-024 is Resolved and TD-152 is Partial.
+
+*Remaining:* Rust sources, tests, benches and examples, Python test and benchmark files, `scripts/`, and `config/simd.toml` (whose `[engine_settings.swift]` table is read by a settings struct) — code written for SWIFT and the comments that go with it; TD-152 owns that and carries the measured counts. Three more places are read by users, and only the first of them is inside TD-152's counts: the crate documentation of the embedded binding (`crates/binding/proximadb-embedded/src/lib.rs`, `spark.rs`) lists SWIFT among the engines; the Python SDK's engine recommender (`clients/python/src/proximadb_sdk/automl.py`) keeps a `swift` profile and reason text, which its skip list keeps from being recommended; and `deploy/k8s/release-1/proximadb-enterprise-configmap.yaml` sets `swift_tenant_superblocks`, a key no Rust source reads. `src/index/axis/README.adoc` still documents LSH and Annoy as working indexes, although the index factory rejects both. Dated design and status snapshots (the dated pages under `docs/12-design`, `docs/06-internals`, `docs/_internal`, `roadmap/`) keep their text; the same pages often still list VIPER.
+
+*Decided 2026-12-23 (ADR-105 §3.1):* the remaining SWIFT code is removed now, in one change, not at v1.0. *Done:* that change removed what is listed under Remaining above for SWIFT, except the generic curve and superblock types that TD-152 lists as left in place (Rust sources, tests, benches and examples, the Python test and benchmark files, the two scripts that named it, the `config/simd.toml` table, the embedded binding's crate documentation, the recommender's `swift` profile and the configmap key); the wire value stays and is rejected by name (TD-152 has the list and the counts). Done 2026-12-24, as the owner ruled: `src/index/axis/README.adoc` is replaced by a short readme of what the index factory builds and rejects, and the old text is kept at `docs/history/planning/AXIS_README_AS_OF_2026_12_24.adoc`. The two cover images under `assets/cover/` are deleted: `proximadb_enterprise_cover.svg` named "7 storage engines", SWIFT and PRISM among them, as production ready, and `proximadb_clean_cover.svg` said "7 Specialized Storage Engines" and "Enterprise Production Ready"; no file referred to either. `MVP_TRUST_CORRIDOR.toml` keeps its two binary targets, with a comment that macOS on Apple Silicon is shipped and outside the corridor until the release smoke runs on it; the v0.7.0 notes, which add it to the supported matrix, are not edited.
+| TD-152's SWIFT half is closed (done, 2026-12-23), and `src/index/axis/README.adoc` no longer documents LSH and Annoy as working indexes. (The cover images and the corridor file's target list were decided on 2026-12-23.)
+
+| S11
+| D9.2, D2
+| **Load-bearing Proposed ADRs get a decision**: ADR-095, ADR-069, ADR-046 and ADR-051 are each accepted, narrowed or withdrawn.
+| None of the four reads Proposed without a dated note saying why it stays. *Status lines done 2026-12-23:* ADR-046 Accepted; ADR-051 D1 and D2 Accepted, D3 withdrawn; ADR-069 Accepted; ADR-095 Proposed with the note. *Remaining:* write the pgdatalake boundary (ADR-105 §3.1) into ADR-095, ADR-102 and ADR-103.
+
+| S12
+| D9.5, D4
+| **The storage-format migration mandate gains the pre-GA carve-out** (owner decision 2026-11-20, cited in ADR-099) in every rule seed that states the migration rule (mandate 8 in `CLAUDE.md.seed`, mandate 22 in `GEMINI.md.seed`, an unnumbered bullet in `AGENT.md.seed`; `AGENTS.md.seed` does not state it), and each default-OFF gate gets a promote-or-delete date in the env-gate registry (with TD-ENVGATE-1; _superseded 2026-12-24 by the exit rule by tier, below_). The storage-spine mandate (18a in `CLAUDE.md.seed`, 31a in `GEMINI.md.seed`) names the WAL authority that D4 decides. Ruled 2026-12-24 (ADR-105 §3.2 R3): a per-collection tag that selects an on-disk format (among them `pax_vector_format:`, `pax_rg_layout:`, `pax_vector_quant`, `pax_rerank_quant:` and `pax_f32_tier`; `pax_rabitq_planes` on its unmerged branch) records in its owning TD the condition at which it becomes the default or is retired; no registry row, and no guard checks it yet.
+| The seeds state one migration rule; no opt-in or eval row is listed in `docs/12-design/ENV_GATE_EXIT_BASELINE.json` (until 2026-12-24 this read "the registry has no default-OFF row without a date"); the storage-spine mandate and ADR-097 S2 name the same WAL authority. _Done 2026-12-24: the pre-GA carve-out in the three seeds that state the migration rule, and the WAL-authority sentences in the storage-spine mandate (the three logs that run today and the one target, as the owner chose). The promote-or-retire condition of each format tag on develop is recorded in its owning TD: `pax_rg_layout:` in TD-PAXRG-1, `pax_f32_tier` in TD-PAXPREC-1, `pax_rerank_quant:` in TD-QTIER-1, `pax_vector_quant` and `pax_vector_format:` in TD-TBL-3; the owner confirmed the five conditions on 2026-12-24. Env gates, ruled the same day, in place of the date this slice first asked for: no calendar date; an eval gate is deleted when its owning TD closes, and an opt-in gate names its owner and the roadmap gate by whose close it is promoted or removed. The registry states the rule ("How a gate ends") and `scripts/check_env_gate_exit_rules.py` holds every row not on the list to it. Open: filling the rows listed in `docs/12-design/ENV_GATE_EXIT_BASELINE.json` (42 without a tier, 44 opt-in or eval rows without an owner, 116 opt-in rows without a gate, of 351 catalog rows; TD-ENVGATE-1 S4), and `pax_rabitq_planes` on its unmerged branch._
+
+| S13
+| D1
+| **One corridor service-level target**: a recall floor, a p95 latency and a cost per thousand queries on one named cloud object store, stated before any cross-system number is published. TD-ICEPROJ-1's first work item already owns pinning the latency target and the recall floor for its bake-off, and TD-CTXCORR-1 owns the workload; what this slice adds is the cost target and the statement of all three as one published corridor target. Neither TD has a pinned value today.
+| The target is written in the support contract and the corridor benchmark's publication gate checks a run against it.
+
+| S14
+| §3.2
+| **One vocabulary: table, collection, system tables** (owner, 2026-12-24). Step 1, the words: the support contract defines the three terms and the vision uses them; new pages follow, existing pages change when next edited. Step 2, through TD-SQLCOLL-1, the TD of gate G2's row: the SQL surface says "table" for every such object and lists them through system tables. Step 3, decided at gate G4 from usage: whether the vector API's wire names are renamed; until then `/api/v2/collections` and the `Collection` messages keep their names. Internal Rust names change only in a file that is already being edited.
+| Step 1 done 2026-12-24. Step 2 closes with TD-SQLCOLL-1's system-table work. Step 3 closes with a recorded decision at G4.
+|===
+
+== Not in scope
+
+The decisions themselves (ADR-105, which also decides the pgdatalake boundary in its §3.1), and
+any work a named TD already owns.

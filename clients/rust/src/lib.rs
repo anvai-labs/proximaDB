@@ -45,7 +45,7 @@
 //!         .search()
 //!         .vector(&query)
 //!         .top_k(10)
-//!         .filter("type = 'conversation'")
+//!         .filter_eq("type", "conversation")
 //!         .execute()
 //!         .await?;
 //!
@@ -65,36 +65,21 @@
 //!
 //! # Search Modes
 //!
-//! ProximaDB supports multiple search modes for different recall/performance tradeoffs:
+//! Over REST the search route reads one tuning key, `nprobe`. Only
+//! `approximate_with_nprobe` sends it; `exact()`, `approximate()` and
+//! `adaptive()` are kept so existing code compiles and send nothing.
 //!
 //! ```rust,ignore
-//! use proximadb_sdk::SearchMode;
-//!
-//! // Exact search (100% recall)
+//! // The server's default search
 //! let results = collection.search()
 //!     .vector(&query)
-//!     .exact()
 //!     .execute()
 //!     .await?;
 //!
-//! // Approximate search (faster, ~95% recall)
-//! let results = collection.search()
-//!     .vector(&query)
-//!     .approximate()
-//!     .execute()
-//!     .await?;
-//!
-//! // Approximate with custom nprobe
+//! // Read 5 cells of the coarse index
 //! let results = collection.search()
 //!     .vector(&query)
 //!     .approximate_with_nprobe(5)
-//!     .execute()
-//!     .await?;
-//!
-//! // Adaptive (auto-selects based on dataset size)
-//! let results = collection.search()
-//!     .vector(&query)
-//!     .adaptive(10000)
 //!     .execute()
 //!     .await?;
 //! ```

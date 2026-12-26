@@ -1,6 +1,9 @@
 //! SQL frontend parser: wraps sqlparser-rs and produces the internal AST.
 
+use super::admission::parse_admitted;
+use crate::core::pg_numeric::{PgNumeric, float4_digits, float8_digits};
 use anyhow::{Result, anyhow};
+use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
 use sqlparser::ast::{
     BinaryOperator, ConflictTarget, CreateTableOptions, Cte as SqlCte, Expr as SqlExpr,
     FunctionArg, FunctionArgExpr, GroupByExpr, Join as SqlJoin, JoinConstraint, JoinOperator,
@@ -8,9 +11,8 @@ use sqlparser::ast::{
     Select as SqlSelect, SelectItem, SetExpr, SetOperator as SqlSetOperator, SqlOption, Statement,
     TableFactor, TableWithJoins, UnaryOperator, Value, With as SqlWith,
 };
-use sqlparser::ast::{CreateIndex, IndexOption};
+use sqlparser::ast::{CreateIndex, DataType, IndexOption};
 use sqlparser::dialect::GenericDialect;
-use sqlparser::parser::Parser;
 use std::collections::HashMap;
 
 // DML types for INSERT/UPDATE/DELETE
@@ -38,8 +40,7 @@ use crate::query::ast::{
 /// own quote/semicolon splitters while still allowing every statement kind the
 /// execution authority may handle (SELECT, DDL, DML, EXPLAIN, extensions).
 pub fn validate_single_statement(sql: &str) -> Result<()> {
-    let statements = Parser::parse_sql(&GenericDialect, sql)
-        .map_err(|error| anyhow!("SQL parsing failed: {error}"))?;
+    let statements = parse_admitted(sql, &GenericDialect)?;
     match statements.len() {
         1 => Ok(()),
         0 => Err(anyhow!("No SQL statement found")),
@@ -68,13 +69,21 @@ pub fn parse_explain_kind(query: &str) -> Result<Option<(bool, &str)>> {
     if !upper.starts_with("EXPLAIN") {
         return Ok(None);
     }
+    let after_keyword = |text: &str| {
+        if text.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$') {
+            return Err(anyhow!("expected a complete EXPLAIN keyword"));
+        }
+        Ok(())
+    };
+    after_keyword(&trimmed["EXPLAIN".len()..])?;
     let mut rest = trimmed["EXPLAIN".len()..].trim_start();
     let mut is_analyze = false;
 
     if rest.to_ascii_uppercase().starts_with("ANALYZE") {
         is_analyze = true;
+        after_keyword(&rest["ANALYZE".len()..])?;
         rest = rest["ANALYZE".len()..].trim_start();
-    } else if rest.starts_with('(') {
+    } else if rest.starts_with('(') && !parenthesized_explain_query(rest) {
         let mut depth = 0usize;
         let mut close = None;
         for (index, ch) in rest.char_indices() {
@@ -107,6 +116,17 @@ pub fn parse_explain_kind(query: &str) -> Result<Option<(bool, &str)>> {
         return Err(anyhow!("EXPLAIN requires an inner statement"));
     }
     Ok(Some((is_analyze, rest)))
+}
+
+// The first parenthesis may start the first operand of a set operation.
+// Leave the entire query to the SQL parser, including nested parentheses.
+fn parenthesized_explain_query(rest: &str) -> bool {
+    let word = rest
+        .trim_start_matches(|ch: char| ch == '(' || ch.is_ascii_whitespace())
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '$')
+        .next()
+        .unwrap_or_default();
+    word.eq_ignore_ascii_case("SELECT") || word.eq_ignore_ascii_case("WITH")
 }
 
 /// Parse a parenthesized EXPLAIN option list with PostgreSQL's grammar —
@@ -146,8 +166,15 @@ fn parse_explain_options(options: &str) -> Result<bool> {
                 }
             }
             "FORMAT" | "SERIALIZE" => {
-                if value.is_none() {
-                    return Err(anyhow!("EXPLAIN option {name} requires a value"));
+                let value =
+                    value.ok_or_else(|| anyhow!("EXPLAIN option {name} requires a value"))?;
+                let value = unquote_explain_value(value).to_ascii_uppercase();
+                if !matches!(
+                    (name.as_str(), value.as_str()),
+                    ("FORMAT", "TEXT" | "XML" | "JSON" | "YAML")
+                        | ("SERIALIZE", "NONE" | "TEXT" | "BINARY")
+                ) {
+                    return Err(anyhow!("invalid value for EXPLAIN option {name}"));
                 }
             }
             other => return Err(anyhow!("unrecognized EXPLAIN option \"{other}\"")),
@@ -156,14 +183,17 @@ fn parse_explain_options(options: &str) -> Result<bool> {
     Ok(analyze)
 }
 
-/// PostgreSQL's Boolean spellings (quoted or unquoted, case-insensitive).
-fn parse_explain_boolean(value: &str) -> Option<bool> {
-    let unquoted = value
+fn unquote_explain_value(value: &str) -> &str {
+    value
         .strip_prefix('\'')
         .and_then(|v| v.strip_suffix('\''))
         .or_else(|| value.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
-        .unwrap_or(value);
-    match unquoted.to_ascii_lowercase().as_str() {
+        .unwrap_or(value)
+}
+
+/// PostgreSQL's Boolean spellings (quoted or unquoted, case-insensitive).
+fn parse_explain_boolean(value: &str) -> Option<bool> {
+    match unquote_explain_value(value).to_ascii_lowercase().as_str() {
         "on" | "true" | "1" | "yes" | "y" | "t" => Some(true),
         "off" | "false" | "0" | "no" | "n" | "f" => Some(false),
         _ => None,
@@ -197,7 +227,7 @@ fn projection_label(item: &SelectItem) -> String {
 /// queries (`SELECT ... AS "Name" ... FROM pg_catalog.pg_class ...`) with a
 /// result whose columns match the client's SELECT list by construction.
 pub fn parse_select_aliases(sql: &str) -> Option<Vec<String>> {
-    let statements = Parser::parse_sql(&GenericDialect, sql).ok()?;
+    let statements = parse_admitted(sql, &GenericDialect).ok()?;
     let [statement] = statements.as_slice() else {
         return None;
     };
@@ -222,6 +252,367 @@ pub struct SqlFrontendParser {
     dialect: GenericDialect,
 }
 
+/// The float type a `CAST` names, as the width its text is read at.
+#[derive(Clone, Copy)]
+enum FloatWidth {
+    Real,
+    Double,
+}
+
+impl FloatWidth {
+    fn of(data_type: &sqlparser::ast::DataType) -> Option<Self> {
+        use sqlparser::ast::{DataType, ExactNumberInfo};
+        match data_type {
+            // FLOAT(p): `p` binary digits, 24 the most a REAL has.
+            DataType::Float(ExactNumberInfo::Precision(1..=24)) => Some(Self::Real),
+            DataType::Float(ExactNumberInfo::None | ExactNumberInfo::Precision(25..=53)) => {
+                Some(Self::Double)
+            }
+            DataType::Float4 | DataType::Float32 | DataType::Real => Some(Self::Real),
+            DataType::Float8
+            | DataType::Float64
+            | DataType::Double(_)
+            | DataType::DoublePrecision => Some(Self::Double),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExactPredicateCast {
+    Numeric,
+    SmallInt,
+    Integer,
+    BigInt,
+    /// `CAST(… AS REAL)`: a value of that width, whatever its text.
+    Real,
+    /// `CAST(… AS DOUBLE PRECISION)` — how Bind writes a float8-typed
+    /// parameter into a WHERE: a double.
+    Double,
+    /// `CAST(… AS TEXT)` (any character type) — how Bind writes a text-typed
+    /// parameter into a WHERE: typed text, never an untyped literal.
+    Text,
+}
+
+/// The character types a cast may name: text and its spellings.
+pub(crate) fn is_character_type(data_type: &sqlparser::ast::DataType) -> bool {
+    use sqlparser::ast::DataType;
+    matches!(
+        data_type,
+        DataType::Text
+            | DataType::Varchar(_)
+            | DataType::CharVarying(_)
+            | DataType::CharacterVarying(_)
+            | DataType::Nvarchar(_)
+            | DataType::String(_)
+            | DataType::Clob(_)
+    ) || char_length(data_type).is_some()
+}
+
+/// The length of a CHAR, one where `CHAR` states none. `Some(None)` for BPCHAR,
+/// the CHAR without a length that `CHAR 'text'` is. `None` for any other type.
+fn char_length(
+    data_type: &sqlparser::ast::DataType,
+) -> Option<Option<sqlparser::ast::CharacterLength>> {
+    use sqlparser::ast::{CharacterLength, DataType};
+
+    match data_type {
+        DataType::Char(length) | DataType::Character(length) => {
+            Some(Some(length.unwrap_or(CharacterLength::IntegerLength {
+                length: 1,
+                unit: None,
+            })))
+        }
+        DataType::Custom(name, modifiers)
+            if modifiers.is_empty() && name.to_string().eq_ignore_ascii_case(BPCHAR) =>
+        {
+            Some(None)
+        }
+        _ => None,
+    }
+}
+
+/// PostgreSQL's name for a CHAR without a length.
+const BPCHAR: &str = "bpchar";
+
+/// `text` cast to a character type: cut to the length the type states, and
+/// without the trailing spaces of a CHAR, which no text it is compared with or
+/// assigned to receives. `None` where the length is not one PostgreSQL has.
+fn cast_text(data_type: &sqlparser::ast::DataType, text: &str) -> Option<String> {
+    use sqlparser::ast::{CharLengthUnits, CharacterLength, DataType};
+
+    let char_length = char_length(data_type);
+    let padded = char_length.is_some();
+    let length = match (char_length, data_type) {
+        (Some(length), _) => length,
+        (
+            None,
+            DataType::Varchar(length)
+            | DataType::CharVarying(length)
+            | DataType::CharacterVarying(length),
+        ) => *length,
+        (
+            None,
+            DataType::Text
+            | DataType::Nvarchar(None)
+            | DataType::String(None)
+            | DataType::Clob(None),
+        ) => None,
+        _ => return None,
+    };
+    let text = match length {
+        None => text.to_string(),
+        Some(CharacterLength::IntegerLength {
+            length: length @ 1..,
+            unit: None | Some(CharLengthUnits::Characters),
+        }) => text.chars().take(usize::try_from(length).ok()?).collect(),
+        Some(_) => return None,
+    };
+    Some(if padded {
+        text.trim_end_matches(' ').to_string()
+    } else {
+        text
+    })
+}
+
+/// The type a date, time, UUID or boolean literal or cast in a WHERE states. `None`
+/// for any other type, and for a precision, which would round the value.
+fn typed_text_type(
+    data_type: &sqlparser::ast::DataType,
+) -> Option<proximadb_data_model::ProximaType> {
+    use proximadb_data_model::{ProximaType, TimeUnit::Microsecond};
+    use sqlparser::ast::{DataType, TimezoneInfo};
+
+    Some(match data_type {
+        DataType::Date => ProximaType::Date,
+        DataType::Time(None | Some(6), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
+            ProximaType::Time(Microsecond)
+        }
+        DataType::Timestamp(None | Some(6), TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
+            ProximaType::TimestampTz(Microsecond)
+        }
+        DataType::Timestamp(None | Some(6), _) | DataType::Datetime(None | Some(6)) => {
+            ProximaType::Timestamp(Microsecond)
+        }
+        DataType::Uuid => ProximaType::Uuid,
+        DataType::Boolean | DataType::Bool => ProximaType::Boolean,
+        _ => return None,
+    })
+}
+
+/// A constant operand's value: `None` for one this reader does not evaluate,
+/// and the error PostgreSQL raises for one that is wrong.
+fn known_constant(read: Result<SqlValueLiteral>) -> Result<Option<SqlValueLiteral>> {
+    use proximadb_catalog::relational::find_relational_constraint_violation;
+
+    match read {
+        Ok(literal) => Ok(Some(literal)),
+        Err(error) => match find_relational_constraint_violation(&error).map(|found| found.kind) {
+            None | Some(RelationalConstraintKind::FeatureNotSupported) => Ok(None),
+            Some(_) => Err(error),
+        },
+    }
+}
+
+/// The type of an operand that states one no sign has an operator for: a text,
+/// a boolean, a date, a time or a UUID.
+fn unsigned_type(operand: &SqlExpr) -> Option<proximadb_data_model::ProximaType> {
+    use proximadb_data_model::ProximaType;
+
+    let data_type = match operand {
+        SqlExpr::Value(value) if matches!(value.value, Value::Boolean(_)) => {
+            return Some(ProximaType::Boolean);
+        }
+        SqlExpr::Cast { data_type, .. } => data_type,
+        _ => return None,
+    };
+    if is_character_type(data_type) {
+        return Some(ProximaType::String);
+    }
+    typed_text_type(data_type)
+}
+
+/// A NULL cast to `to`: still NULL, now of that type.
+fn cast_null(
+    null: &SqlValueLiteral,
+    to: proximadb_data_model::ProximaType,
+) -> Result<SqlValueLiteral> {
+    use proximadb_data_model::ProximaType;
+
+    match null {
+        SqlValueLiteral::TypedNull(from)
+            if !matches!(from, ProximaType::String)
+                && !matches!(to, ProximaType::String)
+                && !crate::services::dml::types_compare(from, &to) =>
+        {
+            Err(unsupported_in_where("unsupported cast in WHERE predicate"))
+        }
+        _ => Ok(SqlValueLiteral::TypedNull(to)),
+    }
+}
+
+/// A column named twice in one `SET` has no one value to take (42601).
+fn assigns_each_column_once(assignments: &[sqlparser::ast::Assignment]) -> Result<()> {
+    let mut named = std::collections::HashSet::new();
+    for assignment in assignments {
+        let target = assignment.target.to_string();
+        let column = if target.starts_with('"') {
+            unquote_identifier_text(&target)
+        } else {
+            target.to_lowercase()
+        };
+        if !named.insert(column) {
+            return Err(anyhow!("multiple assignments to same column \"{target}\""));
+        }
+    }
+    Ok(())
+}
+
+fn is_null(literal: &SqlValueLiteral) -> bool {
+    matches!(
+        literal,
+        SqlValueLiteral::Null | SqlValueLiteral::TypedNull(_)
+    )
+}
+
+/// Whether a WHERE's literal reader evaluates a cast to this type.
+pub(crate) fn is_predicate_cast(expression: &SqlExpr) -> bool {
+    ExactPredicateCast::from_expr(expression).is_some()
+        || matches!(
+            expression,
+            SqlExpr::Cast {
+                kind: sqlparser::ast::CastKind::Cast | sqlparser::ast::CastKind::DoubleColon,
+                data_type,
+                format: None,
+                ..
+            } if typed_text_type(data_type).is_some()
+        )
+}
+
+/// Whether `qualifier`, the names before a column's, names the statement's one
+/// table: its alias where it has one, else its name with or without the
+/// schema, which is `public` where the statement names none.
+pub(crate) fn qualifies_table(
+    qualifier: &[sqlparser::ast::Ident],
+    table: &sqlparser::ast::ObjectName,
+    alias: Option<&sqlparser::ast::TableAlias>,
+) -> bool {
+    let folded = |name: &sqlparser::ast::Ident| match name.quote_style {
+        Some(_) => name.value.clone(),
+        None => name.value.to_ascii_lowercase(),
+    };
+    let names: Vec<String> = match alias {
+        Some(alias) => vec![folded(&alias.name)],
+        None => {
+            let names: Vec<_> = table.0.iter().filter_map(|part| part.as_ident()).collect();
+            let schema = (names.len() == 1).then(|| "public".to_string());
+            schema
+                .into_iter()
+                .chain(names.into_iter().map(folded))
+                .collect()
+        }
+    };
+    let qualifier: Vec<String> = qualifier.iter().map(folded).collect();
+    names.ends_with(&qualifier)
+}
+
+/// A literal PostgreSQL reads and a WHERE here does not: 0A000, not the syntax
+/// error (42601) an error without a code is taken for.
+fn unsupported_in_where(what: &str) -> anyhow::Error {
+    RelationalConstraintViolation::new(RelationalConstraintKind::FeatureNotSupported, what).into()
+}
+
+/// An expression SQL has and a WHERE here does not evaluate: 0A000, quoted as
+/// it was written.
+fn unsupported_operand(expr: &SqlExpr) -> anyhow::Error {
+    unsupported_in_where(&format!("{expr} is not supported in a WHERE predicate"))
+}
+
+/// Refuses a WHERE that qualifies a column with a name `table` does not have
+/// (42P01). A subquery has tables of its own; no reader of this WHERE takes
+/// one, and each says so itself.
+pub(crate) fn check_qualifiers(
+    predicate: &SqlExpr,
+    table: &sqlparser::ast::ObjectName,
+    alias: Option<&sqlparser::ast::TableAlias>,
+) -> Result<()> {
+    use std::ops::ControlFlow;
+
+    let found = sqlparser::ast::visit_expressions(predicate, |expr| match expr {
+        SqlExpr::Subquery(_) | SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } => {
+            ControlFlow::Break(None)
+        }
+        SqlExpr::CompoundIdentifier(parts) => match parts.as_slice() {
+            [qualifier @ .., _] if !qualifies_table(qualifier, table, alias) => {
+                ControlFlow::Break(qualifier.last().map(|name| name.value.clone()))
+            }
+            _ => ControlFlow::Continue(()),
+        },
+        _ => ControlFlow::Continue(()),
+    });
+    match found {
+        ControlFlow::Break(Some(name)) => Err(RelationalConstraintViolation::new(
+            RelationalConstraintKind::MissingFromClauseEntry,
+            format!("missing FROM-clause entry for table \"{name}\""),
+        )
+        .into()),
+        _ => Ok(()),
+    }
+}
+
+impl ExactPredicateCast {
+    /// The type of the value the cast gives.
+    fn data_type(self) -> proximadb_data_model::ProximaType {
+        use proximadb_data_model::ProximaType;
+
+        match self {
+            Self::Numeric => crate::services::dml::NUMERIC,
+            Self::SmallInt => ProximaType::Int16,
+            Self::Integer => ProximaType::Int32,
+            Self::BigInt => ProximaType::Int64,
+            Self::Real => ProximaType::Float32,
+            Self::Double => ProximaType::Float64,
+            Self::Text => ProximaType::String,
+        }
+    }
+
+    pub(crate) fn from_expr(expression: &SqlExpr) -> Option<Self> {
+        use sqlparser::ast::CastKind;
+
+        let SqlExpr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            data_type,
+            format: None,
+            ..
+        } = expression
+        else {
+            return None;
+        };
+        Self::from_type(data_type)
+    }
+
+    fn from_type(data_type: &sqlparser::ast::DataType) -> Option<Self> {
+        use sqlparser::ast::{DataType, ExactNumberInfo};
+
+        match data_type {
+            DataType::Numeric(ExactNumberInfo::None) | DataType::Decimal(ExactNumberInfo::None) => {
+                Some(Self::Numeric)
+            }
+            DataType::Int2(None) | DataType::SmallInt(None) => Some(Self::SmallInt),
+            DataType::Int4(None) | DataType::Int(None) | DataType::Integer(None) => {
+                Some(Self::Integer)
+            }
+            DataType::Int8(None) | DataType::BigInt(None) => Some(Self::BigInt),
+            data_type if is_character_type(data_type) => Some(Self::Text),
+            // The float spellings are [`FloatWidth`]'s to know.
+            _ => FloatWidth::of(data_type).map(|width| match width {
+                FloatWidth::Real => Self::Real,
+                FloatWidth::Double => Self::Double,
+            }),
+        }
+    }
+}
+
 impl SqlFrontendParser {
     /// Create a new SQL frontend parser.
     pub fn new() -> Self {
@@ -232,24 +623,21 @@ impl SqlFrontendParser {
 
     /// Parse SQL text into the internal AST.
     pub fn parse(&self, sql: &str) -> Result<Query> {
-        // Parse SQL using sqlparser-rs
-        let statements = Parser::parse_sql(&self.dialect, sql)
-            .map_err(|e| anyhow!("SQL parsing failed: {}", e))?;
+        self.convert_statement(&self.only_statement(sql)?)
+    }
 
-        if statements.is_empty() {
-            return Err(anyhow!("No SQL statements found"));
-        }
-
+    /// The one statement of `sql`.
+    fn only_statement(&self, sql: &str) -> Result<Statement> {
+        let mut statements = parse_admitted(sql, &self.dialect)?;
         if statements.len() > 1 {
             return Err(anyhow!(
                 "Multiple statements not supported, found {}",
                 statements.len()
             ));
         }
-
-        // Convert the first statement to internal AST
-        let statement = &statements[0];
-        self.convert_statement(statement)
+        statements
+            .pop()
+            .ok_or_else(|| anyhow!("No SQL statements found"))
     }
 
     fn convert_statement(&self, statement: &Statement) -> Result<Query> {
@@ -641,6 +1029,13 @@ impl SqlFrontendParser {
 
             SqlExpr::Function(func) => {
                 let name = func.name.to_string();
+                // `Expr::AggCall` has no place for a FILTER clause; refuse it
+                // rather than aggregate over every row.
+                if func.filter.is_some() {
+                    return Err(anyhow!(
+                        "aggregate FILTER clause is not supported here: {name}"
+                    ));
+                }
                 // In sqlparser 0.59, args is FunctionArguments enum
                 let arg_list = match &func.args {
                     sqlparser::ast::FunctionArguments::List(func_arg_list) => &func_arg_list.args,
@@ -1160,22 +1555,14 @@ impl SqlFrontendParser {
 
     /// Parse SQL text and return a DML statement if it's INSERT/UPDATE/DELETE
     pub fn parse_dml(&self, sql: &str) -> Result<Option<DmlStatement>> {
-        let statements = Parser::parse_sql(&self.dialect, sql)
-            .map_err(|e| anyhow!("SQL parsing failed: {}", e))?;
-
-        if statements.is_empty() {
-            return Err(anyhow!("No SQL statements found"));
+        let mut statement = self.only_statement(sql)?;
+        // The query of an INSERT … SELECT is another engine's to read.
+        let copies = matches!(&statement, Statement::Insert(insert)
+            if insert.source.as_ref().is_some_and(|source| !matches!(*source.body, SetExpr::Values(_))));
+        if !copies {
+            normalize_constants(&mut statement)?;
         }
-
-        if statements.len() > 1 {
-            return Err(anyhow!(
-                "Multiple statements not supported, found {}",
-                statements.len()
-            ));
-        }
-
-        let statement = &statements[0];
-        self.try_convert_dml(statement)
+        self.try_convert_dml(&statement)
     }
 
     /// Parse a `SELECT` statement and return its `WHERE` clause as the same
@@ -1185,12 +1572,11 @@ impl SqlFrontendParser {
     ///
     /// Returns `Ok(None)` when the statement is a well-formed SELECT with no
     /// `WHERE`. Returns `Err` when the text is not a single SELECT, fails to
-    /// parse, or its `WHERE` contains an expression the DML converter rejects;
-    /// the caller treats `Err` as "fall back to the legacy string-predicate
-    /// path" (over-inclusive full scan), NOT as a query error.
+    /// parse, or its `WHERE` contains an expression the DML converter rejects.
+    /// Fold unquoted predicate columns using the same rules as the PgWire
+    /// projection parser. Quoted column spelling is preserved.
     pub fn parse_select_where_clause(&self, sql: &str) -> Result<Option<WhereClause>> {
-        let statements = Parser::parse_sql(&self.dialect, sql)
-            .map_err(|e| anyhow!("SQL parsing failed: {}", e))?;
+        let statements = parse_admitted(sql, &self.dialect)?;
         let [statement] = statements.as_slice() else {
             return Err(anyhow!(
                 "expected exactly one statement, found {}",
@@ -1203,21 +1589,54 @@ impl SqlFrontendParser {
         let SetExpr::Select(select) = &*query.body else {
             return Err(anyhow!("query body is not a simple SELECT"));
         };
-        match &select.selection {
-            None => Ok(None),
-            Some(expr) => Ok(Some(self.convert_where_clause_dml(expr)?)),
-        }
+        let Some(predicate) = select.selection.clone() else {
+            return Ok(None);
+        };
+        self.select_where_clause(predicate, select.from.first().map(|from| &from.relation))
+            .map(Some)
+    }
+
+    /// The WHERE of a parsed single-table SELECT over `relation`.
+    pub fn select_where_clause(
+        &self,
+        mut predicate: SqlExpr,
+        relation: Option<&TableFactor>,
+    ) -> Result<WhereClause> {
+        normalize_constants(&mut predicate)?;
+        let _ = sqlparser::ast::visit_expressions_mut(&mut predicate, |expr| {
+            let column = match expr {
+                SqlExpr::Identifier(column) => Some(column),
+                SqlExpr::CompoundIdentifier(parts) => parts.last_mut(),
+                _ => None,
+            };
+            if let Some(column) = column
+                && column.quote_style.is_none()
+            {
+                column.value.make_ascii_lowercase();
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        self.convert_where_clause_dml(&predicate, relation)
     }
 
     /// Try to convert a statement to DML, returning None for SELECT queries
     fn try_convert_dml(&self, statement: &Statement) -> Result<Option<DmlStatement>> {
         match statement {
             Statement::Insert(insert) => Ok(Some(self.convert_insert(insert)?)),
-            Statement::Update(update) => Ok(Some(self.convert_update(
-                &update.table,
-                &update.assignments,
-                &update.selection,
-            )?)),
+            Statement::Update(update) => {
+                Self::refuse_unread_clauses(
+                    "UPDATE",
+                    update.from.is_some().then_some("FROM"),
+                    &update.order_by,
+                    update.limit.as_ref(),
+                    std::slice::from_ref(&update.table),
+                )?;
+                Ok(Some(self.convert_update(
+                    &update.table,
+                    &update.assignments,
+                    &update.selection,
+                )?))
+            }
             Statement::Delete(delete) => Ok(Some(self.convert_delete(delete)?)),
             Statement::Query(_) => Ok(None), // SELECT query, not DML
             _ => Err(anyhow!("Unsupported statement type for DML")),
@@ -1413,6 +1832,7 @@ impl SqlFrontendParser {
         target_qualifier: String,
     ) -> Result<OnConflictClause> {
         let assignments_of = |assignments: &[sqlparser::ast::Assignment]| {
+            assigns_each_column_once(assignments)?;
             assignments
                 .iter()
                 .map(|assignment| {
@@ -1508,8 +1928,26 @@ impl SqlFrontendParser {
     }
 
     /// Convert expression to SQL value literal (for DML)
-    fn convert_expr_to_dml_literal(&self, expr: &SqlExpr) -> Result<SqlValueLiteral> {
+    pub(crate) fn convert_expr_to_dml_literal(&self, expr: &SqlExpr) -> Result<SqlValueLiteral> {
         match expr {
+            SqlExpr::Nested(inner) => self.convert_expr_to_dml_literal(inner),
+            SqlExpr::BinaryOp { left, op, right } => {
+                // Check each operator at its SQL width before conversion to
+                // the widthless Integer literal used for assignment.
+                match self.fold_constant(expr)? {
+                    FoldedConstant::Value(result) => {
+                        return Ok(SqlValueLiteral::Integer(result.value));
+                    }
+                    FoldedConstant::Float(result) => return Ok(result),
+                    FoldedConstant::Decimal(result) => {
+                        return Ok(SqlValueLiteral::NumericText(result.to_string()));
+                    }
+                    _ => {}
+                }
+                let left = self.convert_expr_to_dml_literal(left)?;
+                let right = self.convert_expr_to_dml_literal(right)?;
+                Self::fold_dml_arithmetic(op.clone(), left, right)
+            }
             SqlExpr::Value(value_with_span) => {
                 // In sqlparser 0.59, Value is wrapped in ValueWithSpan
                 self.convert_value_to_dml_literal(&value_with_span.value)
@@ -1522,30 +1960,93 @@ impl SqlFrontendParser {
                     .collect();
                 Ok(SqlValueLiteral::Array(elements?))
             }
-            SqlExpr::UnaryOp {
+            signed @ SqlExpr::UnaryOp {
                 op: UnaryOperator::Minus,
                 expr,
             } => {
-                // Handle negative numbers
+                // Unary negation must be checked before assignment widens it.
+                match self.fold_constant(signed)? {
+                    FoldedConstant::Value(result) => {
+                        return Ok(SqlValueLiteral::Integer(result.value));
+                    }
+                    FoldedConstant::Decimal(result) => {
+                        return Ok(SqlValueLiteral::NumericText(result.to_string()));
+                    }
+                    _ => {}
+                }
+                // Handle negative numbers. The exact token is negated as
+                // text: its magnitude can exceed i64, and an f64 round trip
+                // wrapped -9223372036854775809 into i64::MIN.
                 match self.convert_expr_to_dml_literal(expr)? {
-                    SqlValueLiteral::Integer(i) => Ok(SqlValueLiteral::Integer(-i)),
+                    SqlValueLiteral::Integer(i) => Ok(SqlValueLiteral::Integer(
+                        i.checked_neg()
+                            .ok_or_else(|| anyhow!("integer out of range"))?,
+                    )),
                     SqlValueLiteral::Float(f) => Ok(SqlValueLiteral::Float(-f)),
+                    SqlValueLiteral::Float32(f) => Ok(SqlValueLiteral::Float32(-f)),
+                    SqlValueLiteral::NumericText(text) => Ok(SqlValueLiteral::NumericText(
+                        Self::negate_numeric_text(&text),
+                    )),
                     _ => Err(anyhow!("Unary minus only supported for numbers")),
                 }
             }
+            // PostgreSQL folds `+7` to `7`.
+            SqlExpr::UnaryOp {
+                op: UnaryOperator::Plus,
+                expr,
+            } => self.convert_expr_to_dml_literal(expr),
             SqlExpr::Function(func) => {
                 let name = func.name.to_string();
                 // Extract function args based on sqlparser 0.59 API
                 let args = self.extract_function_args_dml(&func.args)?;
                 Ok(SqlValueLiteral::Function { name, args })
             }
-            SqlExpr::Cast { expr, .. } => self.convert_expr_to_dml_literal(expr),
-            SqlExpr::TypedString(typed) => {
-                // Typed string literals: DATE '1995-02-15', TIMESTAMP '...',
-                // TIME '...'. Carry the inner string; the target column's declared
-                // type drives coercion, and ISO-8601 values sort chronologically as
-                // strings. (TPC-H is dense with DATE literals in INSERT ... VALUES.)
-                self.convert_value_to_dml_literal(&typed.value.value)
+            SqlExpr::Cast {
+                expr, data_type, ..
+            } => {
+                let inner = self.convert_expr_to_dml_literal(expr)?;
+                // `2.5::float8` is a double in PostgreSQL: assigned to an
+                // integer column it rounds half to even, unlike the bare
+                // NUMERIC literal, so it must not masquerade as one.
+                if let Some(width) = FloatWidth::of(data_type) {
+                    return Ok(Self::float_cast(width, &inner)?.unwrap_or(inner));
+                }
+                // A character cast is text, not its operand's numeric
+                // kind: assigned to an integer column it is refused rather
+                // than rounded (`CAST(3.5 AS text)` stored 4).
+                if is_character_type(data_type) {
+                    return Self::literal_as_text(data_type, &inner);
+                }
+                // A boolean cast reads its operand with boolean's input
+                // function: `'true'`/`'1'`/`'off'` are values, `'2.5'` 22P02.
+                if matches!(data_type, DataType::Boolean | DataType::Bool) {
+                    return Self::boolean_literal(&inner);
+                }
+                // An integer cast is an integer value — how Bind writes an
+                // int2/int8-typed parameter — read by the type's input
+                // function, so a TEXT column receives the integer's text.
+                match ExactPredicateCast::from_type(data_type) {
+                    Some(
+                        target @ (ExactPredicateCast::SmallInt
+                        | ExactPredicateCast::Integer
+                        | ExactPredicateCast::BigInt),
+                    ) => Self::integer_literal(target, &inner),
+                    Some(ExactPredicateCast::Numeric) => match numeric_literal(&inner) {
+                        Some(number) => Ok(SqlValueLiteral::NumericText(number)),
+                        None => match inner {
+                            SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) => {
+                                Err(invalid_numeric_text(&text))
+                            }
+                            SqlValueLiteral::Boolean(_) => Err(RelationalConstraintViolation::new(
+                                RelationalConstraintKind::CannotCoerce,
+                                "cannot cast type boolean to numeric",
+                            )
+                            .into()),
+                            other => Ok(other),
+                        },
+                    },
+                    _ => Self::typed_literal(data_type, inner),
+                }
             }
             SqlExpr::Identifier(ident) => {
                 // Could be DEFAULT or a column reference
@@ -1564,6 +2065,230 @@ impl SqlFrontendParser {
             )),
             _ => Err(anyhow!("Unsupported expression in VALUES: {:?}", expr)),
         }
+    }
+
+    /// A text a DATE, TIME(p), TIMESTAMP, TIMESTAMPTZ or UUID literal or cast states the
+    /// type of, as that type reads and writes it: the zone of `TIMESTAMPTZ '… +05'`
+    /// counts whatever column takes the value, that of `TIMESTAMP '… +05'`
+    /// never does. Any other type leaves the literal as it is.
+    fn typed_literal(
+        data_type: &sqlparser::ast::DataType,
+        inner: SqlValueLiteral,
+    ) -> Result<SqlValueLiteral> {
+        use proximadb_data_model::{ProximaType, TimeUnit};
+        use sqlparser::ast::{DataType, TimezoneInfo};
+
+        let (data_type, precision) = match data_type {
+            DataType::Date => (ProximaType::Date, None),
+            DataType::Timestamp(precision, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
+                (ProximaType::TimestampTz(TimeUnit::Microsecond), *precision)
+            }
+            DataType::Timestamp(precision, _) | DataType::Datetime(precision) => {
+                (ProximaType::Timestamp(TimeUnit::Microsecond), *precision)
+            }
+            DataType::Time(
+                precision @ Some(_),
+                TimezoneInfo::None | TimezoneInfo::WithoutTimeZone,
+            ) => (ProximaType::Time(TimeUnit::Microsecond), *precision),
+            DataType::Uuid => (ProximaType::Uuid, None),
+            _ => return Ok(inner),
+        };
+        let (SqlValueLiteral::String(text) | SqlValueLiteral::Text(text)) = &inner else {
+            return Ok(inner);
+        };
+        let canonical =
+            crate::services::dml::input_text::canonical_text_at(&data_type, text, precision)?;
+        Ok(canonical.map_or(inner, SqlValueLiteral::String))
+    }
+
+    /// Fold constant `left op right` over DML literals, as PostgreSQL types
+    /// the arithmetic: two integers stay integers (division truncates toward
+    /// zero, `%` keeps the dividend's sign, a zero divisor is 22012, an
+    /// overflow 22003); a NUMERIC operand makes the result an exact decimal
+    /// (half away from zero when it later lands in an integer column); a
+    /// float operand makes it a float. A non-numeric operand is refused, as
+    /// before.
+    fn fold_dml_arithmetic(
+        op: BinaryOperator,
+        left: SqlValueLiteral,
+        right: SqlValueLiteral,
+    ) -> Result<SqlValueLiteral> {
+        use sqlparser::ast::BinaryOperator as BO;
+        let division_by_zero = || -> anyhow::Error {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::DivisionByZero,
+                "division by zero",
+            )
+            .into()
+        };
+        let overflow = || -> anyhow::Error {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::NumericValueOutOfRange,
+                "bigint out of range",
+            )
+            .into()
+        };
+        let unsupported = |left: &SqlValueLiteral, right: &SqlValueLiteral| {
+            anyhow!(
+                "Unsupported expression in VALUES: {:?} {:?} {:?}",
+                left,
+                op,
+                right
+            )
+        };
+        // A NUMERIC beside a float is cast to it: out of the float's range is
+        // an error, never a zero or an infinity.
+        let as_f64 = |v: &SqlValueLiteral| -> Result<Option<f64>> {
+            Ok(match v {
+                SqlValueLiteral::Integer(i) => Some(*i as f64),
+                SqlValueLiteral::Float(f) => Some(*f),
+                SqlValueLiteral::Float32(f) => Some(f64::from(*f)),
+                SqlValueLiteral::NumericText(text) => {
+                    match Self::float_literal(FloatWidth::Double, text)? {
+                        SqlValueLiteral::Float(value) => Some(value),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+        };
+        if matches!(
+            op,
+            BO::Plus | BO::Minus | BO::Multiply | BO::Divide | BO::Modulo
+        ) && (matches!(left, SqlValueLiteral::Null) || matches!(right, SqlValueLiteral::Null))
+        {
+            let number = |v: &SqlValueLiteral| {
+                matches!(
+                    v,
+                    SqlValueLiteral::Null
+                        | SqlValueLiteral::Integer(_)
+                        | SqlValueLiteral::Float(_)
+                        | SqlValueLiteral::Float32(_)
+                        | SqlValueLiteral::NumericText(_)
+                )
+            };
+            if number(&left) && number(&right) {
+                return Ok(SqlValueLiteral::Null);
+            }
+            return Err(unsupported(&left, &right));
+        }
+        // Integer / integer: exact integer arithmetic.
+        if let (SqlValueLiteral::Integer(l), SqlValueLiteral::Integer(r)) = (&left, &right) {
+            let (l, r) = (i128::from(*l), i128::from(*r));
+            // Only the arithmetic operators fold; a comparison (`VALUES (1 = 1)`)
+            // is not an overflow and stays for the frontend, as before.
+            let value = match op {
+                BO::Plus => l.checked_add(r),
+                BO::Minus => l.checked_sub(r),
+                BO::Multiply => l.checked_mul(r),
+                BO::Divide | BO::Modulo => {
+                    if r == 0 {
+                        return Err(division_by_zero());
+                    }
+                    if matches!(op, BO::Divide) {
+                        l.checked_div(r)
+                    } else {
+                        // `x % -1` is 0 for every x: `checked_rem` reports
+                        // `MIN % -1` as an overflow, the remainder is exactly 0.
+                        l.checked_rem(r).or(Some(0))
+                    }
+                }
+                _ => return Err(unsupported(&left, &right)),
+            }
+            .ok_or_else(overflow)?;
+            let value = i64::try_from(value).map_err(|_| overflow())?;
+            return Ok(SqlValueLiteral::Integer(value));
+        }
+        // A float operand: float arithmetic (half to even on a later int cast).
+        if matches!(
+            left,
+            SqlValueLiteral::Float(_) | SqlValueLiteral::Float32(_)
+        ) || matches!(
+            right,
+            SqlValueLiteral::Float(_) | SqlValueLiteral::Float32(_)
+        ) {
+            let (Some(l), Some(r)) = (as_f64(&left)?, as_f64(&right)?) else {
+                return Err(unsupported(&left, &right));
+            };
+            let value = match op {
+                BO::Plus => l + r,
+                BO::Minus => l - r,
+                BO::Multiply => l * r,
+                BO::Divide | BO::Modulo => {
+                    // A NaN divided by zero is a NaN.
+                    if r == 0.0 && !l.is_nan() {
+                        return Err(division_by_zero());
+                    }
+                    if matches!(op, BO::Divide) {
+                        l / r
+                    } else {
+                        l % r
+                    }
+                }
+                _ => return Err(unsupported(&left, &right)),
+            };
+            // An explicitly supplied infinity is legal. Finite inputs may
+            // neither overflow to infinity nor underflow a nonzero product
+            // or quotient to zero.
+            let real = matches!(
+                (&left, &right),
+                (SqlValueLiteral::Float32(_), SqlValueLiteral::Float32(_))
+            );
+            let value = if real { f64::from(value as f32) } else { value };
+            if l.is_finite() && r.is_finite() {
+                let underflow =
+                    matches!(op, BO::Multiply | BO::Divide) && l != 0.0 && r != 0.0 && value == 0.0;
+                if value.is_infinite() || underflow {
+                    let reason = if underflow { "underflow" } else { "overflow" };
+                    return Err(RelationalConstraintViolation::new(
+                        RelationalConstraintKind::NumericValueOutOfRange,
+                        format!("value out of range: {reason}"),
+                    )
+                    .into());
+                }
+            }
+            return Ok(if real {
+                SqlValueLiteral::Float32(value as f32)
+            } else {
+                SqlValueLiteral::Float(value)
+            });
+        }
+        // NUMERIC arithmetic: an exact decimal result.
+        let numeric = |v: &SqlValueLiteral| {
+            matches!(
+                v,
+                SqlValueLiteral::Integer(_) | SqlValueLiteral::NumericText(_)
+            )
+        };
+        if numeric(&left) && numeric(&right) {
+            let read = |literal: &SqlValueLiteral| match literal {
+                SqlValueLiteral::Integer(value) => Some(PgNumeric::from(*value)),
+                SqlValueLiteral::NumericText(text) => PgNumeric::parse(text),
+                _ => None,
+            };
+            let (Some(l), Some(r)) = (read(&left), read(&right)) else {
+                return Err(unsupported(&left, &right));
+            };
+            let value = match op {
+                BO::Plus => l.add(r),
+                BO::Minus => l.sub(r),
+                BO::Multiply => l.mul(r),
+                BO::Divide | BO::Modulo => {
+                    if r.is_zero() {
+                        return Err(division_by_zero());
+                    }
+                    if matches!(op, BO::Divide) {
+                        l.div(r)
+                    } else {
+                        l.rem(r)
+                    }
+                }
+                _ => None,
+            }
+            .ok_or_else(|| unsupported(&left, &right))?;
+            return Ok(SqlValueLiteral::NumericText(value.to_string()));
+        }
+        Err(unsupported(&left, &right))
     }
 
     /// Extract function arguments for DML
@@ -1591,19 +2316,346 @@ impl SqlFrontendParser {
         }
     }
 
+    /// The numeric text of an integer-or-numeric literal, for an explicit float
+    /// cast: `None` when the literal is not a number (`CAST('abc' AS float8)`
+    /// stays whatever it was and fails where it lands).
+    fn numeric_literal_text(literal: &SqlValueLiteral) -> Option<String> {
+        match literal {
+            SqlValueLiteral::Integer(value) => Some(value.to_string()),
+            SqlValueLiteral::Float(value) => Some(value.to_string()),
+            SqlValueLiteral::Float32(value) => Some(value.to_string()),
+            SqlValueLiteral::NumericText(text)
+            | SqlValueLiteral::String(text)
+            | SqlValueLiteral::Text(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    /// A cast to an integer type, as PostgreSQL reads it: text is read by
+    /// the type's input function (white space skipped, a sign, decimal or
+    /// `0x`/`0o`/`0b` digits an `_` may separate: `' 7 '`, `'+7'`, `'1_000'`
+    /// and `'0x1F'` are 7, 7, 1000 and 31, `'x'` 22P02, a value past the type
+    /// 22003 with the value quoted); a NUMERIC token rounds half away from zero
+    /// (`CAST(2.5 AS int)` is 3); a float rounds half to even
+    /// (`CAST(2.5::float8 AS int)` is 2). The result is an integer literal,
+    /// so a TEXT column stores the integer output function's text — never the
+    /// operand's own (`007`, `7.0`).
+    fn integer_literal(
+        target: ExactPredicateCast,
+        inner: &SqlValueLiteral,
+    ) -> Result<SqlValueLiteral> {
+        let (type_name, min, max): (&str, i64, i64) = match target {
+            ExactPredicateCast::SmallInt => ("smallint", i64::from(i16::MIN), i64::from(i16::MAX)),
+            ExactPredicateCast::Integer => ("integer", i64::from(i32::MIN), i64::from(i32::MAX)),
+            _ => ("bigint", i64::MIN, i64::MAX),
+        };
+        let out_of_range = |text: Option<&str>| -> anyhow::Error {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::NumericValueOutOfRange,
+                match text {
+                    Some(text) => format!("value \"{text}\" is out of range for type {type_name}"),
+                    None => format!("{type_name} out of range"),
+                },
+            )
+            .into()
+        };
+        let invalid = |text: &str| -> anyhow::Error {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::InvalidTextRepresentation,
+                format!("invalid input syntax for type {type_name}: \"{text}\""),
+            )
+            .into()
+        };
+        // The rounded magnitude, checked against the type's range.
+        let checked = |magnitude: i128, negative: bool| -> Result<i64> {
+            let signed = if negative { -magnitude } else { magnitude };
+            let value = i64::try_from(signed).map_err(|_| out_of_range(None))?;
+            if (min..=max).contains(&value) {
+                Ok(value)
+            } else {
+                Err(out_of_range(None))
+            }
+        };
+        // A float: half to even, a non-finite value out of range. The
+        // rounded value is already signed, so its magnitude carries the
+        // sign: passing the signed value as a magnitude negated it twice
+        // (`-2.5::float8::int` stored 2 instead of -2).
+        let from_float = |value: f64| -> Result<i64> {
+            let rounded = value.round_ties_even();
+            if !rounded.is_finite() {
+                return Err(out_of_range(None));
+            }
+            checked(rounded.abs() as i128, rounded < 0.0)
+        };
+        let value = match inner {
+            SqlValueLiteral::Integer(value) => checked(i128::from(*value), false)?,
+            SqlValueLiteral::Float(value) => from_float(*value)?,
+            SqlValueLiteral::Float32(value) => from_float(f64::from(*value))?,
+            // A NUMERIC token: exact, rounded half away from zero.
+            SqlValueLiteral::NumericText(text) => {
+                match crate::services::dml::DmlService::exact_decimal_parts(text.trim()) {
+                    Some((magnitude, negative)) => checked(magnitude, negative)?,
+                    None => return Err(invalid(text)),
+                }
+            }
+            // Text: the input function's reading (`pg_integer_input`: white
+            // space skipped, a sign, decimal or `0x`/`0o`/`0b` digits an `_`
+            // may separate).
+            SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) => {
+                use crate::services::dml::{IntegerInput, pg_integer_input};
+                match pg_integer_input(text) {
+                    IntegerInput::Value(value) if (min..=max).contains(&value) => value,
+                    IntegerInput::Value(_) | IntegerInput::OutOfRange => {
+                        return Err(out_of_range(Some(text)));
+                    }
+                    IntegerInput::Invalid => return Err(invalid(text)),
+                }
+            }
+            other => return Ok(other.clone()),
+        };
+        Ok(SqlValueLiteral::Integer(value))
+    }
+
+    /// A cast to a character type: the operand's text as its type's output
+    /// function writes it (integer decimal, NUMERIC scale without an
+    /// exponent, float shortest round-trip, boolean `true`/`false`), so the
+    /// value stays text (`CAST(3.5 AS text)` into an integer column is
+    /// refused instead of rounded to 4). A text its length cuts is `Text`,
+    /// which only a text column stores: `CHAR(2) '2026-01-15'` is no 20. A
+    /// further cast to a character type leaves it one.
+    fn literal_as_text(
+        data_type: &sqlparser::ast::DataType,
+        literal: &SqlValueLiteral,
+    ) -> Result<SqlValueLiteral> {
+        let text = match literal {
+            SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) => text.clone(),
+            SqlValueLiteral::Typed {
+                data_type:
+                    proximadb_data_model::ProximaType::Date
+                    | proximadb_data_model::ProximaType::Timestamp(_)
+                    | proximadb_data_model::ProximaType::Uuid,
+                text,
+            } => text.clone(),
+            // A zone prints as the session has it, and a time is not read yet.
+            SqlValueLiteral::Typed { .. } => {
+                return Err(unsupported_in_where("unsupported cast in WHERE predicate"));
+            }
+            SqlValueLiteral::Integer(value) => value.to_string(),
+            SqlValueLiteral::NumericText(text) => {
+                crate::services::dml::DmlService::numeric_output_text(text)
+                    .unwrap_or_else(|| text.clone())
+            }
+            SqlValueLiteral::Float(value) => crate::core::float_text::float8_text(*value),
+            SqlValueLiteral::Float32(value) => crate::core::float_text::float4_text(*value),
+            SqlValueLiteral::Boolean(value) => value.to_string(),
+            SqlValueLiteral::Null => return Ok(SqlValueLiteral::Null),
+            other => return Ok(other.clone()),
+        };
+        cast_text(data_type, &text)
+            .map(|cast| {
+                let cut = cast.trim_end_matches(' ') != text.trim_end_matches(' ');
+                if !cut && !matches!(literal, SqlValueLiteral::Text(_)) {
+                    SqlValueLiteral::String(cast)
+                } else {
+                    SqlValueLiteral::Text(cast)
+                }
+            })
+            .ok_or_else(|| {
+                RelationalConstraintViolation::new(
+                    RelationalConstraintKind::FeatureNotSupported,
+                    format!("a cast to {data_type} is not supported"),
+                )
+                .into()
+            })
+    }
+
+    /// A cast to boolean, read as PostgreSQL's boolean input function reads
+    /// text (`t`/`true`/`y`/`yes`/`on`/`1` true, `f`/`false`/`n`/`no`/`off`/
+    /// `0` false, surrounding white space skipped, anything else 22P02) and
+    /// from an integer (`0` false, anything else true). Other operands are
+    /// not constant text and stay as they were.
+    fn boolean_literal(inner: &SqlValueLiteral) -> Result<SqlValueLiteral> {
+        let parse = |text: &str| -> Result<bool> {
+            crate::services::dml::pg_boolean_input(text).ok_or_else(|| {
+                RelationalConstraintViolation::new(
+                    RelationalConstraintKind::InvalidTextRepresentation,
+                    format!("invalid input syntax for type boolean: \"{text}\""),
+                )
+                .into()
+            })
+        };
+        Ok(match inner {
+            SqlValueLiteral::Boolean(value) => SqlValueLiteral::Boolean(*value),
+            SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) => {
+                SqlValueLiteral::Boolean(parse(text)?)
+            }
+            SqlValueLiteral::Integer(value) => SqlValueLiteral::Boolean(*value != 0),
+            SqlValueLiteral::Null => SqlValueLiteral::Null,
+            other => other.clone(),
+        })
+    }
+
+    /// A number, or a text, cast to a float type: the value that type has. A
+    /// float changes width by value (`1.1::real::float8` is
+    /// 1.100000023841858); anything else is read from its text. `None` for a
+    /// literal that is neither.
+    fn float_cast(width: FloatWidth, literal: &SqlValueLiteral) -> Result<Option<SqlValueLiteral>> {
+        match (width, literal) {
+            (FloatWidth::Double, SqlValueLiteral::Float32(value)) => {
+                Ok(Some(SqlValueLiteral::Float(f64::from(*value))))
+            }
+            (FloatWidth::Double, SqlValueLiteral::Float(_))
+            | (FloatWidth::Real, SqlValueLiteral::Float32(_)) => Ok(Some(literal.clone())),
+            (FloatWidth::Real, SqlValueLiteral::Float(value)) => {
+                let real = *value as f32;
+                let lost = if value.is_finite() && real.is_infinite() {
+                    "overflow"
+                } else if *value != 0.0 && real == 0.0 {
+                    "underflow"
+                } else {
+                    return Ok(Some(SqlValueLiteral::Float32(real)));
+                };
+                Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::NumericValueOutOfRange,
+                    format!("value out of range: {lost}"),
+                )
+                .into())
+            }
+            // A NUMERIC has no negative zero: `-0.0 + 0.0` is `0.0`.
+            (_, SqlValueLiteral::NumericText(text)) => {
+                Ok(Some(match Self::float_literal(width, text)? {
+                    SqlValueLiteral::Float(value) => SqlValueLiteral::Float(value + 0.0),
+                    SqlValueLiteral::Float32(value) => SqlValueLiteral::Float32(value + 0.0),
+                    other => other,
+                }))
+            }
+            _ => Self::numeric_literal_text(literal)
+                .map(|text| Self::float_literal(width, &text))
+                .transpose(),
+        }
+    }
+
+    /// A text stated to be a date, time, UUID or boolean, as its type prints it. A
+    /// UUID that is none is 22P02; a time is read where it is compared.
+    fn typed_text(
+        data_type: proximadb_data_model::ProximaType,
+        text: &str,
+    ) -> Result<SqlValueLiteral> {
+        use crate::services::dml::input_text;
+
+        if matches!(data_type, proximadb_data_model::ProximaType::Boolean) {
+            return crate::services::dml::pg_boolean_input(text)
+                .map(SqlValueLiteral::Boolean)
+                .ok_or_else(|| {
+                    RelationalConstraintViolation::new(
+                        RelationalConstraintKind::InvalidTextRepresentation,
+                        format!("invalid input syntax for type boolean: \"{text}\""),
+                    )
+                    .into()
+                });
+        }
+        let text =
+            input_text::canonical_text(&data_type, text)?.unwrap_or_else(|| text.to_string());
+        Ok(SqlValueLiteral::Typed { data_type, text })
+    }
+
+    /// A cast to a float type, read as that type's input function reads its
+    /// text (float4in / float8in): the value becomes a float of that width
+    /// (`2.50` is `2.5`, `1e3` is `1000`), text that is not a number is 22P02,
+    /// and a text that overflows or underflows the width is 22003 with the
+    /// token quoted — never an infinity or a zero stored. The spellings
+    /// `inf`/`infinity`/`nan` are the input function's own and pass as the
+    /// non-finite values they name.
+    fn float_literal(width: FloatWidth, text: &str) -> Result<SqlValueLiteral> {
+        let token = crate::services::dml::pg_trim_space(text);
+        let invalid_input = |type_name: &str| -> anyhow::Error {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::InvalidTextRepresentation,
+                format!("invalid input syntax for type {type_name}: \"{text}\""),
+            )
+            .into()
+        };
+        let (type_name, value, infinite, zero, literal): (&str, f64, bool, bool, SqlValueLiteral) =
+            match width {
+                FloatWidth::Real => {
+                    let real: f32 = token.parse().map_err(|_| invalid_input("real"))?;
+                    (
+                        "real",
+                        f64::from(real),
+                        real.is_infinite(),
+                        real == 0.0,
+                        SqlValueLiteral::Float32(real),
+                    )
+                }
+                FloatWidth::Double => {
+                    let value: f64 = token
+                        .parse()
+                        .map_err(|_| invalid_input("double precision"))?;
+                    (
+                        "double precision",
+                        value,
+                        value.is_infinite(),
+                        value == 0.0,
+                        SqlValueLiteral::Float(value),
+                    )
+                }
+            };
+        // A non-finite spelling (`inf`, `-Infinity`, `NaN`) is a value; any
+        // other text that became infinite, or whose non-zero mantissa became
+        // zero, is out of range.
+        let non_finite_spelling = value.is_nan() || crate::services::dml::names_infinity(text);
+        if (infinite && !non_finite_spelling) || (zero && !Self::mantissa_is_zero(text)) {
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::NumericValueOutOfRange,
+                format!("\"{text}\" is out of range for type {type_name}"),
+            )
+            .into());
+        }
+        Ok(literal)
+    }
+
+    /// Whether a numeric token's mantissa is all zeros (`0e200`): zero
+    /// whatever its exponent, never an underflow.
+    fn mantissa_is_zero(text: &str) -> bool {
+        text.split(['e', 'E'])
+            .next()
+            .unwrap_or(text)
+            .bytes()
+            .all(|byte| !byte.is_ascii_digit() || byte == b'0')
+    }
+
+    /// The negated numeric text: `-9223372036854775809` must stay exact.
+    fn negate_numeric_text(text: &str) -> String {
+        let trimmed = text.trim();
+        // It has no sign: `-('NaN'::numeric)` is NaN.
+        if trimmed.eq_ignore_ascii_case("nan") {
+            return "NaN".to_string();
+        }
+        match trimmed.strip_prefix('-') {
+            Some(magnitude) => magnitude.to_string(),
+            None => format!("-{}", trimmed.strip_prefix('+').unwrap_or(trimmed)),
+        }
+    }
+
     /// Convert sqlparser Value to SqlValueLiteral (for DML)
     fn convert_value_to_dml_literal(&self, value: &Value) -> Result<SqlValueLiteral> {
         match value {
             Value::Null => Ok(SqlValueLiteral::Null),
             Value::Boolean(b) => Ok(SqlValueLiteral::Boolean(*b)),
             Value::Number(n, _) => {
-                // Try to parse as integer first, then float
+                // An integer token stays exact; anything wider keeps its
+                // exact text (a NUMERIC literal): -9223372036854775809 and
+                // 4611686018427387904.5 must reach the write path without
+                // the rounding an f64 parse applies.
                 if let Ok(i) = n.parse::<i64>() {
                     Ok(SqlValueLiteral::Integer(i))
-                } else if let Ok(f) = n.parse::<f64>() {
-                    Ok(SqlValueLiteral::Float(f))
                 } else {
-                    Err(anyhow!("Invalid number: {}", n))
+                    // The literal's form is read first, as PostgreSQL's numeric
+                    // input reads it (`0e10000000000` is beyond the format).
+                    if crate::services::dml::DmlService::numeric_literal_overflows(n) {
+                        return Err(crate::services::dml::DmlService::numeric_format_overflow());
+                    }
+                    Ok(SqlValueLiteral::NumericText(n.clone()))
                 }
             }
             Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => {
@@ -1642,6 +2694,7 @@ impl SqlFrontendParser {
         };
 
         // Convert assignments
+        assigns_each_column_once(assignments)?;
         let mut update_assignments = Vec::new();
         for assignment in assignments {
             let column = self.assignment_target_to_string(&assignment.target)?;
@@ -1651,7 +2704,7 @@ impl SqlFrontendParser {
 
         // Convert WHERE clause
         let where_clause = if let Some(selection) = selection {
-            Some(self.convert_where_clause_dml(selection)?)
+            Some(self.convert_where_clause_dml(selection, Some(&table.relation))?)
         } else {
             None
         };
@@ -1690,9 +2743,44 @@ impl SqlFrontendParser {
         }
     }
 
+    /// Refuses what a one-table UPDATE or DELETE does not read: ignored, each
+    /// of these writes rows the statement leaves alone (`DELETE … LIMIT 1`
+    /// deleted every match). PostgreSQL has no ORDER BY, LIMIT or join here.
+    fn refuse_unread_clauses(
+        statement: &str,
+        other_tables: Option<&str>,
+        order_by: &[sqlparser::ast::OrderByExpr],
+        limit: Option<&SqlExpr>,
+        tables: &[sqlparser::ast::TableWithJoins],
+    ) -> Result<()> {
+        if let Some(clause) = other_tables {
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::FeatureNotSupported,
+                format!("{statement} … {clause} is not supported"),
+            )
+            .into());
+        }
+        let clause = match (order_by, limit, tables) {
+            ([], None, [table]) if table.joins.is_empty() => return Ok(()),
+            ([_, ..], ..) => "ORDER BY",
+            (_, Some(_), _) => "LIMIT",
+            _ => "second table",
+        };
+        Err(anyhow!("syntax error: {statement} takes no {clause}"))
+    }
+
     /// Convert DELETE statement to DmlStatement
     fn convert_delete(&self, delete: &sqlparser::ast::Delete) -> Result<DmlStatement> {
         use sqlparser::ast::FromTable;
+
+        let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) = &delete.from;
+        Self::refuse_unread_clauses(
+            "DELETE",
+            delete.using.is_some().then_some("USING"),
+            &delete.order_by,
+            delete.limit.as_ref(),
+            tables,
+        )?;
 
         // Get table name from FROM clause
         let table_name = match &delete.from {
@@ -1720,7 +2808,8 @@ impl SqlFrontendParser {
 
         // Convert WHERE clause
         let where_clause = if let Some(selection) = &delete.selection {
-            Some(self.convert_where_clause_dml(selection)?)
+            let relation = tables.first().map(|table| &table.relation);
+            Some(self.convert_where_clause_dml(selection, relation)?)
         } else {
             None
         };
@@ -1732,7 +2821,16 @@ impl SqlFrontendParser {
     }
 
     /// Convert WHERE clause expression to WhereClause (for DML)
-    fn convert_where_clause_dml(&self, expr: &SqlExpr) -> Result<WhereClause> {
+    fn convert_where_clause_dml(
+        &self,
+        expr: &SqlExpr,
+        relation: Option<&TableFactor>,
+    ) -> Result<WhereClause> {
+        // A name of another table is no column of this one: `DELETE FROM t
+        // WHERE other.id = 1` must not read `t.id`.
+        if let Some(TableFactor::Table { name, alias, .. }) = relation {
+            check_qualifiers(expr, name, alias.as_ref())?;
+        }
         let operator = self.determine_logical_operator_dml(expr);
         let conditions = self.flatten_conditions_for_op(expr, operator)?;
         Ok(WhereClause {
@@ -1764,6 +2862,569 @@ impl SqlFrontendParser {
         }
     }
 
+    /// The value of constant integer arithmetic: `+`, `-`, `*`, `/` and `%`
+    /// over integer literals, quoted integer text (an untyped operand, which
+    /// PostgreSQL reads as the other operand's integer type — how a bound
+    /// parameter arrives) and casts to an integer type (a typed parameter,
+    /// `CAST('2147483647' AS BIGINT)`). Each operand keeps its width — a bare
+    /// literal is int4 while it fits, else int8 — and the result must fit the
+    /// widest: `2147483647 + 1` is 22003 `integer out of range` where
+    /// `2147483647::bigint + 1` is 2147483648; a zero divisor is 22012. `None`
+    /// when the expression is anything else.
+    fn fold_constant(&self, expr: &SqlExpr) -> Result<FoldedConstant> {
+        Ok(match expr {
+            SqlExpr::Nested(inner) => return self.fold_constant(inner),
+            SqlExpr::Value(value) => match &value.value {
+                // An integer token is int4 while it fits, else int8; a wider
+                // or fractional token is a NUMERIC (`1.5`, `1e3`, `1e400`).
+                Value::Number(number, _) => FoldedConstant::of_token(number)?,
+                Value::SingleQuotedString(text) => crate::services::dml::pg_trim_space(text)
+                    .parse::<i64>()
+                    .ok()
+                    .map(FoldedConstant::Untyped)
+                    .unwrap_or(FoldedConstant::NotConstant),
+                Value::Null => FoldedConstant::Null(None),
+                _ => FoldedConstant::NotConstant,
+            },
+            SqlExpr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr,
+            } => {
+                // PostgreSQL reads a negated literal as one signed constant:
+                // `-2147483648` is int4 (where `2147483648` alone is int8),
+                // so `0 - -2147483648` overflows int4. A second minus is part
+                // of the constant as well, through parentheses: `-(-2147483648)`
+                // is the token 2147483648, a bigint, not a negated int4. A
+                // negated decimal token is one NUMERIC constant too.
+                if let Some(number) = signed_number_token(expr, true) {
+                    return FoldedConstant::of_token(&number);
+                }
+                // `- '1'` is `- unknown`: with no other operand to take a type
+                // from, no operator is chosen (42725) — unlike `0 - '-5'`,
+                // where the untyped text takes int4.
+                if quoted_text(expr).is_some() {
+                    return Err(unary_minus_unknown());
+                }
+                match self.fold_constant(expr)? {
+                    FoldedConstant::Value(value) => FoldedConstant::Value(value.negated()?),
+                    FoldedConstant::Decimal(value) => value
+                        .negated()
+                        .map_or(FoldedConstant::NotConstant, FoldedConstant::Decimal),
+                    FoldedConstant::Float(SqlValueLiteral::Float(value)) => {
+                        FoldedConstant::Float(SqlValueLiteral::Float(-value))
+                    }
+                    FoldedConstant::Float(SqlValueLiteral::Float32(value)) => {
+                        FoldedConstant::Float(SqlValueLiteral::Float32(-value))
+                    }
+                    // `- text` has no operator (42883).
+                    FoldedConstant::Text => {
+                        return Err(RelationalConstraintViolation::new(
+                            RelationalConstraintKind::UndefinedFunction,
+                            "operator does not exist: - text",
+                        )
+                        .into());
+                    }
+                    FoldedConstant::Null(None) => return Err(unary_minus_unknown()),
+                    other => other,
+                }
+            }
+            SqlExpr::UnaryOp {
+                op: UnaryOperator::Plus,
+                expr,
+            } => match self.fold_constant(expr)? {
+                // `+ unknown` is a double, PostgreSQL's preferred number.
+                FoldedConstant::Null(None) => {
+                    FoldedConstant::Null(Some(proximadb_data_model::ProximaType::Float64))
+                }
+                FoldedConstant::Text => {
+                    return Err(crate::services::dml::undefined_sign(
+                        "+",
+                        &proximadb_data_model::ProximaType::String,
+                    ));
+                }
+                other => match quoted_text(expr) {
+                    Some(text) => {
+                        FoldedConstant::Float(Self::float_literal(FloatWidth::Double, text)?)
+                    }
+                    None => other,
+                },
+            },
+            // A cast fixes its operand's type. The operand is read as a WHERE
+            // reads it: a cast this reader does not evaluate (`numeric(2,1)`,
+            // a date's) leaves nothing to fold, never the value beneath it.
+            SqlExpr::Cast {
+                expr: operand,
+                data_type,
+                ..
+            } => match ExactPredicateCast::from_expr(expr) {
+                Some(ExactPredicateCast::Text) => FoldedConstant::Text,
+                Some(
+                    target @ (ExactPredicateCast::SmallInt
+                    | ExactPredicateCast::Integer
+                    | ExactPredicateCast::BigInt),
+                ) => {
+                    let width = match target {
+                        ExactPredicateCast::SmallInt => IntWidth::Int2,
+                        ExactPredicateCast::Integer => IntWidth::Int4,
+                        _ => IntWidth::Int8,
+                    };
+                    match known_constant(self.convert_predicate_literal(operand))? {
+                        Some(null) if is_null(&null) => {
+                            known_constant(cast_null(&null, target.data_type()))?
+                                .map_or(FoldedConstant::NotConstant, |_| {
+                                    FoldedConstant::Null(Some(target.data_type()))
+                                })
+                        }
+                        // NUMERIC and floating inputs keep their rounding rules.
+                        Some(literal) => match Self::integer_literal(target, &literal)? {
+                            SqlValueLiteral::Integer(value) => {
+                                FoldedConstant::Value(FoldedInt { value, width }.checked()?)
+                            }
+                            _ => FoldedConstant::NotConstant,
+                        },
+                        None => FoldedConstant::NotConstant,
+                    }
+                }
+                Some(target)
+                    if target == ExactPredicateCast::Numeric
+                        || FloatWidth::of(data_type).is_some() =>
+                {
+                    match known_constant(self.convert_predicate_literal(expr))? {
+                        Some(null) if is_null(&null) => {
+                            FoldedConstant::Null(Some(target.data_type()))
+                        }
+                        Some(SqlValueLiteral::NumericText(text)) => PgNumeric::parse(&text)
+                            .map_or(FoldedConstant::NotConstant, FoldedConstant::Decimal),
+                        Some(float @ (SqlValueLiteral::Float(_) | SqlValueLiteral::Float32(_))) => {
+                            FoldedConstant::Float(float)
+                        }
+                        _ => FoldedConstant::NotConstant,
+                    }
+                }
+                _ => FoldedConstant::NotConstant,
+            },
+            SqlExpr::BinaryOp { left, op, right } => {
+                return self
+                    .fold_constant(left)?
+                    .arithmetic(op.clone(), self.fold_constant(right)?);
+            }
+            _ => FoldedConstant::NotConstant,
+        })
+    }
+
+    /// The typed PostgreSQL refusal of constant arithmetic in `expr` — a
+    /// result its width cannot hold (22003 `<type> out of range`), a zero
+    /// divisor (22012), an operator its operand types do not define (42883) —
+    /// as [`Self::fold_constant`] finds it; else whether `expr` is one
+    /// constant, all of it read, which leaves nothing to find in its operands.
+    /// A FROM-less SELECT reads it before the engine evaluates the arithmetic
+    /// by its own rules.
+    pub(crate) fn folds_to_a_constant(
+        &self,
+        expr: &SqlExpr,
+    ) -> std::result::Result<bool, RelationalConstraintViolation> {
+        use proximadb_catalog::relational::find_relational_constraint_violation;
+
+        match self.fold_constant(expr) {
+            Ok(folded) => Ok(!matches!(folded, FoldedConstant::NotConstant)),
+            Err(error) => match find_relational_constraint_violation(&error) {
+                Some(violation) => Err(violation.clone()),
+                None => Ok(false),
+            },
+        }
+    }
+
+    /// Whether PostgreSQL evaluates the right operand of `left AND …` (`or`
+    /// false) or `left OR …` (`or` true): it folds a constant left operand
+    /// first and drops the right one when the left decides. `None` for a left
+    /// operand this fold cannot decide.
+    pub(crate) fn evaluates_right_operand(&self, left: &SqlExpr, or: bool) -> Option<bool> {
+        self.constant_condition(left).map(|truth| truth != Some(or))
+    }
+
+    /// The branches of a CASE PostgreSQL does not evaluate (`false`) once it
+    /// has folded the constant conditions, and those this fold cannot tell of
+    /// (`None`): the result of a WHEN that is false or NULL and everything
+    /// after the first WHEN that is true are not; after a condition this fold
+    /// cannot decide, the rest is not known.
+    pub(crate) fn unevaluated_case_branches<'a>(
+        &self,
+        operand: Option<&SqlExpr>,
+        conditions: &'a [sqlparser::ast::CaseWhen],
+        else_result: Option<&'a SqlExpr>,
+    ) -> Vec<(&'a SqlExpr, Option<bool>)> {
+        let mut branches = Vec::new();
+        let mut reached = Some(true);
+        for when in conditions {
+            if reached != Some(true) {
+                branches.push((&when.condition, reached));
+            }
+            if reached == Some(false) {
+                branches.push((&when.result, reached));
+                continue;
+            }
+            let truth = match operand {
+                Some(operand) => {
+                    self.constant_comparison(operand, &BinaryOperator::Eq, &when.condition)
+                }
+                None => self.constant_condition(&when.condition),
+            };
+            match truth {
+                Some(Some(true)) => {
+                    if reached.is_none() {
+                        branches.push((&when.result, None));
+                    }
+                    reached = Some(false);
+                }
+                Some(_) => branches.push((&when.result, Some(false))),
+                None => {
+                    branches.push((&when.result, None));
+                    reached = None;
+                }
+            }
+        }
+        if reached != Some(true) {
+            branches.extend(else_result.map(|result| (result, reached)));
+        }
+        branches
+    }
+
+    /// Whether a constant expression is NULL; `None` when that is not known
+    /// without evaluating it.
+    pub(crate) fn constant_is_null(&self, expr: &SqlExpr) -> Option<bool> {
+        match expr {
+            SqlExpr::Nested(inner) => self.constant_is_null(inner),
+            SqlExpr::Value(value) => Some(matches!(value.value, Value::Null)),
+            SqlExpr::Cast { expr, .. } => self.constant_is_null(expr),
+            SqlExpr::UnaryOp {
+                op: UnaryOperator::Minus | UnaryOperator::Plus,
+                expr,
+            } => self.constant_is_null(expr),
+            SqlExpr::BinaryOp { left, op, right } if is_arithmetic_operator(op) => {
+                Some(self.constant_is_null(left)? || self.constant_is_null(right)?)
+            }
+            _ => self.constant_condition(expr).map(|truth| truth.is_none()),
+        }
+    }
+
+    /// A constant condition's three-valued answer (`Some(None)` is NULL), or
+    /// `None` when it is not a constant this fold reads.
+    fn constant_condition(&self, expr: &SqlExpr) -> Option<Option<bool>> {
+        match expr {
+            SqlExpr::Nested(inner) => self.constant_condition(inner),
+            SqlExpr::Value(value) => match &value.value {
+                Value::Boolean(value) => Some(Some(*value)),
+                Value::Null => Some(None),
+                _ => None,
+            },
+            SqlExpr::Cast {
+                expr,
+                data_type: sqlparser::ast::DataType::Boolean | sqlparser::ast::DataType::Bool,
+                ..
+            } => match constant_string(expr) {
+                Some(text) => crate::services::dml::pg_boolean_input(text).map(Some),
+                None => self.constant_condition(expr),
+            },
+            SqlExpr::UnaryOp {
+                op: UnaryOperator::Not,
+                expr,
+            } => self
+                .constant_condition(expr)
+                .map(|truth| truth.map(|value| !value)),
+            SqlExpr::IsNull(inner) => self.constant_is_null(inner).map(Some),
+            SqlExpr::IsNotNull(inner) => self.constant_is_null(inner).map(|null| Some(!null)),
+            SqlExpr::BinaryOp {
+                left,
+                op: op @ (BinaryOperator::And | BinaryOperator::Or),
+                right,
+            } => {
+                let decides = Some(matches!(op, BinaryOperator::Or));
+                let left = self.constant_condition(left)?;
+                if left == decides {
+                    return Some(decides);
+                }
+                let right = self.constant_condition(right)?;
+                if right == decides {
+                    return Some(decides);
+                }
+                Some(left.and(right))
+            }
+            SqlExpr::BinaryOp { left, op, right } => self.constant_comparison(left, op, right),
+            _ => None,
+        }
+    }
+
+    /// `left op right` for two constant numbers, or for the equality of two
+    /// constant texts; `None` for any other comparison.
+    fn constant_comparison(
+        &self,
+        left: &SqlExpr,
+        op: &BinaryOperator,
+        right: &SqlExpr,
+    ) -> Option<Option<bool>> {
+        use std::cmp::Ordering;
+        if !matches!(
+            op,
+            BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+        ) {
+            return None;
+        }
+        if self.constant_is_null(left)? || self.constant_is_null(right)? {
+            return Some(None);
+        }
+        let ordering =
+            if let (Some(left), Some(right)) = (constant_string(left), constant_string(right)) {
+                // The order of two texts follows the collation; their equality
+                // does not.
+                if !matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) {
+                    return None;
+                }
+                left.cmp(right)
+            } else {
+                let number = |expr| self.fold_constant(expr).ok()?.exact();
+                number(left)?.compare(number(right)?)?
+            };
+        Some(Some(match op {
+            BinaryOperator::Eq => ordering == Ordering::Equal,
+            BinaryOperator::NotEq => ordering != Ordering::Equal,
+            BinaryOperator::Lt => ordering.is_lt(),
+            BinaryOperator::LtEq => ordering.is_le(),
+            BinaryOperator::Gt => ordering.is_gt(),
+            _ => ordering.is_ge(),
+        }))
+    }
+
+    /// Keep the numeric token until the predicate is resolved to its column
+    /// type. Converting it to a float here can change an integer or decimal comparison.
+    fn convert_predicate_literal(&self, expression: &SqlExpr) -> Result<SqlValueLiteral> {
+        let mut operand = expression;
+        while let SqlExpr::Nested(inner) = operand {
+            operand = inner;
+        }
+        // A signed constant, or arithmetic over constants, is evaluated as
+        // PostgreSQL folds it. A sign the fold leaves is read below; other
+        // arithmetic is refused, never read as text.
+        if matches!(operand, SqlExpr::UnaryOp { .. } | SqlExpr::BinaryOp { .. })
+            && let Some(literal) = self.fold_constant(operand)?.into_literal()
+        {
+            return Ok(literal);
+        }
+        let mut negative = false;
+        let mut sign = None;
+        loop {
+            match operand {
+                SqlExpr::Nested(expr) => operand = expr,
+                SqlExpr::UnaryOp {
+                    op: UnaryOperator::Minus,
+                    expr,
+                } => {
+                    operand = expr;
+                    negative = !negative;
+                    sign = sign.or(Some("-"));
+                }
+                SqlExpr::UnaryOp {
+                    op: UnaryOperator::Plus,
+                    expr,
+                } => {
+                    operand = expr;
+                    sign = sign.or(Some("+"));
+                }
+                _ => break,
+            }
+        }
+
+        // A sign belongs to a number: PostgreSQL has no `- date` or `+ boolean`,
+        // of a NULL no more than of a value (42883).
+        let signed_type = sign.and_then(|sign| Some((sign, unsigned_type(operand)?)));
+        if let Some((sign, data_type)) = signed_type {
+            return Err(crate::services::dml::undefined_sign(sign, &data_type));
+        }
+        // A signed cast the fold left is not read again: a second reading at
+        // every level doubles the time of each nested one.
+        if sign.is_some() && matches!(operand, SqlExpr::Cast { .. }) {
+            return Err(unsupported_operand(expression));
+        }
+        let (lexical, is_token) = match operand {
+            SqlExpr::Value(value) => match &value.value {
+                Value::Number(number, _) => {
+                    if crate::services::dml::DmlService::numeric_literal_overflows(number) {
+                        return Err(crate::services::dml::DmlService::numeric_format_overflow());
+                    }
+                    (number.clone(), true)
+                }
+                _ => return self.convert_expr_to_dml_literal(expression),
+            },
+            // Arithmetic the fold left.
+            SqlExpr::BinaryOp { .. } => {
+                return Err(unsupported_in_where(
+                    "this constant arithmetic is not supported in a WHERE predicate",
+                ));
+            }
+            SqlExpr::Cast {
+                expr, data_type, ..
+            } => {
+                if !is_predicate_cast(operand) {
+                    return Err(unsupported_in_where("unsupported cast in WHERE predicate"));
+                }
+                if let Some(data_type) = typed_text_type(data_type) {
+                    return match self.convert_predicate_literal(expr)? {
+                        null if is_null(&null) => cast_null(&null, data_type),
+                        SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) => {
+                            Self::typed_text(data_type, &text)
+                        }
+                        // A date at midnight, or the day of a timestamp.
+                        SqlValueLiteral::Typed {
+                            data_type:
+                                proximadb_data_model::ProximaType::Date
+                                | proximadb_data_model::ProximaType::Timestamp(_),
+                            text,
+                        } if matches!(
+                            data_type,
+                            proximadb_data_model::ProximaType::Date
+                                | proximadb_data_model::ProximaType::Timestamp(_)
+                        ) =>
+                        {
+                            Self::typed_text(data_type, &text)
+                        }
+                        typed @ SqlValueLiteral::Typed { .. }
+                            if matches!(&typed, SqlValueLiteral::Typed { data_type: stated, .. }
+                                    if *stated == data_type) =>
+                        {
+                            Ok(typed)
+                        }
+                        SqlValueLiteral::Boolean(value)
+                            if data_type == proximadb_data_model::ProximaType::Boolean =>
+                        {
+                            Ok(SqlValueLiteral::Boolean(value))
+                        }
+                        _ => Err(unsupported_in_where("unsupported cast in WHERE predicate")),
+                    };
+                }
+                let target = ExactPredicateCast::from_expr(operand)
+                    .ok_or_else(|| unsupported_in_where("unsupported cast in WHERE predicate"))?;
+                if matches!(
+                    target,
+                    ExactPredicateCast::SmallInt
+                        | ExactPredicateCast::Integer
+                        | ExactPredicateCast::BigInt
+                ) {
+                    return match self.fold_constant(expression)? {
+                        FoldedConstant::Value(v) => Ok(SqlValueLiteral::Integer(v.value)),
+                        FoldedConstant::Null(ty) => Ok(SqlValueLiteral::TypedNull(
+                            ty.unwrap_or_else(|| target.data_type()),
+                        )),
+                        _ => Err(unsupported_in_where(
+                            "unsupported numeric predicate operand",
+                        )),
+                    };
+                }
+                let inner = self.convert_predicate_literal(expr)?;
+                // A TEXT cast is typed text: kept as such, so a column of
+                // another type finds no operator (42883 `integer = text`)
+                // where the untyped literal is read as the column's type.
+                if target == ExactPredicateCast::Text {
+                    return Ok(match inner {
+                        null if is_null(&null) => cast_null(&null, target.data_type())?,
+                        text => match Self::literal_as_text(data_type, &text)? {
+                            SqlValueLiteral::String(text) => SqlValueLiteral::Text(text),
+                            other => other,
+                        },
+                    });
+                }
+                if is_null(&inner) {
+                    return cast_null(&inner, target.data_type());
+                }
+                if let Some(width) = FloatWidth::of(data_type) {
+                    return Self::predicate_float(width, &inner, negative);
+                }
+                let lexical = match (numeric_literal(&inner), inner) {
+                    (Some(number), _) => number,
+                    // Refused below, as its type refuses it.
+                    (None, SqlValueLiteral::String(text) | SqlValueLiteral::Text(text)) => text,
+                    _ => {
+                        return Err(unsupported_in_where(
+                            "unsupported numeric predicate operand",
+                        ));
+                    }
+                };
+                let text = crate::services::dml::pg_trim_space(&lexical);
+                if numeric_text(text).is_none() {
+                    // NaN and an infinity are NUMERIC to PostgreSQL and not
+                    // read here.
+                    return Err(
+                        if text
+                            .trim_start_matches(['+', '-'])
+                            .starts_with(|first: char| "0123456789.nNiI".contains(first))
+                        {
+                            unsupported_in_where("unsupported numeric predicate operand")
+                        } else {
+                            invalid_numeric_text(&lexical)
+                        },
+                    );
+                }
+                (lexical, false)
+            }
+            _ => return self.convert_expr_to_dml_literal(expression),
+        };
+        let lexical = if negative {
+            let lexical = lexical.trim();
+            match lexical.strip_prefix('-') {
+                Some(magnitude) => magnitude.to_string(),
+                None => format!("-{}", lexical.strip_prefix('+').unwrap_or(lexical)),
+            }
+        } else {
+            lexical
+        };
+        if is_token && let Ok(integer) = lexical.parse::<i64>() {
+            return Ok(SqlValueLiteral::Integer(integer));
+        }
+        Ok(SqlValueLiteral::NumericText(lexical))
+    }
+
+    /// A WHERE's literal cast to a float: its value at that width.
+    fn predicate_float(
+        width: FloatWidth,
+        literal: &SqlValueLiteral,
+        negative: bool,
+    ) -> Result<SqlValueLiteral> {
+        match Self::float_cast(width, literal)? {
+            Some(SqlValueLiteral::Float(value)) if negative => Ok(SqlValueLiteral::Float(-value)),
+            Some(SqlValueLiteral::Float32(value)) if negative => {
+                Ok(SqlValueLiteral::Float32(-value))
+            }
+            Some(value) => Ok(value),
+            None => Err(unsupported_in_where(
+                "unsupported numeric predicate operand",
+            )),
+        }
+    }
+
+    /// A constant a column is compared with. One cast to CHAR is refused:
+    /// against a VARCHAR column PostgreSQL ignores the trailing spaces of both,
+    /// against a TEXT column those of the constant alone, and the catalog holds
+    /// one type for the two.
+    fn comparison_operand(&self, expression: &SqlExpr) -> Result<SqlValueLiteral> {
+        let mut operand = expression;
+        while let SqlExpr::Nested(inner) = operand {
+            operand = inner;
+        }
+        let data_type = match operand {
+            SqlExpr::Cast { data_type, .. } => Some(data_type),
+            _ => None,
+        };
+        if data_type.and_then(char_length).is_some() {
+            return Err(unsupported_in_where(
+                "comparing with a CHAR is not supported",
+            ));
+        }
+        self.convert_predicate_literal(expression)
+    }
+
     /// Convert one `SqlExpr` into a single `Condition` — a `Nested` node for an
     /// AND/OR subtree, a leaf otherwise.
     fn expr_to_condition_dml(&self, expr: &SqlExpr) -> Result<Condition> {
@@ -1784,9 +3445,47 @@ impl SqlFrontendParser {
                 operator: LogicalOperator::Or,
             }),
             SqlExpr::BinaryOp { left, op, right } => {
-                let column = self.expr_to_column_name_dml(left)?;
                 let operator = self.convert_comparison_op_dml(op)?;
-                let value = self.convert_expr_to_dml_literal(right)?;
+                let Ok(column) = self.expr_to_column_name_dml(left) else {
+                    // `id = 1 / 0 = NULL`: PostgreSQL's grammar does not
+                    // chain comparisons, so nothing inside one is folded.
+                    if let SqlExpr::BinaryOp { op: inner, .. } = left.as_ref()
+                        && self.convert_comparison_op_dml(inner).is_ok()
+                    {
+                        return Err(anyhow!("syntax error: comparison operators do not chain"));
+                    }
+                    // A constant on the left (`- $1 = id`, `1 + 2 = id`) is
+                    // folded first — its overflow or zero divisor is 22003 /
+                    // 22012, an operator its types do not define 42883 — and,
+                    // with a column on the right, compared as the mirrored
+                    // comparison. Anything else is a predicate this reader
+                    // does not serve (0A000), as on a SELECT.
+                    let Some(value) = known_constant(self.comparison_operand(left))? else {
+                        return Err(unsupported_operand(left));
+                    };
+                    if !matches!(
+                        value,
+                        SqlValueLiteral::Integer(_)
+                            | SqlValueLiteral::Float(_)
+                            | SqlValueLiteral::Float32(_)
+                            | SqlValueLiteral::NumericText(_)
+                            | SqlValueLiteral::String(_)
+                            | SqlValueLiteral::Text(_)
+                            | SqlValueLiteral::Typed { .. }
+                            | SqlValueLiteral::Boolean(_)
+                            | SqlValueLiteral::Null
+                            | SqlValueLiteral::TypedNull(_)
+                    ) {
+                        return Err(unsupported_operand(left));
+                    }
+                    let column = self.expr_to_column_name_dml(right)?;
+                    return Ok(Condition::Comparison {
+                        column,
+                        operator: operator.mirrored(),
+                        value,
+                    });
+                };
+                let value = self.comparison_operand(right)?;
                 Ok(Condition::Comparison {
                     column,
                     operator,
@@ -1801,7 +3500,7 @@ impl SqlFrontendParser {
                 let column = self.expr_to_column_name_dml(expr)?;
                 let values = list
                     .iter()
-                    .map(|e| self.convert_expr_to_dml_literal(e))
+                    .map(|e| self.comparison_operand(e))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Condition::In {
                     column,
@@ -1818,8 +3517,8 @@ impl SqlFrontendParser {
                 let column = self.expr_to_column_name_dml(expr)?;
                 Ok(Condition::Between {
                     column,
-                    low: self.convert_expr_to_dml_literal(low)?,
-                    high: self.convert_expr_to_dml_literal(high)?,
+                    low: self.comparison_operand(low)?,
+                    high: self.comparison_operand(high)?,
                     negated: *negated,
                 })
             }
@@ -1835,13 +3534,36 @@ impl SqlFrontendParser {
                 expr,
                 pattern,
                 negated,
-                ..
+                any: false,
+                escape_char,
             } => Ok(Condition::Like {
                 column: self.expr_to_column_name_dml(expr)?,
-                pattern: self.extract_like_pattern(pattern)?,
+                pattern: match self.convert_predicate_literal(pattern)? {
+                    SqlValueLiteral::Column(_) | SqlValueLiteral::Function { .. } => {
+                        return Err(unsupported_in_where("LIKE takes a constant pattern"));
+                    }
+                    constant => constant,
+                },
+                escape: match escape_char.as_deref() {
+                    None => Some('\\'),
+                    Some(escape) => {
+                        let text = constant_string(escape)
+                            .ok_or_else(|| anyhow!("ESCAPE must be a string literal"))?;
+                        let mut characters = text.chars();
+                        let escape = characters.next();
+                        if characters.next().is_some() {
+                            return Err(RelationalConstraintViolation::new(
+                                RelationalConstraintKind::InvalidEscapeSequence,
+                                "invalid escape string",
+                            )
+                            .into());
+                        }
+                        escape
+                    }
+                },
                 negated: *negated,
             }),
-            _ => Err(anyhow!("Unsupported WHERE expression: {:?}", expr)),
+            _ => Err(unsupported_operand(expr)),
         }
     }
 
@@ -1852,28 +3574,17 @@ impl SqlFrontendParser {
         )
     }
 
-    /// Extract LIKE pattern string
-    fn extract_like_pattern(&self, pattern: &SqlExpr) -> Result<String> {
-        match pattern {
-            SqlExpr::Value(value_with_span) => match &value_with_span.value {
-                Value::SingleQuotedString(s) => Ok(s.clone()),
-                Value::DoubleQuotedString(s) => Ok(s.clone()),
-                _ => Err(anyhow!("LIKE pattern must be a string")),
-            },
-            _ => Err(anyhow!("LIKE pattern must be a string literal")),
-        }
-    }
-
     /// Extract column name from expression (for DML)
     fn expr_to_column_name_dml(&self, expr: &SqlExpr) -> Result<String> {
         match expr {
+            SqlExpr::Nested(inner) => self.expr_to_column_name_dml(inner),
             SqlExpr::Identifier(ident) => Ok(ident.value.clone()),
             SqlExpr::CompoundIdentifier(parts) => Ok(parts
                 .iter()
                 .map(|p| p.value.clone())
                 .collect::<Vec<_>>()
                 .join(".")),
-            _ => Err(anyhow!("Expected column name, got {:?}", expr)),
+            _ => Err(unsupported_operand(expr)),
         }
     }
 
@@ -1886,7 +3597,9 @@ impl SqlFrontendParser {
             BinaryOperator::LtEq => Ok(DmlComparisonOperator::LessThanOrEqual),
             BinaryOperator::Gt => Ok(DmlComparisonOperator::GreaterThan),
             BinaryOperator::GtEq => Ok(DmlComparisonOperator::GreaterThanOrEqual),
-            _ => Err(anyhow!("Not a comparison operator: {:?}", op)),
+            _ => Err(unsupported_in_where(&format!(
+                "operator {op} is not supported in a WHERE predicate"
+            ))),
         }
     }
 
@@ -1902,6 +3615,576 @@ impl SqlFrontendParser {
     }
 }
 
+/// The text of a number, or of a text that is one, as a cast to NUMERIC reads
+/// it: a float gives the digits its type is good for, a word (`inf`) is spelled
+/// as PostgreSQL prints it. `None` for what is no number.
+fn numeric_literal(literal: &SqlValueLiteral) -> Option<String> {
+    match literal {
+        SqlValueLiteral::Integer(number) => Some(number.to_string()),
+        SqlValueLiteral::Float(value) if value.is_finite() => Some(float8_digits(*value)),
+        SqlValueLiteral::Float32(value) if value.is_finite() => Some(float4_digits(*value)),
+        SqlValueLiteral::Float(value) => numeric_word(&value.to_string()).map(str::to_string),
+        SqlValueLiteral::Float32(value) => numeric_word(&value.to_string()).map(str::to_string),
+        SqlValueLiteral::NumericText(text)
+        | SqlValueLiteral::String(text)
+        | SqlValueLiteral::Text(text) => {
+            let text = crate::services::dml::pg_trim_space(text);
+            numeric_word(text)
+                .map(str::to_string)
+                .or_else(|| crate::services::dml::pg_numeric_input(text))
+        }
+        _ => None,
+    }
+}
+
+/// PostgreSQL's refusal of a text NUMERIC does not read.
+fn invalid_numeric_text(text: &str) -> anyhow::Error {
+    RelationalConstraintViolation::new(
+        RelationalConstraintKind::InvalidTextRepresentation,
+        format!("invalid input syntax for type numeric: \"{text}\""),
+    )
+    .into()
+}
+
+/// A word NUMERIC reads, as it writes it (`inf` is `Infinity`). A NaN takes no
+/// sign.
+fn numeric_word(text: &str) -> Option<&'static str> {
+    use proximadb_data_model::numeric_order::DecimalRef;
+    match DecimalRef::parse(text)? {
+        DecimalRef::PosInf => Some("Infinity"),
+        DecimalRef::NegInf => Some("-Infinity"),
+        DecimalRef::Nan => text.eq_ignore_ascii_case("nan").then_some("NaN"),
+        DecimalRef::Zero | DecimalRef::Finite { .. } => None,
+    }
+}
+
+/// A text NUMERIC reads, a word among them as it writes it; `None` for any
+/// other.
+fn numeric_text(text: &str) -> Option<&str> {
+    use proximadb_data_model::numeric_order::DecimalRef;
+    match DecimalRef::parse(text)? {
+        DecimalRef::Zero | DecimalRef::Finite { .. } => Some(text),
+        _ => numeric_word(text),
+    }
+}
+
+/// Writes every constant of a statement or an expression in the one spelling
+/// its readers know, before any of them runs. `E'…'`, `U&'…'` and `$$…$$` are
+/// quoted texts, whose escapes the tokenizer has read; `N'…'` is a CHAR. A
+/// typed literal `T 'text'` is the cast of that text to `T`, so nothing else
+/// reads one. Only a text may follow a type's name: `INT 5` is a syntax error,
+/// though the parser takes it.
+fn normalize_constants<Node: sqlparser::ast::VisitMut>(node: &mut Node) -> Result<()> {
+    use sqlparser::ast::{DataType, Ident, ObjectName};
+    use std::ops::ControlFlow;
+
+    let refused = sqlparser::ast::visit_expressions_mut(node, |expr| {
+        match expr {
+            SqlExpr::Value(constant) => plain_string_constant(&mut constant.value),
+            SqlExpr::TypedString(typed) => {
+                plain_string_constant(&mut typed.value.value);
+                if !matches!(typed.value.value, Value::SingleQuotedString(_)) {
+                    return ControlFlow::Break(
+                        RelationalConstraintViolation::new(
+                            RelationalConstraintKind::SyntaxError,
+                            format!("syntax error at or near \"{}\"", typed.value),
+                        )
+                        .into(),
+                    );
+                }
+                // `CHAR 'text'` states no length, `CAST('text' AS CHAR)` one.
+                let data_type = match &typed.data_type {
+                    DataType::Char(None) | DataType::Character(None) => {
+                        DataType::Custom(ObjectName::from(vec![Ident::new(BPCHAR)]), Vec::new())
+                    }
+                    stated => stated.clone(),
+                };
+                *expr = SqlExpr::Cast {
+                    kind: sqlparser::ast::CastKind::Cast,
+                    expr: Box::new(SqlExpr::Value(typed.value.clone())),
+                    data_type,
+                    format: None,
+                };
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    });
+    match refused {
+        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+fn plain_string_constant(constant: &mut Value) {
+    let text = match constant {
+        Value::EscapedStringLiteral(text) | Value::UnicodeStringLiteral(text) => text,
+        Value::DollarQuotedString(quoted) => &mut quoted.value,
+        _ => return,
+    };
+    *constant = Value::SingleQuotedString(std::mem::take(text));
+}
+
+/// The text of an untyped quoted constant, through parentheses.
+fn quoted_text(expr: &SqlExpr) -> Option<&str> {
+    match expr {
+        SqlExpr::Nested(inner) => quoted_text(inner),
+        SqlExpr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text) => Some(text),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A number token under any number of minus signs and parentheses, as
+/// PostgreSQL's grammar reads it: one constant, each minus toggling its sign
+/// before its type is chosen (`- -9223372036854775808` is a NUMERIC).
+/// `negative` is the sign so far. `None` for anything else.
+fn signed_number_token(expr: &SqlExpr, negative: bool) -> Option<String> {
+    match expr {
+        SqlExpr::Nested(inner) => signed_number_token(inner, negative),
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => signed_number_token(expr, !negative),
+        SqlExpr::Value(value) => match &value.value {
+            Value::Number(number, _) if negative => Some(format!("-{number}")),
+            Value::Number(number, _) => Some(number.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The text of a string constant, bare or cast to a character type.
+fn constant_string(expr: &SqlExpr) -> Option<&str> {
+    match expr {
+        SqlExpr::Nested(inner) => constant_string(inner),
+        SqlExpr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text) => Some(text),
+            _ => None,
+        },
+        // A length truncates or pads the text: not read here.
+        SqlExpr::Cast {
+            expr,
+            data_type: sqlparser::ast::DataType::Text | sqlparser::ast::DataType::Varchar(None),
+            ..
+        } => constant_string(expr),
+        _ => None,
+    }
+}
+
+/// The outcome of folding constant integer arithmetic in a predicate.
+enum FoldedConstant {
+    Value(FoldedInt),
+    /// Quoted integer text on its own: untyped, it takes the width of the
+    /// operand it is combined with (both untyped: int4, as PostgreSQL infers).
+    Untyped(i64),
+    /// A NULL, of the type it is cast to if any: the arithmetic, and the
+    /// comparison that reads it, are NULL — no row satisfies them.
+    Null(Option<proximadb_data_model::ProximaType>),
+    /// A REAL or DOUBLE PRECISION operand or result, as its literal.
+    Float(SqlValueLiteral),
+    /// A TEXT-typed operand (`CAST('1' AS TEXT)`, a text-typed parameter): no
+    /// arithmetic and no negation is defined for it (42883).
+    Text,
+    /// An exact NUMERIC operand or result — a decimal token (`1.5`, `1e3`), a
+    /// NUMERIC cast (a numeric-typed parameter) — at PostgreSQL's numeric
+    /// arithmetic, which never overflows an integer width.
+    Decimal(PgNumeric),
+    /// Not constant integer arithmetic: the caller refuses it.
+    NotConstant,
+}
+
+impl FoldedConstant {
+    /// The exact number this is; `None` for NULL, text and what did not fold.
+    fn exact(&self) -> Option<PgNumeric> {
+        match self {
+            Self::Decimal(value) => Some(*value),
+            Self::Value(folded) => Some(PgNumeric::from(folded.value)),
+            Self::Untyped(value) => Some(PgNumeric::from(*value)),
+            Self::Null(_) | Self::Float(_) | Self::Text | Self::NotConstant => None,
+        }
+    }
+
+    /// The number a float operand is combined with, as its literal; `None` for
+    /// an untyped text, which would be read as the float's type.
+    fn number(&self) -> Option<SqlValueLiteral> {
+        match self {
+            Self::Float(value) => Some(value.clone()),
+            Self::Value(folded) => Some(SqlValueLiteral::Integer(folded.value)),
+            Self::Decimal(value) => Some(SqlValueLiteral::NumericText(value.to_string())),
+            _ => None,
+        }
+    }
+
+    /// A number token with its sign.
+    fn of_token(number: &str) -> Result<Self> {
+        if let Ok(value) = number.parse() {
+            return Ok(Self::Value(FoldedInt::literal(value)));
+        }
+        if crate::services::dml::DmlService::numeric_literal_overflows(number) {
+            return Err(crate::services::dml::DmlService::numeric_format_overflow());
+        }
+        Ok(PgNumeric::parse(number).map_or(Self::NotConstant, Self::Decimal))
+    }
+
+    /// The constant this folded to, as a WHERE compares it; `None` for one
+    /// that did not fold and for a text, which the caller reads.
+    fn into_literal(self) -> Option<SqlValueLiteral> {
+        match self {
+            Self::Null(ty) => Some(SqlValueLiteral::TypedNull(
+                ty.unwrap_or(proximadb_data_model::ProximaType::Int32),
+            )),
+            number => number.number(),
+        }
+    }
+
+    /// The type of a number, a NULL one's too; `None` for an untyped operand
+    /// and for what is no number.
+    fn data_type(&self) -> Option<proximadb_data_model::ProximaType> {
+        use proximadb_data_model::ProximaType;
+        match self {
+            Self::Value(folded) => Some(match folded.width {
+                IntWidth::Int2 => ProximaType::Int16,
+                IntWidth::Int4 => ProximaType::Int32,
+                IntWidth::Int8 => ProximaType::Int64,
+            }),
+            Self::Decimal(_) => Some(ExactPredicateCast::Numeric.data_type()),
+            Self::Float(SqlValueLiteral::Float32(_)) => Some(ProximaType::Float32),
+            Self::Float(_) => Some(ProximaType::Float64),
+            Self::Null(ty) => ty.clone(),
+            Self::Untyped(_) | Self::Text | Self::NotConstant => None,
+        }
+    }
+
+    /// The PostgreSQL type an operand has in an operator message: `None` for
+    /// one that did not fold.
+    fn type_name(&self) -> Option<&str> {
+        match self {
+            Self::Value(folded) => Some(folded.width.name()),
+            Self::Untyped(_) => Some("unknown"),
+            Self::Text => Some("text"),
+            Self::Decimal(_) => Some("numeric"),
+            Self::Null(None) => Some("unknown"),
+            Self::Null(Some(ty)) => proximadb_relational_types::pg_type_name(ty),
+            Self::Float(SqlValueLiteral::Float32(_)) => Some("real"),
+            Self::Float(_) => Some("double precision"),
+            Self::NotConstant => None,
+        }
+    }
+
+    /// `self op rhs` at the widest operand's width, as PostgreSQL types the
+    /// arithmetic: a result the width cannot hold is 22003 `<type> out of
+    /// range`, a zero divisor 22012 `division by zero`. A TEXT operand has
+    /// no operator (42883); a NUMERIC operand makes the arithmetic numeric.
+    fn arithmetic(self, op: BinaryOperator, rhs: FoldedConstant) -> Result<Self> {
+        // The operator is chosen before a value is read, a NULL's too. A TEXT
+        // operand has none, a float no `%` (42883); of two untyped ones
+        // PostgreSQL cannot tell which is meant (42725).
+        let (Some(left), Some(symbol), Some(right)) =
+            (self.type_name(), operator_symbol(&op), rhs.type_name())
+        else {
+            return Ok(Self::NotConstant);
+        };
+        let without_operator = |side: &Self| {
+            matches!(side, Self::Text)
+                || symbol == "%"
+                    && matches!(
+                        side,
+                        Self::Float(_)
+                            | Self::Null(Some(
+                                proximadb_data_model::ProximaType::Float32
+                                    | proximadb_data_model::ProximaType::Float64
+                            ))
+                    )
+        };
+        if without_operator(&self) || without_operator(&rhs) {
+            return Err(crate::services::dml::undefined_operator(
+                left, symbol, right,
+            ));
+        }
+        if left == "unknown" && right == "unknown" {
+            return Err(operator_not_unique(&op, "unknown"));
+        }
+        // An untyped text takes the other operand's type, a NULL's too: a value
+        // that type cannot hold is PostgreSQL's coercion error.
+        for (operand, other) in [(&self, &rhs), (&rhs, &self)] {
+            if let Self::Untyped(value) = operand
+                && let Some(width) = other.data_type().and_then(|ty| IntWidth::of(&ty))
+                && !width.holds(*value)
+            {
+                return Err(untyped_out_of_range(*value, width));
+            }
+        }
+        // A NULL result has the type the values would have given it: an
+        // operator that reads it is chosen by that type.
+        if matches!(self, Self::Null(_)) || matches!(rhs, Self::Null(_)) {
+            let ty = arithmetic_type(self.data_type(), rhs.data_type());
+            // The other operand is still cast to it: beside a NULL float a
+            // NUMERIC out of the float's range is an error.
+            if ty == Some(proximadb_data_model::ProximaType::Float64) {
+                for number in [self.number(), rhs.number()].into_iter().flatten() {
+                    SqlFrontendParser::float_cast(FloatWidth::Double, &number)?;
+                }
+            }
+            return Ok(Self::Null(ty));
+        }
+        if matches!(self, Self::Float(_)) || matches!(rhs, Self::Float(_)) {
+            let (Some(left), Some(right)) = (self.number(), rhs.number()) else {
+                return Ok(Self::NotConstant);
+            };
+            return SqlFrontendParser::fold_dml_arithmetic(op, left, right).map(Self::Float);
+        }
+        // NUMERIC arithmetic: exact, at the scale PostgreSQL gives the result.
+        if matches!(self, Self::Decimal(_)) || matches!(rhs, Self::Decimal(_)) {
+            return self.decimal_arithmetic(op, rhs);
+        }
+        // Each side as its value and its width (`None`: untyped text).
+        let side = |side: &Self| match side {
+            Self::Value(folded) => Some((folded.value, Some(folded.width))),
+            Self::Untyped(value) => Some((*value, None)),
+            // NULL is settled above; anything else is not constant.
+            _ => None,
+        };
+        let Some((left, left_width)) = side(&self) else {
+            return Ok(Self::NotConstant);
+        };
+        let Some((right, right_width)) = side(&rhs) else {
+            return Ok(Self::NotConstant);
+        };
+        let width = match (left_width, right_width) {
+            (Some(left), Some(right)) => left.max(right),
+            (Some(width), None) | (None, Some(width)) => width,
+            // Refused above.
+            (None, None) => return Ok(Self::NotConstant),
+        };
+        let value = match op {
+            BinaryOperator::Plus => left.checked_add(right),
+            BinaryOperator::Minus => left.checked_sub(right),
+            BinaryOperator::Multiply => left.checked_mul(right),
+            BinaryOperator::Divide | BinaryOperator::Modulo => {
+                if right == 0 {
+                    return Err(division_by_zero());
+                }
+                if matches!(op, BinaryOperator::Divide) {
+                    left.checked_div(right)
+                } else {
+                    // `x % -1` is 0 for every x (int8mod special-cases -1);
+                    // `checked_rem` reports i64::MIN % -1 as an overflow
+                    // because the quotient would be, the remainder is 0.
+                    left.checked_rem(right).or(Some(0))
+                }
+            }
+            _ => return Ok(Self::NotConstant),
+        }
+        .ok_or_else(int64_out_of_range)?;
+        FoldedInt { value, width }.checked().map(Self::Value)
+    }
+
+    /// NUMERIC arithmetic over a decimal operand and an integer or untyped
+    /// one: exact, a zero divisor 22012, the result a NUMERIC. An operand the
+    /// exact coefficient cannot hold (beyond i128) declines the fold.
+    fn decimal_arithmetic(self, op: BinaryOperator, rhs: Self) -> Result<Self> {
+        let Some(left) = self.exact() else {
+            return Ok(Self::NotConstant);
+        };
+        let Some(right) = rhs.exact() else {
+            return Ok(Self::NotConstant);
+        };
+        let value = match op {
+            BinaryOperator::Plus => left.add(right),
+            BinaryOperator::Minus => left.sub(right),
+            BinaryOperator::Multiply => left.mul(right),
+            BinaryOperator::Divide | BinaryOperator::Modulo => {
+                if right.is_zero() {
+                    return Err(division_by_zero());
+                }
+                if matches!(op, BinaryOperator::Divide) {
+                    left.div(right)
+                } else {
+                    left.rem(right)
+                }
+            }
+            _ => return Ok(Self::NotConstant),
+        };
+        Ok(value.map_or(Self::NotConstant, Self::Decimal))
+    }
+}
+
+/// The type PostgreSQL gives arithmetic over two numbers: the wider integer,
+/// NUMERIC beside a NUMERIC, and beside a float a double — a REAL only when no
+/// other type is named. An untyped operand (`None`) takes the other's type.
+fn arithmetic_type(
+    left: Option<proximadb_data_model::ProximaType>,
+    right: Option<proximadb_data_model::ProximaType>,
+) -> Option<proximadb_data_model::ProximaType> {
+    use proximadb_data_model::ProximaType;
+    let rank = |ty: &ProximaType| match ty {
+        ProximaType::Int16 => 0,
+        ProximaType::Int32 => 1,
+        ProximaType::Int64 => 2,
+        ProximaType::Decimal { .. } => 3,
+        _ => 4,
+    };
+    let (left, right) = match (left, right) {
+        (Some(left), Some(right)) => (left, right),
+        (only, None) | (None, only) => return only,
+    };
+    if left == right {
+        return Some(left);
+    }
+    Some(match rank(&left).max(rank(&right)) {
+        4 => ProximaType::Float64,
+        widest if widest == rank(&left) => left,
+        _ => right,
+    })
+}
+
+/// Whether `op` is an arithmetic operator the constant fold evaluates
+/// (`+`, `-`, `*`, `/`, `%`).
+pub(crate) fn is_arithmetic_operator(op: &BinaryOperator) -> bool {
+    operator_symbol(op).is_some()
+}
+
+/// The symbol of an arithmetic operator as PostgreSQL writes it in an
+/// operator message (`text + integer`); `None` for any other operator.
+fn operator_symbol(op: &BinaryOperator) -> Option<&'static str> {
+    match op {
+        BinaryOperator::Plus => Some("+"),
+        BinaryOperator::Minus => Some("-"),
+        BinaryOperator::Multiply => Some("*"),
+        BinaryOperator::Divide => Some("/"),
+        BinaryOperator::Modulo => Some("%"),
+        _ => None,
+    }
+}
+
+/// 22012 `division by zero`.
+fn division_by_zero() -> anyhow::Error {
+    RelationalConstraintViolation::new(RelationalConstraintKind::DivisionByZero, "division by zero")
+        .into()
+}
+
+/// The integer width a folded operand or result has: the type PostgreSQL
+/// gives it, whose range the result must fit.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum IntWidth {
+    Int2,
+    Int4,
+    Int8,
+}
+
+impl IntWidth {
+    fn of(ty: &proximadb_data_model::ProximaType) -> Option<Self> {
+        use proximadb_data_model::ProximaType;
+        match ty {
+            ProximaType::Int16 => Some(Self::Int2),
+            ProximaType::Int32 => Some(Self::Int4),
+            ProximaType::Int64 => Some(Self::Int8),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Int2 => "smallint",
+            Self::Int4 => "integer",
+            Self::Int8 => "bigint",
+        }
+    }
+
+    fn holds(self, value: i64) -> bool {
+        match self {
+            Self::Int2 => i16::try_from(value).is_ok(),
+            Self::Int4 => i32::try_from(value).is_ok(),
+            Self::Int8 => true,
+        }
+    }
+}
+
+/// A folded integer value and the width it was typed at.
+struct FoldedInt {
+    value: i64,
+    width: IntWidth,
+}
+
+impl FoldedInt {
+    /// A bare integer literal: int4 while it fits, int8 beyond.
+    fn literal(value: i64) -> Self {
+        Self {
+            value,
+            width: if IntWidth::Int4.holds(value) {
+                IntWidth::Int4
+            } else {
+                IntWidth::Int8
+            },
+        }
+    }
+
+    fn checked(self) -> Result<Self> {
+        if self.width.holds(self.value) {
+            Ok(self)
+        } else {
+            Err(out_of_range(self.width))
+        }
+    }
+
+    fn negated(self) -> Result<Self> {
+        Self {
+            value: self.value.checked_neg().ok_or_else(int64_out_of_range)?,
+            width: self.width,
+        }
+        .checked()
+    }
+}
+
+/// 42725: an operator whose operands are all unknown — two quoted texts —
+/// chooses no candidate (`operator is not unique: unknown - unknown`).
+fn operator_not_unique(op: &BinaryOperator, operand: &str) -> anyhow::Error {
+    let symbol = operator_symbol(op).unwrap_or("op");
+    RelationalConstraintViolation::new(
+        RelationalConstraintKind::AmbiguousFunction,
+        format!("operator is not unique: {operand} {symbol} {operand}"),
+    )
+    .into()
+}
+
+/// 42725 for `- '1'`: a negation of an unknown operand, with no other operand
+/// to take a type from (`operator is not unique: - unknown`).
+fn unary_minus_unknown() -> anyhow::Error {
+    RelationalConstraintViolation::new(
+        RelationalConstraintKind::AmbiguousFunction,
+        "operator is not unique: - unknown",
+    )
+    .into()
+}
+
+fn out_of_range(width: IntWidth) -> anyhow::Error {
+    RelationalConstraintViolation::new(
+        RelationalConstraintKind::NumericValueOutOfRange,
+        format!("{} out of range", width.name()),
+    )
+    .into()
+}
+
+fn untyped_out_of_range(value: i64, width: IntWidth) -> anyhow::Error {
+    RelationalConstraintViolation::new(
+        RelationalConstraintKind::NumericValueOutOfRange,
+        format!(
+            "value \"{value}\" is out of range for type {}",
+            width.name()
+        ),
+    )
+    .into()
+}
+
+/// The one 64-bit overflow integer arithmetic has: `i64::MIN / -1`.
+fn int64_out_of_range() -> anyhow::Error {
+    out_of_range(IntWidth::Int8)
+}
+
 impl Default for SqlFrontendParser {
     fn default() -> Self {
         Self::new()
@@ -1911,6 +4194,153 @@ impl Default for SqlFrontendParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn where_refusal(predicate: &str) -> String {
+        let error = SqlFrontendParser::new()
+            .parse_dml(&format!("DELETE FROM t WHERE {predicate}"))
+            .expect_err(predicate);
+        proximadb_catalog::relational::find_relational_constraint_violation(&error).map_or_else(
+            || format!("untyped: {error}"),
+            |violation| format!("{:?}", violation.kind),
+        )
+    }
+
+    /// A NULL result has the type the values would have given it: a float
+    /// beside a NULL of any number stays a float, which has no `%`.
+    #[test]
+    fn null_arithmetic_keeps_the_type_of_its_operands() {
+        for predicate in [
+            "i = (NULL::int + 1::real) % 3",
+            "i = (1::float8 * NULL::numeric) % 3",
+            "i = (NULL::bigint - NULL::real) % 3",
+            "i = (NULL::real + NULL) % 3",
+        ] {
+            assert_eq!(where_refusal(predicate), "UndefinedFunction", "{predicate}");
+        }
+        use proximadb_data_model::ProximaType::{Float32, Float64, Int16, Int32, Int64};
+        let numeric = ExactPredicateCast::Numeric.data_type();
+        for (left, right, result) in [
+            (Some(Int16), Some(Int32), Some(Int32)),
+            (Some(Int64), Some(Int16), Some(Int64)),
+            (Some(Int64), Some(numeric.clone()), Some(numeric.clone())),
+            (Some(Float32), Some(Float32), Some(Float32)),
+            (Some(Float32), None, Some(Float32)),
+            (Some(Float32), Some(Int16), Some(Float64)),
+            (Some(numeric), Some(Float32), Some(Float64)),
+            (Some(Float32), Some(Float64), Some(Float64)),
+            (None, None, None),
+        ] {
+            assert_eq!(arithmetic_type(left.clone(), right.clone()), result);
+            assert_eq!(arithmetic_type(right, left), result);
+        }
+    }
+
+    /// A constant a WHERE compares is PostgreSQL's value, digits and scale.
+    #[test]
+    fn where_constants_have_the_scale_postgresql_gives_them() {
+        for (constant, expected) in [
+            ("1 / 3.0", "NumericText(\"0.33333333333333333333\")"),
+            ("2.5 / 1.5", "NumericText(\"1.6666666666666667\")"),
+            ("(10 / 1.0)::text", "Text(\"10.0000000000000000\")"),
+            ("(1e1 * 1.0)::text", "Text(\"10.0\")"),
+            ("' 1 '::numeric::text", "Text(\"1\")"),
+            ("(+ ' 1 '::numeric)::text", "Text(\"1\")"),
+            ("1.5::float8::numeric::text", "Text(\"1.5\")"),
+            ("0.1::real::numeric::text", "Text(\"0.1\")"),
+            ("((2 / 3.0) * 3)::int", "Integer(2)"),
+            ("5 / +'2'", "Float(2.5)"),
+            ("- +'2'", "Float(-2.0)"),
+            ("'-0.'::numeric::float8", "Float(0.0)"),
+            ("(-0.0)::real", "Float32(0.0)"),
+            ("5e-2::int", "Integer(0)"),
+            ("'-8.1e-5'::numeric::int", "Integer(0)"),
+            ("5e-1::int", "Integer(1)"),
+            (
+                "- -9223372036854775808",
+                "NumericText(\"9223372036854775808\")",
+            ),
+            ("-(-9223372036854775807)", "Integer(9223372036854775807)"),
+            ("' -inf '::numeric::text", "Text(\"-Infinity\")"),
+            ("'nan'::numeric::text", "Text(\"NaN\")"),
+            ("'-0'::float8", "Float(-0.0)"),
+        ] {
+            let sql = format!("DELETE FROM t WHERE c = {constant}");
+            let statement = SqlFrontendParser::new().parse_dml(&sql).expect(&sql);
+            assert!(
+                format!("{statement:?}").contains(expected),
+                "{sql}: {statement:?}"
+            );
+        }
+        for (predicate, kind) in [
+            ("i = 3 % +'2'", "UndefinedFunction"),
+            ("i = 1 % +NULL", "UndefinedFunction"),
+            ("t = +('a'::text)", "UndefinedFunction"),
+            ("b <> -(+(-9223372036854775808))", "NumericValueOutOfRange"),
+            ("f > 1.5::float8 - 1e-400", "NumericValueOutOfRange"),
+            ("i = NULL::smallint - '40000'", "NumericValueOutOfRange"),
+            ("i = '3000000000' * NULL::int", "NumericValueOutOfRange"),
+            ("i = 2::smallint - '32768'", "NumericValueOutOfRange"),
+            ("f < 1e-400 * NULL::real", "NumericValueOutOfRange"),
+            ("t = $$x$$::unknown_type::text", "FeatureNotSupported"),
+        ] {
+            assert_eq!(where_refusal(predicate), kind, "{predicate}");
+        }
+    }
+
+    /// SQL this reader does not evaluate is a feature it lacks (0A000), never
+    /// a syntax error; a chained comparison is one.
+    #[test]
+    fn a_where_this_reader_does_not_serve_is_unsupported_not_a_syntax_error() {
+        for predicate in [
+            "2.45::numeric(2,1)::int <> i",
+            "NULL::date + 1 <> i",
+            "i + 1 = 2",
+            "lower(t) = 'a'",
+            "i & 1 = 1",
+            "t || 'a' = 'aa'",
+            "o",
+            "1 = 1",
+            "i IS DISTINCT FROM 1",
+        ] {
+            assert_eq!(
+                where_refusal(predicate),
+                "FeatureNotSupported",
+                "{predicate}"
+            );
+        }
+        assert_eq!(
+            where_refusal("id = i = 1"),
+            "untyped: syntax error: comparison operators do not chain"
+        );
+        for predicate in ["i = -(NULL)", "i = - '1'", "i = 1 + -(NULL)"] {
+            assert_eq!(where_refusal(predicate), "AmbiguousFunction", "{predicate}");
+        }
+    }
+
+    /// Each cast over float arithmetic is read once: read twice a level, forty
+    /// levels in one short statement never end.
+    #[test]
+    fn nested_casts_over_float_arithmetic_are_read_once() {
+        let nested = |innermost: &str, levels: usize| {
+            (0..levels).fold(innermost.to_string(), |inner, _| {
+                format!("({inner} + 1.0::float8)::int")
+            })
+        };
+        let parser = SqlFrontendParser::new();
+        let expression = nested("1", 40);
+        for sql in [
+            format!("DELETE FROM t WHERE i = {expression}"),
+            format!("INSERT INTO t VALUES ({expression})"),
+        ] {
+            let statement = parser.parse_dml(&sql).expect(&sql);
+            assert!(format!("{statement:?}").contains("Integer(41)"), "{sql}");
+        }
+        // Nor is a signed cast the fold cannot evaluate.
+        let huge = (0..12).fold("1e300".to_string(), |inner, _| {
+            format!("-({inner}::numeric)")
+        });
+        assert_eq!(where_refusal(&format!("n = {huge}")), "FeatureNotSupported");
+    }
 
     #[test]
     fn parse_ddl_alter_table_set_data_type_supports_jsonb() {
@@ -2561,6 +4991,1057 @@ mod tests {
         }
     }
 
+    /// Constant integer arithmetic on a predicate's right side is evaluated
+    /// (`0 - -5` is 5, and so is `0 - '-5'`, a bound `$1` of `-5`); other
+    /// arithmetic is refused, and an overflow is an error.
+    #[test]
+    fn parse_select_where_clause_folds_constant_integer_arithmetic() {
+        let parser = SqlFrontendParser::new();
+        let value = |sql: &str| {
+            let wc = parser
+                .parse_select_where_clause(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .expect("has WHERE");
+            match &wc.conditions[0] {
+                Condition::Comparison { value, .. } => value.clone(),
+                other => panic!("{sql}: {other:?}"),
+            }
+        };
+        for (sql, expected) in [
+            ("SELECT id FROM t WHERE fl > 0 - -5", 5),
+            ("SELECT id FROM t WHERE fl > 0-'-5'", 5),
+            ("SELECT id FROM t WHERE fl > 0 - ' -5 '", 5),
+            ("SELECT id FROM t WHERE fl > -(2 * 3 + 1)", -7),
+            ("SELECT id FROM t WHERE fl > (10 - 4) - 1", 5),
+            // Integer division truncates; a cast to bigint, or a literal past
+            // int4, makes the arithmetic int8; an untyped operand takes the
+            // other's type.
+            ("SELECT id FROM t WHERE fl > 4 / 2", 2),
+            ("SELECT id FROM t WHERE id = 7 / 2", 3),
+            ("SELECT id FROM t WHERE id = CAST(2.5 AS INTEGER)", 3),
+            (
+                "SELECT id FROM t WHERE id = CAST(CAST(2.5 AS DOUBLE PRECISION) AS INTEGER)",
+                2,
+            ),
+            ("SELECT id FROM t WHERE id = 7 % 4", 3),
+            (
+                "SELECT id FROM t WHERE id = 2147483647::bigint + 1",
+                2_147_483_648,
+            ),
+            ("SELECT id FROM t WHERE id = 32767::smallint + 1", 32_768),
+            (
+                "SELECT id FROM t WHERE id = 9223372036854775806 + 1",
+                9_223_372_036_854_775_807,
+            ),
+            (
+                "SELECT id FROM t WHERE id = 2147483646 + '1'",
+                2_147_483_647,
+            ),
+            // An untyped text takes the other operand's type: `'2' - 1` is 1.
+            ("SELECT id FROM t WHERE id = '2' - 1", 1),
+            // `x % -1` is 0 for every x (`int8mod` special-cases -1).
+            ("SELECT id FROM t WHERE id = -9223372036854775808 % -1", 0),
+            ("SELECT id FROM t WHERE id = -2147483648 % -1", 0),
+        ] {
+            assert!(
+                matches!(value(sql), SqlValueLiteral::Integer(v) if v == expected),
+                "{sql}: {:?}",
+                value(sql)
+            );
+        }
+        // The fold range-checks by its operands' type: int4 unless an operand
+        // is int8 (22003), and a zero divisor is 22012 — PostgreSQL's answers.
+        let sqlstate = |sql: &str| {
+            let error = parser.parse_select_where_clause(sql).expect_err("refused");
+            proximadb_catalog::relational::find_relational_constraint_violation(&error)
+                .map(|violation| violation.sqlstate().to_string())
+                .unwrap_or_else(|| format!("untyped: {error}"))
+        };
+        for (sql, code) in [
+            ("SELECT id FROM t WHERE id = 2147483647 + 1", "22003"),
+            ("SELECT id FROM t WHERE id = 2147483647 * 2", "22003"),
+            ("SELECT id FROM t WHERE id = -(-2147483647 - 1)", "22003"),
+            ("SELECT id FROM t WHERE id = 0 - -2147483648", "22003"),
+            ("SELECT id FROM t WHERE id = -2147483648 / -1", "22003"),
+            (
+                "SELECT id FROM t WHERE id = 9223372036854775807 + 1",
+                "22003",
+            ),
+            (
+                "SELECT id FROM t WHERE id = 32767::smallint + 1::smallint",
+                "22003",
+            ),
+            ("SELECT id FROM t WHERE id = '3000000000' + 1", "22003"),
+            ("SELECT id FROM t WHERE id = 1 / 0", "22012"),
+            ("SELECT id FROM t WHERE id = 1 % 0", "22012"),
+            (
+                "SELECT id FROM t WHERE fl > 9223372036854775807 + 1",
+                "22003",
+            ),
+            // Two untyped texts choose no operator (`operator is not unique`).
+            ("SELECT id FROM t WHERE id = '2' - '1'", "42725"),
+            ("SELECT id FROM t WHERE id = '1' + '1'", "42725"),
+            ("SELECT id FROM t WHERE id = - '1'", "42725"),
+        ] {
+            assert_eq!(sqlstate(sql), code, "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM t WHERE fl > 0 - 'x'",
+            "SELECT id FROM t WHERE fl > 1.5 * 'x'",
+        ] {
+            assert!(parser.parse_select_where_clause(sql).is_err(), "{sql}");
+        }
+        // Decimal arithmetic is NUMERIC arithmetic, folded exactly: `1.5 * 2`
+        // is 3.0, `7.0 / 2` is 3.5000000000000000 (a comparison with an integer column reads it
+        // as a number, as PostgreSQL's does).
+        for (sql, expected) in [
+            ("SELECT id FROM t WHERE fl > 1.5 * 2", "NumericText(3.0)"),
+            (
+                "SELECT id FROM t WHERE id = 7.0 / 2",
+                "NumericText(3.5000000000000000)",
+            ),
+            ("SELECT id FROM t WHERE id = 1 + 1.5", "NumericText(2.5)"),
+        ] {
+            let clause = parser
+                .parse_select_where_clause(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .expect("has WHERE");
+            match &clause.conditions[0] {
+                Condition::Comparison { value, .. } => assert!(
+                    matches!(value, SqlValueLiteral::NumericText(text) if format!("NumericText({text})") == expected),
+                    "{sql}: {value:?}"
+                ),
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+        // NULL arithmetic folds to NULL: the comparison answers no row.
+        for sql in [
+            "SELECT id FROM t WHERE id = 0 - NULL",
+            "SELECT id FROM t WHERE id = NULL + 1",
+            "SELECT id FROM t WHERE fl > 1 + NULL",
+        ] {
+            let wc = parser
+                .parse_select_where_clause(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .expect("has WHERE");
+            match &wc.conditions[0] {
+                Condition::Comparison { value, .. } => {
+                    assert!(is_null(value), "{sql}: {value:?}")
+                }
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+    }
+
+    /// A cast to a float type makes its operand a float of that width — how
+    /// Bind writes a float-typed parameter (`CAST('2.50' AS DOUBLE PRECISION)`,
+    /// `CAST('1e3' AS REAL)`) — never the NUMERIC text it would otherwise be.
+    #[test]
+    fn parse_dml_float_casts_carry_the_width() {
+        let parser = SqlFrontendParser::new();
+        let DmlStatement::Insert { values, .. } = parser
+            .parse_dml(
+                "INSERT INTO t (a, b, c, d) VALUES (CAST('2.50' AS DOUBLE PRECISION), \
+                 1e3::float8, CAST('0.10' AS REAL), 2.50)",
+            )
+            .expect("parse")
+            .expect("insert")
+        else {
+            panic!("an INSERT");
+        };
+        assert!(
+            matches!(&values[0][0], SqlValueLiteral::Float(f) if *f == 2.5),
+            "{:?}",
+            values[0][0]
+        );
+        assert!(
+            matches!(&values[0][1], SqlValueLiteral::Float(f) if *f == 1000.0),
+            "{:?}",
+            values[0][1]
+        );
+        assert!(
+            matches!(&values[0][2], SqlValueLiteral::Float32(f) if *f == 0.1),
+            "{:?}",
+            values[0][2]
+        );
+        assert!(
+            matches!(&values[0][3], SqlValueLiteral::NumericText(text) if text == "2.50"),
+            "{:?}",
+            values[0][3]
+        );
+    }
+
+    fn inserted_literal(sql: &str) -> Result<SqlValueLiteral> {
+        match SqlFrontendParser::new().parse_dml(sql)? {
+            Some(DmlStatement::Insert { values, .. }) => Ok(values[0][0].clone()),
+            _ => Err(anyhow!("expected INSERT")),
+        }
+    }
+
+    /// A cast to an integer type is an integer value, as PostgreSQL reads it:
+    /// a NUMERIC token rounds half AWAY from zero (`CAST(2.5 AS int)` is 3),
+    /// a float half to even (`CAST(2.5::float8 AS int)` is 2), text is read by
+    /// the input function (`' 7 '` is 7, `'x'` 22P02) and a value past the type
+    /// is 22003 — so a TEXT column receives `7`, never `7.0` or `007`.
+    #[test]
+    fn parse_dml_integer_casts_round_and_read_as_postgresql() {
+        let value = inserted_literal;
+        for (expression, expected) in [
+            ("CAST(2.5 AS int)", 3),
+            ("CAST(-2.5 AS bigint)", -3),
+            ("CAST(0.5 AS int)", 1),
+            ("CAST(2.5::float8 AS int)", 2),
+            ("CAST(7.0 AS int)", 7),
+            ("CAST(1e3 AS bigint)", 1000),
+            ("CAST(' 7 ' AS int)", 7),
+            ("CAST('+7' AS smallint)", 7),
+            ("007::bigint", 7),
+            ("40000::bigint", 40000),
+            // A negative float rounded half to even keeps its sign.
+            ("CAST('-2.5' AS DOUBLE PRECISION)::int", -2),
+            ("CAST('-3.5' AS DOUBLE PRECISION)::int", -4),
+            (
+                "CAST('-2147483648.5' AS DOUBLE PRECISION)::int",
+                -2147483648,
+            ),
+            ("CAST('-2.5' AS REAL)::int", -2),
+            ("CAST('-0.5' AS DOUBLE PRECISION)::int", 0),
+            // Text is read as the input function reads it: `_` separators and
+            // the `0x` / `0o` / `0b` radix prefixes.
+            ("CAST('1_000' AS int)", 1000),
+            ("CAST('0x1F' AS int)", 31),
+            ("CAST('0o17' AS smallint)", 15),
+            ("CAST('0b101' AS bigint)", 5),
+        ] {
+            let got = value(&format!("INSERT INTO t (a) VALUES ({expression})"))
+                .unwrap_or_else(|e| panic!("{expression}: {e}"));
+            assert!(
+                matches!(&got, SqlValueLiteral::Integer(v) if *v == expected),
+                "{expression}: {got:?}"
+            );
+        }
+        let sqlstate = |expression: &str| {
+            value(&format!("INSERT INTO t (a) VALUES ({expression})")).expect_err("refused")
+        };
+        for (expression, code, message) in [
+            (
+                "CAST('x' AS int)",
+                "22P02",
+                "invalid input syntax for type integer: \"x\"",
+            ),
+            (
+                "CAST('2.5' AS int)",
+                "22P02",
+                "invalid input syntax for type integer: \"2.5\"",
+            ),
+            (
+                "CAST('' AS bigint)",
+                "22P02",
+                "invalid input syntax for type bigint: \"\"",
+            ),
+            (
+                "CAST('3000000000' AS int)",
+                "22003",
+                "value \"3000000000\" is out of range for type integer",
+            ),
+            (
+                "CAST('0x80000000' AS int)",
+                "22003",
+                "value \"0x80000000\" is out of range for type integer",
+            ),
+            (
+                "CAST('1__000' AS int)",
+                "22P02",
+                "invalid input syntax for type integer: \"1__000\"",
+            ),
+            ("CAST(40000 AS smallint)", "22003", "smallint out of range"),
+            ("CAST(2147483647.5 AS int)", "22003", "integer out of range"),
+            (
+                "CAST(1e30::float8 AS bigint)",
+                "22003",
+                "bigint out of range",
+            ),
+        ] {
+            let error = sqlstate(expression);
+            let violation =
+                proximadb_catalog::relational::find_relational_constraint_violation(&error)
+                    .unwrap_or_else(|| panic!("{expression}: untyped: {error}"));
+            assert_eq!(violation.sqlstate(), code, "{expression}: {violation:?}");
+            assert!(
+                violation.message.ends_with(message),
+                "{expression}: {}",
+                violation.message
+            );
+        }
+    }
+
+    /// A cast to text or boolean keeps that type: `CAST(3.5 AS text)` is the
+    /// text `3.5` (an integer column refuses it), `CAST(7.0 AS text)` is
+    /// `7.0`, `CAST(1e3 AS text)` is `1000`, and `CAST('1' AS boolean)` is
+    /// true where `CAST('2.5' AS boolean)` is 22P02.
+    #[test]
+    fn parse_dml_text_and_boolean_casts_keep_their_type() {
+        let value = |expression: &str| {
+            inserted_literal(&format!("INSERT INTO t (a) VALUES ({expression})"))
+        };
+        for (expression, expected) in [
+            ("CAST(7.0 AS text)", "7.0"),
+            ("CAST(7 AS text)", "7"),
+            ("CAST(1e3 AS text)", "1000"),
+            ("CAST(true AS text)", "true"),
+            ("CAST('x' AS text)", "x"),
+        ] {
+            let got = value(expression).unwrap_or_else(|e| panic!("{expression}: {e}"));
+            assert!(
+                matches!(&got, SqlValueLiteral::String(text) if text == expected),
+                "{expression}: {got:?}"
+            );
+        }
+        for (expression, expected) in [
+            ("CAST('true' AS boolean)", true),
+            ("CAST(' off ' AS boolean)", false),
+            ("CAST('1' AS boolean)", true),
+            ("CAST(2 AS boolean)", true),
+            ("CAST(0 AS boolean)", false),
+        ] {
+            let got = value(expression).unwrap_or_else(|e| panic!("{expression}: {e}"));
+            assert!(
+                matches!(&got, SqlValueLiteral::Boolean(flag) if *flag == expected),
+                "{expression}: {got:?}"
+            );
+        }
+        let error = value("CAST('2.5' AS boolean)").expect_err("refused");
+        let violation = proximadb_catalog::relational::find_relational_constraint_violation(&error)
+            .unwrap_or_else(|| panic!("CAST('2.5' AS boolean): untyped: {error}"));
+        assert_eq!(violation.sqlstate(), "22P02", "{violation:?}");
+        assert!(
+            violation
+                .message
+                .ends_with("invalid input syntax for type boolean: \"2.5\""),
+            "{}",
+            violation.message
+        );
+    }
+
+    /// Constant arithmetic in VALUES folds as PostgreSQL types it: two
+    /// integers stay integers (division truncates, a zero divisor is 22012,
+    /// an overflow 22003), a NUMERIC operand makes an exact decimal (`5 / 2.0`
+    /// is `2.5`, which an integer column then rounds half away from zero), a
+    /// float operand a float; a comparison is not arithmetic and is left for
+    /// the frontend rather than reported as an overflow.
+    #[test]
+    fn parse_dml_folds_constant_arithmetic_with_sql_number_semantics() {
+        let value = inserted_literal;
+        let sql = |expression: &str| format!("INSERT INTO t (a) VALUES ({expression})");
+        for (expression, expected) in [
+            ("5 / 2", 2),
+            ("-9223372036854775808 % -1", 0),
+            ("2147483647::bigint + 1", 2147483648),
+            ("-5 / 2", -2),
+            ("7 % 4", 3),
+            ("2 + 0.5::int", 3),
+            ("2.5::int * 1", 3),
+        ] {
+            let got = value(&sql(expression)).unwrap_or_else(|e| panic!("{expression}: {e}"));
+            assert!(
+                matches!(&got, SqlValueLiteral::Integer(v) if *v == expected),
+                "{expression}: {got:?}"
+            );
+        }
+        for (expression, text) in [
+            ("1.20 + 2.30", "3.50"),
+            ("5 / 2.0", "2.5000000000000000"),
+            (
+                "1e25 / 20000000000000000000000000",
+                "0.50000000000000000000",
+            ),
+            ("5.0 / 2", "2.5000000000000000"),
+            ("-5.0 / 2", "-2.5000000000000000"),
+            ("1e3 + 1", "1001"),
+            ("5e-1 + 1", "1.5"),
+            ("-7.5 % 2", "-1.5"),
+            ("5.5 % 2.5", "0.5"),
+        ] {
+            let got = value(&sql(expression)).unwrap_or_else(|e| panic!("{expression}: {e}"));
+            assert!(
+                matches!(&got, SqlValueLiteral::NumericText(t) if t == text),
+                "{expression}: {got:?}"
+            );
+        }
+        assert!(value(&sql("NULL + 1")).is_ok_and(|value| is_null(&value)));
+        let got = value(&sql("2.5::float8 + 1")).expect("a float");
+        assert!(
+            matches!(&got, SqlValueLiteral::Float(f) if *f == 3.5),
+            "{got:?}"
+        );
+        for (expression, code) in [
+            ("1 / 0", "22012"),
+            ("1 % 0", "22012"),
+            ("1.0 / 0", "22012"),
+            ("1.0 / 0.0", "22012"),
+            ("2147483647 + 1", "22003"),
+            ("32767::smallint + 1::smallint", "22003"),
+            ("32767.0::smallint + 1::smallint", "22003"),
+            ("-CAST('-32768' AS SMALLINT)", "22003"),
+            ("-CAST('-9223372036854775808' AS BIGINT)", "22003"),
+            ("1e308::float8 * 2::float8", "22003"),
+            ("1e-300::float8 * 1e-300::float8", "22003"),
+            ("9223372036854775807 + 1", "22003"),
+            ("-9223372036854775807 - 2", "22003"),
+        ] {
+            let error = value(&sql(expression)).expect_err("refused");
+            let violation =
+                proximadb_catalog::relational::find_relational_constraint_violation(&error)
+                    .unwrap_or_else(|| panic!("{expression}: untyped: {error}"));
+            assert_eq!(violation.sqlstate(), code, "{expression}: {violation:?}");
+        }
+        // Not arithmetic: no typed violation, the frontend's to lower.
+        for expression in ["1 = 1", "1 AND 1", "'a' - 'b'", "TRUE + NULL"] {
+            let error = value(&sql(expression)).expect_err("not folded");
+            assert!(
+                proximadb_catalog::relational::find_relational_constraint_violation(&error)
+                    .is_none(),
+                "{expression}: {error}"
+            );
+        }
+    }
+
+    /// A NULL LIKE pattern is a NULL pattern, not the string "NULL", and a
+    /// cast to a float type in a WHERE is the value it casts to.
+    #[test]
+    fn a_null_like_pattern_is_null_and_a_float_cast_is_admitted_in_where() {
+        let parser = SqlFrontendParser::new();
+        for (sql, negated) in [
+            ("SELECT id FROM t WHERE txt NOT LIKE NULL", true),
+            ("SELECT id FROM t WHERE txt LIKE NULL", false),
+        ] {
+            let clause = parser
+                .parse_select_where_clause(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .expect("has WHERE");
+            let rendered = format!("{:?}", clause.conditions[0]);
+            assert!(
+                rendered.contains("pattern: Null,")
+                    && rendered.contains(&format!("negated: {negated}")),
+                "{sql}: {rendered}"
+            );
+        }
+        for (sql, expected) in [
+            ("SELECT id FROM t WHERE fl > 2.5::float8", "2.5"),
+            (
+                "SELECT id FROM t WHERE fl > CAST('1e3' AS DOUBLE PRECISION)",
+                "1000",
+            ),
+            ("SELECT id FROM t WHERE fl > CAST('-2.5' AS REAL)", "-2.5"),
+        ] {
+            let clause = parser
+                .parse_select_where_clause(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .expect("has WHERE");
+            let text = match &clause.conditions[0] {
+                Condition::Comparison { value, .. } => match value {
+                    SqlValueLiteral::Float(f) => f.to_string(),
+                    SqlValueLiteral::Float32(f) => f.to_string(),
+                    other => panic!("{sql}: {other:?}"),
+                },
+                other => panic!("{sql}: {other:?}"),
+            };
+            assert_eq!(text, expected, "{sql}");
+        }
+    }
+
+    /// A LIKE pattern keeps the type PostgreSQL's operator resolution gives
+    /// it: a string literal is untyped, `CAST('a' AS TEXT)` (a text-typed
+    /// parameter, as Bind writes it) is text, a number is the number it is
+    /// (`t LIKE 5` is `text ~~ integer`), and NULL is no pattern.
+    #[test]
+    fn like_patterns_carry_their_type() {
+        let parser = SqlFrontendParser::new();
+        let pattern = |sql: &str| match &parser
+            .parse_select_where_clause(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("has WHERE")
+            .conditions[0]
+        {
+            Condition::Like { pattern, .. } => format!("{pattern:?}"),
+            other => panic!("{sql}: {other:?}"),
+        };
+        assert_eq!(
+            pattern("SELECT id FROM t WHERE t LIKE 'a'"),
+            r#"String("a")"#
+        );
+        assert_eq!(
+            pattern("SELECT id FROM t WHERE t LIKE CAST('a%' AS TEXT)"),
+            r#"Text("a%")"#
+        );
+        assert_eq!(
+            pattern("SELECT id FROM t WHERE t LIKE 'a%bc'::varchar(2)"),
+            r#"Text("a%")"#
+        );
+        assert_eq!(pattern("SELECT id FROM t WHERE t LIKE 5"), "Integer(5)");
+        assert_eq!(pattern("SELECT id FROM t WHERE t LIKE NULL"), "Null");
+        assert_eq!(
+            pattern("SELECT id FROM t WHERE t LIKE CAST(NULL AS TEXT)"),
+            "TypedNull(String)"
+        );
+        // A pattern that is neither is still refused at parse.
+        assert!(
+            parser
+                .parse_select_where_clause("SELECT id FROM t WHERE t LIKE t2")
+                .is_err()
+        );
+    }
+
+    /// The typed refusal of a WHERE's constant arithmetic, as (SQLSTATE,
+    /// message), from the text of a SELECT.
+    fn where_violation(sql: &str) -> (String, String) {
+        let error = SqlFrontendParser::new()
+            .parse_select_where_clause(sql)
+            .expect_err("refused");
+        let violation = proximadb_catalog::relational::find_relational_constraint_violation(&error)
+            .unwrap_or_else(|| panic!("{sql}: {error:#}"));
+        (violation.sqlstate().to_string(), violation.message.clone())
+    }
+
+    /// `T 'text'` is `CAST('text' AS T)`, wherever a constant is read: a WHERE,
+    /// an assignment, and under a sign or another cast.
+    #[test]
+    fn a_typed_literal_is_a_cast_of_its_text() {
+        let parser = SqlFrontendParser::new();
+        let read = |value: &str| {
+            let sql = format!("SELECT id FROM t WHERE a = {value}");
+            let read = parser.parse_select_where_clause(&sql);
+            format!(
+                "{:?} | {:?}",
+                read.map(|clause| clause.expect("has WHERE").conditions)
+                    .map_err(|error| error.to_string()),
+                inserted_literal(&format!("INSERT INTO t (a) VALUES ({value})"))
+                    .map_err(|error| error.to_string()),
+            )
+        };
+        for data_type in [
+            "NUMERIC",
+            "SMALLINT",
+            "INTEGER",
+            "BIGINT",
+            "REAL",
+            "DOUBLE PRECISION",
+            "TEXT",
+            "VARCHAR",
+            "VARCHAR(2)",
+            "CHAR(2)",
+            "CHAR",
+            "CHARACTER",
+            "BOOLEAN",
+            "DATE",
+            "TIMESTAMP",
+            "UUID",
+        ] {
+            // `CHAR 'text'` has no length; `CAST('text' AS CHAR)` has one.
+            let cast_type = match data_type {
+                "CHAR" | "CHARACTER" => "bpchar",
+                stated => stated,
+            };
+            for text in [
+                "5",
+                " 5 ",
+                "-5",
+                "1.50",
+                "1e1",
+                "inf",
+                " NaN ",
+                "x",
+                "",
+                "1_000",
+                "0x1F",
+                "true",
+                "99999999999999999999",
+                "2026-01-15",
+                " 2026-01-15 05:00:00 ",
+                "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
+            ] {
+                for around in ["{}", "({})::text", "(-({}))::text", "-({})", "({})::int"] {
+                    let literal = format!("{data_type} '{text}'");
+                    let cast = format!("CAST('{text}' AS {cast_type})");
+                    let typed = around.replace("{}", &literal);
+                    assert_eq!(read(&typed), read(&around.replace("{}", &cast)), "{typed}");
+                }
+            }
+        }
+    }
+
+    /// A constant on the left of a comparison is folded before the column is
+    /// named: its overflow or zero divisor is 22003 / 22012 (it answered 0A000
+    /// or a bogus 42703 for a literal), and a constant that folds is compared
+    /// as the mirrored comparison of the column on the right.
+    #[test]
+    fn a_constant_on_the_left_of_a_comparison_is_folded_before_the_column_is_named() {
+        let parser = SqlFrontendParser::new();
+        let violation = where_violation;
+        for (sql, code, message) in [
+            (
+                "SELECT id FROM t WHERE - CAST('-9223372036854775808' AS BIGINT) = id",
+                "22003",
+                "bigint out of range",
+            ),
+            (
+                "SELECT id FROM t WHERE - CAST('-9223372036854775808' AS BIGINT) + 1 = id",
+                "22003",
+                "bigint out of range",
+            ),
+            (
+                "SELECT id FROM t WHERE 0 - CAST('-9223372036854775808' AS BIGINT) = id",
+                "22003",
+                "bigint out of range",
+            ),
+            (
+                "SELECT id FROM t WHERE - CAST('-32768' AS SMALLINT) = id",
+                "22003",
+                "smallint out of range",
+            ),
+            (
+                "SELECT id FROM t WHERE 2147483647 + 1 = id",
+                "22003",
+                "integer out of range",
+            ),
+            (
+                "SELECT id FROM t WHERE 1 / 0 = id",
+                "22012",
+                "division by zero",
+            ),
+        ] {
+            assert_eq!(
+                violation(sql),
+                (code.to_string(), message.to_string()),
+                "{sql}"
+            );
+        }
+        let comparison = |sql: &str| match &parser
+            .parse_select_where_clause(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("has WHERE")
+            .conditions[0]
+        {
+            Condition::Comparison {
+                column,
+                operator,
+                value,
+            } => (
+                column.clone(),
+                format!("{operator:?}"),
+                match value {
+                    SqlValueLiteral::Integer(v) => v.to_string(),
+                    SqlValueLiteral::NumericText(t) | SqlValueLiteral::String(t) => t.clone(),
+                    SqlValueLiteral::Null => "NULL".to_string(),
+                    other => panic!("{sql}: {other:?}"),
+                },
+            ),
+            other => panic!("{sql}: {other:?}"),
+        };
+        assert_eq!(
+            comparison("SELECT id FROM t WHERE -3 = id"),
+            ("id".to_string(), "Equal".to_string(), "-3".to_string())
+        );
+        assert_eq!(
+            comparison("SELECT id FROM t WHERE 1 + 2 = id"),
+            ("id".to_string(), "Equal".to_string(), "3".to_string())
+        );
+        assert_eq!(
+            comparison("SELECT id FROM t WHERE '1' = id"),
+            ("id".to_string(), "Equal".to_string(), "1".to_string())
+        );
+        assert_eq!(
+            comparison("SELECT id FROM t WHERE 1.5 = id"),
+            (
+                "id".to_string(),
+                "Equal".to_string(),
+                "2".to_string().replace("2", "1.5")
+            )
+        );
+        assert_eq!(
+            comparison("SELECT id FROM t WHERE NULL = id"),
+            ("id".to_string(), "Equal".to_string(), "NULL".to_string())
+        );
+        assert_eq!(
+            comparison("SELECT id FROM t WHERE 5 > id"),
+            ("id".to_string(), "LessThan".to_string(), "5".to_string())
+        );
+        assert_eq!(
+            comparison("SELECT id FROM t WHERE 5 <= id"),
+            (
+                "id".to_string(),
+                "GreaterThanOrEqual".to_string(),
+                "5".to_string()
+            )
+        );
+        // Not a constant on the left, or no column on the right: as before.
+        assert!(
+            parser
+                .parse_select_where_clause("SELECT id FROM t WHERE 1 = 2")
+                .is_err()
+        );
+        assert!(
+            parser
+                .parse_select_where_clause("SELECT id FROM t WHERE abs(id) = 1")
+                .is_err()
+        );
+    }
+
+    /// A literal as the typed-operand tests name it.
+    trait RenderLiteral {
+        fn render(&self) -> String;
+    }
+
+    impl RenderLiteral for SqlValueLiteral {
+        fn render(&self) -> String {
+            match self {
+                Self::Integer(value) => format!("Integer({value})"),
+                Self::NumericText(text) | Self::String(text) | Self::Text(text) => {
+                    format!(
+                        "{}({text})",
+                        match self {
+                            Self::NumericText(_) => "NumericText",
+                            Self::String(_) => "String",
+                            _ => "Text",
+                        }
+                    )
+                }
+                Self::Null | Self::TypedNull(_) => "Null".to_string(),
+                other => panic!("unexpected operand {other:?}"),
+            }
+        }
+    }
+
+    /// A text-typed parameter in WHERE arithmetic has no operator (42883, named
+    /// for both operand types) and is typed text in a comparison; a
+    /// numeric-typed one is NUMERIC: the arithmetic is PostgreSQL's numeric
+    /// arithmetic (never an integer fold's 22003) and the result a NUMERIC
+    /// token; a decimal literal takes part in it too.
+    #[test]
+    fn typed_text_and_numeric_parameters_in_where_arithmetic() {
+        let parser = SqlFrontendParser::new();
+        let violation = where_violation;
+        for (sql, message) in [
+            (
+                "SELECT id FROM t WHERE id = CAST('1' AS TEXT) + 1",
+                "operator does not exist: text + integer",
+            ),
+            (
+                "SELECT id FROM t WHERE i = 1 + CAST('1' AS TEXT)",
+                "operator does not exist: integer + text",
+            ),
+            (
+                "SELECT id FROM t WHERE i = CAST('1' AS TEXT) + CAST('1' AS TEXT)",
+                "operator does not exist: text + text",
+            ),
+            (
+                "SELECT id FROM t WHERE i = CAST('1' AS TEXT) * 2",
+                "operator does not exist: text * integer",
+            ),
+            (
+                "SELECT id FROM t WHERE i = CAST('1' AS TEXT) / 2",
+                "operator does not exist: text / integer",
+            ),
+            (
+                "SELECT id FROM t WHERE i = CAST('2' AS TEXT) - 1",
+                "operator does not exist: text - integer",
+            ),
+            (
+                "SELECT id FROM t WHERE i = CAST('1' AS TEXT) % 2",
+                "operator does not exist: text % integer",
+            ),
+            (
+                "SELECT id FROM t WHERE i = - CAST('1' AS TEXT)",
+                "operator does not exist: - text",
+            ),
+            (
+                "SELECT id FROM t WHERE id = CAST('1' AS VARCHAR) + 1",
+                "operator does not exist: text + integer",
+            ),
+        ] {
+            assert_eq!(
+                violation(sql),
+                ("42883".to_string(), message.to_string()),
+                "{sql}"
+            );
+        }
+        let operand = |sql: &str| {
+            match &parser
+                .parse_select_where_clause(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .expect("has WHERE")
+                .conditions[0]
+            {
+                Condition::Comparison { value, .. } => value.clone(),
+                other => panic!("{sql}: {other:?}"),
+            }
+            .render()
+        };
+        assert_eq!(
+            operand("SELECT id FROM t WHERE i = CAST('1' AS TEXT)"),
+            "Text(1)"
+        );
+        assert_eq!(operand("SELECT id FROM t WHERE i = '1'::text"), "Text(1)");
+        assert_eq!(operand("SELECT id FROM t WHERE i = '1'"), "String(1)");
+        assert_eq!(
+            operand("SELECT id FROM t WHERE id = 2147483647 + CAST('1' AS NUMERIC)"),
+            "NumericText(2147483648)"
+        );
+        assert_eq!(
+            operand("SELECT id FROM t WHERE id = 9223372036854775807 + CAST('1' AS NUMERIC)"),
+            "NumericText(9223372036854775808)"
+        );
+        assert_eq!(
+            operand("SELECT id FROM t WHERE id = 1 + CAST('1.5' AS NUMERIC)"),
+            "NumericText(2.5)"
+        );
+        assert_eq!(
+            operand("SELECT id FROM t WHERE id = 1 + 1.5"),
+            "NumericText(2.5)"
+        );
+        assert_eq!(
+            operand("SELECT id FROM t WHERE id = CAST('3' AS NUMERIC) / 2"),
+            "NumericText(1.5000000000000000)"
+        );
+        assert_eq!(
+            operand("SELECT id FROM t WHERE id = CAST('4' AS NUMERIC) / 2"),
+            "NumericText(2.0000000000000000)"
+        );
+        assert_eq!(
+            operand("SELECT id FROM t WHERE id = CAST('3' AS NUMERIC) % 2"),
+            "NumericText(1)"
+        );
+        assert_eq!(
+            operand("SELECT id FROM t WHERE id = - CAST('1' AS NUMERIC)"),
+            "NumericText(-1)"
+        );
+        assert_eq!(
+            operand("SELECT id FROM t WHERE id = 1 + CAST(NULL AS NUMERIC)"),
+            "Null"
+        );
+        for (sql, code, message) in [
+            (
+                "SELECT id FROM t WHERE id = CAST('3' AS NUMERIC) / 0",
+                "22012",
+                "division by zero",
+            ),
+            (
+                "SELECT id FROM t WHERE id = 1.5 / 0",
+                "22012",
+                "division by zero",
+            ),
+        ] {
+            assert_eq!(
+                violation(sql),
+                (code.to_string(), message.to_string()),
+                "{sql}"
+            );
+        }
+        // An integer parameter still folds with its width: smallint +
+        // smallint is smallint (out of range past 32767), and smallint +
+        // integer is integer (32768), as PostgreSQL's.
+        assert_eq!(
+            violation(
+                "SELECT id FROM t WHERE i = CAST('20000' AS SMALLINT) + CAST('20000' AS SMALLINT)"
+            ),
+            ("22003".to_string(), "smallint out of range".to_string())
+        );
+        assert_eq!(
+            operand("SELECT id FROM t WHERE i = CAST('32767' AS SMALLINT) + 1"),
+            "Integer(32768)"
+        );
+        assert_eq!(
+            violation("SELECT id FROM t WHERE i = CAST('1' AS TEXT) + 1"),
+            (
+                "42883".to_string(),
+                "operator does not exist: text + integer".to_string()
+            )
+        );
+    }
+
+    /// Which operands PostgreSQL evaluates before it runs a FROM-less SELECT,
+    /// each read from PostgreSQL 19: `None` where it answers rows.
+    #[test]
+    fn constant_arithmetic_is_refused_only_where_it_is_evaluated() {
+        let zero = Some("22012");
+        for (sql, code) in [
+            ("SELECT CASE WHEN true THEN 1 ELSE 1/0 END", None),
+            ("SELECT CASE WHEN false THEN 1/0 ELSE 1 END", None),
+            ("SELECT CASE WHEN NULL THEN 1/0 ELSE 1 END", None),
+            ("SELECT CASE WHEN false THEN 1 ELSE 1/0 END", zero),
+            ("SELECT CASE WHEN true THEN 1/0 ELSE 1 END", zero),
+            ("SELECT CASE WHEN 1/0 = 1 THEN 1 END", zero),
+            ("SELECT CASE WHEN true THEN 1 WHEN 1/0 = 1 THEN 2 END", None),
+            (
+                "SELECT CASE WHEN false THEN 1 WHEN 1/0 = 1 THEN 2 END",
+                zero,
+            ),
+            ("SELECT CASE 1 WHEN 1 THEN 1 ELSE 1/0 END", None),
+            ("SELECT CASE 1 WHEN 2 THEN 1 ELSE 1/0 END", zero),
+            ("SELECT CASE 1 WHEN 1/0 THEN 1 ELSE 2 END", zero),
+            ("SELECT CASE 'a' WHEN 'a' THEN 1 ELSE 1/0 END", None),
+            ("SELECT CASE WHEN 1 < 2 THEN 1 ELSE 1/0 END", None),
+            ("SELECT CASE WHEN 1 >= 2 THEN 1 ELSE 1/0 END", zero),
+            ("SELECT CASE WHEN NOT 1.5 = 1 THEN 1 ELSE 1/0 END", None),
+            (
+                "SELECT CASE WHEN CAST('0' AS INTEGER) = 0 THEN 0 \
+                 ELSE 100 / CAST('0' AS INTEGER) END",
+                None,
+            ),
+            (
+                "SELECT CASE WHEN CAST('true' AS BOOLEAN) THEN 0 ELSE 1/0 END",
+                None,
+            ),
+            (
+                "SELECT CASE WHEN CAST(NULL AS INTEGER) IS NULL THEN 0 ELSE 1/0 END",
+                None,
+            ),
+            // Evaluated or not, an operator its types do not define.
+            (
+                "SELECT CASE WHEN true THEN 1 ELSE CAST('1' AS TEXT) + 1 END",
+                Some("42883"),
+            ),
+            (
+                "SELECT CASE WHEN true THEN 1 ELSE 9223372036854775807 + 1 END",
+                None,
+            ),
+            // A branch left out holds no arithmetic of a later one.
+            ("SELECT CASE WHEN true THEN 1 ELSE 1/0 END, 1/0", zero),
+            ("SELECT coalesce(1, 1/0)", None),
+            ("SELECT coalesce(NULL, 1, 1/0)", None),
+            ("SELECT coalesce(NULL, 1/0)", zero),
+            ("SELECT coalesce(1/0, 1)", zero),
+            ("SELECT nullif(1, 1/0)", zero),
+            ("SELECT greatest(1, 1/0)", zero),
+            ("SELECT false AND 1/0 = 1", None),
+            ("SELECT (1 = 1 AND false) AND 1/0 = 1", None),
+            ("SELECT 1/0 = 1 AND false", zero),
+            ("SELECT true AND 1/0 = 1", zero),
+            ("SELECT NULL AND 1/0 = 1", zero),
+            ("SELECT true OR 1/0 = 1", None),
+            ("SELECT false OR 1/0 = 1", zero),
+            ("SELECT 1/0 = 1 OR true", zero),
+            ("SELECT 1 WHERE false AND 1/0 = 1", None),
+            ("SELECT 1/0 WHERE false", zero),
+            ("SELECT 1 IN (1, 1/0)", zero),
+            ("SELECT -(-2147483648)", None),
+            ("SELECT -(2147483648) - 1", Some("22003")),
+            ("SELECT 0 - (-2147483648)", Some("22003")),
+            ("SELECT -(-CAST('-32768' AS SMALLINT))", Some("22003")),
+        ] {
+            let refused = crate::query::execution::datafusion_engine::constant_select::constant_arithmetic_postgresql_refuses_for_test(sql);
+            assert_eq!(
+                refused.as_ref().map(|error| error.sqlstate()),
+                code,
+                "{sql}"
+            );
+        }
+    }
+
+    /// The FROM-less SELECT's guard: the typed refusal of constant arithmetic
+    /// as the fold finds it, and nothing where it answers a value.
+    #[test]
+    fn constant_arithmetic_violation_is_the_folds_typed_refusal() {
+        let parser = SqlFrontendParser::new();
+        let parse = |sql: &str| {
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .remove(0)
+        };
+        let violation = |expr: &sqlparser::ast::Expr| {
+            parser
+                .folds_to_a_constant(expr)
+                .err()
+                .map(|v| (v.sqlstate().to_string(), v.message))
+        };
+        let expr = |sql: &str| match parse(sql) {
+            sqlparser::ast::Statement::Query(query) => match *query.body {
+                sqlparser::ast::SetExpr::Select(select) => match &select.projection[0] {
+                    sqlparser::ast::SelectItem::UnnamedExpr(expr) => expr.clone(),
+                    other => panic!("{sql}: {other:?}"),
+                },
+                other => panic!("{sql}: {other:?}"),
+            },
+            other => panic!("{sql}: {other:?}"),
+        };
+        for (sql, code, message) in [
+            (
+                "SELECT 9223372036854775807 + 1",
+                "22003",
+                "bigint out of range",
+            ),
+            ("SELECT 2147483647 + 1", "22003", "integer out of range"),
+            (
+                "SELECT -9223372036854775808 - 1",
+                "22003",
+                "bigint out of range",
+            ),
+            (
+                "SELECT CAST('16384' AS SMALLINT) + CAST('16384' AS SMALLINT)",
+                "22003",
+                "smallint out of range",
+            ),
+            (
+                "SELECT CAST('2147483647' AS INTEGER) + 1",
+                "22003",
+                "integer out of range",
+            ),
+            (
+                "SELECT CAST('46341' AS INTEGER) * CAST('46341' AS INTEGER)",
+                "22003",
+                "integer out of range",
+            ),
+            ("SELECT 1 / 0", "22012", "division by zero"),
+            ("SELECT 1 % 0", "22012", "division by zero"),
+            (
+                "SELECT CAST('1' AS TEXT) + 1",
+                "42883",
+                "operator does not exist: text + integer",
+            ),
+            (
+                "SELECT 0e10000000000",
+                "22003",
+                "value overflows numeric format",
+            ),
+            (
+                "SELECT 1e131072::numeric",
+                "22003",
+                "value overflows numeric format",
+            ),
+        ] {
+            let expression = expr(sql);
+            assert_eq!(
+                violation(&expression),
+                Some((code.to_string(), message.to_string())),
+                "{sql}"
+            );
+            let refused = crate::query::execution::datafusion_engine::constant_select::constant_arithmetic_postgresql_refuses_for_test(sql);
+            assert_eq!(
+                refused
+                    .as_ref()
+                    .map(|e| (e.sqlstate().to_string(), e.clone().into_message())),
+                Some((code.to_string(), message.to_string())),
+                "{sql} (statement)"
+            );
+        }
+        for sql in [
+            "SELECT 1 + 1",
+            "SELECT 32767 + 1",
+            "SELECT 2147483648 + 1",
+            "SELECT 1 + 1.5",
+            "SELECT 1 + NULL",
+            "SELECT CAST('32767' AS SMALLINT) + 1",
+            "SELECT 2 ^ 63",
+            "SELECT abs(1)",
+            "SELECT 'a' || 'b'",
+            "SELECT 1e400",
+            "SELECT 0e200",
+            "SELECT 0.1e131072",
+        ] {
+            assert_eq!(violation(&expr(sql)), None, "{sql}");
+        }
+    }
+
     #[test]
     fn parse_select_where_clause_preserves_or_and_nested_grouping() {
         let parser = SqlFrontendParser::new();
@@ -2592,6 +6073,26 @@ mod tests {
             }
             other => panic!("expected nested OR subtree, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn postgres_select_where_keeps_quoted_case_and_folds_unquoted_columns() -> Result<()> {
+        let parser = SqlFrontendParser::new();
+        let clause = parser
+            .parse_select_where_clause(
+                r#"SELECT t.score FROM t WHERE t.SCORE = 3 AND "Score" = 7"#,
+            )?
+            .ok_or_else(|| anyhow!("expected a WHERE clause"))?;
+        let [
+            Condition::Comparison { column: folded, .. },
+            Condition::Comparison { column: quoted, .. },
+        ] = clause.conditions.as_slice()
+        else {
+            panic!("expected two predicates");
+        };
+        assert_eq!(folded, "t.score");
+        assert_eq!(quoted, "Score");
+        Ok(())
     }
 
     #[test]
@@ -3230,22 +6731,7 @@ impl SqlFrontendParser {
             return Ok(Some(result));
         }
 
-        let statements = Parser::parse_sql(&self.dialect, sql)
-            .map_err(|e| anyhow!("SQL parsing failed: {}", e))?;
-
-        if statements.is_empty() {
-            return Err(anyhow!("No SQL statements found"));
-        }
-
-        if statements.len() > 1 {
-            return Err(anyhow!(
-                "Multiple statements not supported, found {}",
-                statements.len()
-            ));
-        }
-
-        let statement = &statements[0];
-        self.try_convert_ddl(statement)
+        self.try_convert_ddl(&self.only_statement(sql)?)
     }
 
     /// Intercept `ALTER TABLE <name> MATERIALIZE` before sqlparser (MATERIALIZE is a
@@ -3351,7 +6837,7 @@ impl SqlFrontendParser {
 
         // Parse the type via a dummy CREATE TABLE so we reuse convert_data_type.
         let dummy_sql = format!("CREATE TABLE _proxima_dummy (x {type_str});");
-        let dummy_stmts = Parser::parse_sql(&self.dialect, &dummy_sql)
+        let dummy_stmts = parse_admitted(&dummy_sql, &self.dialect)
             .map_err(|e| anyhow!("Invalid type '{}' in PROMOTE PROPS KEY: {}", type_str, e))?;
 
         let column_type = match dummy_stmts.first() {
@@ -4732,8 +8218,29 @@ mod parse_explain_kind_tests {
         assert_eq!(kind("SELECT * FROM t"), None);
     }
 
-    /// Round 3 (L1): every PostgreSQL Boolean spelling, quoted or not, any
-    /// case — truthy executes, falsy plans only.
+    #[test]
+    fn parse_explain_kind_distinguishes_queries_from_options() {
+        let query = "(SELECT 1) UNION ALL SELECT 2";
+        for (prefix, analyze) in [
+            ("EXPLAIN", false),
+            ("EXPLAIN ANALYZE", true),
+            ("EXPLAIN (FORMAT 'json', ANALYZE, SERIALIZE binary)", true),
+        ] {
+            assert_eq!(kind(&format!("{prefix} {query}")), Some((analyze, query)));
+        }
+    }
+
+    #[test]
+    fn parse_explain_kind_requires_whole_keywords() {
+        for sql in [
+            "EXPLAINANALYZE SELECT 1",
+            "EXPLAIN ANALYZESELECT 1",
+            "EXPLAIN ANALYZEINSERT INTO t VALUES (1)",
+        ] {
+            assert!(parse_explain_kind(sql).is_err(), "{sql}");
+        }
+    }
+
     #[test]
     fn parse_explain_kind_accepts_postgres_boolean_spellings() {
         for truthy in ["on", "TRUE", "1", "yes", "Y", "t", "'on'", "\"True\""] {
@@ -4770,6 +8277,8 @@ mod parse_explain_kind_tests {
             "EXPLAIN (x ANALYZE) DELETE FROM t",
             "EXPLAIN (ANALYZE on off) DELETE FROM t",
             "EXPLAIN (FORMAT) DELETE FROM t",
+            "EXPLAIN (ANALYZE, FORMAT bogus) SELECT 1",
+            "EXPLAIN (ANALYZE, SERIALIZE bogus) SELECT 1",
             "EXPLAIN (, ANALYZE) DELETE FROM t",
             "EXPLAIN (ANALYZE DELETE FROM t",
             "EXPLAIN VERBOSE DELETE FROM t",

@@ -3,6 +3,7 @@ use super::{
 };
 // Tests below pin process-global gates/env; serialized on the shared lock
 // because the plain `cargo test --lib` runner shares one process.
+use crate::core::search::mvcc_resolution::DeadWinners;
 use crate::storage::engines::sst::blocks::SstRecord;
 use crate::storage::engines::sst::{
     Compaction, CompactionPriority, CompactionStats, CompactionTask, SstConfig,
@@ -71,6 +72,22 @@ async fn assert_listing_refreshes_then_hits(
     assert_eq!(files, expected);
     assert_eq!(lists, 0, "the next query must reuse the refreshed listing");
     Ok(())
+}
+
+/// The compaction published `output` in place of `inputs`: the output exists,
+/// every input is gone and discovery lists the output at once. Its bytes.
+async fn output_replaced_inputs(
+    engine: &crate::storage::engines::sst::SstEngine,
+    directory: &str,
+    output: &PathBuf,
+    inputs: &[PathBuf],
+) -> anyhow::Result<Vec<u8>> {
+    assert!(output.exists(), "the compacted segment exists");
+    for input in inputs {
+        assert!(!input.exists(), "{input:?} was replaced by the compaction");
+    }
+    assert_listing_refreshes_then_hits(engine, directory, std::slice::from_ref(output)).await?;
+    Ok(std::fs::read(output)?)
 }
 
 /// Inspect the actual durable publication before the executor can retire any
@@ -195,9 +212,9 @@ async fn check_retirement_listing(pending: bool) -> anyhow::Result<()> {
     let input_url = format!("file://{}", input.display());
     if pending {
         super::retirement_ledger::record_pending(root.path(), &output, &[input_url]).await?;
-        let (files, lists) = traced_listing(&engine, &directory).await?;
-        assert_eq!(files, [output.clone()].into_iter().collect());
-        assert_eq!(lists, 0, "pending inputs are filtered on a cache hit");
+        // The cached listing might lack the output: listed anew, once.
+        assert_listing_refreshes_then_hits(&engine, &directory, std::slice::from_ref(&output))
+            .await?;
         compaction.drain_pending_for_dir(root.path()).await?;
     } else {
         assert!(
@@ -249,6 +266,7 @@ async fn test_compaction_task_scheduling() {
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
 
     crate::observability::io_trace::with_collection_scope(
@@ -289,6 +307,7 @@ async fn td_compact6_schedule_dedups_same_output_at_enqueue() {
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     assert!(manager.schedule_compaction(mk_task()).await.unwrap());
     // Second schedule for the same output file is deduped at enqueue (the
@@ -333,6 +352,7 @@ async fn compaction_morsel_admission_rejects_overlapping_inputs() {
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
 
     assert!(manager.schedule_compaction(task(1)).await.unwrap());
@@ -509,6 +529,18 @@ fn sc5_duplicate_tier_by_level_tag_last_wins() {
     );
 }
 
+/// TD-RDSTRAT-15: a follow-up task compacts under the collection's metric too,
+/// so its output is calibrated like the first.
+#[test]
+fn a_follow_up_task_keeps_the_collections_metric() {
+    use proximadb_distance_kernel::engine::DistanceMetric;
+    let mut origin = sc5_tier_task("/nonexistent/L1_a.pax", None);
+    origin.distance_metric = Some(DistanceMetric::Cosine);
+    let mut follow_up = sc5_tier_task("/nonexistent/L2_a.pax", None);
+    follow_up.inherit_collection_intent(&origin);
+    assert_eq!(follow_up.distance_metric, Some(DistanceMetric::Cosine));
+}
+
 /// Shared builder for the TD-TIER-1 SC5 tier-adoption tests: a task for one
 /// fixed collection dir whose output file and tier the test overrides.
 fn sc5_tier_task(output: &str, access_tier: Option<ObjectAccessTier>) -> CompactionTask {
@@ -529,6 +561,7 @@ fn sc5_tier_task(output: &str, access_tier: Option<ObjectAccessTier>) -> Compact
         vector_quant: None,
         access_tier,
         min_live_segments: None,
+        distance_metric: None,
     }
 }
 
@@ -771,6 +804,7 @@ async fn td_compact6_worker_clears_training_in_flight_after_completion() {
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     manager.schedule_compaction(task).await.unwrap();
 
@@ -915,6 +949,7 @@ async fn test_sst_compaction_expired_deletion_unit() -> anyhow::Result<()> {
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
 
     // Create config and perform compaction
@@ -1130,8 +1165,12 @@ fn canonical_compaction_prepare_preserves_record_and_embedding_ownership() {
         .as_fp32_slice()
         .map(<[f32]>::as_ptr);
 
-    let prepared =
-        Compaction::prepare_canonical_records(vec![record], now_ns, MergedVectorTracking::Disabled);
+    let prepared = Compaction::prepare_canonical_records(
+        vec![record],
+        now_ns,
+        DeadWinners::Drop,
+        MergedVectorTracking::Disabled,
+    );
 
     assert_eq!(prepared.records.len(), 1);
     let retained = &prepared.records[0];
@@ -1172,6 +1211,7 @@ fn background_compaction_skips_dead_merged_vector_stats_copy() {
     let background = Compaction::prepare_canonical_records(
         vec![make_record()],
         now_ns,
+        DeadWinners::Drop,
         MergedVectorTracking::Disabled,
     );
     assert_eq!(background.records.len(), 1);
@@ -1180,6 +1220,7 @@ fn background_compaction_skips_dead_merged_vector_stats_copy() {
     let enhanced = Compaction::prepare_canonical_records(
         vec![make_record()],
         now_ns,
+        DeadWinners::Drop,
         MergedVectorTracking::Enabled,
     );
     assert_eq!(enhanced.records.len(), 1);
@@ -1219,9 +1260,22 @@ fn canonical_compaction_prepare_accounts_expiry_and_old_tombstones() {
         ..ProximaRecord::default()
     };
 
+    // Kept markers are not counted as removed.
+    let kept = Compaction::prepare_canonical_records(
+        vec![active.clone(), expired.clone(), old_tombstone.clone()],
+        now_ns,
+        DeadWinners::Keep,
+        MergedVectorTracking::Disabled,
+    );
+    assert_eq!(kept.records.len(), 3);
+    assert_eq!(kept.expired_records_count, 0);
+    assert_eq!(kept.tombstones_removed_count, 0);
+    assert_eq!(kept.deleted_vector_ids, vec!["deleted", "expired"]);
+
     let prepared = Compaction::prepare_canonical_records(
         vec![active, expired, old_tombstone],
         now_ns,
+        DeadWinners::Drop,
         MergedVectorTracking::Disabled,
     );
 
@@ -1230,6 +1284,134 @@ fn canonical_compaction_prepare_accounts_expiry_and_old_tombstones() {
     assert_eq!(prepared.expired_records_count, 1);
     assert_eq!(prepared.tombstones_removed_count, 1);
     assert_eq!(prepared.deleted_vector_ids, vec!["deleted", "expired"]);
+}
+
+/// Both compaction paths keep dead winners as markers without a vector while another segment exists,
+/// and remove them when none does (TD-MVCCRES-3). More markers than live rows must not stop the
+/// clustering, which needs 64 vectors.
+#[tokio::test]
+async fn a_dead_winner_is_kept_until_every_segment_is_read() -> anyhow::Result<()> {
+    use crate::core::config::CompactionConfig;
+    use crate::storage::engines::sst::segment_format::{read_segment_records, write_pax_segment};
+    use proximadb_block_format::VectorQuant;
+    use proximadb_records::{EmbeddingCell, ProximaRecord};
+
+    let row = |i: usize, oid: String, valid_to_ns| ProximaRecord {
+        oid,
+        created_at_ns: 1,
+        updated_at_ns: 1,
+        valid_to_ns,
+        embeddings: vec![EmbeddingCell::new_fp32(
+            "",
+            "dense",
+            2,
+            vec![i as f32, (i % 7) as f32],
+        )],
+        ..ProximaRecord::default()
+    };
+    for spill in [false, true] {
+        // The other segment has a name that compaction never selects, and counts all the same.
+        for (other, live_rows) in [
+            (Some("L0_recovery_x.pax"), 63),
+            (Some("L0_recovery_x.pax"), 64),
+            // Markers only.
+            (Some("L0_recovery_x.pax"), 0),
+            (None, 63),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let scratch = tempfile::tempdir()?;
+            let write = |name: &str, rows: &[ProximaRecord]| {
+                let path = dir.path().join(name);
+                write_pax_segment(&path, rows, "c", 1, VectorQuant::RaBitQ, None, None)
+                    .map(|_| path)
+            };
+            let live: Vec<_> = (0..live_rows)
+                .map(|i| row(i, format!("live{i}"), None))
+                .collect();
+            let mut dead: Vec<_> = (0..80)
+                .map(|i| row(i, format!("dead{i}"), Some(5)))
+                .collect();
+            dead.push(row(0, "deleted".into(), Some(0)));
+            let mut inputs = vec![write("L0_20260101T000000_0000000b.pax", &dead)?];
+            if live_rows > 0 {
+                inputs.push(write("L0_20260101T000000_0000000a.pax", &live)?);
+            }
+            if let Some(name) = other {
+                write(name, &[row(0, "dead0".into(), None)])?;
+            }
+            let mut output = dir.path().join("L1_20260101T000000_00000001.pax");
+            let config = SstConfig {
+                compaction_config: Some(CompactionConfig {
+                    spill_enabled: spill,
+                    spill_directory: Some(scratch.path().display().to_string()),
+                    ..CompactionConfig::default()
+                }),
+                ..SstConfig::default()
+            };
+            let compaction = Compaction::new(config.clone()).await?;
+            let mut task = CompactionTask {
+                collection_object_id: 7,
+                collection_identity: crate::core::stable_id::CollectionIdentity::default(),
+                level: 0,
+                input_files: inputs,
+                input_bytes: 0,
+                output_file: output.clone(),
+                priority: CompactionPriority::High,
+                block_size_kb: None,
+                compression_config: None,
+                precision_hint: None,
+                rg_layout: None,
+                vector_quant: Some(VectorQuant::RaBitQ),
+                access_tier: None,
+                min_live_segments: None,
+                distance_metric: None,
+            };
+            // Without a listing that shows its inputs, a compaction cannot know that it reads all.
+            let mut elsewhere = task.clone();
+            elsewhere.output_file = scratch.path().join("L1_out.pax");
+            assert_eq!(compaction.dead_winners(&elsewhere).await, DeadWinners::Keep);
+            elsewhere.output_file = dir.path().join("missing/L1_out.pax");
+            assert_eq!(compaction.dead_winners(&elsewhere).await, DeadWinners::Keep);
+
+            // The second round reads the markers that the first one wrote.
+            for round in 1..=2 {
+                if spill {
+                    let done = compaction
+                        .test_perform_local_spill_compaction(&task)
+                        .await?;
+                    assert!(done.is_ok(), "the spill path ran");
+                } else {
+                    compaction
+                        .perform_compaction_enhanced(&task, &config, None, None)
+                        .await?;
+                }
+                let rows = read_segment_records(&std::fs::read(&output)?, &[], &[], None)?;
+                let markers: Vec<_> = rows.iter().filter(|r| r.valid_to_ns.is_some()).collect();
+                let kept = if other.is_some() { 81 } else { 0 };
+                assert_eq!(
+                    markers.len(),
+                    kept,
+                    "spill {spill}, {other:?}, {live_rows} live, round {round}"
+                );
+                assert!(markers.iter().all(|r| r.embeddings.is_empty()));
+                assert_eq!(
+                    rows.len() - markers.len(),
+                    live_rows,
+                    "spill {spill}, {other:?}, {live_rows} live, round {round}"
+                );
+                if live_rows == 0 {
+                    // There is no vector that this encoding could lose.
+                    task.vector_quant = Some(VectorQuant::RawF32);
+                }
+                task.input_files = vec![output];
+                output = dir
+                    .path()
+                    .join(format!("L2_20260101T000000_0000000{round}.pax"));
+                task.output_file = output.clone();
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1322,6 +1504,7 @@ async fn check_canonical_compaction_listing(
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     if cancel_after_move {
         return assert_listing_after_cancelled_publication(
@@ -1358,12 +1541,13 @@ async fn check_canonical_compaction_listing(
 
     assert_eq!(stats.base_stats.files_merged, 2);
     assert_eq!(stats.merged_vectors.len(), 4);
-    assert!(output.exists());
-    assert!(!input_a.exists());
-    assert!(!input_b.exists());
-    assert_listing_refreshes_then_hits(&engine, &directory, std::slice::from_ref(&output)).await?;
-
-    let output_bytes = std::fs::read(&output)?;
+    let output_bytes = output_replaced_inputs(
+        &engine,
+        &directory,
+        &output,
+        &[input_a.clone(), input_b.clone()],
+    )
+    .await?;
     let output_records = read_segment_records(&output_bytes, &[], &[], None)?;
     assert_eq!(output_records.len(), 4);
     assert!(
@@ -1404,36 +1588,38 @@ async fn check_local_spill_compaction_listing(
         CompactionExecutionMode, CompactionResourceUsage, plan_compaction_resources,
     };
     use crate::storage::engines::sst::segment_format::{
-        read_segment_records, write_pax_segment_compacted,
+        read_segment_records, write_pax_segment_compacted_shredded_with_fingerprint,
     };
-    use proximadb_block_format::VectorQuant;
+    use proximadb_block_format::{ShredColumn, VectorQuant, col_id};
     use proximadb_hardware::MemorySnapshot;
     use proximadb_records::{EmbeddingCell, ProximaRecord};
     use tempfile::tempdir;
 
     const MIB: u64 = 1024 * 1024;
-    struct RecordVersionGate(Option<std::ffi::OsString>);
-    impl RecordVersionGate {
-        fn enable() -> Self {
-            let previous = std::env::var_os("PROXIMADB_PAX_RECORD_VERSION");
+    struct WriteGate(&'static str, Option<std::ffi::OsString>);
+    impl WriteGate {
+        fn enable(name: &'static str) -> Self {
+            let previous = std::env::var_os(name);
             // SAFETY: CI runs each test in an isolated nextest process. This
             // test is the only code in that process touching this unique gate.
-            unsafe { std::env::set_var("PROXIMADB_PAX_RECORD_VERSION", "1") };
-            Self(previous)
+            unsafe { std::env::set_var(name, "1") };
+            Self(name, previous)
         }
     }
-    impl Drop for RecordVersionGate {
+    impl Drop for WriteGate {
         fn drop(&mut self) {
             // SAFETY: paired restoration in the same isolated test process.
             unsafe {
-                match self.0.take() {
-                    Some(previous) => std::env::set_var("PROXIMADB_PAX_RECORD_VERSION", previous),
-                    None => std::env::remove_var("PROXIMADB_PAX_RECORD_VERSION"),
+                match self.1.take() {
+                    Some(previous) => std::env::set_var(self.0, previous),
+                    None => std::env::remove_var(self.0),
                 }
             }
         }
     }
     let _listing_cache = ListingCacheTestGuard::enable();
+    let _filter_region_gate = WriteGate::enable("PROXIMADB_PAX_WRITE_FILTER_REGION");
+    let shred_spec = [ShredColumn::untyped("partition", col_id::USER_BASE)];
     let root = tempdir()?;
     let scratch = root.path().join("spill");
     let input_a = root.path().join("segment_L0_a.pax");
@@ -1455,34 +1641,36 @@ async fn check_local_spill_compaction_listing(
                         .map(|dimension| row as f32 + dimension as f32 * 0.01 + value_offset)
                         .collect(),
                 )],
+                props: [(
+                    "partition".into(),
+                    proximadb_records::ProximaTreeNode::Value(
+                        proximadb_records::ProximaValue::Int64(((row as u64 + version) % 2) as i64),
+                    ),
+                )]
+                .into_iter()
+                .collect(),
                 ..ProximaRecord::default()
             })
             .collect::<Vec<_>>()
     };
     {
-        let _record_version_gate = RecordVersionGate::enable();
-        write_pax_segment_compacted(
-            &input_a,
-            &records(1, 0.0),
-            "7",
-            1,
-            VectorQuant::RaBitQ,
-            VectorQuant::Sq8,
-            false,
-            Some(1_024),
-            None,
-        )?;
-        write_pax_segment_compacted(
-            &input_b,
-            &records(2, 100.0),
-            "7",
-            1,
-            VectorQuant::RaBitQ,
-            VectorQuant::Sq8,
-            false,
-            Some(1_024),
-            None,
-        )?;
+        let _record_version_gate = WriteGate::enable("PROXIMADB_PAX_RECORD_VERSION");
+        for (input, version, offset) in [(&input_a, 1, 0.0), (&input_b, 2, 100.0)] {
+            write_pax_segment_compacted_shredded_with_fingerprint(
+                input,
+                &records(version, offset),
+                "7",
+                0,
+                1,
+                VectorQuant::RaBitQ,
+                VectorQuant::Sq8,
+                false,
+                Some(1_024),
+                &shred_spec,
+                None,
+                None,
+            )?;
+        }
     }
     let input_bytes = std::fs::metadata(&input_a)?.len() + std::fs::metadata(&input_b)?.len();
 
@@ -1545,6 +1733,7 @@ async fn check_local_spill_compaction_listing(
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     let assert_no_task_scratch = |root: &std::path::Path| -> anyhow::Result<()> {
         for owner in std::fs::read_dir(root)? {
@@ -1694,11 +1883,32 @@ async fn check_local_spill_compaction_listing(
 
     assert_eq!(stats.files_merged, 2);
     assert!(stats.bytes_written > 0);
-    assert!(output.exists());
-    assert!(!input_a.exists());
-    assert!(!input_b.exists());
-    assert_listing_refreshes_then_hits(&engine, &directory, std::slice::from_ref(&output)).await?;
-    let output_records = read_segment_records(&std::fs::read(&output)?, &[], &[], None)?;
+    let output_bytes = output_replaced_inputs(
+        &engine,
+        &directory,
+        &output,
+        &[input_a.clone(), input_b.clone()],
+    )
+    .await?;
+    let footer =
+        crate::storage::engines::sst::segment_format::checked_complete_footer(&output_bytes)?
+            .expect("compacted PAX footer");
+    let (offset, length) = footer
+        .filter_region
+        .expect("spill compaction must emit Region E for the input shred spec")
+        .column("partition")
+        .expect("compacted filter column");
+    let column = proximadb_storage_common::filter_region::FilterColumn::parse(
+        &output_bytes[offset as usize..(offset + length) as usize],
+    )?;
+    let output_records = read_segment_records(&output_bytes, &[], &[], None)?;
+    for (row, record) in output_records.iter().enumerate() {
+        let index: i64 = record.oid.trim_start_matches("oid-").parse()?;
+        assert_eq!(
+            column.literal(row)?,
+            Some(&serde_json::json!((index + 2) % 2))
+        );
+    }
     assert_eq!(output_records.len(), 128);
     assert!(
         output_records
@@ -1955,6 +2165,7 @@ async fn spill_quant_fixture(
         vector_quant: Some(collection_quant),
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     Ok(SpillQuantFixture {
         _root: root,
@@ -2144,6 +2355,7 @@ async fn tier_probe_read_error_aborts_and_keeps_exact_inputs() -> anyhow::Result
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     let result = compaction
         .perform_compaction_enhanced(&task, &config, None, None)
@@ -2191,23 +2403,57 @@ async fn ownerless_compaction_skips_publication_before_listing() -> anyhow::Resu
     Ok(())
 }
 
-/// TD-PAXDIR-1 D3: with the shared-model and directory write gates on, a
-/// compaction classifies its output with the collection's shared cell space
-/// (read from the published centroid directory beside the inputs) instead of
-/// training a new model, and republishes the directory for the output.
-#[tokio::test]
-#[serial]
-async fn shared_model_gate_classifies_compaction_output_with_the_collection_model()
--> anyhow::Result<()> {
-    use crate::storage::engines::sst::centroid_directory_publisher::{
-        load_newest_directory, publish_centroid_directory, read_segment_a0,
-    };
-    use crate::storage::engines::sst::segment_format::write_pax_segment_compacted;
-    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
-    use proximadb_block_format::VectorQuant;
-    use proximadb_records::{EmbeddingCell, ProximaRecord};
-    use proximadb_storage_filesystem_types::FileSystem;
+use crate::storage::engines::sst::centroid_directory_publisher::{
+    load_newest_directory, publish_centroid_directory, read_segment_a0,
+};
+use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
+use proximadb_storage_filesystem_types::FileSystem;
 
+/// The same vectors under different oids: every output row lies inside the
+/// shared model's trained radii, so no drift retrain can fire.
+fn shared_model_records(prefix: &str, rows: usize) -> Vec<proximadb_records::ProximaRecord> {
+    (0..rows)
+        .map(|i| proximadb_records::ProximaRecord {
+            oid: format!("{prefix}-{i:04}"),
+            tenant_id: "t".into(),
+            created_at_ns: 1_000 + i as i64,
+            updated_at_ns: 1_000 + i as i64,
+            embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
+                "",
+                "dense",
+                16,
+                (0..16)
+                    .map(|d| (((i * 131 + d * 17) % 251) as f32) * 0.01)
+                    .collect(),
+            )],
+            ..proximadb_records::ProximaRecord::default()
+        })
+        .collect()
+}
+
+fn write_shared_model_segment(
+    path: &std::path::Path,
+    prefix: &str,
+    rows: usize,
+) -> anyhow::Result<()> {
+    use proximadb_block_format::VectorQuant;
+    crate::storage::engines::sst::segment_format::write_pax_segment_compacted(
+        path,
+        &shared_model_records(prefix, rows),
+        "collection-7",
+        1,
+        VectorQuant::RaBitQ,
+        VectorQuant::Sq8,
+        false,
+        Some(16 * 1024),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Coalesced segments with four trained cells, the centroid directory, and the
+/// shared collection model.
+fn enable_shared_model_gates() {
     // SAFETY: nextest runs each test in its own process.
     unsafe {
         for (gate, value) in [
@@ -2220,42 +2466,109 @@ async fn shared_model_gate_classifies_compaction_output_with_the_collection_mode
             std::env::set_var(gate, value);
         }
     }
+}
+
+fn shared_model_task(
+    input_files: Vec<std::path::PathBuf>,
+    output: &std::path::Path,
+) -> CompactionTask {
+    CompactionTask {
+        collection_object_id: 7,
+        collection_identity: crate::core::stable_id::CollectionIdentity::default(),
+        level: 0,
+        input_files,
+        input_bytes: 0,
+        output_file: output.to_path_buf(),
+        priority: CompactionPriority::High,
+        block_size_kb: None,
+        compression_config: None,
+        precision_hint: None,
+        rg_layout: None,
+        vector_quant: None,
+        access_tier: None,
+        min_live_segments: None,
+        distance_metric: None,
+    }
+}
+
+/// TD-IVF-3: beside a large segment with a narrow cell model, small compactions
+/// keep classifying into that model. Training there would give each output a
+/// cell space of its own and never replace the collection's model. The
+/// compaction that rewrites the large segment trains the wide model, and later
+/// small ones use it.
+#[tokio::test]
+#[serial]
+async fn small_compactions_keep_a_narrow_model_until_the_large_segment_is_rewritten()
+-> anyhow::Result<()> {
+    enable_shared_model_gates();
     let dir = tempfile::tempdir()?;
-    // The same vectors under different oids: every output row lies inside
-    // the shared model's trained radii, so no drift retrain can fire.
-    let records = |prefix: &str| -> Vec<ProximaRecord> {
-        (0..300)
-            .map(|i| ProximaRecord {
-                oid: format!("{prefix}-{i:04}"),
-                tenant_id: "t".into(),
-                created_at_ns: 1_000 + i as i64,
-                updated_at_ns: 1_000 + i as i64,
-                embeddings: vec![EmbeddingCell::new_fp32(
-                    "",
-                    "dense",
-                    16,
-                    (0..16)
-                        .map(|d| (((i * 131 + d * 17) % 251) as f32) * 0.01)
-                        .collect(),
-                )],
-                ..ProximaRecord::default()
-            })
-            .collect()
+    let fs = LocalFileSystem::new(LocalConfig::default()).await?;
+    let dir_url = dir.path().to_string_lossy().to_string();
+    let config = SstConfig::default();
+    let compaction = Compaction::new(config.clone()).await?;
+    let write_narrow = |name: &str, rows: usize| -> anyhow::Result<std::path::PathBuf> {
+        let path = dir.path().join(format!("segment_{name}.pax"));
+        // SAFETY: as above; the width a collection had before the floor.
+        unsafe { std::env::set_var("PROXIMADB_IVF_NCOMP", "2") };
+        write_shared_model_segment(&path, name, rows)?;
+        unsafe { std::env::remove_var("PROXIMADB_IVF_NCOMP") };
+        Ok(path)
     };
+    let compact = async |inputs: Vec<std::path::PathBuf>, name: &str| -> anyhow::Result<_> {
+        publish_centroid_directory(&fs, &dir_url).await?;
+        let output = dir.path().join(format!("segment_{name}.pax"));
+        let task = shared_model_task(inputs, &output);
+        crate::observability::io_trace::with_collection_scope(
+            Some("t"),
+            "bg:compaction",
+            compaction.perform_compaction_enhanced(&task, &config, None, None),
+        )
+        .await?;
+        let url = output.to_string_lossy().to_string();
+        let size = fs.metadata(&url).await?.size;
+        let a0 = read_segment_a0(&fs, &url, size).await?;
+        Ok((output, a0.expect("the output carries an A0").model))
+    };
+
+    let large = write_narrow("L2_large", 3_000)?;
+    let mut rewritten = vec![large];
+    for round in 0..2 {
+        let inputs = vec![
+            write_narrow(&format!("L0_{round}a"), 1_000)?,
+            write_narrow(&format!("L0_{round}b"), 1_000)?,
+        ];
+        let (output, model) = compact(inputs, &format!("L1_{round}")).await?;
+        assert_eq!(model.n_comp, 2, "round {round} classifies, not trains");
+        rewritten.push(output);
+        let directory = load_newest_directory(&fs, &dir_url).await;
+        let models = directory.map(|d| d.models.len());
+        assert_eq!(models, Some(1), "round {round}: one cell space");
+    }
+
+    let (_, wide) = compact(rewritten, "L2_rewritten").await?;
+    assert_eq!(wide.n_comp, 16, "the rewrite trains at the floor");
+
+    let inputs = vec![write_narrow("L0_2a", 1_000)?, write_narrow("L0_2b", 1_000)?];
+    let (_, after) = compact(inputs, "L1_2").await?;
+    assert_eq!(after.pca_components, wide.pca_components);
+    assert_eq!(after.centroids, wide.centroids, "one cell space again");
+    Ok(())
+}
+
+/// TD-PAXDIR-1 D3: with the shared-model and directory write gates on, a
+/// compaction classifies its output with the collection's shared cell space
+/// (read from the published centroid directory beside the inputs) instead of
+/// training a new model, and republishes the directory for the output.
+#[tokio::test]
+#[serial]
+async fn shared_model_gate_classifies_compaction_output_with_the_collection_model()
+-> anyhow::Result<()> {
+    enable_shared_model_gates();
+    let dir = tempfile::tempdir()?;
     let input_a = dir.path().join("segment_L0_a.pax");
     let input_b = dir.path().join("segment_L0_b.pax");
     for (path, prefix) in [(&input_a, "a"), (&input_b, "b")] {
-        write_pax_segment_compacted(
-            path,
-            &records(prefix),
-            "collection-7",
-            1,
-            VectorQuant::RaBitQ,
-            VectorQuant::Sq8,
-            false,
-            Some(16 * 1024),
-            None,
-        )?;
+        write_shared_model_segment(path, prefix, 300)?;
     }
     let fs = LocalFileSystem::new(LocalConfig::default()).await?;
     let dir_url = dir.path().to_string_lossy().to_string();
@@ -2274,22 +2587,7 @@ async fn shared_model_gate_classifies_compaction_output_with_the_collection_mode
     let output = dir.path().join("segment_L1_compacted.pax");
     let config = SstConfig::default();
     let compaction = Compaction::new(config.clone()).await?;
-    let task = CompactionTask {
-        collection_object_id: 7,
-        collection_identity: crate::core::stable_id::CollectionIdentity::default(),
-        level: 0,
-        input_files: vec![input_a, input_b],
-        input_bytes: 0,
-        output_file: output.clone(),
-        priority: CompactionPriority::High,
-        block_size_kb: None,
-        compression_config: None,
-        precision_hint: None,
-        rg_layout: None,
-        vector_quant: None,
-        access_tier: None,
-        min_live_segments: None,
-    };
+    let task = shared_model_task(vec![input_a, input_b], &output);
     crate::observability::io_trace::with_collection_scope(
         Some("t"),
         "bg:compaction",
@@ -2484,6 +2782,7 @@ async fn at_rest_compaction(
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     assert!(compaction.schedule_compaction(task).await?);
     assert!(
@@ -2510,6 +2809,210 @@ async fn at_rest_compaction(
 
 fn at_rest_delta(input_bytes: u64, output_bytes: u64) -> i64 {
     i64::try_from(output_bytes).unwrap_or(i64::MAX) - i64::try_from(input_bytes).unwrap_or(i64::MAX)
+}
+
+/// ADR-100 D3 (PR-2 review F7): a compaction task queued WITHOUT an owner in
+/// scope — from boot, recovery or any unscoped caller — takes its collection's
+/// owner from the catalog, by id, instead of billing the operator line's
+/// `ownerless_collection`. Driven through the worker, as on the server, and
+/// observed at the I/O boundary of a real compaction. Serialized on the default
+/// group with the recovery test that swaps the same process-global catalog
+/// slot, so neither sees the other's catalog.
+#[tokio::test]
+#[serial]
+async fn a_compaction_task_without_a_captured_owner_takes_its_collections_owner()
+-> anyhow::Result<()> {
+    use crate::storage::engines::sst::segment_format::write_pax_segment;
+    use crate::storage::persistence::filesystem::FilesystemFactory;
+    use crate::storage::transaction_coordinator::TransactionCoordinator;
+    use proximadb_block_format::VectorQuant;
+    use std::time::Duration;
+
+    // A collection id no other test compacts.
+    const COLLECTION: u64 = 9_100_000_007;
+    const OWNER: &str = "compaction-owner-9107";
+
+    let root = tempfile::tempdir()?;
+    let url = |name: &str| format!("file://{}/{}", root.path().display(), name);
+    let input_a = root.path().join("L0_a.pax");
+    let input_b = root.path().join("L0_b.pax");
+    let id = COLLECTION.to_string();
+    write_pax_segment(
+        &input_a,
+        &[at_rest_record("a", 1, 0), at_rest_record("b", 1, 1)],
+        &id,
+        1,
+        VectorQuant::Sq8,
+        None,
+        None,
+    )?;
+    write_pax_segment(
+        &input_b,
+        &[at_rest_record("c", 1, 2), at_rest_record("d", 1, 3)],
+        &id,
+        1,
+        VectorQuant::Sq8,
+        None,
+        None,
+    )?;
+    let size =
+        |path: &std::path::Path| -> anyhow::Result<u64> { Ok(std::fs::metadata(path)?.len()) };
+    let input_bytes = size(&input_a)? + size(&input_b)?;
+
+    // The catalog knows the collection and its owner.
+    let catalog = crate::testing::GlobalCatalogGuard::install_owned_collection(
+        "compaction-owner",
+        COLLECTION,
+        "owned-compaction",
+        OWNER,
+    )
+    .await?;
+
+    // Every request the compaction issues is seen with the owner the meter
+    // would attribute it to.
+    let mut factory = FilesystemFactory::create_default().await?;
+    let recorder = crate::storage::persistence::filesystem::test_object_store::record_local_backend(
+        &mut factory,
+    );
+
+    let factory = Arc::new(factory);
+    let coordinator = Arc::new(TransactionCoordinator::new(factory, None).await?);
+    let compaction = Arc::new(
+        Compaction::with_atomic_coordinator(SstConfig::default(), Some(coordinator)).await?,
+    );
+    compaction.start_workers(1).await?;
+    let task = CompactionTask {
+        collection_object_id: COLLECTION,
+        collection_identity: crate::core::stable_id::CollectionIdentity::default(),
+        level: 0,
+        input_files: vec![
+            PathBuf::from(url("L0_a.pax")),
+            PathBuf::from(url("L0_b.pax")),
+        ],
+        input_bytes,
+        output_file: PathBuf::from(url("L1_out.pax")),
+        priority: CompactionPriority::High,
+        block_size_kb: None,
+        compression_config: None,
+        precision_hint: None,
+        rg_layout: None,
+        vector_quant: None,
+        access_tier: None,
+        min_live_segments: None,
+        distance_metric: None,
+    };
+    // No owner in scope, as at boot, recovery or any unscoped caller.
+    assert!(crate::observability::io_trace::current_handle().is_none());
+    assert!(compaction.schedule_compaction(task).await?);
+    let quiesced = compaction
+        .await_compaction_quiescence(Duration::from_secs(60))
+        .await;
+    compaction.stop().await?;
+    // Put the slot back before asserting, so a failure leaks nothing.
+    catalog.restore().await;
+    assert!(quiesced, "compaction did not quiesce");
+
+    let owners = recorder.take();
+    let expected = Some((OWNER.to_string(), String::new()));
+    assert!(!owners.is_empty(), "the compaction issued no I/O");
+    assert!(
+        owners.iter().all(|owner| owner == &expected),
+        "every request of the compaction must be owned by the collection's tenant (none other, \
+         none with no owner at all, which strict mode would refuse): {owners:?}"
+    );
+    Ok(())
+}
+
+/// ADR-100 D3 (PR-2; ruling 2026-12-16): the reconciler sweep of a collection
+/// directory takes the directory's own owner, read from its path. A directory
+/// that names a tenant is that tenant's; one no tenant owns is the operator's
+/// under its OWN reason — neither the tenant of whatever task triggered the
+/// sweep, nor `ownerless_collection` (which means only a collection that has
+/// no owner). Observed at the I/O boundary.
+#[tokio::test]
+async fn the_retirement_sweep_takes_the_directorys_owner() -> anyhow::Result<()> {
+    use crate::observability::io_trace::with_collection_scope;
+    use crate::storage::engines::sst::retirement_ledger::{LedgerFile, PendingRetirement};
+    use crate::storage::persistence::filesystem::FilesystemFactory;
+    use crate::storage::persistence::filesystem::test_object_store::TestObjectStore;
+    use proximadb_storage_filesystem_types::FileSystem;
+
+    let store = TestObjectStore::new();
+    let mut filesystem = FilesystemFactory::create_default().await?;
+    filesystem.register_test_backend("s3", store.clone());
+    let mut compaction = Compaction::new(SstConfig::default()).await?;
+    compaction.filesystem_factory = Arc::new(filesystem);
+    let mut swept = std::collections::BTreeMap::new();
+    for dir in [
+        // A directory that names its tenant.
+        "s3://sweep-meter/data/acme/ns/orders/data",
+        // A decimal collection id no catalog row claims: nobody's.
+        "s3://sweep-meter/9107/data",
+    ] {
+        let ledger = LedgerFile {
+            version: 1,
+            updated_at: String::new(),
+            pending: vec![PendingRetirement {
+                output: format!("{dir}/L1.pax"),
+                inputs: vec![format!("{dir}/L0_gone.pax")],
+                recorded_at: String::new(),
+                attempts: 1,
+            }],
+        };
+        FileSystem::write(
+            store.as_ref(),
+            &format!("{dir}/retire-pending.json"),
+            &serde_json::to_vec(&ledger)?,
+            None,
+        )
+        .await?;
+        // Only what the sweep itself issues, not the seeding write above.
+        let from = store.requests().len();
+        // The sweep is triggered by whatever task happened to finish.
+        with_collection_scope(
+            Some("whoever-triggered-the-sweep"),
+            "bg:compaction",
+            compaction.sweep_collection_dir(dir.to_string()),
+        )
+        .await;
+        swept.insert(dir, (from, store.requests().len()));
+    }
+
+    let owner_of = |dir: &str| {
+        let (from, to) = swept[dir];
+        let owners: Vec<_> = store.requests()[from..to]
+            .iter()
+            .map(|request| {
+                (
+                    format!("{:?}", request.kind),
+                    request.path.rsplit('/').next().unwrap_or("").to_string(),
+                    request.owner.clone(),
+                )
+            })
+            .collect();
+        assert!(!owners.is_empty(), "the sweep of {dir} issued requests");
+        owners
+    };
+    let all = |dir: &str, owner: Option<(String, String)>| {
+        owner_of(dir).iter().all(|(_, _, seen)| seen == &owner)
+    };
+    assert!(
+        all(
+            "s3://sweep-meter/data/acme/ns/orders/data",
+            Some(("acme".to_string(), String::new()))
+        ),
+        "a directory that names its tenant is swept under that tenant: {:?}",
+        owner_of("s3://sweep-meter/data/acme/ns/orders/data")
+    );
+    assert!(
+        all(
+            "s3://sweep-meter/9107/data",
+            Some(("_operator".to_string(), "retirement_sweep".to_string()))
+        ),
+        "a directory nobody owns is swept on the operator line, under its own reason: {:?}",
+        owner_of("s3://sweep-meter/9107/data")
+    );
+    Ok(())
 }
 
 /// Bytes at rest: a compaction reports `output − inputs`, and here the output
@@ -2635,6 +3138,7 @@ async fn at_rest_compaction_reports_what_it_retired_when_the_obligation_is_unrec
         vector_quant: None,
         access_tier: None,
         min_live_segments: None,
+        distance_metric: None,
     };
     let compaction = Compaction::new(SstConfig::default()).await?;
     let config = SstConfig::default();

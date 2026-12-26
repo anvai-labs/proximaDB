@@ -41,7 +41,7 @@ use crate::catalog::CatalogManager;
 /// Mirrors the Iceberg-publish-failure counter (TD-USUB-9), including its
 /// lazy-and-tolerant registration: observability must never take down a DDL path,
 /// so a construction error yields `None` and a duplicate registration leaves a
-/// working-but-unexported counter. No `.expect()` — this is `src/` (mandate #4).
+/// working-but-unexported counter. No panicking expect — this is `src/` (mandate #4).
 ///
 /// **This counter is a smoke alarm, not a fix.** Guaranteed cleanup needs an
 /// orphan reaper that can find these objects without a catalog entry; see
@@ -820,6 +820,8 @@ impl DdlService {
                 self.alter_table(&table_name, changes, tenant).await
             }
             DdlStatement::CompactTable { name, full } => {
+                let parsed = proximadb_catalog::TableIdentifier::parse(&name);
+                Self::ensure_not_internal_graph_namespace(&parsed.namespace)?;
                 self.check_lease_for_write(tenant, &name).await?;
                 let compactor = self.collection_compactor.as_ref().ok_or_else(|| {
                     anyhow!(
@@ -866,6 +868,8 @@ impl DdlService {
                 )))
             }
             DdlStatement::MaterializeTable { name } => {
+                let parsed = proximadb_catalog::TableIdentifier::parse(&name);
+                Self::ensure_not_internal_graph_namespace(&parsed.namespace)?;
                 self.check_lease_for_write(tenant, &name).await?;
                 let materializer = self.materializer.as_ref().ok_or_else(|| {
                     anyhow!(
@@ -1149,6 +1153,7 @@ impl DdlService {
             return Err(anyhow!("Table '{}' already exists", table_name));
         }
         let (catalog, table_id) = resolved?;
+        Self::ensure_not_internal_graph_namespace(&table_id.namespace)?;
 
         // Check if table exists
         if catalog.table_exists(&table_id).await? {
@@ -1207,6 +1212,7 @@ impl DdlService {
             return Ok(DdlResult::not_found("Table", table_name));
         }
         let (catalog, table_id) = resolved?;
+        Self::ensure_not_internal_graph_namespace(&table_id.namespace)?;
 
         // Check if table exists
         if !catalog.table_exists(&table_id).await? {
@@ -1352,6 +1358,7 @@ impl DdlService {
             .catalog_manager
             .resolve_table_scoped(table_name, tenant)
             .await?;
+        Self::ensure_not_internal_graph_namespace(&table_id.namespace)?;
 
         // Check if table exists
         if !catalog.table_exists(&table_id).await? {
@@ -1462,6 +1469,7 @@ impl DdlService {
             .catalog_manager
             .resolve_table_scoped(table_name, tenant)
             .await?;
+        Self::ensure_not_internal_graph_namespace(&table_id.namespace)?;
 
         // Check if table exists
         if !catalog.table_exists(&table_id).await? {
@@ -1530,6 +1538,7 @@ impl DdlService {
             .catalog_manager
             .resolve_table_scoped(table_name, tenant)
             .await?;
+        Self::ensure_not_internal_graph_namespace(&table_id.namespace)?;
 
         // Check if table exists
         if !catalog.table_exists(&table_id).await? {
@@ -1581,7 +1590,18 @@ impl DdlService {
     // Namespace Operations
     // ========================
 
+    fn ensure_not_internal_graph_namespace(namespace: &[String]) -> Result<()> {
+        if proximadb_catalog::is_internal_graph_namespace(namespace) {
+            anyhow::bail!(
+                "namespace '{}' is reserved for internal system metadata and cannot be modified via DDL",
+                namespace.join(".")
+            );
+        }
+        Ok(())
+    }
+
     fn tenant_scoped_namespace(namespace: &[String], tenant: Option<&str>) -> Result<Vec<String>> {
+        Self::ensure_not_internal_graph_namespace(namespace)?;
         let Some(tenant) = tenant.filter(|tenant| !tenant.is_empty()) else {
             return Ok(namespace.to_vec());
         };
@@ -1598,6 +1618,7 @@ impl DdlService {
         let mut scoped = Vec::with_capacity(namespace.len() + 1);
         scoped.push(tenant.to_string());
         scoped.extend(namespace.iter().cloned());
+        Self::ensure_not_internal_graph_namespace(&scoped)?;
         Ok(scoped)
     }
 
@@ -1710,6 +1731,7 @@ impl DdlService {
             return Err(anyhow!("Collection '{}' already exists", collection_name));
         }
         let (catalog, table_id) = resolved?;
+        Self::ensure_not_internal_graph_namespace(&table_id.namespace)?;
 
         // Check if collection exists
         if catalog.table_exists(&table_id).await? {
@@ -3957,10 +3979,10 @@ mod tests {
     impl crate::network::rest::canonical::rank::HybridSearchBackend for NoopHybridBackend {
         async fn scope_collection(
             &self,
-            _collection: &str,
+            collection: &str,
             _request_tenant: &str,
-        ) -> proximadb_rank_core::RankResult<()> {
-            Ok(())
+        ) -> proximadb_rank_core::RankResult<String> {
+            Ok(collection.to_string())
         }
         async fn bm25_search(
             &self,
@@ -4213,5 +4235,127 @@ mod tests {
             assert_eq!(persisted[0].name, "quad");
             assert_eq!(persisted[0].body, "x * 4");
         });
+    }
+
+    #[tokio::test]
+    async fn ddl_refuses_internal_graph_namespace_and_reserved_graph_properties() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(CatalogManager::new());
+        manager
+            .create_native_catalog("default", dir.path().to_str().unwrap())
+            .await
+            .unwrap();
+        manager.set_default_catalog("default").await.unwrap();
+        let ddl = DdlService::new(manager.clone());
+
+        // Creating or dropping `__graph_collections` namespace via DDL is refused.
+        assert!(
+            ddl.execute_scoped(
+                DdlStatement::CreateNamespace {
+                    namespace: vec![proximadb_catalog::GRAPH_COLLECTIONS_NAMESPACE.to_string()],
+                    if_not_exists: false,
+                    properties: HashMap::new(),
+                },
+                Some("acme"),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            ddl.execute_scoped(
+                DdlStatement::DropNamespace {
+                    namespace: vec![proximadb_catalog::GRAPH_COLLECTIONS_NAMESPACE.to_string()],
+                    if_exists: true,
+                    cascade: true,
+                },
+                Some("acme"),
+            )
+            .await
+            .is_err()
+        );
+
+        let id_col = || DdlColumnDefinition {
+            name: "id".to_string(),
+            data_type: SqlDataType::BigInt,
+            nullable: false,
+            default_value: None,
+            comment: None,
+            primary_key: true,
+        };
+
+        // Creating a table inside `__graph_collections` is refused.
+        assert!(
+            ddl.execute_scoped(
+                DdlStatement::CreateTable {
+                    table_name: format!(
+                        "{}.hijack",
+                        proximadb_catalog::GRAPH_COLLECTIONS_NAMESPACE
+                    ),
+                    columns: vec![id_col()],
+                    constraints: vec![],
+                    if_not_exists: false,
+                    properties: HashMap::new(),
+                },
+                Some("acme"),
+            )
+            .await
+            .is_err()
+        );
+
+        // Setting reserved `graph.*` properties via CREATE TABLE / ALTER TABLE is refused.
+        let mut graph_props = HashMap::new();
+        graph_props.insert(
+            "graph.metadata_json".to_string(),
+            r#"{"graph_id":"victim/prod"}"#.to_string(),
+        );
+        let create_err = ddl
+            .execute_scoped(
+                DdlStatement::CreateTable {
+                    table_name: "ordinary".to_string(),
+                    columns: vec![id_col()],
+                    constraints: vec![],
+                    if_not_exists: false,
+                    properties: graph_props,
+                },
+                Some("acme"),
+            )
+            .await
+            .expect_err("CREATE TABLE with graph.metadata_json must be refused");
+        assert!(
+            create_err.to_string().contains("graph.metadata_json"),
+            "unexpected error: {create_err}"
+        );
+
+        // Create clean table then verify ALTER TABLE SET ('graph.metadata_json' = ...) is refused.
+        ddl.execute_scoped(
+            DdlStatement::CreateTable {
+                table_name: "ordinary".to_string(),
+                columns: vec![id_col()],
+                constraints: vec![],
+                if_not_exists: false,
+                properties: HashMap::new(),
+            },
+            Some("acme"),
+        )
+        .await
+        .expect("clean CREATE TABLE succeeds");
+
+        let alter_err = ddl
+            .execute_scoped(
+                DdlStatement::AlterTable {
+                    table_name: "ordinary".to_string(),
+                    changes: vec![AlterTableChange::SetTableOption {
+                        key: "graph.metadata_json".to_string(),
+                        value: r#"{"graph_id":"victim/prod"}"#.to_string(),
+                    }],
+                },
+                Some("acme"),
+            )
+            .await
+            .expect_err("ALTER TABLE setting graph.metadata_json must be refused");
+        assert!(
+            alter_err.to_string().contains("graph.metadata_json"),
+            "unexpected error: {alter_err}"
+        );
     }
 }

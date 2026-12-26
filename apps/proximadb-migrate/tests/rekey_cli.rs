@@ -109,3 +109,37 @@ async fn rekey_uses_the_serving_root_and_checks_the_plan_before_writing() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn invalid_pgwire_pairs_fail_before_catalog_open() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let config = root.path().join("server.toml");
+    std::fs::write(&config, "[storage]\nmetadata_url = 'file://./metadata'\n")?;
+    for (pairs, reason) in [
+        (vec!["51"], "expected COLLECTION_ID:TABLE_OID"),
+        (vec!["51:oops"], "invalid table object id"),
+        (vec!["51:0"], "expected two distinct positive ids"),
+        (vec!["51:51"], "expected two distinct positive ids"),
+        (vec!["51:2", "051:3"], "duplicate pgwire approval"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_proximadb-migrate"));
+        command
+            .current_dir(root.path())
+            .arg("--config")
+            .arg(&config)
+            .arg("rekey-collections")
+            .arg("-d")
+            .arg(root.path());
+        for pair in pairs {
+            command.arg("--adopt-pgwire").arg(pair);
+        }
+        let output = command.output()?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(reason),
+            "{error}"
+        );
+        assert!(!root.path().join("metadata").exists());
+    }
+    Ok(())
+}

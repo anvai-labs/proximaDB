@@ -63,6 +63,7 @@ fn cache_tier_discriminant_matches_tier_counter_contract() {
     assert_eq!(CacheTier::ResultPayload as usize, 5);
     assert_eq!(CacheTier::FilterRowAllow as usize, 6);
     assert_eq!(CacheTier::Rehydrate as usize, 7);
+    assert_eq!(CacheTier::Polish as usize, 8);
     let labels = crate::storage::engines::sst::metrics::TIER_LABELS;
     let tiers = [
         CacheTier::InvariantIndex,
@@ -73,6 +74,7 @@ fn cache_tier_discriminant_matches_tier_counter_contract() {
         CacheTier::ResultPayload,
         CacheTier::FilterRowAllow,
         CacheTier::Rehydrate,
+        CacheTier::Polish,
     ];
     assert_eq!(tiers.len(), crate::observability::io_trace::PAX_TIER_COUNT);
     assert_eq!(labels.len(), tiers.len());
@@ -675,6 +677,7 @@ fn probe_env_overrides_present() -> bool {
         "PROXIMADB_PAX_READ_PROBE_ALGORITHM",
         "PROXIMADB_PAX_READ_PROBE_BASE_MB",
         "PROXIMADB_PAX_READ_PROBE_CAP_MB",
+        "PROXIMADB_PAX_READ_PROBE_TARGET_RECALL",
         "PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL",
     ]
     .iter()
@@ -692,7 +695,91 @@ fn cp_cfg(mult: f32) -> crate::core::config::CoarseProbeConfig {
         algorithm: "sqrt".to_string(),
         base_mb: 4,
         cap_mb: 32,
+        target_recall: 0.95,
     }
+}
+
+/// TD-RDSTRAT-15: the per-segment probe reads the segment's own count, and at
+/// least the count by the rule where the calibration did not measure: under a
+/// filter and above 100 neighbours. The target comes from the environment, then
+/// the file; a value out of range is ignored.
+#[test]
+#[serial_test::serial]
+fn a_calibrated_segment_is_probed_by_its_own_count() {
+    use crate::core::config::CoarseProbeConfig;
+    use proximadb_storage_common::coarse_directory::{CoarseDirectory, CoarseModel};
+    use proximadb_storage_common::probe_calibration::ProbeCalibration;
+
+    const TARGET: &str = "PROXIMADB_PAX_READ_PROBE_TARGET_RECALL";
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: serialized with the tests that read these.
+            unsafe {
+                std::env::remove_var("PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL");
+                std::env::remove_var(TARGET);
+            }
+            init_coarse_probe_settings(Some(&CoarseProbeConfig::default()));
+        }
+    }
+    let _restore = Restore;
+    // SAFETY: serialized, and restored by the guard above.
+    unsafe { std::env::set_var("PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL", "1") };
+    let calibrated = CoarseProbeConfig {
+        algorithm: "calibrated".to_string(),
+        ..Default::default()
+    };
+    // Equal settings are no re-seed, and only a re-seed reads the environment.
+    let seed = || {
+        init_coarse_probe_settings(Some(&CoarseProbeConfig::default()));
+        init_coarse_probe_settings(Some(&calibrated));
+    };
+    seed();
+    // Of 1,000 neighbours, all but 20 lie in the five nearest cells.
+    let ranks = |far: u32| [vec![4; 980], vec![far; 20]].concat();
+    let segment = |far: u32| CoarseDirectory {
+        model: CoarseModel {
+            dim: 1,
+            n_comp: 1,
+            pca_mean: Vec::new(),
+            pca_components: Vec::new(),
+            centroids: Vec::new(),
+            radii: Vec::new(),
+            cell_rows: Vec::new(),
+            seed: 0,
+            trained_on: 0,
+            calibration: ProbeCalibration::from_ranks(1, [ranks(far), ranks(far)]),
+        },
+        cells: Vec::new(),
+    };
+    let read =
+        |far, k, filtered| coarse_probe_nprobe(64, k, "file:///s.pax", &segment(far), filtered);
+    assert_eq!(read(39, 10, false), 5, "0.975 of them");
+    assert_eq!(read(39, 10, true), 16, "a filter: the rule, 2 * sqrt(64)");
+    assert_eq!(read(39, 101, false), 16, "more neighbours than measured");
+    // SAFETY: as above.
+    unsafe { std::env::set_var(TARGET, "0.97") };
+    seed();
+    assert_eq!(read(39, 10, false), 40, "0.985 of them");
+    assert_eq!(read(39, 10, true), 40, "a filter keeps a larger count");
+    // SAFETY: as above.
+    unsafe { std::env::set_var(TARGET, "0.999") };
+    seed();
+    assert_eq!(read(39, 10, false), 5, "out of range: the file's 0.95");
+}
+
+/// The target is checked at boot under every algorithm: the environment can
+/// select `calibrated` over the file.
+#[test]
+#[serial_test::serial]
+fn a_target_recall_out_of_range_is_refused_at_boot() {
+    use crate::core::config::CoarseProbeConfig;
+    let refused = CoarseProbeConfig {
+        target_recall: 0.999,
+        ..Default::default()
+    };
+    assert!(refused.validate("s").unwrap_err().contains("target_recall"));
+    assert!(CoarseProbeConfig::default().validate("s").is_ok());
 }
 
 #[test]
@@ -876,6 +963,7 @@ async fn local_pax_seed_streams_regions_into_persistent_cache() {
         cell_rows: vec![2, 2],
         seed: 7,
         trained_on: 4,
+        calibration: None,
     };
     let mut writer = PaxSegmentWriter::new(
         &segment_path,
@@ -1855,6 +1943,183 @@ async fn coalesced_lossy_segment_does_not_claim_exact_authority_vacuously() {
     assert!(
         !input_tiers(&[file_url(&lossy)]).await.f32_tier,
         "compaction must not upgrade a lossy coalesced input to exact"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn tombstone_only_pax_segment_is_vectorless_without_weakening_lossy_check() {
+    enable_coalesced_rabitq();
+    let dir = tempfile::tempdir().unwrap();
+    let tombstones_path = dir.path().join("tombstones.pax");
+    let exact_path = dir.path().join("exact.pax");
+    let lossy_path = dir.path().join("lossy.pax");
+
+    let tomb = proximadb_records::ProximaRecord::tombstone("dead_1", 1_700_000_000_000_000_000);
+    write_pax_segment_with_f32_tier(
+        &tombstones_path,
+        &[tomb],
+        "col",
+        1,
+        VectorQuant::RaBitQ,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let live = tier_records();
+    write_pax_segment_with_f32_tier(
+        &exact_path,
+        &live,
+        "col",
+        1,
+        VectorQuant::RaBitQ,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    write_pax_segment_with_f32_tier(
+        &lossy_path,
+        &live,
+        "col",
+        1,
+        VectorQuant::RaBitQ,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let tomb_bytes = std::fs::read(&tombstones_path).unwrap();
+    let exact_bytes = std::fs::read(&exact_path).unwrap();
+    let lossy_bytes = std::fs::read(&lossy_path).unwrap();
+
+    assert!(
+        !pax_segment_has_vector_rows(&tomb_bytes),
+        "tombstone-only PAX segment carries no vector rows"
+    );
+    assert!(
+        pax_segment_has_vector_rows(&exact_bytes),
+        "exact vector segment carries vector rows"
+    );
+    assert!(
+        pax_segment_has_vector_rows(&lossy_bytes),
+        "lossy vector segment carries vector rows and must remain fail-closed"
+    );
+    assert!(
+        !pax_segment_has_exact_vector_authority(&lossy_bytes),
+        "lossy vector segment must still fail exact vector authority"
+    );
+    assert!(
+        pax_segment_has_vector_rows(b"not a valid pax segment"),
+        "non-PAX / corrupt bytes must fail closed"
+    );
+
+    assert!(
+        input_tiers(&[file_url(&exact_path), file_url(&tombstones_path)])
+            .await
+            .f32_tier,
+        "a vectorless tombstone segment must not strip f32_tier from an exact compaction input"
+    );
+    assert!(
+        !input_tiers(&[file_url(&lossy_path), file_url(&tombstones_path)])
+            .await
+            .f32_tier,
+        "a vectorless tombstone segment must not upgrade a lossy compaction input"
+    );
+    assert!(
+        !input_tiers(&[file_url(&tombstones_path)]).await.f32_tier,
+        "a tombstone-only input list must not claim an f32 tier on its own"
+    );
+
+    // Corrupting the block payload inside a legacy PAX segment while keeping
+    // its SegmentIndex + SEGMENT_MAGIC trailer intact must fail closed
+    // (try_next_block surfaces the damage instead of next_block silently
+    // skipping the block and returning "vectorless").
+    let mut corrupt_legacy = tomb_bytes.clone();
+    assert!(
+        corrupt_legacy.len() > 16,
+        "legacy tombstone segment must contain a block header"
+    );
+    // Keep the 4-byte `PBLK` magic so SegmentFormat::detect still classifies
+    // it as PAX, then corrupt the block header/body bytes right after it.
+    for b in &mut corrupt_legacy[4..16] {
+        *b ^= 0xFF;
+    }
+    assert_eq!(
+        SegmentFormat::detect(&corrupt_legacy),
+        SegmentFormat::Pax,
+        "corrupted legacy segment must still detect as PAX"
+    );
+    let mut corrupt_scanner =
+        PaxSegmentScanner::from_bytes(corrupt_legacy.clone(), ScanPredicate::default())
+            .expect("corrupted block payload must still open the segment trailer index");
+    assert!(
+        corrupt_scanner.try_next_block().is_err(),
+        "try_next_block must surface the corrupted legacy block instead of skipping it"
+    );
+    assert!(
+        pax_segment_has_vector_rows(&corrupt_legacy),
+        "corrupted legacy PAX block must fail closed as carrying vector rows"
+    );
+
+    // Corrupting header/tail consistency in a coalesced PAX segment must also
+    // fail closed via checked_complete_footer — proved on a zero-vector
+    // coalesced segment whose uncorrupted answer is `false`.
+    let mut empty_footer = parse_segment_footer(&lossy_bytes);
+    empty_footer.row_count = 0;
+    empty_footer.embed_dim = 0;
+    let empty_footer_bytes = empty_footer.to_bytes().expect("serialize empty footer");
+    let mut empty_header =
+        proximadb_storage_common::segment_layout::SegmentHeaderPrefix::parse(&lossy_bytes)
+            .expect("parse coalesced header");
+    empty_header.footer_off =
+        proximadb_storage_common::segment_layout::SEG_HEADER_PREFIX_LEN as u64;
+    empty_header.footer_len = empty_footer_bytes.len() as u64;
+    let mut zero_vec_coalesced = empty_header.to_bytes();
+    zero_vec_coalesced.extend_from_slice(&empty_footer_bytes);
+    zero_vec_coalesced.extend_from_slice(&(empty_footer_bytes.len() as u64).to_le_bytes());
+    zero_vec_coalesced.extend_from_slice(proximadb_storage_common::pax_block::SEGMENT_MAGIC);
+    assert_eq!(
+        SegmentFormat::detect(&zero_vec_coalesced),
+        SegmentFormat::Pax
+    );
+    assert!(
+        proximadb_storage_common::segment_layout::is_coalesced_segment(&zero_vec_coalesced),
+        "zero-vector coalesced fixture must classify as coalesced"
+    );
+    assert!(
+        checked_complete_footer(&zero_vec_coalesced)
+            .expect("uncorrupted coalesced fixture must pass footer check")
+            .is_some()
+    );
+    assert!(
+        !pax_segment_has_vector_rows(&zero_vec_coalesced),
+        "uncorrupted zero-vector coalesced segment must report no vector rows"
+    );
+
+    let mut corrupt_coalesced = zero_vec_coalesced.clone();
+    // Flip a byte in the header prefix's `footer_len` field (offset 48..56)
+    // while keeping the 4-byte `PXH1` magic and tail intact.
+    corrupt_coalesced[48] ^= 0xFF;
+    assert_eq!(
+        SegmentFormat::detect(&corrupt_coalesced),
+        SegmentFormat::Pax,
+        "corrupted coalesced segment must still detect as PAX"
+    );
+    assert!(
+        proximadb_storage_common::segment_layout::is_coalesced_segment(&corrupt_coalesced),
+        "corrupted coalesced segment must still classify as coalesced"
+    );
+    assert!(
+        checked_complete_footer(&corrupt_coalesced).is_err(),
+        "flipping header footer_len (offset 48) must fail checked_complete_footer"
+    );
+    assert!(
+        pax_segment_has_vector_rows(&corrupt_coalesced),
+        "coalesced segment with inconsistent header/tail footer_len must fail closed (false -> true)"
     );
 }
 
@@ -3105,6 +3370,7 @@ fn write_region_e_segment(path: &std::path::Path, n: usize) {
         path,
         &records,
         "col",
+        0,
         1,
         VectorQuant::RaBitQ,
         VectorQuant::Sq8,
@@ -3506,6 +3772,7 @@ async fn stage_f_user_tag_footer_prune_via_self_describing_segment() {
         &path,
         &records,
         "col",
+        0,
         1,
         VectorQuant::RaBitQ,
         VectorQuant::Sq8,
@@ -3632,6 +3899,7 @@ async fn filtered_cascade_matches_filtered_bruteforce() {
         p,
         &query,
         K,
+        ShortlistPolicy::LEGACY,
         RankMetric::L2,
         None,
         None,
@@ -3673,6 +3941,7 @@ async fn filtered_cascade_matches_filtered_bruteforce() {
         p,
         &query,
         K,
+        ShortlistPolicy::LEGACY,
         RankMetric::L2,
         None,
         None,
@@ -3789,6 +4058,7 @@ async fn p1_evidence_filtered_exact_vs_cascade() {
             p,
             query,
             K,
+            ShortlistPolicy::LEGACY,
             RankMetric::L2,
             None,
             None,
@@ -5182,6 +5452,7 @@ async fn filtered_coarse_probe_holds_recall_and_cuts_bytes() {
         p,
         &query,
         K,
+        ShortlistPolicy::LEGACY,
         RankMetric::L2,
         None,
         None,
@@ -5233,6 +5504,7 @@ async fn filtered_coarse_probe_holds_recall_and_cuts_bytes() {
         p,
         &query,
         K,
+        ShortlistPolicy::LEGACY,
         RankMetric::L2,
         None,
         None,
@@ -5400,6 +5672,7 @@ async fn partition_layout_prunes_uncorrelated_tag() {
             p,
             query,
             k,
+            ShortlistPolicy::LEGACY,
             RankMetric::L2,
             None,
             None,
@@ -5629,6 +5902,7 @@ async fn filtered_stack_get_byte_breakdown() {
                 p,
                 &query,
                 K,
+                ShortlistPolicy::LEGACY,
                 RankMetric::L2,
                 None,
                 None,
@@ -5988,6 +6262,16 @@ fn tier_bytes(trace: &[(CacheTier, u64)], tier: CacheTier) -> u64 {
         .sum()
 }
 
+async fn local_segment_scratch() -> (
+    tempfile::TempDir,
+    crate::storage::persistence::filesystem::local::LocalFileSystem,
+) {
+    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
+    let dir = tempfile::tempdir().unwrap();
+    let fs = LocalFileSystem::new(LocalConfig::default()).await.unwrap();
+    (dir, fs)
+}
+
 /// TD-PAXDIR-1 D5: with `PROXIMADB_PAX_READ_SAME_WAVE_RERANK` the probed
 /// cells' SQ8 extents ride the coarse probe's Region-A wave, so the rerank
 /// issues no wave of its own. The GET trace records the footer's tier after
@@ -5995,10 +6279,8 @@ fn tier_bytes(trace: &[(CacheTier, u64)], tier: CacheTier) -> u64 {
 /// before it; without the gate the rerank's Region-B read follows it.
 #[tokio::test]
 async fn same_wave_rerank_serves_survivors_from_the_probe_wave() {
-    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
     let (corpus, records) = same_wave_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let fs = LocalFileSystem::new(LocalConfig::default()).await.unwrap();
+    let (dir, fs) = local_segment_scratch().await;
     let mut results = Vec::new();
     for (name, on) in [("off.pax", false), ("on.pax", true)] {
         let path = write_same_wave_segment(dir.path(), name, &records);
@@ -6037,14 +6319,79 @@ async fn same_wave_rerank_serves_survivors_from_the_probe_wave() {
     );
 }
 
+/// ADR-104 D4: a multiplier the query names is the pool the evaluation harness
+/// pins with `PROXIMADB_PAX_RABITQ_POOL` — the same survivors, read in the same
+/// GETs. The G2 evidence was measured through the pin (TD-QTIER-1); the typed
+/// knob has to be that measurement, or its recall and bytes are not the table's.
+#[tokio::test]
+async fn a_named_multiplier_is_the_pinned_pool() {
+    use crate::storage::engines::sst::shortlist_policy::ShortlistOverride;
+    let (corpus, records) = same_wave_fixture();
+    let (dir, fs) = local_segment_scratch().await;
+    let path = write_same_wave_segment(dir.path(), "shortlist.pax", &records);
+    set_same_wave(false);
+
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("PROXIMADB_PAX_RABITQ_POOL", "200") };
+    drain_get_trace();
+    let pinned = rabitq_search_segment_coalesced_allowed(
+        &fs,
+        &path,
+        &corpus[7],
+        10,
+        ShortlistPolicy::LEGACY,
+        RankMetric::L2,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("pinned hits");
+    let pinned_trace = drain_get_trace();
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("PROXIMADB_PAX_RABITQ_POOL") };
+    assert!(
+        !pinned.is_empty(),
+        "the control must return hits for the comparison to mean anything"
+    );
+
+    drain_get_trace();
+    let named = rabitq_search_segment_coalesced_allowed(
+        &fs,
+        &path,
+        &corpus[7],
+        10,
+        ShortlistPolicy::resolve(ShortlistOverride::new(20, 0), ShortlistOverride::default()),
+        RankMetric::L2,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("named hits");
+    let named_trace = drain_get_trace();
+
+    assert_eq!(hit_summary(&named), hit_summary(&pinned));
+    assert_eq!(
+        named_trace, pinned_trace,
+        "top_k x 20 and a pinned 200 read the same bytes in the same tiers"
+    );
+    assert!(
+        tier_bytes(&named_trace, CacheTier::SurvivorPayload) > 0,
+        "the control must read survivor bytes: {named_trace:?}"
+    );
+}
+
 /// The wave's Region-B bytes populate the survivor-range cache exactly as a
 /// rerank fetch would, so a warm repeat issues no Region-B read either way.
 #[tokio::test]
 async fn same_wave_rerank_warms_the_survivor_cache_like_a_rerank_fetch() {
-    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
     let (corpus, records) = same_wave_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let fs = LocalFileSystem::new(LocalConfig::default()).await.unwrap();
+    let (dir, fs) = local_segment_scratch().await;
     for (name, on) in [("off.pax", false), ("on.pax", true)] {
         let path = write_same_wave_segment(dir.path(), name, &records);
         set_same_wave(on);
@@ -6093,6 +6440,7 @@ async fn same_wave_rerank_skips_filtered_probes_and_survives_prefetch_errors() {
         &path,
         &corpus[7],
         5,
+        ShortlistPolicy::LEGACY,
         RankMetric::L2,
         None,
         None,
@@ -6279,8 +6627,7 @@ async fn small_rabitq_segment(
     std::path::PathBuf,
     crate::storage::persistence::filesystem::local::LocalFileSystem,
 ) {
-    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, fs) = local_segment_scratch().await;
     let path = dir.path().join("seg.pax");
     write_pax_segment(
         &path,
@@ -6292,9 +6639,6 @@ async fn small_rabitq_segment(
         None,
     )
     .unwrap();
-    let fs = LocalFileSystem::new_with_encryption(LocalConfig::default(), None)
-        .await
-        .unwrap();
     (dir, path, fs)
 }
 
@@ -6489,6 +6833,7 @@ async fn failed_wide_query_body_keeps_the_ann_range_plan() {
         path,
         &corpus[0],
         3,
+        ShortlistPolicy::LEGACY,
         RankMetric::L2,
         None,
         None,
@@ -6506,6 +6851,7 @@ async fn failed_wide_query_body_keeps_the_ann_range_plan() {
             path,
             &corpus[0],
             3,
+            ShortlistPolicy::LEGACY,
             RankMetric::L2,
             None,
             None,
@@ -6529,5 +6875,389 @@ async fn failed_wide_query_body_keeps_the_ann_range_plan() {
             .into_iter()
             .map(|h| (h.oid, h.distance))
             .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn pax_segment_stamps_catalog_schema_fingerprint_and_preserves_legacy_zero_fallback() {
+    use proximadb_block_format::{BlockHeader, HEADER_SIZE};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let records: Vec<ProximaRecord> = (0..12)
+        .map(|i| {
+            let vec: Vec<f32> = (0..16).map(|d| (i * 16 + d) as f32 * 0.01).collect();
+            ProximaRecord {
+                oid: format!("rec-{i}"),
+                embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
+                    "embedding",
+                    "dense",
+                    16,
+                    vec,
+                )],
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    let stamped_path = tmp.path().join("stamped.pax");
+    let expected_fp = 0xfeed_face_cafe_beef_u64;
+    write_pax_segment_full_with_layout_and_fingerprint(
+        &stamped_path,
+        &records,
+        "col_fp",
+        expected_fp,
+        1,
+        VectorQuant::RawF32,
+        VectorQuant::Sq8,
+        false,
+        None,
+        false,
+        &[],
+        None,
+    )
+    .unwrap();
+
+    let stamped_bytes = std::fs::read(&stamped_path).unwrap();
+    let stamped_header = BlockHeader::from_bytes(&stamped_bytes[..HEADER_SIZE]).unwrap();
+    assert_eq!(stamped_header.schema_fingerprint, expected_fp);
+
+    let legacy_path = tmp.path().join("legacy.pax");
+    write_pax_segment(
+        &legacy_path,
+        &records,
+        "col_fp",
+        1,
+        VectorQuant::RawF32,
+        None,
+        None,
+    )
+    .unwrap();
+    let legacy_bytes = std::fs::read(&legacy_path).unwrap();
+    let legacy_header = BlockHeader::from_bytes(&legacy_bytes[..HEADER_SIZE]).unwrap();
+    assert_eq!(legacy_header.schema_fingerprint, 0);
+}
+
+#[tokio::test]
+async fn compaction_fingerprint_resolution_uses_bounded_reads_and_never_stamps_stale_on_conflict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let records: Vec<ProximaRecord> = (0..12)
+        .map(|i| {
+            let vec: Vec<f32> = (0..16).map(|d| (i * 16 + d) as f32 * 0.01).collect();
+            ProximaRecord {
+                oid: format!("rec-{i}"),
+                embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
+                    "embedding",
+                    "dense",
+                    16,
+                    vec,
+                )],
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    let fp_a = 0xaaaa_1111_2222_3333_u64;
+    let fp_b = 0xbbbb_4444_5555_6666_u64;
+
+    // Pure agreement helper semantics.
+    assert_eq!(merge_input_schema_fingerprints([0, 0]), Some(0));
+    assert_eq!(merge_input_schema_fingerprints([fp_a, 0, fp_a]), Some(fp_a));
+    assert_eq!(merge_input_schema_fingerprints([fp_a, fp_b]), None);
+
+    let seg_a1 = tmp.path().join("seg_a1.pax");
+    let seg_a2 = tmp.path().join("seg_a2.pax");
+    let seg_b = tmp.path().join("seg_b.pax");
+
+    for (path, fp) in [(&seg_a1, fp_a), (&seg_a2, fp_a), (&seg_b, fp_b)] {
+        write_pax_segment_full_with_layout_and_fingerprint(
+            path,
+            &records,
+            "99999999",
+            fp,
+            1,
+            VectorQuant::RawF32,
+            VectorQuant::Sq8,
+            false,
+            None,
+            false,
+            &[],
+            None,
+        )
+        .unwrap();
+    }
+
+    let factory = std::sync::Arc::new(
+        crate::storage::persistence::filesystem::FilesystemFactory::create(Default::default())
+            .await
+            .unwrap(),
+    );
+    let port: std::sync::Arc<dyn proximadb_storage_ports::FilesystemPort> = factory;
+
+    // Bounded ranged header probe reads each segment's exact fingerprint.
+    assert_eq!(
+        read_pax_schema_fingerprint_bounded(&port, seg_a1.to_str().unwrap())
+            .await
+            .unwrap(),
+        fp_a
+    );
+    assert_eq!(
+        read_pax_schema_fingerprint_bounded(&port, seg_b.to_str().unwrap())
+            .await
+            .unwrap(),
+        fp_b
+    );
+
+    // Unanimous inputs preserve fp_a.
+    assert_eq!(
+        resolve_compaction_schema_fingerprint_bounded(
+            &port,
+            &[seg_a1.clone(), seg_a2.clone()],
+            "nonexistent_collection_for_test",
+        )
+        .await,
+        fp_a
+    );
+
+    // Conflicting evolved inputs [fp_a, fp_b] MUST NOT stamp stale fp_a (falls back to 0).
+    let conflicted = resolve_compaction_schema_fingerprint_bounded(
+        &port,
+        &[seg_a1, seg_b],
+        "nonexistent_collection_for_test",
+    )
+    .await;
+    assert_eq!(
+        conflicted, 0,
+        "conflicting evolved inputs must not stamp stale fp_a"
+    );
+}
+
+/// ADR-104 D7, mode 3: the exact tier's ranged reader returns, for any in-range
+/// position, the f32 vector the whole-object reader materializes for that
+/// position, and `None` out of range; every GET it issues is recorded under the
+/// polish's own tier. A segment written without the tier answers `None`
+/// everywhere after reading the header and footer.
+#[tokio::test]
+#[serial]
+async fn exact_rows_read_by_position_match_the_whole_object_reader() {
+    use crate::storage::engines::sst::exact_polish::read_exact_rows_by_positions;
+    use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
+    use proximadb_storage_common::segment_layout::SegmentHeaderPrefix;
+
+    enable_coalesced_rabitq();
+    let dim = 12usize;
+    let rows = 300usize;
+    let dir = tempfile::tempdir().unwrap();
+    let fs = LocalFileSystem::new(LocalConfig::default()).await.unwrap();
+    let vector = |row: usize| {
+        (0..dim)
+            .map(|d| ((row * 31 + d * 7) % 251) as f32 * 0.01 - 1.25)
+            .collect::<Vec<f32>>()
+    };
+    let records: Vec<ProximaRecord> = (0..rows)
+        .map(|row| rec(&format!("r{row}"), row as i64, vector(row)))
+        .collect();
+    // In range (twice, and unordered), then one past the end and far past it.
+    let positions: Vec<u32> = vec![7, 0, 299, 150, 7, rows as u32, u32::MAX];
+    for (tier, label) in [
+        (true, "with the exact tier"),
+        (false, "without the exact tier"),
+    ] {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("PROXIMADB_TRACE_GETS", "1") };
+        let seg = dir.path().join(format!("exact-{tier}.pax"));
+        write_pax_segment_with_f32_tier(
+            &seg,
+            &records,
+            "col",
+            1,
+            VectorQuant::RaBitQ,
+            tier,
+            Some(64),
+            None,
+        )
+        .unwrap();
+        let path = seg.to_string_lossy().to_string();
+        let bytes = std::fs::read(&seg).unwrap();
+        let header = SegmentHeaderPrefix::parse(&bytes).unwrap();
+        assert_eq!(
+            header.c_len > 0,
+            tier,
+            "{label}: the row-group layout hoists the exact tier to Region C"
+        );
+        // The writer clusters rows (TD-RDSTRAT-5 S1), so a position is not the
+        // row's insertion index: the oracle is the whole-object reader, by position.
+        let whole = read_segment_records(&bytes, &[], &[], None).unwrap();
+        assert_eq!(whole.len(), rows);
+
+        drain_get_trace();
+        let exact = read_exact_rows_by_positions(&fs, &path, &positions, None, None)
+            .await
+            .unwrap();
+        let trace = drain_get_trace();
+        assert_eq!(exact.len(), positions.len(), "{label}: index-aligned");
+        for (slot, position) in positions.iter().enumerate() {
+            // Without the tier the whole-object reader materializes lossy
+            // rows; the ranged reader of the exact tier has nothing to return.
+            let expected = (tier && (*position as usize) < rows).then(|| {
+                whole[*position as usize].embeddings[0]
+                    .values
+                    .as_fp32_slice()
+                    .expect("materialized as f32")
+                    .to_vec()
+            });
+            assert_eq!(exact[slot], expected, "{label}: position {position}");
+        }
+        assert!(
+            trace.iter().all(|(read, _)| *read == CacheTier::Polish),
+            "{label}: nothing else is read: {trace:?}"
+        );
+        // The layout is read first (here uncached): the header prefix and the
+        // footer. Without the tier that is the whole cost — nothing of the
+        // rows is read; with it, the rows are.
+        let layout = SEG_HEADER_PREFIX_LEN as u64 + header.footer_len;
+        let read = tier_bytes(&trace, CacheTier::Polish);
+        if tier {
+            assert!(read > layout, "{label}: the rows are read: {trace:?}");
+        } else {
+            assert_eq!(read, layout, "{label}: only the layout is read: {trace:?}");
+        }
+    }
+
+    // A row whose validity bit is clear has no exact vector to score. Clearing
+    // row 150's bit in a copy of the tiered segment: the reader returns `None`
+    // for that row and its neighbours' vectors.
+    let mut cleared = std::fs::read(dir.path().join("exact-true.pax")).unwrap();
+    let header = SegmentHeaderPrefix::parse(&cleared).unwrap();
+    let validity = header.c_off as usize + 8 + 150 / 8;
+    assert_eq!(
+        cleared[validity] >> (150 % 8) & 1,
+        1,
+        "row 150 was written present"
+    );
+    cleared[validity] &= !(1 << (150 % 8));
+    let cleared_seg = dir.path().join("exact-cleared.pax");
+    std::fs::write(&cleared_seg, &cleared).unwrap();
+    let exact = read_exact_rows_by_positions(
+        &fs,
+        &cleared_seg.to_string_lossy(),
+        &[150, 149, 151],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exact.len(), 3);
+    assert!(exact[0].is_none(), "a clear validity bit: {exact:?}");
+    assert!(
+        exact[1].is_some() && exact[2].is_some(),
+        "the neighbours are read: {exact:?}"
+    );
+
+    let mut bad_prefix = cleared.clone();
+    let start = header.c_off as usize;
+    bad_prefix[start..start + 4].copy_from_slice(&299u32.to_le_bytes());
+    let bad_prefix_seg = dir.path().join("exact-invalid-prefix.pax");
+    std::fs::write(&bad_prefix_seg, &bad_prefix).unwrap();
+    let error =
+        read_exact_rows_by_positions(&fs, &bad_prefix_seg.to_string_lossy(), &[150], None, None)
+            .await
+            .expect_err("a mismatched Region C row count must be rejected");
+    assert!(error.to_string().contains("prefix disagrees"), "{error}");
+
+    let mut invalid_header = header;
+    invalid_header.c_off -= 1;
+    let prefix = invalid_header.to_bytes();
+    cleared[..prefix.len()].copy_from_slice(&prefix);
+    let bad_mirror_seg = dir.path().join("exact-invalid-mirror.pax");
+    std::fs::write(&bad_mirror_seg, &cleared).unwrap();
+    let error =
+        read_exact_rows_by_positions(&fs, &bad_mirror_seg.to_string_lossy(), &[150], None, None)
+            .await
+            .expect_err("the extent must agree with the footer mirror");
+    assert!(error.to_string().contains("extent disagrees"), "{error}");
+    invalid_header.c_off = u64::MAX - invalid_header.c_len + 1;
+    let prefix = invalid_header.to_bytes();
+    cleared[..prefix.len()].copy_from_slice(&prefix);
+    let invalid_seg = dir.path().join("exact-invalid-extent.pax");
+    std::fs::write(&invalid_seg, &cleared).unwrap();
+    let error =
+        read_exact_rows_by_positions(&fs, &invalid_seg.to_string_lossy(), &[150], None, None)
+            .await
+            .expect_err("an overflowing Region C extent must be rejected before reading rows");
+    assert!(error.to_string().contains("Region C extent"), "{error}");
+
+    let zero_budget = std::sync::atomic::AtomicU64::new(0);
+    let error = read_exact_rows_by_positions(
+        &fs,
+        &cleared_seg.to_string_lossy(),
+        &[149],
+        None,
+        Some(&zero_budget),
+    )
+    .await
+    .expect_err("an exhausted read budget must abort the exact wave");
+    assert!(
+        error.to_string().contains("byte budget exceeded"),
+        "{error}"
+    );
+}
+
+/// ADR-104 D7, mode 3: under a return factor of `c` a deferred cascade returns
+/// its best `c·k` rows — the same ranking, only longer — and reads exactly what
+/// it reads for `k`: the survivor pool is unchanged.
+#[tokio::test]
+#[serial]
+async fn a_deferred_cascade_returns_c_times_k_rows_and_reads_what_it_reads_for_k() {
+    let (corpus, records) = same_wave_fixture();
+    let (dir, fs) = local_segment_scratch().await;
+    let path = write_same_wave_segment(dir.path(), "return-factor.pax", &records);
+    set_same_wave(false);
+    let k = 5usize;
+    let cascade = |factor: u32| {
+        let fs = &fs;
+        let path = &path;
+        scope_rerank_return_factor(
+            factor,
+            rabitq_search_segment_coalesced_allowed(
+                fs,
+                path,
+                &corpus[7],
+                k,
+                ShortlistPolicy::LEGACY,
+                RankMetric::L2,
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+    };
+    let (plain, plain_trace) = scope_deferred_topk_oids(async {
+        drain_get_trace();
+        let plain = cascade(1).await.unwrap().expect("hits");
+        (plain, drain_get_trace())
+    })
+    .await;
+    let (widened, widened_trace) = scope_deferred_topk_oids(async {
+        drain_get_trace();
+        let widened = cascade(4).await.unwrap().expect("hits");
+        (widened, drain_get_trace())
+    })
+    .await;
+
+    assert_eq!(plain.len(), k);
+    assert!(
+        plain.iter().all(|hit| hit.oid.is_empty()),
+        "the deferred arm returns positions, not OIDs"
+    );
+    assert_eq!(widened.len(), 4 * k);
+    assert_eq!(
+        hit_summary(&widened)[..k],
+        hit_summary(&plain),
+        "the first k of the widened ranking are the ranking"
+    );
+    assert_eq!(
+        widened_trace, plain_trace,
+        "a wider return reads no more: the pool is the same"
     );
 }

@@ -130,7 +130,7 @@ Wait for each TD to land before formalizing the contract. Rejected because the f
 A prior external comparison (Lakebase/LTAP; deep-research workflow `wf_93aa09c8-12b`) initially
 mistook the canonical WAL for local-disk-only. It is not. In cloud deployments the canonical WAL
 writes through `FilesystemFactory` → `object_store`
-(`src/storage/persistence/filesystem/aws_s3.rs:179` — `store.put(...).await` blocks until the object
+(`src/storage/persistence/filesystem/object_store_fs.rs:255` — `store.put(...).await` blocks until the object
 store acknowledges before the commit ack returns; `sync_file` is a no-op for cloud backends because
 the PUT is already durable). On restart the pod replays the WAL into the memtable
 (`RecoveryMode::ViaMemtable`).

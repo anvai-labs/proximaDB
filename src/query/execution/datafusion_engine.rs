@@ -1,4 +1,11 @@
 #[cfg(feature = "datafusion-integration")]
+use crate::datafusion::logical_lowering::engine_sql;
+#[cfg(feature = "datafusion-integration")]
+use crate::query::execution::arrow_rows::{
+    arrow_schema_to_relational, arrow_type_to_proxima, record_batch_to_rows,
+    record_batches_to_pipeline_result,
+};
+#[cfg(feature = "datafusion-integration")]
 use crate::query::execution::engine::normalize_table_key;
 #[cfg(feature = "datafusion-integration")]
 use crate::query::execution::engine::{ExecutionControls, RowLimitMode};
@@ -9,8 +16,6 @@ use crate::query::execution::engine::{
 use async_trait::async_trait;
 #[cfg(feature = "datafusion-integration")]
 use futures::{StreamExt, stream};
-#[cfg(feature = "datafusion-integration")]
-use proximadb_data_model::TimeUnit;
 #[cfg(feature = "datafusion-integration")]
 use proximadb_relational_frontend::lower_sql;
 #[cfg(feature = "datafusion-integration")]
@@ -32,17 +37,19 @@ fn pinned_table_uses_exact_identifier(name: &str) -> bool {
 }
 
 #[cfg(feature = "datafusion-integration")]
-pub(crate) async fn describe_pinned_projection(
-    sql: &str,
-    tables: Vec<(String, proximadb_catalog::CatalogTableSchema)>,
-) -> Result<Vec<(String, proximadb_data_model::ProximaType)>, ExecutionError> {
+fn empty_pinned_tables(
+    tables: &[(String, proximadb_catalog::CatalogTableSchema)],
+) -> Vec<(
+    String,
+    std::sync::Arc<dyn datafusion::datasource::TableProvider>,
+)> {
     use datafusion::{catalog::empty::EmptyTable, datasource::TableProvider};
     use std::sync::Arc;
 
     // Describe uses the same planner as Execute. Register catalog schemas
     // only, so describing a prepared statement cannot open external data.
-    let pinned_external_tables = tables
-        .into_iter()
+    tables
+        .iter()
         .map(|(name, table)| {
             let schema = arrow_schema::Schema::new(
                 table
@@ -60,9 +67,59 @@ pub(crate) async fn describe_pinned_projection(
                     .collect::<Vec<_>>(),
             );
             let provider: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(Arc::new(schema)));
-            (name, provider)
+            (name.clone(), provider)
         })
-        .collect();
+        .collect()
+}
+
+/// Infer only input types. Describe will plan the typed NULL substitution
+/// against the same catalog schemas, without opening storage.
+#[cfg(feature = "native-sql-tiles")]
+pub(crate) async fn pinned_parameters(
+    sql: &str,
+    tables: &[(String, proximadb_catalog::CatalogTableSchema)],
+) -> Result<HashMap<String, proximadb_data_model::ProximaType>, String> {
+    let types =
+        crate::datafusion::native_tiles::parameter_types(sql, empty_pinned_tables(tables)).await?;
+    Ok(types
+        .into_iter()
+        .filter_map(|(k, ty)| ty.map(|t| (k, arrow_type_to_proxima(&t))))
+        .collect())
+}
+
+#[cfg(feature = "datafusion-integration")]
+#[derive(Debug)]
+pub(crate) struct PinnedProjection {
+    pub columns: Vec<(String, proximadb_data_model::ProximaType)>,
+    pub varchar: Vec<bool>,
+}
+
+#[cfg(feature = "datafusion-integration")]
+pub(crate) async fn describe_pinned_projection(
+    sql: &str,
+    tables: Vec<(String, proximadb_catalog::CatalogTableSchema)>,
+) -> Result<PinnedProjection, ExecutionError> {
+    let pinned_external_tables = empty_pinned_tables(&tables);
+    #[cfg(feature = "native-sql-tiles")]
+    if super::native_published::current().is_some() {
+        let (schema, varchar) =
+            crate::datafusion::native_tiles::describe(sql, pinned_external_tables)
+                .await
+                .map_err(ExecutionError::Planning)?;
+        return Ok(PinnedProjection {
+            varchar,
+            columns: schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    (
+                        field.name().clone(),
+                        arrow_type_to_proxima(field.data_type()),
+                    )
+                })
+                .collect(),
+        });
+    }
     let context = QueryExecutionContext {
         pinned_external_tables,
         allow_engine_sql_fallback: true,
@@ -75,18 +132,21 @@ pub(crate) async fn describe_pinned_projection(
     let (_, frame) = DataFusionLocalEngine
         .prepare_dataframe(sql, &context)
         .await?;
-    Ok(frame
-        .schema()
-        .as_arrow()
-        .fields()
-        .iter()
-        .map(|field| {
-            (
-                field.name().clone(),
-                arrow_type_to_proxima(field.data_type()),
-            )
-        })
-        .collect())
+    Ok(PinnedProjection {
+        varchar: Vec::new(),
+        columns: frame
+            .schema()
+            .as_arrow()
+            .fields()
+            .iter()
+            .map(|field| {
+                (
+                    field.name().clone(),
+                    arrow_type_to_proxima(field.data_type()),
+                )
+            })
+            .collect(),
+    })
 }
 
 #[async_trait]
@@ -446,7 +506,9 @@ impl DataFusionLocalEngine {
         };
 
         let df = match lowered_plan {
-            None if pinned_uses_engine_sql => ctx.sql(sql).await.map_err(|e| typed("sql", e))?,
+            None if pinned_uses_engine_sql => engine_sql(&ctx, &uuid_constants_as_text(sql))
+                .await
+                .map_err(|e| typed("sql", e))?,
             Some(plan) => {
                 tracing::debug!(
                     target: "proximadb::compute_route",
@@ -495,7 +557,9 @@ impl DataFusionLocalEngine {
                     }
                 }
                 let repaired = case_repair_sql_for_datafusion(sql, &spellings);
-                ctx.sql(&repaired).await.map_err(|e| typed("sql", e))?
+                engine_sql(&ctx, &uuid_constants_as_text(&repaired))
+                    .await
+                    .map_err(|e| typed("sql", e))?
             }
         };
         crate::observability::io_trace::record_plan_ms(plan_start.elapsed().as_millis() as u64);
@@ -638,6 +702,60 @@ impl proximadb_relational_frontend::CatalogLookup for ParquetSchemaCatalog {
             .get(&normalize_table_key(name))
             .map(std::sync::Arc::clone)
     }
+}
+
+/// `CAST('…' AS UUID)`, as Bind writes a parameter declared a uuid, as its text
+/// in PostgreSQL's spelling: DataFusion has no UUID, and the published files hold
+/// the text. A cast of anything but a constant is left, and refused there.
+fn uuid_constants_as_text(sql: &str) -> std::borrow::Cow<'_, str> {
+    use sqlparser::ast::{DataType, Expr as SqlExpr, Value, visit_expressions_mut};
+    if !sql
+        .as_bytes()
+        .windows(4)
+        .any(|word| word.eq_ignore_ascii_case(b"uuid"))
+    {
+        return sql.into();
+    }
+    let dialect = sqlparser::dialect::GenericDialect {};
+    let Ok(mut statements) = sqlparser::parser::Parser::parse_sql(&dialect, sql) else {
+        return sql.into();
+    };
+    let mut changed = false;
+    let _ = visit_expressions_mut(&mut statements, |expr| {
+        if let SqlExpr::Cast {
+            expr: inner,
+            data_type: data_type @ DataType::Uuid,
+            ..
+        } = expr
+            && let SqlExpr::Value(constant) = inner.as_mut()
+        {
+            let text = match &constant.value {
+                Value::Null => None,
+                Value::SingleQuotedString(text) => {
+                    let Some(uuid) = proximadb_data_model::parse_uuid_text(text) else {
+                        return std::ops::ControlFlow::<()>::Continue(());
+                    };
+                    Some(proximadb_data_model::uuid_text(&uuid))
+                }
+                _ => return std::ops::ControlFlow::Continue(()),
+            };
+            changed = true;
+            *data_type = DataType::Text;
+            if let Some(text) = text {
+                constant.value = Value::SingleQuotedString(text);
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    if !changed {
+        return sql.into();
+    }
+    statements
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+        .into()
 }
 
 /// TD-OLAP-18: repair unquoted identifier case for DataFusion's SQL planner.
@@ -810,6 +928,103 @@ mod tests {
         assert_eq!(result.rows[0][1], ProximaValue::Float64(4.0));
         assert_eq!(result.rows[1][0], ProximaValue::String("b".to_string()));
         assert_eq!(result.rows[1][1], ProximaValue::Float64(10.0));
+    }
+
+    #[tokio::test]
+    async fn all_set_operations_match_the_pinned_duplicate_control_on_each_planner() {
+        use datafusion::datasource::MemTable;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ticket",
+            DataType::Int64,
+            false,
+        )]));
+        let partition = |ticket: i64| {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![ticket; 6]))],
+            )
+            .unwrap();
+            vec![batch]
+        };
+        // Split equal keys across partitions so a partition-local counter cannot pass.
+        let table = Arc::new(
+            MemTable::try_new(
+                schema.clone(),
+                vec![partition(1), partition(2), partition(1), partition(2)],
+            )
+            .unwrap(),
+        );
+        let mut actual = Vec::new();
+        for (prepared, fallback) in [(false, false), (true, false), (false, true)] {
+            let context = QueryExecutionContext {
+                pinned_external_tables: vec![("sales".into(), table.clone())],
+                controls: ExecutionControls {
+                    prepared_statement: prepared,
+                    ..Default::default()
+                },
+                allow_engine_sql_fallback: fallback,
+                ..Default::default()
+            };
+            let source = if fallback {
+                "WITH s AS (SELECT ticket FROM sales) "
+            } else {
+                ""
+            };
+            let name = if fallback { "s" } else { "sales" };
+            for op in ["INTERSECT ALL", "EXCEPT ALL"] {
+                let sql = format!(
+                    "{source}SELECT 1 AS k FROM {name} WHERE ticket > 0 {op} SELECT 1 AS other FROM {name} WHERE ticket > 1"
+                );
+                let (_, frame) = DataFusionLocalEngine
+                    .prepare_dataframe(&sql, &context)
+                    .await
+                    .unwrap();
+                assert_eq!(frame.schema().fields().len(), 1);
+                assert_eq!(frame.schema().field(0).name(), "k");
+                let batches = frame.collect().await.unwrap();
+                actual.push(batches.iter().map(RecordBatch::num_rows).sum::<usize>());
+            }
+        }
+        assert_eq!(actual, vec![12; 6]);
+    }
+
+    #[tokio::test]
+    async fn all_set_operations_keep_composite_null_keys_and_left_output() {
+        let engine = DataFusionLocalEngine;
+        let context = QueryExecutionContext {
+            allow_engine_sql_fallback: true,
+            ..Default::default()
+        };
+        // A duplicate NULL tuple and a duplicate non-NULL tuple survive splitting
+        // the matching rows. The other two keys only occur on the left.
+        let cte = "WITH a(x,y) AS (VALUES (1,NULL),(1,NULL),(2,NULL),(1,2),(1,2),(1,3)), \
+                       b(i,j) AS (VALUES (1,NULL),(1,2),(1,2),(1,2),(3,NULL))";
+        for (op, expected) in [
+            ("INTERSECT ALL", vec![(1, None), (1, Some(2)), (1, Some(2))]),
+            ("EXCEPT ALL", vec![(1, None), (1, Some(3)), (2, None)]),
+            ("INTERSECT", vec![(1, None), (1, Some(2))]),
+            ("EXCEPT", vec![(1, Some(3)), (2, None)]),
+        ] {
+            let sql = format!(
+                "{cte} SELECT x AS __px_occurrence_0, y FROM a {op} SELECT i, j AS __px_occurrence_1 FROM b"
+            );
+            let result = engine.execute_sql(&sql, context.clone()).await.unwrap();
+            assert_eq!(result.schema.columns.len(), 2);
+            assert_eq!(result.schema.columns[0].name, "__px_occurrence_0");
+            assert_eq!(result.schema.columns[1].name, "y");
+            let mut actual = result
+                .rows
+                .iter()
+                .map(|row| match row.as_slice() {
+                    [ProximaValue::Int64(x), ProximaValue::Null] => (*x, None),
+                    [ProximaValue::Int64(x), ProximaValue::Int64(y)] => (*x, Some(*y)),
+                    other => panic!("unexpected values {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{op}");
+        }
     }
 
     #[tokio::test]
@@ -1571,37 +1786,6 @@ async fn register_merged_olap_table(
     Ok(())
 }
 
-#[cfg(feature = "datafusion-integration")]
-pub(crate) fn arrow_type_to_proxima(
-    dt: &arrow_schema::DataType,
-) -> proximadb_data_model::ProximaType {
-    use arrow_schema::DataType as D;
-    use proximadb_data_model::ProximaType;
-    match dt {
-        D::Boolean => ProximaType::Boolean,
-        D::Int8 => ProximaType::Int8,
-        D::Int16 => ProximaType::Int16,
-        D::Int32 => ProximaType::Int32,
-        D::Int64 => ProximaType::Int64,
-        D::UInt8 => ProximaType::UInt8,
-        D::UInt16 => ProximaType::UInt16,
-        D::UInt32 => ProximaType::UInt32,
-        D::UInt64 => ProximaType::UInt64,
-        D::Float16 | D::Float32 => ProximaType::Float32,
-        D::Float64 => ProximaType::Float64,
-        D::Decimal128(precision, scale) if *scale >= 0 => ProximaType::Decimal {
-            precision: *precision,
-            scale: *scale as u8,
-        },
-        D::Utf8 | D::LargeUtf8 => ProximaType::String,
-        D::Binary | D::LargeBinary => ProximaType::Binary,
-        D::Date32 => ProximaType::Date,
-        D::Date64 => ProximaType::Timestamp(TimeUnit::Millisecond),
-        D::Timestamp(_, _) => ProximaType::Timestamp(TimeUnit::Microsecond),
-        _ => ProximaType::String,
-    }
-}
-
 /// A failure of the engine's own planning and collection, typed for the one
 /// caller that classifies it by its kind: the `FROM`-less `SELECT`
 /// ([`constant_select`]), which answers a PostgreSQL wire.
@@ -1713,21 +1897,9 @@ pub(crate) mod constant_select {
         }
     }
 
-    /// The first `SELECT` of a set operation: its leftmost operand, past
-    /// parenthesised wrappers. A loop, not a recursion: the spine of a set
-    /// operation is as long as the statement has operands.
-    fn leftmost_select(mut body: &sqlparser::ast::SetExpr) -> Option<&sqlparser::ast::Select> {
-        use sqlparser::ast::SetExpr;
-
-        loop {
-            match body {
-                SetExpr::Select(select) => return Some(select),
-                SetExpr::SetOperation { left, .. } => body = left,
-                SetExpr::Query(query) => body = query.body.as_ref(),
-                _ => return None,
-            }
-        }
-    }
+    use crate::datafusion::logical_lowering::result_labels::{
+        leftmost_select, result_identifier, select_name,
+    };
 
     /// A FROM-less SELECT the engine refused because two of its columns derive
     /// one name, written again so that it plans, with the names PostgreSQL gives
@@ -1736,14 +1908,6 @@ pub(crate) mod constant_select {
         sql: String,
         /// One name per result column, in order.
         columns: Vec<String>,
-    }
-
-    fn result_identifier(ident: &sqlparser::ast::Ident) -> String {
-        if ident.quote_style.is_some() {
-            ident.value.clone()
-        } else {
-            ident.value.to_ascii_lowercase()
-        }
     }
 
     /// `SELECT $1, $2` is planned as `CAST(NULL AS INTEGER), CAST(NULL AS
@@ -1757,29 +1921,6 @@ pub(crate) mod constant_select {
     /// itself gives one name twice (`SELECT 1 AS a, 2 AS a`) stay the engine's
     /// error. `None` where the text is not one query with a `SELECT` first.
     fn rename_unnamed_columns(sql: &str) -> Option<Renamed> {
-        use sqlparser::ast::{DataType, Expr, ObjectNamePart, SelectItem};
-
-        /// The name PostgreSQL gives the type a column is cast to.
-        fn type_name(data_type: &DataType) -> String {
-            match data_type.to_string().as_str() {
-                "INT" | "INTEGER" | "INT4" => "int4",
-                "SMALLINT" | "INT2" => "int2",
-                "BIGINT" | "INT8" => "int8",
-                "REAL" | "FLOAT4" => "float4",
-                "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" => "float8",
-                "BOOLEAN" => "bool",
-                "CHARACTER VARYING" | "VARCHAR" => "varchar",
-                "CHARACTER" | "CHAR" => "bpchar",
-                "TIMESTAMP WITH TIME ZONE" => "timestamptz",
-                "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" => "timestamp",
-                "TIME WITH TIME ZONE" => "timetz",
-                "TIME" | "TIME WITHOUT TIME ZONE" => "time",
-                "DECIMAL" | "DEC" | "NUMERIC" => "numeric",
-                other => return other.to_lowercase(),
-            }
-            .to_string()
-        }
-
         let mut statements =
             sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql)
                 .ok()?;
@@ -1789,16 +1930,7 @@ pub(crate) mod constant_select {
         let select = leftmost_select(&query.body)?;
         let mut columns = Vec::with_capacity(select.projection.len());
         for item in &select.projection {
-            let name = match item {
-                SelectItem::ExprWithAlias { alias, .. } => Some(result_identifier(alias)),
-                SelectItem::UnnamedExpr(Expr::Function(function)) => match function.name.0.last() {
-                    Some(ObjectNamePart::Identifier(name)) => Some(result_identifier(name)),
-                    _ => None,
-                },
-                SelectItem::UnnamedExpr(Expr::Cast { data_type, .. }) => Some(type_name(data_type)),
-                SelectItem::UnnamedExpr(_) => Some("?column?".to_string()),
-                _ => None,
-            }?;
+            let name = select_name(item)?;
             columns.push(name);
         }
         if !alias_unnamed_in_set_expr(&mut query.body) {
@@ -1944,14 +2076,248 @@ pub(crate) mod constant_select {
         first_rejected(&query.body)
     }
 
+    /// The constant arithmetic PostgreSQL refuses before it runs a statement
+    /// and the engine evaluates by its own rules instead: DataFusion wraps
+    /// integer arithmetic (`9223372036854775807 + 1` is the bigint minimum,
+    /// where PostgreSQL answers 22003 `bigint out of range`; `SELECT $1 + $1`
+    /// with a smallint `16384` is -32768, 22003 `smallint out of range`), and
+    /// a NUMERIC literal beyond the numeric format (`0e10000000000`) is read
+    /// as a value. Read with the same fold the record reader's WHERE uses —
+    /// each typed parameter as the `CAST` of its type, as Bind writes it —
+    /// on both Describe and Execute. `None` where nothing refuses.
+    ///
+    /// An operand PostgreSQL does not evaluate raises neither 22003 nor
+    /// 22012: a CASE branch whose constant condition rules it out, an argument
+    /// after COALESCE's first non-NULL constant, the right side of `false AND`
+    /// and `true OR` (`CASE WHEN $1 = 0 THEN 0 ELSE 100 / $1 END`). Where the
+    /// deciding constant is not one the fold reads (a function call), a
+    /// division by zero is left to the engine, which raises it if it gets
+    /// there; an overflow is refused here, because the engine's integers wrap
+    /// (`CASE WHEN length('a') = 2 THEN 1 ELSE 9223372036854775807 + 1 END`).
+    fn constant_arithmetic_postgresql_refuses(sql: &str) -> Option<DataFusionSqlError> {
+        use crate::query::sql_frontend::parser::{SqlFrontendParser, is_arithmetic_operator};
+        use proximadb_catalog::relational::{
+            RelationalConstraintKind, RelationalConstraintViolation,
+        };
+        use sqlparser::ast::{
+            BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator,
+            Value, Visit, Visitor,
+        };
+        use std::ops::ControlFlow;
+
+        struct Refusals {
+            parser: SqlFrontendParser,
+            /// The operands PostgreSQL does not evaluate (`Some(false)`) and
+            /// those the fold cannot tell of (`None`), by address: the visitor
+            /// hands out the statement's own nodes.
+            unevaluated: std::collections::HashMap<*const Expr, Option<bool>>,
+            /// How many operands of the first kind enclose the node visited.
+            skipped: usize,
+            /// How many of the second kind do.
+            undecided: usize,
+            /// The constant whose operands are being visited: its fold has
+            /// read them all.
+            folded: Option<*const Expr>,
+        }
+
+        impl Refusals {
+            fn mark_unevaluated(&mut self, expr: &Expr) {
+                match expr {
+                    Expr::Case {
+                        operand,
+                        conditions,
+                        else_result,
+                        ..
+                    } => {
+                        let branches = self.parser.unevaluated_case_branches(
+                            operand.as_deref(),
+                            conditions,
+                            else_result.as_deref(),
+                        );
+                        self.unevaluated.extend(
+                            branches
+                                .into_iter()
+                                .map(|(branch, reached)| (std::ptr::from_ref(branch), reached)),
+                        );
+                    }
+                    Expr::BinaryOp {
+                        left,
+                        op: op @ (BinaryOperator::And | BinaryOperator::Or),
+                        right,
+                    } => {
+                        let reached = self
+                            .parser
+                            .evaluates_right_operand(left, matches!(op, BinaryOperator::Or));
+                        if reached != Some(true) {
+                            self.unevaluated
+                                .insert(std::ptr::from_ref(right.as_ref()), reached);
+                        }
+                    }
+                    Expr::Function(call)
+                        if call.name.to_string().eq_ignore_ascii_case("coalesce") =>
+                    {
+                        let FunctionArguments::List(list) = &call.args else {
+                            return;
+                        };
+                        let mut reached = Some(true);
+                        for argument in &list.args {
+                            let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) = argument
+                            else {
+                                return;
+                            };
+                            if reached != Some(true) {
+                                self.unevaluated
+                                    .insert(std::ptr::from_ref(argument), reached);
+                            }
+                            reached = match self.parser.constant_is_null(argument) {
+                                Some(true) => reached,
+                                Some(false) => Some(false),
+                                None => reached.and_then(|reached| (!reached).then_some(false)),
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            /// What folding `expr` refuses. One that is a constant is noted, so
+            /// that its operands are not each folded again.
+            fn fold(&mut self, expr: &Expr) -> Option<RelationalConstraintViolation> {
+                match self.parser.folds_to_a_constant(expr) {
+                    Ok(constant) => {
+                        self.folded = constant.then_some(std::ptr::from_ref(expr));
+                        None
+                    }
+                    Err(violation) => self.evaluated(Some(violation)),
+                }
+            }
+
+            fn violation(&mut self, expr: &Expr) -> Option<RelationalConstraintViolation> {
+                match expr {
+                    // Read where the token is written, evaluated or not.
+                    Expr::Value(value) => match &value.value {
+                        Value::Number(number, _)
+                            if number.parse::<i64>().is_err()
+                                && crate::services::dml::DmlService::numeric_literal_overflows(
+                                    number,
+                                ) =>
+                        {
+                            proximadb_catalog::relational::find_relational_constraint_violation(
+                                &crate::services::dml::DmlService::numeric_format_overflow(),
+                            )
+                            .cloned()
+                        }
+                        _ => None,
+                    },
+                    Expr::BinaryOp { op, .. } if is_arithmetic_operator(op) => self.fold(expr),
+                    Expr::UnaryOp {
+                        op: UnaryOperator::Minus,
+                        ..
+                    } => self.fold(expr),
+                    _ => None,
+                }
+            }
+
+            /// `violation`, unless evaluating the operand is what raises it
+            /// and nothing evaluates it. An operator its types do not define
+            /// is refused wherever it is written.
+            fn evaluated(
+                &self,
+                violation: Option<RelationalConstraintViolation>,
+            ) -> Option<RelationalConstraintViolation> {
+                violation.filter(|violation| match violation.kind {
+                    RelationalConstraintKind::NumericValueOutOfRange => self.skipped == 0,
+                    RelationalConstraintKind::DivisionByZero => {
+                        self.skipped == 0 && self.undecided == 0
+                    }
+                    _ => true,
+                })
+            }
+
+            /// The count of enclosing operands `expr` belongs to, if to any.
+            fn enclosing(&mut self, expr: &Expr) -> Option<&mut usize> {
+                match self.unevaluated.get(&std::ptr::from_ref(expr))? {
+                    None => Some(&mut self.undecided),
+                    Some(_) => Some(&mut self.skipped),
+                }
+            }
+        }
+
+        impl Visitor for Refusals {
+            type Break = RelationalConstraintViolation;
+
+            fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+                if self.folded.is_some() {
+                    return ControlFlow::Continue(());
+                }
+                if let Some(count) = self.enclosing(expr) {
+                    *count += 1;
+                }
+                self.mark_unevaluated(expr);
+                self.violation(expr)
+                    .map_or(ControlFlow::Continue(()), ControlFlow::Break)
+            }
+
+            fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+                if self.folded == Some(std::ptr::from_ref(expr)) {
+                    self.folded = None;
+                }
+                if self.folded.is_some() {
+                    return ControlFlow::Continue(());
+                }
+                if let Some(count) = self.enclosing(expr) {
+                    *count -= 1;
+                }
+                ControlFlow::Continue(())
+            }
+        }
+
+        let statements =
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql)
+                .ok()?;
+        let mut refusals = Refusals {
+            parser: SqlFrontendParser::new(),
+            unevaluated: std::collections::HashMap::new(),
+            skipped: 0,
+            undecided: 0,
+            folded: None,
+        };
+        match statements.visit(&mut refusals) {
+            ControlFlow::Break(violation) => Some(DataFusionSqlError::with_message(
+                violation.sqlstate(),
+                &violation.message,
+            )),
+            ControlFlow::Continue(()) => None,
+        }
+    }
+
+    /// What a statement's own text refuses before the engine plans it, read
+    /// on both Describe and Execute: a syntax PostgreSQL rejects (42601), then
+    /// the constant arithmetic or NUMERIC literal it refuses (22003, 22012).
+    fn statement_refusal(sql: &str) -> Option<DataFusionSqlError> {
+        if let Some(message) = syntax_postgresql_rejects(sql) {
+            return Some(DataFusionSqlError::with_message("42601", &message));
+        }
+        constant_arithmetic_postgresql_refuses(sql)
+    }
+
+    /// [`constant_arithmetic_postgresql_refuses`] for a test, by the whole
+    /// statement.
+    #[cfg(test)]
+    pub(crate) fn constant_arithmetic_postgresql_refuses_for_test(
+        sql: &str,
+    ) -> Option<DataFusionSqlError> {
+        constant_arithmetic_postgresql_refuses(sql)
+    }
+
     /// The result columns (name, type) of a FROM-less SELECT, read from the
     /// plan of it — the columns Execute emits. Plans, never runs.
     pub(crate) async fn describe(
         sql: &str,
         identity: &OwnedPortIdentity,
     ) -> Result<Vec<(String, ProximaType)>, DataFusionSqlError> {
-        if let Some(message) = syntax_postgresql_rejects(sql) {
-            return Err(DataFusionSqlError::with_message("42601", &message));
+        if let Some(error) = statement_refusal(sql) {
+            return Err(error);
         }
         let (session, frame, names) = plan(sql, identity, ExecutionControls::default()).await?;
         drop(session);
@@ -1976,8 +2342,8 @@ pub(crate) mod constant_select {
         identity: &OwnedPortIdentity,
         controls: ExecutionControls,
     ) -> Result<ExecutionPipelineResult, DataFusionSqlError> {
-        if let Some(message) = syntax_postgresql_rejects(sql) {
-            return Err(DataFusionSqlError::with_message("42601", &message));
+        if let Some(error) = statement_refusal(sql) {
+            return Err(error);
         }
         let started = std::time::Instant::now();
         let outcome: Result<ExecutionPipelineResult, EngineFailure> = async {
@@ -2110,7 +2476,9 @@ pub(crate) mod constant_select {
         sql: &str,
         controls: &ExecutionControls,
     ) -> Result<datafusion::prelude::DataFrame, EngineFailure> {
-        let frame = session.sql(sql).await.map_err(|e| super::typed("sql", e))?;
+        let frame = super::engine_sql(session, sql)
+            .await
+            .map_err(|e| super::typed("sql", e))?;
         Ok(super::cap_rows(frame, controls)?)
     }
 
@@ -2260,7 +2628,7 @@ pub(crate) mod constant_select {
         /// character: an undefined function (`Invalid function '…'`, 42883) and
         /// an unknown column (42703). Anything else is XX000, with the engine's
         /// own message.
-        fn classify(error: &DataFusionError) -> Self {
+        pub(crate) fn classify(error: &DataFusionError) -> Self {
             match error {
                 DataFusionError::Context(_, inner) => Self::classify(inner),
                 DataFusionError::Diagnostic(_, inner) => Self::classify(inner),
@@ -2275,6 +2643,17 @@ pub(crate) mod constant_select {
                 DataFusionError::Plan(message) => Self::classify_plan(message, error),
                 DataFusionError::NotImplemented(message) => Self::feature_not_supported(message),
                 DataFusionError::ExecutionJoin(join) if join.is_cancelled() => Self::cancelled(),
+                #[cfg(feature = "native-sql-tiles")]
+                DataFusionError::External(cause) => {
+                    use crate::datafusion::native_tiles::NativeFailure;
+                    match cause.downcast_ref::<NativeFailure>() {
+                        Some(NativeFailure::Cancelled) => Self::cancelled(),
+                        Some(NativeFailure::Cardinality) => {
+                            Self::with_message("21000", &cause.to_string())
+                        }
+                        None => Self::unclassified(error),
+                    }
+                }
                 DataFusionError::ResourcesExhausted(message) => {
                     Self::with_message("53200", message)
                 }
@@ -2417,6 +2796,22 @@ pub(crate) mod constant_select {
 
         fn run<F: std::future::Future>(future: F) -> F::Output {
             crate::query::execution::test_runtime::run_sync(future)
+        }
+
+        #[test]
+        fn all_set_operations_on_constant_selects_preserve_one_copy() {
+            // The window and join plans spawn partition tasks even without a table.
+            crate::query::execution::test_runtime::run_with_timeout(15, async {
+                for op in ["INTERSECT ALL", "EXCEPT ALL"] {
+                    let sql = format!("(SELECT 7 AS k UNION ALL SELECT 7) {op} SELECT 7");
+                    let result = execute(&sql, &identity(), ExecutionControls::default())
+                        .await
+                        .unwrap();
+                    assert_eq!(result.rows, vec![vec![ProximaValue::Int64(7)]], "{op}");
+                    assert_eq!(result.schema.columns.len(), 1);
+                    assert_eq!(result.schema.columns[0].name, "k");
+                }
+            })
         }
 
         #[test]
@@ -2745,139 +3140,6 @@ pub(crate) mod constant_select {
                 .collect()
         }
     }
-}
-
-#[cfg(feature = "datafusion-integration")]
-fn arrow_schema_to_relational(arrow_schema: &arrow_schema::Schema) -> RelationalSchema {
-    let columns: Vec<ColumnInfo> = arrow_schema
-        .fields()
-        .iter()
-        .map(|f| {
-            ColumnInfo::new(
-                f.name().clone(),
-                arrow_type_to_proxima(f.data_type()),
-                f.is_nullable(),
-            )
-        })
-        .collect();
-    RelationalSchema::new(columns)
-}
-
-#[cfg(feature = "datafusion-integration")]
-fn record_batch_to_rows(batch: &arrow_array::RecordBatch) -> Vec<RelationalRow> {
-    let ncols = batch.num_columns();
-    let mut rows: Vec<RelationalRow> = Vec::with_capacity(batch.num_rows());
-    for r in 0..batch.num_rows() {
-        let mut row: RelationalRow = Vec::with_capacity(ncols);
-        for c in 0..ncols {
-            row.push(arrow_cell_to_proxima(batch.column(c).as_ref(), r));
-        }
-        rows.push(row);
-    }
-    rows
-}
-
-#[cfg(feature = "datafusion-integration")]
-fn record_batches_to_pipeline_result(
-    arrow_schema: &arrow_schema::Schema,
-    batches: &[arrow_array::RecordBatch],
-) -> ExecutionPipelineResult {
-    let schema = arrow_schema_to_relational(arrow_schema);
-    let mut rows: Vec<RelationalRow> = Vec::new();
-    for batch in batches {
-        rows.extend(record_batch_to_rows(batch));
-    }
-    ExecutionPipelineResult { schema, rows }
-}
-
-#[cfg(feature = "datafusion-integration")]
-fn arrow_cell_to_proxima(
-    array: &dyn arrow_array::Array,
-    row: usize,
-) -> proximadb_data_model::ProximaValue {
-    use arrow_array::*;
-    use arrow_schema::DataType as D;
-    use proximadb_data_model::ProximaValue;
-    if array.is_null(row) {
-        return ProximaValue::Null;
-    }
-    macro_rules! v {
-        ($t:ty, $ctor:path) => {
-            array
-                .as_any()
-                .downcast_ref::<$t>()
-                .map(|a| $ctor(a.value(row)))
-        };
-    }
-    match array.data_type() {
-        // A NULL-typed column (`SELECT NULL`) is null in every row, but carries
-        // no validity buffer, so `is_null` above does not see it.
-        D::Null => Some(ProximaValue::Null),
-        D::Boolean => v!(BooleanArray, ProximaValue::Boolean),
-        D::Int8 => v!(Int8Array, ProximaValue::Int8),
-        D::Int16 => v!(Int16Array, ProximaValue::Int16),
-        D::Int32 => v!(Int32Array, ProximaValue::Int32),
-        D::Int64 => v!(Int64Array, ProximaValue::Int64),
-        D::UInt8 => v!(UInt8Array, ProximaValue::UInt8),
-        D::UInt16 => v!(UInt16Array, ProximaValue::UInt16),
-        D::UInt32 => v!(UInt32Array, ProximaValue::UInt32),
-        D::UInt64 => v!(UInt64Array, ProximaValue::UInt64),
-        D::Float32 => v!(Float32Array, ProximaValue::Float32),
-        D::Float64 => v!(Float64Array, ProximaValue::Float64),
-        D::Decimal128(_, scale) if *scale >= 0 => array
-            .as_any()
-            .downcast_ref::<Decimal128Array>()
-            .map(|a| ProximaValue::Decimal(a.value_as_string(row))),
-        D::Utf8 => array
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .map(|a| ProximaValue::String(a.value(row).to_string())),
-        D::LargeUtf8 => array
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .map(|a| ProximaValue::String(a.value(row).to_string())),
-        D::Binary => array
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .map(|a| ProximaValue::Binary(a.value(row).to_vec())),
-        D::LargeBinary => array
-            .as_any()
-            .downcast_ref::<LargeBinaryArray>()
-            .map(|a| ProximaValue::Binary(a.value(row).to_vec())),
-        D::Date32 => v!(Date32Array, ProximaValue::Date),
-        D::Date64 => array
-            .as_any()
-            .downcast_ref::<Date64Array>()
-            .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Millisecond)),
-        D::Timestamp(unit, _) => match unit {
-            arrow_schema::TimeUnit::Second => array
-                .as_any()
-                .downcast_ref::<TimestampSecondArray>()
-                .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Second)),
-            arrow_schema::TimeUnit::Millisecond => array
-                .as_any()
-                .downcast_ref::<TimestampMillisecondArray>()
-                .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Millisecond)),
-            arrow_schema::TimeUnit::Microsecond => array
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Microsecond)),
-            arrow_schema::TimeUnit::Nanosecond => array
-                .as_any()
-                .downcast_ref::<TimestampNanosecondArray>()
-                .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Nanosecond)),
-        },
-        _ => None,
-    }
-    .unwrap_or_else(|| {
-        match arrow::util::display::ArrayFormatter::try_new(
-            array,
-            &arrow::util::display::FormatOptions::default(),
-        ) {
-            Ok(f) => ProximaValue::String(f.value(row).to_string()),
-            Err(_) => ProximaValue::Null,
-        }
-    })
 }
 
 #[cfg(all(test, feature = "datafusion-integration"))]

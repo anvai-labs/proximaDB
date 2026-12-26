@@ -101,7 +101,7 @@ all callers have migrated to the new name.
 
 == Engines → formats convergence
 
-ProximaDB's storage "engines" (SST, HELIX, NOVA, SWIFT, RAPTOR,
+ProximaDB's storage "engines" (SST, HELIX, NOVA, RAPTOR,
 …) are conceptually *format/layout specializations*. The catalog layer
 already speaks this vocabulary (`CatalogPhysicalFormat`,
 `CatalogStorageLayoutKind`); the runtime is converging on it. Following

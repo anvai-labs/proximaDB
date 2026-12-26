@@ -17,7 +17,6 @@
 //! |----------|--------|----------|--------|
 //! | Lsm | SST | OLTP, real-time | Hybrid columnar (ProximaBlocks) |
 //! | Hybrid | RAPTOR | Graph navigation | Matrix Trinity |
-//! | Swift | SWIFT | Fast traversal | Row-based optimized |
 //! | Nova | NOVA | Advanced analytics | Enhanced columnar |
 //! | Helix | HELIX | PCA+Hilbert | Dimension-reduced |
 //!
@@ -30,17 +29,23 @@
 //! - **NOVA**: Advanced columnar analytics, 66+ tests, zone maps & predicate pushdown
 //! - **HELIX**: High-dimensional data, 38+ tests, PCA dimension reduction
 //!
-//! **REMOVED (ADR-093 stage 3 / TD-VIPER-1 S3):**
-//! - **VIPER**: the engine implementation is deleted. The proto enum value and
-//!   its string conversions are retained for wire compatibility; the factory
-//!   rejects it with an error naming the replacements (SST default, NOVA
-//!   columnar-analytics vector, DataFusion/Parquet for warehouse analytics).
+//! **REMOVED / RETIRED:**
+//! - **VIPER** (ADR-093 stage 3 / TD-VIPER-1 S3): the engine implementation is
+//!   deleted. The proto enum value and its string conversions are retained for
+//!   wire compatibility; the factory rejects it with an error naming the
+//!   replacements (SST default, NOVA columnar-analytics vector,
+//!   DataFusion/Parquet for warehouse analytics).
+//! - **SWIFT** (ADR-096 §3): the engine implementation is deleted. The proto
+//!   enum value and string conversions are retained for wire compatibility; the
+//!   factory rejects it.
+//! - **CEDAR**: retired in favor of `CanonicalDocumentStore`. The proto enum
+//!   value and string conversions are retained for wire compatibility; the
+//!   factory rejects it.
 //!
 //! **⚠️ DEPRECATED - Experimental (Requires `experimental-engines` feature flag):**
-//! - **SWIFT**: ⚠️ DEPRECATED - Incomplete hierarchical storage, 30+ DEFERREDs
 //! - **RAPTOR**: ⚠️ DEPRECATED - Experimental Matrix Trinity, 35+ DEFERREDs
 //!
-//! **IMPORTANT**: SWIFT and RAPTOR are deprecated and will be removed in v1.0.
+//! **IMPORTANT**: RAPTOR is deprecated and will be removed in v1.0.
 //! Use SST, HELIX, or NOVA instead. See `/docs/storage/EXPERIMENTAL_ENGINES_STATUS.md`
 //!
 //! To enable deprecated engines: `cargo build --features experimental-engines`
@@ -55,9 +60,6 @@
 //! ### Analytical Workloads:
 //! - **NOVA**: Best for advanced analytics with predicate pushdown, zone maps
 //!   (the DataFusion/Parquet path serves warehouse-shaped analytics)
-//!
-//! ### Point Lookup Workloads:
-//! - **SWIFT** (experimental-engines, deprecated): low-latency ID lookups (<5K vectors)
 //!
 //! ### High-Dimensional Data:
 //! - **HELIX**: Best for dimensions > 512, uses PCA reduction + Hilbert curves
@@ -111,13 +113,13 @@ use crate::proto::proximadb_v1::StorageEngine as ProtoStorageEngine;
 use crate::storage::traits::{StorageEngineStrategy, UnifiedStorageFormat};
 use proximadb_query_capability::CapabilityRegistry;
 
-use super::{nova::NovaEngine, sst::SstEngine};
 #[cfg(feature = "experimental-engines")]
 #[expect(
     deprecated,
-    reason = "The opt-in factory still supports both experimental engines"
+    reason = "The opt-in factory still supports the experimental RAPTOR engine"
 )]
-use super::{raptor::RaptorEngine, swift::SwiftEngine};
+use super::raptor::RaptorEngine;
+use super::{nova::NovaEngine, sst::SstEngine};
 
 /// Global capability registry for storage engine capabilities
 ///
@@ -192,20 +194,7 @@ impl StorageEngineFactory {
             ),
             ProtoStorageEngine::Sst => Self::create_sst(),
             ProtoStorageEngine::Helix => Self::create_helix(),
-            ProtoStorageEngine::Swift => {
-                #[cfg(feature = "experimental-engines")]
-                {
-                    Self::create_swift()
-                }
-                #[cfg(not(feature = "experimental-engines"))]
-                {
-                    anyhow::bail!(
-                        "SWIFT engine is experimental and disabled in default builds. \
-                         Use SST, HELIX, or NOVA instead. \
-                         To enable: cargo build --features experimental-engines"
-                    )
-                }
-            }
+            ProtoStorageEngine::Swift => Err(Self::retired_swift_error()),
             ProtoStorageEngine::Nova => Self::create_nova(),
             ProtoStorageEngine::Raptor => {
                 #[cfg(feature = "experimental-engines")]
@@ -222,7 +211,7 @@ impl StorageEngineFactory {
                 }
             }
             ProtoStorageEngine::Tst => Self::create_tst(),
-            ProtoStorageEngine::Cedar => Self::create_cedar(),
+            ProtoStorageEngine::Cedar => Err(Self::retired_cedar_error()),
             ProtoStorageEngine::Chrono => {
                 anyhow::bail!("CHRONO engine has been removed. Use SST, HELIX, or NOVA instead.")
             }
@@ -260,20 +249,7 @@ impl StorageEngineFactory {
             ),
             ProtoStorageEngine::Sst => Self::create_sst_async().await,
             ProtoStorageEngine::Helix => Self::create_helix_async().await,
-            ProtoStorageEngine::Swift => {
-                #[cfg(feature = "experimental-engines")]
-                {
-                    Self::create_swift_async().await
-                }
-                #[cfg(not(feature = "experimental-engines"))]
-                {
-                    anyhow::bail!(
-                        "SWIFT engine is experimental and disabled in default builds. \
-                         Use SST, HELIX, or NOVA instead. \
-                         To enable: cargo build --features experimental-engines"
-                    )
-                }
-            }
+            ProtoStorageEngine::Swift => Err(Self::retired_swift_error()),
             ProtoStorageEngine::Nova => Self::create_nova_async().await,
             ProtoStorageEngine::Raptor => {
                 #[cfg(feature = "experimental-engines")]
@@ -290,7 +266,7 @@ impl StorageEngineFactory {
                 }
             }
             ProtoStorageEngine::Tst => Self::create_tst_async().await,
-            ProtoStorageEngine::Cedar => Self::create_cedar_async().await,
+            ProtoStorageEngine::Cedar => Err(Self::retired_cedar_error()),
             ProtoStorageEngine::Chrono => {
                 anyhow::bail!("CHRONO engine has been removed. Use SST, HELIX, or NOVA instead.")
             }
@@ -321,7 +297,6 @@ impl StorageEngineFactory {
     /// ### Strategy Selection:
     /// - **Lsm**: Row-based for OLTP
     /// - **Hybrid**: RAPTOR for mixed workloads
-    /// - **Swift**: Optimized row-based for speed
     /// - **Nova**: Advanced columnar with zone maps
     /// - **Helix**: PCA+Hilbert for high dimensions
     pub fn create_from_strategy(
@@ -345,21 +320,6 @@ impl StorageEngineFactory {
                 {
                     anyhow::bail!(
                         "RAPTOR engine (hybrid strategy) is experimental and disabled in default builds. \
-                         Use SST, HELIX, or NOVA instead. \
-                         To enable: cargo build --features experimental-engines"
-                    )
-                }
-            }
-            StorageEngineStrategy::Swift => {
-                #[cfg(feature = "experimental-engines")]
-                {
-                    info!("Creating SWIFT engine");
-                    Self::create_swift()
-                }
-                #[cfg(not(feature = "experimental-engines"))]
-                {
-                    anyhow::bail!(
-                        "SWIFT engine is experimental and disabled in default builds. \
                          Use SST, HELIX, or NOVA instead. \
                          To enable: cargo build --features experimental-engines"
                     )
@@ -392,14 +352,25 @@ impl StorageEngineFactory {
                 info!("Creating TimeSeries (TST) engine");
                 Self::create_tst()
             }
-            StorageEngineStrategy::Cedar => {
-                info!("Creating CEDAR (Document) engine");
-                Self::create_cedar()
-            }
+            StorageEngineStrategy::Cedar => Err(Self::retired_cedar_error()),
             StorageEngineStrategy::Chrono => {
                 anyhow::bail!("CHRONO engine has been removed. Use SST, HELIX, or NOVA instead.")
             }
         }
+    }
+
+    fn retired_swift_error() -> anyhow::Error {
+        anyhow::anyhow!(
+            "SWIFT engine has been retired per ADR-096 §3. \
+             Use SST (default), NOVA, or HELIX instead."
+        )
+    }
+
+    fn retired_cedar_error() -> anyhow::Error {
+        anyhow::anyhow!(
+            "CEDAR engine has been retired in favor of CanonicalDocumentStore. \
+             Use SST (default), NOVA, or HELIX for vector storage, or CanonicalDocumentStore for document storage."
+        )
     }
 
     /// Create TimeSeries storage engine
@@ -447,22 +418,6 @@ impl StorageEngineFactory {
         Self::create_tst()
     }
 
-    /// Create CEDAR document storage engine
-    ///
-    /// LSM-based engine optimized for:
-    /// - JSON document CRUD with MVCC versioning
-    /// - Secondary indexes on document fields
-    /// - BSON encoding with LZ4 compression
-    pub fn create_cedar() -> Result<Arc<dyn UnifiedStorageFormat>> {
-        info!("Creating CEDAR (Document) storage engine");
-        Ok(Arc::new(crate::storage::engines::cedar::CedarEngine::new()?))
-    }
-
-    /// Async version for CEDAR
-    pub async fn create_cedar_async() -> Result<Arc<dyn UnifiedStorageFormat>> {
-        Self::create_cedar()
-    }
-
     /// Create SST engine with default configuration
     ///
     /// ## SST Initialization:
@@ -489,40 +444,6 @@ impl StorageEngineFactory {
         let engine: Arc<dyn UnifiedStorageFormat> = Arc::new(engine);
         register_engine_capabilities(&engine);
         Ok(engine)
-    }
-
-    /// Create SWIFT engine (Storage With Instant Fast Traversal)
-    ///
-    /// ## SWIFT Features:
-    ///
-    /// - Adaptive block sizing for optimal I/O
-    /// - Superblock caching for hot data
-    /// - Hierarchical ID indexing
-    /// - Progressive search with early termination
-    ///
-    /// SWIFT is optimized for low-latency point lookups while
-    /// maintaining good scan performance.
-    ///
-    /// **Requires `experimental-engines` feature flag.**
-    #[cfg(feature = "experimental-engines")]
-    #[allow(deprecated)]
-    pub fn create_swift() -> Result<Arc<dyn UnifiedStorageFormat>> {
-        warn!("SWIFT engine is experimental and not production-ready");
-        info!("Creating SWIFT (Storage With Instant Fast Traversal) storage engine");
-        let engine = Self::block_on_with_persistent_runtime(async { SwiftEngine::new().await })?;
-        Ok(Arc::new(engine))
-    }
-
-    /// Async version for use within async contexts (e.g., tests)
-    ///
-    /// **Requires `experimental-engines` feature flag.**
-    #[cfg(feature = "experimental-engines")]
-    #[allow(deprecated)]
-    pub async fn create_swift_async() -> Result<Arc<dyn UnifiedStorageFormat>> {
-        warn!("SWIFT engine is experimental and not production-ready");
-        info!("Creating SWIFT storage engine");
-        let engine = SwiftEngine::new().await?;
-        Ok(Arc::new(engine))
     }
 
     /// Create HELIX engine (Hierarchical Euclidean Layout with Indexed eXtensions)
@@ -622,21 +543,8 @@ impl StorageEngineFactory {
     ) -> Result<Arc<dyn UnifiedStorageFormat>> {
         let engine = Self::create_from_proto(engine_type)?;
 
-        // Set up metrics for SWIFT and NOVA engines
+        // Set up metrics for NOVA and other engines
         match engine_type {
-            ProtoStorageEngine::Swift => {
-                // Deferred: Fix trait object downcasting - this is complex with Arc<dyn Trait>
-                // Commented out until swift variable is properly defined
-                // if false { // Temporarily disable this complex downcasting
-                //     swift.set_metrics_collector(metrics_collector.clone());
-                //     // Register engine with collector
-                //     let weak_ref = Arc::downgrade(&(Arc::new(swift) as Arc<dyn UnifiedStorageFormat>));
-                //     tokio::spawn(async move {
-                //         metrics_collector.register_engine("SWIFT".to_string(), weak_ref).await;
-                //     });
-                //     return Ok(Arc::new(swift) as Arc<dyn UnifiedStorageFormat>);
-                // }
-            }
             ProtoStorageEngine::Nova => {
                 // NOVA engine already created, just register it
                 let weak_ref = Arc::downgrade(&engine);
@@ -670,18 +578,8 @@ impl StorageEngineFactory {
                 Self::create_nova()
             }
             WorkloadType::Transactional => {
-                #[cfg(feature = "experimental-engines")]
-                {
-                    info!("Transactional workload detected, using SWIFT for fast ID lookups");
-                    Self::create_swift()
-                }
-                #[cfg(not(feature = "experimental-engines"))]
-                {
-                    info!(
-                        "Transactional workload detected, using SST (SWIFT requires experimental-engines feature)"
-                    );
-                    Self::create_sst()
-                }
+                info!("Transactional workload detected, using SST");
+                Self::create_sst()
             }
             WorkloadType::Mixed => {
                 info!("Mixed workload detected, using NOVA for balanced performance");
@@ -697,11 +595,7 @@ impl StorageEngineFactory {
     /// Get engine recommendations based on requirements
     pub fn recommend_engine(requirements: &EngineRequirements) -> ProtoStorageEngine {
         // Score each engine based on requirements
-        let mut scores = vec![
-            (ProtoStorageEngine::Sst, 0),
-            (ProtoStorageEngine::Swift, 0),
-            (ProtoStorageEngine::Nova, 0),
-        ];
+        let mut scores = vec![(ProtoStorageEngine::Sst, 0), (ProtoStorageEngine::Nova, 0)];
 
         for (engine, score) in &mut scores {
             *score = Self::score_engine(*engine, requirements);
@@ -736,22 +630,6 @@ impl StorageEngineFactory {
                     score += 10;
                 }
                 score += 10; // Base score for maturity
-            }
-            ProtoStorageEngine::Swift => {
-                // SWIFT: Storage With Instant Fast Traversal - optimized for AXIS integration
-                if req.needs_id_lookup {
-                    score += 25;
-                }
-                if req.needs_progressive_search {
-                    score += 20;
-                }
-                if req.needs_quantization {
-                    score += 15;
-                }
-                if req.needs_zero_overhead {
-                    score += 20;
-                }
-                score += 5; // Lower base score (newer)
             }
             ProtoStorageEngine::Nova => {
                 // NOVA: Next-gen Optimized Vector Analytics - advanced columnar with dual-mode
@@ -876,26 +754,6 @@ impl StorageEngineFactory {
                 ],
                 performance_score: 75,
                 maturity_score: 90,
-            },
-            EngineComparison {
-                engine_name: "SWIFT".to_string(),
-                pros: vec![
-                    "Zero-overhead with AXIS".to_string(),
-                    "B+ tree ID indexing".to_string(),
-                    "Progressive search".to_string(),
-                    "Dual-mode operation".to_string(),
-                ],
-                cons: vec![
-                    "Newer, less tested".to_string(),
-                    "Complex architecture".to_string(),
-                ],
-                best_for: vec![
-                    "AXIS integration".to_string(),
-                    "ID-based lookups".to_string(),
-                    "Memory-constrained environments".to_string(),
-                ],
-                performance_score: 85,
-                maturity_score: 60,
             },
             EngineComparison {
                 engine_name: "NOVA".to_string(),
@@ -1024,21 +882,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_cedar_engine() {
-        let engine = StorageEngineFactory::create_cedar_async()
-            .await
-            .expect("Failed to create CEDAR engine");
-        assert_eq!(engine.format_name(), "cedar");
-    }
-
-    #[tokio::test]
-    async fn test_create_sequoia_engine() {
-        // Sequoia is not yet in the proto enum, so we create it directly
-        use super::super::sequoia::SequoiaEngine;
-        let engine = SequoiaEngine::new();
-        assert_eq!(
-            crate::storage::traits::UnifiedStorageFormat::engine_name(&engine),
-            "sequoia"
+    async fn test_cedar_retired_returns_error() {
+        let result = StorageEngineFactory::create_from_proto_async(ProtoStorageEngine::Cedar).await;
+        assert!(result.is_err(), "CEDAR should be rejected after retirement");
+        let err_msg = format!("{}", result.err().unwrap());
+        assert!(
+            err_msg.contains("retired") && err_msg.contains("CanonicalDocumentStore"),
+            "Error should mention retirement and CanonicalDocumentStore: {}",
+            err_msg
         );
     }
 
@@ -1061,23 +912,20 @@ mod tests {
 
     #[tokio::test]
     async fn test_factory_invalid_config() {
-        // SWIFT and RAPTOR require experimental-engines feature flag.
-        // Without that feature, requesting them should produce a meaningful error.
+        // SWIFT was retired per ADR-096 §3 and must always fail closed.
+        let result = StorageEngineFactory::create_from_proto_async(ProtoStorageEngine::Swift).await;
+        assert!(result.is_err(), "SWIFT should fail after retirement");
+        let err_msg = format!("{}", result.err().unwrap());
+        assert!(
+            err_msg.contains("retired") && err_msg.contains("ADR-096"),
+            "Error should mention retirement and ADR-096: {}",
+            err_msg
+        );
+
+        // RAPTOR requires experimental-engines feature flag.
+        // Without that feature, requesting it should produce a meaningful error.
         #[cfg(not(feature = "experimental-engines"))]
         {
-            let result =
-                StorageEngineFactory::create_from_proto_async(ProtoStorageEngine::Swift).await;
-            assert!(
-                result.is_err(),
-                "SWIFT should fail without experimental-engines feature"
-            );
-            let err_msg = format!("{}", result.err().unwrap());
-            assert!(
-                err_msg.contains("experimental"),
-                "Error should mention experimental: {}",
-                err_msg
-            );
-
             let result =
                 StorageEngineFactory::create_from_proto_async(ProtoStorageEngine::Raptor).await;
             assert!(
@@ -1153,10 +1001,7 @@ mod tests {
         };
 
         let engine = StorageEngineFactory::recommend_engine(&req);
-        assert!(matches!(
-            engine,
-            ProtoStorageEngine::Sst | ProtoStorageEngine::Swift
-        ));
+        assert_eq!(engine, ProtoStorageEngine::Sst);
     }
 
     #[test]
@@ -1165,7 +1010,7 @@ mod tests {
         let engine = StorageEngineFactory::create_for_workload(WorkloadType::Analytics);
         assert!(engine.is_ok());
 
-        // Transactional should prefer SWIFT
+        // Transactional should prefer SST
         let engine = StorageEngineFactory::create_for_workload(WorkloadType::Transactional);
         assert!(engine.is_ok());
     }
@@ -1174,9 +1019,9 @@ mod tests {
     fn test_engine_comparison() {
         let comparisons = StorageEngineFactory::compare_engines();
 
-        // Now includes all 5 engines: SST, SWIFT, NOVA, HELIX, RAPTOR
-        // (VIPER was removed by ADR-093 stage 3 / TD-VIPER-1 S3.)
-        assert_eq!(comparisons.len(), 5);
+        // Includes all 4 active engines: SST, NOVA, HELIX, RAPTOR
+        // (VIPER removed by ADR-093 stage 3; SWIFT retired by ADR-096 §3.)
+        assert_eq!(comparisons.len(), 4);
 
         // NOVA should have highest performance score
         let nova = comparisons

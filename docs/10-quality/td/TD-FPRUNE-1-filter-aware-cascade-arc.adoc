@@ -1,14 +1,14 @@
 // Copyright (C) 2025 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
 = TD-FPRUNE-1: filter-aware PAX cascade — phased arc (ADR-089)
-:status: Partial — P1+P2 shipped, FILTERED_CASCADE default-ON; FOOTER_STATS evidence precondition met 2026-10-28 (D-fetch dominance measured at 3M), gate flip + footer byte-delta still open; P3, P4, P5-P7 open; 3M corridor-class evidence landed
+:status: Partial — P1+P2 shipped, FILTERED_CASCADE default-ON; FOOTER_STATS evidence precondition met 2026-10-28 (D-fetch dominance measured at 3M), gate flip + footer byte-delta still open; P5 merged #2272, P3/P4/P6/P7 open, 3M corridor-class evidence landed
 :dim: D3/D5 (compute-per-modality, object storage)
 :pillar: PERF
 
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Partial: P1 (allow-aware cascade) and P2 (footer-resident block stats, self-describing shred field map, flush/compaction shredding, filtered coarse probe, tag-aware layout) shipped; `PROXIMADB_PAX_FILTERED_CASCADE` flipped default-ON 2026-08-31 (#1778 and follow-up flip commit `221b23c27`). 2026-10-28: the E1 filter family (link:../../history/evidence/TIER1_E1_FILTERED_QUERIES_2026_10_28.adoc[artifact]) measured the shipped stack at 3M — filtered object_cold 277.55 req/q, 936.93 MB/q, p50 6.02 s vs unfiltered 52.74 / ~150 MB / 0.21 s (28×), with the byte sink pinned by counters: the Stage-F whole-D fetch is 89% of filtered bytes (the FOOTER_STATS gate's stated precondition, now evidenced). Open: FOOTER_STATS default flip + its footer byte-delta measurement; the 20k/80k Qdrant corridor shape; P1 D-resolve residual check; P3 per-cell stats; P4 selectivity policy; **P5 residual-tail IMPLEMENTED on `feat/pax-residual-tail` (gate flip + typed schema→writer flow + v2 typed field-map; includes the `props_tree` merge correctness fix the flip surfaced; merge-gated on the schema-bearing e1p bed measurement). MIXED-READ DISCLOSURE (review MAJOR-1): segments written by the P5 binary with typed filterable columns carry a v2 field-map section that develop-era readers REJECT at the footer parse (they know the tag and bail on unknown versions — fail-closed, never wrong results); residual v3 blocks read fine on develop but their FILTERED evaluation there misses residual-dropped props. The kill-switch `PROXIMADB_PAX_RESIDUAL_TAIL=0` is a TRUE byte-level revert: no residual tails AND the footer map is stripped to untyped (byte-identical v1) — safe for mixed-binary windows (rolling restart, rollback, replica skew). Flight-ingested Int32 columns fail the Int64 exactness check per value and keep the complete tail (fail-safe; the residual win silently does not apply to them — TD line, not a bug)**; P6 filter-aware directory; P7 cell-scoped Stage F.**
+| Status | Partial. P1, P2 and the P5 writer are merged. Filtered cascade and residual tails default on. Footer statistics and tag-aware partitioning default off. P1 residual checks, filtered workload evidence, P3, P4, P6 and P7 remain open.
 | Component | `src/storage/engines/sst/{search,segment_format}`, `proximadb-block-format`, `proximadb-storage-common` footer
 | Relates to | ADR-089 (decision + evidence); link:TD-PAXRG-1-row-group-region-d.adoc[TD-PAXRG-1] (overlap: both claim footer stats space — coexist via separate sections); link:TD-FPRUNE-2-record-scan-materializes-before-filtering.adoc[TD-FPRUNE-2] (overlap: same stats, record-scan surface); link:TD-RDSTRAT-8-two-level-ivf-coarse-probe.adoc[TD-RDSTRAT-8]; TD-CTXCORR-1; TD-073
 | Pillar | PERF
@@ -24,6 +24,17 @@ cell/block pruning composed with the geometric A0 probe, one pipeline,
 residual filter as the correctness backstop.
 
 == History (shipped)
+
+* **P5 writer merged #2272.** Confirmed by the ancestry of `9e6f835b7`
+  and `residual_tail_decision` in `proximadb-block-format/src/writer.rs`.
+  The typed field map survives compaction. The filter path reconstructs
+  shredded properties. Only exactly reproducible values leave the complete
+  tail. An Int32 value that fails the Int64 equality test stays in the tail.
+  Older readers can reject the typed v2 footer map or miss reconstructed
+  values when filtering residual v3 blocks. For a mixed-binary window use
+  `PROXIMADB_PAX_RESIDUAL_TAIL=0` before writing, keeping complete tails
+  and untyped v1 field maps. Disabling it does not rewrite existing files.
+  See the link:../../history/evidence/TIER1_E1_FILTERED_QUERIES_2026_10_28.adoc[original E1 baseline].
 
 * *P1 — allow-aware cascade.* `RowAllow` bitset + allow-aware ranking in `proximadb-block-format`; Stage-F
   `pax_filtered_row_allow` (coalesced D-block fetch → conservative `evaluate_block` stats prune →
@@ -130,15 +141,11 @@ C1 integrated filtered stack **4.2× byte cut** at recall parity (correlated dat
   unselective ⇒ cascade + residual only. This is the real auto
   `AnnFilteringMode` (closes the TD-073 deferral) and subsumes the AXIS
   PreFilter/Inline/PostFilter modes as policy over capability.
-* **P5 — residual-tail store-once** *(new 2026-10-28; measured rationale: the D
-  region itself is 89% of filtered bytes and ~170 B/row for three int props —
-  msgpack named-map keys repeated per row, values duplicated into shreds when
-  `filterable_columns` are declared, residual-tail mode default-OFF)*. Flip
-  `PROXIMADB_PAX_RESIDUAL_TAIL` to unset=ON (kill-switch opt-out): shredded
-  values stop being duplicated into the props tail; the reader-side merge is
-  already ungated (`record.rs:604-637`). Arithmetic target from the 3M
-  measurement: D 834 → ~140 MB/q, total ~242 MB/q. Gates: round-trip prop
-  equality; no change without declared filterable columns.
+* **P5 evidence follow-up.** Repeat the schema-bearing e1p filtered workload
+  at fixed recall. Verify the proposed 350 MB/query limit with actual
+  transferred bytes and fully reconstructed properties. The former
+  242 MB/query estimate was an arithmetic target. The unfiltered
+  measurement above does not close this gate.
 * **P6 — filter-aware directory planning** *(new; the filter still excludes the
   centroid directory end-to-end — `mod.rs:2116` + the probe-internal drop
   `segment_format.rs:3505-3517` and the `probed = cells` override
@@ -200,3 +207,62 @@ a bed on it again.
 
 Refs: ADR-089 (decision + full file:line evidence), ADR-026/-055/-062/-065,
 TD-RDSTRAT-8, TD-CTXCORR-1, TD-073, TD-064, TD-FILT-1.
+
+== Premise check on the multiplier sweep (2026-12-18, re-opened for measurement)
+
+The MOOT record above rests on a sweep whose three arms could not have differed.
+The survivor pool is `M = max(k·mult, ceil(n·rate), min)` with defaults `mult = 100`,
+`rate = 0.01`, `min = 1000` (`pax_rabitq_pool_for_top_k` in
+`src/storage/engines/sst/segment_format.rs`). At top-10 the multipliers ×10, ×30 and ×100
+give `k·mult` = 100, 300 and 1,000, all at or below the 1,000 floor, so every arm computed
+the same pool. "Recall was identical at every multiplier" is what a constant pool produces.
+This is an arithmetic reading of the code, not a re-run: the sweep left no artifact and does
+not record `k`, or whether `rate` or `min` moved with the multiplier.
+
+The O1 conclusion is unaffected and stands: deferred rehydrate removed the per-segment k′
+excess from Region D. What re-opens is only the claim that the pool is oversized for
+quality. A sweep that pins `M` itself (`PROXIMADB_PAX_RABITQ_POOL`) is the first leg of the
+quantization evidence matrix,
+link:TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1]. Until that
+measurement exists, do not cite the section above as evidence about pool size, and do not
+shrink the default pool.
+
+== The sweep re-run, and the filter-column region measured (2026-12-18)
+
+link:TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1] ran the sweep the
+section above could not: the survivors kept from each segment pinned with
+`PROXIMADB_PAX_RABITQ_POOL`, the engine's survivor range cache disarmed, 100 queries, top-10.
+Recall@10 by pool per segment. 100,000 rows: 1000 per segment keeps 0.9870; 50 per segment keeps 0.9480; 200 per segment keeps 0.9860. 1,000,000 rows: 1112 per segment keeps 0.9870; 50 per segment keeps 0.9110; 200 per segment keeps 0.9830; 1000 per segment keeps 0.9870.
+Ledger row `quant_matrix_shortlist_pinned_sweep`.
+
+* The pool is not oversized for quality at 1M: 200 per segment costs 0.004 of recall there,
+  and 0.001 at 100,000 rows, for fewer survivor bytes. At 50 recall falls by 0.076 and 0.039.
+  The default pool stays, because it is the arm that loses no recall; a caller that prefers
+  the bytes needs a per-request pool, not another default.
+* The filter-column region was measured off and on at three selectivities and three scales, both
+  arms paying the same survivor fetch. Recall@10 is identical in every pair. Warm bytes per
+  query at 1% selectivity, off → on: 10,000 rows 3.38 MB → 2.31 MB (-32%); 100,000 rows 29.60 MB → 18.77 MB (-37%); 1,000,000 rows 246.82 MB → 136.71 MB (-45%).
+  With the region written the filter pass itself reads under 1 MB per query at every scale.
+  Ledger row `quant_matrix_filter_region_g4`.
+
+Whether `PROXIMADB_PAX_WRITE_FILTER_REGION` becomes the default is still open, and it is the
+rerank-precision track's decision against the bake criterion in this TD: it must also show the
+filtered recall floor unchanged on the ratchet and no rise in GETs, and it must first fix the
+open item that Region-E codes are held in RAM until a segment finishes.
+
+Evidence record: link:../../_internal/status/QUANT_MATRIX_EVIDENCE_2026_12_18.adoc[Quantization
+evidence matrix, 2026-12-18].
+
+== Region E spill and bake (2026-12-21)
+
+The open spill item is closed. A locally spilled segment appends Region E
+column codes to scratch and streams the packed region back through scratch. The in-memory
+and local-spill writers produce identical segment bytes, verified by
+`filter_region_is_written_between_d_and_footer_by_both_twins`.
+
+link:TD-QTIER-4-rerank-precision-exact-polish-and-region-e.adoc[TD-QTIER-4]
+records the paired ratchet runs and the gate decision.
+
+Mean Stage F bytes/query fell from 65,269,128 to 38,050 (99.94% less). First-query GETs fell from 48 to 28 and mean GETs/query fell from 37.109 to 17.109. Recall@10 was 0.9907 in both arms. The five PAX objects grew from 81,489,098 to 81,527,403 bytes, or 7,661 bytes per segment.
+
+Keep the writer opt-in. The paired runs preserved recall and exceeded the ratchet's configured 0.90 floor. The observed 0.9907 at this scale is below the 0.996 bake target. TD-FPRUNE-1 originally reported 0.996 as an observed result at 10K rows and 100 queries.

@@ -28,9 +28,11 @@
 //! REST-vs-gRPC wire behavior (no HTTP, no gRPC, no protocol label is
 //! exercised). This was true before the 2026-05-22 disable as well. A mutation
 //! probe corrupting mock fixtures leaves the comparisons green — their teeth
-//! are the schema/error assertions, not the comparison. Real wire parity lives
-//! in `tests/rest_grpc_parity_test.rs` (live-server, manual-only); the
-//! automated dual-transport RENDERING parity test now exists next door
+//! are the schema/error assertions, not the comparison. The wire-parity suite
+//! that used to sit in `tests/rest_grpc_parity_test.rs` exercised the removed
+//! v1 REST and v1 gRPC surfaces and was deleted with them (TD-LANECOV-1); a v2
+//! REST↔gRPC wire-parity suite is still to be written. The automated
+//! dual-transport RENDERING parity test exists next door
 //! (`test_rest_grpc_rendering_parity.rs`).
 //!
 //! ## Test Coverage

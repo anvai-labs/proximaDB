@@ -220,6 +220,21 @@ impl Default for PlannerState {
     }
 }
 
+/// The planner's feature value for a storage engine.
+///
+/// The codes are fixed: learned weights are saved and reloaded, so an engine
+/// keeps its code when the enum changes. Code 3 was SWIFT (removed, ADR-096 §3)
+/// and is not reused.
+fn engine_feature_code(engine: StorageEngineType) -> f32 {
+    match engine {
+        StorageEngineType::SST => 0.0,
+        StorageEngineType::NOVA => 1.0,
+        StorageEngineType::RAPTOR => 2.0,
+        StorageEngineType::HELIX => 4.0,
+        StorageEngineType::TST => 5.0,
+    }
+}
+
 impl PlannerState {
     /// Create new planner state builder
     pub fn builder() -> PlannerStateBuilder {
@@ -241,7 +256,7 @@ impl PlannerState {
         // Collection features (log-scaled for large values)
         // `max(1)`: log10(0) is -inf for an empty collection (TD-RLNAN-1).
         features.push((self.collection_size.max(1) as f32).log10() / 9.0); // Max 1B vectors
-        features.push(self.storage_engine as u8 as f32 / 5.0);
+        features.push(engine_feature_code(self.storage_engine) / 5.0);
         features.push(self.num_storage_segments as f32 / 100.0);
         features.push(self.avg_vectors_per_segment as f32 / 100_000.0);
 
@@ -474,6 +489,17 @@ mod tests {
         assert!(matches!(state.storage_engine, StorageEngineType::HELIX));
         assert!(state.can_use_hnsw());
         assert!(state.can_use_ivf());
+    }
+
+    #[test]
+    fn engine_feature_codes_are_pinned() {
+        // A saved policy was trained on these values. Code 3 was SWIFT and
+        // stays unused; removing a variant must not move another engine.
+        assert_eq!(engine_feature_code(StorageEngineType::SST), 0.0);
+        assert_eq!(engine_feature_code(StorageEngineType::NOVA), 1.0);
+        assert_eq!(engine_feature_code(StorageEngineType::RAPTOR), 2.0);
+        assert_eq!(engine_feature_code(StorageEngineType::HELIX), 4.0);
+        assert_eq!(engine_feature_code(StorageEngineType::TST), 5.0);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Provides a comprehensive error type hierarchy for all storage-related operations
 //! in ProximaDB. This unifies error handling across:
 //! - WAL operations (write, flush, recovery)
-//! - Storage engines (SST, HELIX, NOVA, SWIFT, RAPTOR)
+//! - Storage engines (SST, HELIX, NOVA, RAPTOR)
 //! - Filesystem operations (local, S3, Azure, GCS)
 //! - Compaction and optimization
 //! - Backup and recovery
@@ -190,8 +190,6 @@ pub enum StorageErrorKind {
     HelixEngine,
     /// NOVA engine error
     NovaEngine,
-    /// SWIFT engine error
-    SwiftEngine,
     /// RAPTOR engine error
     RaptorEngine,
 
@@ -291,7 +289,6 @@ impl fmt::Display for StorageErrorKind {
             StorageErrorKind::SstEngine => write!(f, "SST engine error"),
             StorageErrorKind::HelixEngine => write!(f, "HELIX engine error"),
             StorageErrorKind::NovaEngine => write!(f, "NOVA engine error"),
-            StorageErrorKind::SwiftEngine => write!(f, "SWIFT engine error"),
             StorageErrorKind::RaptorEngine => write!(f, "RAPTOR engine error"),
             StorageErrorKind::Internal => write!(f, "internal error"),
             StorageErrorKind::Unknown => write!(f, "unknown error"),
@@ -419,7 +416,6 @@ impl StorageError {
             "SST" => StorageErrorKind::SstEngine,
             "HELIX" => StorageErrorKind::HelixEngine,
             "NOVA" => StorageErrorKind::NovaEngine,
-            "SWIFT" => StorageErrorKind::SwiftEngine,
             "RAPTOR" => StorageErrorKind::RaptorEngine,
             _ => StorageErrorKind::Unknown,
         };
@@ -702,7 +698,6 @@ mod tests {
             (StorageErrorKind::SstEngine, "SST engine error"),
             (StorageErrorKind::HelixEngine, "HELIX engine error"),
             (StorageErrorKind::NovaEngine, "NOVA engine error"),
-            (StorageErrorKind::SwiftEngine, "SWIFT engine error"),
             (StorageErrorKind::RaptorEngine, "RAPTOR engine error"),
             (StorageErrorKind::Internal, "internal error"),
             (StorageErrorKind::Unknown, "unknown error"),
@@ -766,10 +761,6 @@ mod tests {
         assert_eq!(
             StorageError::engine_error("NOVA", "pax failed").kind,
             StorageErrorKind::NovaEngine
-        );
-        assert_eq!(
-            StorageError::engine_error("SWIFT", "index failed").kind,
-            StorageErrorKind::SwiftEngine
         );
         assert_eq!(
             StorageError::engine_error("RAPTOR", "adaptive failed").kind,

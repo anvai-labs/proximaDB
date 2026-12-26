@@ -3,7 +3,7 @@
 Comprehensive pytest test suite for all storage engines with index types.
 
 Tests the matrix of:
-- 6 Storage Engines: SST, HELIX, VIPER, SWIFT, NOVA, RAPTOR
+- Storage Engines: SST, HELIX, VIPER, NOVA, RAPTOR
 - Index Types: HNSW (via AXIS), IVF (planned), Flat (brute-force)
 - Search modes: Exact, Approximate
 
@@ -247,35 +247,6 @@ class TestVIPEREngine:
         assert len(results) == 10, f"Expected 10 results, got {len(results)}"
 
 
-class TestSWIFTEngine:
-    """Tests for SWIFT (in-memory optimized) storage engine."""
-
-    @pytest.fixture
-    def swift_db(self, temp_db_dir):
-        """Create a SWIFT engine database instance."""
-        db = EmbeddedProximaDB(temp_db_dir)
-        yield db
-        db.close()
-
-    def test_swift_basic_insert_search(self, swift_db, test_vectors, query_vectors):
-        """Test basic insert and search with SWIFT engine."""
-        swift_db.create_collection(
-            "swift_test", dimension=test_vectors["dimension"], engine="swift"
-        )
-
-        swift_db.insert(
-            "swift_test", ids=test_vectors["ids"], vectors=test_vectors["vectors_list"]
-        )
-        swift_db.flush()
-        time.sleep(2)
-
-        results = swift_db.search(
-            "swift_test", query=query_vectors["queries_list"][0], top_k=10
-        )
-
-        assert len(results) == 10, f"Expected 10 results, got {len(results)}"
-
-
 class TestNOVAEngine:
     """Tests for NOVA (progressive columnar) storage engine."""
 
@@ -349,7 +320,7 @@ class TestCrossEngineConsistency:
         yield db
         db.close()
 
-    @pytest.mark.parametrize("engine", ["sst", "helix", "swift", "nova", "raptor"])
+    @pytest.mark.parametrize("engine", ["sst", "helix", "nova", "raptor"])
     def test_engine_returns_results(
         self, multi_engine_dbs, test_vectors, query_vectors, engine
     ):
@@ -374,7 +345,7 @@ class TestCrossEngineConsistency:
 
         assert len(results) >= 1, f"Engine {engine} should return at least 1 result"
 
-    @pytest.mark.parametrize("engine", ["sst", "helix", "swift", "nova", "raptor"])
+    @pytest.mark.parametrize("engine", ["sst", "helix", "nova", "raptor"])
     def test_engine_self_match_works(self, multi_engine_dbs, test_vectors, engine):
         """Parametrized test: each engine should find self-match."""
         collection_name = f"selfmatch_{engine}"

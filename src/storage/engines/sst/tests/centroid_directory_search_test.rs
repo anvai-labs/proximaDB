@@ -197,6 +197,7 @@ mod tests {
             }
             let _scope = crate::storage::engines::sst::block_cluster::CollectionModelScope::enter(
                 collection_model.clone(),
+                None,
             );
             let per_segment = rows.len() / SEGMENTS;
             let records: Vec<ProximaRecord> = (s * per_segment..(s + 1) * per_segment)
@@ -615,6 +616,7 @@ mod tests {
                     files.iter().map(|(u, s)| (u.as_str(), Some(*s), None)),
                     q,
                     TOP_K,
+                    crate::storage::engines::sst::shortlist_policy::ShortlistPolicy::LEGACY,
                 )
                 .unwrap();
                 assert_eq!(plan.len(), SEGMENTS, "every segment is usable");
@@ -685,17 +687,7 @@ mod tests {
             .discover_sstable_files(&arm.storage_url)
             .await
             .unwrap();
-        let plan = |metric| {
-            let engine = Arc::clone(&arm.engine);
-            let files = &files;
-            let query = rows[3].clone();
-            let url = arm.storage_url.clone();
-            async move {
-                engine
-                    .centroid_directory_cells(&url, files, &query, TOP_K, metric, false)
-                    .await
-            }
-        };
+        let plan = |metric| directory_plan(&arm, &rows[3], metric);
         assert_eq!(plan(DistanceMetric::Euclidean).await.len(), SEGMENTS);
         assert!(plan(DistanceMetric::Manhattan).await.is_empty());
         // SAFETY: nextest runs each test in its own process.
@@ -719,6 +711,7 @@ mod tests {
                     TOP_K,
                     DistanceMetric::Euclidean,
                     true,
+                    crate::storage::engines::sst::shortlist_policy::ShortlistPolicy::LEGACY,
                 )
                 .await
                 .is_empty()
@@ -764,6 +757,7 @@ mod tests {
             files.iter().map(|(u, s)| (u.as_str(), Some(*s), None)),
             &rows[11],
             TOP_K,
+            crate::storage::engines::sst::shortlist_policy::ShortlistPolicy::LEGACY,
         )
         .unwrap();
         let mut holders: std::collections::HashMap<u32, usize> = Default::default();
@@ -894,6 +888,26 @@ mod tests {
             io_trace::snapshot().expect("io_trace scope active")
         })
         .await
+    }
+
+    /// The segments an unfiltered search for `query` plans on the directory.
+    async fn directory_plan(
+        arm: &Arm,
+        query: &[f32],
+        metric: DistanceMetric,
+    ) -> crate::storage::engines::sst::search::DirectoryChoices {
+        let files = arm.engine.discover_sstable_files(&arm.storage_url).await;
+        arm.engine
+            .centroid_directory_cells(
+                &arm.storage_url,
+                &files.unwrap(),
+                query,
+                TOP_K,
+                metric,
+                false,
+                crate::storage::engines::sst::shortlist_policy::ShortlistPolicy::LEGACY,
+            )
+            .await
     }
 
     /// A top-1 query context for `rows[q]` under `search_mode`.
@@ -1185,6 +1199,62 @@ mod tests {
         );
     }
 
+    /// TD-SST-2: an unfiltered search that is planned on the directory asks the newest segment,
+    /// where the row was moved away from the query.
+    #[tokio::test]
+    #[serial]
+    async fn a_moved_row_does_not_answer_a_search_planned_on_the_directory() {
+        enable_env();
+        enable_latency_env();
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("PROXIMADB_PAX_READ_DIRECTORY_DECODE_KEYS", "1") };
+        set_directory_read(true);
+        let rows = corpus();
+        let arm = arm("paxdir_moved_row", &rows).await;
+        let last = rows.len() - ROWS_PER_SEGMENT;
+        let mut records: Vec<ProximaRecord> =
+            (last..rows.len()).map(|i| record(i, &rows[i])).collect();
+        let away: Vec<f32> = rows[7].iter().map(|v| v + 1_000.0).collect();
+        let mut moved = record(rows.len(), &away);
+        moved.oid = "r7".into();
+        records.push(moved);
+        // Under another name: a published segment is never rewritten.
+        let old = format!("{}/seg-{}.pax", arm.storage_url, SEGMENTS - 1);
+        std::fs::remove_file(old).unwrap();
+        write_pax_segment_compacted(
+            Path::new(&format!("{}/seg-{SEGMENTS}.pax", arm.storage_url)),
+            &records,
+            &arm.collection.id,
+            1,
+            VectorQuant::RaBitQ,
+            VectorQuant::Sq8,
+            false,
+            Some(16 * 1024),
+            None,
+        )
+        .unwrap();
+        let fs = arm
+            .engine
+            .filesystem()
+            .get_filesystem(&arm.storage_url)
+            .unwrap();
+        publish_centroid_directory(fs.as_ref(), &arm.storage_url)
+            .await
+            .unwrap()
+            .expect("published");
+        preload_directory(&arm).await;
+        let plan = directory_plan(&arm, &rows[7], DistanceMetric::Euclidean).await;
+        assert_eq!(plan.len(), SEGMENTS);
+        let mode = crate::core::search::SearchMode::Approximate { nprobe: None };
+        let hits = arm
+            .engine
+            .search_vectors_unified(&search_ctx(&arm, &rows, 7, mode))
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_ne!(hits[0].id, "r7");
+    }
+
     /// TD-PAXDIR-1 D7: the server's search reaches the StorageEngine trait's
     /// `search_vectors_unified` and its non-Arc fan-out, where the P5b gate
     /// run found the directory dark. Through that entry a covered cold query
@@ -1202,29 +1272,143 @@ mod tests {
         let rows = corpus();
         let arm = arm("paxdir_d7_server_path", &rows).await;
         preload_directory(&arm).await;
-        // Preloading discovers segments; measure the intended cold LIST wave.
-        crate::storage::engines::sst::search::clear_segment_listing_cache_for_tests();
-        let ctx = search_ctx(
-            &arm,
-            &rows,
-            7,
-            crate::core::search::SearchMode::Approximate { nprobe: None },
-        );
-        let (ids, snap) = io_trace::scope(async {
-            let ids: Vec<String> = UnifiedStorageFormat::search_vectors_unified(&*arm.engine, &ctx)
+        // A row of the newest segment, then twice a row of the oldest one. The first search for
+        // the latter also asks the later segments for a newer copy: header, footer, id index
+        // (TD-SST-2, TD-SST-3). The second knows their ids.
+        for (row, waves) in [(rows.len() - 1, 3), (7, 6), (7, 3)] {
+            // Preloading discovers segments; measure the intended cold LIST wave.
+            crate::storage::engines::sst::search::clear_segment_listing_cache_for_tests();
+            let mode = crate::core::search::SearchMode::Approximate { nprobe: None };
+            let ctx = search_ctx(&arm, &rows, row, mode);
+            let (hits, snap) = io_trace::scope(async {
+                let hits = UnifiedStorageFormat::search_vectors_unified(&*arm.engine, &ctx);
+                (hits.await.unwrap(), io_trace::snapshot().unwrap())
+            })
+            .await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, format!("r{row}"));
+            assert_eq!(
+                snap.waves,
+                Some(waves),
+                "server path, r{row}: LIST, probed cells, top-k blocks ({snap:?})"
+            );
+        }
+    }
+
+    /// TD-RDSTRAT-15, through the engine: a full compaction calibrates its output
+    /// only when the policy reads calibrations, and a search of the collection
+    /// then reads the cells that output recorded for the target instead of the
+    /// count by the rule.
+    #[tokio::test]
+    #[serial]
+    async fn a_compaction_under_the_calibrated_policy_sets_the_cells_a_search_reads() {
+        use crate::bench::io_cost::{Corpus, PARTITION_FIELD, QuerySpec, measured_search};
+        use crate::core::config::CoarseProbeConfig;
+        use crate::storage::engines::sst::centroid_directory_publisher::load_newest_directory;
+        use crate::storage::engines::sst::segment_format::init_coarse_probe_settings;
+        use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: serialized with the tests that read these.
+                unsafe {
+                    std::env::remove_var("PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL");
+                    std::env::remove_var("PROXIMADB_IVF_K");
+                    std::env::remove_var("PROXIMADB_PAX_RABITQ_POOL");
+                }
+                init_coarse_probe_settings(Some(&CoarseProbeConfig::default()));
+            }
+        }
+        enable_env();
+        let _restore = Restore;
+        let base = corpus();
+        let corpus = Corpus {
+            name: "calibrated".into(),
+            ids: (0..base.len()).map(|i| format!("v{i}")).collect(),
+            queries: vec![base[7].clone()],
+            base,
+            provided: None,
+            partitions: Some(1),
+            filterable: Vec::new(),
+        };
+        // SAFETY: serialized, and restored by the guard above.
+        unsafe {
+            std::env::set_var("PROXIMADB_IVF_K", "64");
+            std::env::set_var("PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL", "1");
+            // The collection's plan adds cells until they hold a shortlist's
+            // rows. The default shortlist needs more of these small cells than
+            // the calibration records.
+            std::env::set_var("PROXIMADB_PAX_RABITQ_POOL", "50");
+        }
+        let mut counts = Vec::new();
+        for algorithm in ["sqrt", "calibrated"] {
+            init_coarse_probe_settings(Some(&CoarseProbeConfig {
+                algorithm: algorithm.to_string(),
+                ..Default::default()
+            }));
+            let temp = TempDir::new().unwrap();
+            let flushed = corpus
+                .flush_and_compact(
+                    DistanceMetric::Euclidean,
+                    format!("file://{}", temp.path().display()),
+                    2_000,
+                    1,
+                )
                 .await
-                .unwrap()
-                .into_iter()
-                .map(|r| r.id)
-                .collect();
-            (ids, io_trace::snapshot().unwrap())
-        })
-        .await;
-        assert_eq!(ids, ["r7"]);
+                .unwrap();
+            let url = StorageQueryContext::new(
+                Arc::new(SearchParams::default()),
+                Arc::new(flushed.collection.clone()),
+            )
+            .collection_storage_path()
+            .unwrap();
+            let factory = FilesystemFactory::create(FilesystemConfig::default())
+                .await
+                .unwrap();
+            let dir = load_newest_directory(factory.get_filesystem(&url).unwrap().as_ref(), &url)
+                .await
+                .expect("the compaction published a directory");
+            assert_eq!(dir.segments.len(), 1);
+            let mut read = Vec::new();
+            // The collection's plan, the segment's own, and one under a filter
+            // that every row passes.
+            for (directory, filtered) in [(true, false), (false, false), (true, true)] {
+                set_directory_read(directory);
+                let spec = QuerySpec::new(
+                    corpus.queries[0].clone(),
+                    TOP_K,
+                    DistanceMetric::Euclidean,
+                    crate::core::search::SearchMode::Approximate { nprobe: None },
+                )
+                .with_filter(filtered.then(|| FilterExpression::Comparison {
+                    field: PARTITION_FIELD.to_string(),
+                    operator: ComparisonOperator::Equals,
+                    value: serde_json::json!("p0"),
+                }));
+                let searched = measured_search(&flushed.engine, &flushed.collection, spec)
+                    .await
+                    .unwrap();
+                assert_eq!(searched.hits.len(), TOP_K);
+                read.push(searched.snapshot.ivf_cells_probed);
+            }
+            counts.push((dir.segments[0].calibration, read));
+        }
+        eprintln!("cells read: {counts:?}");
+        assert_eq!(counts[0], (None, vec![16; 3]), "by the rule, 2 * sqrt(64)");
+        let (calibration, read) = &counts[1];
+        let recorded = calibration
+            .expect("the calibrated policy measures")
+            .cells_for(TOP_K, 0.975)
+            .unwrap() as u64;
+        assert!(
+            (3..16).contains(&recorded),
+            "a count the rule would not give"
+        );
         assert_eq!(
-            snap.waves,
-            Some(3),
-            "server path: LIST, probed cells, top-k blocks ({snap:?})"
+            read,
+            &[recorded, recorded, 16],
+            "the recorded count; under a filter at least the rule's"
         );
     }
 }

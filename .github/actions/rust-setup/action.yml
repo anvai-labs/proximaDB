@@ -77,8 +77,18 @@ runs:
       if: inputs.apt-packages != ''
       shell: bash
       run: |
-        sudo apt-get update
-        sudo apt-get install -y ${{ inputs.apt-packages }}
+        # The Rust build dependencies come from Ubuntu. Avoid updating
+        # the runner's unrelated third-party mirrors when the base sources
+        # are in Ubuntu's standard deb822 file.
+        apt_sources=()
+        if [[ -r /etc/apt/sources.list.d/ubuntu.sources ]]; then
+          apt_sources=(
+            -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+            -o Dir::Etc::sourceparts=-
+          )
+        fi
+        sudo apt-get "${apt_sources[@]}" update
+        sudo apt-get "${apt_sources[@]}" install -y ${{ inputs.apt-packages }}
 
     - name: Install nextest
       if: inputs.install-nextest == 'true'

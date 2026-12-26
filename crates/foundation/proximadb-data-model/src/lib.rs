@@ -24,6 +24,15 @@ use arrow_schema::{
 };
 use std::sync::Arc;
 
+mod document_serde;
+/// Concurrent string interner deduplicating repeated metadata strings into
+/// canonical `Arc<str>` handles.
+pub mod interner;
+pub mod numeric_order;
+/// The order of two values, for `ORDER BY` and `WHERE`.
+pub mod value_order;
+pub use interner::StringInterner;
+
 // Strongly-typed metadata value/container (moved from the root crate's
 // `core::metadata_types` during the root-crate decomposition — see
 // `src/core/metadata_types.rs` re-export shim). Foundation-tier home for the
@@ -605,6 +614,18 @@ pub enum TimeUnit {
     Nanosecond,
 }
 
+impl TimeUnit {
+    /// Nanoseconds in one unit.
+    pub fn nanoseconds(self) -> i64 {
+        match self {
+            Self::Second => 1_000_000_000,
+            Self::Millisecond => 1_000_000,
+            Self::Microsecond => 1_000,
+            Self::Nanosecond => 1,
+        }
+    }
+}
+
 /// Supported element types for vector modalities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VectorElement {
@@ -666,9 +687,9 @@ pub enum ProximaValue {
     Uuid([u8; 16]),
     ULID([u8; 16]),
     // Structured
-    Json(serde_json::Value),
+    Json(#[serde(with = "document_serde")] serde_json::Value),
     /// Binary JSON data (stored as MessagePack).
-    Jsonb(serde_json::Value),
+    Jsonb(#[serde(with = "document_serde")] serde_json::Value),
     Array(Vec<ProximaValue>),
     Map(std::collections::HashMap<String, ProximaValue>),
     Struct(std::collections::HashMap<String, ProximaValue>),
@@ -710,6 +731,21 @@ impl ProximaValue {
             Self::UInt64(x) => Some(*x as f64),
             Self::Float16(x) | Self::Float32(x) => Some(*x as f64),
             Self::Float64(x) => Some(*x),
+            _ => None,
+        }
+    }
+
+    /// The value of an integer variant of any width; `None` for every other.
+    pub fn as_integer(&self) -> Option<i128> {
+        match self {
+            Self::Int8(x) => Some(i128::from(*x)),
+            Self::Int16(x) => Some(i128::from(*x)),
+            Self::Int32(x) => Some(i128::from(*x)),
+            Self::Int64(x) => Some(i128::from(*x)),
+            Self::UInt8(x) => Some(i128::from(*x)),
+            Self::UInt16(x) => Some(i128::from(*x)),
+            Self::UInt32(x) => Some(i128::from(*x)),
+            Self::UInt64(x) => Some(i128::from(*x)),
             _ => None,
         }
     }
@@ -1281,6 +1317,46 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i32 {
     let doy = (153 * mp + 2) / 5 + d as i64 - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
     (era as i64 * 146097 + doe - 719468) as i32
+}
+
+/// A UUID's text as `uuid_in` reads it: 32 hexadecimal digits in either case, a
+/// hyphen allowed after every fourth, the whole optionally in braces. No
+/// surrounding space, no `urn:uuid:` prefix. `None` for anything else (22P02).
+pub fn parse_uuid_text(text: &str) -> Option<[u8; 16]> {
+    let body = match text.strip_prefix('{') {
+        Some(rest) => rest.strip_suffix('}')?,
+        None => text,
+    };
+    let mut value = 0u128;
+    let mut digits = 0u32;
+    let mut hyphen_allowed = false;
+    for character in body.chars() {
+        if character == '-' && hyphen_allowed {
+            hyphen_allowed = false;
+            continue;
+        }
+        let digit = character.to_digit(16)?;
+        digits += 1;
+        if digits > 32 {
+            return None;
+        }
+        value = value << 4 | u128::from(digit);
+        hyphen_allowed = digits.is_multiple_of(4) && digits < 32;
+    }
+    (digits == 32).then(|| value.to_be_bytes())
+}
+
+/// The text PostgreSQL prints a UUID as: lower case, hyphenated.
+pub fn uuid_text(bytes: &[u8; 16]) -> String {
+    let hex = format!("{:032x}", u128::from_be_bytes(*bytes));
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
 }
 
 #[cfg(test)]

@@ -266,15 +266,7 @@ pub enum FilterCondition {
 }
 
 /// Logical operator for combining multiple filter conditions
-#[derive(Debug, Clone)]
-pub enum FilterLogic {
-    /// All conditions must be true
-    And,
-    /// At least one condition must be true
-    Or,
-    /// Negate the combined conditions
-    Not,
-}
+pub use proximadb_engine_core::proximablocks::row_config::FilterLogic;
 
 /// Hints to guide the filter optimizer for better execution plans (re-export).
 ///

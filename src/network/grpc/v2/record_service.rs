@@ -69,6 +69,11 @@ pub struct ProximaRecordServiceImpl {
     /// flushed to a `.pax` file and the resulting `SegmentMeta` is registered here
     /// so the Iceberg REST server can serve accurate snapshot stats.
     segment_registry: Option<Arc<crate::catalog::SegmentRegistry>>,
+    /// Optional catalog manager used to stamp the real catalog
+    /// `schema_fingerprint` onto PAX segments written via `spawn_pax_write`.
+    /// When `None` (embedded / legacy tests), falls back to the legacy `0`
+    /// sentinel if no global catalog entry is found.
+    catalog_manager: Option<Arc<crate::catalog::CatalogManager>>,
     /// Slice 6.1: primary-pod write router. When `Some`, `insert_records`
     /// consults [`crate::cluster::primary_pod_registry::consult_for_write`]
     /// before any storage work and returns `tonic::Status::failed_precondition`
@@ -548,6 +553,21 @@ const DELAY_CRITICAL_MS: u32 = 500;
 /// Maximum pending items before blocking (for flow control)
 const MAX_PENDING_ITEMS: u32 = 1000;
 
+/// The transport-neutral request of a v2 search: the collection, the vector, `top_k`
+/// and the rich form of the typed filters. ADR-104 D4: the shortlist fields are `0` on
+/// the wire when the client names none; the proto fields have no presence, so that `0`
+/// arrives as `None`.
+fn rich_search_request(req: &TypedSearchRequest) -> Result<RichSearchRequest, Status> {
+    Ok(RichSearchRequest {
+        collection_id: req.collection_id.clone(),
+        query_vector: req.query_vector.clone(),
+        top_k: req.top_k,
+        shortlist_multiplier: (req.shortlist_multiplier != 0).then_some(req.shortlist_multiplier),
+        nprobe: (req.nprobe != 0).then_some(req.nprobe),
+        filters: grpc_filters_to_rich(&req.filters)?,
+    })
+}
+
 fn grpc_filters_to_rich(
     filters: &[proximadb_v2::TypedFilterCondition],
 ) -> Result<Vec<RichFilterCondition>, Status> {
@@ -823,6 +843,65 @@ impl FlowControlState {
     }
 }
 
+/// Tenant-scoped catalog `schema_fingerprint` lookup for gRPC v2 PAX
+/// write-through. Never falls back to an unscoped global catalog walk and
+/// enforces tenant ownership visibility on numeric `collection_id` lookups so
+/// a cross-tenant request (or `TableNotVisible` error) always receives the
+/// legacy `0` sentinel rather than another tenant's schema fingerprint.
+async fn resolve_schema_fingerprint_for_tenant(
+    catalog_manager: &Option<Arc<crate::catalog::CatalogManager>>,
+    tenant_id: &str,
+    collection_id: &str,
+) -> u64 {
+    let Some(catalog_manager) = catalog_manager else {
+        return proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL;
+    };
+    let Ok((catalog, table_id)) = catalog_manager
+        .resolve_table_scoped(collection_id, Some(tenant_id))
+        .await
+    else {
+        return proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL;
+    };
+    let resolved_tenant = proximadb_tenant::resolve_request_tenant(Some(tenant_id));
+    let is_visible = |id: &proximadb_catalog::TableIdentifier,
+                      schema: &proximadb_catalog::CatalogTableSchema| {
+        if proximadb_catalog::is_internal_graph_namespace(&id.namespace) {
+            return false;
+        }
+        if schema.properties.contains_key("collection.id") {
+            proximadb_tenant::collection_entry_visible_to(
+                schema.properties.get("owner").map(String::as_str),
+                schema.properties.get("tags").map(String::as_str),
+                Some(tenant_id),
+            )
+        } else {
+            id.namespace.first().map(String::as_str) == Some(resolved_tenant.as_str())
+        }
+    };
+    if let Ok(schema) = catalog.get_table(&table_id).await
+        && is_visible(&table_id, &schema)
+    {
+        return schema.effective_fingerprint();
+    }
+    if !collection_id.contains('.') {
+        let coll_key =
+            proximadb_catalog::collection_keys::collection_key(collection_id, &resolved_tenant);
+        if let Ok(schema) = catalog.get_table(&coll_key).await
+            && is_visible(&coll_key, &schema)
+        {
+            return schema.effective_fingerprint();
+        }
+    }
+    if let Ok(object_id) = collection_id.parse::<u64>()
+        && let Ok(Some(by_id)) = catalog.get_table_by_collection_id(object_id).await
+        && let Ok(schema) = catalog.get_table(&by_id).await
+        && is_visible(&by_id, &schema)
+    {
+        return schema.effective_fingerprint();
+    }
+    proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL
+}
+
 impl ProximaRecordServiceImpl {
     /// Create a new ProximaRecordServiceImpl
     pub fn new(
@@ -833,6 +912,7 @@ impl ProximaRecordServiceImpl {
             api_handlers,
             record_ops,
             segment_registry: None,
+            catalog_manager: None,
             primary_pod_gate: None,
         }
     }
@@ -840,6 +920,16 @@ impl ProximaRecordServiceImpl {
     /// Attach a shared segment registry to enable PAX write-through on batch inserts.
     pub fn with_segment_registry(mut self, registry: Arc<crate::catalog::SegmentRegistry>) -> Self {
         self.segment_registry = Some(registry);
+        self
+    }
+
+    /// Attach the shared catalog manager so PAX write-through stamps the real
+    /// deterministic `schema_fingerprint` from the table's catalog schema.
+    pub fn with_catalog_manager(
+        mut self,
+        catalog_manager: Arc<crate::catalog::CatalogManager>,
+    ) -> Self {
+        self.catalog_manager = Some(catalog_manager);
         self
     }
 
@@ -866,6 +956,14 @@ impl ProximaRecordServiceImpl {
         ProximaRecordServiceServer::new(self)
     }
 
+    /// Resolve the deterministic 64-bit `schema_fingerprint` for `(tenant_id,
+    /// collection_id)` from the catalog, falling back to the legacy `0`
+    /// sentinel when no catalog schema exists or the target is not visible to
+    /// `tenant_id`.
+    async fn resolve_schema_fingerprint(&self, tenant_id: &str, collection_id: &str) -> u64 {
+        resolve_schema_fingerprint_for_tenant(&self.catalog_manager, tenant_id, collection_id).await
+    }
+
     /// Spawn a background PAX write for the given records and register the resulting
     /// `SegmentMeta` with the shared `SegmentRegistry`.
     ///
@@ -874,6 +972,7 @@ impl ProximaRecordServiceImpl {
     fn spawn_pax_write(
         registry: Arc<crate::catalog::SegmentRegistry>,
         collection_id: String,
+        schema_fingerprint: u64,
         records: Vec<proximadb_records::ProximaRecord>,
     ) {
         use proximadb_block_format::{BlockCompression, BlockMode};
@@ -894,7 +993,7 @@ impl ProximaRecordServiceImpl {
                 BlockMode::Pax,
                 BlockCompression::None,
                 &collection_id,
-                0, // schema_fingerprint: 0 until catalog integration
+                schema_fingerprint,
                 0, // embedding_count: 0 for now (metadata-only projection)
                 None,
             );
@@ -1210,7 +1309,15 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
                 if let Some(registry) = &self.segment_registry
                     && !pax_records.is_empty()
                 {
-                    Self::spawn_pax_write(registry.clone(), collection_id, pax_records);
+                    let schema_fingerprint = self
+                        .resolve_schema_fingerprint(&tenant_id, &collection_id)
+                        .await;
+                    Self::spawn_pax_write(
+                        registry.clone(),
+                        collection_id,
+                        schema_fingerprint,
+                        pax_records,
+                    );
                 }
                 Ok(Response::new(Self::batch_result_to_response(
                     result,
@@ -1291,7 +1398,15 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
                 if let Some(registry) = &self.segment_registry
                     && !pax_records.is_empty()
                 {
-                    Self::spawn_pax_write(registry.clone(), collection_id, pax_records);
+                    let schema_fingerprint = self
+                        .resolve_schema_fingerprint(&tenant_id, &collection_id)
+                        .await;
+                    Self::spawn_pax_write(
+                        registry.clone(),
+                        collection_id,
+                        schema_fingerprint,
+                        pax_records,
+                    );
                 }
                 Ok(Response::new(Self::batch_result_to_response(
                     result,
@@ -1482,12 +1597,7 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
             req.collection_id, req.top_k
         );
 
-        let search_request = RichSearchRequest {
-            collection_id: req.collection_id.clone(),
-            query_vector: req.query_vector.clone(),
-            top_k: req.top_k,
-            filters: grpc_filters_to_rich(&req.filters)?,
-        };
+        let search_request = rich_search_request(&req)?;
 
         // TD-064: scope the search in a predicate-diagnostics context so
         // any AxisManager-deep shortfall is captured here. Phase K: also
@@ -1585,12 +1695,7 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
             req.collection_id, req.top_k
         );
 
-        let search_request = RichSearchRequest {
-            collection_id: req.collection_id.clone(),
-            query_vector: req.query_vector.clone(),
-            top_k: req.top_k,
-            filters: grpc_filters_to_rich(&req.filters)?,
-        };
+        let search_request = rich_search_request(&req)?;
 
         let include_vector = req.include_vector;
 
@@ -2502,8 +2607,11 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
         )
         .await
         .map_err(|e| {
-            // A DML lock conflict → ABORTED (retryable); other errors → INTERNAL.
-            if let Some((resource, holder)) = crate::errors::extract_dml_lock_conflict(&e) {
+            if let Some(admission) =
+                e.downcast_ref::<crate::query::sql_frontend::admission::SqlAdmissionError>()
+            {
+                Status::invalid_argument(format!("{admission} (SQLSTATE {})", admission.sqlstate()))
+            } else if let Some((resource, holder)) = crate::errors::extract_dml_lock_conflict(&e) {
                 let msg = match holder {
                     Some(h) => format!("DML lock conflict on {resource} held by {h}"),
                     None => format!("DML lock conflict on {resource}"),
@@ -3382,5 +3490,87 @@ mod tests {
         // And the original combination still rejects, to prove the
         // first two passes aren't a global "gate always allows" bug.
         assert!(check_primary_pod_gate(&g, "tenant-a", "coll-1").is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_schema_fingerprint_enforces_tenant_isolation_on_name_and_numeric_id() {
+        use proximadb_catalog::{
+            Catalog, CatalogColumn, CatalogManager, CatalogTableSchema, TableIdentifier,
+        };
+        use proximadb_data_model::ProximaType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let syscat: Arc<dyn Catalog> = Arc::new(
+            crate::services::system_catalog::SystemCatalog::open(
+                "default",
+                dir.path().join("cat.wal"),
+            )
+            .await
+            .unwrap(),
+        );
+        let manager = Arc::new(CatalogManager::new());
+        manager.register(syscat.clone()).await.unwrap();
+        manager.set_default_catalog("default").await.unwrap();
+
+        let tenant_a_ns = vec!["tenant_a".to_string(), "default".to_string()];
+        syscat
+            .create_namespace_for_tenant(
+                &tenant_a_ns,
+                std::collections::HashMap::new(),
+                Some("tenant_a"),
+            )
+            .await
+            .unwrap();
+
+        let tid = TableIdentifier::new(tenant_a_ns, "secrets");
+        let mut schema = CatalogTableSchema::new("secrets")
+            .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false))
+            .with_primary_key(vec!["id".to_string()]);
+        schema.object_id = Some(42);
+        schema
+            .properties
+            .insert("asset.kind".into(), "collection".into());
+        schema
+            .properties
+            .insert("collection.id".into(), "42".into());
+        schema.properties.insert("owner".into(), "tenant_a".into());
+        schema
+            .properties
+            .insert("tags".into(), "tenant:tenant_a,tenant_isolated:true".into());
+        let created = syscat.create_table(&tid, schema).await.unwrap();
+        assert_ne!(created.fingerprint, 0);
+
+        let mgr_opt = Some(manager);
+
+        // Tenant A resolves its own collection by both name and numeric id.
+        assert_eq!(
+            resolve_schema_fingerprint_for_tenant(&mgr_opt, "tenant_a", "secrets").await,
+            created.fingerprint
+        );
+        assert_eq!(
+            resolve_schema_fingerprint_for_tenant(&mgr_opt, "tenant_a", "42").await,
+            created.fingerprint
+        );
+
+        // Tenant B MUST NOT leak Tenant A's fingerprint via numeric id, bare name, or FQN.
+        assert_eq!(
+            resolve_schema_fingerprint_for_tenant(&mgr_opt, "tenant_b", "42").await,
+            proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL
+        );
+        assert_eq!(
+            resolve_schema_fingerprint_for_tenant(&mgr_opt, "tenant_b", "secrets").await,
+            proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL
+        );
+        assert_eq!(
+            resolve_schema_fingerprint_for_tenant(&mgr_opt, "tenant_b", "tenant_a.default.secrets")
+                .await,
+            proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL
+        );
+
+        // Missing catalog_manager fails closed to 0 without falling back to global state.
+        assert_eq!(
+            resolve_schema_fingerprint_for_tenant(&None, "tenant_b", "42").await,
+            proximadb_catalog::LEGACY_SCHEMA_FINGERPRINT_SENTINEL
+        );
     }
 }

@@ -19,95 +19,21 @@
 //! amendment): writes buffer until COMMIT (store-only reads), connection
 //! drop = rollback, mid-COMMIT replay failure fails the transaction.
 
-use std::net::TcpListener;
-use std::time::Duration;
+#[path = "common/pg_server.rs"]
+mod pg_server;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
-use tempfile::TempDir;
-use tokio::time::sleep;
+use pg_server::TestPgServer;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
-
-struct TxnTestServer {
-    pg_port: u16,
-    db: Option<ProximaDB>,
-    _tmp: TempDir,
-}
-
-impl Drop for TxnTestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
-
-impl TxnTestServer {
-    async fn start() -> anyhow::Result<Self> {
-        let pg_port = free_port();
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let tmp = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.unified_mode = false;
-        config.api.pg_port = Some(pg_port);
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health = format!("http://127.0.0.1:{rest_port}/health");
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http.get(&health).send().await {
-                Ok(r) if r.status().is_success() => break,
-                _ if std::time::Instant::now() > deadline => anyhow::bail!("REST not ready"),
-                _ => sleep(Duration::from_millis(100)).await,
-            }
-        }
-        sleep(Duration::from_millis(200)).await;
-
-        Ok(Self {
-            pg_port,
-            db: Some(db),
-            _tmp: tmp,
-        })
-    }
-
-    fn conn_str(&self) -> String {
-        // `user=anonymous` = no subject assertion ⇒ an UNGOVERNED connection:
-        // transaction control (TD-076) is session/wire semantics, orthogonal
-        // to governance, and an ungoverned session is the sanctioned way to
-        // keep bare single-table SELECTs off the TD-ABAC-10c fail-closed gate
-        // (which refuses legacy-path shapes for policy-governed subjects).
-        format!(
+async fn connect(server: &TestPgServer) -> tokio_postgres::Client {
+    let (client, conn) = tokio_postgres::connect(
+        &format!(
             "host=127.0.0.1 port={} user=anonymous dbname=proximadb sslmode=disable",
-            self.pg_port
-        )
-    }
-}
-
-async fn connect(server: &TxnTestServer) -> tokio_postgres::Client {
-    let (client, conn) = tokio_postgres::connect(&server.conn_str(), tokio_postgres::NoTls)
-        .await
-        .expect("connect");
+            server.pg_port
+        ),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .expect("connect");
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -152,7 +78,7 @@ fn pgwire_transaction_matrix() {
 }
 
 async fn pgwire_transaction_matrix_impl() {
-    let server = TxnTestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let mut client = connect(&server).await;
     // Unique-per-run table name (same pattern as the other pgwire suites).
     let t = format!(
@@ -170,7 +96,7 @@ async fn pgwire_transaction_matrix_impl() {
         let txn = client.transaction().await.expect("begin");
         txn.execute(
             &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-            &[&"1", &"committed"],
+            &[&1i64, &"committed"],
         )
         .await
         .expect("buffered insert");
@@ -187,7 +113,7 @@ async fn pgwire_transaction_matrix_impl() {
         let txn = client.transaction().await.expect("begin 2");
         txn.execute(
             &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-            &[&"2", &"rolled-back"],
+            &[&2i64, &"rolled-back"],
         )
         .await
         .expect("buffered insert 2");
@@ -204,7 +130,7 @@ async fn pgwire_transaction_matrix_impl() {
         let txn = client.transaction().await.expect("begin 3");
         txn.execute(
             &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-            &[&"3", &"poison"],
+            &[&3i64, &"poison"],
         )
         .await
         .expect("buffered insert 3");
@@ -223,7 +149,7 @@ async fn pgwire_transaction_matrix_impl() {
         let err = txn
             .execute(
                 &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-                &[&"5", &"x"],
+                &[&5i64, &"x"],
             )
             .await
             .expect_err("failed transaction must reject statements with 25P02");
@@ -243,7 +169,7 @@ async fn pgwire_transaction_matrix_impl() {
         let txn = client.transaction().await.expect("begin after recovery");
         txn.execute(
             &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-            &[&"6", &"after-recovery"],
+            &[&6i64, &"after-recovery"],
         )
         .await
         .expect("insert after recovery");
@@ -286,7 +212,7 @@ async fn pgwire_transaction_matrix_impl() {
         let err = txn
             .execute(
                 &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-                &[&"8", &"too-late"],
+                &[&8i64, &"too-late"],
             )
             .await
             .expect_err("the DDL error must have failed the transaction");
@@ -300,7 +226,7 @@ async fn pgwire_transaction_matrix_impl() {
         let txn = client.transaction().await.expect("begin after ddl");
         txn.execute(
             &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-            &[&"8", &"after-ddl-reject"],
+            &[&8i64, &"after-ddl-reject"],
         )
         .await
         .expect("write after DDL rejection + rollback");
@@ -321,7 +247,7 @@ async fn pgwire_transaction_matrix_impl() {
         let err = client
             .execute(
                 &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-                &[&"9", &"read-only"],
+                &[&9i64, &"read-only"],
             )
             .await
             .expect_err("read-only transaction must reject DML");
@@ -341,7 +267,7 @@ async fn pgwire_transaction_matrix_impl() {
         let txn = client.transaction().await.expect("begin 7");
         txn.execute(
             &format!("INSERT INTO {t} (id, label) VALUES ($1, $2)"),
-            &[&"10", &"dropped"],
+            &[&10i64, &"dropped"],
         )
         .await
         .expect("buffered insert before drop");
@@ -398,7 +324,7 @@ fn pgwire_transaction_commit_forms() {
 }
 
 async fn pgwire_transaction_commit_forms_impl() {
-    let server = TxnTestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let client = connect(&server).await;
     let t = format!(
         "txn_forms_{}",
@@ -505,7 +431,7 @@ fn pgwire_transaction_begin_in_failed_stays_aborted() {
 }
 
 async fn pgwire_transaction_begin_in_failed_stays_aborted_impl() {
-    let server = TxnTestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let client = connect(&server).await;
     let t = format!(
         "txn_beginfail_{}",
@@ -607,7 +533,7 @@ fn pgwire_transaction_batch_ddl_rejected() {
         .build()
         .expect("runtime")
         .block_on(async {
-            let server = TxnTestServer::start().await.expect("server start");
+            let server = TestPgServer::start().await.expect("server start");
             let client = connect(&server).await;
             let t = format!(
                 "txn_batchddl_{}",

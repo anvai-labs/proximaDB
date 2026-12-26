@@ -11,9 +11,18 @@ For up-to-date REST/Graph endpoints and example requests, refer to:
 - link:../../03-api-reference/graph.adoc[Graph API Reference]
 ====
 
+[WARNING]
+====
+**Engine inventory out of date (reviewed 2026-12-22, ADR-105).** This page describes six storage
+engines. Today SST is the only Supported engine, NOVA is Beta, HELIX and RAPTOR are experimental,
+and VIPER and SWIFT are removed. The authoritative inventory is the Storage Engine Matrix in
+link:../../SUPPORTED_SURFACE.adoc[the support contract]; read the sections below as design history
+for the removed engines.
+====
+
 == Overview
 
-ProximaDB features 6 specialized storage engines with intelligent workload optimization. **Important**: Despite historical terminology, SST, SWIFT, and HELIX are **NOT row-based** - they use **ProximaBlocks**, a hybrid columnar format where all metadata is columnar and vectors use configurable encoding strategies.
+ProximaDB historically shipped 6 specialized storage engines with intelligent workload optimization. **Important**: Despite historical terminology, SST, SWIFT, and HELIX are **NOT row-based** - they use **ProximaBlocks**, a hybrid columnar format where all metadata is columnar and vectors use configurable encoding strategies.
 
 ProximaDB's intelligent storage engines automatically optimize for your specific workload, eliminating the guesswork in database performance tuning. Instead of forcing you to choose a storage format, our system analyzes your application patterns and automatically selects the best approach.
 

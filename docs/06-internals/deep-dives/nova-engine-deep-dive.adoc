@@ -9,6 +9,8 @@
 [.lead]
 **Why NOVA exists and how hierarchical zone maps optimize mixed workloads**
 
+NOTE: SWIFT, named further down as the multi-tenant alternative, no longer exists (removed 2026-12-22, #2764). For the engines a server accepts see link:../../SUPPORTED_SURFACE.adoc[the support contract].
+
 == Design Philosophy
 
 === The Problem NOVA Solves

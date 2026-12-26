@@ -35,6 +35,10 @@ pub enum PreparedStatementError {
     #[error("Invalid parameter: {0}")]
     InvalidParameter(String),
 
+    /// Bound text exceeds the shared SQL input budget.
+    #[error("prepared query exceeds the SQL text size limit")]
+    SqlTextTooLarge,
+
     /// Parameter count mismatch
     #[error("Expected {expected} parameters, got {actual}")]
     ParameterCountMismatch {
@@ -436,7 +440,16 @@ impl PreparedStatement {
                 )));
             }
             let placeholder = format!("${}", param_idx + 1);
-            result = result.replace(&placeholder, &param_value.to_sql_string());
+            let occurrences = result.matches(&placeholder).count();
+            if occurrences == 0 {
+                continue;
+            }
+            let literal = param_value.to_sql_string();
+            let copied = result.len() - occurrences * placeholder.len();
+            let bytes = copied.saturating_add(occurrences.saturating_mul(literal.len()));
+            crate::query::sql_frontend::admission::check_sql_bytes(bytes)
+                .map_err(|_| PreparedStatementError::SqlTextTooLarge)?;
+            result = result.replace(&placeholder, &literal);
         }
 
         Ok(result)

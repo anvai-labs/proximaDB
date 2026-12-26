@@ -2526,14 +2526,8 @@ export interface components {
         CollectionStatsV2: {
             /**
              * Format: int64
-             * @description Total number of records, or `null` when the server does not know.
-             *
-             *     `null` is a real answer here, not a gap. The counter is maintained by
-             *     `MetadataStore::update_stats`, which the record write path does not call,
-             *     so a collection that has never had stats written carries none. Reporting
-             *     `0` in that case is a *confident wrong answer* — indistinguishable from a
-             *     genuinely empty collection, and it cost one downstream project a false
-             *     durability bug report before the cause was found (#1527).
+             * @description Last recorded collection count, or `null` when unknown.
+             *     This value can lag writes and deletes.
              */
             record_count?: number | null;
             /**
@@ -2577,6 +2571,17 @@ export interface components {
              *     set a non-default (Unspecified/Fp32) precision.
              */
             canonical_embedding_precision?: string | null;
+            /**
+             * @description Resolved PAX vector base quantization strategy for this collection
+             *     (TD-RESTQUANT-1): `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+             *
+             *     Resolved via the same precedence as SST PAX flushes
+             *     (`resolve_pax_vector_quant`: kill-switch / `pax_vector_format:off` >
+             *     per-collection `pax_vector_quant` > `PROXIMADB_PAX_VECTOR_QUANT` >
+             *     default `"rabitq"`). Optional in the schema for wire compatibility with
+             *     older servers; always populated by this server.
+             */
+            pax_vector_quant?: string | null;
             /**
              * @description Resolved desired storage class (TD-TIER-1 SC1):
              *     "economy" | "balanced" (default) | "performance".
@@ -2637,9 +2642,14 @@ export interface components {
             proxima_record_enabled: boolean;
             /**
              * Format: int64
-             * @description Record count (if include_stats is true)
+             * @description Last recorded count when include_stats is true and a count is available.
              */
             record_count?: number | null;
+            /**
+             * @description Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+             *     `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+             */
+            pax_vector_quant?: string | null;
         };
         /**
          * @description Request to create a collection with schema support
@@ -2677,9 +2687,9 @@ export interface components {
             /**
              * @description Storage engine selection
              *
-             *     Options: "auto", "sst", "helix", "swift", "nova", "raptor", "tst"
+             *     Options: "auto", "sst", "helix", "nova", "raptor", "tst"
              *     Default: "auto" (system selects optimal engine)
-             *     ("viper" is no longer accepted — deprecated by ADR-093)
+             *     ("viper" and "swift" are no longer accepted — removed by ADR-093 and ADR-096 §3)
              *     `storage_engine` is accepted as an alias.
              */
             engine?: string | null;
@@ -2787,6 +2797,23 @@ export interface components {
              *     admission with the configured ids listed.
              */
             pool_id?: string | null;
+            /**
+             * @description Per-collection PAX vector base quantization strategy (TD-RESTQUANT-1).
+             *
+             *     Controls the base vector column encoding written by SST PAX flushes and
+             *     compaction (distinct from `quantization`, which configures legacy ANN
+             *     index quantization levels).
+             *
+             *     Accepted values (case-insensitive):
+             *     - `"rabitq"` (default when omitted): RaBitQ 1-bit codes + tier-2 rerank
+             *     - `"sq8"`: 8-bit scalar quantization
+             *     - `"rawf32"` (aliases: `"raw_f32"`, `"raw"`, `"f32"`): exact raw f32
+             *     - `"auto"`: defer to the block writer's env-driven legacy selector
+             *
+             *     Unrecognized values (including empty or whitespace-only strings) are
+             *     rejected with 400.
+             */
+            pax_vector_quant?: string | null;
         };
         /** @description Response for collection creation */
         CreateCollectionV2Response: {
@@ -2805,6 +2832,11 @@ export interface components {
             proxima_record_enabled: boolean;
             /** @description Schema ID (if schema was defined) */
             schema_id?: string | null;
+            /**
+             * @description Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+             *     `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+             */
+            pax_vector_quant?: string | null;
             /** @description Creation timestamp */
             created_at: string;
         };
@@ -3040,7 +3072,8 @@ export interface components {
             mode?: string | null;
             /**
              * @description Cold-start index warming: "auto" (default) | "eager" | "lazy" | "never".
-             *     Index/auto modes only — rejected when `mode = "exact"`.
+             *     Index/auto modes only — rejected when `mode = "exact"`. Reserved: it is
+             *     stored and returned, and no component reads it yet.
              */
             rehydrate?: string | null;
             /**
@@ -3051,10 +3084,20 @@ export interface components {
             byte_budget?: number | null;
             /**
              * Format: int32
-             * @description nprobe override for index modes. 0/omitted ⇒ cost-derived. Rejected when
+             * @description Coarse cells probed. 0/omitted ⇒ cost-derived. On the SST cascade this is
+             *     the number of coarse cells each segment's probe reads. Rejected when
              *     `mode = "exact"`.
              */
             nprobe?: number | null;
+            /**
+             * Format: int32
+             * @description Shortlist multiplier for the SST cascade (ADR-104 D4): each segment keeps
+             *     `top_k × shortlist_multiplier` rows for the rerank, never fewer than
+             *     `top_k` and never more than the segment (or the filter's matching rows)
+             *     holds. 0/omitted ⇒ the legacy formula, `max(top_k × 100, 1% of the rows,
+             *     1000)`. Rejected when `mode = "exact"`.
+             */
+            shortlist_multiplier?: number | null;
         };
         /** @description REST output for a single index config (mirrors gRPC `V2IndexSpec`). */
         IndexSpecOutput: {
@@ -3759,12 +3802,32 @@ export interface components {
          *         "include_text": true
          *     }
          *     ```
+         *
+         *     A key this type does not declare is refused with 400. It used to be
+         *     ignored, so a client that sent `filter` in place of `filters` got
+         *     unfiltered rows and no error.
          */
         TypedSearchRequest: {
             /** @description Query vector */
             vector: number[];
             /** @description Number of results to return */
             top_k: number;
+            /**
+             * Format: int32
+             * @description Shortlist multiplier for this query (ADR-104 D4): each segment keeps
+             *     `top_k × shortlist_multiplier` rows for the rerank. Omitted or 0 ⇒ the
+             *     collection's `index_policy.shortlist_multiplier`, and when that names none
+             *     the engine's formula. Never fewer than `top_k` rows and never more than a
+             *     segment (or the filter's matching rows) holds.
+             */
+            shortlist_multiplier?: number | null;
+            /**
+             * Format: int32
+             * @description Coarse cells for this query's probe to read from each segment (ADR-104 D4).
+             *     Omitted or 0 ⇒ cost-derived. Naming a count selects the approximate cascade for
+             *     this query: it is the typed `SearchMode::Approximate { nprobe }`.
+             */
+            nprobe?: number | null;
             /** @description Typed filters with operator support */
             filters?: components["schemas"]["TypedFilter"][] | null;
             /**
@@ -5329,6 +5392,19 @@ export interface components {
                 "application/json": components["schemas"]["UnifiedBareError"];
             };
         };
+        /**
+         * @description The vector or document search in the query names a collection that does
+         *     not exist for this tenant. A plain SQL table that does not exist, and an
+         *     unknown prepared statement, are answered with 500.
+         */
+        UnifiedCollectionNotFound: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ErrorResponse"];
+            };
+        };
         /** @description The unified query exceeded the execution deadline. */
         UnifiedDeadlineExceeded: {
             headers: {
@@ -6619,6 +6695,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description SQL request body exceeds the JSON envelope limit. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description SQL execution failure. */
             500: {
                 headers: {
@@ -7757,6 +7842,7 @@ export interface operations {
             };
             400: components["responses"]["UnifiedBadRequest"];
             401: components["responses"]["UnifiedMissingIdentity"];
+            404: components["responses"]["UnifiedCollectionNotFound"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7807,6 +7893,7 @@ export interface operations {
             };
             400: components["responses"]["UnifiedBadRequest"];
             401: components["responses"]["UnifiedMissingIdentity"];
+            404: components["responses"]["UnifiedCollectionNotFound"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7857,6 +7944,7 @@ export interface operations {
             };
             400: components["responses"]["UnifiedBadRequest"];
             401: components["responses"]["UnifiedMissingIdentity"];
+            404: components["responses"]["UnifiedCollectionNotFound"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -7907,6 +7995,7 @@ export interface operations {
             };
             400: components["responses"]["UnifiedBadRequest"];
             401: components["responses"]["UnifiedMissingIdentity"];
+            404: components["responses"]["UnifiedCollectionNotFound"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */
@@ -8059,6 +8148,7 @@ export interface operations {
             };
             400: components["responses"]["UnifiedBadRequest"];
             401: components["responses"]["UnifiedMissingIdentity"];
+            404: components["responses"]["UnifiedCollectionNotFound"];
             415: components["responses"]["UnifiedUnsupportedMediaType"];
             422: components["responses"]["UnifiedUnprocessableEntity"];
             /** @description Port error — the BARE error shape (a plain string under error). */

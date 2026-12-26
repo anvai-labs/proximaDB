@@ -51,15 +51,12 @@ MODALITY_ALLOWED_QUERY_CONTRACTS = {
 }
 QUERY_RUNTIME_CRATES = {"proximadb-query"}
 QUERY_ADAPTER_CRATES = {
-    "proximadb-graph-subset",
     "proximadb-uql",
 }
 QUERY_PLANNER_CRATES = {
     "proximadb-multimodel-plan",
 }
-QUERY_RUNTIME_DISALLOWED_ADAPTERS = {
-    "proximadb-graph-subset",
-}
+QUERY_RUNTIME_DISALLOWED_ADAPTERS: set[str] = set()
 QUERY_LAYERS = frozenset(
     {"query-contract", "query-planner", "query-adapter", "query-runtime"}
 )
@@ -705,11 +702,12 @@ def print_rules() -> None:
         f"{contracts}: modality crates may only depend on approved query contract crates"
     )
 
-    adapters = ", ".join(sorted(QUERY_RUNTIME_DISALLOWED_ADAPTERS))
-    print(
-        f"ERROR: query-runtime -> {adapters} is forbidden: "
-        "query runtime crates must not depend on adapter/runtime-flavored query contract crates"
-    )
+    if QUERY_RUNTIME_DISALLOWED_ADAPTERS:
+        adapters = ", ".join(sorted(QUERY_RUNTIME_DISALLOWED_ADAPTERS))
+        print(
+            f"ERROR: query-runtime -> {adapters} is forbidden: "
+            "query runtime crates must not depend on adapter/runtime-flavored query contract crates"
+        )
 
 
 def print_dependency_map(crates: dict[str, Crate]) -> None:

@@ -22,7 +22,6 @@
 //! query cache — so both transports compute fresh on every query and the cache is
 //! not a confound (the handoff's "identical cache state" requirement).
 
-use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 use arrow_array::{Array, StringArray};
@@ -31,94 +30,15 @@ use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use futures::TryStreamExt;
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use serde_json::json;
-use tempfile::TempDir;
 use tokio::time::sleep;
 
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::TestPgServer;
+
 const DIM: usize = 64;
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
-
-struct FlightServer {
-    flight_port: u16,
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
-
-impl FlightServer {
-    async fn start() -> anyhow::Result<Self> {
-        let flight_port = free_port();
-        let rest_port = free_port();
-        let tmp_data = TempDir::new()?;
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = free_port();
-        config.api.arrow_flight_port = flight_port;
-        config.api.pg_port = Some(free_port());
-        config.api.unified_mode = false;
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            match http.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if Instant::now() > deadline {
-                        anyhow::bail!("server didn't become ready in 20s");
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-        sleep(Duration::from_millis(300)).await;
-        Ok(Self {
-            flight_port,
-            rest_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
-    }
-    fn flight_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.flight_port)
-    }
-    fn rest_base(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-}
-
-impl Drop for FlightServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
-
 /// Deterministic pseudo-random unit-ish vector (no RNG; reproducible across
 /// runs). The exact distribution doesn't matter — we benchmark transport cost
 /// and assert id-match, not recall quality.
@@ -159,13 +79,13 @@ async fn flight_v2_bench_vs_rest() {
         .unwrap_or(60);
     let top_k = 10u32;
 
-    let server = FlightServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
         .build()
         .unwrap();
-    let base = server.rest_base();
+    let base = server.rest_url();
     let name = format!(
         "bench_{}",
         std::time::SystemTime::now()
@@ -203,9 +123,7 @@ async fn flight_v2_bench_vs_rest() {
     // Force-flush so the bed is served from persisted storage (real segments),
     // not just the WAL memtable.
     server
-        .db
-        .as_ref()
-        .expect("db")
+        .db()
         .force_flush_collection(&name)
         .await
         .expect("force flush");

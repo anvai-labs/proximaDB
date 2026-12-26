@@ -6,14 +6,20 @@ This document describes the current status of ProximaDB's experimental storage e
 
 > **Decision (2026-10-17, ADR-006 §3 via ADR-096):** SWIFT and RAPTOR are deleted in roadmap
 > release v0.6. Do not start new work on them. Migrate to SST, the supported engine.
+>
+> **Update 2026-12-22:** SWIFT is deleted (#2764). Every SWIFT section below — its completion
+> roadmap, the migration example and the recommendations — is a historical record. RAPTOR's
+> deletion is still open.
 
 ## Experimental Engines
 
 ### SWIFT (Storage With Indexed Fast Traversal)
 
-**Status**: ⚠️ **INCOMPLETE - Not Production Ready**
+**Status**: ❌ **REMOVED (2026-12-22, #2764, ADR-096 §3)** — the engine code is deleted and the
+engine factory rejects the retained wire value. The text below describes the engine as it was
+before removal and is kept as history only.
 
-**Feature Flag**: `experimental-engines`
+**Feature Flag**: none (the `experimental-engines` feature now gates RAPTOR only)
 
 **Description**: Hierarchical storage engine with three-tier architecture (SuperBlock → DataBlock → Records)
 
@@ -32,7 +38,7 @@ This document describes the current status of ProximaDB's experimental storage e
 4. No tenant isolation enforcement
 5. Inefficient metadata serialization
 
-**Recommended Use**: None - use SST (supported), or HELIX / NOVA (Beta)
+**Recommended Use**: None - use SST (supported) or NOVA (Beta)
 
 ### RAPTOR (Row-Aligned Predicated Tensor Optimized Repository)
 
@@ -57,19 +63,18 @@ This document describes the current status of ProximaDB's experimental storage e
 4. Limited matrix compression
 5. Experimental clustering algorithms
 
-**Recommended Use**: None - use SST (supported), or HELIX / NOVA (Beta)
+**Recommended Use**: None - use SST (supported) or NOVA (Beta)
 
-## Production Alternatives
+## Alternatives
 
 ### For Hierarchical Use Cases (SWIFT alternative):
 - **SST**: Sorted String Table with efficient range queries
-- **NOVA**: Columnar analytics with zone maps and predicate pushdown
+- **NOVA** (Beta): Columnar analytics with zone maps and predicate pushdown
 - **Custom application-level hierarchy**: Build hierarchy using multiple collections
 
 ### For Adaptive Workloads (RAPTOR alternative):
 - **SST**: the supported default; start here
-- **HELIX**: High-dimensional data with PCA dimension reduction
-- **SST**: Efficient for static workloads with good performance
+- **NOVA** (Beta): compare recall and per-query I/O against SST on your own data first
 
 ## Migration Guide
 
@@ -149,7 +154,7 @@ If you want to help complete these engines:
 
 ### For Users:
 1. **Do not use** SWIFT or RAPTOR in production
-2. **Use** SST (supported), or HELIX / NOVA (Beta) instead
+2. **Use** SST (supported) or NOVA (Beta) instead
 3. **Monitor** this document for completion status updates
 4. **Test** production engines for your specific workload
 

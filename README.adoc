@@ -102,7 +102,7 @@ transactions over pgwire work today at Beta._
 
 | Vector CRUD + search with metadata filters (REST v2, gRPC v2)
 | *Supported*
-| SST is the Supported engine (pass `"engine": "sst"`; omitting it auto-routes to Beta HELIX until v0.5, TD-ENGSEL-1). Filters apply on both scan and vector search.
+| SST is the Supported engine and the default for a create that omits `engine` (since v0.5.0, TD-ENGSEL-1). Filters apply on both scan and vector search.
 
 | Hybrid retrieval (dense + BM25, RRF / weighted fusion)
 | Beta
@@ -110,7 +110,7 @@ transactions over pgwire work today at Beta._
 
 | PostgreSQL wire (pgwire)
 | Beta
-| ANSI SQL for psql and other simple-query clients (extended-protocol drivers fail on many queries today: asyncpg on relational SELECTs, psycopg 3 on parameterized and repeated queries; JDBC untested; TD-PGEXT-1), SCRAM-SHA-256 auth; `ORDER BY embedding <-> '<literal>'::vector LIMIT k` over REST-created collections (Beta). `VECTOR(n)` columns created over pgwire work only in tables that also have a JSON or JSONB column (TD-SQLCOLL-1); projected distances and `vector_search()` arrive in v0.6 (TD-XMODAL-4). `BEGIN` / `COMMIT` / `ROLLBACK` run per ADR-018 P2.D. With the opt-in `[oltp] atomic_commit`, COMMIT is all-or-nothing (one WAL group frame, ADR-095). Without it, a mid-COMMIT failure can leave earlier statements durable. In both modes, statements inside a transaction do not see its own writes until COMMIT. Savepoints and DDL inside a transaction return `0A000`. OLTP parity is planned in link:docs/12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095].
+| ANSI SQL for psql and other simple-query clients (extended-protocol drivers fail on many queries today: asyncpg on relational SELECTs, psycopg 3 on parameterized and repeated queries; JDBC untested; TD-PGEXT-1), SCRAM-SHA-256 auth; `ORDER BY embedding <-> '<literal>'::vector LIMIT k` over REST-created collections (Beta). Tables with a `VECTOR(n)` column are searched the same way, and the distance can be projected; `vector_search()` is roadmap gate G2 work (TD-XMODAL-4). `BEGIN` / `COMMIT` / `ROLLBACK` run per ADR-018 P2.D. With the opt-in `[oltp] atomic_commit`, COMMIT is all-or-nothing (one WAL group frame, ADR-095). Without it, a mid-COMMIT failure can leave earlier statements durable. In both modes, statements inside a transaction do not see its own writes until COMMIT. Savepoints and DDL inside a transaction return `0A000`. OLTP parity is planned in link:docs/12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095].
 
 | SQL analytics (DataFusion over Parquet / Iceberg)
 | Beta
@@ -124,11 +124,15 @@ transactions over pgwire work today at Beta._
 | Beta
 | Canonical-record convergence and recovery parity are still in progress (TD-WAL-2).
 
-| HELIX / NOVA engines
+| HELIX engine
+| Experimental
+| Demoted from Beta on 2026-12-24 until the superseded-copy case of TD-HELIX-3 and TD-HELIX-2 are fixed; see the support contract.
+
+| NOVA engine
 | Beta
 | VIPER was **removed** (ADR-093 stage 3). The wire value is retained; creation is rejected.
 
-| Arrow Flight as a customer transport, distributed cluster execution, SWIFT / RAPTOR
+| Arrow Flight as a customer transport, distributed cluster execution, RAPTOR (SWIFT was removed)
 | Experimental
 | Feature-gated; no product claims.
 
@@ -195,17 +199,17 @@ flowchart LR
 [[roadmap]]
 == Roadmap
 
-One plan, by release (link:docs/current/ROADMAP.adoc[STRATEGIC_ROADMAP]); each
-release closes on executable exit criteria:
+One plan, by named gate (link:docs/current/ROADMAP.adoc[roadmap]); a gate closes on executable
+exit criteria and is not a version number (tags up to `v0.7.0` exist while G1 to G3 are open):
 
-* **v0.5 — Correct and durable.** One total order for record versions on every read surface; group
+* **G1 — Correct and durable.** One total order for record versions on every read surface; group
   commit and REST/gRPC writes on the atomic path; bounded memtable and WAL; tenant safety on every
   surface.
-* **v0.6 — Vectors and context inside SQL.** One vector-SQL plan, hybrid retrieval, documents and
+* **G2 — Context in SQL.** One vector-SQL plan, hybrid retrieval, documents and
   graph as projections, ORM compatibility; VIPER, SWIFT and RAPTOR removed.
-* **v0.7 — Evidence on real object stores.** Crash/restart and economic suites on a cloud store;
+* **G3 — Evidence on real object stores.** Crash/restart and economic suites on a cloud store;
   published, ledger-backed comparisons.
-* **v1.0 — SQL front door in the supported promise.** pgwire SQL and transactions become Supported.
+* **G4 — SQL in the supported promise.** pgwire SQL and transactions become Supported.
 
 [[oltp-roadmap]]
 === Postgres-Compatible OLTP on Object Storage
@@ -264,7 +268,7 @@ not an SLA.
 | Recall@10 | ~97% (historical internal HNSW reference; not an SLA). HNSW M=32, SST engine, 100K vectors, single host: ledger entry `recall_at_10`
 |===
 
-* link:docs/10-quality/benchmarks/BENCHMARKS.adoc[Benchmark notes]: methodology, hardware, scaling
+* link:docs/10-quality/benchmarks/BENCHMARKS.adoc[Benchmark notes]: the measured figures, each with its ledger entry
 * link:docs/10-quality/benchmarks/ENGINE_PERFORMANCE_BENCHMARK.adoc[Engine performance]
 * link:scripts/run_benchmarks.sh[Run the benchmarks yourself]
 

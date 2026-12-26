@@ -1,7 +1,7 @@
 //! Proxima integration for HELIX engine
 //!
 //! This module bridges HELIX-specific clustering with the shared Proxima
-//! block structures used across SST, SWIFT, and other engines.
+//! block structures used across SST and other engines.
 
 use anyhow::{Context, Result};
 use bytes::{BufMut, BytesMut};
@@ -17,7 +17,6 @@ use crate::storage::persistence::filesystem::FileSystem;
 use crate::storage::engines::core::formats::proximablocks::block_structures::{
     BlockCompressionConfig, ProximaBlockMetadata, ProximaDataBlock, QuantizationStatistics,
 };
-use crate::storage::engines::core::formats::proximablocks::spatial_encoding::SpatialCode;
 
 use crate::core::compression::CompressionAlgorithm;
 use crate::proto::proximadb_v1::VectorRecord;
@@ -96,8 +95,8 @@ impl HelixSIMDWriter {
         );
         block.block_id = block_id;
 
-        // Add quantized columns for progressive search (Binary → INT8 → FP32)
-        // HELIX progressive search uses these for 10-50x speedup
+        // Quantized columns. They are not serialized yet, so no search reads
+        // them (TD-HELIX-3).
         use crate::storage::engines::core::formats::proximablocks::block_structures::QuantizedSection;
 
         let vectors: Vec<Vec<f32>> = records.iter().map(|r| r.vector.clone()).collect();
@@ -144,7 +143,6 @@ impl HelixSIMDWriter {
                 })
                 .collect();
 
-            // Create quantized section for progressive search
             block.quantized_section = Some(QuantizedSection {
                 binary_vectors: Some(binary_vectors),
                 int8_vectors: Some(int8_vectors),
@@ -817,7 +815,6 @@ pub async fn search_helix_sstable(
     >,
     path: &Path,
     query_vector: &[f32],
-    query_hilbert_key: Option<u64>,
     k: usize,
     distance_metric: &proximadb_distance_kernel::DistanceMetric,
     distance_compute: &Arc<proximadb_distance_kernel::engine::UnifiedDistanceCompute>,
@@ -837,60 +834,19 @@ pub async fn search_helix_sstable(
     let path_str = path.to_str().unwrap_or("");
     let _num_blocks = header.block_metadata.len();
     let mut results = Vec::new();
-    let mut _blocks_pruned = 0;
-    let mut _blocks_searched = 0;
 
     // Centroid-based pruning (sqrt heuristic) to reduce block reads
     let centroid_selected =
         select_blocks_by_centroid(query_vector, &header.block_metadata, distance_metric, prune);
 
-    // Process only relevant blocks with Hilbert + centroid pruning
+    // The selection above is the only block pruning. A block whose Hilbert range
+    // does not hold the query's key can still hold its neighbours.
     for &block_idx in &centroid_selected {
         let meta = &header.block_metadata[block_idx];
         let block_offset = header.block_offsets[block_idx];
 
-        // Enhanced Hilbert-based pruning using metadata
-        // IMPORTANT: Skip Hilbert pruning for exact mode to ensure 100% recall
-        let should_prune = if prune.force_exact {
-            false // Never prune in exact mode - search all selected blocks
-        } else if let Some(query_key) = query_hilbert_key {
-            if let Some((min_key, max_key)) = meta.hilbert_range {
-                tracing::debug!(
-                    "Block {}: query_key={}, hilbert_range=({}, {})",
-                    block_idx,
-                    query_key,
-                    min_key,
-                    max_key
-                );
-                // Calculate tolerance based on Hilbert space resolution
-                let range_size = max_key.saturating_sub(min_key);
-                let tolerance = if range_size > 0 {
-                    // Use 5% of block's range as tolerance, or minimum 100
-                    (range_size / 20).max(100)
-                } else {
-                    // Single point block, use small fixed tolerance
-                    100
-                };
-
-                // Check if query is outside range with calculated tolerance
-                query_key < min_key.saturating_sub(tolerance)
-                    || query_key > max_key.saturating_add(tolerance)
-            } else {
-                false // No range info, can't prune
-            }
-        } else {
-            false // No query key, can't prune
-        };
-
-        if should_prune {
-            _blocks_pruned += 1;
-            continue; // CRITICAL: Don't read this block from disk at all!
-        }
-
         // CLOUD-OPTIMIZED: Read block with EXACT size from header
         // Single API call with exact size = perfect read, zero waste
-        _blocks_searched += 1;
-
         // Use exact block size from header
         let exact_size = header.block_sizes[block_idx];
         tracing::trace!(
@@ -949,13 +905,21 @@ pub async fn search_helix_sstable(
                 }
             }
 
-            // Use shared UnifiedDistanceCompute for correct metric-specific distance calculation
-            let distance = distance_compute.distance(query_vector, &wire_record.vector);
+            // The request's metric, not the engine's default one.
+            let ranked = proximadb_distance_kernel::engine::SimilarityResult::new(
+                distance_compute.distance_with_metric(
+                    query_vector,
+                    &wire_record.vector,
+                    distance_metric,
+                ),
+                *distance_metric,
+            );
 
             // Return SqlValue metadata (type-safe)
             results.push(HelixSegmentHit {
                 id: wire_record.id,
-                distance,
+                distance: ranked.distance,
+                score: ranked.normalized_score,
                 metadata: wire_record.metadata,
                 valid_to_ns: record.valid_to_ns,
                 key,
@@ -983,7 +947,10 @@ pub async fn search_helix_sstable(
 /// One live, filter-matching, segment-newest candidate from a HELIX segment.
 pub struct HelixSegmentHit {
     pub id: String,
+    /// Lower is nearer, for every metric (a dot product is negated).
     pub distance: f32,
+    /// Normalized similarity in 0..=1, on the scale the WAL delta is scored on.
+    pub score: f32,
     pub metadata: std::collections::HashMap<String, crate::proto::proximadb_v1::SqlValue>,
     pub valid_to_ns: Option<i64>,
     /// This copy's position in the shared newest-copy order.
@@ -1002,10 +969,6 @@ fn select_blocks_by_centroid(
     metric: &proximadb_distance_kernel::DistanceMetric,
     prune: &crate::core::search::BlockPruneConfig,
 ) -> Vec<usize> {
-    use crate::storage::engines::core::formats::proximablocks::spatial_pruning::{
-        BlockPruningInfo, PruningConfig, PruningMode, SpatialPruner,
-    };
-
     if prune.force_exact {
         return (0..metas.len()).collect();
     }
@@ -1015,7 +978,7 @@ fn select_blocks_by_centroid(
     }
 
     // OPTIMIZATION: Skip pruning for small datasets where overhead exceeds benefit.
-    // Hilbert code computation and centroid distance calculations have overhead
+    // Centroid distance calculations have overhead
     // that only pays off with many blocks to prune.
     use crate::storage::engines::core::constants::pruning;
     let min_blocks_threshold = prune
@@ -1030,60 +993,19 @@ fn select_blocks_by_centroid(
         return (0..metas.len()).collect();
     }
 
-    // Convert BlockPruneMode to unified PruningMode
-    let prune_mode = match prune.mode {
-        crate::core::search::BlockPruneMode::Sqrt => PruningMode::Sqrt {
-            min_blocks: prune.min_keep.max(3),
-        },
-        crate::core::search::BlockPruneMode::Ratio => PruningMode::Ratio {
-            ratio: prune.ratio,
-            min_blocks: prune.min_keep.max(1),
-        },
-        crate::core::search::BlockPruneMode::Fixed(k) => PruningMode::Fixed { k },
-    };
-
-    // Check if we have Hilbert codes for spatial pruning
-    let has_hilbert_codes = metas.iter().any(|m| m.hilbert_range.is_some());
-
-    if has_hilbert_codes {
-        // Use unified SpatialPruner with Hilbert codes
-        let pruner = SpatialPruner::new(PruningConfig {
-            mode: prune_mode,
-            spatial_weight: 0.6,
-            centroid_weight: 0.4,
-            ..Default::default()
-        });
-
-        // Build block infos with Hilbert codes (use midpoint of range)
-        let blocks: Vec<BlockPruningInfo> = metas
-            .iter()
-            .enumerate()
-            .map(|(idx, meta)| {
-                let hilbert_code = meta
-                    .hilbert_range
-                    .map_or(SpatialCode::Code64(0), |(min, max)| {
-                        SpatialCode::Code64((min + max) / 2)
-                    });
-                BlockPruningInfo::with_centroid(idx, hilbert_code, meta.block_centroid.clone())
-            })
-            .collect();
-
-        // Compute query's Hilbert code using PCA projection + encoder
-        let query_code = compute_query_hilbert_code(query_vector);
-
-        let result = pruner.select_blocks(&query_code, query_vector, &blocks);
-        return result.selected_indices;
-    }
-
-    // Fallback: centroid-only pruning (no Hilbert codes)
+    // Rank by centroid distance under the metric of the request.
     let mut scored = Vec::with_capacity(metas.len());
     for (idx, meta) in metas.iter().enumerate() {
         if meta.block_centroid.len() != query_vector.len() {
-            // SAFE FALLBACK: Include block with distance 0 (highest priority)
-            scored.push((0.0, idx));
+            // A block that cannot be ranked is read first.
+            scored.push((f32::NEG_INFINITY, idx));
             continue;
         }
-        let dist = metric_distance(query_vector, &meta.block_centroid, metric);
+        let dist = crate::storage::engines::sst::readers::block_pruning::metric_distance(
+            query_vector,
+            &meta.block_centroid,
+            *metric,
+        );
         scored.push((dist, idx));
     }
 
@@ -1109,47 +1031,6 @@ fn select_blocks_by_centroid(
     selected.sort_unstable();
     selected.dedup();
     selected
-}
-
-/// Compute Hilbert code for a query vector using PCA projection
-fn compute_query_hilbert_code(query: &[f32]) -> SpatialCode {
-    use crate::storage::engines::core::formats::proximablocks::spatial_traits::{
-        CurveType, SpatialEncoderFactory,
-    };
-
-    // Use first 8 dimensions for Hilbert encoding (PCA projection would require stored model)
-    let target_dims = 8.min(query.len());
-    let encoder = SpatialEncoderFactory::create(CurveType::Hilbert, target_dims, 8);
-
-    // Normalize query to [0,1] range for encoding
-    let truncated: Vec<f32> = query.iter().take(target_dims).copied().collect();
-    let (min_val, max_val) = truncated
-        .iter()
-        .fold((f32::MAX, f32::MIN), |(min, max), &v| {
-            (min.min(v), max.max(v))
-        });
-    let range = (max_val - min_val).max(1e-6);
-    let normalized: Vec<f32> = truncated
-        .iter()
-        .map(|&v| ((v - min_val) / range).clamp(0.0, 1.0))
-        .collect();
-
-    encoder.encode(&normalized)
-}
-
-fn _l2_distance(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b.iter())
-        .fold(0.0f32, |acc, (x, y)| acc + (x - y) * (x - y))
-}
-
-fn metric_distance(
-    a: &[f32],
-    b: &[f32],
-    metric: &proximadb_distance_kernel::DistanceMetric,
-) -> f32 {
-    let distance_compute = proximadb_distance_kernel::engine::UnifiedDistanceCompute::default();
-    distance_compute.distance_with_metric(a, b, metric)
 }
 
 /// Extract block metadata for HELIX

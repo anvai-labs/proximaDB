@@ -524,8 +524,8 @@ impl SstEngine {
                 // `segment_format::read_segment_records` (magic-byte detection), so no
                 // manifest/reader change is required for this segment to be read back.
                 use crate::storage::engines::sst::segment_format::{
-                    write_pax_segment_full_with_cache_seed_and_layout,
-                    write_pax_segment_full_with_layout,
+                    write_pax_segment_full_with_cache_seed_and_layout_and_fingerprint,
+                    write_pax_segment_full_with_layout_and_fingerprint,
                 };
                 // Local write path from the staged write (uploaded on finalize
                 // when the staging URL is remote).
@@ -541,6 +541,7 @@ impl SstEngine {
                     .unwrap_or(1);
                 let records: Vec<_> = sorted_vectors.into_iter().map(|(_, rec)| rec).collect();
                 let collection_id = params.collection_id.as_deref().unwrap_or("default");
+                let schema_fingerprint = params.schema_fingerprint();
                 // P3 Phase D / TD-155 + Phase F + M1-3: vector-quantization
                 // strategy. Precedence (see `resolve_pax_vector_quant`): kill-switch
                 // / `pax_vector_format:off` → recall-exact RawF32 (M1-3: the legacy
@@ -583,10 +584,11 @@ impl SstEngine {
                 // (empty spec ⇒ byte-identical to the non-shredded write).
                 let shred_spec = resolve_flush_shred_spec(params.collection_config.as_ref());
                 let meta = if cache_on_write.includes_invariants() {
-                    let write = write_pax_segment_full_with_cache_seed_and_layout(
+                    let write = write_pax_segment_full_with_cache_seed_and_layout_and_fingerprint(
                         std::path::Path::new(staging_path),
                         &records,
                         collection_id,
+                        schema_fingerprint,
                         embedding_count,
                         quant,
                         rerank_quant,
@@ -601,10 +603,11 @@ impl SstEngine {
                     pax_cache_seed = write.cache_seed;
                     write.meta
                 } else {
-                    write_pax_segment_full_with_layout(
+                    write_pax_segment_full_with_layout_and_fingerprint(
                         std::path::Path::new(staging_path),
                         &records,
                         collection_id,
+                        schema_fingerprint,
                         embedding_count,
                         quant,
                         rerank_quant,
@@ -817,9 +820,12 @@ impl SstEngine {
         // kill switch PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH=0). The publish never fails
         // the flush — the directory is a projection, and without one readers
         // use the per-segment footer path.
-        if block_format == BlockFormat::PaxBlock {
-            self.refresh_directory_after_flush(&final_file_path).await;
-        }
+        // Its LIST is the one the compaction check below reads.
+        let listed = if block_format == BlockFormat::PaxBlock {
+            self.refresh_directory_after_flush(&final_file_path).await
+        } else {
+            None
+        };
 
         // Check if compaction should be triggered (per-collection tag cascade,
         // TD-WLP-2 — the global env stays the master kill-switch).
@@ -841,6 +847,7 @@ impl SstEngine {
                 storage_url,
                 collection_tags,
                 params.collection_properties.as_ref(),
+                listed,
             )
             .await?
         };
@@ -944,6 +951,7 @@ impl SstEngine {
                             // sq8 / `pax_vector_format:off` collection is not
                             // silently rewritten as RaBitQ.
                             Some(resolve_pax_vector_quant(params.collection_config.as_ref())),
+                            collection_distance_metric(params.collection_config.as_ref()),
                             // TD-TIER-1 SC5: the output object carries the collection's tier
                             // (a `tier_by_level:` tag re-resolves it by output level).
                             params
@@ -1056,9 +1064,16 @@ impl SstEngine {
     /// `PROXIMADB_PAX_WRITE_CENTROID_DIRECTORY`). A publish failure is logged
     /// and never fails the flush — the same discipline as the compaction
     /// publish: the directory is a projection, so without one queries use the
-    /// per-segment footer path. The publish is awaited inline but bounded by
+    /// per-segment footer path. The publish and the hand-over of its listing are
+    /// awaited inline but together bounded by
     /// `PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH_TIMEOUT_MS` (default 5 s).
-    async fn refresh_directory_after_flush(&self, final_file_path: &str) {
+    ///
+    /// Returns the live segments of the listing the publish fetched, or `None`
+    /// when it fetched none that is still current.
+    async fn refresh_directory_after_flush(
+        &self,
+        final_file_path: &str,
+    ) -> Option<Vec<crate::storage::engines::sst::search::DiscoveredSstFile>> {
         use crate::storage::engines::sst::centroid_directory_publisher::{
             centroid_directory_write_enabled, directory_at_flush_timeout,
             directory_at_flush_write_enabled, publication_has_owner,
@@ -1067,26 +1082,26 @@ impl SstEngine {
         // The flush hook obeys the same master write kill-switch as the
         // compaction publish (`refresh_centroid_directory`).
         if !(centroid_directory_write_enabled() && directory_at_flush_write_enabled()) {
-            return;
+            return None;
         }
-        let Some((dir_url, _)) = final_file_path.rsplit_once('/') else {
-            return;
-        };
+        let (dir_url, _) = final_file_path.rsplit_once('/')?;
         if !publication_has_owner(dir_url) {
-            return;
+            return None;
         }
         let Ok(fs) = self.filesystem().get_filesystem(dir_url) else {
             tracing::warn!(
                 dir = dir_url,
                 "PAX segment directory not published after flush"
             );
-            return;
+            return None;
         };
         // Inline (so a reader right after the flush sees the directory) but
         // BOUNDED: a slow or hung object-store call must not stall the flush
         // (TD-PAXMETA-1 review M1). On timeout the publish is dropped; the
         // next flush or compaction publish reconciles.
         let bound = directory_at_flush_timeout();
+        let deadline = tokio::time::Instant::now() + bound;
+        let listing_generation = crate::storage::engines::sst::search::segment_listing_generation();
         let Some(outcome) = publish_centroid_directory_bounded(fs.as_ref(), dir_url, bound).await
         else {
             tracing::warn!(
@@ -1094,31 +1109,51 @@ impl SstEngine {
                 bound_ms = bound.as_millis() as u64,
                 "PAX segment directory publish after flush timed out; flush continues"
             );
-            return;
+            return None;
         };
-        match outcome {
-            Ok(Some(generation)) => {
-                tracing::debug!(
-                    dir = dir_url,
-                    generation,
-                    "published PAX segment directory after flush"
-                );
-                // TD-TIER-1 SC4-5: queries read the newest directory on every
-                // cold query; a granted collection makes it resident at once
-                // (detached; inert without a grant).
-                crate::storage::engines::sst::segment_io::spawn_warm_object(
-                    fs,
-                    format!(
-                        "{dir_url}/{}",
-                        proximadb_storage_common::centroid_directory::object_name(generation)
-                    ),
-                );
-            }
-            Ok(None) => {}
+        let publication = match outcome {
+            Ok(publication) => publication,
             Err(error) => {
-                tracing::warn!(dir = dir_url, %error, "PAX segment directory not published after flush")
+                tracing::warn!(dir = dir_url, %error, "PAX segment directory not published after flush");
+                return None;
             }
+        };
+        if let Some(generation) = publication.generation {
+            tracing::debug!(
+                dir = dir_url,
+                generation,
+                "published PAX segment directory after flush"
+            );
+            // TD-TIER-1 SC4-5: queries read the newest directory on every
+            // cold query; a granted collection makes it resident at once
+            // (detached; inert without a grant).
+            crate::storage::engines::sst::segment_io::spawn_warm_object(
+                fs.clone(),
+                format!(
+                    "{dir_url}/{}",
+                    proximadb_storage_common::centroid_directory::object_name(generation)
+                ),
+            );
         }
+        // Under the same deadline: it can read the retirement ledger.
+        let adopted = tokio::time::timeout_at(
+            deadline,
+            self.adopt_segment_listing(
+                fs.as_ref(),
+                dir_url,
+                publication.listing?,
+                listing_generation,
+            ),
+        )
+        .await;
+        if adopted.is_err() {
+            tracing::warn!(
+                dir = dir_url,
+                bound_ms = bound.as_millis() as u64,
+                "segment listing not taken over after flush: the bound ran out"
+            );
+        }
+        adopted.ok()
     }
 
     /// Whether L0→base compaction should be triggered after this flush (TD-114,
@@ -1150,6 +1185,7 @@ impl SstEngine {
         storage_url: &str,
         tags: &[String],
         loaded_properties: Option<&std::collections::HashMap<String, String>>,
+        listed: Option<Vec<crate::storage::engines::sst::search::DiscoveredSstFile>>,
     ) -> Result<Option<usize>> {
         if !proximadb_storage_common::resolve_compaction_armed(tags) {
             return Ok(None);
@@ -1229,10 +1265,13 @@ impl SstEngine {
         }
         let threshold =
             proximadb_storage_common::resolve_l0_threshold(tags, L0_COMPACTION_THRESHOLD);
-        let files = self
-            .discover_sstable_files(storage_url)
-            .await
-            .unwrap_or_default();
+        let files = match listed {
+            Some(files) => files,
+            None => self
+                .discover_sstable_files(storage_url)
+                .await
+                .unwrap_or_default(),
+        };
         // R6 (TD-FPRUNE-1 liveness): `files` counts EVERY level, while the
         // executor applies `threshold` to L0 files only. Once the levelled
         // ladder holds `threshold - 1` files, every flush armed the count arm,
@@ -1583,6 +1622,46 @@ fn collection_pax_format_tag(
         .and_then(pax_vector_format_tag)
 }
 
+/// Parse and normalize a user-supplied `pax_vector_quant` string into its
+/// canonical lowercase spelling and [`proximadb_block_format::VectorQuant`].
+///
+/// Single source of truth shared by REST v2 admission (`TD-RESTQUANT-1`) and
+/// SST flush resolution (`resolve_pax_vector_quant`). Accepted values
+/// (case-insensitive, trimmed):
+/// - `"rabitq"` → `("rabitq", VectorQuant::RaBitQ)`
+/// - `"sq8"` → `("sq8", VectorQuant::Sq8)`
+/// - `"rawf32"` | `"raw_f32"` | `"raw"` | `"f32"` → `("rawf32", VectorQuant::RawF32)`
+/// - `"auto"` → `("auto", VectorQuant::Auto)`
+///
+/// Unrecognized values (including empty or whitespace-only strings) return
+/// `None` so API boundaries fail closed instead of silently mapping to a
+/// default.
+pub(crate) fn parse_pax_vector_quant(
+    raw: &str,
+) -> Option<(&'static str, proximadb_block_format::VectorQuant)> {
+    use proximadb_block_format::VectorQuant;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rabitq" => Some(("rabitq", VectorQuant::RaBitQ)),
+        "sq8" => Some(("sq8", VectorQuant::Sq8)),
+        "rawf32" | "raw_f32" | "raw" | "f32" => Some(("rawf32", VectorQuant::RawF32)),
+        "auto" => Some(("auto", VectorQuant::Auto)),
+        _ => None,
+    }
+}
+
+/// Canonical lowercase wire label for a resolved
+/// [`proximadb_block_format::VectorQuant`].
+pub(crate) fn pax_vector_quant_label(quant: proximadb_block_format::VectorQuant) -> &'static str {
+    use proximadb_block_format::VectorQuant;
+    match quant {
+        VectorQuant::RaBitQ => "rabitq",
+        VectorQuant::Sq8 => "sq8",
+        VectorQuant::RawF32 => "rawf32",
+        VectorQuant::Auto => "auto",
+        VectorQuant::Fp16 => "fp16",
+    }
+}
+
 /// Resolve the PAX vector-quantization strategy. M1-3 (ADR-049): the global
 /// kill-switch `PROXIMADB_PAX_QUANT_DISABLE` and the per-collection
 /// `pax_vector_format:off` tag are no longer FORMAT escapes (flush always writes
@@ -1592,9 +1671,11 @@ fn collection_pax_format_tag(
 /// (catalog config) > env `PROXIMADB_PAX_VECTOR_QUANT` > default `RaBitQ` (Phase
 /// F: the cascade's stage-1 ranks RaBitQ-coded segments, so the default quant is
 /// RaBitQ, not `Auto`). An unrecognized per-collection value falls back to `Auto`
-/// (defensive against a typo'd config); only the deployment default (no config,
-/// no env) is RaBitQ. The kill-switch / opt-out are mirrored here (not just at
-/// the flush call site) so the precedence is unit-testable.
+/// (defensive against a legacy/hand-built proto config; REST v2 rejects
+/// unrecognized values fail-closed via [`parse_pax_vector_quant`]); only the
+/// deployment default (no config, no env) is RaBitQ. The kill-switch / opt-out
+/// are mirrored here (not just at the flush call site) so the precedence is
+/// unit-testable.
 pub(crate) fn resolve_pax_vector_quant(
     collection_config: Option<&crate::proto::proximadb_v1::Collection>,
 ) -> proximadb_block_format::VectorQuant {
@@ -1611,14 +1692,10 @@ pub(crate) fn resolve_pax_vector_quant(
         .as_ref()
         .and_then(|c| c.config.as_ref())
         .and_then(|cfg| cfg.pax_vector_quant.as_deref())
-        .map(|s| s.to_ascii_lowercase())
     {
-        Some(s) => match s.as_str() {
-            "rabitq" => VectorQuant::RaBitQ,
-            "sq8" => VectorQuant::Sq8,
-            "rawf32" | "raw_f32" | "raw" | "f32" => VectorQuant::RawF32,
-            _ => VectorQuant::Auto,
-        },
+        Some(s) => parse_pax_vector_quant(s)
+            .map(|(_, quant)| quant)
+            .unwrap_or(VectorQuant::Auto),
         None => match std::env::var(ENV)
             .unwrap_or_default()
             .to_ascii_lowercase()
@@ -1630,6 +1707,16 @@ pub(crate) fn resolve_pax_vector_quant(
             _ => VectorQuant::RaBitQ,
         },
     }
+}
+
+/// The distance metric a collection names, or `None` when it names none.
+pub(crate) fn collection_distance_metric(
+    collection_config: Option<&crate::proto::proximadb_v1::Collection>,
+) -> Option<proximadb_distance_kernel::engine::DistanceMetric> {
+    let named = collection_config?.config.as_ref()?.distance_metric?;
+    proximadb_distance_kernel::engine::DistanceMetric::try_from(named)
+        .ok()
+        .filter(|metric| *metric != proximadb_distance_kernel::engine::DistanceMetric::Unspecified)
 }
 
 /// Tag prefix encoding the per-collection f32-tier opt-in on
@@ -2798,15 +2885,15 @@ mod tests {
             engine.filesystem(),
             storage_url,
         );
-        assert_eq!(
+        let no_properties = std::collections::HashMap::new();
+        let due_threshold = async || {
             engine
-                .should_trigger_compaction(
-                    storage_url,
-                    &tags,
-                    Some(&std::collections::HashMap::new())
-                )
+                .should_trigger_compaction(storage_url, &tags, Some(&no_properties), None)
                 .await
-                .unwrap(),
+                .unwrap()
+        };
+        assert_eq!(
+            due_threshold().await,
             Some(1),
             "the training arm must win over the all-levels count arm"
         );
@@ -2823,14 +2910,7 @@ mod tests {
             storage_url,
         );
         assert_eq!(
-            engine
-                .should_trigger_compaction(
-                    storage_url,
-                    &tags,
-                    Some(&std::collections::HashMap::new())
-                )
-                .await
-                .unwrap(),
+            due_threshold().await,
             Some(L0_COMPACTION_THRESHOLD),
             "untrained L1+ files alone fall back to the count arm"
         );
@@ -2848,17 +2928,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(storage_url.to_string());
-        assert_eq!(
-            engine
-                .should_trigger_compaction(
-                    storage_url,
-                    &tags,
-                    Some(&std::collections::HashMap::new())
-                )
-                .await
-                .unwrap(),
-            Some(L0_COMPACTION_THRESHOLD)
-        );
+        assert_eq!(due_threshold().await, Some(L0_COMPACTION_THRESHOLD));
         unsafe {
             std::env::remove_var("PROXIMADB_PAX_WRITE_A0_TRAIN");
             std::env::remove_var("PROXIMADB_TRAINING_COMPACTION_MIN_MB");
@@ -3082,6 +3152,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_pax_vector_quant_accepts_canonical_aliases_and_rejects_unknown() {
+        use proximadb_block_format::VectorQuant;
+
+        for (raw, expected_label, expected_quant) in [
+            ("rabitq", "rabitq", VectorQuant::RaBitQ),
+            ("RaBitQ", "rabitq", VectorQuant::RaBitQ),
+            ("  rabitq  ", "rabitq", VectorQuant::RaBitQ),
+            ("sq8", "sq8", VectorQuant::Sq8),
+            ("SQ8", "sq8", VectorQuant::Sq8),
+            ("rawf32", "rawf32", VectorQuant::RawF32),
+            ("raw_f32", "rawf32", VectorQuant::RawF32),
+            ("raw", "rawf32", VectorQuant::RawF32),
+            ("f32", "rawf32", VectorQuant::RawF32),
+            ("RAW_F32", "rawf32", VectorQuant::RawF32),
+            ("auto", "auto", VectorQuant::Auto),
+            ("AUTO", "auto", VectorQuant::Auto),
+        ] {
+            let parsed = parse_pax_vector_quant(raw);
+            assert_eq!(
+                parsed,
+                Some((expected_label, expected_quant)),
+                "input '{raw}' should parse to ({expected_label}, {expected_quant:?})"
+            );
+            assert_eq!(pax_vector_quant_label(expected_quant), expected_label);
+        }
+
+        for invalid in ["", "   ", "fp16", "pq8", "rabitq2", "invalid"] {
+            assert_eq!(
+                parse_pax_vector_quant(invalid),
+                None,
+                "unrecognized value '{invalid}' must be rejected fail-closed"
+            );
+        }
+    }
+
     /// Tier-2 rerank quant default is SQ8 (the validated tier-2). Precedence:
     /// per-collection `pax_rerank_quant` tag > env `PROXIMADB_PAX_RERANK_QUANT` >
     /// default SQ8. Only the 3 valid values (sq8/fp16/f32) are accepted;
@@ -3153,6 +3259,21 @@ mod tests {
         assert!(rg_layout_enabled());
     }
 
+    /// An SST engine whose `s3://` is `store`.
+    async fn engine_over(
+        store: Arc<crate::storage::persistence::filesystem::test_object_store::TestObjectStore>,
+    ) -> SstEngine {
+        let mut fs = FilesystemFactory::create(Default::default()).await.unwrap();
+        fs.register_test_backend("s3", store);
+        SstEngine::new_with_config(
+            SstConfig::default(),
+            Arc::new(fs),
+            Arc::new(UnifiedDistanceCompute::default()),
+        )
+        .await
+        .unwrap()
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn ownerless_flush_skips_publication_before_listing() {
@@ -3161,15 +3282,7 @@ mod tests {
             RequestKind, TestObjectStore,
         };
         let store = TestObjectStore::new();
-        let mut fs = FilesystemFactory::create(Default::default()).await.unwrap();
-        fs.register_test_backend("s3", store.clone());
-        let engine = SstEngine::new_with_config(
-            SstConfig::default(),
-            Arc::new(fs),
-            Arc::new(UnifiedDistanceCompute::default()),
-        )
-        .await
-        .unwrap();
+        let engine = engine_over(store.clone()).await;
         let publish = || engine.refresh_directory_after_flush("s3://bucket/segments/test.pax");
         with_collection_scope(None, "bg:flush", publish()).await;
         assert!(store.requests().is_empty(), "no owner, no directory I/O");
@@ -3178,6 +3291,160 @@ mod tests {
             store.requests().iter().any(|r| r.kind == RequestKind::List
                 && r.owner == Some(("pax-flush".into(), String::new())))
         );
+    }
+
+    const HANDOVER_DIR: &str = "s3://handover/7/data";
+
+    fn handover_segment(number: usize) -> String {
+        format!("{HANDOVER_DIR}/L0_20261225T00000{number}_0000000{number}.pax")
+    }
+
+    /// An SST engine over an object store that holds segment 1, which this
+    /// server's flush has just published.
+    async fn handover_engine() -> (
+        Arc<crate::storage::persistence::filesystem::test_object_store::TestObjectStore>,
+        Arc<SstEngine>,
+    ) {
+        let store =
+            crate::storage::persistence::filesystem::test_object_store::TestObjectStore::new();
+        store.put_unrecorded(&handover_segment(1), vec![7; 64]);
+        let engine = engine_over(store.clone()).await;
+        (store, Arc::new(engine))
+    }
+
+    /// The directory publish of a flush that published segment 1.
+    async fn handover_refresh(
+        engine: &SstEngine,
+    ) -> Option<Vec<crate::storage::engines::sst::search::DiscoveredSstFile>> {
+        crate::observability::io_trace::with_collection_scope(
+            Some("handover"),
+            "bg:flush",
+            engine.refresh_directory_after_flush(&handover_segment(1)),
+        )
+        .await
+    }
+
+    fn handover_lists(
+        store: &crate::storage::persistence::filesystem::test_object_store::TestObjectStore,
+    ) -> usize {
+        use crate::storage::persistence::filesystem::test_object_store::RequestKind;
+        let requests = store.requests();
+        requests
+            .iter()
+            .filter(|r| r.kind == RequestKind::List)
+            .count()
+    }
+
+    /// A segment another flush of this server publishes after the LIST is not in
+    /// the listing handed over. That flush invalidated, so the listing is not
+    /// cached and the next query lists again.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_listing_that_raced_a_local_publish_is_not_cached() {
+        let (store, engine) = handover_engine().await;
+        let (peer, peer_engine) = (store.clone(), engine.clone());
+        store.after_next_list(move || async move {
+            peer.put_unrecorded(&handover_segment(2), vec![7; 64]);
+            crate::storage::engines::sst::search::invalidate_segment_listing_cache(
+                peer_engine.filesystem(),
+                HANDOVER_DIR,
+            );
+        });
+        let listed = handover_refresh(&engine).await.expect("listing");
+        assert_eq!(listed.len(), 1, "the premise: the LIST came first");
+        let live = engine.discover_sstable_files(HANDOVER_DIR).await.unwrap();
+        assert_eq!(live.len(), 2, "both acknowledged segments are served");
+    }
+
+    /// Another server's publish does not invalidate here. A query that already
+    /// served its segment cached a later LIST, which the flush's older listing
+    /// must not replace.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_older_flush_listing_does_not_hide_a_segment_already_served() {
+        let (store, engine) = handover_engine().await;
+        let (peer, reader) = (store.clone(), engine.clone());
+        store.after_next_list(move || async move {
+            peer.put_unrecorded(&handover_segment(2), vec![7; 64]);
+            let served = reader.discover_sstable_files(HANDOVER_DIR).await.unwrap();
+            assert_eq!(served.len(), 2, "the query sees the other server's segment");
+        });
+        let listed = handover_refresh(&engine).await.expect("listing");
+        assert_eq!(listed.len(), 1, "the premise: the flush listed first");
+        assert_eq!(handover_lists(&store), 2, "the flush and the query");
+        let live = engine.discover_sstable_files(HANDOVER_DIR).await.unwrap();
+        assert_eq!(live.len(), 2, "a served segment stays served");
+    }
+
+    /// A publish that loses the create-only race lists again and hands over that
+    /// second listing; one that loses every race hands over none.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_lost_publish_race_hands_over_the_winning_attempts_listing_or_none() {
+        use proximadb_storage_common::centroid_directory::object_name;
+        for (lost, expected) in [(1, Some(2)), (3, None)] {
+            crate::storage::engines::sst::search::clear_segment_listing_cache_for_tests();
+            let (store, engine) = handover_engine().await;
+            for generation in 1..=lost {
+                let winner = store.clone();
+                store.after_next_list(move || async move {
+                    winner.put_unrecorded(&handover_segment(2), vec![7; 64]);
+                    let directory = format!("{HANDOVER_DIR}/{}", object_name(generation));
+                    winner.put_unrecorded(&directory, b"unreadable".to_vec());
+                });
+            }
+            let listed = handover_refresh(&engine).await;
+            assert_eq!(listed.map(|files| files.len()), expected, "{lost} lost");
+            let live = engine.discover_sstable_files(HANDOVER_DIR).await.unwrap();
+            assert_eq!(live.len(), 2, "{lost} lost: both segments are served");
+        }
+    }
+
+    /// The compaction check counts the listing handed over, without a LIST.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_compaction_check_counts_the_listing_handed_over() {
+        // SAFETY: #[serial]; restored at the end. Off, only the count arm decides.
+        unsafe { std::env::set_var("PROXIMADB_PAX_WRITE_A0_TRAIN", "0") };
+        let tags = ["compaction:on".to_string(), "l0_threshold:2".to_string()];
+        for (segments, due) in [(1, None), (2, Some(2))] {
+            crate::storage::engines::sst::search::clear_segment_listing_cache_for_tests();
+            let (store, engine) = handover_engine().await;
+            store.put_unrecorded(&handover_segment(segments), vec![7; 64]);
+            let listed = handover_refresh(&engine).await;
+            // What the check would read if it listed for itself.
+            crate::storage::engines::sst::search::clear_segment_listing_cache_for_tests();
+            store.put_unrecorded(&handover_segment(8), vec![7; 64]);
+            store.put_unrecorded(&handover_segment(9), vec![7; 64]);
+            let decision = engine
+                .should_trigger_compaction(HANDOVER_DIR, &tags, Some(&Default::default()), listed)
+                .await
+                .unwrap();
+            assert_eq!(decision, due, "{segments} segments");
+            assert_eq!(handover_lists(&store), 1, "{segments} segments");
+        }
+        unsafe { std::env::remove_var("PROXIMADB_PAX_WRITE_A0_TRAIN") };
+    }
+
+    /// A retirement ledger that never answers does not hold up the directory
+    /// refresh. (An armed compaction check then lists for itself and reads the
+    /// same ledger, without a bound.)
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_hanging_ledger_read_does_not_hold_up_the_directory_refresh() {
+        const KNOB: &str = "PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH_TIMEOUT_MS";
+        let (store, engine) = handover_engine().await;
+        store.put_unrecorded(&format!("{HANDOVER_DIR}/retire-pending.json"), vec![]);
+        store.hang_reads_of("retire-pending.json");
+        // SAFETY: #[serial]; restored at the end.
+        unsafe { std::env::set_var(KNOB, "250") };
+        let refreshed = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            handover_refresh(&engine),
+        )
+        .await;
+        unsafe { std::env::remove_var(KNOB) };
+        assert!(refreshed.expect("the refresh ends").is_none());
     }
 
     /// TD-PAXMETA-1 (ADR-098 D2): `PROXIMADB_PAX_WRITE_DIRECTORY_AT_FLUSH`

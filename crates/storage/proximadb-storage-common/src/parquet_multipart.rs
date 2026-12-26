@@ -283,7 +283,10 @@ impl MultipartParquetWriter {
                 let sample = batch.slice(offset, remaining.min(target_rows));
                 self.open = Some(self.open_part(&sample)?);
             }
-            let part = self.open.as_mut().expect("opened above");
+            let part = self
+                .open
+                .as_mut()
+                .ok_or_else(|| write_err("open", "multipart part not open"))?;
             let take = remaining.min(target_rows - part.rows);
             part.writer
                 .write(&batch.slice(offset, take))

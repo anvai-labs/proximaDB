@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: Apache-2.0
+= ADR-103: Distribution substrate — worker pools on proven infrastructure and object-store stage exchange
+:date: 2026-12-17
+:status: Proposed for review
+:toc:
+
+[cols="1,3"]
+|===
+|Status|Proposed (2026-12-17). Reasoned from first principles; accepted, amended or withdrawn on the TD-DIST-1 receipts (D9). _Owner, 2026-12-24 (ADR-105 §3.2): the direction of D10 and D11 is confirmed. Ballista is not the plan: ProximaDB builds the stage planning and object-store exchange this ADR describes, and takes worker launch, liveness and membership from Kubernetes instead of building them. D10's conditional evaluation of Ballista stands as written. The rest of this ADR is still decided on the TD-DIST-1 receipts._
+|Proposes amending|On acceptance: link:../../rfcs/0003-open-table-analytics.adoc[RFC-0003] Recommendation ("Evaluate Ballista first for remote execution") and its Ballista submission-client decision row; link:ADR-054-native-execution-engine-progressive-cutover.adoc[ADR-054] §2.3 ("via the existing Ballista blueprint"), §7.3 and §7.4; link:ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052] non-goal "No distributed MPP/Ballista now"; link:ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D5 (resolves its deferral); the link:../DATAFUSION_BALLISTA_DISTRIBUTED_EXECUTION_2026_06_05.adoc[Ballista blueprint] Decision, P2 and P3
+|Keeps|ADR-054 §7.2: native operators are distributed only under their own ADR once single-node native operators have ledger evidence; ADR-084 D2 (coordination across nodes is commercial); ADR-097 D1 (one logical IR) and D3 (single Iceberg writer); ADR-102 D2 (Frame `write` targets only unmanaged destinations); the blueprint's P0 (`RoutedReadPlan`) and P1 (DataFusionLocal over planned splits) and its Repository Boundary (capacity is provisioned outside this repository)
+|Relates to|ADR-060 (commercial crates supply policy, values and compute), ADR-100 (request meter), ADR-101 (native plan evidence), ADR-056 (materialized exchanges as re-plan points), TD-OLAP-12 (morsel scheduler), pgdatalake https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[06h] and https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/01k-execution-decision.md[01k] at `bd61f878f1c` (host-minted ScanUnits; the host enforces complete disjoint coverage; hosts own scheduling, exchange and wide operators)
+|Tracked under|link:../../10-quality/td/TD-DIST-1-distribution-substrate-evidence.adoc[TD-DIST-1]
+|===
+
+== Context
+
+RFC-0003 says to "Evaluate Ballista first for remote execution after the
+local contracts pass" and places a thin Ballista submission client in OSS.
+The Ballista blueprint names Ballista "the preferred first distributed
+substrate". ADR-102 D5 deferred the choice to a later ADR and named a
+second candidate, a stage scheduler with Flight exchange. ADR-054 §7.2
+keeps native distributed execution for its own ADR "once single-node
+native operators have ledger evidence".
+
+This ADR changes which substrate is evaluated first. It covers
+DataFusion-planned fragments and Frame fragments. Native operators stay
+under ADR-054 §7.2. RFC-0003's distribution rules hold: exchange
+invariants, coordinator ownership of attempts and terminal outcome,
+fencing, no transparent replay, and its Scale and recovery gate. RFC-0003's
+coordinator is split in two here: the host admits the query, mints
+units and descriptors, certifies completeness and owns the terminal
+outcome and refusal; the commercial coordinator owns placement, attempts
+and retry (D11).
+
+Distributed execution needs these capabilities. "Specified" means a
+Proposed contract; "built" means code on `develop`.
+
+[cols="3,2,3,2",options="header"]
+|===
+| Need | Kubernetes | ProximaDB and Lake I/O contracts | Ballista (unverified at the DataFusion pin)
+| Placement, restarts, isolation, discovery, autoscaling | Yes | — | Runs on a cluster manager
+| Membership and failure detection | Yes (pod status, leases) | — | Its own executor registry
+| Stage planning: cut a plan at exchanges, choose partition counts, split aggregates | — | Not built; DataFusion supplies repartition and partial/final aggregates in one process | Yes
+| Fragment serialization | — | Not built; needs datafusion-proto plus extension codecs either way (RFC-0003 requires the codecs) | Yes, with codecs for ProximaDB plans
+| Job, stage and task scheduling | Pods, not tasks | Not built | Yes
+| Work units with epochs and stale-attempt fencing | — | Specified (06h F2, Proposed) | Its own task attempts
+| Tag check and live-grant recheck at each executor | — | Specified (06h F2, Proposed) | Opaque to it
+| Complete, disjoint coverage before exposure | — | Specified (01k, host-owned) | Its own task completion
+| Memory accounting | cgroup limit | Specified (06h F5, TD-LAKEIO-4 Open) | DataFusion memory pool per executor
+| Cache-aware placement | — | Not built (D6) | To verify
+| Exchange between stages | Object storage, network | Not built (D4) | Yes
+| Metering and evidence | — | ADR-100 partially built (shadow meter); ADR-101 and 06h F10 specified | —
+|===
+
+Ballista contributes stage planning, fragment serialization, scheduling
+and exchange. Without it, ProximaDB builds all four. With it, ProximaDB
+still builds the codecs and must carry ScanUnits, coverage checks,
+Admission and the ADR-100 owner through a scheduler it does not control.
+Whether a Ballista release matches ProximaDB's DataFusion git revision is
+unverified. The deciding argument is control of governance, not effort:
+the governance contracts above must hold inside the scheduler.
+
+== Decision
+
+. *D1 — Scale order.* Scale up on one node first, then fan out narrow
+work, then add stage exchange. TD-DIST-1 fixes the target workloads and
+thresholds before its first run, and each step starts only when the
+previous one misses them.
+. *D2 — Narrow fan-out without exchange.* Scan, filter, project, map and
+partial aggregation whose state merges run on host-minted ScanUnits
+(06h F2), one fragment per unit: a DataFusion physical fragment, or a
+Frame fragment entering as an `ExecutionPlan` adapter (ADR-102 D2).
+DISTINCT, percentiles and other non-mergeable aggregates need D4. A
+subtree containing a native-operator adapter is never shipped: the codec
+refuses it and the subtree stays on the host (ADR-054 §7.2).
+Partial states carry a merge-compatible type and version (RFC-0003).
+Results return to the host as Arrow streams; the host merges them.
+. *D3 — The host certifies completeness.* The host binds every returned
+stream or partial state to the units it minted, accepts each expected
+ordinal once, detects missing, foreign and overlapping units even when
+counts match, and refuses before exposure (01k). It also checks what 01k
+requires of every reply: producer authentication, integrity of the whole
+reply including its binding, length limits before allocation, version and
+successful end of stream. For a D4 plan the host verifies each stage's
+commit markers against the producer descriptors it minted (one committed
+attempt per descriptor, the planned hash version and partition count)
+before minting the next stage's descriptors, and accepts each
+final-stage partition once. The coordinator may use the same expected
+sets for retry; it never certifies the result.
+. *D4 — Stage exchange through object storage.* A wide stage writes one
+Arrow IPC object per producer attempt, with a per-bucket offset index,
+then its own commit marker, written by the producer with a conditional
+create keyed by query, stage and producer, so one attempt commits per
+producer and a restarted coordinator recovers the choice instead of
+re-deciding it. The marker lists the objects, sizes, hash function and
+version, key coercion, NULL semantics and partition count (RFC-0003).
+Consumers read committed attempts from the markers, without LIST, and
+refuse a marker whose hash version, coercion or partition count differs
+from the plan. Key prefixes are spread to
+avoid hot partitions. Durable exchange is what RFC-0003 permits for
+restartable batch work; interactive work uses it too, and fails promptly
+on loss, until TD-DIST-1 shows a direct stream (Arrow Flight) meets a
+latency target that durable exchange misses. A materialized exchange can
+serve as a re-plan point (ADR-056). Prior art: Spice AI built an
+object-store shuffle in its Ballista fork (ADR-052).
+. *D5 — Exchange governance.* Exchange objects are copies of governed rows
+outside the Reader path, so:
+** the host mints an exchange descriptor per stage partition (query,
+stage, partition, attempt epoch, tag and grant-generation reference);
+writers and readers present it, and ProximaDB verifies it itself, outside
+the 06h Authority port, until pgdatalake adopts a shared descriptor;
+** each query writes under its own location, with credentials scoped to
+that location and lifetime, encrypted at rest;
+** every exchange read, and the host before exposure, recheck the grant
+generation; a changed generation is terminal (RFC-0003: reauthorize
+before any resumed read);
+** exchange data is deleted at query end under the query owner's scope,
+and a restarted host deletes orphaned query locations by their recorded
+exact paths. An object-store lifecycle rule is the last backstop; its
+granularity (whole days on S3) bounds how long copies can persist.
+. *D6 — Locality.* A warm pool of long-lived executors, one process per
+node, each sharing that node's caches. Units are assigned by rendezvous
+hashing over data-file ranges keyed by a stable node identity, not a pod
+name. A joining node takes about 1/(n+1) of the units; a leaving node's
+units move to the others. Placement is weighted by unit size, since
+file-size skew defeats an unweighted hash (01k).
+. *D7 — Writes and effects.* Frame `write` and the F9 sink run on
+executors only for destinations ProximaDB does not manage (ADR-102 D2);
+receipts return to the host, which performs the conditional commit
+(06h F9). Partition actions are never retried automatically (06h F8).
+. *D8 — Metering.* The dispatch carries the ADR-100 owner, and the
+executor runs under it (`instrument_with_stable_tenant`), so remote
+requests are attributed, not `_operator`. Executors report counts per
+completed unit, since in-memory counters do not survive a crash; a
+receipt marks a lost executor's in-flight counts as unmeasured. Exchange
+requests and deletions are attributed to the query owner.
+. *D9 — Evidence before acceptance.* TD-DIST-1 runs RFC-0003's Scale and
+recovery gate on one and several workers: a scan, a skewed join and a
+restartable backfill, with lost workers, coordinator restart, stale
+policy, full spill disk, network delay and slow consumers. It reports
+speedup, efficiency, recovery delay and shuffle cost at fixed data size
+and at fixed bytes per worker.
+. *D10 — Ballista deferred.* Ballista, or another distributed framework,
+is evaluated only when TD-DIST-1 shows both: a target workload needs
+exchange beyond one node's memory, and object-store exchange misses a
+latency target a direct stream would meet. The evaluation passes only if
+the framework carries host-minted ScanUnits, the D3 completeness checks,
+Admission and epoch fencing without redefining them.
+. *D11 — OSS and commercial.* Under ADR-084 D2, coordination across nodes
+is commercial: membership, placement, the committed-attempt choice,
+retry, and the worker pool on Kubernetes (launch, liveness, stop, warm
+pool), which sits next to its only caller. OSS mechanism: ScanUnit and
+exchange-descriptor minting, the D3 completeness check, the stage
+planner, the fragment codecs, the exchange writer and reader operators,
+the commit-marker format, the single-executor entry point that runs a
+fragment over given units, and a substrate-neutral submission interface
+(submit, status, cancel; a retry looks up the same submission ID). This
+replaces RFC-0003's Ballista submission client. Local and mock-remote
+contract tests run without a cluster. The host checks that each executor
+runs its exact build (a binary digest mismatch refuses dispatch), issues
+the scoped exchange credentials, deletes exchange data and holds the
+snapshot and lease retention for long reads.
+
+== Consequences
+
+On acceptance:
+
+* RFC-0003 evaluates object-store exchange first; its OSS submission
+client becomes the D11 interface. ADR-054 §2.3, §7.3 and §7.4 and the
+ADR-052 non-goal stop naming Ballista, and "No distributed MPP now" lifts
+for DataFusion-planned and Frame fragments only. ADR-102 D5 resolves to
+D2–D11.
+* The blueprint keeps P0 and P1. Its P2 becomes D2–D5 and the D11 submission
+interface, and its P3 applies to them. `ComputeBackend::DataFusionDistributed` remains the route
+vocabulary for distributed execution.
+* pgdatalake 06h updates its Distribution substrate register row.
+
+Accepting this ADR changes no default route, setting, supported surface
+or dependency.
+
+== Alternatives rejected
+
+* *Adopt Ballista now.* It brings planning, scheduling and exchange, but
+the governance contracts would have to hold inside a scheduler ProximaDB
+does not control. Deferred behind D10.
+* *A stage scheduler over `proximadb-execution-contracts` with Flight
+exchange* (ADR-102 D5's second candidate). Those contracts stay
+native-internal (ADR-102 D6) and native distribution stays under ADR-054
+§7.2; the stage planner here cuts DataFusion physical plans. Flight is
+the measured optimization of D4.
+* *Harden the OSS `cluster` feature for executor membership.* Frozen
+under ADR-084 D2; Kubernetes already supplies membership.
+* *Direct executor-to-executor streams first.* A reader then depends on
+its writer staying alive, and RFC-0003 already allows durable exchange
+for restartable work.
+* *Separate EC2 and ECS implementations now.* Kubernetes runs on AWS,
+Azure and GCP (EKS, AKS, GKE). Another substrate needs its own customer requirement
+and a worker-pool implementation behind the same submission interface.
+
+== Work items
+
+[cols="1,3,2",options="header"]
+|===
+| TD | Scope | Depends on
+| link:../../10-quality/td/TD-DIST-1-distribution-substrate-evidence.adoc[TD-DIST-1] | The D11 OSS mechanism with contract tests, then the D9 measurements that accept, amend or withdraw this ADR | ADR-102 D4 (ScanUnits); blueprint P1 (DataFusionLocal over planned splits); TD-LAKEIO-3 (host coverage rejection, Meter and ObjectIo ports); TD-LAKEIO-5 (Frame adapter, for Frame fragments); a coordinator outside this repository for the measurements
+|===

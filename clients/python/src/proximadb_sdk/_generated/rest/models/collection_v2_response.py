@@ -51,6 +51,14 @@ class CollectionV2Response:
             Stable string matching the proto `EmbeddingPrecision::as_str_name()`
             (e.g. "EMBEDDING_PRECISION_FP16"). `None` when the collection didn't
             set a non-default (Unspecified/Fp32) precision.
+        pax_vector_quant (None | str | Unset): Resolved PAX vector base quantization strategy for this collection
+            (TD-RESTQUANT-1): `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+
+            Resolved via the same precedence as SST PAX flushes
+            (`resolve_pax_vector_quant`: kill-switch / `pax_vector_format:off` >
+            per-collection `pax_vector_quant` > `PROXIMADB_PAX_VECTOR_QUANT` >
+            default `"rabitq"`). Optional in the schema for wire compatibility with
+            older servers; always populated by this server.
         default_access_tier (None | str | Unset): Desired access tier for future segment writes (TD-TIER-1 SC5):
             "hot" | "cool" | "cold"; omitted when unset (the account default).
             Desired, not observed: an account lifecycle rule may move objects.
@@ -75,6 +83,7 @@ class CollectionV2Response:
     index_specs: list[IndexSpecOutput]
     created_at: str
     canonical_embedding_precision: None | str | Unset = UNSET
+    pax_vector_quant: None | str | Unset = UNSET
     default_access_tier: None | str | Unset = UNSET
     pool_id: None | str | Unset = UNSET
     schema: None | SchemaDefinition | Unset = UNSET
@@ -127,6 +136,12 @@ class CollectionV2Response:
             canonical_embedding_precision = UNSET
         else:
             canonical_embedding_precision = self.canonical_embedding_precision
+
+        pax_vector_quant: None | str | Unset
+        if isinstance(self.pax_vector_quant, Unset):
+            pax_vector_quant = UNSET
+        else:
+            pax_vector_quant = self.pax_vector_quant
 
         default_access_tier: None | str | Unset
         if isinstance(self.default_access_tier, Unset):
@@ -183,6 +198,8 @@ class CollectionV2Response:
         )
         if canonical_embedding_precision is not UNSET:
             field_dict["canonical_embedding_precision"] = canonical_embedding_precision
+        if pax_vector_quant is not UNSET:
+            field_dict["pax_vector_quant"] = pax_vector_quant
         if default_access_tier is not UNSET:
             field_dict["default_access_tier"] = default_access_tier
         if pool_id is not UNSET:
@@ -252,6 +269,15 @@ class CollectionV2Response:
         canonical_embedding_precision = _parse_canonical_embedding_precision(
             d.pop("canonical_embedding_precision", UNSET)
         )
+
+        def _parse_pax_vector_quant(data: object) -> None | str | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(None | str | Unset, data)
+
+        pax_vector_quant = _parse_pax_vector_quant(d.pop("pax_vector_quant", UNSET))
 
         def _parse_default_access_tier(data: object) -> None | str | Unset:
             if data is None:
@@ -333,6 +359,7 @@ class CollectionV2Response:
             index_specs=index_specs,
             created_at=created_at,
             canonical_embedding_precision=canonical_embedding_precision,
+            pax_vector_quant=pax_vector_quant,
             default_access_tier=default_access_tier,
             pool_id=pool_id,
             schema=schema,

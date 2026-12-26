@@ -38,16 +38,29 @@ pub enum RelationalConstraintKind {
     /// A statement names a column the table does not have — SQLSTATE `42703`
     /// (undefined_column), TD-DML-3.
     UndefinedColumn,
-    /// One `SET` list assigns the same column twice — SQLSTATE `42701`
-    /// (duplicate_column), TD-DML-3.
-    DuplicateColumn,
+    /// A column is qualified with a name the statement's table does not have —
+    /// SQLSTATE `42P01` (undefined_table).
+    MissingFromClauseEntry,
+    /// An unqualified column reference names a column of two rows — an
+    /// `ON CONFLICT DO UPDATE` expression's target and proposed rows — SQLSTATE
+    /// `42702` (ambiguous_column).
+    AmbiguousColumn,
     /// A valid statement shape this engine does not support (e.g. assigning a
     /// PRIMARY KEY column in `ON CONFLICT DO UPDATE`) — SQLSTATE `0A000`
     /// (feature_not_supported), TD-DML-3.
     FeatureNotSupported,
+    /// A `LIKE` pattern ends with its escape character — SQLSTATE `22025`
+    /// (invalid_escape_sequence).
+    InvalidEscapeSequence,
     /// Text that does not parse as the target column's type — SQLSTATE
     /// `22P02` (invalid_text_representation), TD-DML-3.
     InvalidTextRepresentation,
+    /// Text that is no date or time — SQLSTATE `22007`
+    /// (invalid_datetime_format).
+    InvalidDatetimeFormat,
+    /// A date or time with a field out of its range (`2026-13-01`) —
+    /// SQLSTATE `22008` (datetime_field_overflow).
+    DatetimeFieldOverflow,
     /// Division by zero while evaluating a write expression — SQLSTATE
     /// `22012` (division_by_zero), TD-DML-3.
     DivisionByZero,
@@ -60,6 +73,12 @@ pub enum RelationalConstraintKind {
     /// No operator matches the operand types — SQLSTATE `42883`
     /// (undefined_function), TD-DML-3.
     UndefinedFunction,
+    /// An operator whose operands are all unknown chooses no candidate —
+    /// SQLSTATE `42725` (ambiguous_function): `'2' - '1'`.
+    AmbiguousFunction,
+    /// A form the grammar does not have, which the parser took — SQLSTATE
+    /// `42601` (syntax_error): `INT 5`.
+    SyntaxError,
     /// No cast exists between the two types — SQLSTATE `42846`
     /// (cannot_coerce), TD-DML-3.
     CannotCoerce,
@@ -79,13 +98,19 @@ impl RelationalConstraintKind {
             Self::NoMatchingConflictTarget => "42P10",
             Self::UndefinedConstraint => "42704",
             Self::UndefinedColumn => "42703",
-            Self::DuplicateColumn => "42701",
+            Self::MissingFromClauseEntry => "42P01",
+            Self::AmbiguousColumn => "42702",
             Self::FeatureNotSupported => "0A000",
+            Self::InvalidEscapeSequence => "22025",
             Self::InvalidTextRepresentation => "22P02",
+            Self::InvalidDatetimeFormat => "22007",
+            Self::DatetimeFieldOverflow => "22008",
             Self::DivisionByZero => "22012",
             Self::NumericValueOutOfRange => "22003",
             Self::DatatypeMismatch => "42804",
             Self::UndefinedFunction => "42883",
+            Self::AmbiguousFunction => "42725",
+            Self::SyntaxError => "42601",
             Self::CannotCoerce => "42846",
             Self::InsufficientPrivilege => "42501",
         }

@@ -2,6 +2,93 @@ use super::*;
 #[cfg(feature = "abac-policy")]
 use proximadb_abac::{ReadContext, SystemReadReason};
 
+// Setup helpers shared by the tests below. They hold what most tests used to
+// re-create inline: the catalog with its `default` namespace, and the usual
+// `DmlService` shapes (over the WAL-backed store, or over a store the test
+// built itself).
+
+/// A catalog manager over a native catalog at `root`, with the `default`
+/// namespace already created.
+async fn catalog_with_default_namespace(
+    root: &std::path::Path,
+) -> (Arc<CatalogManager>, DdlService) {
+    let manager = Arc::new(CatalogManager::new());
+    manager
+        .create_native_catalog("native", root.to_string_lossy().as_ref())
+        .await
+        .expect("native catalog");
+    let ddl = DdlService::new(manager.clone());
+    ddl.execute(DdlStatement::CreateNamespace {
+        namespace: vec!["default".to_string()],
+        if_not_exists: true,
+        properties: HashMap::new(),
+    })
+    .await
+    .expect("create namespace");
+    (manager, ddl)
+}
+
+/// A DELETE reads every listed table for its foreign keys. One that another
+/// connection drops meanwhile references nothing; it is no error of the DELETE.
+#[tokio::test]
+async fn a_table_dropped_since_it_was_listed_is_no_error() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
+    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+    let create = parser
+        .parse_ddl("CREATE TABLE passing (id INT PRIMARY KEY);")
+        .expect("parse")
+        .expect("ddl");
+    ddl.execute(create).await.expect("create table");
+    let catalog = manager.default_catalog().await.expect("catalog");
+    let listed = catalog
+        .list_all_tables_in_scope(None)
+        .await
+        .expect("list tables");
+    let id = listed
+        .iter()
+        .find(|id| id.name == "passing")
+        .expect("listed");
+    let found = super::listed_table(catalog.as_ref(), id).await;
+    assert!(found.expect("read").is_some());
+    catalog.drop_table(id, false).await.expect("drop table");
+    let gone = super::listed_table(catalog.as_ref(), id).await;
+    assert!(gone.expect("a dropped table is no error").is_none());
+}
+
+/// A DML service over `record_store`, writing tables through the planned-only
+/// executor (nothing is materialized).
+fn dml_over(
+    manager: &Arc<CatalogManager>,
+    record_store: Arc<dyn crate::services::record_store::TableRecordStore>,
+) -> DmlService {
+    use crate::query::table_write_executor::PlannedOnlyTableWriteExecutor;
+
+    DmlService::with_record_store_and_table_write_executor(
+        manager.clone(),
+        record_store,
+        Arc::new(PlannedOnlyTableWriteExecutor::new()),
+    )
+}
+
+/// A DML service over the direct WAL-backed record store at `wal_path`.
+async fn wal_dml(manager: &Arc<CatalogManager>, wal_path: &std::path::Path) -> DmlService {
+    use crate::services::record_store::DirectWalTableRecordStore;
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
+
+    dml_over(
+        manager,
+        Arc::new(DirectWalTableRecordStore::new(
+            Arc::new(MemtableRecordStorage::new()),
+            Arc::new(
+                FramedTableWalAppender::open(wal_path)
+                    .await
+                    .expect("open WAL"),
+            ),
+        )),
+    )
+}
+
 /// TD-OLAP-6: explicit `cluster_key` property wins; else the first
 /// DATE/TIMESTAMP column. (The NULLs-last order is the sort's:
 /// `materialize_stream::tests::the_sort_spills_past_its_budget_and_orders_nulls_last`.)
@@ -402,6 +489,49 @@ fn test_resolve_select_projection_uses_catalog_columns() {
         vec!["record_id", "payload"]
     );
     assert!(DmlService::resolve_select_projection(&schema, &["missing".to_string()]).is_err());
+
+    let mut columns = schema.columns.clone();
+    let mut case_variant = projected[1].clone();
+    case_variant.name = "Payload".to_string();
+    columns.insert(0, case_variant);
+    let source_name = |name, allow_folded| {
+        DmlService::select_column_index(&columns, name, allow_folded)
+            .map(|index| columns[index].name.as_str())
+    };
+    assert_eq!(source_name("payload", true), Some("payload"));
+    assert_eq!(source_name("Payload", false), Some("Payload"));
+    assert_eq!(source_name("PAYLOAD", true), None);
+    assert_eq!(source_name("RECORD_ID", true), Some("record_id"));
+    assert_eq!(source_name("RECORD_ID", false), None);
+}
+
+#[test]
+fn select_predicates_use_the_same_catalog_names_as_projection() -> Result<()> {
+    let schema = CatalogTableSchema::new("scores")
+        .with_column(CatalogColumn::new(1, "Score", ProximaType::Int32))
+        .with_column(CatalogColumn::new(2, "score", ProximaType::Int32))
+        .with_column(CatalogColumn::new(3, "Weight", ProximaType::Int32));
+    let predicate = |name: &str| RelationalSelectPredicateInput {
+        column_name: name.to_string(),
+        condition: RelationalSelectPredicateCondition::Comparison {
+            operator: RelationalSelectPredicateOperator::Equal,
+            literal: SqlValueLiteral::String("7".to_string()),
+        },
+    };
+
+    for (input, expected) in [
+        ("t.score", "score"),
+        ("Score", "Score"),
+        ("weight", "Weight"),
+    ] {
+        let resolved = DmlService::resolve_select_predicates(&schema, &[predicate(input)])?;
+        let [predicate] = resolved.as_slice() else {
+            panic!("expected one predicate");
+        };
+        assert_eq!(predicate.column.name, expected);
+    }
+    assert!(DmlService::resolve_select_predicates(&schema, &[predicate("SCORE")]).is_err());
+    Ok(())
 }
 
 #[test]
@@ -466,7 +596,7 @@ fn test_select_route_metadata_carries_catalog_read_route() {
         column: schema.columns[0].clone(),
         condition: RelationalSelectPredicateCondition::Comparison {
             operator: RelationalSelectPredicateOperator::Equal,
-            literal: "7".to_string(),
+            literal: ProximaValue::Int64(7),
         },
     }];
 
@@ -673,6 +803,8 @@ fn test_update_reconstructs_catalog_validated_row_shape() {
         version: Some(7),
         timestamp: None,
         source: None,
+        created_at_ns: 0,
+        updated_at_ns: 0,
     };
     let schema = update_test_schema();
     let mut row_values = DmlService::row_values_from_existing(&existing, &schema)
@@ -708,20 +840,7 @@ fn test_update_reconstructs_catalog_validated_row_shape() {
 #[tokio::test]
 async fn test_explain_table_write_returns_route_explanation() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let statement = parser
@@ -863,20 +982,7 @@ async fn test_explain_table_write_returns_route_explanation() {
 #[tokio::test]
 async fn object_store_bridge_insert_select_executes_through_datafusion_route() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for ddl_sql in [
@@ -974,29 +1080,14 @@ async fn object_store_bridge_insert_select_executes_through_datafusion_route() {
 #[tokio::test]
 async fn explain_insert_values_returns_native_oltp_route() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE orders (id TEXT NOT NULL, amount FLOAT);")
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
     let dml = DmlService::with_record_store_and_table_write_executor(
         manager.clone(),
@@ -1032,29 +1123,14 @@ async fn explain_insert_values_returns_native_oltp_route() {
 #[tokio::test]
 async fn explain_update_and_delete_return_routes() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE accounts (id TEXT NOT NULL, balance FLOAT);")
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
     let dml = DmlService::with_record_store_and_table_write_executor(
         manager.clone(),
@@ -1092,19 +1168,7 @@ async fn explain_update_and_delete_return_routes() {
 #[tokio::test]
 async fn explain_values_insert_to_olap_table_stays_native() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -1119,10 +1183,7 @@ async fn explain_values_insert_to_olap_table_stays_native() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create olap table");
+    ddl.execute(ddl_stmt).await.expect("create olap table");
 
     let dml = DmlService::with_record_store_and_table_write_executor(
         manager.clone(),
@@ -1177,26 +1238,11 @@ async fn explain_values_insert_to_olap_table_stays_native() {
 /// then replays the WAL into a fresh memtable to verify durability.
 #[tokio::test]
 async fn direct_record_storage_insert_select_and_wal_replay() {
-    use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("dml-smoke.wal");
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let create_sql =
@@ -1218,11 +1264,7 @@ async fn direct_record_storage_insert_select_and_wal_replay() {
         record_storage.clone(),
         wal_appender.clone(),
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     // INSERT via SQL VALUES DML.
     let insert_sql = "INSERT INTO users (id, email, age) VALUES ('u1', 'alice@example.com', 30);";
@@ -1284,24 +1326,10 @@ async fn direct_record_storage_insert_select_and_wal_replay() {
 /// canonical WAL; `changes_since` filters by table + lsn and reports correct op tags.
 #[tokio::test]
 async fn cdc_change_feed_reports_ops_since_lsn() {
-    use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("cdc.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     // The default tenant and acme each own a table named `acct`; only globex
@@ -1331,11 +1359,7 @@ async fn cdc_change_feed_reports_ops_since_lsn() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     let run = |sql: &str, tenant: &str| {
         let parser = &parser;
@@ -1422,33 +1446,34 @@ async fn cdc_change_feed_reports_ops_since_lsn() {
     );
 }
 
-#[tokio::test]
-async fn insert_rejects_duplicate_primary_key() {
-    // TD-110 Slice B: a second INSERT with the same primary key (and a duplicate within one
-    // INSERT) is rejected; a distinct key still succeeds.
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE users (id TEXT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (id));")
+async fn native_catalog_with_table(
+    path: &std::path::Path,
+    parser: &crate::query::sql_frontend::SqlFrontendParser,
+    create_table: &str,
+) -> Arc<CatalogManager> {
+    let (manager, ddl) = catalog_with_default_namespace(path).await;
+    let statement = parser
+        .parse_ddl(create_table)
         .expect("parse create")
         .expect("ddl");
-    ddl.execute(ddl_stmt).await.expect("create table");
+    ddl.execute(statement).await.expect("create table");
+    manager
+}
+
+#[tokio::test]
+async fn insert_rejects_duplicate_primary_key() {
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
+    // TD-110 Slice B: a second INSERT with the same primary key (and a duplicate within one
+    // INSERT) is rejected; a distinct key still succeeds.
+
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+    let manager = native_catalog_with_table(
+        temp_dir.path(),
+        &parser,
+        "CREATE TABLE users (id TEXT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (id));",
+    )
+    .await;
 
     let wal_appender = Arc::new(
         FramedTableWalAppender::open(temp_dir.path().join("pk.wal"))
@@ -1459,11 +1484,7 @@ async fn insert_rejects_duplicate_primary_key() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     let insert = |sql: &'static str| {
         let p = &parser;
@@ -1522,19 +1543,7 @@ async fn insert_rejects_duplicate_primary_key_via_fenced_store() {
     use proximadb_cks_local::{LocalWalKeyStore, SyncPolicy};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE users (id TEXT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (id));")
@@ -1595,26 +1604,13 @@ async fn insert_rejects_duplicate_primary_key_via_fenced_store() {
 
 #[tokio::test]
 async fn insert_rejects_duplicate_unique_constraint() {
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     // TD-110: a non-PK UNIQUE column rejects a duplicate value against a
     // committed row AND within one INSERT; NULL tuples are exempt (multiple
     // NULLs allowed); distinct values still insert.
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
             .parse_ddl(
@@ -1633,11 +1629,7 @@ async fn insert_rejects_duplicate_unique_constraint() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     let insert = |sql: &'static str| parser.parse_dml(sql).expect("parse dml").expect("dml");
 
@@ -1712,28 +1704,15 @@ async fn insert_rejects_duplicate_unique_constraint() {
 
 #[tokio::test]
 async fn unique_index_frees_value_on_delete_and_update() {
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     // TD-110 Slice C: the store-layer UNIQUE index must release a value when
     // its owning row is DELETEd or UPDATEd off it, and re-claim it on the new
     // value — otherwise a duplicate would be wrongly rejected (stale index) or
     // wrongly accepted (missed update). Exercises the index maintenance path
     // (DirectWalTableRecordStore::check_unique_conflict override).
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
             .parse_ddl(
@@ -1752,11 +1731,7 @@ async fn unique_index_frees_value_on_delete_and_update() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
     let run = |sql: &'static str| parser.parse_dml(sql).expect("parse dml").expect("dml");
 
     // DELETE frees the value: insert d1=x@x.com, delete it, then d2=x@x.com inserts.
@@ -1807,26 +1782,13 @@ async fn unique_index_frees_value_on_delete_and_update() {
 
 #[tokio::test]
 async fn update_rejects_duplicate_unique_value() {
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     // TD-110: UPDATE that sets a UNIQUE column to a value owned by ANOTHER row
     // is rejected; setting it to the row's OWN current value (or a free value)
     // is allowed (the updated row is excluded from its own conflict check).
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
             .parse_ddl(
@@ -1845,11 +1807,7 @@ async fn update_rejects_duplicate_unique_value() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
     let run = |sql: &'static str| parser.parse_dml(sql).expect("parse dml").expect("dml");
 
     dml.execute(run(
@@ -1898,19 +1856,7 @@ async fn insert_enforces_foreign_key_via_fenced_store() {
     use proximadb_cks_local::{LocalWalKeyStore, SyncPolicy};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for create in [
         "CREATE TABLE customers (id TEXT NOT NULL, name TEXT, PRIMARY KEY (id));",
@@ -1982,19 +1928,7 @@ async fn delete_tombstones_pk_in_fenced_store_allowing_reinsert() {
     use proximadb_cks_local::{LocalWalKeyStore, SyncPolicy};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE users (id TEXT NOT NULL, email TEXT NOT NULL, PRIMARY KEY (id));")
@@ -2050,26 +1984,13 @@ async fn delete_tombstones_pk_in_fenced_store_allowing_reinsert() {
 
 #[tokio::test]
 async fn insert_enforces_foreign_key_reference() {
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     // TD-110: a FOREIGN KEY referencing the parent PK is enforced on INSERT —
     // present parent ok, missing parent rejected, NULL FK exempt; an UPDATE
     // re-checks. Parent + child live in the same store (same-partition).
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for create in [
         "CREATE TABLE customers (id TEXT NOT NULL, name TEXT, PRIMARY KEY (id));",
@@ -2091,11 +2012,7 @@ async fn insert_enforces_foreign_key_reference() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
     let run = |sql: &'static str| parser.parse_dml(sql).expect("parse dml").expect("dml");
 
     // Parent row, then a child referencing it — allowed.
@@ -2152,20 +2069,7 @@ async fn direct_record_storage_update_and_delete_conformance() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("dml-ud.wal");
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let create_sql = "CREATE TABLE items (id TEXT NOT NULL, label TEXT, PRIMARY KEY (id));";
@@ -2185,11 +2089,7 @@ async fn direct_record_storage_update_and_delete_conformance() {
         record_storage.clone(),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     // INSERT two rows.
     for (id, label) in [("i1", "alpha"), ("i2", "beta")] {
@@ -2224,7 +2124,7 @@ async fn direct_record_storage_update_and_delete_conformance() {
                 column_name: "id".to_string(),
                 condition: RelationalSelectPredicateCondition::Comparison {
                     operator: RelationalSelectPredicateOperator::Equal,
-                    literal: "i1".to_string(),
+                    literal: SqlValueLiteral::String("i1".to_string()),
                 },
             }],
             None,
@@ -2264,95 +2164,78 @@ async fn direct_record_storage_update_and_delete_conformance() {
     assert_eq!(after_delete.rows.len(), 1, "only i1 must remain");
 }
 
+/// A service over a table `inv (id, status, qty)` that holds the first `rows`
+/// of four rows. The directory lives as long as the caller keeps it.
+async fn inventory(
+    rows: usize,
+) -> (
+    DmlService,
+    crate::query::sql_frontend::SqlFrontendParser,
+    Arc<CatalogManager>,
+    tempfile::TempDir,
+) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (manager, dml) = dml_over_wal_table(
+        directory.path(),
+        "CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));",
+        "inventory.wal",
+    )
+    .await;
+    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+    let all = [
+        ("i1", "active", 5),
+        ("i2", "active", 15),
+        ("i3", "idle", 25),
+        ("i4", "idle", 35),
+    ];
+    for (id, status, qty) in &all[..rows] {
+        let insert =
+            format!("INSERT INTO inv (id, status, qty) VALUES ('{id}', '{status}', {qty});");
+        exec(&dml, &parser, &insert).await;
+    }
+    (dml, parser, manager, directory)
+}
+
+/// Parse and execute one DML statement.
+async fn exec(
+    dml: &DmlService,
+    parser: &crate::query::sql_frontend::SqlFrontendParser,
+    sql: &str,
+) -> DmlResult {
+    let stmt = parser.parse_dml(sql).expect("parse").expect("dml stmt");
+    dml.execute(stmt).await.expect("execute")
+}
+
+/// The `status` of the row `id` of `table`; `None` where there is no such row.
+async fn status_of(dml: &DmlService, table: &str, id: &str) -> Option<String> {
+    let selected = dml
+        .select_table_records_with_projection(
+            table,
+            &["id".to_string(), "status".to_string()],
+            None,
+            &[RelationalSelectPredicateInput {
+                column_name: "id".to_string(),
+                condition: RelationalSelectPredicateCondition::Comparison {
+                    operator: RelationalSelectPredicateOperator::Equal,
+                    literal: SqlValueLiteral::String(id.to_string()),
+                },
+            }],
+            None,
+        )
+        .await
+        .expect("select");
+    selected.rows.first().map(|row| match &row[1] {
+        ProximaValue::String(status) => status.clone(),
+        other => format!("{other:?}"),
+    })
+}
+
 /// UPDATE/DELETE WHERE supports OR / nested groups / BETWEEN / NOT BETWEEN
 /// via the resolved predicate tree (reusing the catalog-aware leaf eval), and
 /// the PK fast-path stays OR-safe (a PK leaf under OR forces a full scan).
 #[tokio::test]
 async fn update_delete_support_or_nested_between_where() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-tree.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
-
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
-
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
-
-    async fn exec(
-        dml: &DmlService,
-        parser: &crate::query::sql_frontend::SqlFrontendParser,
-        sql: &str,
-    ) -> DmlResult {
-        let stmt = parser.parse_dml(sql).expect("parse").expect("dml stmt");
-        dml.execute(stmt).await.expect("execute")
-    }
-    async fn status_of(dml: &DmlService, id: &str) -> Option<String> {
-        let sel = dml
-            .select_table_records_with_projection(
-                "inv",
-                &["id".to_string(), "status".to_string()],
-                None,
-                &[RelationalSelectPredicateInput {
-                    column_name: "id".to_string(),
-                    condition: RelationalSelectPredicateCondition::Comparison {
-                        operator: RelationalSelectPredicateOperator::Equal,
-                        literal: id.to_string(),
-                    },
-                }],
-                None,
-            )
-            .await
-            .expect("select");
-        sel.rows.first().map(|row| match &row[1] {
-            ProximaValue::String(s) => s.clone(),
-            other => format!("{other:?}"),
-        })
-    }
-
-    for (id, status, qty) in [
-        ("i1", "active", 5),
-        ("i2", "active", 15),
-        ("i3", "idle", 25),
-        ("i4", "idle", 35),
-    ] {
-        exec(
-            &dml,
-            &parser,
-            &format!("INSERT INTO inv (id, status, qty) VALUES ('{id}', '{status}', {qty});"),
-        )
-        .await;
-    }
+    let (dml, parser, _manager, _dir) = inventory(4).await;
 
     // (1) OR: status='active' OR qty >= 30 → i1,i2 (active) + i4 (qty 35).
     let r = exec(
@@ -2362,14 +2245,23 @@ async fn update_delete_support_or_nested_between_where() {
     )
     .await;
     assert_eq!(r.rows_affected, 3, "OR union");
-    assert_eq!(status_of(&dml, "i1").await.as_deref(), Some("archived"));
-    assert_eq!(status_of(&dml, "i2").await.as_deref(), Some("archived"));
     assert_eq!(
-        status_of(&dml, "i3").await.as_deref(),
+        status_of(&dml, "inv", "i1").await.as_deref(),
+        Some("archived")
+    );
+    assert_eq!(
+        status_of(&dml, "inv", "i2").await.as_deref(),
+        Some("archived")
+    );
+    assert_eq!(
+        status_of(&dml, "inv", "i3").await.as_deref(),
         Some("idle"),
         "untouched"
     );
-    assert_eq!(status_of(&dml, "i4").await.as_deref(), Some("archived"));
+    assert_eq!(
+        status_of(&dml, "inv", "i4").await.as_deref(),
+        Some("archived")
+    );
 
     // (2) BETWEEN on an INT column (catalog-aware): qty 20..30 → i3 only.
     let r = exec(
@@ -2379,7 +2271,7 @@ async fn update_delete_support_or_nested_between_where() {
     )
     .await;
     assert_eq!(r.rows_affected, 1, "BETWEEN matches i3 (qty 25)");
-    assert_eq!(status_of(&dml, "i3").await.as_deref(), Some("mid"));
+    assert_eq!(status_of(&dml, "inv", "i3").await.as_deref(), Some("mid"));
 
     // (3) NOT BETWEEN: qty outside 10..30 → i1 (5) and i4 (35).
     let r = exec(
@@ -2389,8 +2281,14 @@ async fn update_delete_support_or_nested_between_where() {
     )
     .await;
     assert_eq!(r.rows_affected, 2, "NOT BETWEEN matches i1 + i4");
-    assert_eq!(status_of(&dml, "i1").await.as_deref(), Some("extreme"));
-    assert_eq!(status_of(&dml, "i4").await.as_deref(), Some("extreme"));
+    assert_eq!(
+        status_of(&dml, "inv", "i1").await.as_deref(),
+        Some("extreme")
+    );
+    assert_eq!(
+        status_of(&dml, "inv", "i4").await.as_deref(),
+        Some("extreme")
+    );
 
     // (4) Nested + PK-under-OR safety: id='i2' OR (status='extreme' AND qty < 10)
     // → i2 (PK) + i1 (extreme AND qty 5<10). The PK leaf under OR must NOT
@@ -2406,22 +2304,22 @@ async fn update_delete_support_or_nested_between_where() {
         "i2 (pk) + i1 (nested) — PK fast-path stayed OR-safe"
     );
     assert_eq!(
-        status_of(&dml, "i1").await,
+        status_of(&dml, "inv", "i1").await,
         None,
         "i1 deleted via nested branch"
     );
     assert_eq!(
-        status_of(&dml, "i2").await,
+        status_of(&dml, "inv", "i2").await,
         None,
         "i2 deleted via PK branch"
     );
     assert_eq!(
-        status_of(&dml, "i3").await.as_deref(),
+        status_of(&dml, "inv", "i3").await.as_deref(),
         Some("mid"),
         "i3 survives"
     );
     assert_eq!(
-        status_of(&dml, "i4").await.as_deref(),
+        status_of(&dml, "inv", "i4").await.as_deref(),
         Some("extreme"),
         "i4 survives"
     );
@@ -2434,60 +2332,7 @@ async fn update_delete_support_or_nested_between_where() {
 /// are NOT flattened.
 #[tokio::test]
 async fn select_where_supports_or_nested_and_pk_or_safety() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-select-tree.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
-
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
-
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
-
-    for (id, status, qty) in [
-        ("i1", "active", 5),
-        ("i2", "active", 15),
-        ("i3", "idle", 25),
-        ("i4", "idle", 35),
-    ] {
-        let stmt = parser
-            .parse_dml(&format!(
-                "INSERT INTO inv (id, status, qty) VALUES ('{id}', '{status}', {qty});"
-            ))
-            .expect("parse insert")
-            .expect("insert stmt");
-        dml.execute(stmt).await.expect("insert");
-    }
+    let (dml, parser, _manager, _dir) = inventory(4).await;
 
     // Run a full SELECT string through the WhereClause-tree path; return the
     // chosen access path, the route-metadata predicate_count (tree leaf count),
@@ -2645,8 +2490,6 @@ async fn select_where_supports_or_nested_and_pk_or_safety() {
 #[tokio::test]
 #[serial_test::serial]
 async fn select_where_uses_secondary_index_for_nonpk_name_and_file() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     use proximadb_catalog::{
         CatalogColumn, CatalogIndex, CatalogIndexType, CatalogStorageSpecialization,
         CatalogTableSchema, RelationalCapabilities,
@@ -2704,19 +2547,7 @@ async fn select_where_uses_secondary_index_for_nonpk_name_and_file() {
         .await
         .expect("register table");
 
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for (oid, name, file) in [
@@ -2864,59 +2695,7 @@ async fn select_where_uses_secondary_index_for_nonpk_name_and_file() {
 /// projection + a full-row predicate + limit into the record-store scan.
 #[tokio::test]
 async fn scan_table_relational_pushes_projection_predicate_limit() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-scan-rel.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
-
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
-
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
-    for (id, status, qty) in [
-        ("i1", "active", 5),
-        ("i2", "active", 15),
-        ("i3", "idle", 25),
-        ("i4", "idle", 35),
-    ] {
-        let stmt = parser
-            .parse_dml(&format!(
-                "INSERT INTO inv (id, status, qty) VALUES ('{id}', '{status}', {qty});"
-            ))
-            .expect("parse insert")
-            .expect("insert stmt");
-        dml.execute(stmt).await.expect("insert");
-    }
+    let (dml, _parser, _manager, _dir) = inventory(4).await;
 
     // (a) No predicate / no projection → all rows, full column order [id,status,qty].
     let (schema, rows) = dml
@@ -3041,60 +2820,10 @@ async fn published_data_files(
 /// at the published location, so the OLAP router will treat it as Parquet-backed.
 #[tokio::test]
 async fn materialize_table_writes_parquet_and_flips_catalog_layout() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     use futures::StreamExt;
     use proximadb_iceberg_engine::IcebergObjectStoreBridge;
 
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-materialize.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
-
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
-
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
-    for (id, status, qty) in [
-        ("i1", "active", 5),
-        ("i2", "active", 15),
-        ("i3", "idle", 25),
-    ] {
-        let stmt = parser
-            .parse_dml(&format!(
-                "INSERT INTO inv (id, status, qty) VALUES ('{id}', '{status}', {qty});"
-            ))
-            .expect("parse insert")
-            .expect("insert stmt");
-        dml.execute(stmt).await.expect("insert");
-    }
+    let (dml, _parser, manager, _dir) = inventory(3).await;
 
     // A shared in-memory bridge: we reuse the SAME handle to read the snapshot
     // back (from_url("memory://") would open a fresh, empty store).
@@ -3193,19 +2922,7 @@ async fn alter_table_materialize_via_ddl_flips_catalog_layout() {
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("dml-mat-ddl.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));")
@@ -3290,19 +3007,18 @@ async fn alter_table_materialize_via_ddl_flips_catalog_layout() {
     );
 }
 
-/// TD-113: the same table name materialized under two different request
-/// tenants lands under disjoint, tenant-isolated object prefixes — never
-/// co-mingled under the `default_tenant` placeholder. CREATE + INSERT +
-/// MATERIALIZE are all tenant-scoped (TD-064), so each tenant owns its row
-/// and its snapshot prefix.
-#[tokio::test]
-async fn materialize_is_tenant_isolated_by_request_tenant() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-    use proximadb_iceberg_engine::IcebergObjectStoreBridge;
-
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-mat-tenant.wal");
+/// The materialize tests' fixture: a native catalog and a table WAL (named
+/// `wal_name`) in `temp_dir`, with the DDL service, the SQL parser and a DML
+/// service over them. One copy: four tests used to spell it out.
+async fn materialize_fixture(
+    temp_dir: &tempfile::TempDir,
+    wal_name: &str,
+) -> (
+    DdlService,
+    crate::query::sql_frontend::SqlFrontendParser,
+    DmlService,
+) {
+    let wal_path = temp_dir.path().join(wal_name);
     let manager = Arc::new(CatalogManager::new());
     manager
         .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
@@ -3310,19 +3026,21 @@ async fn materialize_is_tenant_isolated_by_request_tenant() {
         .expect("native catalog");
     let ddl = DdlService::new(manager.clone());
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
+    (ddl, parser, dml)
+}
+
+/// TD-113: the same table name materialized under two different request
+/// tenants lands under disjoint, tenant-isolated object prefixes — never
+/// co-mingled under the `default_tenant` placeholder. CREATE + INSERT +
+/// MATERIALIZE are all tenant-scoped (TD-064), so each tenant owns its row
+/// and its snapshot prefix.
+#[tokio::test]
+async fn materialize_is_tenant_isolated_by_request_tenant() {
+    use proximadb_iceberg_engine::IcebergObjectStoreBridge;
+
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (ddl, parser, dml) = materialize_fixture(&temp_dir, "dml-mat-tenant.wal").await;
     let bridge = Arc::new(IcebergObjectStoreBridge::from_url("memory:///wh").unwrap());
 
     let mut locations = Vec::new();
@@ -3367,38 +3085,116 @@ async fn materialize_is_tenant_isolated_by_request_tenant() {
     );
 }
 
+/// ADR-100 D3 (PR-2 review F4): a materialize publication is its TABLE's work.
+/// Through the real object-store bridge, the S3 leaf and the metering
+/// connector, every provider entry of a tenant's MATERIALIZE belongs to that
+/// tenant — its metadata GC included — and none to the tenant that issued the
+/// statement: another tenant's request materializing the table (the shape of an
+/// administrator's) bills nothing to the requester. Detached from any request
+/// the publication still has its owner (strict mode is on: unscoped would fail).
+#[tokio::test]
+#[serial_test::serial(adr100_operator_line)]
+async fn a_materialize_publication_is_owned_by_its_table() -> Result<()> {
+    use crate::metrics::consumption_metrics::install_billing_observer;
+    use crate::observability::io_trace;
+    use crate::testing::fake_provider_store;
+    use proximadb_object_store::fake_provider::FakeProvider;
+
+    install_billing_observer();
+    let fake = FakeProvider::new();
+    let root = "s3://materialize-meter";
+    let store = fake_provider_store("materialize-meter", &fake, Some(true));
+    let bridge =
+        Arc::new(IcebergObjectStoreBridge::new(ProximaObjectStore::new(store)).with_root_url(root));
+
+    let temp_dir = tempfile::tempdir()?;
+    let (ddl, parser, dml) = materialize_fixture(&temp_dir, "dml-mat-owner.wal").await;
+    let (owner, requester) = ("acmecorp", "globexco");
+    for tenant in [owner, requester] {
+        let create = parser
+            .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, qty INT, PRIMARY KEY (id));")
+            .expect("parse ddl")
+            .expect("ddl stmt");
+        ddl.execute_scoped(create, Some(tenant))
+            .await
+            .expect("create table");
+        let insert = parser
+            .parse_dml(&format!(
+                "INSERT INTO inv (id, qty) VALUES ('{tenant}', 5);"
+            ))
+            .expect("parse insert")
+            .expect("insert stmt");
+        let tctx = TenantContext::for_tenant_id(tenant);
+        dml.execute_scoped(insert, Some(&tctx))
+            .await
+            .expect("insert");
+    }
+
+    let family = crate::testing::provider_family_by_owner;
+    let owner_ctx = TenantContext::for_tenant_id(owner);
+    let before = family();
+    async fn materialize(
+        dml: &DmlService,
+        bridge: &IcebergObjectStoreBridge,
+        root: &str,
+        owner_ctx: &TenantContext,
+        tenant: Option<&str>,
+    ) {
+        let published = match tenant {
+            // Another tenant's request materializes the owner's table.
+            Some(requester) => {
+                io_trace::instrument(
+                    Some(requester.to_string()),
+                    "pgwire.ddl",
+                    dml.materialize_table_to_parquet(bridge, root, "inv", Some(owner_ctx)),
+                )
+                .await
+            }
+            // Detached: no request scope at all.
+            None => {
+                assert!(io_trace::current_handle().is_none());
+                dml.materialize_table_to_parquet(bridge, root, "inv", Some(owner_ctx))
+                    .await
+            }
+        };
+        published.expect("the publication succeeds: no unscoped request under strict mode");
+    }
+    materialize(&dml, &bridge, root, &owner_ctx, None).await;
+    materialize(&dml, &bridge, root, &owner_ctx, Some(requester)).await;
+    let after = family();
+    let delta: std::collections::BTreeMap<_, _> = after
+        .iter()
+        .filter_map(|(key, requests)| {
+            let added = requests.saturating_sub(before.get(key).copied().unwrap_or(0));
+            (added > 0).then(|| (key.clone(), added))
+        })
+        .collect();
+
+    let total: u64 = delta.values().sum();
+    assert!(
+        total > 0,
+        "the publications reached the provider: {delta:?}"
+    );
+    for ((tenant, reason), _) in &delta {
+        assert!(
+            tenant == owner && reason.is_empty(),
+            "every provider entry of the publication is the table owner's, never the requester's \
+             and never the operator line's: {delta:?}"
+        );
+    }
+    Ok(())
+}
+
 /// TD-113 Phase 2: DrPath is the canonical layout, so the snapshot prefix uses the
 /// rename-stable opaque `namespace_id` (`data/{tenant}/{ns_<uuid>}/{table}`) instead
 /// of the human namespace path whenever the namespace has a `namespace_id` — driven
 /// by the catalog (no env flag).
 #[tokio::test]
 async fn materialize_drpath_layout_uses_opaque_namespace_id() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     use proximadb_iceberg_engine::IcebergObjectStoreBridge;
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-mat-drpath.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let (ddl, parser, dml) = materialize_fixture(&temp_dir, "dml-mat-drpath.wal").await;
     let create = parser
         .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, qty INT, PRIMARY KEY (id));")
         .expect("parse ddl")
@@ -3436,31 +3232,8 @@ async fn materialize_drpath_layout_uses_opaque_namespace_id() {
 #[tokio::test]
 #[serial_test::serial]
 async fn resolve_warehouse_object_prefix_is_namespace_aware_and_tenant_scoped() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-bulk-prefix.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let (ddl, parser, dml) = materialize_fixture(&temp_dir, "dml-bulk-prefix.wal").await;
     let create = parser
         .parse_ddl("CREATE TABLE facts (id TEXT NOT NULL, qty INT, PRIMARY KEY (id));")
         .expect("parse ddl")
@@ -3569,25 +3342,11 @@ fn materialized_table_is_readable_through_datafusion_reader() {
     crate::query::execution::test_runtime::run_with_timeout(30, async {
         use crate::datafusion::create_session_context;
         use crate::datafusion::engine_adapters::register_object_store_parquet_location;
-        use crate::services::record_store::DirectWalTableRecordStore;
-        use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
         use proximadb_iceberg_engine::IcebergObjectStoreBridge;
 
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let wal_path = temp_dir.path().join("dml-mat-e2e.wal");
-        let manager = Arc::new(CatalogManager::new());
-        manager
-            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-            .await
-            .expect("native catalog");
-        let ddl = DdlService::new(manager.clone());
-        ddl.execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("create namespace");
+        let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
         let parser = crate::query::sql_frontend::SqlFrontendParser::new();
         let ddl_stmt = parser
             .parse_ddl(
@@ -3596,19 +3355,7 @@ fn materialized_table_is_readable_through_datafusion_reader() {
             .expect("parse ddl")
             .expect("ddl stmt");
         ddl.execute(ddl_stmt).await.expect("create table");
-        let record_store = Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        ));
-        let dml = DmlService::with_record_store_and_table_write_executor(
-            manager.clone(),
-            record_store,
-            Arc::new(PlannedOnlyTableWriteExecutor::new()),
-        );
+        let dml = wal_dml(&manager, &wal_path).await;
         for (id, status, qty) in [
             ("i1", "active", 5),
             ("i2", "active", 15),
@@ -4881,39 +4628,13 @@ async fn dml_over_wal_table(
     create_table_sql: &str,
     wal: &str,
 ) -> (Arc<CatalogManager>, DmlService) {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", dir.to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(dir).await;
     let create = crate::query::sql_frontend::SqlFrontendParser::new()
         .parse_ddl(create_table_sql)
         .expect("parse ddl")
         .expect("ddl stmt");
     ddl.execute(create).await.expect("create table");
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&dir.join(wal))
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &dir.join(wal)).await;
     (manager, dml)
 }
 
@@ -5183,54 +4904,7 @@ async fn materialize_is_fenced_and_serialized_per_table() {
 /// primary key in `schema.columns` order, and `None` for a missing key.
 #[tokio::test]
 async fn point_lookup_relational_returns_full_row_by_pk() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let wal_path = temp_dir.path().join("dml-pklookup.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
-
-    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE inv (id TEXT NOT NULL, status TEXT, qty INT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
-
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        Arc::new(
-            FramedTableWalAppender::open(&wal_path)
-                .await
-                .expect("open WAL"),
-        ),
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
-    for (id, status, qty) in [("i1", "active", 5), ("i2", "active", 15)] {
-        let stmt = parser
-            .parse_dml(&format!(
-                "INSERT INTO inv (id, status, qty) VALUES ('{id}', '{status}', {qty});"
-            ))
-            .expect("parse insert")
-            .expect("insert stmt");
-        dml.execute(stmt).await.expect("insert");
-    }
+    let (dml, _parser, _manager, _dir) = inventory(2).await;
 
     // Existing key → full row [id, status, qty] in schema order.
     let row = dml
@@ -5262,19 +4936,7 @@ async fn update_delete_honor_non_primary_key_where_predicates() {
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("dml-nonpk.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -5292,42 +4954,7 @@ async fn update_delete_honor_non_primary_key_where_predicates() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
-
-    async fn exec(
-        dml: &DmlService,
-        parser: &crate::query::sql_frontend::SqlFrontendParser,
-        sql: &str,
-    ) -> DmlResult {
-        let stmt = parser.parse_dml(sql).expect("parse").expect("dml stmt");
-        dml.execute(stmt).await.expect("execute")
-    }
-    async fn status_of(dml: &DmlService, id: &str) -> Option<String> {
-        let sel = dml
-            .select_table_records_with_projection(
-                "orders",
-                &["id".to_string(), "status".to_string()],
-                None,
-                &[RelationalSelectPredicateInput {
-                    column_name: "id".to_string(),
-                    condition: RelationalSelectPredicateCondition::Comparison {
-                        operator: RelationalSelectPredicateOperator::Equal,
-                        literal: id.to_string(),
-                    },
-                }],
-                None,
-            )
-            .await
-            .expect("select");
-        sel.rows.first().map(|row| match &row[1] {
-            ProximaValue::String(s) => s.clone(),
-            other => format!("{other:?}"),
-        })
-    }
+    let dml = dml_over(&manager, record_store);
 
     for (id, status) in [("o1", "active"), ("o2", "active"), ("o3", "inactive")] {
         exec(
@@ -5347,10 +4974,16 @@ async fn update_delete_honor_non_primary_key_where_predicates() {
     .await;
     assert!(r.success);
     assert_eq!(r.rows_affected, 2, "only the two active rows update");
-    assert_eq!(status_of(&dml, "o1").await.as_deref(), Some("archived"));
-    assert_eq!(status_of(&dml, "o2").await.as_deref(), Some("archived"));
     assert_eq!(
-        status_of(&dml, "o3").await.as_deref(),
+        status_of(&dml, "orders", "o1").await.as_deref(),
+        Some("archived")
+    );
+    assert_eq!(
+        status_of(&dml, "orders", "o2").await.as_deref(),
+        Some("archived")
+    );
+    assert_eq!(
+        status_of(&dml, "orders", "o3").await.as_deref(),
         Some("inactive"),
         "non-matching row must be untouched"
     );
@@ -5369,7 +5002,7 @@ async fn update_delete_honor_non_primary_key_where_predicates() {
         "id matches but the non-PK condition fails"
     );
     assert_eq!(
-        status_of(&dml, "o3").await.as_deref(),
+        status_of(&dml, "orders", "o3").await.as_deref(),
         Some("inactive"),
         "row must NOT be mutated when the full predicate is not satisfied"
     );
@@ -5383,10 +5016,10 @@ async fn update_delete_honor_non_primary_key_where_predicates() {
     .await;
     assert!(r.success);
     assert_eq!(r.rows_affected, 2);
-    assert_eq!(status_of(&dml, "o1").await, None, "o1 deleted");
-    assert_eq!(status_of(&dml, "o2").await, None, "o2 deleted");
+    assert_eq!(status_of(&dml, "orders", "o1").await, None, "o1 deleted");
+    assert_eq!(status_of(&dml, "orders", "o2").await, None, "o2 deleted");
     assert_eq!(
-        status_of(&dml, "o3").await.as_deref(),
+        status_of(&dml, "orders", "o3").await.as_deref(),
         Some("inactive"),
         "o3 survives"
     );
@@ -5402,20 +5035,7 @@ async fn insert_and_delete_update_catalog_row_count_statistics() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("stats-feedback.wal");
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let create_sql = "CREATE TABLE stat_rows (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));";
@@ -5434,11 +5054,7 @@ async fn insert_and_delete_update_catalog_row_count_statistics() {
         Arc::new(MemtableRecordStorage::new()),
         wal_appender,
     ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = dml_over(&manager, record_store);
 
     // Pre-condition: row_count starts at 0 (no stats written yet).
     let (catalog_pre, table_id_pre) = manager
@@ -5506,47 +5122,18 @@ async fn insert_and_delete_update_catalog_row_count_statistics() {
 /// reflects the number of NULLs written. Null-free inserts leave null_count at 0/absent.
 #[tokio::test]
 async fn insert_null_values_update_column_null_count_statistics() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("col-stats.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE nullable_tbl (id TEXT NOT NULL, note TEXT, score FLOAT);")
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     // Row 1: note = NULL, score present.
     // Row 2: note present, score = NULL.
@@ -5596,47 +5183,18 @@ async fn insert_null_values_update_column_null_count_statistics() {
 /// `ProximaValue::Null` for those fields, and projection produces empty string for NULL values.
 #[tokio::test]
 async fn insert_nullable_values_are_scannable_and_project_null_correctly() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("scan-null.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
             .parse_ddl("CREATE TABLE scan_null_tbl (id TEXT NOT NULL, tag TEXT, rating FLOAT, PRIMARY KEY (id));")
             .expect("parse ddl")
             .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     for sql in [
         "INSERT INTO scan_null_tbl (id, tag, rating) VALUES ('x1', NULL, 9.5);",
@@ -5717,47 +5275,18 @@ async fn insert_nullable_values_are_scannable_and_project_null_correctly() {
 /// versus non-null values in `scan_table_records_with_predicates`.
 #[tokio::test]
 async fn is_null_predicate_filters_nullable_column_rows() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("predicate-null.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl("CREATE TABLE null_pred_tbl (id TEXT NOT NULL, label TEXT, PRIMARY KEY (id));")
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     for sql in [
         "INSERT INTO null_pred_tbl (id, label) VALUES ('p1', NULL);",
@@ -5807,24 +5336,9 @@ async fn is_null_predicate_filters_nullable_column_rows() {
 /// column value appears in the exclusion set; IN includes only rows whose value is in the set.
 #[tokio::test]
 async fn in_and_not_in_predicates_filter_correctly() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("in-pred.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -5833,23 +5347,9 @@ async fn in_and_not_in_predicates_filter_correctly() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     for sql in [
         "INSERT INTO in_pred_tbl (id, status) VALUES ('i1', 'active');",
@@ -5865,7 +5365,10 @@ async fn in_and_not_in_predicates_filter_correctly() {
     let in_predicate = RelationalSelectPredicateInput {
         column_name: "status".to_string(),
         condition: RelationalSelectPredicateCondition::In {
-            literals: vec!["active".to_string(), "pending".to_string()],
+            literals: vec![
+                SqlValueLiteral::String("active".to_string()),
+                SqlValueLiteral::String("pending".to_string()),
+            ],
             negated: false,
         },
     };
@@ -5883,7 +5386,7 @@ async fn in_and_not_in_predicates_filter_correctly() {
     let not_in_predicate = RelationalSelectPredicateInput {
         column_name: "status".to_string(),
         condition: RelationalSelectPredicateCondition::In {
-            literals: vec!["active".to_string()],
+            literals: vec![SqlValueLiteral::String("active".to_string())],
             negated: true,
         },
     };
@@ -5913,24 +5416,9 @@ async fn in_and_not_in_predicates_filter_correctly() {
 /// T4: LIKE and NOT LIKE predicates filter rows correctly via `scan_table_records_with_predicates`.
 #[tokio::test]
 async fn like_predicate_filters_correctly() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("like-pred.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -5939,23 +5427,9 @@ async fn like_predicate_filters_correctly() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     for sql in [
         "INSERT INTO like_tbl (id, name) VALUES ('l1', 'alice_admin');",
@@ -5971,7 +5445,7 @@ async fn like_predicate_filters_correctly() {
     let like_predicate = RelationalSelectPredicateInput {
         column_name: "name".to_string(),
         condition: RelationalSelectPredicateCondition::Like {
-            pattern: "alice%".to_string(),
+            pattern: LikeMatcher::new("alice%").expect("pattern"),
             negated: false,
         },
     };
@@ -5995,7 +5469,7 @@ async fn like_predicate_filters_correctly() {
     let not_like_predicate = RelationalSelectPredicateInput {
         column_name: "name".to_string(),
         condition: RelationalSelectPredicateCondition::Like {
-            pattern: "alice%".to_string(),
+            pattern: LikeMatcher::new("alice%").expect("pattern"),
             negated: true,
         },
     };
@@ -6020,47 +5494,18 @@ async fn like_predicate_filters_correctly() {
 /// `ProximaValue::Null`; UPDATE SET col = NULL on a NOT NULL column is rejected.
 #[tokio::test]
 async fn update_nullable_column_to_null_succeeds() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("update-null.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
             .parse_ddl("CREATE TABLE upd_null_tbl (id TEXT NOT NULL, note TEXT, score FLOAT NOT NULL, PRIMARY KEY (id));")
             .expect("parse ddl")
             .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     let insert_stmt = parser
         .parse_dml("INSERT INTO upd_null_tbl (id, note, score) VALUES ('u1', 'initial', 1.5);")
@@ -6121,20 +5566,7 @@ async fn ddl_create_table_visible_in_introspection_and_resolvable_by_dml() {
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let create_sql = "CREATE TABLE meta_test (id TEXT NOT NULL, label TEXT, score DECIMAL(10,4), PRIMARY KEY (id));";
@@ -6221,29 +5653,14 @@ async fn ddl_create_table_visible_in_introspection_and_resolvable_by_dml() {
 #[tokio::test]
 async fn ddl_constraints_surface_as_route_metadata_gaps() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let customers = parser
         .parse_ddl("CREATE TABLE customers (id TEXT NOT NULL, PRIMARY KEY (id));")
         .expect("parse customers")
         .expect("customers ddl");
-    DdlService::new(manager.clone())
-        .execute(customers)
-        .await
-        .expect("create customers");
+    ddl.execute(customers).await.expect("create customers");
 
     let orders = parser
         .parse_ddl(
@@ -6260,10 +5677,7 @@ async fn ddl_constraints_surface_as_route_metadata_gaps() {
         )
         .expect("parse orders")
         .expect("orders ddl");
-    DdlService::new(manager.clone())
-        .execute(orders)
-        .await
-        .expect("create orders");
+    ddl.execute(orders).await.expect("create orders");
 
     let dml = DmlService::with_record_store_and_table_write_executor(
         manager.clone(),
@@ -6320,27 +5734,15 @@ async fn ddl_constraints_surface_as_route_metadata_gaps() {
 
 #[tokio::test]
 async fn delete_enforces_referential_actions() {
+    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     // TD-110: ON DELETE referential actions. Deleting a parent row triggers
     // NO ACTION (default → reject), CASCADE (delete children), or SET NULL
     // (clear the child FK) on child tables in the same namespace.
     use crate::query::table_write_executor::PlannedOnlyTableWriteExecutor;
     use crate::services::record_store::{DirectWalTableRecordStore, TableRecordGetRequest};
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for create in [
         "CREATE TABLE customers (id TEXT NOT NULL, name TEXT, PRIMARY KEY (id));",
@@ -6475,19 +5877,7 @@ async fn delete_enforces_composite_fk() {
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for create in [
         "CREATE TABLE cmpar (region TEXT NOT NULL, pid TEXT NOT NULL, name TEXT, PRIMARY KEY (region, pid));",
@@ -6725,19 +6115,7 @@ async fn delete_cascade_recurses_and_rejects_cycles_and_depth() {
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
 
     // 3-level CASCADE chain: cascade_gp -> cascade_p -> cascade_c.
@@ -6892,19 +6270,7 @@ async fn delete_cascade_recurses_and_rejects_cycles_and_depth() {
 #[tokio::test]
 async fn dml_enforces_foreign_key_rejecting_missing_parent() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, _) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     for ddl in [
@@ -6946,25 +6312,10 @@ async fn dml_enforces_foreign_key_rejecting_missing_parent() {
 /// when a NOT NULL column receives `ProximaValue::Null` in a fast-lane (non-SQL) batch write.
 #[tokio::test]
 async fn fast_lane_schema_validation_rejects_null_for_not_null_column() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("fast-lane-schema.wal");
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -6973,23 +6324,9 @@ async fn fast_lane_schema_validation_rejects_null_for_not_null_column() {
             )
             .expect("parse ddl")
             .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     // Conforming record: id=text, score=float, label=null (nullable).
     let ok_record = ProximaRecord {
@@ -7052,9 +6389,6 @@ async fn fast_lane_schema_validation_rejects_null_for_not_null_column() {
 /// registered as a relational table (non-relational / vector-only collections stay open).
 #[tokio::test]
 async fn fast_lane_schema_validation_skips_non_relational_collections() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("fast-lane-skip.wal");
 
@@ -7064,18 +6398,7 @@ async fn fast_lane_schema_validation_skips_non_relational_collections() {
         .await
         .expect("native catalog");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     // "unknown_collection" is not in xCatalog — validation must silently pass.
     let any_record = ProximaRecord {
@@ -7095,24 +6418,9 @@ async fn fast_lane_schema_validation_skips_non_relational_collections() {
 /// enriched with `execution_elapsed_us` and `execution_rows_written`.
 #[tokio::test]
 async fn explain_analyze_executes_write_and_returns_execution_stats() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("explain-analyze.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -7121,23 +6429,9 @@ async fn explain_analyze_executes_write_and_returns_execution_stats() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     let stmt = parser
         .parse_dml("INSERT INTO analyze_tbl (id, val) VALUES ('a1', 42), ('a2', 99);")
@@ -7164,24 +6458,9 @@ async fn explain_analyze_executes_write_and_returns_execution_stats() {
 /// lexicographic min/max of the inserted values for String and integer columns.
 #[tokio::test]
 async fn insert_updates_column_min_max_statistics() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("minmax-stats.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -7190,23 +6469,9 @@ async fn insert_updates_column_min_max_statistics() {
             )
             .expect("parse ddl")
             .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     for sql in [
         "INSERT INTO minmax_tbl (id, name, score) VALUES ('r1', 'charlie', 30);",
@@ -7254,24 +6519,9 @@ async fn insert_updates_column_min_max_statistics() {
 
 #[tokio::test]
 async fn insert_updates_column_ndv_statistics() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("ndv-stats.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -7280,23 +6530,9 @@ async fn insert_updates_column_ndv_statistics() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     // Insert 4 rows: 3 distinct categories ('a', 'b', 'c'), 4 distinct ids.
     for sql in [
@@ -7352,24 +6588,9 @@ async fn insert_updates_column_ndv_statistics() {
 /// behavior as SQL clients.
 #[tokio::test]
 async fn dml_and_fast_lane_agree_on_not_null_constraint() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("conformance.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -7378,23 +6599,9 @@ async fn dml_and_fast_lane_agree_on_not_null_constraint() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     // -------- conforming row: both surfaces must accept --------
     let dml_ok = parser
@@ -7481,24 +6688,9 @@ async fn dml_and_fast_lane_agree_on_not_null_constraint() {
 /// regardless of the exact error wording.
 #[tokio::test]
 async fn dml_and_fast_lane_agree_on_type_mismatch() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("type-conformance.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -7507,23 +6699,9 @@ async fn dml_and_fast_lane_agree_on_type_mismatch() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     // DML SQL path: 'not-an-int' in an INTEGER column must fail at literal coercion.
     let dml_bad = parser
@@ -7583,24 +6761,9 @@ async fn dml_and_fast_lane_agree_on_type_mismatch() {
 
 #[tokio::test]
 async fn insert_marks_statistics_with_last_analyzed_timestamp() {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let wal_path = temp_dir.path().join("stale-stats.wal");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
@@ -7609,23 +6772,9 @@ async fn insert_marks_statistics_with_last_analyzed_timestamp() {
         )
         .expect("parse ddl")
         .expect("ddl");
-    DdlService::new(manager.clone())
-        .execute(ddl_stmt)
-        .await
-        .expect("create table");
+    ddl.execute(ddl_stmt).await.expect("create table");
 
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        Arc::new(DirectWalTableRecordStore::new(
-            Arc::new(MemtableRecordStorage::new()),
-            Arc::new(
-                FramedTableWalAppender::open(&wal_path)
-                    .await
-                    .expect("open WAL"),
-            ),
-        )),
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &wal_path).await;
 
     let pre_insert_ms = DmlService::now_unix_ms();
     let stmt = parser
@@ -8396,73 +7545,13 @@ async fn concurrent_sql_inserts_are_all_counted() {
     );
 }
 
-#[test]
-fn sql_like_fast_paths_match_dp() {
-    // Each case is (value, pattern). The fast path and DP must agree.
-    let cases: &[(&str, &str)] = &[
-        // exact-match fast path
-        ("hello", "hello"),
-        ("hello", "world"),
-        ("", ""),
-        // suffix fast path: leading %
-        ("hello world", "%world"),
-        ("hello world", "%earth"),
-        ("", "%"),
-        // prefix fast path: trailing %
-        ("hello world", "hello%"),
-        ("hello world", "world%"),
-        // contains fast path: %x%
-        ("hello world", "%lo wo%"),
-        ("hello world", "%missing%"),
-        // single % in middle: DP path
-        ("hello world", "he%ld"),
-        ("hello world", "ab%cd"),
-        // underscore: DP path
-        ("abc", "a_c"),
-        ("abc", "a_d"),
-        ("abc", "a__"),
-        // mixed wildcards: DP path
-        ("hello world", "h_llo%world"),
-        // empty pattern, non-empty value
-        ("abc", ""),
-        // pattern with multiple percents only (matches everything)
-        ("abc", "%%"),
-        ("", "%%"),
-        // multi-byte (non-ASCII) — must take DP path
-        ("héllo", "héllo"),
-        ("héllo", "h%o"),
-        ("héllo", "h_llo"),
-    ];
-
-    for (value, pattern) in cases {
-        let fast = DmlService::sql_like_matches(value, pattern);
-        let dp = DmlService::sql_like_matches_dp(value, pattern);
-        assert_eq!(
-            fast, dp,
-            "LIKE mismatch for value={value:?} pattern={pattern:?}: fast={fast} dp={dp}"
-        );
-    }
-}
-
 #[tokio::test]
 async fn exact_table_vector_search_is_bounded_projection_aware_and_uses_full_primary_key() {
     use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    DdlService::new(manager.clone())
-        .execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
-            if_not_exists: true,
-            properties: HashMap::new(),
-        })
-        .await
-        .expect("namespace");
+    let (manager, _) = catalog_with_default_namespace(temp_dir.path()).await;
 
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl = parser
@@ -8884,19 +7973,7 @@ async fn dml1_members_fixture(
     use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl(
@@ -9059,19 +8136,7 @@ async fn composite_pk_is_fenced_on_full_tuple() {
     use proximadb_cks_local::{LocalWalKeyStore, SyncPolicy};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl(
@@ -9146,25 +8211,13 @@ async fn transaction_fork_defers_statistics_until_commit() {
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE txn_stats (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
+    let manager = native_catalog_with_table(
+        temp_dir.path(),
+        &parser,
+        "CREATE TABLE txn_stats (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));",
+    )
+    .await;
 
     let wal = Arc::new(
         FramedTableWalAppender::open(temp_dir.path().join("txn-stats.wal"))
@@ -9243,30 +8296,21 @@ async fn transaction_fork_defers_statistics_until_commit() {
 /// pod could write between staging and commit (TD-110 S1 guarantee).
 #[tokio::test]
 async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
-    use crate::services::record_store::DirectWalTableRecordStore;
+    use crate::services::atomic_txn::{AtomicStatement, execute_atomically};
+    use crate::services::record_store::{
+        CatalogRoutingTableRecordStore, DirectWalTableRecordStore,
+    };
     use crate::services::txn_staging::StagingTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
+    use crate::services::{FramedTableWalAppender, MemoryTableWalAppender, MemtableRecordStorage};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
-    let ddl_stmt = parser
-        .parse_ddl("CREATE TABLE leased (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));")
-        .expect("parse ddl")
-        .expect("ddl stmt");
-    ddl.execute(ddl_stmt).await.expect("create table");
+    let manager = native_catalog_with_table(
+        temp_dir.path(),
+        &parser,
+        "CREATE TABLE leased (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));",
+    )
+    .await;
 
     let lease_url = format!("file://{}", temp_dir.path().join("leases").display());
     let lease_manager = Arc::new(PartitionLeaseManager::new(
@@ -9293,7 +8337,7 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         base.clone(),
         Arc::new(PlannedOnlyTableWriteExecutor::new()),
     )
-    .with_dml_lock_service(lock_service);
+    .with_dml_lock_service(lock_service.clone());
     let (_, table_id) = manager.resolve_table("leased").await.expect("resolve");
 
     let locks = dml
@@ -9305,7 +8349,7 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         .parse_dml("INSERT INTO leased (id, val) VALUES ('a', 'v');")
         .expect("parse insert")
         .expect("dml stmt");
-    fork.execute(insert).await.expect("staged insert");
+    fork.execute(insert.clone()).await.expect("staged insert");
 
     let retained = fork.take_retained_dml_guards();
     assert!(
@@ -9351,6 +8395,46 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         .await?
         .expect("the other pod gets the lease once it is released");
     after.release().await;
+
+    // Volatile WAL accepts ordinary atomic units, but cannot check retained
+    // generations. A lease-enabled commit must keep its guards through both
+    // the coordinator and catalog router, and refuse before append here.
+    let volatile_wal = Arc::new(MemoryTableWalAppender::new());
+    let direct: Arc<dyn TableRecordStore> = Arc::new(DirectWalTableRecordStore::new(
+        Arc::new(MemtableRecordStorage::new()),
+        volatile_wal.clone(),
+    ));
+    let router = Arc::new(CatalogRoutingTableRecordStore::new(
+        direct.clone(),
+        direct.clone(),
+        direct,
+    ));
+    let statement = [AtomicStatement {
+        statement: insert,
+        tenant: None,
+        table: "leased".to_string(),
+    }];
+    let guarded = Arc::new(
+        DmlService::with_record_store(manager.clone(), router.clone())
+            .with_dml_lock_service(lock_service),
+    );
+    let error = execute_atomically(&guarded, &statement, None)
+        .await
+        .err()
+        .expect("the guarded commit must refuse the volatile WAL");
+    assert_eq!(error.sqlstate("XX000"), "0A000");
+    let message = error.message();
+    assert!(
+        message.contains("WAL appender cannot validate retained DML leases"),
+        "the WAL boundary must see the retained guard, got {message}"
+    );
+    assert!(volatile_wal.entries().await.is_empty());
+
+    let unguarded = Arc::new(DmlService::with_record_store(manager, router));
+    execute_atomically(&unguarded, &statement, None)
+        .await
+        .expect("the same router and WAL accept a transaction without leases");
+    assert_eq!(volatile_wal.entries().await.len(), 1);
     Ok(())
 }
 
@@ -9359,6 +8443,29 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
 #[cfg(test)]
 async fn dml3_counter_fixture(
     temp_dir: &tempfile::TempDir,
+) -> (DmlService, crate::query::sql_frontend::SqlFrontendParser) {
+    let (dml, parser) = native_table_fixture(
+        temp_dir,
+        "CREATE TABLE ctr (id BIGINT NOT NULL, email TEXT, counter BIGINT, note TEXT, \
+         PRIMARY KEY (id), UNIQUE (email), CHECK (counter >= 0));",
+    )
+    .await;
+    let seed = parser
+        .parse_dml(
+            "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'a', 10, 'n1'), (2, 'b', 20, 'n2');",
+        )
+        .expect("parse seed")
+        .expect("dml");
+    dml.execute(seed).await.expect("seed");
+    (dml, parser)
+}
+
+/// A DML service over a native catalog in `temp_dir`, a WAL-backed record
+/// store, and the one table `create_table` declares.
+#[cfg(test)]
+async fn native_table_fixture(
+    temp_dir: &tempfile::TempDir,
+    create_table: &str,
 ) -> (DmlService, crate::query::sql_frontend::SqlFrontendParser) {
     use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
@@ -9378,10 +8485,7 @@ async fn dml3_counter_fixture(
     .expect("create namespace");
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
-        .parse_ddl(
-            "CREATE TABLE ctr (id BIGINT NOT NULL, email TEXT, counter BIGINT, note TEXT, \
-             PRIMARY KEY (id), UNIQUE (email), CHECK (counter >= 0));",
-        )
+        .parse_ddl(create_table)
         .expect("parse create")
         .expect("ddl");
     ddl.execute(ddl_stmt).await.expect("create table");
@@ -9399,13 +8503,6 @@ async fn dml3_counter_fixture(
         record_store,
         Arc::new(PlannedOnlyTableWriteExecutor::new()),
     );
-    let seed = parser
-        .parse_dml(
-            "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'a', 10, 'n1'), (2, 'b', 20, 'n2');",
-        )
-        .expect("parse seed")
-        .expect("dml");
-    dml.execute(seed).await.expect("seed");
     (dml, parser)
 }
 
@@ -9527,8 +8624,9 @@ async fn on_conflict_do_nothing_skips_and_counts_only_inserted_rows() {
 }
 
 /// TD-DML-3: DO UPDATE SET evaluates assignments against the existing row
-/// (unqualified and table-qualified) with EXCLUDED as the proposed row, keeps
-/// unassigned columns, honours WHERE, and resolves a non-PK target.
+/// (table-qualified; an unqualified name is ambiguous, as in PostgreSQL) with
+/// EXCLUDED as the proposed row, keeps unassigned columns, honours WHERE, and
+/// resolves a non-PK target.
 #[tokio::test]
 async fn on_conflict_do_update_evaluates_assignments_against_existing_row() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
@@ -9545,12 +8643,30 @@ async fn on_conflict_do_update_evaluates_assignments_against_existing_row() {
     assert_eq!(result.rows_affected, 1);
     assert_eq!(dml3_rows(&dml).await, vec!["1|a|15|n1", "2|b|20|n2"]);
 
+    // An unqualified column the table carries names two rows here (the
+    // existing and the proposed): 42702, as PostgreSQL refuses it, and
+    // nothing is written. The table-qualified form names the existing row.
+    let ambiguous = dml
+        .execute(stmt(
+            "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'zz', 0, 'p') \
+             ON CONFLICT (id) DO UPDATE SET counter = counter + 1, note = excluded.note || '!';",
+        ))
+        .await
+        .expect_err("ambiguous");
+    let violation = proximadb_catalog::relational::find_relational_constraint_violation(&ambiguous)
+        .unwrap_or_else(|| panic!("{ambiguous:#}"));
+    assert_eq!(violation.sqlstate(), "42702");
+    assert_eq!(
+        violation.message,
+        "column reference \"counter\" is ambiguous"
+    );
+    assert_eq!(dml3_rows(&dml).await, vec!["1|a|15|n1", "2|b|20|n2"]);
     dml.execute(stmt(
         "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'zz', 0, 'p') \
-         ON CONFLICT (id) DO UPDATE SET counter = counter + 1, note = excluded.note || '!';",
+         ON CONFLICT (id) DO UPDATE SET counter = ctr.counter + 1, note = excluded.note || '!';",
     ))
     .await
-    .expect("unqualified column names the existing row");
+    .expect("the table-qualified column names the existing row");
     assert_eq!(dml3_rows(&dml).await, vec!["1|a|16|p!", "2|b|20|n2"]);
 
     let result = dml
@@ -9652,8 +8768,9 @@ async fn on_conflict_rejections_are_typed_and_write_nothing() {
     );
 }
 
-/// TD-DML-3 review fixture: a native catalog + WAL-backed store with `ddl`
-/// applied; returns the service and the shared record store.
+/// TD-DML-3 review fixture: a native catalog with the `default` namespace and
+/// `ddl_sql` applied; returns the DML service over its WAL-backed store, the
+/// parser and the catalog manager.
 #[cfg(test)]
 async fn dml3_table_fixture(
     temp_dir: &tempfile::TempDir,
@@ -9663,42 +8780,14 @@ async fn dml3_table_fixture(
     crate::query::sql_frontend::SqlFrontendParser,
     Arc<CatalogManager>,
 ) {
-    use crate::services::record_store::DirectWalTableRecordStore;
-    use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
-
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let ddl_stmt = parser
         .parse_ddl(ddl_sql)
         .expect("parse create")
         .expect("ddl");
     ddl.execute(ddl_stmt).await.expect("create table");
-    let wal_appender = Arc::new(
-        FramedTableWalAppender::open(temp_dir.path().join("dml3r.wal"))
-            .await
-            .expect("open WAL"),
-    );
-    let record_store = Arc::new(DirectWalTableRecordStore::new(
-        Arc::new(MemtableRecordStorage::new()),
-        wal_appender,
-    ));
-    let dml = DmlService::with_record_store_and_table_write_executor(
-        manager.clone(),
-        record_store,
-        Arc::new(PlannedOnlyTableWriteExecutor::new()),
-    );
+    let dml = wal_dml(&manager, &temp_dir.path().join("dml3r.wal")).await;
     (dml, parser, manager)
 }
 
@@ -9830,11 +8919,6 @@ async fn on_conflict_expression_errors_carry_postgres_sqlstates() {
             "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'z', 1, '') \
              ON CONFLICT (nosuch) DO NOTHING;",
             "42703",
-        ),
-        (
-            "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'z', 1, '') \
-             ON CONFLICT (id) DO UPDATE SET counter = 1, counter = 2;",
-            "42701",
         ),
         (
             "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'z', 1, '') \
@@ -10074,19 +9158,7 @@ async fn dml3_fenced_fixture(
     use crate::services::{FramedTableWalAppender, MemtableRecordStorage};
     use proximadb_cks_local::{LocalWalKeyStore, SyncPolicy};
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     ddl.execute(
         parser
@@ -10354,30 +9426,31 @@ async fn dml3_plant(
 async fn dml3_spill_counter_fixture(
     temp_dir: &tempfile::TempDir,
 ) -> (DmlService, crate::query::sql_frontend::SqlFrontendParser) {
+    dml3_spill_fixture(
+        temp_dir,
+        "CREATE TABLE ctr (id BIGINT NOT NULL, email TEXT, counter BIGINT, note TEXT, \
+         PRIMARY KEY (id), UNIQUE (email), CHECK (counter >= 0));",
+        "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'a', 10, 'n1'), (2, 'b', 20, 'n2');",
+    )
+    .await
+}
+
+/// A table over a record store that flushes every row to a segment.
+#[cfg(test)]
+async fn dml3_spill_fixture(
+    temp_dir: &tempfile::TempDir,
+    create: &str,
+    seed: &str,
+) -> (DmlService, crate::query::sql_frontend::SqlFrontendParser) {
     use crate::services::record_store::DirectWalTableRecordStore;
     use crate::services::{FramedTableWalAppender, SpillRecordStorage};
     use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
 
-    let manager = Arc::new(CatalogManager::new());
-    manager
-        .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-        .await
-        .expect("native catalog");
-    let ddl = DdlService::new(manager.clone());
-    ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
-        if_not_exists: true,
-        properties: HashMap::new(),
-    })
-    .await
-    .expect("create namespace");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     ddl.execute(
         parser
-            .parse_ddl(
-                "CREATE TABLE ctr (id BIGINT NOT NULL, email TEXT, counter BIGINT, note TEXT, \
-                 PRIMARY KEY (id), UNIQUE (email), CHECK (counter >= 0));",
-            )
+            .parse_ddl(create)
             .expect("parse create")
             .expect("ddl"),
     )
@@ -10412,16 +9485,9 @@ async fn dml3_spill_counter_fixture(
         store,
         Arc::new(PlannedOnlyTableWriteExecutor::new()),
     );
-    dml.execute(
-        parser
-            .parse_dml(
-                "INSERT INTO ctr (id, email, counter, note) VALUES (1, 'a', 10, 'n1'), (2, 'b', 20, 'n2');",
-            )
-            .expect("parse seed")
-            .expect("dml"),
-    )
-    .await
-    .expect("seed");
+    dml.execute(parser.parse_dml(seed).expect("parse seed").expect("dml"))
+        .await
+        .expect("seed");
     (dml, parser)
 }
 
@@ -10499,6 +9565,37 @@ async fn expired_holders_never_conflict_under_spill_store() {
     dml3_assert_expired_rows_never_conflict(&dml, &parser).await;
 }
 
+/// A table with a JSON and two vector columns flushes to segments, and a vector
+/// a row leaves out reads NULL after it.
+#[tokio::test]
+async fn a_json_and_vector_table_flushes_to_segments() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (dml, _) = dml3_spill_fixture(
+        &temp_dir,
+        "CREATE TABLE jv (id TEXT NOT NULL, doc JSONB, a VECTOR(2), b VECTOR(3), PRIMARY KEY (id));",
+        "INSERT INTO jv (id, a) VALUES ('a', '[1,2]');",
+    )
+    .await;
+    let segments = walkdir::WalkDir::new(temp_dir.path().join("spill"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+        .count();
+    assert!(segments > 0, "the row is in a segment");
+    let (schema, records) = dml.scan_table_records("jv", None).await.expect("scan");
+    let value = |name: &str| {
+        let column = schema
+            .columns
+            .iter()
+            .find(|c| c.name == name)
+            .expect("column");
+        DmlService::record_column_value_for_select(&records[0], column, Some("id"), &schema)
+            .expect("value")
+    };
+    assert_eq!(value("a"), ProximaValue::DenseVector(vec![1.0, 2.0]));
+    assert_eq!(value("b"), ProximaValue::Null);
+}
+
 /// TD-DML-3 (user addendum #2): UPDATE and DO UPDATE rebuild the row from its
 /// full envelope — the TTL (`valid_to_ns`) survives, and EVERY vector column
 /// keeps its own value (not the first embedding copied into all of them).
@@ -10566,6 +9663,147 @@ async fn update_preserves_ttl_and_every_vector_column() {
     .await
     .expect("DO UPDATE");
     check("DO UPDATE").await;
+}
+
+/// An update keeps everything a collection's record holds besides the assigned
+/// column. A SQL table carries the collection writer's markers too, and its row
+/// is still its declared columns only.
+#[tokio::test]
+async fn update_keeps_a_collections_record_and_not_an_adopted_tables() {
+    use proximadb_catalog::table_properties::{
+        ADOPTED_TABLE_PROPERTY, COLLECTION_ID_PROPERTY, COLLECTION_PROVENANCE_PROPERTY,
+        COLLECTION_PROVENANCE_VALUE,
+    };
+    let mut vector = CatalogColumn::new(
+        2,
+        "embedding",
+        ProximaType::DenseVector {
+            element: proximadb_data_model::VectorElement::Float32,
+            dim: 0,
+        },
+    );
+    vector
+        .properties
+        .insert("dimension".to_string(), "2".to_string());
+    let mut collection = CatalogTableSchema::new("c".to_string())
+        .with_column(CatalogColumn::new(0, "oid", ProximaType::String).nullable(false))
+        .with_column(CatalogColumn::new(1, "tier", ProximaType::String))
+        .with_column(vector)
+        .with_column(CatalogColumn::new(3, "props", ProximaType::Json))
+        .with_primary_key(vec!["oid".to_string()]);
+    for (key, value) in [
+        (COLLECTION_ID_PROPERTY, "7"),
+        (COLLECTION_PROVENANCE_PROPERTY, COLLECTION_PROVENANCE_VALUE),
+    ] {
+        collection
+            .properties
+            .insert(key.to_string(), value.to_string());
+    }
+    let mut table = collection.clone();
+    table
+        .properties
+        .insert(ADOPTED_TABLE_PROPERTY.to_string(), "true".to_string());
+
+    let text = |value: &str| ProximaTreeNode::Value(ProximaValue::String(value.to_string()));
+    let mut stored = ProximaRecord {
+        oid: "a".to_string(),
+        ..ProximaRecord::default()
+    };
+    stored.props.insert("note".to_string(), text("kept"));
+    stored.props.insert(
+        "tier".to_string(),
+        ProximaTreeNode::Object(std::iter::once(("deep".to_string(), text("x"))).collect()),
+    );
+    for model in ["m1", "m2"] {
+        stored
+            .embeddings
+            .push(EmbeddingCell::new_fp32(model, "text", 2, vec![1.0, 2.0]));
+    }
+    let update = |stored: &ProximaRecord, schema: &CatalogTableSchema, name: &str, value| {
+        let existing = ExistingRow::Envelope(Box::new(stored.clone()));
+        let values = DmlService::existing_row_values(&existing, schema).expect("values");
+        DmlService::updated_record_from_values(
+            &existing,
+            values,
+            vec![(name.to_string(), value)],
+            None,
+            schema,
+        )
+        .expect("update")
+    };
+
+    // A nested value, two embeddings and an undeclared prop survive.
+    let kept = update(&stored, &collection, "embedding", ProximaValue::Null);
+    assert!(kept.embeddings.is_empty(), "the vector was set to NULL");
+    assert_eq!(kept.props["tier"], stored.props["tier"]);
+    let updated = update(
+        &stored,
+        &collection,
+        "tier",
+        ProximaValue::String("gold".to_string()),
+    );
+    assert_eq!(updated.embeddings, stored.embeddings);
+    let mut want = stored.props.clone();
+    want.insert("tier".to_string(), text("gold"));
+    assert_eq!(updated.props, want);
+    assert_eq!(updated.record_version, stored.record_version + 1);
+
+    // `props` replaces the metadata; the declared column stays.
+    let metadata = serde_json::json!({ "new": 1 });
+    let replaced = update(&stored, &collection, "props", ProximaValue::Json(metadata));
+    let mut names: Vec<_> = replaced.props.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["new", "tier"]);
+
+    // The record's vector is the first vector column's, and not a second one's.
+    let mut image = collection.columns[2].clone();
+    (image.id, image.name) = (4, "image".to_string());
+    image
+        .properties
+        .insert("dimension".to_string(), "3".to_string());
+    let two_vectors = collection.clone().with_column(image);
+    let vectors = |record: &ProximaRecord| {
+        let row = DmlService::project_one_record(record, &two_vectors, &two_vectors.columns)
+            .expect("project");
+        [row[2].clone(), row[4].clone()]
+    };
+    let own = ProximaValue::DenseVector(vec![1.0, 2.0]);
+    let second = ProximaValue::DenseVector(vec![1.0, 2.0, 3.0]);
+    assert_eq!(vectors(&stored), [own.clone(), ProximaValue::Null]);
+    let gold = ProximaValue::String("gold".to_string());
+    let updated = update(&stored, &two_vectors, "tier", gold);
+    assert_eq!(updated.embeddings, stored.embeddings);
+    let both = update(&stored, &two_vectors, "image", second.clone());
+    assert_eq!(vectors(&both), [own, second.clone()]);
+    let only_second = update(&both, &two_vectors, "embedding", ProximaValue::Null);
+    assert_eq!(vectors(&only_second), [ProximaValue::Null, second.clone()]);
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (dml, _) = dml3_counter_fixture(&temp_dir).await;
+    let inserted = dml
+        .build_mutation_record(
+            &["oid".to_string(), "image".to_string()],
+            &[
+                SqlValueLiteral::String("b".to_string()),
+                SqlValueLiteral::String("[1,2,3]".to_string()),
+            ],
+            &two_vectors,
+            RelationalMutationKind::Insert,
+        )
+        .expect("insert");
+    assert_eq!(vectors(&inserted), [ProximaValue::Null, second]);
+
+    // The table's row names its columns; the undeclared prop is dropped.
+    stored.props.insert("oid".to_string(), text("a"));
+    stored.props.insert("tier".to_string(), text("basic"));
+    let updated = update(
+        &stored,
+        &table,
+        "tier",
+        ProximaValue::String("gold".to_string()),
+    );
+    let mut names: Vec<_> = updated.props.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["oid", "tier"]);
 }
 
 /// TD-DML-3 round 3: an update rebuilds the row from its declared columns
@@ -11112,4 +10350,859 @@ fn materialize_retries_a_transient_catalog_read_failure_and_flips() {
 #[serial_test::serial]
 fn materialize_flips_and_collects_when_the_catalog_reads() {
     check_materialize_flip_under_catalog_fault(0, "flip_fault_control");
+}
+
+/// A literal assigned to an integer or REAL column follows PostgreSQL: a value
+/// outside the type is 22003 (it used to be wrapped, `3000000000` stored as
+/// `-1294967296`), a fraction rounds half away from zero, and integer text is
+/// read with its surrounding white space skipped.
+#[test]
+fn column_literals_are_range_checked_and_read_as_postgresql_reads_them() {
+    use SqlValueLiteral as L;
+    let int = |literal: L, ty: ProximaType| DmlService::literal_to_column_integer(&literal, &ty);
+    let real = |literal: L| DmlService::literal_to_column_float(&literal, &ProximaType::Float32);
+    let int_of_float =
+        |literal: L| DmlService::literal_to_column_float(&literal, &ProximaType::Float64);
+    let state = |result: Result<ProximaValue>| match result {
+        Ok(value) => format!("ok: {value:?}"),
+        Err(error) => format!("{}: {error}", dml3_sqlstate(&error)),
+    };
+
+    // Out of range: 22003 with PostgreSQL's message, never a wrapped value.
+    for (literal, ty, expected) in [
+        (
+            L::Integer(3_000_000_000),
+            ProximaType::Int32,
+            "22003: integer out of range",
+        ),
+        (
+            L::Integer(-2_147_483_649),
+            ProximaType::Int32,
+            "22003: integer out of range",
+        ),
+        (
+            L::Integer(40_000),
+            ProximaType::Int16,
+            "22003: smallint out of range",
+        ),
+        (
+            L::Integer(128),
+            ProximaType::Int8,
+            "22003: tinyint out of range",
+        ),
+        (
+            L::Float(9_223_372_036_854_775_808.0),
+            ProximaType::Int64,
+            "22003: bigint out of range",
+        ),
+        (
+            L::Float(2_147_483_647.5),
+            ProximaType::Int32,
+            "22003: integer out of range",
+        ),
+        (
+            L::Float(f64::NAN),
+            ProximaType::Int32,
+            "22003: integer out of range",
+        ),
+        (
+            L::String("3000000000".into()),
+            ProximaType::Int32,
+            "22003: value \"3000000000\" is out of range for type integer",
+        ),
+        (
+            L::String("99999999999999999999".into()),
+            ProximaType::Int64,
+            "22003: value \"99999999999999999999\" is out of range for type bigint",
+        ),
+        (
+            L::String("40000".into()),
+            ProximaType::Int16,
+            "22003: value \"40000\" is out of range for type smallint",
+        ),
+    ] {
+        assert_eq!(
+            state(int(literal.clone(), ty.clone())),
+            expected,
+            "{literal:?} as {ty:?}"
+        );
+    }
+    // In range: the boundaries, rounding half away from zero, and text with
+    // white space around it.
+    for (literal, ty, expected) in [
+        (
+            L::Integer(2_147_483_647),
+            ProximaType::Int32,
+            ProximaValue::Int32(i32::MAX),
+        ),
+        (
+            L::Integer(-2_147_483_648),
+            ProximaType::Int32,
+            ProximaValue::Int32(i32::MIN),
+        ),
+        (
+            L::Integer(-32_768),
+            ProximaType::Int16,
+            ProximaValue::Int16(i16::MIN),
+        ),
+        (
+            L::Integer(i64::MAX),
+            ProximaType::Int64,
+            ProximaValue::Int64(i64::MAX),
+        ),
+        // A float4/float8 value (an explicit float literal or a typed float
+        // parameter) rounds half to EVEN, as PostgreSQL's float→int
+        // assignment cast does: 2.5 → 2, 3.5 → 4. A NUMERIC literal with
+        // the same fraction is the exact text below and rounds half away.
+        (L::Float(2.5), ProximaType::Int32, ProximaValue::Int32(2)),
+        (L::Float(-2.5), ProximaType::Int32, ProximaValue::Int32(-2)),
+        (L::Float(0.5), ProximaType::Int64, ProximaValue::Int64(0)),
+        (L::Float(3.5), ProximaType::Int64, ProximaValue::Int64(4)),
+        (L::Float(3.4999), ProximaType::Int16, ProximaValue::Int16(3)),
+        (
+            L::String(" 7".into()),
+            ProximaType::Int32,
+            ProximaValue::Int32(7),
+        ),
+        (
+            L::String("\t-7 \n".into()),
+            ProximaType::Int64,
+            ProximaValue::Int64(-7),
+        ),
+        (
+            L::String("+7".into()),
+            ProximaType::Int16,
+            ProximaValue::Int16(7),
+        ),
+    ] {
+        assert_eq!(
+            state(int(literal.clone(), ty)),
+            state(Ok(expected)),
+            "{literal:?}"
+        );
+    }
+    // Text that is not an integer is 22P02.
+    for text in ["2.5", "seven", "", "7 7"] {
+        assert_eq!(
+            state(int(L::String(text.into()), ProximaType::Int32)),
+            format!("22P02: invalid input syntax for type integer: \"{text}\""),
+        );
+    }
+
+    // The exact NUMERIC token (what the parser keeps for a number wider
+    // than i64, or that an f64 cannot represent): -9223372036854775809 is
+    // out of range, never wrapped to i64::MIN; a .5 fraction above 2^53
+    // still rounds half away from zero, as NUMERIC does.
+    for (literal, expected) in [
+        (
+            L::NumericText("-9223372036854775809".into()),
+            "22003: bigint out of range",
+        ),
+        (
+            L::NumericText("-9223372036854775808.0".into()),
+            "ok: Int64(-9223372036854775808)",
+        ),
+        (
+            L::NumericText("-9223372036854775809.0".into()),
+            "22003: bigint out of range",
+        ),
+        (
+            L::NumericText("-9223372036854775808.5".into()),
+            "22003: bigint out of range",
+        ),
+        (
+            L::NumericText("4611686018427387904.5".into()),
+            "ok: Int64(4611686018427387905)",
+        ),
+        (
+            L::NumericText("-4611686018427387904.5".into()),
+            "ok: Int64(-4611686018427387905)",
+        ),
+        (
+            L::NumericText("9007199254740992.5".into()),
+            "ok: Int64(9007199254740993)",
+        ),
+        (L::NumericText("1e2".into()), "ok: Int64(100)"),
+        (L::NumericText("2.5e0".into()), "ok: Int64(3)"),
+        (L::NumericText(".5".into()), "ok: Int64(1)"),
+        (L::NumericText("-.5".into()), "ok: Int64(-1)"),
+        (L::NumericText("1e309".into()), "22003: bigint out of range"),
+        (
+            L::NumericText("2147483647.5".into()),
+            "ok: Int64(2147483648)",
+        ),
+    ] {
+        assert_eq!(
+            state(int(literal.clone(), ProximaType::Int64)),
+            expected,
+            "{literal:?}"
+        );
+    }
+
+    // DOUBLE PRECISION: a NUMERIC literal beyond the double range is 22003
+    // (`1e309`), as PostgreSQL raises; an explicit float value (an `inf` /
+    // `NaN` spelling cast to float8) is a value and is stored, and so is the
+    // spelling as TEXT; text that merely parses to infinity (`1e400`) is
+    // 22003, as float8in raises it.
+    assert!(
+        state(int_of_float(L::NumericText("1e309".into()))).starts_with("22003: "),
+        "1e309 into DOUBLE PRECISION"
+    );
+    assert_eq!(
+        state(int_of_float(L::Float(f64::INFINITY))),
+        state(Ok(ProximaValue::Float64(f64::INFINITY))),
+        "an explicit infinity value is stored"
+    );
+    assert_eq!(
+        state(int_of_float(L::Float(f64::NAN))),
+        state(Ok(ProximaValue::Float64(f64::NAN))),
+        "an explicit NaN value is stored"
+    );
+    assert_eq!(
+        state(int_of_float(L::String("inf".into()))),
+        state(Ok(ProximaValue::Float64(f64::INFINITY)))
+    );
+    assert_eq!(
+        state(int_of_float(L::String("Infinity".into()))),
+        state(Ok(ProximaValue::Float64(f64::INFINITY)))
+    );
+    assert!(
+        state(int_of_float(L::String("1e400".into()))).starts_with("22003: "),
+        "text that overflows to infinity is 22003"
+    );
+
+    // REAL: a finite value it cannot hold — too large or too small to stay
+    // representable — is 22003, as PostgreSQL 19 answers for `1e300` and
+    // `1e-50` alike, never `inf` or `0`.
+    for literal in [
+        L::Float(1e300),
+        L::Float(-1e300),
+        L::Float(1e-50),
+        L::Float(1e-46),
+        L::Float(-1e-50),
+        L::Float(1e-300),
+        L::String("1e300".into()),
+    ] {
+        assert!(
+            state(real(literal.clone())).starts_with("22003: "),
+            "{literal:?}"
+        );
+    }
+    // A REAL literal is parsed f32-first: within 1 ulp of the f32 overflow
+    // threshold PostgreSQL stores FLT_MAX, and only past it refuses.
+    assert_eq!(
+        state(real(L::NumericText("3.4028235677973366e38".into()))),
+        state(Ok(ProximaValue::Float32(f32::MAX)))
+    );
+    assert_eq!(
+        state(real(L::NumericText("3.4028235677973365e38".into()))),
+        state(Ok(ProximaValue::Float32(f32::MAX)))
+    );
+    assert!(
+        state(real(L::NumericText("3.4028235677973367e38".into()))).starts_with("22003: "),
+        "past the f32 threshold"
+    );
+    assert!(state(real(L::NumericText("1e-50".into()))).starts_with("22003: "));
+    assert_eq!(
+        state(real(L::Float(1.5))),
+        state(Ok(ProximaValue::Float32(1.5)))
+    );
+    assert_eq!(
+        state(real(L::String(" 2.5 ".into()))),
+        state(Ok(ProximaValue::Float32(2.5)))
+    );
+    assert_eq!(
+        state(real(L::Float(0.0))),
+        state(Ok(ProximaValue::Float32(0.0)))
+    );
+    assert!(state(real(L::String("abc".into()))).starts_with("22P02: "));
+
+    // Zero with an exponent is zero, whatever the exponent: into REAL and
+    // BIGINT alike (the exponent's digits used to be read as an underflow,
+    // and the shift as a magnitude past i128).
+    for literal in ["0e1", "0e10", "0e50", "0e-50", "0.0e10", "0e-400"] {
+        assert_eq!(
+            state(real(L::NumericText(literal.into()))),
+            state(Ok(ProximaValue::Float32(0.0))),
+            "{literal} into REAL"
+        );
+    }
+    for literal in ["0e101", "0e200", "0e+200", "0.0e150", "-0e200"] {
+        assert_eq!(
+            state(int(L::NumericText(literal.into()), ProximaType::Int64)),
+            "ok: Int64(0)",
+            "{literal} into BIGINT"
+        );
+    }
+    // DOUBLE PRECISION: a value that underflows to zero is 22003 — as a
+    // NUMERIC literal and as text — while the smallest subnormal is stored.
+    for literal in [
+        L::NumericText("1e-400".into()),
+        L::NumericText("2.47e-324".into()),
+        L::String("1e-400".into()),
+    ] {
+        assert!(
+            state(int_of_float(literal.clone())).starts_with("22003: "),
+            "{literal:?} into DOUBLE PRECISION"
+        );
+    }
+    assert_eq!(
+        state(int_of_float(L::NumericText("5e-324".into()))),
+        state(Ok(ProximaValue::Float64(5e-324)))
+    );
+    assert_eq!(
+        state(int_of_float(L::NumericText("1e-320".into()))),
+        state(Ok(ProximaValue::Float64(1e-320)))
+    );
+}
+
+/// A NUMERIC token assigned to TEXT is rendered by the numeric output
+/// function — plain decimal notation, no exponent (`1e3` is `1000`, `5e-1` is
+/// `0.5`, `0e1` is `0`), keeping the token's fractional scale (`2.50` stays
+/// `2.50`); it used to store the token verbatim. A token the function does
+/// not read (not a number, a hostile exponent) is left to the caller.
+#[test]
+fn numeric_text_into_text_is_rendered_by_the_output_function() {
+    for (token, expected) in [
+        ("1e3", "1000"),
+        ("5e-1", "0.5"),
+        ("0e1", "0"),
+        ("2.5e2", "250"),
+        ("1E2", "100"),
+        ("0.5e1", "5"),
+        (".0e5", "0"),
+        ("0e200", "0"),
+        ("2.50", "2.50"),
+        ("7.0", "7.0"),
+        ("-1e3", "-1000"),
+        ("+2.5e-1", "0.25"),
+        (".5", "0.5"),
+        ("1.", "1"),
+        ("100", "100"),
+        // Zero at the token's scale, without a sign; leading zeros unprinted.
+        ("0.0", "0.0"),
+        ("0.00", "0.00"),
+        ("-0.0", "0.0"),
+        (".00e5", "0"),
+        ("05e-3", "0.005"),
+        ("05e1", "50"),
+        ("00.50e0", "0.50"),
+        ("1.0e2", "100"),
+        ("0.10", "0.10"),
+        ("123.4500", "123.4500"),
+        ("2.50e1", "25.0"),
+    ] {
+        assert_eq!(
+            DmlService::numeric_output_text(token).as_deref(),
+            Some(expected),
+            "{token}"
+        );
+    }
+    for token in [
+        "x",
+        "1e",
+        "1e+",
+        "1e1x",
+        "1.2.3",
+        "1e999999999",
+        "",
+        "-",
+        "1e-999999999",
+    ] {
+        assert_eq!(DmlService::numeric_output_text(token), None, "{token:?}");
+    }
+}
+
+/// A NUMERIC literal beyond PostgreSQL's numeric format is refused as its
+/// input refuses it (22003 `value overflows numeric format`), never read as
+/// a value: an exponent of 2^30 or more in magnitude (`0e10000000000` was
+/// stored as 0), a display scale past 16383 digits, or a nonzero value with
+/// more than 131072 integer digits. Zero with any exponent the format holds
+/// is zero, and `0.1e131072` / `0.01e131073` are `1e131071`.
+#[test]
+fn numeric_literal_beyond_the_numeric_format_is_an_overflow() {
+    for token in [
+        "0e10000000000",
+        "0e1073741824",
+        "1e1073741824",
+        "1e10000000000",
+        "0e99999999999999999999",
+        "0e-16384",
+        "1e-16384",
+        "1.0e-16383",
+        "10e-16384",
+        "0.0e-16383",
+        "1e131072",
+        "10e131071",
+        "0.1e131073",
+        "1e+131072",
+        "-1e131072",
+        "0e-200000",
+    ] {
+        assert!(DmlService::numeric_literal_overflows(token), "{token}");
+    }
+    for token in [
+        "0",
+        "1",
+        "-1",
+        "1.5",
+        "1e3",
+        "1e400",
+        "1e-400",
+        "0e200",
+        "0e1000000000",
+        "0e1073741823",
+        "0e131072",
+        "0e131073",
+        "0.0e131073",
+        "1e131071",
+        "0.1e131072",
+        "0.01e131073",
+        "0.001e131074",
+        "0.0001e131075",
+        "0e-16383",
+        "1e-16383",
+        "1.0e-16382",
+        "123456789012345678901234567890e131042",
+        "2147483647",
+        "9223372036854775808",
+    ] {
+        assert!(!DmlService::numeric_literal_overflows(token), "{token}");
+    }
+    let error = DmlService::numeric_format_overflow();
+    let violation =
+        proximadb_catalog::relational::find_relational_constraint_violation(&error).expect("typed");
+    assert_eq!(violation.sqlstate(), "22003");
+    assert_eq!(violation.message, "value overflows numeric format");
+}
+
+/// LIKE is defined for text only: a LIKE on a column of any other type has
+/// no operator (42883), named for the column's type and the pattern's, on the
+/// resolution every reader goes through; the legacy reader used to evaluate
+/// it (`i LIKE '1'` matched, a compound `NOT LIKE NULL OR …` deleted every
+/// row). A TEXT column keeps it.
+#[test]
+fn like_on_a_non_text_column_has_no_operator() {
+    let schema = CatalogTableSchema::new("l1")
+        .with_column(CatalogColumn::new(1, "i", ProximaType::Int32))
+        .with_column(CatalogColumn::new(2, "r", ProximaType::Float32))
+        .with_column(CatalogColumn::new(3, "d", ProximaType::Float64))
+        .with_column(CatalogColumn::new(4, "t", ProximaType::String))
+        .with_column(CatalogColumn::new(5, "dt", ProximaType::Date))
+        .with_column(CatalogColumn::new(6, "b", ProximaType::Int64))
+        .with_column(CatalogColumn::new(
+            7,
+            "n",
+            ProximaType::Decimal {
+                precision: 38,
+                scale: 9,
+            },
+        ));
+    let like = |column: &str, negated: bool| RelationalSelectPredicateInput {
+        column_name: column.to_string(),
+        condition: RelationalSelectPredicateCondition::Like {
+            pattern: LikeMatcher::new("%").expect("pattern"),
+            negated,
+        },
+    };
+    for (column, negated, message) in [
+        ("i", false, "operator does not exist: integer ~~ unknown"),
+        ("i", true, "operator does not exist: integer !~~ unknown"),
+        ("r", false, "operator does not exist: real ~~ unknown"),
+        (
+            "d",
+            false,
+            "operator does not exist: double precision ~~ unknown",
+        ),
+        ("dt", true, "operator does not exist: date !~~ unknown"),
+        ("b", false, "operator does not exist: bigint ~~ unknown"),
+        ("n", false, "operator does not exist: numeric ~~ unknown"),
+    ] {
+        let error = DmlService::resolve_select_predicates(&schema, &[like(column, negated)])
+            .expect_err("no operator");
+        let violation = proximadb_catalog::relational::find_relational_constraint_violation(&error)
+            .unwrap_or_else(|| panic!("{column}: {error:#}"));
+        assert_eq!(violation.sqlstate(), "42883", "{column}");
+        assert_eq!(violation.message, message, "{column}");
+    }
+    assert!(DmlService::resolve_select_predicates(&schema, &[like("t", false)]).is_ok());
+}
+
+/// End to end through the DML service: INSERT, UPDATE and ON CONFLICT DO
+/// UPDATE refuse a value outside the column's type with 22003 and leave the
+/// table as it was; a WHERE that compares with NULL matches no row (it used to
+/// fail "Cannot convert NULL to string"); constant integer arithmetic in a
+/// WHERE is evaluated.
+#[tokio::test]
+async fn writes_refuse_out_of_range_values_and_where_handles_null_and_arithmetic() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (dml, parser) = native_table_fixture(
+        &temp_dir,
+        "CREATE TABLE bt (id INT NOT NULL, s SMALLINT, r REAL, fl INT, PRIMARY KEY (id));",
+    )
+    .await;
+    for i in 1..=10 {
+        run_dml(
+            &dml,
+            &parser,
+            &format!("INSERT INTO bt (id, fl) VALUES ({i}, {i});"),
+        )
+        .await
+        .expect("seed");
+    }
+
+    for sql in [
+        "INSERT INTO bt (id) VALUES (3000000000);",
+        "INSERT INTO bt (id) VALUES ('3000000000');",
+        "INSERT INTO bt (id, s) VALUES (11, 40000);",
+        "INSERT INTO bt (id, r) VALUES (12, 1e300);",
+        "UPDATE bt SET fl = 3000000000 WHERE id = 1;",
+        "UPDATE bt SET s = '40000' WHERE id = 1;",
+        "INSERT INTO bt (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET fl = 3000000000;",
+        "INSERT INTO bt (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET s = '40000';",
+        "INSERT INTO bt (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET r = 1e300;",
+    ] {
+        let error = run_dml(&dml, &parser, sql).await.expect_err(sql);
+        assert_eq!(dml3_sqlstate(&error), "22003", "{sql}: {error}");
+    }
+    run_dml(
+        &dml,
+        &parser,
+        "INSERT INTO bt (id, fl) VALUES (' 13 ', 2.5);",
+    )
+    .await
+    .expect("white space around integer text, and a fraction to round");
+
+    async fn ids(
+        dml: &DmlService,
+        parser: &crate::query::sql_frontend::SqlFrontendParser,
+        sql: &str,
+    ) -> Vec<i64> {
+        let mut ids: Vec<i64> = rows_matching(dml, parser, "bt", &["id", "fl"], sql)
+            .await
+            .iter()
+            .map(|row| match (&row[0], &row[1]) {
+                (ProximaValue::Int32(id), ProximaValue::Int32(fl)) => {
+                    // No row was wrapped by a refused write.
+                    assert!((1..=10).contains(fl) || *id == 13, "row {row:?}");
+                    i64::from(*id)
+                }
+                other => panic!("{sql}: row {other:?}"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+    let all: Vec<i64> = (1..=10).chain([13]).collect();
+    assert_eq!(
+        ids(&dml, &parser, "SELECT id, fl FROM bt WHERE id > 0").await,
+        all
+    );
+    assert_eq!(
+        ids(
+            &dml,
+            &parser,
+            "SELECT id, fl FROM bt WHERE id = 13 AND fl = 3"
+        )
+        .await,
+        vec![13]
+    );
+    for (sql, expected) in [
+        (
+            "SELECT id, fl FROM bt WHERE fl > 0 - -5",
+            vec![6, 7, 8, 9, 10],
+        ),
+        (
+            "SELECT id, fl FROM bt WHERE fl > 0 - '-5'",
+            vec![6, 7, 8, 9, 10],
+        ),
+        (
+            "SELECT id, fl FROM bt WHERE fl >= 2 * 4 - 1",
+            vec![7, 8, 9, 10],
+        ),
+        ("SELECT id, fl FROM bt WHERE id = NULL", vec![]),
+        ("SELECT id, fl FROM bt WHERE id <> NULL", vec![]),
+        ("SELECT id, fl FROM bt WHERE id = NULL OR id = 2", vec![2]),
+        ("SELECT id, fl FROM bt WHERE id IN (2, NULL)", vec![2]),
+        ("SELECT id, fl FROM bt WHERE id NOT IN (2, NULL)", vec![]),
+        ("SELECT id, fl FROM bt WHERE id BETWEEN NULL AND 5", vec![]),
+        (
+            "SELECT id, fl FROM bt WHERE id NOT BETWEEN NULL AND 5",
+            vec![6, 7, 8, 9, 10, 13],
+        ),
+        (
+            "SELECT id, fl FROM bt WHERE id NOT BETWEEN 5 AND NULL",
+            vec![1, 2, 3, 4],
+        ),
+    ] {
+        assert_eq!(ids(&dml, &parser, sql).await, expected, "{sql}");
+    }
+    // Decimal arithmetic folds as NUMERIC (3), and an operand that is no
+    // number is refused, not compared as text.
+    assert!(
+        parser
+            .parse_select_where_clause("SELECT id FROM bt WHERE fl > 1.5 * 2")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        parser
+            .parse_select_where_clause("SELECT id FROM bt WHERE fl > 1.5 * 'x'")
+            .is_err()
+    );
+    // UPDATE and DELETE with a NULL comparison touch no row.
+    let update = run_dml(&dml, &parser, "UPDATE bt SET fl = 0 WHERE id = NULL;")
+        .await
+        .expect("update");
+    assert_eq!(update.rows_affected, 0);
+    let delete = run_dml(&dml, &parser, "DELETE FROM bt WHERE fl = NULL;")
+        .await
+        .expect("delete");
+    assert_eq!(delete.rows_affected, 0);
+    assert_eq!(
+        ids(&dml, &parser, "SELECT id, fl FROM bt WHERE id > 0").await,
+        all
+    );
+}
+
+/// The rows of `table`, projected to `columns`, whose WHERE — parsed from
+/// `sql` — the record reader matches.
+async fn rows_matching(
+    dml: &DmlService,
+    parser: &crate::query::sql_frontend::SqlFrontendParser,
+    table: &str,
+    columns: &[&str],
+    sql: &str,
+) -> Vec<Vec<ProximaValue>> {
+    let where_clause = parser
+        .parse_select_where_clause(sql)
+        .unwrap_or_else(|e| panic!("parse {sql}: {e}"));
+    dml.select_table_records_with_projection_where(
+        table,
+        &columns.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+        None,
+        where_clause.as_ref(),
+        None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    .rows
+}
+
+/// The ids of the rows whose WHERE the record reader matches, in id order.
+async fn ids_matching(
+    dml: &DmlService,
+    parser: &crate::query::sql_frontend::SqlFrontendParser,
+    table: &str,
+    sql: &str,
+) -> Vec<i64> {
+    let mut ids: Vec<i64> = rows_matching(dml, parser, table, &["id"], sql)
+        .await
+        .iter()
+        .map(|row| match &row[0] {
+            ProximaValue::Int32(id) => i64::from(*id),
+            other => panic!("{sql}: {other:?}"),
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Parse `sql` as one DML statement and run it against the fixture's service.
+async fn run_dml(
+    dml: &DmlService,
+    parser: &crate::query::sql_frontend::SqlFrontendParser,
+    sql: &str,
+) -> Result<DmlResult> {
+    let statement = parser
+        .parse_dml(sql)
+        .unwrap_or_else(|e| panic!("parse {sql}: {e}"))
+        .unwrap_or_else(|| panic!("{sql} is DML"));
+    dml.execute(statement).await
+}
+
+/// In a TEXT column the empty string is a value and only NULL is unknown:
+/// `txt <> 'a'` and `NOT IN ('z')` answer the empty rows, `txt = ''` answers
+/// exactly them, `IS NULL` never does, and a NULL LIKE pattern answers
+/// nothing. (The empty string used to reach every guard as the NULL marker.)
+#[tokio::test]
+async fn empty_text_is_a_value_and_only_null_is_unknown_in_predicates() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (dml, parser) = native_table_fixture(
+        &temp_dir,
+        "CREATE TABLE tt (id INT NOT NULL, txt TEXT, PRIMARY KEY (id));",
+    )
+    .await;
+    for (id, txt) in [
+        (1, "'a'"),
+        (2, "''"),
+        (3, "NULL"),
+        (4, "'b'"),
+        (5, "''"),
+        (6, "'ab'"),
+        (7, "NULL"),
+    ] {
+        run_dml(
+            &dml,
+            &parser,
+            &format!("INSERT INTO tt (id, txt) VALUES ({id}, {txt});"),
+        )
+        .await
+        .expect("seed");
+    }
+    const NON_EMPTY: &[i64] = &[1, 4, 6];
+    const WITH_EMPTY: &[i64] = &[1, 2, 4, 5, 6];
+    const EMPTY: &[i64] = &[2, 5];
+    for (predicate, expected) in [
+        ("txt <> 'a'", &[2, 4, 5, 6][..]),
+        ("txt != 'a'", &[2, 4, 5, 6][..]),
+        ("txt NOT IN ('a')", &[2, 4, 5, 6][..]),
+        ("txt NOT IN ('z')", WITH_EMPTY),
+        ("txt NOT IN ('')", NON_EMPTY),
+        ("txt LIKE '%'", WITH_EMPTY),
+        ("txt NOT LIKE 'z%'", WITH_EMPTY),
+        ("txt LIKE ''", EMPTY),
+        ("txt NOT LIKE ''", NON_EMPTY),
+        ("txt NOT BETWEEN 'x' AND 'z'", WITH_EMPTY),
+        ("txt BETWEEN '' AND 'b'", WITH_EMPTY),
+        ("txt = ''", EMPTY),
+        ("txt IN ('')", EMPTY),
+        ("txt LIKE NULL", &[][..]),
+        ("txt NOT LIKE NULL", &[][..]),
+        ("txt IS NULL", &[3, 7][..]),
+        ("txt IS NOT NULL", WITH_EMPTY),
+    ] {
+        assert_eq!(
+            ids_matching(
+                &dml,
+                &parser,
+                "tt",
+                &format!("SELECT id FROM tt WHERE {predicate}")
+            )
+            .await,
+            expected,
+            "{predicate}"
+        );
+    }
+    // The same predicates in an UPDATE's and a DELETE's WHERE.
+    let update = run_dml(&dml, &parser, "UPDATE tt SET txt = 'u' WHERE txt = '';")
+        .await
+        .expect("update");
+    assert_eq!(update.rows_affected, 2);
+    assert_eq!(
+        ids_matching(&dml, &parser, "tt", "SELECT id FROM tt WHERE txt = 'u'").await,
+        vec![2, 5]
+    );
+    let delete = run_dml(
+        &dml,
+        &parser,
+        "DELETE FROM tt WHERE txt <> 'u' AND txt IS NOT NULL;",
+    )
+    .await
+    .expect("delete");
+    assert_eq!(delete.rows_affected, 3);
+    assert_eq!(
+        ids_matching(
+            &dml,
+            &parser,
+            "tt",
+            "SELECT id FROM tt WHERE txt IS NOT NULL"
+        )
+        .await,
+        vec![2, 5]
+    );
+    for sql in [
+        "DELETE FROM tt WHERE txt NOT LIKE NULL;",
+        "DELETE FROM tt WHERE txt LIKE NULL;",
+    ] {
+        let delete = run_dml(&dml, &parser, sql).await.expect(sql);
+        assert_eq!(delete.rows_affected, 0, "{sql}");
+    }
+}
+
+/// The store holds no tenant for the rows REST wrote: a filter on it would skip them.
+#[test]
+fn the_tenant_of_a_collection_is_not_pushed_down() {
+    use proximadb_catalog::table_properties::{
+        COLLECTION_PROVENANCE_PROPERTY, COLLECTION_PROVENANCE_VALUE,
+    };
+    let table = CatalogTableSchema::new("c".to_string())
+        .with_column(CatalogColumn::new(1, "tenant_id", ProximaType::String))
+        .with_column(CatalogColumn::new(2, "tier", ProximaType::String));
+    let mut collection = table.clone();
+    collection.properties.insert(
+        COLLECTION_PROVENANCE_PROPERTY.to_string(),
+        COLLECTION_PROVENANCE_VALUE.to_string(),
+    );
+    let equals = |column: usize| {
+        RelationalPredicateTree::Leaf(Box::new(RelationalSelectPredicate {
+            column: table.columns[column].clone(),
+            condition: RelationalSelectPredicateCondition::Comparison {
+                operator: RelationalSelectPredicateOperator::Equal,
+                literal: ProximaValue::String("x".to_string()),
+            },
+        }))
+    };
+    let both = || vec![equals(0), equals(1)];
+    let fields = |tree: &RelationalPredicateTree, schema: &CatalogTableSchema| {
+        let pushed = predicate_tree_to_filter_expression(tree, schema);
+        let text = format!("{pushed:?}");
+        ["tenant_id", "tier"].map(|name| text.contains(name))
+    };
+    let (and, or) = (
+        RelationalPredicateTree::And(both()),
+        RelationalPredicateTree::Or(both()),
+    );
+    assert_eq!(fields(&and, &table), [true, true]);
+    assert_eq!(fields(&or, &table), [true, true]);
+    assert_eq!(fields(&and, &collection), [false, true]);
+    assert_eq!(fields(&or, &collection), [false, false]);
+}
+
+/// A key or an index is probed by the one text its value is stored as, and by
+/// nothing where equal values are stored in several texts: a probe that misses
+/// one of them loses the row, and a lookup that is not probed is a full scan.
+#[test]
+fn a_literal_probes_a_key_only_by_its_one_stored_text() {
+    let decimal = ProximaType::Decimal {
+        precision: 10,
+        scale: 2,
+    };
+    let number = |text: &str| SqlValueLiteral::NumericText(text.to_string());
+    let text = |text: &str| SqlValueLiteral::String(text.to_string());
+    let upper = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11";
+    for (data_type, literal, probe) in [
+        (ProximaType::Int64, number("7"), Some("7")),
+        (ProximaType::Int64, SqlValueLiteral::Integer(7), Some("7")),
+        (ProximaType::Int64, text(" 007 "), Some("7")),
+        (ProximaType::Int64, number("7.5"), None),
+        (decimal.clone(), number("3"), None),
+        (decimal.clone(), SqlValueLiteral::Integer(3), None),
+        (decimal, text("3.00"), None),
+        (ProximaType::Float64, number("3"), None),
+        (ProximaType::Date, text("2026-01-15"), None),
+        (ProximaType::String, text("007"), Some("007")),
+        (
+            ProximaType::Uuid,
+            text(upper),
+            Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+        ),
+        // No probe: the predicate tree refuses these before any row is read.
+        (ProximaType::Int64, text("seven"), None),
+        (ProximaType::Uuid, text("nope"), None),
+        (ProximaType::String, number("7"), None),
+    ] {
+        let column = CatalogColumn::new(1, "k", data_type);
+        let probed = DmlService::probe_values(&column, std::slice::from_ref(&literal));
+        assert_eq!(
+            probed
+                .as_deref()
+                .and_then(<[_]>::first)
+                .and_then(DmlService::key_text)
+                .as_deref(),
+            probe,
+            "{:?} = {literal:?}",
+            column.data_type
+        );
+    }
 }

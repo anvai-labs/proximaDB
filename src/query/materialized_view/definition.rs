@@ -15,9 +15,6 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::refresh::RefreshStrategy;
-use crate::catalog::internal::{
-    CatalogObject, ModelProperties, ObjectSchema, ObjectType, SchemaEnforcementMode,
-};
 use crate::query::federated::{ExecutionResult, FederatedQuery, FederatedQueryPlan};
 
 /// Unique identifier for a materialized view
@@ -438,50 +435,6 @@ impl MaterializedView {
     /// Get the row count of cached data
     pub fn row_count(&self) -> usize {
         self.cached_result.as_ref().map_or(0, |r| r.row_count())
-    }
-
-    /// Convert to catalog object for persistence
-    pub fn to_catalog_object(&self, catalog: &str, namespace: Vec<String>) -> CatalogObject {
-        let columns: Vec<CatalogColumn> = self
-            .schema
-            .iter()
-            .enumerate()
-            .map(|(i, col)| col.to_catalog_column(i as i32 + 1))
-            .collect();
-
-        let object_schema = ObjectSchema {
-            columns,
-            primary_key: Vec::new(),
-            constraints: Vec::new(),
-            indexes: Vec::new(),
-            model_properties: ModelProperties::None,
-            ..Default::default()
-        };
-
-        let mut obj =
-            CatalogObject::new(catalog, namespace, &self.name, ObjectType::MaterializedView)
-                .with_schema(object_schema, SchemaEnforcementMode::Strict);
-
-        // Store MV-specific properties
-        obj.properties
-            .insert("query".to_string(), self.query.clone());
-        obj.properties.insert(
-            "refresh_strategy".to_string(),
-            self.refresh_strategy.to_string(),
-        );
-        obj.properties
-            .insert("state".to_string(), self.state.to_string());
-
-        if let Some(ref last_refresh) = self.last_refresh {
-            obj.properties
-                .insert("last_refresh".to_string(), last_refresh.to_rfc3339());
-        }
-
-        if let Some(ref comment) = self.comment {
-            obj = obj.with_comment(comment);
-        }
-
-        obj
     }
 }
 
@@ -928,25 +881,6 @@ mod tests {
         stats.total_refresh_time_ms.store(1000, Ordering::Relaxed);
 
         assert_eq!(stats.avg_refresh_time_ms(), 100.0);
-    }
-
-    #[test]
-    fn test_mv_to_catalog_object() {
-        let def = MaterializedViewDefinition::new("test_mv", "SELECT * FROM t")
-            .with_schema(vec![
-                ColumnDef::new("id", "int64").nullable(false),
-                ColumnDef::new("name", "string"),
-            ])
-            .with_comment("Test MV");
-
-        let mv = MaterializedView::from_definition(def);
-        let catalog_obj = mv.to_catalog_object("default", vec!["public".to_string()]);
-
-        assert_eq!(catalog_obj.name, "test_mv");
-        assert_eq!(catalog_obj.object_type, ObjectType::MaterializedView);
-        assert_eq!(catalog_obj.schema.columns.len(), 2);
-        assert!(catalog_obj.properties.contains_key("query"));
-        assert!(catalog_obj.properties.contains_key("refresh_strategy"));
     }
 
     // ============================================================================

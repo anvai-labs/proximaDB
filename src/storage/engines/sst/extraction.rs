@@ -48,7 +48,7 @@ impl VectorExtractor for SstExtractor {
         }
 
         // Convert file:// URLs to local paths if needed. SST strips upfront
-        // (unlike nova/raptor/swift, which strip only for the existence
+        // (unlike nova/raptor, which strip only for the existence
         // check) because UnifiedSstableReader wants local paths.
         let file_paths: Vec<String> = request
             .file_paths
@@ -162,7 +162,7 @@ impl VectorExtractor for SstExtractor {
                         // rehydrate as String and silently diverge). Display
                         // surfaces read through the canonical converter, not
                         // this extractor. KNOWN family divergence (tracked
-                        // in TD-PROTO-2): helix/swift still render the
+                        // in TD-PROTO-2): helix still render the
                         // canonical spelling and raptor its raw prost
                         // envelope — all feed the same AXIS rehydration, so
                         // recovered-record filtering diverges per engine

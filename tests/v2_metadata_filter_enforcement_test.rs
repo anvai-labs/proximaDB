@@ -14,91 +14,15 @@
 //! most reliable end-to-end proof that the filter predicate is applied.
 
 use std::collections::BTreeSet;
-use std::net::TcpListener;
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use serde_json::json;
-use tempfile::TempDir;
 use tokio::time::sleep;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
+#[path = "common/pg_server.rs"]
+mod pg_server;
 
-struct TestServer {
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
-
-impl TestServer {
-    async fn start() -> anyhow::Result<Self> {
-        let rest_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = free_port();
-        config.api.arrow_flight_port = free_port();
-        config.api.pg_port = Some(free_port());
-        config.api.unified_mode = false;
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match http.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!("REST didn't become ready in 15s");
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-
-        Ok(Self {
-            rest_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
-    }
-
-    fn base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
+use pg_server::TestPgServer;
 
 fn ids(values: &[serde_json::Value]) -> BTreeSet<String> {
     values
@@ -114,13 +38,13 @@ fn ids(values: &[serde_json::Value]) -> BTreeSet<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_metadata_filter_is_enforced_on_all_paths() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
         .build()
         .unwrap();
-    let base = server.base_url();
+    let base = server.rest_url();
     let collection = format!(
         "ftest_{}",
         std::time::SystemTime::now()
@@ -352,13 +276,13 @@ fn prop_as_str(props: &serde_json::Value, key: &str) -> Option<String> {
 ///   4xx instead of 200-acked and silently dropped by the batch processor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn documents_tenant_stamp_hybrid_tenant_filter_and_ack_contract() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
         .build()
         .unwrap();
-    let base = server.base_url();
+    let base = server.rest_url();
     let collection = format!(
         "dtest_{}",
         std::time::SystemTime::now()

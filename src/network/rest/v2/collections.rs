@@ -70,19 +70,16 @@ fn non_negative_stat(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
-/// Record count for a wire response: `Some` only when the server actually knows.
-///
-/// An absent stats block means the counter was never written, which is NOT the
-/// same as an empty collection — the write path does not call
-/// `MetadataStore::update_stats`, so a populated collection routinely has none.
-/// Both endpoints used to coerce that into `0` (`unwrap_or_default()` on the
-/// detail path, `map_or(0, ..)` on the list path), producing a confident wrong
-/// answer indistinguishable from "empty". That cost one downstream project a
-/// false durability bug report before the cause was found (#1527).
+/// Report the persisted count when available. Collection creation seeds zero
+/// and server flushes can update the byte total independently of the count.
+/// With no count watermark, zero is ambiguous even when the stats block is
+/// present. Surface that as unknown on both REST endpoints (#1527).
 fn record_count_for_wire(
     stats: Option<&crate::proto::proximadb_v1::CollectionStats>,
 ) -> Option<u64> {
-    stats.map(|s| non_negative_stat(s.vector_count))
+    stats
+        .and_then(|stats| u64::try_from(stats.vector_count).ok())
+        .filter(|count| *count > 0)
 }
 
 /// Map a canonical-collection operation error onto its REST v2 wire shape.
@@ -221,9 +218,9 @@ pub struct CreateCollectionV2Request {
     pub dimension: u32,
     /// Storage engine selection
     ///
-    /// Options: "auto", "sst", "helix", "swift", "nova", "raptor", "tst"
+    /// Options: "auto", "sst", "helix", "nova", "raptor", "tst"
     /// Default: "auto" (system selects optimal engine)
-    /// ("viper" is no longer accepted — deprecated by ADR-093)
+    /// ("viper" and "swift" are no longer accepted — removed by ADR-093 and ADR-096 §3)
     /// `storage_engine` is accepted as an alias.
     #[serde(alias = "storage_engine")]
     pub engine: Option<String>,
@@ -281,7 +278,9 @@ pub struct CreateCollectionV2Request {
     /// Per-collection cold/warm search routing policy (ADR-028). When omitted,
     /// the system decides cost-derived (`mode = "auto"`). Owners with hard SLAs
     /// override here; query-time precedence is per-query `search_mode` > this
-    /// policy > cost-model auto-default.
+    /// policy > cost-model auto-default. Its `shortlist_multiplier` and `nprobe`
+    /// size the SST cascade's shortlist and coarse probe for this collection
+    /// (ADR-104 D4).
     pub index_policy: Option<IndexPolicyInput>,
     /// Free-text description, persisted on the collection config.
     pub description: Option<String>,
@@ -316,6 +315,22 @@ pub struct CreateCollectionV2Request {
     /// admission with the configured ids listed.
     #[serde(default)]
     pub pool_id: Option<String>,
+    /// Per-collection PAX vector base quantization strategy (TD-RESTQUANT-1).
+    ///
+    /// Controls the base vector column encoding written by SST PAX flushes and
+    /// compaction (distinct from `quantization`, which configures legacy ANN
+    /// index quantization levels).
+    ///
+    /// Accepted values (case-insensitive):
+    /// - `"rabitq"` (default when omitted): RaBitQ 1-bit codes + tier-2 rerank
+    /// - `"sq8"`: 8-bit scalar quantization
+    /// - `"rawf32"` (aliases: `"raw_f32"`, `"raw"`, `"f32"`): exact raw f32
+    /// - `"auto"`: defer to the block writer's env-driven legacy selector
+    ///
+    /// Unrecognized values (including empty or whitespace-only strings) are
+    /// rejected with 400.
+    #[serde(default)]
+    pub pax_vector_quant: Option<String>,
 }
 
 /// REST input for the per-collection index routing policy (mirrors proto
@@ -328,22 +343,30 @@ pub struct IndexPolicyInput {
     /// The engine modes force the collection onto that engine/route.
     pub mode: Option<String>,
     /// Cold-start index warming: "auto" (default) | "eager" | "lazy" | "never".
-    /// Index/auto modes only — rejected when `mode = "exact"`.
+    /// Index/auto modes only — rejected when `mode = "exact"`. Reserved: it is
+    /// stored and returned, and no component reads it yet.
     pub rehydrate: Option<String>,
     /// Exact-scan byte budget override (bytes). 0/omitted ⇒ cost-model default
     /// for the storage class.
     pub byte_budget: Option<u64>,
-    /// nprobe override for index modes. 0/omitted ⇒ cost-derived. Rejected when
+    /// Coarse cells probed. 0/omitted ⇒ cost-derived. On the SST cascade this is
+    /// the number of coarse cells each segment's probe reads. Rejected when
     /// `mode = "exact"`.
     pub nprobe: Option<u32>,
+    /// Shortlist multiplier for the SST cascade (ADR-104 D4): each segment keeps
+    /// `top_k × shortlist_multiplier` rows for the rerank, never fewer than
+    /// `top_k` and never more than the segment (or the filter's matching rows)
+    /// holds. 0/omitted ⇒ the legacy formula, `max(top_k × 100, 1% of the rows,
+    /// 1000)`. Rejected when `mode = "exact"`.
+    pub shortlist_multiplier: Option<u32>,
 }
 
 /// ADR-028: validate a REST `IndexPolicyInput` and map it onto the proto
 /// `IndexPolicy`, fail-closed. Modes and rehydrate strings are checked against
-/// allowlists, and the validity matrix is enforced: `rehydrate`/`nprobe` are
-/// index/auto concepts and are rejected when `mode = "exact"` (exact builds no
-/// index). Strings are normalized to lowercase so downstream consumers match
-/// case-insensitively.
+/// allowlists, and the validity matrix is enforced: `rehydrate`, `nprobe` and
+/// `shortlist_multiplier` are index/auto concepts and are rejected when
+/// `mode = "exact"` (exact builds no index and keeps no shortlist). Strings are
+/// normalized to lowercase so downstream consumers match case-insensitively.
 fn build_index_policy(
     input: IndexPolicyInput,
 ) -> Result<crate::proto::proximadb_v1::IndexPolicy, ApiError> {
@@ -376,6 +399,7 @@ fn build_index_policy(
     }
 
     let nprobe = input.nprobe.unwrap_or(0);
+    let shortlist_multiplier = input.shortlist_multiplier.unwrap_or(0);
 
     // Validity matrix (fail-closed): exact builds no index, so index-only knobs
     // are contradictory with it.
@@ -391,6 +415,12 @@ fn build_index_policy(
                     .to_string(),
             ));
         }
+        if shortlist_multiplier != 0 {
+            return Err(ApiError::InvalidArgument(
+                "index_policy.shortlist_multiplier is invalid with mode='exact' (the exact scan keeps no shortlist)"
+                    .to_string(),
+            ));
+        }
     }
 
     Ok(crate::proto::proximadb_v1::IndexPolicy {
@@ -398,6 +428,7 @@ fn build_index_policy(
         rehydrate,
         byte_budget: input.byte_budget.unwrap_or(0),
         nprobe,
+        shortlist_multiplier,
     })
 }
 
@@ -685,6 +716,10 @@ pub struct CreateCollectionV2Response {
     pub proxima_record_enabled: bool,
     /// Schema ID (if schema was defined)
     pub schema_id: Option<String>,
+    /// Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+    /// `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pax_vector_quant: Option<String>,
     /// Creation timestamp
     pub created_at: String,
 }
@@ -777,16 +812,17 @@ async fn create_collection_v2_checked(
 
     // Validate engine if specified
     let engine = request.engine.as_deref().unwrap_or("auto");
-    // "viper" deliberately excluded (TD-VIPER-1 / ADR-093): the engine was
-    // removed at S3 and is no longer selectable. Reject it here with a proper
-    // 400 rather than letting it fall through to CollectionService's
+    // "viper" (ADR-093), "swift" (ADR-096 §3), and "cedar" (retired in favor of
+    // CanonicalDocumentStore) are deliberately excluded. Reject them here with a
+    // proper 400 rather than letting them fall through to CollectionService's
     // generic 500 (ApiError::Internal) three layers down.
-    let valid_engines = ["auto", "sst", "helix", "swift", "nova", "raptor", "tst"];
+    let valid_engines = ["auto", "sst", "helix", "nova", "raptor", "tst"];
     if !valid_engines.contains(&engine) {
-        let hint = if engine == "viper" {
-            " (VIPER was removed, ADR-093 — use sst/nova/helix instead)"
-        } else {
-            ""
+        let hint = match engine {
+            "viper" => " (VIPER was removed, ADR-093 — use sst/nova/helix instead)",
+            "swift" => " (SWIFT was retired, ADR-096 §3 — use sst/nova/helix instead)",
+            "cedar" => " (CEDAR was retired in favor of CanonicalDocumentStore)",
+            _ => "",
         };
         return Err(ApiError::InvalidArgument(format!(
             "Invalid storage engine '{}'{hint}. Valid engines: {:?}",
@@ -1060,6 +1096,25 @@ async fn create_collection_v2_checked(
     // refused there with the list; empty normalizes to the default pool).
     let pool_id = request.pool_id.take().filter(|raw| !raw.trim().is_empty());
 
+    // TD-RESTQUANT-1: parse + validate the per-collection PAX base quantization
+    // fail-closed (unrecognized strings — including empty or whitespace-only —
+    // are rejected with 400 rather than silently mapped to Auto/default).
+    let pax_vector_quant = match request.pax_vector_quant.take() {
+        None => None,
+        Some(raw) => {
+            let Some((canonical, _)) =
+                crate::storage::engines::sst::flush::parse_pax_vector_quant(&raw)
+            else {
+                return Err(ApiError::InvalidArgument(format!(
+                    "Invalid pax_vector_quant '{}'. Valid values: \"rabitq\", \"sq8\", \
+                     \"rawf32\" (aliases: \"raw_f32\", \"raw\", \"f32\"), \"auto\"",
+                    raw
+                )));
+            };
+            Some(canonical.to_string())
+        }
+    };
+
     // ADR-028: validate + map the optional index routing policy. Fail-closed on
     // nonsensical combinations (the mode×rehydrate/nprobe validity matrix) so a
     // bad policy is rejected at create rather than silently ignored at query time.
@@ -1080,6 +1135,7 @@ async fn create_collection_v2_checked(
         tags: request.tags.take().unwrap_or_default(),
         enable_proxima_record: Some(proxima_record_enabled),
         description: request.description.take(),
+        pax_vector_quant,
         storage_class,
         default_access_tier,
         pool_id,
@@ -1137,6 +1193,14 @@ async fn create_collection_v2_checked(
                 .map(|c| c.id.clone())
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| request.name.clone());
+            let resolved_pax_vector_quant = Some(
+                crate::storage::engines::sst::flush::pax_vector_quant_label(
+                    crate::storage::engines::sst::flush::resolve_pax_vector_quant(
+                        resp.collection.as_ref(),
+                    ),
+                )
+                .to_string(),
+            );
             let response = CreateCollectionV2Response {
                 collection_id: canonical_id,
                 name: request.name,
@@ -1144,6 +1208,7 @@ async fn create_collection_v2_checked(
                 engine: engine.to_string(),
                 proxima_record_enabled,
                 schema_id,
+                pax_vector_quant: resolved_pax_vector_quant,
                 created_at: chrono::Utc::now().to_rfc3339(),
             };
 
@@ -1179,6 +1244,16 @@ pub struct CollectionV2Response {
     /// (e.g. "EMBEDDING_PRECISION_FP16"). `None` when the collection didn't
     /// set a non-default (Unspecified/Fp32) precision.
     pub canonical_embedding_precision: Option<String>,
+    /// Resolved PAX vector base quantization strategy for this collection
+    /// (TD-RESTQUANT-1): `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+    ///
+    /// Resolved via the same precedence as SST PAX flushes
+    /// (`resolve_pax_vector_quant`: kill-switch / `pax_vector_format:off` >
+    /// per-collection `pax_vector_quant` > `PROXIMADB_PAX_VECTOR_QUANT` >
+    /// default `"rabitq"`). Optional in the schema for wire compatibility with
+    /// older servers; always populated by this server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pax_vector_quant: Option<String>,
     /// Resolved desired storage class (TD-TIER-1 SC1):
     /// "economy" | "balanced" (default) | "performance".
     pub storage_class: String,
@@ -1296,14 +1371,8 @@ pub struct QuantizationConfigOutput {
 /// Collection statistics for v2 API
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CollectionStatsV2 {
-    /// Total number of records, or `null` when the server does not know.
-    ///
-    /// `null` is a real answer here, not a gap. The counter is maintained by
-    /// `MetadataStore::update_stats`, which the record write path does not call,
-    /// so a collection that has never had stats written carries none. Reporting
-    /// `0` in that case is a *confident wrong answer* — indistinguishable from a
-    /// genuinely empty collection, and it cost one downstream project a false
-    /// durability bug report before the cause was found (#1527).
+    /// Last recorded collection count, or `null` when unknown.
+    /// This value can lag writes and deletes.
     pub record_count: Option<u64>,
     /// Total storage size in bytes
     pub storage_size_bytes: u64,
@@ -1373,10 +1442,15 @@ pub async fn get_collection_v2(
             let Some(collection) = resp.collection else {
                 return Err(ApiError::CollectionNotFound(collection_id));
             };
+            let resolved_pax_vector_quant = Some(
+                crate::storage::engines::sst::flush::pax_vector_quant_label(
+                    crate::storage::engines::sst::flush::resolve_pax_vector_quant(Some(
+                        &collection,
+                    )),
+                )
+                .to_string(),
+            );
             let config = collection.config.unwrap_or_default();
-            // Read the count off the Option *before* unwrapping: an absent stats
-            // block means "unknown", and `unwrap_or_default()` below would turn
-            // that into a reported 0.
             let record_count = record_count_for_wire(collection.stats.as_ref());
             let stats = collection.stats.unwrap_or_default();
 
@@ -1497,6 +1571,7 @@ pub async fn get_collection_v2(
                 canonical_embedding_precision: collection_embedding_precision_label(
                     config.canonical_embedding_precision,
                 ),
+                pax_vector_quant: resolved_pax_vector_quant,
                 // TD-TIER-1 SC1: echo the resolved desired class and the
                 // observed status (the handler's projection is authoritative;
                 // fall back to computing it from the config for callers whose
@@ -1591,8 +1666,12 @@ pub struct CollectionV2Summary {
     pub engine: String,
     /// Whether ProximaRecord is enabled
     pub proxima_record_enabled: bool,
-    /// Record count (if include_stats is true)
+    /// Last recorded count when include_stats is true and a count is available.
     pub record_count: Option<u64>,
+    /// Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+    /// `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pax_vector_quant: Option<String>,
 }
 
 /// GET /api/v2/collections
@@ -1679,14 +1758,19 @@ pub async fn list_collections_v2(
                         proxima_record_enabled: cfg
                             .and_then(|c| c.enable_proxima_record)
                             .unwrap_or(false),
-                        // `map_or(0, ..)` reported 0 for a collection whose
-                        // stats were never written — the same fabricated answer
-                        // the detail endpoint gave. Absent stats now stay absent.
                         record_count: if include_stats {
                             record_count_for_wire(c.stats.as_ref())
                         } else {
                             None
                         },
+                        pax_vector_quant: Some(
+                            crate::storage::engines::sst::flush::pax_vector_quant_label(
+                                crate::storage::engines::sst::flush::resolve_pax_vector_quant(
+                                    Some(c),
+                                ),
+                            )
+                            .to_string(),
+                        ),
                     }
                 })
                 .collect();
@@ -2736,8 +2820,10 @@ pub async fn get_collection_route_health_v2(
     let distance_metric_str = collection_distance_metric_label(config.distance_metric).to_string();
     let recall_probe_state = match &state.recall_probe_gate {
         Some(gate) => {
-            let scope =
-                crate::catalog::ProbeScope::new(tenant.tenant_id.clone(), collection_id.clone());
+            // The gate is the observer's, keyed by the collection's canonical
+            // id — never by the name or id the URL addressed it with
+            // (TD-COLLNAME-1 PR-2): the AXIS probe records under this key.
+            let scope = crate::catalog::ProbeScope::for_collection(&collection.id);
             RecallProbeLiveState::Wired {
                 gate_open: gate.is_open(&scope).await,
             }
@@ -3834,47 +3920,26 @@ pub async fn post_collection_recluster_v2(
 mod tests {
     use super::*;
 
-    /// "Unknown" and "empty" must not look the same on the wire.
-    ///
-    /// The counter is maintained by `MetadataStore::update_stats`, which the
-    /// record write path never calls, so a populated collection routinely has no
-    /// stats block. Coercing that to `0` gives a confident wrong answer that is
-    /// indistinguishable from a genuinely empty collection — a downstream project
-    /// read it as data loss and filed a durability bug against us (#1527).
     #[test]
-    fn record_count_is_none_when_the_server_has_no_stats() {
-        assert_eq!(
-            record_count_for_wire(None),
-            None,
-            "an absent stats block means unknown; reporting 0 claims the collection is empty"
-        );
+    fn record_count_is_unknown_without_a_usable_persisted_count() {
+        assert_eq!(record_count_for_wire(None), None);
+        for vector_count in [0, -5] {
+            let stats = crate::proto::proximadb_v1::CollectionStats {
+                vector_count,
+                data_size_bytes: 1978,
+                ..Default::default()
+            };
+            assert_eq!(record_count_for_wire(Some(&stats)), None);
+        }
     }
 
     #[test]
-    fn record_count_reports_a_known_value_including_a_real_zero() {
+    fn record_count_reports_a_positive_persisted_value() {
         let populated = crate::proto::proximadb_v1::CollectionStats {
             vector_count: 1_000,
             ..Default::default()
         };
         assert_eq!(record_count_for_wire(Some(&populated)), Some(1_000));
-
-        // A written zero is a real answer and must survive as Some(0) — the point
-        // is to distinguish "known to be empty" from "not known".
-        let genuinely_empty = crate::proto::proximadb_v1::CollectionStats {
-            vector_count: 0,
-            ..Default::default()
-        };
-        assert_eq!(record_count_for_wire(Some(&genuinely_empty)), Some(0));
-    }
-
-    /// A negative count is corruption, not a value to forward.
-    #[test]
-    fn record_count_clamps_a_negative_count_rather_than_wrapping() {
-        let corrupt = crate::proto::proximadb_v1::CollectionStats {
-            vector_count: -5,
-            ..Default::default()
-        };
-        assert_eq!(record_count_for_wire(Some(&corrupt)), Some(0));
     }
 
     #[test]
@@ -4042,6 +4107,44 @@ mod tests {
 
         // Unknown top-level fields remain a deserialization failure.
         let unknown_field = r#"{ "name": "t", "dimension": 8, "storage_classz": "x" }"#;
+        assert!(serde_json::from_str::<CreateCollectionV2Request>(unknown_field).is_err());
+    }
+
+    /// TD-RESTQUANT-1: `pax_vector_quant` deserializes cleanly on the strict
+    /// create DTO, stays `None` when omitted, and its fail-closed parser
+    /// accepts canonical names + aliases while rejecting unknown/empty values.
+    #[test]
+    fn test_create_request_pax_vector_quant_deserialization() {
+        let with_quant = r#"{
+            "name": "vectors",
+            "dimension": 128,
+            "pax_vector_quant": "raw_f32"
+        }"#;
+        let request: CreateCollectionV2Request = serde_json::from_str(with_quant).unwrap();
+        assert_eq!(request.pax_vector_quant, Some("raw_f32".to_string()));
+
+        let without_quant = r#"{ "name": "vectors", "dimension": 128 }"#;
+        let request: CreateCollectionV2Request = serde_json::from_str(without_quant).unwrap();
+        assert_eq!(request.pax_vector_quant, None);
+
+        assert_eq!(
+            crate::storage::engines::sst::flush::parse_pax_vector_quant("raw_f32"),
+            Some(("rawf32", proximadb_block_format::VectorQuant::RawF32))
+        );
+        assert_eq!(
+            crate::storage::engines::sst::flush::parse_pax_vector_quant("nonsense"),
+            None
+        );
+        assert_eq!(
+            crate::storage::engines::sst::flush::parse_pax_vector_quant(""),
+            None
+        );
+        assert_eq!(
+            crate::storage::engines::sst::flush::parse_pax_vector_quant("   "),
+            None
+        );
+
+        let unknown_field = r#"{ "name": "t", "dimension": 8, "pax_vector_quantz": "sq8" }"#;
         assert!(serde_json::from_str::<CreateCollectionV2Request>(unknown_field).is_err());
     }
 
@@ -5474,6 +5577,7 @@ mod tests {
             distance_metric: "cosine".into(),
             proxima_record_enabled: false,
             canonical_embedding_precision: None,
+            pax_vector_quant: Some("rabitq".into()),
             schema: None,
             stats: CollectionStatsV2 {
                 // Some(0), not 0: the field is Option<u64> now so "unknown" and
@@ -5518,6 +5622,7 @@ mod tests {
             rehydrate: None,
             byte_budget: None,
             nprobe: None,
+            shortlist_multiplier: None,
         }
     }
 
@@ -5528,12 +5633,14 @@ mod tests {
             rehydrate: None,
             byte_budget: None,
             nprobe: None,
+            shortlist_multiplier: None,
         })
         .expect("auto policy is valid");
         assert_eq!(p.mode, "auto");
         assert_eq!(p.rehydrate, "auto");
         assert_eq!(p.byte_budget, 0);
         assert_eq!(p.nprobe, 0);
+        assert_eq!(p.shortlist_multiplier, 0);
     }
 
     #[test]
@@ -5562,6 +5669,7 @@ mod tests {
             rehydrate: Some("eager".into()),
             byte_budget: None,
             nprobe: None,
+            shortlist_multiplier: None,
         })
         .unwrap_err();
         assert!(matches!(err, ApiError::InvalidArgument(_)));
@@ -5574,6 +5682,34 @@ mod tests {
             rehydrate: None,
             byte_budget: None,
             nprobe: Some(16),
+            shortlist_multiplier: None,
+        })
+        .unwrap_err();
+        assert!(matches!(err, ApiError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn index_policy_keeps_a_shortlist_multiplier() {
+        let p = build_index_policy(IndexPolicyInput {
+            mode: Some("auto".into()),
+            rehydrate: None,
+            byte_budget: None,
+            nprobe: None,
+            shortlist_multiplier: Some(20),
+        })
+        .expect("auto + shortlist_multiplier is valid");
+        assert_eq!(p.shortlist_multiplier, 20);
+        assert_eq!(p.mode, "auto");
+    }
+
+    #[test]
+    fn index_policy_rejects_shortlist_multiplier_with_exact() {
+        let err = build_index_policy(IndexPolicyInput {
+            mode: Some("exact".into()),
+            rehydrate: None,
+            byte_budget: None,
+            nprobe: None,
+            shortlist_multiplier: Some(20),
         })
         .unwrap_err();
         assert!(matches!(err, ApiError::InvalidArgument(_)));
@@ -5588,6 +5724,7 @@ mod tests {
             rehydrate: None,
             byte_budget: Some(8 * 1024 * 1024),
             nprobe: None,
+            shortlist_multiplier: None,
         })
         .expect("exact + byte_budget is valid");
         assert_eq!(p.mode, "exact");
@@ -5601,6 +5738,7 @@ mod tests {
             rehydrate: Some("whenever".into()),
             byte_budget: None,
             nprobe: None,
+            shortlist_multiplier: None,
         })
         .unwrap_err();
         assert!(matches!(err, ApiError::InvalidArgument(_)));

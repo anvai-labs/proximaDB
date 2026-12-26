@@ -200,7 +200,7 @@ impl ProximaDB {
         // dedicated registry. Idempotent (OnceLock-backed). The
         // `/metrics/prometheus` endpoint appends this registry's text
         // to the legacy exporter output, so the
-        // `proximadb_embedding_precision_canonical_bytes` family
+        // `proximadb_embedding_ingested_bytes_total` family
         // surfaces on every scrape. Without this call, the family
         // exists in code but is invisible to operators.
         crate::observability::precision_metrics::init_precision_metrics();
@@ -348,12 +348,17 @@ impl ProximaDB {
         // gateway/result-egress path; the classifier (`classify_client`) is live.
         crate::metrics::consumption_metrics::install_network_scope_map(None);
 
-        let (shared_services, collection_service) = network::multi_server::SharedServices::new(
-            Some(metrics_collector.clone()),
-            &config.storage,
-            Some(orchestrator.clone()),
-            Some(&config),
-            network::multi_server::ServiceProfile::Server,
+        // ADR-100 D3: the provider requests a boot issues belong to the
+        // operator (the `boot` scope); a collection's own recovery inside it
+        // opens that collection's scope and keeps its owner.
+        let (shared_services, collection_service) = crate::observability::io_trace::in_boot_scope(
+            network::multi_server::SharedServices::new(
+                Some(metrics_collector.clone()),
+                &config.storage,
+                Some(orchestrator.clone()),
+                Some(&config),
+                network::multi_server::ServiceProfile::Server,
+            ),
         )
         .await?;
         tracing::info!("✅ ProximaDB::new - SharedServices created with unified CollectionService");
@@ -808,14 +813,8 @@ impl ProximaDB {
         // Phase 2H wiring (drainer half): spawn the drainer only when
         // queue_client is Some — otherwise async ingest degrades to
         // inline embed in the REST handler.
-        let drainer = if let Some(ref qc) = queue_client {
-            // resolved_queue is always Some when queue_client is Some
-            // (they're built from the same condition), so unwrapping
-            // here is safe.
-            #[allow(clippy::expect_used)]
-            let rq = resolved_queue
-                .as_ref()
-                .expect("queue_client → resolved_queue");
+        let drainer = if let (Some(qc), Some(rq)) = (queue_client.as_ref(), resolved_queue.as_ref())
+        {
             // BulkLoader's per-engine bulk-load fallback uses this
             // as the storage root when an override needs a base_path.
             // The canonical source is `config.storage.storage_locations[0].url`
@@ -901,6 +900,22 @@ impl ProximaDB {
             .and_then(|ms| ms.shared_services.canonical_record_store.clone())
     }
 
+    /// Opt in to strict native execution of admitted published Iceberg SQL
+    /// over pgwire. The resolver is scoped to this server instance.
+    #[cfg(feature = "native-sql-tiles")]
+    pub async fn new_with_published_host(
+        config: core::Config,
+        host: crate::query::execution::native_published::Host,
+    ) -> anyhow::Result<Self> {
+        let mut db = Self::new(config).await?;
+        let server = db
+            .multi_server
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("pgwire server is unavailable"))?;
+        server.published_host = Some(host);
+        Ok(db)
+    }
+
     /// Start all database services (network listeners, background tasks, WAL recovery).
     pub async fn start(&mut self) -> anyhow::Result<()> {
         tracing::info!("🚀 ProximaDB::start - Starting database services...");
@@ -959,8 +974,7 @@ impl ProximaDB {
         );
         {
             let mut storage = self.storage.write().await;
-            storage
-                .start()
+            crate::observability::io_trace::in_boot_scope(storage.start())
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to start storage engine: {}", e))?;
         }
@@ -971,11 +985,13 @@ impl ProximaDB {
             "🌳 ProximaDB::start - Step 2: Recovering graphs from persistent storage..."
         );
         if let Some(ref multi_server) = self.multi_server {
-            match multi_server
-                .shared_services
-                .graph_service
-                .recover_all_graphs()
-                .await
+            match crate::observability::io_trace::in_boot_scope(
+                multi_server
+                    .shared_services
+                    .graph_service
+                    .recover_all_graphs(),
+            )
+            .await
             {
                 Ok(()) => {
                     tracing::info!("✅ ProximaDB::start - Graphs recovered successfully");
@@ -996,18 +1012,6 @@ impl ProximaDB {
         tracing::info!(
             "✅ ProximaDB::start - Assignment recovery completed (or skipped if no service)"
         );
-
-        // Step 4: Recover vectors from write buffer (in-memory data)
-        tracing::info!("🔄 ProximaDB::start - Step 4: Recovering vectors from write buffer...");
-        if let Some(ref multi_server) = self.multi_server {
-            multi_server
-                .shared_services
-                .recover_vectors_from_write_buffer(&self.storage)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!("Failed to recover vectors from write buffer: {}", e)
-                })?;
-        }
 
         // TD-CACHE-1 S2: background restart warming — replay per-tenant
         // warm-set manifests (demand-proven hot ranges from the previous
@@ -1130,7 +1134,11 @@ impl ProximaDB {
         tracing::info!("🎯 ProximaDB::start - Step 5: Initializing RL Query Planner...");
         self.init_rl_planner().await?;
 
-        // Step 6: Start multi-server (HTTP and gRPC on separate ports)
+        // Step 6: Start multi-server (HTTP and gRPC on separate ports).
+        // ADR-100 D3: this binds the listeners, so it must run OUTSIDE the
+        // operator's `boot` scope — the I/O steps above are wrapped
+        // individually, and nothing may wrap this call or `start()` as a
+        // whole (`the_boot_scope_ends_before_the_listeners_bind` holds it).
         tracing::info!(
             "🌐 ProximaDB::start - Step 6: Starting multi-server (gRPC:5679 + REST:5678)..."
         );
@@ -1779,12 +1787,26 @@ impl ProximaDB {
     }
 
     /// Force-flush a collection's WAL/memtable to persisted engine storage
-    /// (test/ops helper). Resolves the user-facing name to the canonical id
-    /// first, then drains the WAL so subsequent reads must come from storage.
+    /// (test/ops helper), then drains the WAL so subsequent reads must come
+    /// from storage.
+    ///
+    /// `collection` is a catalog object id (any tenant's collection) or a name
+    /// in the default tenant: this helper carries no tenant, and a name never
+    /// resolves system-wide (TD-COLLNAME-1). Address a named tenant's
+    /// collection by name with [`Self::force_flush_tenant_collection`].
     pub async fn force_flush_collection(&self, collection: &str) -> anyhow::Result<()> {
         if let Some(ref multi_server) = self.multi_server {
             let vops = &multi_server.shared_services.vector_operations_service;
-            let object_id = vops.resolve_collection_object_id(collection).await?;
+            let object_id = vops
+                .resolve_collection_object_id(collection)
+                .await
+                .map_err(|error| {
+                    error.context(format!(
+                        "force_flush_collection('{collection}') takes an id or a default-tenant \
+                         name; flush a named tenant's collection with \
+                         force_flush_tenant_collection(tenant, name)"
+                    ))
+                })?;
             vops.force_flush_collection(&object_id.to_string())
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to force-flush collection: {}", e))?;
@@ -1792,6 +1814,34 @@ impl ProximaDB {
         } else {
             anyhow::bail!("Multi-server not initialized")
         }
+    }
+
+    /// Force-flush `tenant_id`'s collection `collection` (a name or id the
+    /// tenant may resolve), as [`Self::force_flush_collection`] does. The name
+    /// resolves in that tenant only; another tenant's collection of the same
+    /// name, or its id, is "not found".
+    pub async fn force_flush_tenant_collection(
+        &self,
+        tenant_id: &str,
+        collection: &str,
+    ) -> anyhow::Result<()> {
+        let Some(ref multi_server) = self.multi_server else {
+            anyhow::bail!("Multi-server not initialized")
+        };
+        let resolved = multi_server
+            .shared_services
+            .collection_service
+            .collection_for_tenant(collection, Some(tenant_id))
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("Collection '{collection}' not found for tenant '{tenant_id}'")
+            })?;
+        multi_server
+            .shared_services
+            .vector_operations_service
+            .force_flush_collection(&resolved.id)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to force-flush collection: {}", e))
     }
 
     /// Flush the WAL for a specific graph to ensure durability
@@ -2208,5 +2258,67 @@ mod security_initialization_tests {
     #[serial]
     async fn explicit_trust_without_security_reaches_queue_admission() {
         constructor_queue_admission("trust").await;
+    }
+}
+
+/// ADR-100 D3 (boot scope): the operator's `boot` scope is CLOSED before the
+/// listeners bind, so boot I/O and serving never share one scope.
+#[cfg(test)]
+mod boot_scope_tests {
+    /// The property, structurally. The server used to wrap the whole
+    /// `db.start()` — the listener bind included — in `in_boot_scope`, so the
+    /// scope was still open when the first request could be served, and the
+    /// only thing keeping that request off the operator's `boot` line was
+    /// `tokio::spawn` dropping task-locals. Now `ProximaDB::new` wraps its
+    /// shared services (the catalog load, recovery) in the boot scope,
+    /// `start()` wraps its I/O steps (1, 2) individually, and nothing wraps
+    /// `db.start()` as a whole or the multi-server start. Built so this file
+    /// does not match itself: the needles are joined at run time and only the
+    /// production part of `database.rs` (before its first `cfg(test)`) is read.
+    #[test]
+    fn the_boot_scope_ends_before_the_listeners_bind() {
+        let main = include_str!("../apps/proximadb-server/src/main.rs");
+        let whole_start = format!("{}{}{}", "in_boot_scope(", "db.start()", ")");
+        assert!(
+            !main.contains(&whole_start),
+            "main must not wrap db.start() as a whole: the listener bind would sit inside the boot scope"
+        );
+        let new_in_boot = format!("{}{}{}", "in_boot_scope(", "ProximaDB::new(config)", ")");
+        assert!(
+            main.contains(&new_in_boot),
+            "main wraps ProximaDB::new: the catalog load and recovery are the operator's"
+        );
+
+        let all = include_str!("database.rs");
+        let production = all.split("#[cfg(test)]").next().unwrap_or("");
+        let wrapped: Vec<&str> = production
+            .match_indices("in_boot_scope(")
+            .map(|(i, _)| &production[i..])
+            .collect();
+        assert_eq!(
+            wrapped.len(),
+            3,
+            "ProximaDB::new's shared services and steps 1 and 2 of start() are wrapped \
+             individually: {wrapped:?}"
+        );
+        for call in &wrapped {
+            let argument = &call[..call.len().min(160)];
+            let is_shared_services = argument.contains("SharedServices::new(");
+            let is_storage_start = argument.contains("storage.start()");
+            let is_graph_recovery = argument.contains("recover_all_graphs()");
+            assert!(
+                is_shared_services || is_storage_start || is_graph_recovery,
+                "an in_boot_scope call that is not one of the three boot I/O steps: {argument}"
+            );
+        }
+        let bind = format!(
+            "{}{}",
+            "if let Some(ref mut multi_server) = self.multi_server {\n            multi_server\n                .start()\n",
+            "                .await\n"
+        );
+        assert!(
+            production.contains(&bind),
+            "the multi-server start binds the listeners outside every boot scope"
+        );
     }
 }

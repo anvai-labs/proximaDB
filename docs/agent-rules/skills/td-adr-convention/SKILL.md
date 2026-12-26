@@ -25,7 +25,8 @@ conflict and never claim a duplicate id.
 3. Create `docs/10-quality/td/TD-<id>-<slug>.adoc`:
    ```
    = TD-<id>: <short title>
-   :status: Open | In Progress | Partial | Resolved | Won't Do
+   :status: Open | In Progress | Resolved | Won't Do
+   :priority: P0..P3   (a defect on a Supported surface; filing guide rule 9)
    :dim: D1..D5
    :pillar: OE | SEC | REL | PERF | COST | SUS
 
@@ -40,7 +41,8 @@ conflict and never claim a duplicate id.
 
 ## File a NEW ADR
 1. `docs/12-design/adr/ADR-<NNN>-<slug>.adoc` — scan `adr/` for the highest N, +1.
-2. First heading `= ADR-<NNN>: <title>`.
+2. First heading `= ADR-<NNN>: <title>`, then a header table with a row `| Gate | G1` (or G2, G3,
+   G4: the roadmap gate it advances) or `| Gate | frozen work` (rule 9; the guard fails without it).
 3. **Index it** in `docs/12-design/adr/README.adoc` (the guard warns on unindexed ADRs).
 4. Run the guard; PR.
 

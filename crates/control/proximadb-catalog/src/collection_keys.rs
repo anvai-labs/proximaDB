@@ -22,6 +22,20 @@
 use crate::{Catalog, TableIdentifier, table_properties::COLLECTION_ID_PROPERTY};
 use proximadb_tenant::{CollectionOwner, DEFAULT_TENANT, collection_entry_owner};
 
+/// Built-in SQL schema kinds for which pgwire can provision a backing.
+/// This is a candidate filter only. The backend must verify both rows.
+pub fn is_pgwire_table_candidate(schema: &crate::CatalogTableSchema) -> bool {
+    matches!(
+        schema.properties.get("schema_kind").map(String::as_str),
+        Some(
+            "relational"
+                | "relational_document"
+                | "relational_vector"
+                | "mixed_relational_document_vector"
+        )
+    ) && !schema.properties.contains_key(COLLECTION_ID_PROPERTY)
+}
+
 /// The catalog property recording a collection's name.
 pub const COLLECTION_NAME_PROPERTY: &str = "collection.name";
 
@@ -256,30 +270,70 @@ pub async fn ensure_collection_entries_keyed(catalog: &dyn Catalog) -> anyhow::R
 pub async fn plan_collection_rekey(
     catalog: &dyn Catalog,
 ) -> anyhow::Result<Vec<MisplacedCollectionEntry>> {
+    rekey_with_pgwire(catalog, &Default::default(), true).await
+}
+
+/// Move every misplaced collection entry to its key. Occupied destinations
+/// always fail unless the operator explicitly confirms a legacy pgwire pair.
+pub async fn rekey_collection_entries(
+    catalog: &dyn Catalog,
+) -> anyhow::Result<Vec<MisplacedCollectionEntry>> {
+    rekey_with_pgwire(catalog, &Default::default(), false).await
+}
+
+/// An approval binds a physical collection id to one SQL table object id.
+/// Check the entire plan, including unused approvals, before the first write.
+pub async fn rekey_with_pgwire(
+    catalog: &dyn Catalog,
+    approvals: &std::collections::HashMap<String, u64>,
+    dry_run: bool,
+) -> anyhow::Result<Vec<MisplacedCollectionEntry>> {
     let misplaced = misplaced_collection_entries(catalog).await?;
+    let mut approved = 0;
     let mut targets = std::collections::HashSet::new();
     for entry in &misplaced {
         let Some(to) = &entry.belongs_at else {
             anyhow::bail!("cannot re-key: {entry}; correct its owner tags first");
         };
-        if catalog.table_exists(to).await? || !targets.insert(to.clone()) {
+        if !targets.insert(to.clone()) {
+            anyhow::bail!("cannot re-key: {entry}, and '{to}' is already taken");
+        }
+        if let Some(&oid) = approvals.get(&entry.collection_id) {
+            catalog
+                .adopt_pgwire_backing(&entry.at, to, &entry.collection_id, oid, true)
+                .await?;
+            approved += 1;
+        } else if catalog.table_exists(to).await? {
+            let occupied = catalog.get_table(to).await?;
+            if let Some(oid) = occupied.object_id
+                && is_pgwire_table_candidate(&occupied)
+            {
+                anyhow::bail!(
+                    "cannot re-key: {entry}, and '{to}' is already taken by SQL table {oid}. Verify the legacy pgwire pair before using --adopt-pgwire {}:{oid}",
+                    entry.collection_id
+                );
+            }
             anyhow::bail!("cannot re-key: {entry}, and '{to}' is already taken");
         }
     }
-    Ok(misplaced)
-}
-
-/// Move every misplaced collection entry to its key, preserving its object id
-/// and all recorded properties. Returns the entries moved.
-pub async fn rekey_collection_entries(
-    catalog: &dyn Catalog,
-) -> anyhow::Result<Vec<MisplacedCollectionEntry>> {
-    let misplaced = plan_collection_rekey(catalog).await?;
+    anyhow::ensure!(
+        approved == approvals.len(),
+        "unused pgwire approvals: verify the current catalog and remove stale pairs"
+    );
+    if dry_run {
+        return Ok(misplaced);
+    }
     for entry in &misplaced {
         let Some(to) = &entry.belongs_at else {
             anyhow::bail!("cannot re-key: {entry}");
         };
-        move_collection_entry(catalog, &entry.at, to).await?;
+        if let Some(&oid) = approvals.get(&entry.collection_id) {
+            catalog
+                .adopt_pgwire_backing(&entry.at, to, &entry.collection_id, oid, false)
+                .await?;
+        } else {
+            move_collection_entry(catalog, &entry.at, to).await?;
+        }
     }
     catalog.confirm_pending_publication().await?;
     Ok(misplaced)

@@ -28,6 +28,10 @@ pub enum ApiError {
     #[error("Resource exhausted: {0}")]
     ResourceExhausted(String),
 
+    /// The request exceeds the transport's body size limit.
+    #[error("Payload too large: {0}")]
+    PayloadTooLarge(String),
+
     /// Unauthorized access
     #[error("Unauthorized: {0}")]
     Unauthorized(String),
@@ -140,7 +144,9 @@ impl From<ApiError> for tonic::Status {
             ApiError::CollectionNotFound(msg) => tonic::Status::not_found(msg),
             ApiError::InvalidArgument(msg) => tonic::Status::invalid_argument(msg),
             ApiError::Internal(msg) => tonic::Status::internal(msg),
-            ApiError::ResourceExhausted(msg) => tonic::Status::resource_exhausted(msg),
+            ApiError::ResourceExhausted(msg) | ApiError::PayloadTooLarge(msg) => {
+                tonic::Status::resource_exhausted(msg)
+            }
             ApiError::Unauthorized(msg) => tonic::Status::unauthenticated(msg),
             ApiError::Forbidden(msg) => tonic::Status::permission_denied(msg),
             ApiError::NotImplemented(msg) => tonic::Status::unimplemented(msg),
@@ -213,6 +219,7 @@ impl IntoResponse for ApiError {
             ApiError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "invalid_argument"),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
             ApiError::ResourceExhausted(_) => (StatusCode::TOO_MANY_REQUESTS, "resource_exhausted"),
+            ApiError::PayloadTooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
             ApiError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
             ApiError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
             ApiError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "not_implemented"),

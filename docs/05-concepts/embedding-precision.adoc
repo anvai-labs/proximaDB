@@ -64,9 +64,6 @@ client.create_collection(
 
 | pgwire SQL `CREATE TABLE ... WITH (...)`
 a|
-NOTE: In a table without a JSON or JSONB column, a `VECTOR(n)` column created over pgwire is checked against
-dimension 1 today, so inserts of `n`-dimensional vectors fail (TD-SQLCOLL-1). Set precision on a REST-created collection instead.
-
 [source,sql]
 ----
 CREATE TABLE docs_fp16 (
@@ -115,21 +112,30 @@ immediately at WAL flush and persist through compaction.
 
 == Verifying the storage win
 
-The metric family `proximadb_embedding_precision_canonical_bytes`
-exposes the per-(collection, precision) byte total at the
-`/metrics/prometheus` endpoint:
+The counter `proximadb_embedding_ingested_bytes_total` on `/metrics/prometheus`
+shows which precision a collection is being written in: the embedding bytes
+accepted since the server started, per tenant, collection and precision.
 
 [source,bash]
 ----
-curl -s http://localhost:5678/metrics/prometheus | grep canonical_bytes
-# proximadb_embedding_precision_canonical_bytes{collection="docs_fp16",precision="fp16"} 1572864
-# proximadb_embedding_precision_canonical_bytes{collection="docs_fp32",precision="fp32"} 3145728
+curl -s http://localhost:5678/metrics/prometheus | grep ingested_bytes
+# proximadb_embedding_ingested_bytes_total{collection="docs_fp16",collection_id="7",precision="fp16",tenant_id="default"} 1572864
+# proximadb_embedding_ingested_bytes_total{collection="docs_fp32",collection_id="8",precision="fp32",tenant_id="default"} 3145728
 ----
 
-For equal record counts at the same dimension, the fp16 collection's
-bytes should be ~50% of the fp32 baseline (the ~3% overhead vs the
-ideal 50% comes from Arrow file framing — schema, index, footer — and
-amortizes below the noise floor at production scales).
+It counts what was written: overwriting a record adds again and deleting one
+takes nothing away. `collection_id` tells apart collections that had the same
+name one after the other. At most 200 collections and vector tables have a
+series of their own; the rest add up under `other`. When a new one needs room,
+those not written for a day move to `other` too, and start again from zero if
+they are written later.
+
+For the space a collection takes at rest, read `stats.storage_size_bytes` from
+`GET /api/v2/collections/{name}`. It covers flushed segments and is refreshed
+periodically.
+
+For equal record counts at the same dimension, an fp16 collection ingests half
+the embedding bytes of an fp32 one.
 
 == Recall impact
 

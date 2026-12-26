@@ -1,11 +1,11 @@
-//! End-to-end test for `proximadb_embedding_precision_canonical_bytes`.
+//! End-to-end test for `proximadb_embedding_ingested_bytes_total`.
 //!
 //! Boots `EmbeddedProximaDB` (the in-process equivalent of the running
 //! server — same `SharedServices` + storage stack as
 //! `proximadb-server`), inserts records carrying typed
 //! `EmbeddingValues::Fp16` cells through `insert_proxima_records`,
 //! forces a WAL flush, then scrapes the
-//! `proximadb_embedding_precision_canonical_bytes` gauge directly from
+//! `proximadb_embedding_ingested_bytes_total` gauge directly from
 //! the precision-metrics registry (same source the
 //! `/metrics/prometheus` HTTP endpoint reads).
 //!
@@ -31,6 +31,10 @@
 //! Together with those two, this test closes the loop: the production
 //! metric pipeline actually records fp16 byte accounting end-to-end.
 
+#[path = "../../../../tests/common/metrics_scrape.rs"]
+mod metrics_scrape;
+
+use metrics_scrape::{INGESTED_BYTES, samples};
 use proximadb_embedded::{EmbeddedConfig, EmbeddedProximaDB};
 use proximadb_records::{EmbeddingCell, EmbeddingScalarType, EmbeddingValues, ProximaRecord};
 
@@ -70,7 +74,7 @@ fn make_fp32_record(oid: &str, dim: usize) -> ProximaRecord {
 
 /// End-to-end proof: a fp16 ProximaRecord, written through the embedded
 /// DB's WAL flush, increments
-/// `proximadb_embedding_precision_canonical_bytes{precision="fp16"}` by
+/// `proximadb_embedding_ingested_bytes_total{precision="fp16"}` by
 /// exactly its on-disk byte cost (2 B/elem × dim × record count).
 ///
 /// Routes:
@@ -79,7 +83,7 @@ fn make_fp32_record(oid: &str, dim: usize) -> ProximaRecord {
 ///   uses the v2 wire shape (`ProximaRecordV2` with natural enum-aware
 ///   embeddings serde) instead of the legacy fp32-refusing v1 impl.
 /// - The per-precision canonical_bytes counter at
-///   `src/storage/persistence/write_ahead_log/bincode_serialization_strategy.rs:247`
+///   the WAL's accepted-batch boundary
 ///   walks each cell's `.precision` field and accumulates
 ///   `cell.values_byte_size()` keyed by `precision_label(cell.precision)`.
 ///
@@ -166,36 +170,6 @@ fn fp16_records_increment_canonical_bytes_metric_at_flush() {
     // the /metrics/prometheus endpoint appends.
     let scrape = proximadb::observability::precision_metrics::scrape_text();
 
-    // Locate the per-(collection, precision) gauge lines. Prometheus
-    // text format: `metric{label="value",label="value"} value`.
-    let metric_prefix = "proximadb_embedding_precision_canonical_bytes";
-    let fp16_label_fragment = format!(r#"collection="{}""#, fp16_collection);
-    let fp32_label_fragment = format!(r#"collection="{}""#, fp32_collection);
-
-    let mut fp16_value: Option<i64> = None;
-    let mut fp32_value: Option<i64> = None;
-
-    for line in scrape.lines() {
-        if !line.starts_with(metric_prefix) {
-            continue;
-        }
-        let after_braces = match line.split_once('}') {
-            Some((_, tail)) => tail.trim(),
-            None => continue,
-        };
-        let value: i64 = match after_braces.parse() {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        if line.contains(&fp16_label_fragment) && line.contains(r#"precision="fp16""#) {
-            fp16_value = Some(value);
-        }
-        if line.contains(&fp32_label_fragment) && line.contains(r#"precision="fp32""#) {
-            fp32_value = Some(value);
-        }
-    }
-
     // Expected canonical bytes per record:
     //   fp16: 64 elems × 2 B/elem = 128 B
     //   fp32: 64 elems × 4 B/elem = 256 B
@@ -207,25 +181,25 @@ fn fp16_records_increment_canonical_bytes_metric_at_flush() {
     let expected_fp16: i64 = 50 * 64 * 2;
     let expected_fp32: i64 = 50 * 64 * 4;
 
-    assert_eq!(
-        fp16_value,
-        Some(expected_fp16),
-        "canonical_bytes{{collection={fp16_collection},precision=fp16}} = {fp16_value:?}, expected {expected_fp16}. Full scrape:\n{scrape}"
-    );
-    assert_eq!(
-        fp32_value,
-        Some(expected_fp32),
-        "canonical_bytes{{collection={fp32_collection},precision=fp32}} = {fp32_value:?}, expected {expected_fp32}. Full scrape:\n{scrape}"
-    );
-
-    // Sanity: byte ratio between the two collections should be exactly 0.5
-    // (fp16 is half of fp32 element-size; equal element counts means
-    // equal halving). Confirms the metric layer agrees with the storage
-    // layer's byte-halving assertion in
-    // arrow_block::writer::fp16_file_is_approximately_half_the_fp32_size.
-    let ratio = fp16_value.unwrap() as f64 / fp32_value.unwrap() as f64;
-    assert!(
-        (0.49..=0.51).contains(&ratio),
-        "fp16/fp32 byte ratio {ratio:.4} not within [0.49, 0.51]"
-    );
+    // Found by the name the caller used, in the library's default tenant. The
+    // embedded library has no request handler: the WAL counts its writes as it
+    // does a server's (TD-LANECOV-1).
+    for (collection, precision, expected) in [
+        (&fp16_collection, "fp16", expected_fp16),
+        (&fp32_collection, "fp32", expected_fp32),
+    ] {
+        assert_eq!(
+            samples(
+                &scrape,
+                INGESTED_BYTES,
+                &[
+                    ("tenant_id", "default"),
+                    ("collection", collection),
+                    ("precision", precision),
+                ],
+            ),
+            [expected],
+            "{collection} ingested {expected} {precision} bytes. Full scrape:\n{scrape}"
+        );
+    }
 }

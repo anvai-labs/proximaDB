@@ -2,9 +2,8 @@
 
 These tests exercise the REST method bodies (request shaping + response
 parsing + the canonical /api/v2 paths) with mocked transports — no server.
-Two call styles are covered:
-  * methods that go through ``client._make_request(method, path, **kw)``
-  * methods that go through ``client._http_client.<verb>(path, json=...)``
+Every method exercised here goes through ``client._make_request(method, path,
+**kw)`` — including the graph queries, which are spec-driven (rule 15).
 
 Besides driving coverage, the path assertions act as a regression guard for
 the API-standardization repath (everything must hit /api/v2/*).
@@ -59,50 +58,22 @@ class FakeResp:
         return None
 
 
-class FakeHttpClient:
-    """Stand-in for the httpx client used by the graph methods."""
-
-    def __init__(self):
-        self.calls = []
-
-    def _record(self, verb, path, **kw):
-        self.calls.append((verb, path, kw))
-        return FakeResp()
-
-    def get(self, path, **kw):
-        return self._record("GET", path, **kw)
-
-    def post(self, path, **kw):
-        return self._record("POST", path, **kw)
-
-    def put(self, path, **kw):
-        return self._record("PUT", path, **kw)
-
-    def delete(self, path, **kw):
-        return self._record("DELETE", path, **kw)
-
-
 @pytest.fixture
 def client(monkeypatch):
     c = ProximaDBClient(url="http://testserver")
-    captured = {"req": [], "http": FakeHttpClient()}
+    captured = {"req": []}
 
     def fake_make_request(method, endpoint, **kwargs):
         captured["req"].append((method, endpoint, kwargs))
         return FakeResp(kwargs.get("_resp"))
 
     monkeypatch.setattr(c, "_make_request", fake_make_request)
-    monkeypatch.setattr(c, "_http_client", captured["http"])
     c._captured = captured  # type: ignore[attr-defined]
     return c
 
 
 def _req_paths(client):
     return [p for _, p, _ in client._captured["req"]]
-
-
-def _http_paths(client):
-    return [p for _, p, _ in client._captured["http"].calls]
 
 
 # ---- query facade (via _make_request) ----------------------------------------
@@ -159,13 +130,13 @@ def test_traverse_graph_path(client):
     assert _req_paths(client)[-1] == "/api/v2/graphs/default/traverse"
 
 
-# ---- graph queries (still via _http_client — no generated op) ----------------
+# ---- graph queries (spec-driven, via _make_request — rule 15) ----------------
 
 
 def test_query_nodes_and_edges(client):
     client.query_nodes(labels=["L"], graph_id="default")
     client.query_edges(edge_type="R", graph_id="default")
-    paths = _http_paths(client)
+    paths = _req_paths(client)
     assert "/api/v2/graphs/default/query/nodes" in paths
     assert "/api/v2/graphs/default/query/edges" in paths
 
@@ -181,7 +152,7 @@ def test_get_outgoing_and_incoming_edges(client):
     # Both delegate to query_edges -> /query/edges with a node filter.
     client.get_outgoing_edges("n1", graph_id="default")
     client.get_incoming_edges("n1", graph_id="default")
-    paths = _http_paths(client)
+    paths = _req_paths(client)
     assert paths and all(p == "/api/v2/graphs/default/query/edges" for p in paths)
 
 

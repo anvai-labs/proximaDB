@@ -4,11 +4,9 @@
 //! distance metric, storage engine) when it serializes a collection, so a
 //! `GetCollection` after `CreateCollection` returned `m=0`, `is_primary=false`,
 //! and quantization disabled even though the request set them (TD-122). This
-//! affects both persistence layers:
-//!
-//! * the `MetadataStore` WAL bag (`HashMap<String, serde_json::Value>`), and
-//! * the xCatalog table-asset properties bag (`HashMap<String, String>`), which
-//!   is the read-authoritative source on the live (catalog-backed) path.
+//! serializes neutral JSON strings into the xCatalog table-asset properties bag
+//! (`HashMap<String, String>`), which is the read-authoritative source on the
+//! live (catalog-backed) path.
 //!
 //! Rather than serialize the v1 wire protos straight into storage (which would
 //! couple the internal catalog to a frozen wire type), we persist small
@@ -16,24 +14,14 @@
 //! only at the read boundary, where the rest of the catalog pipeline still
 //! consumes them — the *stored* representation stays decoupled from the wire.
 
-use std::collections::HashMap;
-
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::proto::proximadb_v1::{
     CollectionConfig, HnswConfig, IndexConfig, IndexPolicy, IvfConfig, QuantizationConfig,
     RecordSchemaConfig, TextStorageConfig,
 };
 use proximadb_runtime::CollectionSchemaColumn;
-
-/// Catalog-bag key holding the neutral per-index config array.
-pub const INDEX_CONFIGS_KEY: &str = "index_configs";
-/// Catalog-bag key holding the neutral quantization config.
-pub const QUANTIZATION_KEY: &str = "quantization";
-/// Catalog-bag key holding the neutral index routing policy (ADR-028).
-pub const INDEX_POLICY_KEY: &str = "index_policy";
 
 /// Neutral HNSW parameters retained across a catalog round-trip.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -90,6 +78,8 @@ struct StoredIndexPolicy {
     byte_budget: u64,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     nprobe: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    shortlist_multiplier: u32,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -163,6 +153,7 @@ fn to_stored_index_policy(config: &CollectionConfig) -> Option<StoredIndexPolicy
         rehydrate: p.rehydrate.clone(),
         byte_budget: p.byte_budget,
         nprobe: p.nprobe,
+        shortlist_multiplier: p.shortlist_multiplier,
     })
 }
 
@@ -172,81 +163,7 @@ fn from_stored_index_policy(s: StoredIndexPolicy) -> IndexPolicy {
         rehydrate: s.rehydrate,
         byte_budget: s.byte_budget,
         nprobe: s.nprobe,
-    }
-}
-
-// --- JSON `Value` bag API (MetadataStore WAL) ---
-
-/// Serialize the per-index and quantization config into the neutral `Value`
-/// catalog bag. No-op for fields that are absent.
-pub(crate) fn write_index_and_quant(
-    config: &CollectionConfig,
-    map: &mut HashMap<String, Value>,
-) -> Result<()> {
-    if !config.index_configs.is_empty() {
-        let stored = to_stored_indexes(config);
-        map.insert(
-            INDEX_CONFIGS_KEY.to_string(),
-            serde_json::to_value(&stored)
-                .map_err(|e| anyhow::anyhow!("serialize index_configs for catalog: {e}"))?,
-        );
-    }
-    if let Some(stored) = to_stored_quant(config) {
-        map.insert(
-            QUANTIZATION_KEY.to_string(),
-            serde_json::to_value(&stored)
-                .map_err(|e| anyhow::anyhow!("serialize quantization for catalog: {e}"))?,
-        );
-    }
-    if let Some(stored) = to_stored_index_policy(config) {
-        map.insert(
-            INDEX_POLICY_KEY.to_string(),
-            serde_json::to_value(&stored)
-                .map_err(|e| anyhow::anyhow!("serialize index_policy for catalog: {e}"))?,
-        );
-    }
-    Ok(())
-}
-
-/// Reconstruct the per-index config (as wire `IndexConfig`) from the neutral
-/// `Value` bag. Empty when nothing was persisted; a corrupt entry is ignored.
-pub(crate) fn read_index_configs(map: &HashMap<String, Value>) -> Vec<IndexConfig> {
-    let Some(value) = map.get(INDEX_CONFIGS_KEY) else {
-        return Vec::new();
-    };
-    match serde_json::from_value::<Vec<StoredIndex>>(value.clone()) {
-        Ok(stored) => stored.into_iter().map(from_stored_index).collect(),
-        Err(e) => {
-            tracing::warn!("⚠️ catalog index_configs decode failed, ignoring: {e}");
-            Vec::new()
-        }
-    }
-}
-
-/// Reconstruct the quantization config (as wire `QuantizationConfig`) from the
-/// neutral `Value` bag, or `None` when nothing was persisted.
-pub(crate) fn read_quantization(map: &HashMap<String, Value>) -> Option<QuantizationConfig> {
-    let value = map.get(QUANTIZATION_KEY)?;
-    match serde_json::from_value::<StoredQuant>(value.clone()) {
-        Ok(stored) => Some(from_stored_quant(stored)),
-        Err(e) => {
-            tracing::warn!("⚠️ catalog quantization decode failed, ignoring: {e}");
-            None
-        }
-    }
-}
-
-/// Reconstruct the index routing policy (as wire `IndexPolicy`) from the neutral
-/// `Value` bag, or `None` when nothing was persisted (ADR-028). A corrupt entry
-/// is ignored (defaults to mode=auto downstream).
-pub(crate) fn read_index_policy(map: &HashMap<String, Value>) -> Option<IndexPolicy> {
-    let value = map.get(INDEX_POLICY_KEY)?;
-    match serde_json::from_value::<StoredIndexPolicy>(value.clone()) {
-        Ok(stored) => Some(from_stored_index_policy(stored)),
-        Err(e) => {
-            tracing::warn!("⚠️ catalog index_policy decode failed, ignoring: {e}");
-            None
-        }
+        shortlist_multiplier: s.shortlist_multiplier,
     }
 }
 
@@ -478,14 +395,6 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_through_value_bag() {
-        let config = sample_config();
-        let mut map = HashMap::new();
-        write_index_and_quant(&config, &mut map).expect("write");
-        assert_round_trip(&read_index_configs(&map), &read_quantization(&map));
-    }
-
-    #[test]
     fn round_trips_through_json_strings() {
         let config = sample_config();
         let idx_json = index_configs_to_json(&config)
@@ -503,14 +412,32 @@ mod tests {
     #[test]
     fn empty_config_persists_nothing() {
         let config = CollectionConfig::default();
-        let mut map = HashMap::new();
-        write_index_and_quant(&config, &mut map).expect("write");
-        assert!(map.is_empty());
-        assert!(read_index_configs(&map).is_empty());
-        assert!(read_quantization(&map).is_none());
         assert!(index_configs_to_json(&config).expect("idx").is_none());
         assert!(quantization_to_json(&config).expect("quant").is_none());
         assert!(record_schema_to_json(&config).expect("schema").is_none());
+    }
+
+    #[test]
+    fn index_policy_round_trips_its_shortlist_multiplier() {
+        let mut config = CollectionConfig::default();
+        config.index_policy = Some(IndexPolicy {
+            mode: "auto".to_string(),
+            shortlist_multiplier: 20,
+            ..Default::default()
+        });
+        let json = index_policy_to_json(&config)
+            .expect("policy json")
+            .expect("some");
+        let back = index_policy_from_json(&json).expect("policy decodes");
+        assert_eq!(back, config.index_policy.expect("policy"));
+    }
+
+    #[test]
+    fn an_index_policy_stored_before_the_shortlist_multiplier_reads_as_unset() {
+        // A catalog row written before ADR-104 D4 carries no `shortlist_multiplier`.
+        let back = index_policy_from_json(r#"{"mode":"auto"}"#).expect("policy decodes");
+        assert_eq!(back.shortlist_multiplier, 0, "0 keeps the legacy formula");
+        assert_eq!(back.nprobe, 0);
     }
 
     #[test]

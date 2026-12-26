@@ -7,7 +7,6 @@
 //! 1. **Unified Search Interface**: All storage engines implement `search_vectors_unified`
 //!    - NOVA: Extends Parquet with additional statistics for aggressive I/O pruning
 //!    - SST: Uses hybrid columnar format (ProximaBlocks) with bloom filters and hierarchical blocks
-//!    - SWIFT: Zero-overhead storage with progressive quantization
 //!
 //! 2. **Shared Infrastructure**:
 //!    - `columnar/parquet_reader.rs`: Shared Parquet reader for the columnar engines
@@ -30,7 +29,6 @@
 //! ## Migration Status
 //!
 //! This file is being decomposed. The following components have been extracted:
-//! - `PseudoQueryGenerator`, `DefaultPseudoQueryGenerator` → `validation/metadata.rs`
 //! - `build_axis_hybrid_query` → `hybrid/axis_builder.rs`
 //! - `UnifiedSearchConfig`, `SearchPlanHints` → `config.rs`
 //!
@@ -72,9 +70,6 @@ use super::config::{SearchPlanHints, UnifiedSearchConfig};
 use super::hybrid::{build_axis_hybrid_query, build_axis_hybrid_query_with_policy};
 use super::search::executor::proto_results_to_vector_records;
 use super::search::pipeline::default_progressive_stages;
-use super::validation::{
-    DefaultPseudoQueryGenerator, PseudoQueryGenerator, apply_pseudo_query_metadata,
-};
 use super::write::{
     duplicate_insert_conflict_result, ensure_tenant_on_records,
     insert_existing_record_conflict_result, insert_only_lock_key, tombstone_records_for_ids,
@@ -403,6 +398,8 @@ fn v1_search_result_to_rich(
                 version: record.version,
                 timestamp: record.timestamp,
                 source: record.source,
+                created_at_ns: 0,
+                updated_at_ns: 0,
             })
             .collect(),
         total_found: result.total_found,
@@ -450,7 +447,7 @@ pub(crate) fn corroborate_tenant_label(
     }
 }
 
-fn vector_record_to_rich_result(record: ProximaRecord) -> RichSearchResult {
+pub(crate) fn vector_record_to_rich_result(record: ProximaRecord) -> RichSearchResult {
     // INT-2.5b: RichSearchResult holds Vec<f32>; promote non-Fp32 variants.
     let vector: Vec<f32> = record
         .embeddings
@@ -490,6 +487,8 @@ fn vector_record_to_rich_result(record: ProximaRecord) -> RichSearchResult {
             Some(record.created_at_ns / 1_000_000)
         },
         source: record.origin,
+        created_at_ns: record.created_at_ns,
+        updated_at_ns: record.updated_at_ns,
     }
 }
 
@@ -622,9 +621,6 @@ pub struct VectorOperationsService {
     /// Validates metadata for SQL injection and data integrity
     metadata_validator: MetadataValidator,
 
-    /// Ingestion-time pseudo-query enrichment for auditable retrieval.
-    pseudo_query_generator: Arc<dyn PseudoQueryGenerator>,
-
     /// Per tenant+collection guard for insert-only check-and-append operations.
     insert_only_locks: Arc<dashmap::DashMap<String, Arc<Mutex<()>>>>,
 
@@ -662,6 +658,222 @@ fn abac_security_is_pushdown(
     user_filter: Option<&crate::core::search::FilterExpression>,
 ) -> bool {
     abac_filter_is_conjunctive(security) && user_filter.is_none_or(abac_filter_is_conjunctive)
+}
+
+/// What an insert reports as written: each record's first vector at four bytes
+/// a value, its id, and a fixed 32 bytes for the rest.
+fn inserted_bytes_estimate(records: &[ProximaRecord]) -> i64 {
+    records
+        .iter()
+        .map(|record| {
+            let vector = record.embeddings.first().map_or(0, |e| e.values.len() * 4);
+            vector + record.oid.len() + 32
+        })
+        .sum::<usize>() as i64
+}
+
+/// Metadata captured from Stage 1's single unflushed-WAL snapshot scan so
+/// [`VectorOperationsService::apply_delta_merge_with_explain`] can report exact
+/// EXPLAIN telemetry without re-scanning the unflushed WAL a second time
+/// (TD-DELTASCAN-1).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Stage1WalDeltaCapture {
+    /// Unflushed WAL records scored (plus dead-record suppression markers) in Stage 1.
+    pub records_scanned: u64,
+    /// Canonical WAL LSN observed immediately prior to the Stage 1 snapshot
+    /// (`None` when the global manifest service is not registered).
+    pub current_lsn: Option<u64>,
+}
+
+/// ADR-104 D4: a coarse-probe count named on a request is the typed approximate mode.
+/// `0` and `None` both mean "unset" and keep the cost-derived default; a `0` must not
+/// become `SearchMode::Approximate` (which would force a small collection off the exact
+/// scan the cost model chose).
+fn request_nprobe_search_mode(nprobe: Option<u32>) -> crate::core::search::SearchMode {
+    match nprobe {
+        Some(nprobe) if nprobe > 0 => crate::core::search::SearchMode::Approximate {
+            nprobe: Some(nprobe as usize),
+        },
+        _ => crate::core::search::SearchMode::default(),
+    }
+}
+
+/// What a request names beyond its vector, `k` and filter that changes its result
+/// (ADR-104 D4): its search mode and its shortlist multiplier. The query cache answers a
+/// request with the result of an earlier one, so this is part of the key — a request for a
+/// multiplier of 5 must never be answered with the result computed for 20. A request that
+/// names nothing beyond the default contributes nothing, so it shares an entry with a
+/// request that carries no configuration at all.
+fn request_scope(config: Option<&UnifiedSearchConfig>) -> String {
+    let Some(config) = config else {
+        return String::new();
+    };
+    let mut scope = String::new();
+    if config.search_mode != UnifiedSearchConfig::default().search_mode {
+        scope.push_str(&format!(";mode={:?}", config.search_mode));
+    }
+    if let Some(multiplier) = std::num::NonZeroU32::new(config.shortlist_multiplier.unwrap_or(0)) {
+        scope.push_str(&format!(";shortlist_multiplier={multiplier}"));
+    }
+    scope
+}
+
+/// What a request's configuration names for the search: its mode — the default when it
+/// carries none — and, outranking the collection's, its shortlist multiplier (ADR-104 D4).
+fn request_search_controls(
+    config: Option<&UnifiedSearchConfig>,
+) -> (crate::core::search::SearchMode, Option<u32>) {
+    match config {
+        Some(config) => (config.search_mode.clone(), config.shortlist_multiplier),
+        None => (crate::core::search::SearchMode::default(), None),
+    }
+}
+
+/// The query-cache key on the entry points whose key carries no metric of its own.
+fn query_cache_key(
+    collection_id: &str,
+    query_vector: &[f32],
+    k: usize,
+    filter: Option<&FilterExpression>,
+    config: Option<&UnifiedSearchConfig>,
+) -> QueryKey {
+    let filter_scope = cache_filter_scope(filter, config);
+    QueryKey::new(
+        collection_id.to_string(),
+        query_vector,
+        k as u32,
+        filter_scope.as_deref(),
+    )
+}
+
+/// The filter component of that key: the filter, then the request's scope. `None` only
+/// when the request names neither.
+fn cache_filter_scope(
+    filter: Option<&FilterExpression>,
+    config: Option<&UnifiedSearchConfig>,
+) -> Option<String> {
+    let scope = request_scope(config);
+    match (filter, scope.is_empty()) {
+        (Some(filter), _) => Some(format!("{filter:?}{scope}")),
+        (None, false) => Some(scope),
+        (None, true) => None,
+    }
+}
+
+#[cfg(test)]
+mod request_scope_tests {
+    use super::FilterExpression;
+    use super::UnifiedSearchConfig;
+    use super::cache_filter_scope;
+    use super::request_nprobe_search_mode;
+    use super::request_scope;
+    use super::request_search_controls;
+    use crate::core::search::ComparisonOperator;
+    use crate::core::search::SearchMode;
+
+    #[test]
+    fn an_unset_count_keeps_the_cost_derived_mode() {
+        for unset in [None, Some(0)] {
+            assert!(
+                matches!(
+                    request_nprobe_search_mode(unset),
+                    SearchMode::Adaptive { .. }
+                ),
+                "a count of {unset:?} must not force the approximate route"
+            );
+        }
+    }
+
+    fn configured(
+        search_mode: SearchMode,
+        shortlist_multiplier: Option<u32>,
+    ) -> UnifiedSearchConfig {
+        UnifiedSearchConfig {
+            search_mode,
+            shortlist_multiplier,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_request_that_names_nothing_shares_an_entry_with_an_unconfigured_one() {
+        assert_eq!(request_scope(None), "");
+        assert_eq!(request_scope(Some(&UnifiedSearchConfig::default())), "");
+        assert_eq!(
+            cache_filter_scope(None, Some(&UnifiedSearchConfig::default())),
+            None,
+            "no filter and no scope is the key every filterless request had before"
+        );
+        let zeroed = configured(SearchMode::default(), Some(0));
+        assert_eq!(request_scope(Some(&zeroed)), "");
+        assert_eq!(
+            cache_filter_scope(None, Some(&zeroed)),
+            None,
+            "a multiplier of 0 on the wire names nothing, in the key as in the pool"
+        );
+        let filter = FilterExpression::Comparison {
+            field: "category".to_string(),
+            operator: ComparisonOperator::Equals,
+            value: serde_json::json!("a"),
+        };
+        assert_eq!(
+            cache_filter_scope(Some(&filter), None),
+            Some(format!("{filter:?}")),
+            "a filter alone keeps the key it had"
+        );
+    }
+
+    #[test]
+    fn two_requests_that_differ_in_their_shortlist_are_different_queries() {
+        let twenty = configured(SearchMode::default(), Some(20));
+        let five = configured(SearchMode::default(), Some(5));
+        let unsets = configured(SearchMode::default(), None);
+        assert_ne!(request_scope(Some(&twenty)), request_scope(Some(&five)));
+        assert_ne!(request_scope(Some(&twenty)), request_scope(Some(&unsets)));
+        assert_eq!(request_scope(Some(&twenty)), ";shortlist_multiplier=20");
+        assert_ne!(
+            cache_filter_scope(None, Some(&twenty)),
+            cache_filter_scope(None, Some(&unsets)),
+            "the control: without the scope these two keys were identical"
+        );
+    }
+
+    #[test]
+    fn two_requests_that_differ_in_their_search_mode_are_different_queries() {
+        let adaptive = configured(SearchMode::default(), None);
+        let approximate = configured(SearchMode::Approximate { nprobe: Some(4) }, None);
+        let exact = configured(SearchMode::Exact, None);
+        assert_ne!(
+            request_scope(Some(&adaptive)),
+            request_scope(Some(&approximate))
+        );
+        assert_ne!(
+            request_scope(Some(&exact)),
+            request_scope(Some(&approximate))
+        );
+        assert!(request_scope(Some(&approximate)).starts_with(";mode=Approximate"));
+    }
+
+    #[test]
+    fn the_search_controls_come_from_the_request_configuration() {
+        let (mode, multiplier) = request_search_controls(None);
+        assert!(matches!(mode, SearchMode::Adaptive { .. }));
+        assert_eq!(multiplier, None);
+
+        let named = configured(SearchMode::Exact, Some(20));
+        assert_eq!(
+            request_search_controls(Some(&named)),
+            (SearchMode::Exact, Some(20))
+        );
+    }
+
+    #[test]
+    fn a_positive_count_is_the_typed_approximate_mode() {
+        assert!(matches!(
+            request_nprobe_search_mode(Some(4)),
+            SearchMode::Approximate { nprobe: Some(4) }
+        ));
+    }
 }
 
 impl VectorOperationsService {
@@ -986,6 +1198,8 @@ impl VectorOperationsService {
                 collection_id.clone(),
                 request.query_vector,
                 request.top_k as usize,
+                request.shortlist_multiplier,
+                request.nprobe,
                 false,
                 true,
                 filter,
@@ -1164,10 +1378,8 @@ impl VectorOperationsService {
         }))
     }
 
-    /// Scan current visible canonical records from the VectorOps-backed WAL/memtable path.
-    ///
-    /// This is a compatibility bridge for cataloged table scans while the direct
-    /// PAX/record-storage scan path becomes the default for relational tables.
+    /// The collection's current records, unflushed and flushed, as a table scan
+    /// reads them.
     pub async fn scan_records_with_tenant_context(
         &self,
         collection_id: &str,
@@ -1176,82 +1388,20 @@ impl VectorOperationsService {
         include_props: bool,
         tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
     ) -> Result<Vec<ProximaRecord>> {
-        let collection_id = self
-            .validate_tenant_collection_access(collection_id, tenant_context)
-            .await?
-            .to_string();
-
-        // MVCC winner selection per oid BEFORE dead filtering (invariant #16d,
-        // TD-PGWIRE-VECDEL-1). The raw delta holds every physical version: a
-        // DELETE's tombstone is newer than the live copy it supersedes, so
-        // filtering the raw delta for dead records dropped the tombstone and
-        // kept the stale live copy (and an UPDATE returned old + new). This
-        // scan does no cross-source merge, so it must not read the raw delta.
         let mut records = self
-            .wal_manager
-            .get_collection_vectors(&collection_id)
+            .list_all_records_with_tenant_context(collection_id, tenant_context)
             .await?;
-        if let Some(tenant_context) = tenant_context {
-            records.retain(|record| {
-                record.tenant_id.is_empty() || record.tenant_id == tenant_context.tenant_id
-            });
-        }
-        // TD-DML-3: one CURRENT version per oid. The memtable's
-        // get_collection_vectors already applies MVCC winner selection (one
-        // record per oid), so this dedup is defense-in-depth — but if the
-        // input ever becomes the raw delta, the comparator must match the
-        // unified rule (TD-MEMTABLE-MVCC-1 residual (f)): timestamp-first
-        // (is_fresher semantics), NOT the old version-first ordering that
-        // was here before.
-        let mut latest: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::with_capacity(records.len());
-        for (index, record) in records.iter().enumerate() {
-            let newer = match latest.get(&record.oid).and_then(|&kept| records.get(kept)) {
-                Some(kept) => {
-                    // Same rule as read.rs::is_fresher (timestamp-first).
-                    // NOTE: does NOT include mvcc_is_newer's tombstone-first
-                    // exact-tie rule — this input is pre-deduped so ties
-                    // cannot occur here (verified: get_collection_vectors
-                    // returns one winner per oid via the memtable).
-                    (record.updated_at_ns, record.record_version)
-                        > (kept.updated_at_ns, kept.record_version)
-                }
-                None => true,
-            };
-            if newer {
-                latest.insert(record.oid.clone(), index);
-            }
-        }
-        let current: std::collections::HashSet<usize> = latest.into_values().collect();
-        records = records
-            .into_iter()
-            .enumerate()
-            .filter(|(index, _)| current.contains(index))
-            .map(|(_, record)| record)
-            .collect();
-        // Defense-in-depth: drop dead records (tombstone / TTL-expired) using
-        // the canonical ProximaRecord::is_dead on valid_to_ns (ns). Winner
-        // selection already drops tombstoned winners; this guarantees no scan
-        // leaks a deleted/expired row regardless of the upstream path.
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        records.retain(|record| !record.is_dead(now_ns));
-        if !include_vector {
-            for record in &mut records {
-                record.embeddings.clear();
-            }
-        }
-        if !include_props {
-            for record in &mut records {
-                record.props.clear();
-            }
-        }
         if let Some(limit) = limit {
             records.truncate(limit);
         }
-
+        for record in &mut records {
+            if !include_vector {
+                record.embeddings.clear();
+            }
+            if !include_props {
+                record.props.clear();
+            }
+        }
         Ok(records)
     }
 
@@ -1401,6 +1551,30 @@ impl VectorOperationsService {
         Ok((page, next))
     }
 
+    /// Resolve `identifier` (a name or an id) within `tenant` — absent or
+    /// blank means the default tenant — to the collection's catalog object id.
+    /// `None` when the tenant may not resolve it (another tenant's collection
+    /// is answered exactly like a missing one).
+    ///
+    /// TD-COLLNAME-1: the methods below this service's boundary resolve a NAME
+    /// through the internal lookup, which means the default tenant's
+    /// collection of that name. A caller holding a request's raw identifier
+    /// resolves it here first and hands the id on.
+    pub async fn collection_id_in_tenant(
+        &self,
+        identifier: &str,
+        tenant: Option<&str>,
+    ) -> Result<Option<String>> {
+        let tenant = tenant
+            .filter(|t| !t.is_empty())
+            .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
+        Ok(self
+            .collection_port
+            .get_collection(identifier, Some(tenant))
+            .await?
+            .map(|collection| collection.id))
+    }
+
     /// Resolve a user-facing collection name/alias to the catalog's globally
     /// unique native object identity. Unknown aliases and malformed catalog
     /// metadata fail closed.
@@ -1512,9 +1686,10 @@ impl VectorOperationsService {
             .collection_resolver()
             .engine_for_record(collection)
             .await?;
-        let storage_records = engine
-            .read_all_records(&collection_id, Some(&storage_url))
-            .await?;
+        let storage_records = crate::storage::common::segment_read::retry_missing_segment(|| {
+            engine.read_all_records(&collection_id, Some(&storage_url))
+        })
+        .await?;
         // Both halves are logged because a zero from either is silent by nature: an
         // empty WAL is normal after a flush, and an empty storage read is normal for a
         // new collection — but together they mean "this collection looks empty", and
@@ -1626,13 +1801,13 @@ impl VectorOperationsService {
             ensure_tenant_on_records(&mut tombstones, &tenant_context.tenant_id)?;
         }
 
-        // TD-DELVEC-1 WI-3b / WI-5 P0: under `cold-deletion-vectors`, a delete that
-        // lands on a row already in an immutable cold segment sets a deletion-vector
-        // bit keyed by the delete's durable per-batch WAL `global_lsn` (returned by
-        // `insert_vectors_via_wal_returning_lsns`), in addition to the tombstone.
-        // The durable keying (WI-5 P0) puts the generation in the read side's
-        // `snapshot_lsn` number space for correct MVCC; WI-4 wires merge-on-read to
-        // consult the DV. The tombstone still provides read-after-write coherence.
+        // TD-DELVEC-1 WI-3b / WI-5 P0 + TD-DELVEC-2 Step 1: snapshot published
+        // `.pax` segments BEFORE the WAL append so post-append DV marking only
+        // touches segments that existed prior to the delete (shared helper with
+        // all upsert paths).
+        #[cfg(feature = "cold-deletion-vectors")]
+        let pre_existing_segments = self.snapshot_pre_append_pax_segments(&collection_id).await;
+
         #[cfg(feature = "cold-deletion-vectors")]
         let (result, lsns) = self
             .insert_vectors_via_wal_returning_lsns(&collection_id, tombstones)
@@ -1646,37 +1821,13 @@ impl VectorOperationsService {
         }
 
         #[cfg(feature = "cold-deletion-vectors")]
-        {
-            // Best-effort: a resolve / mark_deleted failure logs + continues — the
-            // tombstone already made the delete effective; the DV bit is for WI-4's
-            // merge-on-read. Failure policy hardens when the DV becomes load-bearing.
-            if let Some(dv_store) = self.storage_engine.deletion_vector_store.as_ref() {
-                for (oid, lsn) in record_ids.iter().zip(lsns.iter().copied()) {
-                    let hits = match self
-                        .storage_engine
-                        .resolve_oid_positions(&collection_id, oid)
-                        .await
-                    {
-                        Ok(h) => h,
-                        Err(e) => {
-                            warn!(
-                                "resolve_oid_positions failed for {}: {:?} (no DV bits set)",
-                                oid, e
-                            );
-                            continue;
-                        }
-                    };
-                    for (seg, pos) in hits {
-                        if let Err(e) = dv_store.mark_deleted(&seg, pos, lsn).await {
-                            warn!(
-                                "DV mark_deleted failed for {} @ {}:{} (gen {}): {:?} (tombstone still coherent)",
-                                oid, seg, pos, lsn, e
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        self.mark_superseded_flushed_positions(
+            &collection_id,
+            &record_ids,
+            &lsns,
+            &pre_existing_segments,
+        )
+        .await;
         // Read-after-write coherence: a deleted record must not resurface
         // from a stale cached query result. Await so the next search sees it.
         self.invalidate_query_cache(&collection_id).await;
@@ -1738,6 +1889,8 @@ impl VectorOperationsService {
             collection_id,
             query_vector,
             top_k,
+            None, // the v1 request carries neither a shortlist multiplier nor an nprobe
+            None,
             include_vectors,
             include_metadata,
             filter,
@@ -1762,6 +1915,8 @@ impl VectorOperationsService {
         collection_id: String,
         query_vector: Vec<f32>,
         top_k: usize,
+        shortlist_multiplier: Option<u32>,
+        nprobe: Option<u32>,
         include_vectors: bool,
         include_metadata: bool,
         filter: Option<FilterExpression>,
@@ -1785,8 +1940,10 @@ impl VectorOperationsService {
             include_vectors,
             include_metadata,
             scenario: None,
-            search_mode: crate::core::search::SearchMode::default(),
+            // ADR-104 D4: a count named on the request is the typed approximate mode.
+            search_mode: request_nprobe_search_mode(nprobe),
             freshness_mode: None,
+            shortlist_multiplier,
         });
 
         let results = self
@@ -1886,13 +2043,69 @@ impl VectorOperationsService {
     }
 
     /// Public v1 boundary: insert/upsert batch of vectors and return v1 response
+    ///
+    /// TD-COLLNAME-1 PR-2: the identifier is resolved within the request tenant
+    /// once, here, and everything below acts on the resolved collection. The
+    /// write path resolves an unresolved name internally, which is the default
+    /// tenant's collection of that name, and the precision was read through the
+    /// same internal lookup. A collection the tenant may not resolve fails
+    /// exactly like a missing one.
     pub async fn vector_batch_v1(
         &self,
         req: crate::proto::proximadb_v1::VectorBatchRequest,
         tenant_id: Option<&str>,
     ) -> Result<crate::proto::proximadb_v1::VectorOperationResponse> {
         let start_time = std::time::Instant::now();
-        let collection_id = req.collection_id.clone();
+        // Fall back to the canonical `DEFAULT_TENANT` for insecure/dev deployments that
+        // run without tenant resolution — the same value REST middleware already assigns
+        // to unauthenticated requests (`network/middleware/tenant.rs`). "Anonymous" is an
+        // explicit tenant that matches only itself, never a wildcard.
+        let resolved_tenant = tenant_id
+            .filter(|t| !t.is_empty())
+            .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
+        let collection = match self
+            .collection_port
+            .get_collection(&req.collection_id, Some(resolved_tenant))
+            .await
+        {
+            Ok(Some(collection)) => collection,
+            Ok(None) => {
+                return Ok(Self::vector_batch_failure(format!(
+                    "Collection not found: {}",
+                    req.collection_id
+                )));
+            }
+            Err(error) => return Ok(Self::vector_batch_failure(error.to_string())),
+        };
+        self.vector_batch_resolved(collection, req.vectors, resolved_tenant, start_time)
+            .await
+    }
+
+    /// A failed v1 batch response (`VECTOR_INSERT_FAILED`).
+    fn vector_batch_failure(
+        message: String,
+    ) -> crate::proto::proximadb_v1::VectorOperationResponse {
+        crate::proto::proximadb_v1::VectorOperationResponse {
+            success: false,
+            operation: crate::proto::proximadb_v1::VectorServiceOperation::VsBatch as i32,
+            metrics: None,
+            results: None,
+            vector_ids: vec![],
+            error_message: Some(message),
+            error_code: Some("VECTOR_INSERT_FAILED".to_string()),
+        }
+    }
+
+    /// [`Self::vector_batch_v1`] for a collection the request tenant already
+    /// resolved: nothing below looks the raw identifier up again.
+    async fn vector_batch_resolved(
+        &self,
+        collection: crate::proto::proximadb_v1::Collection,
+        vectors: Vec<crate::proto::proximadb_v1::VectorRecord>,
+        resolved_tenant: &str,
+        start_time: std::time::Instant,
+    ) -> Result<crate::proto::proximadb_v1::VectorOperationResponse> {
+        let collection_id = collection.id.clone();
 
         // Convert v1 wire VectorRecord → ProximaRecord at the protocol boundary.
         //
@@ -1902,17 +2115,7 @@ impl VectorOperationsService {
         // treat it as matching every tenant, so an untenanted record would be readable
         // cross-tenant. Isolation must be structural, never a sentinel value that
         // happens to match (CLAUDE.md mandate #3).
-        //
-        // Fall back to the canonical `DEFAULT_TENANT` for insecure/dev deployments that
-        // run without tenant resolution — the same value REST middleware already assigns
-        // to unauthenticated requests (`network/middleware/tenant.rs`). "Anonymous" is an
-        // explicit tenant that matches only itself, never a wildcard.
-        let resolved_tenant = tenant_id
-            .filter(|t| !t.is_empty())
-            .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
-
-        let mut native_vectors: Vec<proximadb_records::ProximaRecord> = req
-            .vectors
+        let mut native_vectors: Vec<proximadb_records::ProximaRecord> = vectors
             .into_iter()
             .map(crate::proto::defaults::vector_record_to_proxima_record)
             .collect();
@@ -1928,12 +2131,8 @@ impl VectorOperationsService {
         // accumulation at WAL flush). The queue-drainer path gets this
         // via BulkLoadDrainerSink + CanonicalPrecisionResolver; this
         // is the equivalent for the direct insert path, using the
-        // collection metadata that this service already has access to.
-        if let Ok(Some(collection)) = self
-            .collection_port
-            .get_collection_internal(&collection_id)
-            .await
-            && let Some(cfg) = collection.config.as_ref()
+        // collection the request tenant resolved.
+        if let Some(cfg) = collection.config.as_ref()
             && let Some(precision_value) = cfg.canonical_embedding_precision
         {
             use crate::proto::proximadb_v1::EmbeddingPrecision;
@@ -2004,15 +2203,7 @@ impl VectorOperationsService {
                     error_code,
                 })
             }
-            Err(e) => Ok(crate::proto::proximadb_v1::VectorOperationResponse {
-                success: false,
-                operation: crate::proto::proximadb_v1::VectorServiceOperation::VsBatch as i32,
-                metrics: None,
-                results: None,
-                vector_ids: vec![],
-                error_message: Some(format!("{}", e)),
-                error_code: Some("VECTOR_INSERT_FAILED".to_string()),
-            }),
+            Err(e) => Ok(Self::vector_batch_failure(format!("{e}"))),
         }
     }
 
@@ -2144,7 +2335,6 @@ impl VectorOperationsService {
 
             // Security validation for metadata fields
             metadata_validator: MetadataValidator::default(),
-            pseudo_query_generator: Arc::new(DefaultPseudoQueryGenerator),
             insert_only_locks: Arc::new(dashmap::DashMap::new()),
             affinity_registry: None,
         }
@@ -2252,6 +2442,7 @@ impl VectorOperationsService {
     /// `proximadb.vector_route.explain` for operator visibility. The
     /// caller MAY also surface the explain in a hints payload by
     /// reading the returned `Option`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn apply_delta_merge_with_explain(
         &self,
         collection_id: &str,
@@ -2261,6 +2452,7 @@ impl VectorOperationsService {
         freshness_mode: &crate::core::search::VectorFreshnessMode,
         distance_metric: crate::compute::distance_computation::DistanceMetric,
         optimized_results: Vec<crate::core::search::results::OptimizedSearchRecord>,
+        stage1_wal_delta: Option<Stage1WalDeltaCapture>,
     ) -> Result<(
         Vec<crate::core::search::results::OptimizedSearchRecord>,
         Option<crate::query::explain::VectorObjectEconomyExplain>,
@@ -2279,41 +2471,56 @@ impl VectorOperationsService {
             return Ok((optimized_results, None));
         }
 
-        // TD-OEDIRWM-1: the query path does NOT read the object-economy
-        // directory. Its watermark cannot soundly gate a delta-scan skip: it
-        // is stamped AFTER the flush commits (not at the flushed snapshot),
-        // and the sidecar is shared across pods while each memtable is
-        // per-pod — a sidecar written by pod A would let pod B skip its own
-        // unflushed rows. Every Strong/BoundedStale query therefore scans the
-        // delta (production already behaved this way: until #2443 the reader
-        // looked in the wrong place and never found a sidecar). No sidecar
-        // GET is made per query. The helper returns the WAL cursor it read,
-        // so EXPLAIN reuses that one read.
-        let (current_lsn, delta_outcome) = self
-            .scan_wal_delta_if_needed(
-                collection_id,
-                query_vector,
-                top_k,
-                distance_metric,
-                filter,
-                freshness_mode,
-            )
-            .await?;
-        let scanned_records = delta_outcome.as_ref().map(|d| d.len() as u64);
-        let (final_results, merge_input_directory) = match delta_outcome {
-            Some(delta) => {
+        // TD-DELTASCAN-1: when Stage 1 (`execute_two_stage_search_with_mode`)
+        // already took a consistent `unflushed_snapshot`, scored it WITH
+        // vectors (`include_vectors = true`), reconciled live/tombstone/TTL
+        // MVCC state against AXIS+storage (`reconcile_against_wal_state`), and
+        // dead-filtered the merged hits, reuse that single scan rather than
+        // scanning the WAL a second time. Re-scanning wasted a second snapshot
+        // + distance pass AND let a vector-less delta copy overwrite Stage 1's
+        // vector-carrying hit on an exact `updated_at` tie.
+        //
+        // Plans that did not run Stage 1 (e.g. IndexLookup-only plans) pass
+        // `stage1_wal_delta = None` and fall back to `scan_wal_delta_if_needed`.
+        let (current_lsn, scanned_records, final_results, merge_input_directory) =
+            if let Some(capture) = stage1_wal_delta {
                 let input_directory = optimized_results.len();
                 (
-                    crate::core::search::merge::merge_delta_with_directory_results(
-                        delta,
-                        optimized_results,
-                        top_k,
-                    ),
+                    capture.current_lsn,
+                    Some(capture.records_scanned),
+                    optimized_results,
                     Some(input_directory),
                 )
-            }
-            None => (optimized_results, None),
-        };
+            } else {
+                // TD-OEDIRWM-1: no sound sidecar freshness watermark exists;
+                // Strong/BoundedStale always scan the unflushed delta.
+                let (current_lsn, delta_outcome) = self
+                    .scan_wal_delta_if_needed(
+                        collection_id,
+                        query_vector,
+                        top_k,
+                        distance_metric,
+                        filter,
+                        freshness_mode,
+                    )
+                    .await?;
+                let scanned_records = delta_outcome.as_ref().map(|d| d.len() as u64);
+                let (merged, input_directory) = match delta_outcome {
+                    Some(delta) => {
+                        let input_directory = optimized_results.len();
+                        (
+                            crate::core::search::merge::merge_delta_with_directory_results(
+                                delta,
+                                optimized_results,
+                                top_k,
+                            ),
+                            Some(input_directory),
+                        )
+                    }
+                    None => (optimized_results, None),
+                };
+                (current_lsn, scanned_records, merged, input_directory)
+            };
 
         let explain = crate::query::explain::VectorObjectEconomyExplain {
             route_kind: "vector_object_economy".to_string(),
@@ -2421,7 +2628,7 @@ impl VectorOperationsService {
                 oversample,
                 distance_metric,
                 metadata_filters,
-                /* include_vectors */ false,
+                /* include_vectors */ true,
                 /* include_metadata */ true,
             )
             .await?;
@@ -2459,15 +2666,6 @@ impl VectorOperationsService {
         self
     }
 
-    /// Configure the pseudo-query generator used for ingestion metadata enrichment.
-    pub fn with_pseudo_query_generator<G>(mut self, generator: G) -> Self
-    where
-        G: PseudoQueryGenerator + 'static,
-    {
-        self.pseudo_query_generator = Arc::new(generator);
-        self
-    }
-
     /// Check if a batch should use the large-batch write lane.
     ///
     /// Returns true if:
@@ -2478,6 +2676,225 @@ impl VectorOperationsService {
         records: &[ProximaRecord],
     ) -> crate::services::operations::BulkWriteDecision {
         self.bulk_write_router.route_records(records)
+    }
+
+    /// TD-DELVEC-2 Step 1: snapshot currently published `.pax` segment paths
+    /// BEFORE appending a delete or upsert batch to the WAL.
+    ///
+    /// Structural zero-self-deletion invariant: `.pax` segments are immutable
+    /// write-once objects with unique paths. Any segment materialized at or
+    /// after the WAL append (whether by `spawn_inline_flush`, `AutoFlushDriver`,
+    /// or a concurrent manual flush) cannot appear in this snapshot, so the
+    /// newly written v2 record can NEVER be marked deleted by
+    /// [`Self::mark_superseded_flushed_positions`].
+    #[cfg(feature = "cold-deletion-vectors")]
+    async fn snapshot_pre_append_pax_segments(&self, collection_id: &str) -> Vec<String> {
+        if self.storage_engine.deletion_vector_store.is_none() {
+            return Vec::new();
+        }
+        match self.storage_engine.list_pax_segments(collection_id).await {
+            Ok(segs) => segs,
+            Err(e) => {
+                warn!(
+                    "list_pax_segments failed for {}: {:?} (skipping DV supersede marking)",
+                    collection_id, e
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// TD-DELVEC-1 WI-3b + TD-DELVEC-2 Step 1: shared DV-marking helper for
+    /// both deletes and superseding upserts. Marks every matching position in
+    /// `pre_existing_segments` (snapshotted BEFORE the WAL append) at each
+    /// record's durable per-batch WAL `global_lsn`.
+    ///
+    /// Best-effort: resolve / mark failures log and continue — tombstones and
+    /// read-time MVCC remain coherent defense-in-depth.
+    #[cfg(feature = "cold-deletion-vectors")]
+    pub(crate) async fn mark_superseded_flushed_positions(
+        &self,
+        collection_id: &str,
+        oids: &[String],
+        lsns: &[u64],
+        pre_existing_segments: &[String],
+    ) {
+        if pre_existing_segments.is_empty() || oids.is_empty() || lsns.is_empty() {
+            return;
+        }
+        let Some(dv_store) = self.storage_engine.deletion_vector_store.as_ref() else {
+            return;
+        };
+        // Deduplicate repeated OIDs in a single batch (first/earliest LSN wins,
+        // matching `VersionedDeletionVector::mark_deleted`) to avoid redundant
+        // resolver probes and DV CAS writes.
+        let mut seen_oids = std::collections::HashSet::with_capacity(oids.len());
+        for (oid, lsn) in oids.iter().zip(lsns.iter().copied()) {
+            if !seen_oids.insert(oid.as_str()) {
+                continue;
+            }
+            let hits = match self
+                .storage_engine
+                .resolve_oid_positions_in_segments(pre_existing_segments, oid)
+                .await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    warn!(
+                        "resolve_oid_positions_in_segments failed for {} in {}: {:?} (no DV bits set)",
+                        oid, collection_id, e
+                    );
+                    continue;
+                }
+            };
+            for (seg, pos) in hits {
+                if let Err(e) = dv_store.mark_deleted(&seg, pos, lsn).await {
+                    warn!(
+                        "DV mark_deleted failed for {} @ {}:{} (gen {}): {:?} (read-time MVCC still coherent)",
+                        oid, seg, pos, lsn, e
+                    );
+                }
+            }
+        }
+    }
+
+    /// Post-commit coherence shared across vector write paths: mark superseded
+    /// cold `.pax` positions (under `cold-deletion-vectors`), invalidate the
+    /// query cache, and publish the content revision when the WAL write
+    /// succeeded.
+    async fn finalize_vector_write(
+        &self,
+        collection_id: &str,
+        result: &BatchOperationResult,
+        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+        #[cfg(feature = "cold-deletion-vectors")] lsns: &[u64],
+        #[cfg(feature = "cold-deletion-vectors")] pre_existing_segments: &[String],
+    ) {
+        if !result.success {
+            return;
+        }
+        #[cfg(feature = "cold-deletion-vectors")]
+        self.mark_superseded_flushed_positions(
+            collection_id,
+            &result.vector_ids,
+            lsns,
+            pre_existing_segments,
+        )
+        .await;
+        self.invalidate_query_cache(collection_id).await;
+        self.publish_content_revision(collection_id, tenant_context)
+            .await;
+    }
+
+    /// Execute one coordinator-backed vector write (`insert_batch_internal`,
+    /// `bulk_write`, or `insert_only`) wrapped in the pre-append `.pax`
+    /// snapshot + post-commit DV supersede mark + cache/revision invalidation.
+    async fn execute_vector_batch_write(
+        &self,
+        collection_id: &str,
+        records: Vec<ProximaRecord>,
+        lane: u8,
+        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+    ) -> Result<BatchOperationResult> {
+        // Validate lane 0 (default smart-routed insert) BEFORE snapshotting
+        // pre-existing `.pax` segments so rejected writes never pay an
+        // object-store list and the snapshot->append window stays minimal.
+        if lane != 1 && lane != 2 {
+            self.write_coordinator()
+                .validate_records_for_insert(collection_id, &records)
+                .await
+                .map_err(crate::services::record_store::rejected_before_append)?;
+        }
+        #[cfg(feature = "cold-deletion-vectors")]
+        let pre_existing_segments = self.snapshot_pre_append_pax_segments(collection_id).await;
+        #[cfg(feature = "cold-deletion-vectors")]
+        let (result, lsns) = match lane {
+            1 => {
+                self.write_coordinator()
+                    .bulk_write_returning_lsns(collection_id, records)
+                    .await?
+            }
+            2 => {
+                self.insert_vectors_via_wal_insert_only_returning_lsns(collection_id, records)
+                    .await?
+            }
+            _ => {
+                self.write_coordinator()
+                    .insert_batch_validated_returning_lsns(collection_id, records)
+                    .await?
+            }
+        };
+        #[cfg(not(feature = "cold-deletion-vectors"))]
+        let result = match lane {
+            1 => {
+                self.write_coordinator()
+                    .bulk_write(collection_id, records)
+                    .await?
+            }
+            2 => {
+                self.insert_vectors_via_wal_insert_only(collection_id, records)
+                    .await?
+            }
+            _ => {
+                let (res, _lsns) = self
+                    .write_coordinator()
+                    .insert_batch_validated_returning_lsns(collection_id, records)
+                    .await?;
+                res
+            }
+        };
+        self.finalize_vector_write(
+            collection_id,
+            &result,
+            tenant_context,
+            #[cfg(feature = "cold-deletion-vectors")]
+            &lsns,
+            #[cfg(feature = "cold-deletion-vectors")]
+            &pre_existing_segments,
+        )
+        .await;
+        Ok(result)
+    }
+
+    /// Append a native vector batch directly to the WAL and mark any superseded
+    /// positions in pre-existing `.pax` segments (zero self-deletion via
+    /// pre-append snapshot). Shared by `insert_vectors_via_batch_pipeline` and
+    /// `insert_vectors_direct`.
+    async fn append_batch_and_mark_superseded(
+        &self,
+        collection_id: &str,
+        vectors: Arc<Vec<ProximaRecord>>,
+    ) -> Result<()> {
+        #[cfg(feature = "cold-deletion-vectors")]
+        let pre_existing_segments = self.snapshot_pre_append_pax_segments(collection_id).await;
+        // Collect OIDs before moving `vectors` into the WAL so `Arc::make_mut`
+        // can stamp server write times in place without cloning the batch.
+        #[cfg(feature = "cold-deletion-vectors")]
+        let oids: Vec<String> = if pre_existing_segments.is_empty() {
+            Vec::new()
+        } else {
+            vectors.iter().map(|v| v.oid.clone()).collect()
+        };
+        #[cfg(feature = "cold-deletion-vectors")]
+        let lsns = self
+            .wal_manager
+            .write_vector_batch_native_arc(collection_id, vectors)
+            .await?;
+        #[cfg(not(feature = "cold-deletion-vectors"))]
+        self.wal_manager
+            .write_vector_batch_native_arc(collection_id, vectors)
+            .await?;
+        #[cfg(feature = "cold-deletion-vectors")]
+        if !pre_existing_segments.is_empty() {
+            self.mark_superseded_flushed_positions(
+                collection_id,
+                &oids,
+                &lsns,
+                &pre_existing_segments,
+            )
+            .await;
+        }
+        Ok(())
     }
 
     /// Bulk write operation for large batches.
@@ -2506,15 +2923,8 @@ impl VectorOperationsService {
             .resolve_collection_object_id(collection_id)
             .await?
             .to_string();
-        let result = self
-            .write_coordinator()
-            .bulk_write(&collection_id, vectors)
-            .await?;
-        if result.success {
-            self.invalidate_query_cache(&collection_id).await;
-            self.publish_content_revision(&collection_id, None).await;
-        }
-        Ok(result)
+        self.execute_vector_batch_write(&collection_id, vectors, 1, None)
+            .await
     }
 
     /// Internal helper: insert records via standard WAL path
@@ -2529,6 +2939,7 @@ impl VectorOperationsService {
             .await
     }
 
+    #[cfg(not(feature = "cold-deletion-vectors"))]
     async fn insert_vectors_via_wal_insert_only(
         &self,
         collection_id: &str,
@@ -2540,8 +2951,8 @@ impl VectorOperationsService {
     }
 
     /// Internal helper: insert records via the standard WAL path, returning the
-    /// per-record WAL/MVCC LSNs. TD-DELVEC-1 WI-3b: the cold-delete DV-bit path
-    /// keys the bit on the real delete LSN instead of wall-clock time.
+    /// per-record WAL/MVCC LSNs. TD-DELVEC-1 WI-3b: the cold-delete / supersede
+    /// DV-bit path keys the bit on the real durable LSN instead of wall-clock time.
     #[cfg(feature = "cold-deletion-vectors")]
     async fn insert_vectors_via_wal_returning_lsns(
         &self,
@@ -2550,6 +2961,17 @@ impl VectorOperationsService {
     ) -> Result<(BatchOperationResult, Vec<u64>)> {
         self.write_coordinator()
             .insert_vectors_via_wal_returning_lsns(collection_id, vectors)
+            .await
+    }
+
+    #[cfg(feature = "cold-deletion-vectors")]
+    async fn insert_vectors_via_wal_insert_only_returning_lsns(
+        &self,
+        collection_id: &str,
+        vectors: Vec<ProximaRecord>,
+    ) -> Result<(BatchOperationResult, Vec<u64>)> {
+        self.write_coordinator()
+            .insert_vectors_via_wal_insert_only_returning_lsns(collection_id, vectors)
             .await
     }
 
@@ -2563,14 +2985,8 @@ impl VectorOperationsService {
             .resolve_collection_object_id(collection_id)
             .await?
             .to_string();
-        let result = self
-            .insert_vectors_via_wal_insert_only(&collection_id, records)
-            .await?;
-        if result.success {
-            self.invalidate_query_cache(&collection_id).await;
-            self.publish_content_revision(&collection_id, None).await;
-        }
-        Ok(result)
+        self.execute_vector_batch_write(&collection_id, records, 2, None)
+            .await
     }
 
     /// Insert canonical records after validating tenant access and injecting tenant_id.
@@ -2609,18 +3025,8 @@ impl VectorOperationsService {
             ));
         }
 
-        let result = self
-            .write_coordinator()
-            .insert_batch_internal(&collection_id, records)
-            .await?;
-        // Read-after-write coherence: a freshly inserted record must be
-        // visible to the next search, not hidden behind a stale cached result.
-        if result.success {
-            self.invalidate_query_cache(&collection_id).await;
-            self.publish_content_revision(&collection_id, tenant_context)
-                .await;
-        }
-        Ok(result)
+        self.execute_vector_batch_write(&collection_id, records, 0, tenant_context)
+            .await
     }
 
     /// Alias kept for callers already using ProximaRecord envelopes.
@@ -2675,16 +3081,8 @@ impl VectorOperationsService {
             }
         }
 
-        let result = self
-            .write_coordinator()
-            .insert_batch_internal(&collection_id, records)
-            .await?;
-        if result.success {
-            self.invalidate_query_cache(&collection_id).await;
-            self.publish_content_revision(&collection_id, tenant_context)
-                .await;
-        }
-        Ok(result)
+        self.execute_vector_batch_write(&collection_id, records, 0, tenant_context)
+            .await
     }
 
     /// Check whether a rich record ID already exists in WAL or the collection's
@@ -2837,12 +3235,12 @@ impl VectorOperationsService {
         }
 
         // Create cache key for unified result caching
-        let filter_str = filter.as_ref().map(|f| format!("{:?}", f));
-        let cache_key = QueryKey::new(
-            collection_id.to_string(),
+        let cache_key = query_cache_key(
+            collection_id,
             &query_vector,
-            k as u32,
-            filter_str.as_deref(),
+            k,
+            filter.as_ref(),
+            config.as_ref(),
         );
 
         // Only non-Strong (StaleOk / BoundedStale) reads may use the query
@@ -3176,8 +3574,9 @@ impl VectorOperationsService {
         // Metric is query semantics and therefore part of result identity. A
         // cosine cache entry must never satisfy an L2/IP request.
         let filter_str = Some(format!(
-            "filter={:?};metric={distance_metric:?}",
-            filter.as_ref()
+            "filter={:?};metric={distance_metric:?}{}",
+            filter.as_ref(),
+            request_scope(config.as_ref())
         ));
         let cache_key = QueryKey::new(
             collection_id.to_string(),
@@ -3255,11 +3654,7 @@ impl VectorOperationsService {
             .map(|c| c.optimization_goal)
             .unwrap_or_default();
 
-        // Extract search_mode from config (defaults to Exact for 100% recall)
-        let search_mode = config
-            .as_ref()
-            .map(|c| c.search_mode.clone())
-            .unwrap_or_default();
+        let (search_mode, shortlist_multiplier) = request_search_controls(config.as_ref());
 
         // freshness_mode was extracted above (before the cache check) so the
         // Strong-bypass gate is correct. Keep clones of query_vector + filter
@@ -3282,7 +3677,7 @@ impl VectorOperationsService {
 
         // Optimize and execute
         let execution_plan = self.query_optimizer.optimize_query(context).await?;
-        let optimized_results = self
+        let (optimized_results, stage1_wal_delta) = self
             .execute_unified_plan(
                 collection_id,
                 execution_plan,
@@ -3290,14 +3685,14 @@ impl VectorOperationsService {
                 k,
                 filter,
                 search_mode,
+                shortlist_multiplier,
                 distance_metric,
             )
             .await?;
 
-        // Phase 5: shared delta-merge helper applies the WAL/memtable
-        // merge when the request's freshness mode requires it. The
-        // helper emits the EXPLAIN tracing event and returns the
-        // structured explain for hints-aware callers.
+        // Phase 5 / TD-DELTASCAN-1: shared delta-merge helper reuses Stage 1's
+        // single WAL scan when available (avoiding a second scan and vector
+        // stripping) and falls back to scanning only if Stage 1 did not run.
         let (merged_results, explain) = self
             .apply_delta_merge_with_explain(
                 collection_id,
@@ -3307,6 +3702,7 @@ impl VectorOperationsService {
                 &freshness_mode,
                 distance_metric,
                 optimized_results,
+                stage1_wal_delta,
             )
             .await?;
 
@@ -3498,11 +3894,7 @@ impl VectorOperationsService {
         let config = config.clone();
         let distance_metric = Self::effective_distance_metric(&collection, config.as_ref());
 
-        // Extract search_mode from config (defaults to Exact for 100% recall)
-        let search_mode = config
-            .as_ref()
-            .map(|c| c.search_mode.clone())
-            .unwrap_or_default();
+        let (search_mode, shortlist_multiplier) = request_search_controls(config.as_ref());
 
         // Plan context
         let context_start = Instant::now();
@@ -3537,7 +3929,7 @@ impl VectorOperationsService {
         let plan_time_us = plan_start.elapsed().as_micros();
 
         let execute_start = Instant::now();
-        let optimized_results = self
+        let (optimized_results, _stage1_wal_delta) = self
             .execute_unified_plan(
                 collection_id,
                 execution_plan.clone(),
@@ -3545,6 +3937,7 @@ impl VectorOperationsService {
                 k,
                 filter,
                 search_mode.clone(),
+                shortlist_multiplier,
                 distance_metric,
             )
             .await?;
@@ -3749,12 +4142,12 @@ impl VectorOperationsService {
         SearchPlanHints,
     )> {
         // Reuse the same cache check to determine cache_hit
-        let filter_str = filter.as_ref().map(|f| format!("{:?}", f));
-        let cache_key = QueryKey::new(
-            collection_id.to_string(),
+        let cache_key = query_cache_key(
+            collection_id,
             &query_vector,
-            k as u32,
-            filter_str.as_deref(),
+            k,
+            filter.as_ref(),
+            config.as_ref(),
         );
         let mut hints = SearchPlanHints::default();
         // Strong reads bypass the query cache (read-after-write); only
@@ -3959,7 +4352,7 @@ impl VectorOperationsService {
 
         // Execute the unified plan with search parameters
         // Note: For execute_search_internal, we default to Exact search mode for 100% recall
-        let optimized_results = self
+        let (optimized_results, stage1_wal_delta) = self
             .execute_unified_plan(
                 collection_id,
                 execution_plan,
@@ -3967,15 +4360,13 @@ impl VectorOperationsService {
                 top_k,
                 filter,
                 crate::core::search::SearchMode::default(), // Default to Exact for legacy paths
+                None, // no request to name a shortlist multiplier
                 distance_metric,
             )
             .await?;
 
-        // Phase 5: route through the shared delta-merge helper. Returns
-        // merged canonical results plus an optional explain payload.
-        // The explain is discarded on this path (it's already emitted
-        // via tracing inside the helper); the hints-aware sibling
-        // method captures it programmatically.
+        // Phase 5 / TD-DELTASCAN-1: route through the shared delta-merge helper,
+        // reusing Stage 1's WAL scan when present so the WAL is scanned at most once.
         let (merged_results, _explain) = self
             .apply_delta_merge_with_explain(
                 collection_id,
@@ -3985,6 +4376,7 @@ impl VectorOperationsService {
                 &freshness_mode,
                 distance_metric,
                 optimized_results,
+                stage1_wal_delta,
             )
             .await?;
 
@@ -4026,12 +4418,12 @@ impl VectorOperationsService {
         SearchPlanHints,
     )> {
         // Determine cache key and cache_hit similarly
-        let filter_str = filter.as_ref().map(|f| format!("{:?}", f));
-        let cache_key = QueryKey::new(
-            collection_id.to_string(),
+        let cache_key = query_cache_key(
+            collection_id,
             &query_vector,
-            k as u32,
-            filter_str.as_deref(),
+            k,
+            filter.as_ref(),
+            config.as_ref(),
         );
         let mut hints = SearchPlanHints::default();
         if let Some(cached) = self.query_cache.get_if_fresh_v1(&cache_key, 300).await {
@@ -4103,8 +4495,12 @@ impl VectorOperationsService {
         top_k: usize,
         filter: Option<FilterExpression>,
         search_mode: crate::core::search::SearchMode,
+        shortlist_multiplier: Option<u32>,
         distance_metric: crate::compute::distance_computation::DistanceMetric,
-    ) -> Result<Vec<crate::core::search::results::OptimizedSearchRecord>> {
+    ) -> Result<(
+        Vec<crate::core::search::results::OptimizedSearchRecord>,
+        Option<Stage1WalDeltaCapture>,
+    )> {
         tracing::debug!(
             "🔍 execute_unified_plan received filter: {:?}",
             filter.as_ref().map(|f| format!("{:?}", f))
@@ -4117,6 +4513,7 @@ impl VectorOperationsService {
         let ann_filtering_selectivity = plan.ann_filtering_selectivity;
 
         let mut results: Vec<crate::core::search::results::OptimizedSearchRecord> = Vec::new();
+        let mut stage1_wal_delta: Option<Stage1WalDeltaCapture> = None;
         let mut intermediate_results: Option<
             Vec<crate::core::search::results::OptimizedSearchRecord>,
         > = None;
@@ -4155,7 +4552,7 @@ impl VectorOperationsService {
                         ann_filtering_mode,
                         filter.as_ref().map(|f| format!("{:?}", f))
                     );
-                    results = self
+                    let (search_results, wal_capture) = self
                         .execute_two_stage_search_with_mode(
                             collection_id,
                             search_method,
@@ -4164,11 +4561,14 @@ impl VectorOperationsService {
                             query_vector.clone(),
                             filter.clone(),
                             search_mode.clone(),
+                            shortlist_multiplier,
                             distance_metric,
                             &ann_filtering_mode,
                             ann_filtering_selectivity,
                         )
                         .await?;
+                    results = search_results;
+                    stage1_wal_delta = Some(wal_capture);
                 }
 
                 // Traditional separate filter execution
@@ -4207,7 +4607,7 @@ impl VectorOperationsService {
                         filter.is_some()
                     );
 
-                    let search_results = self
+                    let (search_results, wal_capture) = self
                         .execute_two_stage_search_with_mode(
                             collection_id,
                             execution_method,
@@ -4216,6 +4616,7 @@ impl VectorOperationsService {
                             query_vector.clone(),
                             filter.clone(),
                             search_mode.clone(),
+                            shortlist_multiplier,
                             distance_metric,
                             &ann_filtering_mode,
                             ann_filtering_selectivity,
@@ -4223,6 +4624,7 @@ impl VectorOperationsService {
                         .await?;
 
                     results = search_results;
+                    stage1_wal_delta = Some(wal_capture);
                 }
 
                 // Index lookup optimization
@@ -4278,13 +4680,16 @@ impl VectorOperationsService {
             }
         }
 
-        // Return final results or intermediate if no final step produced results
-        let mut final_results = if results.is_empty() {
-            // Return intermediate results directly
-            intermediate_results.unwrap_or_default()
-        } else {
-            results
-        };
+        // Return final results or intermediate if no final step produced results.
+        // Only carry `stage1_wal_delta` when returning Stage-1-reconciled results;
+        // falling back to `intermediate_results` (e.g. IndexLookup-only) must still
+        // run the delta merge so unflushed writes/tombstones are never missed.
+        let (mut final_results, stage1_wal_delta) =
+            if results.is_empty() && intermediate_results.is_some() {
+                (intermediate_results.unwrap_or_default(), None)
+            } else {
+                (results, stage1_wal_delta)
+            };
 
         // CRITICAL FIX: Apply final top_k truncation
         // The query optimizer may request more candidates for re-ranking (e.g., top_k * 10),
@@ -4292,7 +4697,7 @@ impl VectorOperationsService {
         // Without this truncation, clients receive 10x more results than requested.
         final_results.truncate(top_k);
 
-        Ok(final_results)
+        Ok((final_results, stage1_wal_delta))
     }
 
     /// Apply filter pushdown to storage layer - NEW optimization!
@@ -4401,10 +4806,14 @@ impl VectorOperationsService {
         query_vector: Vec<f32>,
         filter: Option<FilterExpression>,
         search_mode: crate::core::search::SearchMode,
+        shortlist_multiplier: Option<u32>,
         distance_metric: crate::compute::distance_computation::DistanceMetric,
         ann_filtering_mode: &Option<String>,
         ann_filtering_selectivity: Option<f64>,
-    ) -> Result<Vec<crate::core::search::results::OptimizedSearchRecord>> {
+    ) -> Result<(
+        Vec<crate::core::search::results::OptimizedSearchRecord>,
+        Stage1WalDeltaCapture,
+    )> {
         debug!(
             "TWO-STAGE search: collection={}, method={:?}, filter={}",
             collection_id,
@@ -4435,6 +4844,8 @@ impl VectorOperationsService {
             requires_ordering: Some(true),
             enable_progressive_search: Some(true),
             search_mode: search_mode.clone(), // Use passed search_mode for exact vs approximate search
+            // ADR-104 D4: the request's shortlist multiplier, when it named one.
+            shortlist_multiplier,
             ..Default::default()
         };
         let axis_search_params = search_params.clone();
@@ -4451,13 +4862,20 @@ impl VectorOperationsService {
         // OPTIMIZED: Sequential search with early termination
         // Stage 1: WAL/memtable (unflushed vectors) - always run
         // Stage 2: AXIS HNSW index (O(log N)) - PRIMARY search for flushed vectors
-        // Stage 3: Storage engine - ONLY if AXIS returns insufficient results
+        // Stage 3: Storage engine - always run; it knows whether its index is complete
 
         // Stage 1: WAL/memtable search (unflushed vectors)
         debug!(
             "🔍 Stage 1: Searching WAL/memtable for collection {}",
             collection_id
         );
+        // Capture the canonical WAL cursor right before taking the snapshot so
+        // EXPLAIN reports the LSN bound of this single WAL read (TD-DELTASCAN-1).
+        let stage1_lsn = match crate::storage::persistence::write_ahead_log::manifest::get_service()
+        {
+            Some(svc) => Some(svc.current_lsn().await),
+            None => None,
+        };
         // One WAL snapshot feeds BOTH the WAL leg's scoring and the merge's
         // reconciliation below, so no write can land between them.
         let wal_snapshot = self.wal_manager.unflushed_snapshot(collection_id).await?;
@@ -4476,6 +4894,10 @@ impl VectorOperationsService {
                 true,
                 true,
             );
+        let stage1_wal_capture = Stage1WalDeltaCapture {
+            records_scanned: wal_optimized_results.len() as u64,
+            current_lsn: stage1_lsn,
+        };
         debug!(
             "Stage 1 complete: {} WAL results",
             wal_optimized_results.len()
@@ -4586,50 +5008,16 @@ impl VectorOperationsService {
             crate::core::search::results::OptimizedSearchRecord,
         > = Vec::new();
 
-        // Stage 3: Storage engine search - ONLY if we need more results.
-        // Skip when WAL + AXIS already cover the candidate pool -- but that's only true
-        // when the collection USES AXIS (AXIS indexes the flushed vectors). For co-design
-        // collections (no index_configs) the flushed data lives ONLY in storage segments,
-        // so WAL alone is insufficient and storage must always be searched; otherwise the
-        // entire flushed set is never seen and recall collapses to the tiny WAL window.
-        // Count only hits GUARANTEED to survive reconciliation towards skipping
-        // the storage stage: live WAL hits, and AXIS hits whose OID has no
-        // unflushed version (an unflushed version — e.g. a delete, or an update
-        // out of the predicate — supersedes the AXIS copy). Counting droppable
-        // hits could return a short top-k with storage never consulted.
-        let skip_now_ns = proximadb_kernel::time::now_unix_ns();
-        let total_indexed_results = wal_optimized_results
-            .iter()
-            .filter(|r| !r.is_dead(skip_now_ns))
-            .count()
-            + axis_optimized_results
-                .iter()
-                .filter(|r| {
-                    crate::storage::persistence::write_ahead_log::WriteAheadLogManager::unflushed_oid_state(
-                        &wal_snapshot,
-                        &wal_index,
-                        &r.id,
-                        skip_now_ns,
-                    )
-                    .is_none()
-                })
-                .count();
-        let storage_results = if collection_has_axis_indexes && total_indexed_results >= candidates
-        {
-            debug!(
-                "Stage 3: Skipping storage search (have {} results from WAL+AXIS)",
-                total_indexed_results
-            );
-            Vec::new()
-        } else {
-            debug!(
-                "Stage 3: Searching storage engine ({}) for {} (need {} more results)",
-                engine.format_name(),
-                collection_id,
-                candidates.saturating_sub(total_indexed_results)
-            );
-            engine.search_vectors_unified(&search_context).await?
-        };
+        // Stage 3: the storage engine, on every query. How many hits the first two
+        // stages found does not say that they saw the flushed rows: unflushed rows
+        // alone fill the pool, and the index is empty after a restart until the
+        // engine rebuilds it (TD-SEARCH-5).
+        debug!(
+            "Stage 3: Searching storage engine ({}) for {}",
+            engine.format_name(),
+            collection_id
+        );
+        let storage_results = engine.search_vectors_unified(&search_context).await?;
 
         // MVCC Deduplication: WAL results override storage results for same ID
         // This is critical for delete/update operations where WAL contains tombstones
@@ -4645,17 +5033,16 @@ impl VectorOperationsService {
         // MVCC merge against the WAL snapshot (the get-by-id rule, mandate 16;
         // pick the winner, then dead-filter — PR #2063). WAL hits are the live,
         // matching, FRESHEST version of each unflushed OID. A persisted or
-        // indexed copy of an OID with a live unflushed version is superseded
-        // (even when the query skipped that version as non-matching); against
-        // a dead unflushed version it survives only if strictly newer, so a
-        // stale retained tombstone no longer hides a newer flushed re-insert.
+        // indexed copy of an OID with an unflushed vector is superseded
+        // (even when the query skipped that version as non-matching); against a
+        // tombstone or a row without a vector, which a flush leaves behind, it
+        // survives if strictly newer.
         use crate::core::search::merge::{CandidateSource, reconcile_against_wal_state};
         let wal_state = |oid: &str| {
             crate::storage::persistence::write_ahead_log::WriteAheadLogManager::unflushed_oid_state(
                 &wal_snapshot,
                 &wal_index,
                 oid,
-                now_ns,
             )
         };
         let id_to_result: HashMap<String, crate::core::search::results::OptimizedSearchRecord> =
@@ -4734,7 +5121,7 @@ impl VectorOperationsService {
         all_results.truncate(candidates);
 
         debug!("TWO-STAGE search complete: {} results", all_results.len());
-        Ok(all_results)
+        Ok((all_results, stage1_wal_capture))
     }
 
     // Helper methods (simplified for demonstration)
@@ -5056,38 +5443,35 @@ impl VectorOperationsService {
         Ok(serde_json::to_vec(&response)?)
     }
 
+    /// The object id of the collection an insert names, once `records` are
+    /// valid for it.
+    async fn resolve_insert_target(
+        &self,
+        collection_id: &str,
+        records: &[ProximaRecord],
+    ) -> Result<String> {
+        let collection_id = self
+            .resolve_collection_object_id(collection_id)
+            .await?
+            .to_string();
+        self.validate_records_for_insert(&collection_id, records)
+            .await?;
+        Ok(collection_id)
+    }
+
     /// Insert a record batch through the same WAL-first pipeline used by the server batch APIs.
     pub async fn insert_vectors_via_batch_pipeline(
         &self,
         collection_id: &str,
         vectors: Vec<ProximaRecord>,
     ) -> Result<crate::storage::engines::InsertResult> {
-        let collection_id = self
-            .resolve_collection_object_id(collection_id)
-            .await?
-            .to_string();
-        let mut vectors = vectors;
-        apply_pseudo_query_metadata(&mut vectors, &*self.pseudo_query_generator);
-
-        self.validate_records_for_insert(&collection_id, &vectors)
-            .await?;
+        let entries_written = vectors.len() as i64;
+        let bytes_written = inserted_bytes_estimate(&vectors);
+        let collection_id = self.resolve_insert_target(collection_id, &vectors).await?;
 
         let start = std::time::Instant::now();
-        let entries_written = vectors.len() as i64;
-        let bytes_written = vectors
-            .iter()
-            .map(|v| {
-                v.embeddings
-                    .first()
-                    .map(|e| e.values.len() * 4)
-                    .unwrap_or(0)
-                    + v.oid.len()
-                    + 32
-            })
-            .sum::<usize>() as i64;
 
-        self.wal_manager
-            .write_vector_batch_native_arc(&collection_id, Arc::new(vectors))
+        self.append_batch_and_mark_superseded(&collection_id, Arc::new(vectors))
             .await?;
         self.invalidate_query_cache(&collection_id).await;
         self.publish_content_revision(&collection_id, None).await;
@@ -5105,27 +5489,23 @@ impl VectorOperationsService {
         collection_id: &str,
         vectors: Arc<Vec<ProximaRecord>>,
     ) -> Result<crate::storage::engines::InsertResult> {
-        let collection_id = self
-            .resolve_collection_object_id(collection_id)
-            .await?
-            .to_string();
-        let mut vectors: Vec<ProximaRecord> = (*vectors).clone();
-        apply_pseudo_query_metadata(&mut vectors, &*self.pseudo_query_generator);
-
-        self.validate_records_for_insert(&collection_id, &vectors)
-            .await?;
+        let collection_id = self.resolve_insert_target(collection_id, &vectors).await?;
 
         let start = std::time::Instant::now();
-        let _batch_result = self
-            .wal_manager
-            .write_vector_batch_native_arc(&collection_id, Arc::new(vectors.clone()))
+        let (record_count, bytes_written) = (vectors.len(), inserted_bytes_estimate(&vectors));
+
+        // The log stamps the rows, so a handle kept here makes it copy them.
+        #[cfg(feature = "axis")]
+        let to_index = {
+            let collection = self.get_or_load_collection(&collection_id).await?;
+            collection_uses_axis_indexes(self.axis_runtime_enabled, &collection)
+                .then(|| vectors.clone())
+        };
+        self.append_batch_and_mark_superseded(&collection_id, vectors)
             .await?;
 
         #[cfg(feature = "axis")]
-        let collection = self.get_or_load_collection(&collection_id).await?;
-        #[cfg(feature = "axis")]
-        let axis_duration = if collection_uses_axis_indexes(self.axis_runtime_enabled, &collection)
-        {
+        let axis_duration = if let Some(vectors) = to_index {
             let axis_start = std::time::Instant::now();
             for record in vectors.iter() {
                 if let Err(e) = self
@@ -5152,7 +5532,7 @@ impl VectorOperationsService {
         } else {
             tracing::debug!(
                 collection_id,
-                records = vectors.len(),
+                records = record_count,
                 "ADR-081: skipping AXIS insert feed because collection has no index_configs"
             );
             std::time::Duration::ZERO
@@ -5163,30 +5543,16 @@ impl VectorOperationsService {
         let axis_duration = std::time::Duration::ZERO;
 
         let duration_micros = start.elapsed().as_micros() as i64;
-        let bytes_written = vectors
-            .iter()
-            .map(|v| {
-                v.embeddings
-                    .first()
-                    .map(|e| e.values.len() * 4)
-                    .unwrap_or(0)
-                    + v.oid.len()
-                    + 32
-            })
-            .sum::<usize>() as i64;
 
         debug!(
             "✅ Direct insert: wrote {} records to WAL for collection {} in {}μs (AXIS: {:?})",
-            vectors.len(),
-            collection_id,
-            duration_micros,
-            axis_duration
+            record_count, collection_id, duration_micros, axis_duration
         );
         self.invalidate_query_cache(&collection_id).await;
         self.publish_content_revision(&collection_id, None).await;
 
         Ok(crate::storage::engines::InsertResult {
-            entries_written: vectors.len() as i64,
+            entries_written: record_count as i64,
             duration_micros,
             bytes_written,
         })
@@ -5299,7 +5665,6 @@ impl VectorOperationsService {
         super::write::VectorWriteCoordinator::new(
             self.wal_manager.clone(),
             self.bulk_write_router.clone(),
-            self.pseudo_query_generator.clone(),
             self.collection_resolver(),
         )
     }
@@ -5925,104 +6290,6 @@ mod tenant_tests {
     }
 }
 
-#[cfg(test)]
-mod pseudo_query_tests {
-    use super::*;
-    use crate::services::operations::vectors::validation::{
-        PROXIMADB_PSEUDO_QUERY_FIELD, PROXIMADB_PSEUDO_QUERY_SOURCE_FIELD,
-    };
-    use proximadb_data_model::ProximaValue;
-    use proximadb_records::{EmbeddingCell, ProximaTreeNode};
-
-    fn make_record(id: &str, props: Vec<(&str, &str)>) -> ProximaRecord {
-        let mut tree = proximadb_records::ProximaTree::new();
-        for (key, value) in props {
-            tree.insert(
-                key.to_string(),
-                ProximaTreeNode::Value(ProximaValue::String(value.to_string())),
-            );
-        }
-        ProximaRecord {
-            oid: id.to_string(),
-            embeddings: vec![EmbeddingCell::new_fp32(
-                "default",
-                "vector",
-                3,
-                vec![1.0, 2.0, 3.0],
-            )],
-            props: tree,
-            ..Default::default()
-        }
-    }
-
-    fn get_pseudo_string(record: &ProximaRecord, key: &str) -> Option<String> {
-        match record.props.get(key) {
-            Some(ProximaTreeNode::Value(ProximaValue::String(s))) => Some(s.clone()),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn test_default_pseudo_query_generator_appends_metadata() {
-        let mut records = vec![make_record(
-            "vec-1",
-            vec![
-                ("title", "Rust Vector Search"),
-                ("content", "Plan-Retrieve-Evaluate loop for dataset recall."),
-                ("category", "retrieval"),
-            ],
-        )];
-
-        let generator = DefaultPseudoQueryGenerator;
-        apply_pseudo_query_metadata(&mut records, &generator);
-
-        let pseudo_query = get_pseudo_string(&records[0], PROXIMADB_PSEUDO_QUERY_FIELD);
-        let source_fields = get_pseudo_string(&records[0], PROXIMADB_PSEUDO_QUERY_SOURCE_FIELD);
-
-        assert!(pseudo_query.is_some());
-        assert!(source_fields.as_deref().is_some_and(|f| f.contains("title")
-            && f.contains("content")
-            && f.contains("category")));
-    }
-
-    #[test]
-    fn test_default_pseudo_query_generator_no_candidate_fields() {
-        let mut records = vec![make_record(
-            "vec-2",
-            vec![("noisy", "value"), ("count", "1")],
-        )];
-        let generator = DefaultPseudoQueryGenerator;
-
-        apply_pseudo_query_metadata(&mut records, &generator);
-
-        assert!(!records[0].props.contains_key(PROXIMADB_PSEUDO_QUERY_FIELD));
-        assert!(
-            !records[0]
-                .props
-                .contains_key(PROXIMADB_PSEUDO_QUERY_SOURCE_FIELD)
-        );
-    }
-
-    #[test]
-    fn test_default_pseudo_query_generator_preserves_existing_pseudo_query() {
-        let mut record = make_record("vec-3", vec![("title", "Original Title")]);
-        record.props.insert(
-            PROXIMADB_PSEUDO_QUERY_FIELD.to_string(),
-            ProximaTreeNode::Value(ProximaValue::String("custom pseudo".to_string())),
-        );
-
-        let existing = get_pseudo_string(&record, PROXIMADB_PSEUDO_QUERY_FIELD);
-
-        let mut records = vec![record];
-        let generator = DefaultPseudoQueryGenerator;
-        apply_pseudo_query_metadata(&mut records, &generator);
-
-        let after = get_pseudo_string(&records[0], PROXIMADB_PSEUDO_QUERY_FIELD);
-
-        assert_eq!(existing, after);
-    }
-}
-
 // ================================================================================
 // MIGRATION EXAMPLE: Before vs After
 // ================================================================================
@@ -6104,6 +6371,130 @@ mod index_first_search_tests {
     use tokio::sync::RwLock;
     use tracing::info;
 
+    /// A three-dimensional collection named `name` held by each of `tenants`;
+    /// returns their ids in order.
+    async fn same_named_collections(
+        service: &VectorOperationsService,
+        name: &str,
+        tenants: &[&str],
+    ) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for tenant in tenants {
+            let config = crate::proto::proximadb_v1::CollectionConfig {
+                name: name.to_string(),
+                dimension: 3,
+                ..Default::default()
+            };
+            ids.push(
+                service
+                    .collection_port
+                    .create_collection(config, Some(tenant))
+                    .await?
+                    .id,
+            );
+        }
+        Ok(ids)
+    }
+
+    /// TD-COLLNAME-1 (PR #2728 round-3 review N1): agent-memory ingest
+    /// resolves its collection in the request tenant, the rule the AQL memory
+    /// read follows. acme and the default tenant both hold `mem`: acme's fact
+    /// lands in acme's `mem` and reads back from it; a collection only the
+    /// default tenant holds is not found for acme.
+    #[tokio::test]
+    async fn agent_memory_ingest_writes_the_request_tenants_collection() -> Result<()> {
+        use crate::services::agent_memory::{
+            ExtractedFact, MemoryEmbedder, MemoryStore, MemoryWriteScope, VectorMemoryStore,
+        };
+
+        struct OneHot;
+        #[async_trait::async_trait]
+        impl MemoryEmbedder for OneHot {
+            async fn embed(&self, _text: &str, _tenant_id: &str) -> Result<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+        }
+
+        let (service, _tmp) = create_test_service().await?;
+        let ids = same_named_collections(&service, "mem", &["acme", "default"]).await?;
+        same_named_collections(&service, "donly", &["default"]).await?;
+        let store = VectorMemoryStore::new(service.clone(), Arc::new(OneHot));
+        let scope = |collection: &str| MemoryWriteScope {
+            collection: collection.to_string(),
+            tenant_id: "acme".to_string(),
+            actor: "agent".to_string(),
+            session_id: "s1".to_string(),
+        };
+        let fact = ExtractedFact {
+            text: "acme prefers tea".to_string(),
+            memory_type: proximadb_data_model::MemoryType::Fact,
+        };
+
+        let oid = store.add(&scope("mem"), &fact).await?;
+        let acme_rows = service
+            .wal_manager
+            .get_collection_vectors_raw(&ids[0])
+            .await?;
+        let default_rows = service
+            .wal_manager
+            .get_collection_vectors_raw(&ids[1])
+            .await?;
+        assert_eq!(
+            (acme_rows.len(), default_rows.len()),
+            (1, 0),
+            "acme's fact lands in acme's mem, not the default tenant's"
+        );
+        let hits = store.retrieve_similar(&scope("mem"), &fact, 5).await?;
+        assert!(
+            hits.iter().any(|hit| hit.id == oid),
+            "acme reads its fact back: {hits:?}"
+        );
+        assert!(
+            store.add(&scope("donly"), &fact).await.is_err(),
+            "a collection only the default tenant holds is not acme's"
+        );
+        Ok(())
+    }
+
+    /// TD-COLLNAME-1 (PR #2728 round-3 review N3): the AQL memory source's
+    /// lexical leg reads the full-text index of the collection its scope
+    /// resolves (the map is keyed by collection id). The backend is built the
+    /// way the memory source's production backend is (no collection port).
+    #[tokio::test]
+    async fn the_memory_lexical_leg_reads_the_scopes_collection_index() -> Result<()> {
+        use crate::network::rest::canonical::rank_backend::ProductionHybridBackend;
+        use crate::query::aql::sources::memory::memory_lexical_hits;
+        use crate::storage::engines::core::formats::columnar::fulltext_index::{
+            FullTextIndex, TokenizerConfig,
+        };
+
+        let (service, _tmp) = create_test_service().await?;
+        let ids = same_named_collections(&service, "mem", &["acme", "default"]).await?;
+        let mut map = HashMap::new();
+        for (key, doc) in [(&ids[0], "acme-doc"), (&ids[1], "default-doc")] {
+            let mut index = FullTextIndex::new(TokenizerConfig::for_keyword_search());
+            index
+                .add_document(doc, "zebra quasar")
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            map.insert(key.clone(), index);
+        }
+        let backend =
+            ProductionHybridBackend::new(service.clone(), Arc::new(std::sync::RwLock::new(map)));
+        let hits = |tenant: Option<&'static str>| {
+            let (service, backend) = (service.clone(), &backend);
+            async move {
+                memory_lexical_hits(&service, backend, "mem", tenant, "zebra")
+                    .await
+                    .map(|hits| hits.into_iter().map(|h| h.doc_id).collect::<Vec<_>>())
+                    .map_err(|e| format!("{e:?}"))
+            }
+        };
+        assert_eq!(hits(Some("acme")).await, Ok(vec!["acme-doc".to_string()]));
+        assert_eq!(hits(None).await, Ok(vec!["default-doc".to_string()]));
+        assert!(hits(Some("globex")).await.is_err(), "globex holds no mem");
+        Ok(())
+    }
+
     #[allow(dead_code)]
     async fn create_test_service() -> Result<(Arc<VectorOperationsService>, TempDir)> {
         let temp_dir = TempDir::new()?;
@@ -6155,6 +6546,313 @@ mod index_first_search_tests {
         ));
 
         Ok((service, temp_dir))
+    }
+
+    /// TD-COLLNAME-1 PR-2: vector operations resolve a name within the request
+    /// tenant, and the internal resolver (`get_or_load_collection`) never picks
+    /// a named tenant's collection by name. Three tenants hold `x`: the tenant
+    /// access check resolves each tenant's own `x` (never an ambiguity error),
+    /// the internal check and the internal name resolver answer the default
+    /// tenant's `x`, and an id resolves whoever owns it.
+    #[tokio::test]
+    async fn two_tenants_hold_one_name_and_vector_operations_stay_in_the_tenant() -> Result<()> {
+        let (service, _tmp) = create_test_service().await?;
+        let config = |name: &str| crate::proto::proximadb_v1::CollectionConfig {
+            name: name.to_string(),
+            dimension: 3,
+            ..Default::default()
+        };
+        let mut ids = HashMap::new();
+        for tenant in ["acme", "globex", "default"] {
+            let created = service
+                .collection_port
+                .create_collection(config("x"), Some(tenant))
+                .await?;
+            ids.insert(tenant, created.id);
+        }
+        assert_ne!(ids["acme"], ids["globex"]);
+        assert_ne!(ids["acme"], ids["default"]);
+        let context = |tenant: &str| crate::storage::tenant::TenantContext::for_tenant_id(tenant);
+
+        // A request resolves its own x by name; the other tenant's id is not found.
+        for (tenant, other) in [("acme", "globex"), ("globex", "acme")] {
+            let resolved = service
+                .validate_tenant_collection_access("x", Some(&context(tenant)))
+                .await
+                .unwrap_or_else(|error| panic!("{tenant} resolves x: {error}"))
+                .to_string();
+            assert_eq!(resolved, ids[tenant], "{tenant}'s x");
+            assert!(
+                service
+                    .validate_tenant_collection_access(&ids[other], Some(&context(tenant)))
+                    .await
+                    .is_err(),
+                "{tenant} must not resolve {other}'s x by id"
+            );
+        }
+        // An internal name lookup is the default tenant's x, never a pick.
+        let internal = service
+            .validate_tenant_collection_access("x", None)
+            .await
+            .unwrap_or_else(|error| panic!("an internal lookup of x: {error}"))
+            .to_string();
+        assert_eq!(internal, ids["default"]);
+        assert_eq!(
+            service.get_or_load_collection("x").await?.id,
+            ids["default"]
+        );
+        assert_eq!(
+            service.resolve_collection_object_id("x").await?.to_string(),
+            ids["default"]
+        );
+        // An id resolves whoever owns it.
+        for tenant in ["acme", "globex", "default"] {
+            assert_eq!(
+                service.get_or_load_collection(&ids[tenant]).await?.id,
+                ids[tenant],
+                "{tenant}'s x by id"
+            );
+        }
+        Ok(())
+    }
+
+    /// TD-COLLNAME-1 PR-2: a v1 batch addressed by NAME is resolved in the
+    /// request tenant before anything acts on it. The default tenant holds a
+    /// same-named collection of another precision (bf16, which the direct WAL
+    /// writer cannot serialize): the batch is written under the request
+    /// tenant's collection id with that collection's precision (fp32 here),
+    /// never coerced to the default tenant's; the default tenant's id is
+    /// refused like a missing collection.
+    #[tokio::test]
+    async fn a_v1_batch_by_name_lands_in_the_request_tenants_collection() -> Result<()> {
+        use crate::proto::proximadb_v1::{EmbeddingPrecision, VectorBatchRequest, VectorRecord};
+        use proximadb_records::EmbeddingValues;
+
+        let (service, _tmp) = create_test_service().await?;
+        let config = |precision: EmbeddingPrecision| crate::proto::proximadb_v1::CollectionConfig {
+            name: "p".to_string(),
+            dimension: 3,
+            canonical_embedding_precision: Some(precision as i32),
+            ..Default::default()
+        };
+        let acme_p = service
+            .collection_port
+            .create_collection(config(EmbeddingPrecision::Fp32), Some("acme"))
+            .await?;
+        let default_p = service
+            .collection_port
+            .create_collection(config(EmbeddingPrecision::Bf16), Some("default"))
+            .await?;
+        assert_ne!(acme_p.id, default_p.id);
+        let batch = |collection_id: &str| VectorBatchRequest {
+            collection_id: collection_id.to_string(),
+            vectors: vec![VectorRecord {
+                id: "acme-p1".to_string(),
+                vector: vec![1.0, 0.0, 0.0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let response = service.vector_batch_v1(batch("p"), Some("acme")).await?;
+        assert!(response.success, "acme's batch by name: {response:?}");
+        let written = service
+            .wal_manager
+            .get_collection_vectors_raw(&acme_p.id)
+            .await?;
+        assert_eq!(written.len(), 1, "under acme's id: {written:?}");
+        assert!(
+            matches!(
+                written[0].embeddings.first().map(|cell| &cell.values),
+                Some(EmbeddingValues::Fp32(_))
+            ),
+            "written with acme's precision, not coerced to the default tenant's: {:?}",
+            written[0].embeddings
+        );
+        assert!(
+            service
+                .wal_manager
+                .get_collection_vectors_raw(&default_p.id)
+                .await?
+                .is_empty(),
+            "the default tenant's p received nothing"
+        );
+
+        // The default tenant's id is not acme's to write to.
+        let refused = service
+            .vector_batch_v1(batch(&default_p.id), Some("acme"))
+            .await?;
+        assert!(!refused.success, "{refused:?}");
+        assert!(
+            service
+                .wal_manager
+                .get_collection_vectors_raw(&default_p.id)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    /// TD-COLLNAME-1 PR-2: the hybrid search's filter leg resolves the
+    /// collection within the request tenant. `record_ids_matching_filter` is
+    /// reached from `hybrid_search` with the identifier the caller supplied
+    /// and the caller's tenant; it used to hand the raw name to the internal
+    /// lookup, which answers the default tenant's collection of that name —
+    /// so a named tenant's filtered hybrid search resolved another tenant's
+    /// collection, failed the tenant check there, and dropped every BM25
+    /// candidate. Acme's, globex's and the default tenant's `x` each hold one
+    /// matching record: each tenant's filter read, by name and by its own id,
+    /// answers its own record only; another tenant's id is not found.
+    #[tokio::test]
+    async fn a_hybrid_filter_by_name_reads_the_request_tenants_collection() -> Result<()> {
+        use crate::proto::proximadb_v1::{SqlValue, VectorBatchRequest, VectorRecord, sql_value};
+        use proximadb_runtime::VectorOpsPort;
+        use std::collections::HashSet;
+
+        let (service, _tmp) = create_test_service().await?;
+        let config = |name: &str| crate::proto::proximadb_v1::CollectionConfig {
+            name: name.to_string(),
+            dimension: 3,
+            ..Default::default()
+        };
+        let mut ids = HashMap::new();
+        for tenant in ["acme", "globex", "default"] {
+            let created = service
+                .collection_port
+                .create_collection(config("x"), Some(tenant))
+                .await?;
+            ids.insert(tenant, created.id);
+        }
+        let batch = |id: &str, category: &str| VectorBatchRequest {
+            collection_id: "x".to_string(),
+            vectors: vec![VectorRecord {
+                id: id.to_string(),
+                vector: vec![1.0, 0.0, 0.0],
+                metadata: HashMap::from([(
+                    "category".to_string(),
+                    SqlValue {
+                        value: Some(sql_value::Value::StringValue(category.to_string())),
+                    },
+                )]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (tenant, id, category) in [
+            ("acme", "acme-r1", "a"),
+            ("acme", "acme-r2", "b"),
+            ("globex", "globex-r1", "a"),
+        ] {
+            let response = service
+                .vector_batch_v1(batch(id, category), Some(tenant))
+                .await?;
+            assert!(response.success, "{tenant} inserts {id}: {response:?}");
+        }
+        let filters = HashMap::from([(
+            "category".to_string(),
+            SqlValue {
+                value: Some(sql_value::Value::StringValue("a".to_string())),
+            },
+        )]);
+        /// The ids of `tenant`'s `identifier` whose `category` is `a`.
+        async fn allowed(
+            service: &VectorOperationsService,
+            tenant: &str,
+            identifier: &str,
+            filters: &HashMap<String, SqlValue>,
+        ) -> Result<HashSet<String>> {
+            service
+                .record_ids_matching_filter(identifier, filters, Some(tenant))
+                .await
+        }
+        // Each tenant by name: its own matching record, never the other's.
+        assert_eq!(
+            allowed(&service, "acme", "x", &filters).await?,
+            HashSet::from(["acme-r1".to_string()])
+        );
+        assert_eq!(
+            allowed(&service, "globex", "x", &filters).await?,
+            HashSet::from(["globex-r1".to_string()])
+        );
+        // By its own id: the same.
+        assert_eq!(
+            allowed(&service, "acme", &ids["acme"], &filters).await?,
+            HashSet::from(["acme-r1".to_string()])
+        );
+        // Another tenant's id (the default tenant's included): not found.
+        for foreign in [&ids["globex"], &ids["default"]] {
+            assert!(
+                allowed(&service, "acme", foreign, &filters).await.is_err(),
+                "acme must not read the collection {foreign}"
+            );
+        }
+        Ok(())
+    }
+
+    /// TD-COLLNAME-1 PR-2: the vector query facade acts on the collection it
+    /// resolved in the request tenant. `VectorSearchStrategy::execute` resolved
+    /// the target in scope as a check and then handed the raw target on to the
+    /// search, whose own lookup answers the default tenant's collection of that
+    /// name — a tenant's query by name ran against another tenant's collection.
+    /// Acme's `x` has dimension 3 and the default tenant's `x` dimension 5: a
+    /// 3-dimensional query as acme, by name and by its own id, passes the
+    /// dimension gate of acme's `x` where the raw name was refused by the
+    /// default tenant's; a tenant that does not hold `x` is not found.
+    #[tokio::test]
+    async fn a_vector_query_by_name_searches_the_request_tenants_collection() -> Result<()> {
+        use crate::query::facade::strategies::vector::VectorSearchStrategy;
+        use crate::query::facade::{
+            FacadeQueryContext, QueryContent, QueryRequest, QueryStrategy, QueryType,
+        };
+        use crate::query::request_scope::with_request_tenant;
+
+        let (service, _tmp) = create_test_service().await?;
+        let config = |dimension: u32| crate::proto::proximadb_v1::CollectionConfig {
+            name: "x".to_string(),
+            dimension,
+            ..Default::default()
+        };
+        let acme_x = service
+            .collection_port
+            .create_collection(config(3), Some("acme"))
+            .await?
+            .id;
+        service
+            .collection_port
+            .create_collection(config(5), Some("default"))
+            .await?;
+        let strategy = VectorSearchStrategy::new(service.clone(), service.collection_port.clone());
+        let query = |target: &str, dimension: usize| QueryRequest {
+            query_type: QueryType::VectorSearch,
+            target: Some(target.to_string()),
+            content: QueryContent::Vector {
+                query_vector: vec![1.0; dimension],
+                top_k: 10,
+            },
+            params: Default::default(),
+        };
+        let ctx = FacadeQueryContext::new(10_000);
+        /// `strategy` runs `request` as the tenant in force.
+        async fn run(
+            strategy: &VectorSearchStrategy,
+            ctx: &FacadeQueryContext,
+            request: QueryRequest,
+        ) -> anyhow::Result<crate::query::facade::FacadeQueryResult> {
+            strategy.execute(request, ctx).await
+        }
+        with_request_tenant("acme", run(&strategy, &ctx, query("x", 3)))
+            .await
+            .context("acme's query by name runs against acme's 3-dimensional x")?;
+        with_request_tenant("acme", run(&strategy, &ctx, query(&acme_x, 3)))
+            .await
+            .context("acme's query by its own id runs against the same x")?;
+        assert!(
+            with_request_tenant("globex", run(&strategy, &ctx, query("x", 3)))
+                .await
+                .is_err(),
+            "globex does not hold x: not found"
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -6285,8 +6983,15 @@ mod index_first_search_tests {
     /// suppresses the live copy it supersedes (invariant #16d).
     #[tokio::test]
     async fn scan_hides_a_deleted_record_and_returns_one_version_per_oid() {
-        let (service, _temp_dir) = create_test_service().await.unwrap();
+        let (service, temp_dir) = create_test_service().await.unwrap();
         cache_test_collection(&service, 1001, 3);
+        // The scan reads the flushed segments too, so it asks where they are.
+        let mut collection = (*service.get_or_load_collection("1001").await.unwrap()).clone();
+        collection.storage_assignment = Some(crate::proto::proximadb_v1::StorageAssignment {
+            base_location: format!("file://{}", temp_dir.path().display()),
+            ..Default::default()
+        });
+        service.collection_cache.insert(1001, Arc::new(collection));
         insert_two_then_delete_first(&service).await;
 
         let mut ids: Vec<String> = service
@@ -6661,6 +7366,157 @@ mod index_first_search_tests {
         info!("   - Stage 1: WAL scan for unflushed vectors");
         info!("   - Stage 2: Storage scan for flushed vectors (SST files)");
         info!("   - WAL is scanned exactly once");
+
+        Ok(())
+    }
+
+    /// TD-DELTASCAN-1 regression test: with the global WAL manifest initialized
+    /// (server mode), a Strong vector search scans the unflushed WAL **once**
+    /// (not twice), preserves vectors on unflushed hits, surfaces unflushed
+    /// inserts/updates, suppresses in-delta tombstones (mandate 16d), filters
+    /// TTL-expired records (mandate 16a), and populates `VectorObjectEconomyExplain`.
+    #[tokio::test]
+    async fn td_deltascan_1_strong_search_scans_wal_once_and_preserves_mvcc_and_vectors()
+    -> Result<()> {
+        let _ = proximadb_hardware::hardware_capabilities();
+        let (service, temp_dir) = create_test_service().await?;
+
+        // Initialize the global WAL manifest singleton (server mode) so the
+        // old second-scan path in `scan_wal_delta_if_needed` WOULD have fired.
+        let mut manifest_wal_cfg =
+            crate::storage::persistence::write_ahead_log::WALConfig::default();
+        manifest_wal_cfg.global_manifest_url = Some(format!(
+            "file://{}",
+            temp_dir.path().join("wal_manifest").display()
+        ));
+        let _manifest =
+            crate::storage::persistence::write_ahead_log::manifest::init(&manifest_wal_cfg).await?;
+
+        let collection = service
+            .collection_port
+            .create_collection(
+                crate::proto::proximadb_v1::CollectionConfig {
+                    name: format!("td_deltascan_1_{}", uuid::Uuid::new_v4()),
+                    dimension: 3,
+                    distance_metric: Some(DistanceMetric::Cosine as i32),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+        let cid = collection.id.clone();
+
+        let now_ns = proximadb_kernel::time::now_unix_ns();
+        let make_rec = |oid: &str,
+                        vec: Vec<f32>,
+                        version: u64,
+                        updated_at_ns: i64,
+                        valid_to_ns: Option<i64>| {
+            let mut rec = proximadb_records::ProximaRecord {
+                oid: oid.to_string(),
+                record_version: version,
+                created_at_ns: updated_at_ns,
+                updated_at_ns,
+                valid_to_ns,
+                ..Default::default()
+            };
+            if !vec.is_empty() {
+                rec.embeddings
+                    .push(proximadb_records::EmbeddingCell::new_fp32(
+                        "default",
+                        "text",
+                        vec.len() as u32,
+                        vec,
+                    ));
+            }
+            rec
+        };
+
+        // 1. Live insert
+        let doc_live = make_rec("doc_live", vec![1.0, 0.0, 0.0], 1, now_ns, None);
+        // 2. Insert + update before flush (v2 matches query, v1 orthogonal)
+        let doc_upd_v1 = make_rec("doc_updated", vec![0.0, 1.0, 0.0], 1, now_ns, None);
+        let doc_upd_v2 = make_rec(
+            "doc_updated",
+            vec![0.9, 0.1, 0.0],
+            2,
+            now_ns + 1_000_000,
+            None,
+        );
+        // 3. Insert + tombstone delete in same unflushed WAL (mandate 16d)
+        let doc_del_live = make_rec("doc_deleted", vec![1.0, 0.0, 0.0], 1, now_ns, None);
+        let doc_del_tomb = make_rec("doc_deleted", Vec::new(), 0, now_ns + 1_000_000, Some(0));
+        // 4. TTL-expired record (mandate 16a)
+        let doc_expired = make_rec(
+            "doc_expired",
+            vec![1.0, 0.0, 0.0],
+            1,
+            now_ns,
+            Some(1), // 1ns past Unix epoch -> expired
+        );
+
+        service
+            .wal_manager
+            .insert_vectors(
+                cid.clone(),
+                vec![
+                    doc_live,
+                    doc_upd_v1,
+                    doc_upd_v2,
+                    doc_del_live,
+                    doc_del_tomb,
+                    doc_expired,
+                ],
+            )
+            .await?;
+
+        let scans_before = service.wal_manager.unflushed_snapshot_scan_count();
+        let cfg = UnifiedSearchConfig {
+            freshness_mode: Some(crate::core::search::VectorFreshnessMode::Strong),
+            ..Default::default()
+        };
+        let (results, hints) = service
+            .unified_search_with_hints_v1(&cid, vec![1.0, 0.0, 0.0], 10, None, Some(cfg))
+            .await?;
+        let scans_after = service.wal_manager.unflushed_snapshot_scan_count();
+
+        // Core TD-DELTASCAN-1 assertion: Strong search scans the unflushed WAL ONCE, not twice.
+        assert_eq!(
+            scans_after - scans_before,
+            1,
+            "Strong vector search must perform exactly 1 unflushed WAL scan (got {})",
+            scans_after - scans_before
+        );
+
+        // Verify EXPLAIN still captures Stage 1's WAL scan telemetry.
+        let explain = hints
+            .vector_object_economy
+            .expect("Strong search must emit VectorObjectEconomyExplain");
+        assert!(explain.wal_delta_searched);
+        assert!(
+            explain.wal_delta_records_scanned.unwrap_or(0) >= 2,
+            "EXPLAIN must report Stage 1 scanned records: {:?}",
+            explain
+        );
+
+        // Verify MVCC correctness + vector preservation (no vector stripping).
+        let records = &results[0].results;
+        let ids: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["doc_live", "doc_updated"],
+            "expected only live + updated records (tombstone & expired suppressed): {ids:?}"
+        );
+        assert_eq!(
+            records[0].vector,
+            vec![1.0, 0.0, 0.0],
+            "unflushed hit must preserve its vector (TD-DELTASCAN-1)"
+        );
+        assert_eq!(
+            records[1].vector,
+            vec![0.9, 0.1, 0.0],
+            "updated unflushed hit must return v2 vector"
+        );
 
         Ok(())
     }
@@ -7188,6 +8044,19 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
         let tenant_ctx = scope_tenant
             .as_deref()
             .map(crate::storage::tenant::context::TenantContext::for_tenant_id);
+        // TD-COLLNAME-1: a request resolves the collection within its tenant
+        // HERE, and the ABAC target and the search act on the id: the ABAC
+        // read context resolves its target through the internal lookup, where
+        // a name is the default tenant's collection of that name.
+        let collection = match scope_tenant.as_deref() {
+            Some(tenant) => self
+                .collection_id_in_tenant(&search.collection, Some(tenant))
+                .await?
+                .ok_or_else(|| {
+                    super::input_validation::CollectionNotFound::new(search.collection.as_str())
+                })?,
+            None => search.collection.clone(),
+        };
 
         #[cfg(feature = "abac-policy")]
         let read_context = self
@@ -7195,13 +8064,13 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
                 identity.subject,
                 identity.tenant_stable_id,
                 identity.auth_class,
-                &search.collection,
+                &collection,
             )
             .await
             .ok_or_else(|| anyhow::anyhow!("vector search denied by row policy"))?;
         let mut results = self
             .unified_search_native_with_tenant_context(
-                &search.collection,
+                &collection,
                 search.query_vector.clone(),
                 search.top_k as usize,
                 search.filter.clone(),
@@ -7214,18 +8083,31 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
                 #[cfg(feature = "abac-policy")]
                 &read_context,
             )
-            .await?;
+            .await
+            // The search was handed the object id (resolved in the request's
+            // tenant above), so it labels a query-vector error with that id.
+            // Put the caller's identifier back (TD-SECSCAN-1 §5). On the
+            // unscoped path the two are the same string and nothing changes.
+            .map_err(|e| {
+                super::input_validation::relabel_client_collection(
+                    e,
+                    &collection,
+                    &search.collection,
+                )
+            })?;
         results.retain(|record| search.matches_similarity_threshold(record.score));
         Ok(results)
     }
 
     async fn batch_upsert(
         &self,
-        mut request: crate::proto::proximadb_v1::VectorBatchRequest,
+        request: crate::proto::proximadb_v1::VectorBatchRequest,
         tenant_id: Option<&str>,
     ) -> anyhow::Result<crate::proto::proximadb_v1::VectorOperationResponse> {
         // Resolved within the request tenant (absent ⇒ the default tenant): a
-        // collection the tenant may not resolve is answered as missing.
+        // collection the tenant may not resolve is answered as missing. The
+        // batch then acts on the resolved collection (TD-COLLNAME-1 PR-2); the
+        // raw identifier is not looked up again below this point.
         let request_tenant = tenant_id
             .filter(|t| !t.is_empty())
             .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
@@ -7236,11 +8118,16 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
             .ok_or_else(|| {
                 super::input_validation::CollectionNotFound::new(request.collection_id.as_str())
             })?;
-        request.collection_id = collection.id;
         // Was `_tenant_id` — the caller's tenant was plumbed the whole way down this
         // port and then discarded here, so every record inserted through it landed with
         // an empty `tenant_id`, which the read filters treat as matching every tenant.
-        self.vector_batch_v1(request, tenant_id).await
+        self.vector_batch_resolved(
+            collection,
+            request.vectors,
+            request_tenant,
+            std::time::Instant::now(),
+        )
+        .await
     }
 
     async fn get_vector(
@@ -7252,16 +8139,12 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
         tenant_id: Option<&str>,
     ) -> anyhow::Result<crate::proto::proximadb_v1::VectorOperationResponse> {
         // Resolved within the request tenant (absent ⇒ the default tenant).
-        let request_tenant = tenant_id
-            .filter(|t| !t.is_empty())
-            .unwrap_or(proximadb_tenant::DEFAULT_TENANT);
-        let collection = self
-            .collection_port
-            .get_collection(collection_id, Some(request_tenant))
+        let collection_object_id = self
+            .collection_id_in_tenant(collection_id, tenant_id)
             .await?
             .ok_or_else(|| super::input_validation::CollectionNotFound::new(collection_id))?;
         let req = crate::proto::proximadb_v1::VectorGetRequest {
-            collection_id: collection.id,
+            collection_id: collection_object_id,
             vector_id: vector_id.to_string(),
             include_vector: Some(include_vector),
             include_metadata: Some(include_metadata),
@@ -7295,10 +8178,19 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
         let expr = crate::core::search::protocol_conversions::from_v1_simple_filters(filters)
             .map_err(|e| anyhow::anyhow!("invalid hybrid metadata filter: {}", e))?;
 
-        // Resolve name → canonical internal id (identity for v2 where id == name,
-        // and for already-canonical ids) before touching the record store.
+        // Resolve the identifier within the request tenant (absent ⇒ the
+        // default tenant) — the tenant the hybrid caller already resolved the
+        // collection in — then act on the collection's id. The internal lookup
+        // answers the default tenant's collection of that name
+        // (TD-COLLNAME-1 PR-2): a named tenant's filtered hybrid search by name
+        // resolved another tenant's collection there, failed the tenant check
+        // of the listing below, and the caller dropped every BM25 candidate.
+        let collection_object_id = self
+            .collection_id_in_tenant(collection_id, tenant_id)
+            .await?
+            .ok_or_else(|| super::input_validation::CollectionNotFound::new(collection_id))?;
         let resolved = self
-            .resolve_collection_object_id(collection_id)
+            .resolve_collection_object_id(&collection_object_id)
             .await?
             .to_string();
 

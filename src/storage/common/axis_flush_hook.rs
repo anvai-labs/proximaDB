@@ -163,6 +163,9 @@ mod tests {
         async fn registered_vector_count(&self, _collection_id: &str) -> usize {
             0
         }
+        async fn segment_coverage(&self, _: &str, _: &[&str]) -> Option<u64> {
+            None
+        }
         async fn has_ivf_index(&self, _collection_id: &str) -> bool {
             false
         }

@@ -6,6 +6,7 @@
 |===
 |Status|Accepted (ratified 2026-07-04; supersedes the NATIVE_OLAP_ENGINE_BLUEPRINT_2026_06_22 §3/§4-P3 native-operator end-state; composes with ADR-039/ADR-050)
 |Amended by|link:ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097] (2026-10-18). The non-goal "the defensible competitive niche is **vector + OLAP + lakehouse (3-mode) co-design**; graph/document are stretch modes" is amended: the niche is the *lakehouse system of record for AI context* across all modalities (ADR-097 D4), with graph, document and observability landing on the same seams S1–S9. The executor decision (DataFusion) is reinforced: DataFusion `LogicalPlan` is the single logical IR (ADR-097 D1).
+|Amendment proposed by|link:ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103] (Proposed, 2026-12-17) would, on acceptance, replace the non-goal "No distributed MPP/Ballista now" for DataFusion-planned and Frame fragments with worker pools on proven infrastructure and object-store stage exchange, Ballista deferred.
 |Date|2026-07-03 (proposed) / 2026-07-04 (accepted)
 |Deciders|Vijaykumar Singh
 |Relates to|ADR-039 (DataFusion swappable backend / `LogicalNode` seam), ADR-050 (cost-based route selection + stats-fed planning), ADR-033 (Parquet-OLAP / PAX-vector dual path), ADR-027/026 (PAX unified substrate), ADR-037/038 (statistics substrate + freshness), ADR-025 (deletion vectors), `NATIVE_OLAP_ENGINE_BLUEPRINT_2026_06_22.adoc`, `CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19.adoc`
@@ -231,6 +232,27 @@ A re-research pass (5 agents, primary-sourced) corrected three framing points. *
 * **Elastic-single-node posture (recorded, not actioned).** The defensible Rust wedge is **not** "scale to zero" (table-stakes in 2026 — every vendor markets it; PointFive May 2026: 34% of Snowflake warehouse spend is idle warehouses) and **not** "no GC pauses" (Generational ZGC, Java 21+, drives pause times to sub-millisecond in production — Netflix 2024). It is **no JIT warmup + 5–10× lower memory + single-binary density** (Spice AI: 2–8× faster at ~8× less RAM than Spark, per benchmark; Arroyo: a single ~50 MB Rust binary vs a JVM Flink stack — faster startup, smaller footprint). The only honest claim is a *measured* cold-start number on a real ProximaDB analytical workload — recorded as a Phase-4 measurement target (a TD-OLAP-4-style evidence ledger), off the critical path while TD-OLAP-1..6 prove single-node competitiveness.
 * **Tracked set extended.** TD-OLAP-6 (sort-on-materialize — team), TD-OLAP-7 (selective GPU OLAP — the only analytics cohort the original plan didn't address; libcudf-via-FFI behind the `ExecutionEngine` seam + the fused ANN+filter+agg wedge), TD-OLAP-8 (incremental / materialized-view / streaming-OLAP — attacks bytes-RECOMPUTED, Quanton's wedge) — all Phase-2/strategic (P3), sequenced after the TD-OLAP-1..6 scan-avoidance foundation; none gates current execution.
 * **Invariant 2's operator prohibition reversed — 2026-07-09 (ratified).** The "native-operator-engine end state is retired, not deferred" stance above (Supersedes field + invariant 2 "do NOT reimplement HashAgg/HashJoin/Sort natively") is **reversed** by link:ADR-054-native-execution-engine-progressive-cutover.adoc[ADR-054] (Accepted 2026-07-09) on evidence this ADR did not have at acceptance (ClickBench Phase A 2026-07-06 + the TPC-H SF=0.01 join micro-ledger: the residual gap is compute-bound, not bytes-bound, for heavy joins / the q07 kernel pathology / multimodal co-execution). ADR-054 reverses **only** invariant 2's operator prohibition — an operator plane is added behind contracts, default-off, promoted only through the TD-OLAP-4 ledger gate; **invariant 2's scan role and invariants 3/4/5 stand** (the latter strengthened — every native operator is ledger-gated). Read invariant 2 below together with this reversal (a NOTE marks it inline).
+
+== Amendment (2026-12-18): the filtered-ANN picture for ClickHouse changed
+
+The "native work that is WORTH doing is the SCAN" paragraph above lists "ClickHouse ANN
+pre-filtering falls back to brute-force scan" among the incumbent gaps. That line no longer
+holds as written. ClickHouse's post "Vector search without a vector index: quantized codecs
+in ClickHouse" (2026-12-17) recommends that brute-force scan for ingestion-heavy workloads:
+apply the filters, scan compact quantized codes, keep a shortlist, read the full embeddings
+only for the shortlist, and build no index at insert or merge. The scan shape is the one
+ProximaDB runs by default (ADR-062 and ADR-070: codes written at flush, coalesced scan,
+survivor pool, SQ8 rerank; ADR-089: filter-first cascade), so it is parity on shape and not
+a weakness to cite.
+
+What stays distinctive is the cost term each system optimizes. The post measures one node
+with the data warm in memory, where the scan is bound by memory bandwidth. The ProximaDB
+cascade is co-designed for object storage, where GET round-trips and bytes per query are the
+cost term, answered with tiered segment regions, a filter-first allow-set and deferred
+rehydration — the terms this ADR's round-trip argument is about. link:ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104]
+records the quantization ladder and its evidence gates; the measured comparison is
+link:../../10-quality/td/TD-QTIER-1-quantization-evidence-matrix-and-ann-eval.adoc[TD-QTIER-1].
+Invariants 1–5 are unchanged.
 
 == Sources
 

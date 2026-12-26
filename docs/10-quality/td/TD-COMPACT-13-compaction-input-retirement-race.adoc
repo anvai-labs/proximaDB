@@ -10,7 +10,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Partial: the engine fix shipped (2026-09-01, #1799) — bounded-retry retirement, durable obligation ledger, reconciler and discovery filter, TDD RED→GREEN; open: the clean-bed campaign re-run + ledger update to `fixed`, and two documented follow-ups (see Open).**
+| Status | **Partial: the engine fix shipped (2026-09-01, #1799) — bounded-retry retirement, durable obligation ledger, reconciler and discovery filter, TDD RED→GREEN; open: the clean-bed campaign re-run + ledger update to `fixed`, and the follow-ups under Open. The reader side was fixed 2026-12-26.**
 | Component | `src/storage/engines/sst/compaction.rs` (`retire_inputs_with_retry`), `src/storage/engines/sst/retirement_ledger.rs`, `compactor_impl.rs`, `discover_sstable_files`.
 | Evidence | `docs/_internal/status/RDSTRAT13_SIFT1M_LADDER_2026_08_31.adoc`; ledger claim `rdstrat13_l3l2_retirement_race` (`docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`).
 | Relates to | link:TD-RDSTRAT-13-object-cold-probe-rank-morsels-and-round-collapse.adoc[TD-RDSTRAT-13], link:TD-USUB-1-durable-relational-record-store-and-wal-rotation.adoc[TD-USUB-1] (its orphan-deletion design reuses this obligation ledger, #1948), ADR-073
@@ -32,20 +32,48 @@
 * **Follow-up:** publication moves are themselves delete-sensitive (a transient staging-delete failure fails publication — fail-safe today, retry-worthy later).
 * **Follow-up (found 2026-10-19):** the sidecar is written with `std::fs` to `PathBuf::from(data_url)`. On an object-store deployment (`data_url = s3://…`), the "durable" ledger therefore lands under a LOCAL relative directory named `s3:/…`. It survives a restart only on the same host with the same working directory, and never reaches a replacement container. The fix is to make the ledger generic over `FileSystem` and write it beside the segments; a plain PUT is already atomic on object stores. The Layer A deletion-obligation drain (TD-USUB-1 item i) needs the same change before it reuses this ledger.
 
-* **Follow-up (found 2026-10-28, reader side — the mirror of this TD's writer-side race):**
-  compaction deletes its inputs immediately after publishing the output
-  (`retire_inputs_with_retry` → `delete_inputs_attempt`), with no grace period or
-  reader lease. A query that listed segments BEFORE the publish and reads an input
-  AFTER the delete gets a 404. Stage F's error falls through to the exact path,
-  which also 404s, and `handle_per_file_scan_failure`
-  (`src/storage/engines/sst/search/mod.rs`) then **drops the segment silently in
-  Approximate mode** (warn + `Ok(())`): those rows are missing from the result with
-  no error. Fix options: (a) retire after a grace window ≥ the maximum query
-  duration, or under a reader lease; (b) a typed "segment vanished" error that
-  triggers one re-discovery retry of the storage stage (the per-query
-  `DISCOVERY_MEMO` is scoped per search, so a retry re-lists). Either needs a
-  deterministic race test through the `PROXIMADB_TEST_FS_*` fault hooks (delete
-  between list and read). Code path verified; the timing window is unmeasured.
+* **Reader side, what remains:** an approximate search still leaves out a segment that is there but cannot be
+  read, or whose HEAD fails too (warning, no error), and the query cache can keep that answer. On a local
+  directory too large for one directory read, a listing can miss both the output of a compaction and its inputs
+  without a file going away under it. A LIST that spans a publication and three failed deletes of its inputs can
+  lack both as well. One that falls after the publication, when only some inputs could be deleted, can bring a
+  deleted row back: its marker was in a deleted input. The query cache can keep that answer too. The document
+  SQL scan (`document_pax_provider.rs`) does not list again: a segment that is gone is an error there. All by
+  reading, not by a run.
+
+== Reader side fixed (2026-12-26)
+
+Compaction deletes its inputs right after it publishes the output, with no grace period. Two readers of
+that moment answered with too few rows, or none, and without an error:
+
+* `LocalFileSystem::list` failed as a whole when a file went away between the directory read and its
+  stat, with the error that means "no such directory", which readers take for "nothing flushed yet".
+  The listing starts over.
+* `handle_per_file_scan_failure` left out a listed segment that was gone. It now records the segment;
+  `search_live_segments` asks the store whether it is still there (one HEAD per segment that failed) and,
+  if not, drops the cached listing and searches again (three attempts, then an error). That covers a
+  compaction on another server behind the 30 s listing cache. Each attempt is metered and traced, as work
+  that was done.
+* A listing taken before a compaction, whose inputs were pending retirement since, was used without them
+  and without their replacement. A search keeps its first listing whole, and a cached listing that names
+  a pending segment is not used.
+* `point_lookup` answered an error; it lists again, once, as the record scan does.
+
+A short answer also stayed in the query cache, because a compaction neither moves the WAL position nor
+invalidates it. An error returns before the cache.
+
+Reproduced over REST on `306563a62` (`sst_search_beside_compaction_e2e`: five flushes of five rows, then 60
+searches): 17 of 90 runs, 47 wrong searches, 46 of them empty, each repeated from the cache two seconds
+later. This change with the reader parts removed: 31 of 90 runs, 51 wrong searches. With them: 0 of 90
+runs, 5,400 rounds. macOS, local disk, six runs at a time; object storage takes the same search path by
+reading, and was not run.
+
+Tests: `a_listing_starts_over_when_a_file_goes_away_under_it`,
+`a_search_survives_the_replacement_of_a_segment_it_listed`,
+`a_search_starts_over_only_for_a_segment_that_is_gone`,
+`a_listing_never_lacks_a_retired_segment_and_its_replacement`,
+`a_lookup_by_id_survives_the_replacement_of_a_segment_it_listed`,
+`a_search_beside_a_compaction_returns_every_row`.
 
 == Hardening (2026-10-19)
 

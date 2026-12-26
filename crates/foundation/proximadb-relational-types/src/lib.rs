@@ -48,6 +48,7 @@
 //!   / `Scalar(LogicalNode)` extension wrapper around `Expr` when
 //!   needed.
 
+use proximadb_data_model::numeric_order::float_order;
 use proximadb_data_model::{ProximaType, ProximaValue, TimeUnit};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -111,6 +112,13 @@ pub enum ExprError {
     #[error("arithmetic overflow")]
     ArithmeticOverflow,
 
+    /// Integer arithmetic whose result the operands' width cannot hold
+    /// (`- -32768::smallint`, `2147483647 + 1`, `9223372036854775807 + 1`):
+    /// PostgreSQL's 22003, named for the width — `smallint out of range`,
+    /// `integer out of range`, `bigint out of range`.
+    #[error("{} out of range", pg_integer_type_name(.0))]
+    IntegerOverflow(ProximaType),
+
     #[error("LIKE pattern compile failed: {0}")]
     InvalidLikePattern(String),
 
@@ -119,6 +127,76 @@ pub enum ExprError {
 
     #[error("{0}")]
     Other(String),
+}
+
+/// The PostgreSQL name of an integer type, as an out-of-range message says
+/// it (`smallint out of range`); `tinyint` for the width PostgreSQL has no
+/// name of its own for.
+pub fn pg_integer_type_name(ty: &ProximaType) -> &'static str {
+    match ty {
+        ProximaType::Int8 => "tinyint",
+        ProximaType::Int16 => "smallint",
+        ProximaType::Int32 => "integer",
+        _ => "bigint",
+    }
+}
+
+/// The PostgreSQL name of a type as an operator or assignment message says
+/// it (`integer = text`, `column "i" is of type integer`); `None` for a type
+/// PostgreSQL does not name this way.
+pub fn pg_type_name(ty: &ProximaType) -> Option<&'static str> {
+    Some(match ty {
+        ProximaType::Int8 | ProximaType::Int16 => "smallint",
+        ProximaType::Int32 => "integer",
+        ProximaType::Int64 => "bigint",
+        ProximaType::Float32 => "real",
+        ProximaType::Float64 => "double precision",
+        ProximaType::Decimal { .. } => "numeric",
+        ProximaType::Boolean => "boolean",
+        ProximaType::String => "text",
+        ProximaType::Date => "date",
+        ProximaType::Time(_) => "time",
+        ProximaType::Timestamp(_) => "timestamp without time zone",
+        ProximaType::TimestampTz(_) => "timestamp with time zone",
+        ProximaType::Interval(_) => "interval",
+        ProximaType::Json => "json",
+        ProximaType::Jsonb => "jsonb",
+        ProximaType::Uuid => "uuid",
+        ProximaType::Binary => "bytea",
+        _ => return None,
+    })
+}
+
+impl ExprError {
+    /// PostgreSQL's (SQLSTATE, message) for the failures whose class it
+    /// defines by kind: an integer overflow (22003, `<type> out of range`),
+    /// any other overflow (22003), a division by zero (22012), an operator no
+    /// candidate takes for its operand types (42883, `operator does not
+    /// exist: <left> <op> <right>`, `… : <op> <operand>` for a unary one).
+    /// `None` for any other failure, which stays the engine's own.
+    pub fn postgresql(&self) -> Option<(&'static str, String)> {
+        match self {
+            Self::IntegerOverflow(_) => Some(("22003", self.to_string())),
+            Self::ArithmeticOverflow => Some(("22003", self.to_string())),
+            Self::DivisionByZero => Some(("22012", "division by zero".to_string())),
+            Self::OperatorNotDefined { op, left, right } => Some((
+                "42883",
+                format!(
+                    "operator does not exist: {} {op} {}",
+                    pg_type_name(left).unwrap_or("unknown"),
+                    pg_type_name(right).unwrap_or("unknown")
+                ),
+            )),
+            Self::UnaryOperatorNotDefined { op, operand } => Some((
+                "42883",
+                format!(
+                    "operator does not exist: {op} {}",
+                    pg_type_name(operand).unwrap_or("unknown")
+                ),
+            )),
+            _ => None,
+        }
+    }
 }
 
 // =========================================================================
@@ -472,10 +550,14 @@ impl Expr {
                     if lt == rt {
                         lt
                     } else if numeric_type(&lt) && numeric_type(&rt) {
-                        // Mixed numeric arithmetic widens both sides to f64 at
-                        // evaluation (`eval_arithmetic`, TPC-H Q19) — the plan
-                        // schema must agree.
-                        ProximaType::Float64
+                        // The advertised result must match eval_arithmetic.
+                        use ProximaType::{Float64, Int8, Int16, Int32, Int64};
+                        match (lt, rt) {
+                            (Int64, Int8 | Int16 | Int32) | (Int8 | Int16 | Int32, Int64) => Int64,
+                            (Int32, Int8 | Int16) | (Int8 | Int16, Int32) => Int32,
+                            (Int16, Int8) | (Int8, Int16) => Int16,
+                            _ => Float64,
+                        }
                     } else {
                         // Best-effort for display; evaluation errors loudly.
                         lt
@@ -767,8 +849,8 @@ impl Expr {
                 {
                     return Ok(ProximaValue::Null);
                 }
-                let ge_low = compare_ord(&v, &l)?.is_ge();
-                let le_high = compare_ord(&v, &h)?.is_le();
+                let ge_low = ordered(">=", &v, &l)?.is_ge();
+                let le_high = ordered("<=", &v, &h)?.is_le();
                 let inside = ge_low && le_high;
                 Ok(ProximaValue::Boolean(if *not { !inside } else { inside }))
             }
@@ -871,10 +953,25 @@ fn eval_unary(op: UnaryOp, v: &ProximaValue) -> Result<ProximaValue, ExprError> 
     match op {
         UnaryOp::Neg => match v {
             Null => Ok(Null),
-            Int8(n) => Ok(Int8(-n)),
-            Int16(n) => Ok(Int16(-n)),
-            Int32(n) => Ok(Int32(-n)),
-            Int64(n) => Ok(Int64(-n)),
+            // Negating the minimum of a width overflows it: PostgreSQL
+            // answers 22003 (`bigint out of range`); a plain `-n` panicked
+            // the pgwire task (`-9223372036854775808::bigint`).
+            Int8(n) => n
+                .checked_neg()
+                .map(Int8)
+                .ok_or(ExprError::IntegerOverflow(ProximaType::Int8)),
+            Int16(n) => n
+                .checked_neg()
+                .map(Int16)
+                .ok_or(ExprError::IntegerOverflow(ProximaType::Int16)),
+            Int32(n) => n
+                .checked_neg()
+                .map(Int32)
+                .ok_or(ExprError::IntegerOverflow(ProximaType::Int32)),
+            Int64(n) => n
+                .checked_neg()
+                .map(Int64)
+                .ok_or(ExprError::IntegerOverflow(ProximaType::Int64)),
             Float32(f) => Ok(Float32(-f)),
             Float64(f) => Ok(Float64(-f)),
             other => Err(ExprError::UnaryOperatorNotDefined {
@@ -915,20 +1012,29 @@ fn eval_binary(
         Plus | Minus | Mul | Div | Mod => eval_arithmetic(op, l, r),
         Eq => Ok(ProximaValue::Boolean(values_equal(l, r)?)),
         NotEq => Ok(ProximaValue::Boolean(!values_equal(l, r)?)),
-        Lt => Ok(ProximaValue::Boolean(compare_ord(l, r)?.is_lt())),
-        LtEq => Ok(ProximaValue::Boolean(compare_ord(l, r)?.is_le())),
-        Gt => Ok(ProximaValue::Boolean(compare_ord(l, r)?.is_gt())),
-        GtEq => Ok(ProximaValue::Boolean(compare_ord(l, r)?.is_ge())),
-        Concat => match (l, r) {
-            (ProximaValue::String(a), ProximaValue::String(b)) => {
-                Ok(ProximaValue::String(format!("{a}{b}")))
+        Lt => Ok(ProximaValue::Boolean(ordered(op.as_str(), l, r)?.is_lt())),
+        LtEq => Ok(ProximaValue::Boolean(ordered(op.as_str(), l, r)?.is_le())),
+        Gt => Ok(ProximaValue::Boolean(ordered(op.as_str(), l, r)?.is_gt())),
+        GtEq => Ok(ProximaValue::Boolean(ordered(op.as_str(), l, r)?.is_ge())),
+        Concat => {
+            match (l, r) {
+                (ProximaValue::String(a), ProximaValue::String(b)) => {
+                    Ok(ProximaValue::String(format!("{a}{b}")))
+                }
+                // Any value beside a text is written as its text.
+                (ProximaValue::Uuid(a), ProximaValue::String(b)) => Ok(ProximaValue::String(
+                    format!("{}{b}", proximadb_data_model::uuid_text(a)),
+                )),
+                (ProximaValue::String(a), ProximaValue::Uuid(b)) => Ok(ProximaValue::String(
+                    format!("{a}{}", proximadb_data_model::uuid_text(b)),
+                )),
+                _ => Err(ExprError::OperatorNotDefined {
+                    op: "||".into(),
+                    left: proxima_value_type(l).unwrap_or(ProximaType::Boolean),
+                    right: proxima_value_type(r).unwrap_or(ProximaType::Boolean),
+                }),
             }
-            _ => Err(ExprError::OperatorNotDefined {
-                op: "||".into(),
-                left: proxima_value_type(l).unwrap_or(ProximaType::Boolean),
-                right: proxima_value_type(r).unwrap_or(ProximaType::Boolean),
-            }),
-        },
+        }
         And | Or => unreachable!("handled above"),
     }
 }
@@ -970,23 +1076,37 @@ fn eval_arithmetic(
 ) -> Result<ProximaValue, ExprError> {
     use ProximaValue::*;
     macro_rules! int_op {
-        ($lt:ty, $a:expr, $b:expr) => {{
+        ($lt:ty, $a:expr, $b:expr, $pt:ident) => {{
             let res: Result<$lt, ExprError> = match op {
-                BinaryOp::Plus => $a.checked_add($b).ok_or(ExprError::ArithmeticOverflow),
-                BinaryOp::Minus => $a.checked_sub($b).ok_or(ExprError::ArithmeticOverflow),
-                BinaryOp::Mul => $a.checked_mul($b).ok_or(ExprError::ArithmeticOverflow),
+                BinaryOp::Plus => $a
+                    .checked_add($b)
+                    .ok_or(ExprError::IntegerOverflow(ProximaType::$pt)),
+                BinaryOp::Minus => $a
+                    .checked_sub($b)
+                    .ok_or(ExprError::IntegerOverflow(ProximaType::$pt)),
+                BinaryOp::Mul => $a
+                    .checked_mul($b)
+                    .ok_or(ExprError::IntegerOverflow(ProximaType::$pt)),
                 BinaryOp::Div => {
                     if $b == 0 {
                         Err(ExprError::DivisionByZero)
                     } else {
-                        $a.checked_div($b).ok_or(ExprError::ArithmeticOverflow)
+                        $a.checked_div($b)
+                            .ok_or(ExprError::IntegerOverflow(ProximaType::$pt))
                     }
                 }
                 BinaryOp::Mod => {
                     if $b == 0 {
                         Err(ExprError::DivisionByZero)
                     } else {
-                        $a.checked_rem($b).ok_or(ExprError::ArithmeticOverflow)
+                        // `x % -1` is 0 for every x (PostgreSQL's int*mod
+                        // special-cases -1): `checked_rem` reports `MIN % -1`
+                        // as an overflow because the quotient `MIN / -1`
+                        // would be, but the remainder is exactly 0.
+                        match $a.checked_rem($b) {
+                            Some(rem) => Ok(rem),
+                            None => Ok(0),
+                        }
                     }
                 }
                 _ => unreachable!(),
@@ -995,14 +1115,14 @@ fn eval_arithmetic(
         }};
     }
     match (l, r) {
-        (Int64(a), Int64(b)) => int_op!(i64, *a, *b).map(Int64),
-        (Int32(a), Int32(b)) => int_op!(i32, *a, *b).map(Int32),
-        (Int16(a), Int16(b)) => int_op!(i16, *a, *b).map(Int16),
-        (Int8(a), Int8(b)) => int_op!(i8, *a, *b).map(Int8),
-        (UInt64(a), UInt64(b)) => int_op!(u64, *a, *b).map(UInt64),
-        (UInt32(a), UInt32(b)) => int_op!(u32, *a, *b).map(UInt32),
-        (UInt16(a), UInt16(b)) => int_op!(u16, *a, *b).map(UInt16),
-        (UInt8(a), UInt8(b)) => int_op!(u8, *a, *b).map(UInt8),
+        (Int64(a), Int64(b)) => int_op!(i64, *a, *b, Int64).map(Int64),
+        (Int32(a), Int32(b)) => int_op!(i32, *a, *b, Int32).map(Int32),
+        (Int16(a), Int16(b)) => int_op!(i16, *a, *b, Int16).map(Int16),
+        (Int8(a), Int8(b)) => int_op!(i8, *a, *b, Int8).map(Int8),
+        (UInt64(a), UInt64(b)) => int_op!(u64, *a, *b, UInt64).map(UInt64),
+        (UInt32(a), UInt32(b)) => int_op!(u32, *a, *b, UInt32).map(UInt32),
+        (UInt16(a), UInt16(b)) => int_op!(u16, *a, *b, UInt16).map(UInt16),
+        (UInt8(a), UInt8(b)) => int_op!(u8, *a, *b, UInt8).map(UInt8),
         (Float64(a), Float64(b)) => Ok(Float64(match op {
             BinaryOp::Plus => a + b,
             BinaryOp::Minus => a - b,
@@ -1040,6 +1160,18 @@ fn eval_arithmetic(
             _ => unreachable!(),
         })),
         _ => {
+            // Two integers of different widths divide as integers, as every
+            // SQL integer division does (`4 / 100::smallint + 1` is 1): widened
+            // to f64 below it read as 0.04 + 1 and matched no row.
+            if let (Some(li), Some(ri)) = (signed_integer(l), signed_integer(r)) {
+                if matches!(l, Int64(_)) || matches!(r, Int64(_)) {
+                    return int_op!(i64, li, ri, Int64).map(Int64);
+                }
+                if matches!(l, Int32(_)) || matches!(r, Int32(_)) {
+                    return int_op!(i32, (li as i32), ri as i32, Int32).map(Int32);
+                }
+                return int_op!(i16, (li as i16), ri as i16, Int16).map(Int16);
+            }
             // Mixed numeric operands (TPC-H Q19: `1 - l_discount`, Int64 vs
             // Float64): widen both sides to f64 and retry — the same SQL
             // promotion `values_equal`/`compare_ord` already apply, with the
@@ -1058,6 +1190,25 @@ fn eval_arithmetic(
     }
 }
 
+/// A signed integer of any width, widened to i64 (every SQL integer type
+/// fits); `None` for anything else.
+fn signed_integer(value: &ProximaValue) -> Option<i64> {
+    match value {
+        ProximaValue::Int8(n) => Some(i64::from(*n)),
+        ProximaValue::Int16(n) => Some(i64::from(*n)),
+        ProximaValue::Int32(n) => Some(i64::from(*n)),
+        ProximaValue::Int64(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// Preserve exact equality and ordering across signed and unsigned widths.
+/// Row hash joins encode the same domain as i128. Widening via f64 instead
+/// would merge adjacent keys above 2^53 when a plan falls back to scalar ON.
+pub fn compare_integers(l: &ProximaValue, r: &ProximaValue) -> Option<std::cmp::Ordering> {
+    Some(l.as_integer()?.cmp(&r.as_integer()?))
+}
+
 /// SQL equality. `NULL = NULL` returns NULL — but `values_equal` is
 /// only called when neither side is NULL (the caller handles NULL
 /// before invoking this). Internal helper.
@@ -1073,8 +1224,8 @@ fn values_equal(l: &ProximaValue, r: &ProximaValue) -> Result<bool, ExprError> {
         (UInt32(a), UInt32(b)) => a == b,
         (UInt16(a), UInt16(b)) => a == b,
         (UInt8(a), UInt8(b)) => a == b,
-        (Float64(a), Float64(b)) => a == b,
-        (Float32(a), Float32(b)) => a == b,
+        (Float64(a), Float64(b)) => float_order(*a, *b).is_eq(),
+        (Float32(a), Float32(b)) => float_order(f64::from(*a), f64::from(*b)).is_eq(),
         (String(a), String(b)) => a == b,
         (Symbol(a), Symbol(b)) => a == b,
         (Binary(a), Binary(b)) => a == b,
@@ -1093,13 +1244,12 @@ fn values_equal(l: &ProximaValue, r: &ProximaValue) -> Result<bool, ExprError> {
             if lc.is_some() || rc.is_some() {
                 return values_equal(lc.as_ref().unwrap_or(l), rc.as_ref().unwrap_or(r));
             }
-            // Mixed numeric types: widen both sides to f64 and
-            // compare. SQL standard: integer-vs-floating-point
-            // and integer-vs-integer comparisons must succeed.
-            // (Precision loss for very large i64 values is the
-            // documented Phase 3 follow-up.)
+            if let Some(order) = compare_integers(l, r) {
+                return Ok(order.is_eq());
+            }
+            // A floating operand still uses the existing f64 promotion.
             if let (Some(lf), Some(rf)) = (l.as_numeric_f64(), r.as_numeric_f64()) {
-                return Ok(lf == rf);
+                return Ok(float_order(lf, rf).is_eq());
             }
             return Err(ExprError::OperatorNotDefined {
                 op: "=".into(),
@@ -1107,6 +1257,23 @@ fn values_equal(l: &ProximaValue, r: &ProximaValue) -> Result<bool, ExprError> {
                 right: proxima_value_type(r).unwrap_or(ProximaType::Boolean),
             });
         }
+    })
+}
+
+/// [`compare_ord`] for the operator the statement wrote, which the refusal of
+/// two types with no order names (`operator does not exist: date < text`).
+fn ordered(
+    written: &str,
+    l: &ProximaValue,
+    r: &ProximaValue,
+) -> Result<std::cmp::Ordering, ExprError> {
+    compare_ord(l, r).map_err(|error| match error {
+        ExprError::OperatorNotDefined { left, right, .. } => ExprError::OperatorNotDefined {
+            op: written.into(),
+            left,
+            right,
+        },
+        other => other,
     })
 }
 
@@ -1124,8 +1291,8 @@ fn compare_ord(l: &ProximaValue, r: &ProximaValue) -> Result<std::cmp::Ordering,
         (UInt32(a), UInt32(b)) => a.cmp(b),
         (UInt16(a), UInt16(b)) => a.cmp(b),
         (UInt8(a), UInt8(b)) => a.cmp(b),
-        (Float64(a), Float64(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
-        (Float32(a), Float32(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+        (Float64(a), Float64(b)) => float_order(*a, *b),
+        (Float32(a), Float32(b)) => float_order(f64::from(*a), f64::from(*b)),
         (String(a), String(b)) => a.cmp(b),
         (Symbol(a), Symbol(b)) => a.cmp(b),
         (Binary(a), Binary(b)) => a.cmp(b),
@@ -1133,6 +1300,7 @@ fn compare_ord(l: &ProximaValue, r: &ProximaValue) -> Result<std::cmp::Ordering,
         (Time(a, ua), Time(b, ub)) if ua == ub => a.cmp(b),
         (Timestamp(a, ua), Timestamp(b, ub)) if ua == ub => a.cmp(b),
         (TimestampTz(a, ua), TimestampTz(b, ub)) if ua == ub => a.cmp(b),
+        (Uuid(a), Uuid(b)) => a.cmp(b),
         _ => {
             // `Json` scalar operands coerce to their natural type (mirrors
             // `values_equal`) so ordered comparisons over `->` extractions are cast-free.
@@ -1140,10 +1308,12 @@ fn compare_ord(l: &ProximaValue, r: &ProximaValue) -> Result<std::cmp::Ordering,
             if lc.is_some() || rc.is_some() {
                 return compare_ord(lc.as_ref().unwrap_or(l), rc.as_ref().unwrap_or(r));
             }
-            // Mixed numeric types: widen to f64 and compare.
-            // Mirrors `values_equal`'s widening path.
+            if let Some(order) = compare_integers(l, r) {
+                return Ok(order);
+            }
+            // Mirror the floating promotion used by `values_equal`.
             if let (Some(lf), Some(rf)) = (l.as_numeric_f64(), r.as_numeric_f64()) {
-                return Ok(lf.partial_cmp(&rf).unwrap_or(std::cmp::Ordering::Equal));
+                return Ok(float_order(lf, rf));
             }
             return Err(ExprError::OperatorNotDefined {
                 op: "compare".into(),
@@ -1247,6 +1417,62 @@ fn like_recursive(h: &[char], p: &[char]) -> bool {
 /// Explicit cast. Supports the common SQL conversions. Unsupported
 /// pairs return `UnsupportedCast` so the planner can reject them at
 /// type-check time.
+/// PostgreSQL's numeric text input, for `CAST(text AS integer)` and friends:
+/// the surrounding white space `int4in` skips, then a parse. A value outside
+/// 64 bits is an overflow; the caller narrows the width and maps a width
+/// overflow to [`ExprError::ArithmeticOverflow`] the same way.
+pub fn parse_pg_i64(text: &str) -> Result<i64, ExprError> {
+    match pg_trim_space(text).parse::<i64>() {
+        Ok(value) => Ok(value),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+            ) =>
+        {
+            Err(ExprError::ArithmeticOverflow)
+        }
+        Err(_) => Err(ExprError::UnsupportedCast {
+            from: ProximaType::String,
+            to: ProximaType::Int64,
+        }),
+    }
+}
+
+/// `text` without the surrounding white space PostgreSQL's input functions
+/// skip: C `isspace`, which `str::trim_matches` spells out here.
+pub fn pg_trim_space(text: &str) -> &str {
+    text.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C'))
+}
+
+/// A float assigned to an integer type, as PostgreSQL's float→int assignment
+/// does: rounded half to EVEN (`rint`: 2.5 → 2, 3.5 → 4), and a value past the
+/// type — NaN and the infinities too — is an overflow (22003 upstream), never
+/// an unsupported cast.
+fn float_to_int(value: f64, target: &ProximaType) -> Result<ProximaValue, ExprError> {
+    use ProximaType as PT;
+    use ProximaValue as PV;
+    let rounded = value.round_ties_even();
+    // NaN and the infinities fail this range test too (no comparison holds).
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&rounded) {
+        return Err(ExprError::IntegerOverflow(target.clone()));
+    }
+    // In range, checked above: the cast is exact.
+    let whole = rounded as i64;
+    Ok(match target {
+        PT::Int8 => {
+            PV::Int8(i8::try_from(whole).map_err(|_| ExprError::IntegerOverflow(PT::Int8))?)
+        }
+        PT::Int16 => {
+            PV::Int16(i16::try_from(whole).map_err(|_| ExprError::IntegerOverflow(PT::Int16))?)
+        }
+        PT::Int32 => {
+            PV::Int32(i32::try_from(whole).map_err(|_| ExprError::IntegerOverflow(PT::Int32))?)
+        }
+        _ => PV::Int64(whole),
+    })
+}
+
 pub fn cast_value(v: &ProximaValue, target: &ProximaType) -> Result<ProximaValue, ExprError> {
     use ProximaType as PT;
     use ProximaValue as PV;
@@ -1280,62 +1506,73 @@ pub fn cast_value(v: &ProximaValue, target: &ProximaType) -> Result<ProximaValue
         (PV::Int16(n), PT::Int64) => PV::Int64(*n as i64),
         (PV::Int32(n), PT::Int64) => PV::Int64(*n as i64),
         (PV::Int16(n), PT::Int8) => {
-            PV::Int8(i8::try_from(*n).map_err(|_| ExprError::ArithmeticOverflow)?)
+            PV::Int8(i8::try_from(*n).map_err(|_| ExprError::IntegerOverflow(PT::Int8))?)
         }
         (PV::Int32(n), PT::Int16) => {
-            PV::Int16(i16::try_from(*n).map_err(|_| ExprError::ArithmeticOverflow)?)
+            PV::Int16(i16::try_from(*n).map_err(|_| ExprError::IntegerOverflow(PT::Int16))?)
         }
         (PV::Int32(n), PT::Int8) => {
-            PV::Int8(i8::try_from(*n).map_err(|_| ExprError::ArithmeticOverflow)?)
+            PV::Int8(i8::try_from(*n).map_err(|_| ExprError::IntegerOverflow(PT::Int8))?)
         }
         (PV::Int64(n), PT::Int32) => {
-            PV::Int32(i32::try_from(*n).map_err(|_| ExprError::ArithmeticOverflow)?)
+            PV::Int32(i32::try_from(*n).map_err(|_| ExprError::IntegerOverflow(PT::Int32))?)
         }
         (PV::Int64(n), PT::Int16) => {
-            PV::Int16(i16::try_from(*n).map_err(|_| ExprError::ArithmeticOverflow)?)
+            PV::Int16(i16::try_from(*n).map_err(|_| ExprError::IntegerOverflow(PT::Int16))?)
         }
         (PV::Int64(n), PT::Int8) => {
-            PV::Int8(i8::try_from(*n).map_err(|_| ExprError::ArithmeticOverflow)?)
+            PV::Int8(i8::try_from(*n).map_err(|_| ExprError::IntegerOverflow(PT::Int8))?)
         }
         // Int → Float
         (PV::Int32(n), PT::Float64) => PV::Float64(*n as f64),
         (PV::Int64(n), PT::Float64) => PV::Float64(*n as f64),
         (PV::Int32(n), PT::Float32) => PV::Float32(*n as f32),
         (PV::Int64(n), PT::Float32) => PV::Float32(*n as f32),
+        // Float → Int is PostgreSQL's float→int assignment (see `float_to_int`).
+        (PV::Float64(f), PT::Int8 | PT::Int16 | PT::Int32 | PT::Int64) => float_to_int(*f, target)?,
+        (PV::Float32(f), PT::Int8 | PT::Int16 | PT::Int32 | PT::Int64) => {
+            float_to_int(f64::from(*f), target)?
+        }
         // Float widening
         (PV::Float32(f), PT::Float64) => PV::Float64(*f as f64),
-        (PV::Float64(f), PT::Float32) => PV::Float32(*f as f32),
-        // String conversions
-        (PV::String(s), PT::Int64) => {
-            PV::Int64(s.parse::<i64>().map_err(|_| ExprError::UnsupportedCast {
-                from: PT::String,
-                to: PT::Int64,
-            })?)
+        // A finite value a REAL cannot hold (it would become infinity, or,
+        // being non-zero, zero) is out of range, as in PostgreSQL's float84.
+        (PV::Float64(f), PT::Float32) => {
+            let real = *f as f32;
+            if (f.is_finite() && real.is_infinite()) || (*f != 0.0 && real == 0.0) {
+                return Err(ExprError::ArithmeticOverflow);
+            }
+            PV::Float32(real)
         }
+        // String conversions
+        (PV::String(s), PT::Int64) => PV::Int64(parse_pg_i64(s)?),
         // `::int`/`::smallint`/`::tinyint` (now reaching here, no longer string-stripped):
-        // parse to the narrower width. Postgres `int4`→Int32 is the common d06 path.
+        // read the text as PostgreSQL's `int4in` does — surrounding white space
+        // skipped — and report a value outside the width as an overflow, which
+        // write surfaces surface as 22003 (PostgreSQL: "integer out of range").
         (PV::String(s), PT::Int32) => {
-            PV::Int32(s.parse::<i32>().map_err(|_| ExprError::UnsupportedCast {
-                from: PT::String,
-                to: PT::Int32,
-            })?)
+            let value = parse_pg_i64(s)?;
+            PV::Int32(i32::try_from(value).map_err(|_| ExprError::IntegerOverflow(PT::Int32))?)
         }
         (PV::String(s), PT::Int16) => {
-            PV::Int16(s.parse::<i16>().map_err(|_| ExprError::UnsupportedCast {
-                from: PT::String,
-                to: PT::Int16,
-            })?)
+            let value = parse_pg_i64(s)?;
+            PV::Int16(i16::try_from(value).map_err(|_| ExprError::IntegerOverflow(PT::Int16))?)
         }
+        // The floating input functions skip the surrounding white space too.
         (PV::String(s), PT::Float32) => {
-            PV::Float32(s.parse::<f32>().map_err(|_| ExprError::UnsupportedCast {
-                from: PT::String,
-                to: PT::Float32,
+            PV::Float32(crate::pg_trim_space(s).parse::<f32>().map_err(|_| {
+                ExprError::UnsupportedCast {
+                    from: PT::String,
+                    to: PT::Float32,
+                }
             })?)
         }
         (PV::String(s), PT::Float64) => {
-            PV::Float64(s.parse::<f64>().map_err(|_| ExprError::UnsupportedCast {
-                from: PT::String,
-                to: PT::Float64,
+            PV::Float64(crate::pg_trim_space(s).parse::<f64>().map_err(|_| {
+                ExprError::UnsupportedCast {
+                    from: PT::String,
+                    to: PT::Float64,
+                }
             })?)
         }
         // PostgreSQL's boolean input: the accepted spellings (case-insensitive,
@@ -1351,12 +1588,23 @@ pub fn cast_value(v: &ProximaValue, target: &ProximaType) -> Result<ProximaValue
                 });
             }
         },
-        // Number → string
+        // Number → string: the integer output function's text.
         (PV::Int64(n), PT::String) => PV::String(n.to_string()),
         (PV::Int32(n), PT::String) => PV::String(n.to_string()),
+        (PV::Int16(n), PT::String) => PV::String(n.to_string()),
+        (PV::Int8(n), PT::String) => PV::String(n.to_string()),
         (PV::Float64(f), PT::String) => PV::String(f.to_string()),
         (PV::Float32(f), PT::String) => PV::String(f.to_string()),
         (PV::Boolean(b), PT::String) => PV::String((if *b { "true" } else { "false" }).into()),
+        (PV::String(s), PT::Uuid) => {
+            PV::Uuid(proximadb_data_model::parse_uuid_text(s).ok_or_else(|| {
+                ExprError::InvalidTextRepresentation {
+                    value: s.clone(),
+                    to: PT::Uuid,
+                }
+            })?)
+        }
+        (PV::Uuid(bytes), PT::String) => PV::String(proximadb_data_model::uuid_text(bytes)),
         // Identity time-unit conversions retain the value; cross-unit
         // (ms → ns etc) is deferred to a Phase 3 helper.
         (PV::Timestamp(t, u), PT::Timestamp(uu)) if u == uu => PV::Timestamp(*t, *u),
@@ -1376,6 +1624,23 @@ pub fn cast_value(v: &ProximaValue, target: &ProximaType) -> Result<ProximaValue
         }
     };
     Ok(out)
+}
+
+/// Reads the cells of `row` that belong to UUID columns as UUIDs. A UUID is
+/// stored as its text; an expression over the row compares it as a value, so
+/// that no spelling of a constant can miss it. A value that is no UUID, which
+/// SQL refuses to write but older versions did not and REST does not check, is
+/// NULL: a join, a sort and an aggregate need one kind of value in a column.
+pub fn read_uuid_cells(schema: &RelationalSchema, row: &mut [ProximaValue]) {
+    for (column, cell) in schema.columns.iter().zip(row) {
+        if column.ty == ProximaType::Uuid && !matches!(cell, ProximaValue::Uuid(_)) {
+            *cell = match cell {
+                ProximaValue::String(text) => proximadb_data_model::parse_uuid_text(text)
+                    .map_or(ProximaValue::Null, ProximaValue::Uuid),
+                _ => ProximaValue::Null,
+            };
+        }
+    }
 }
 
 // =========================================================================
@@ -1440,6 +1705,139 @@ mod tests {
                 .map(ProximaValue::Boolean)
                 .unwrap_or(ProximaValue::Null),
         ]
+    }
+
+    /// `CAST(text AS integer)` reads the text as PostgreSQL's `int4in` does:
+    /// surrounding white space skipped, overflow an error (22003 upstream),
+    /// other text the caller's not-a-number.
+    #[test]
+    fn cast_text_to_int_trims_and_reports_overflow() {
+        assert_eq!(
+            cast_value(&ProximaValue::String(" 7 ".into()), &ProximaType::Int32),
+            Ok(ProximaValue::Int32(7))
+        );
+        assert_eq!(
+            cast_value(&ProximaValue::String("\t-7\n".into()), &ProximaType::Int64),
+            Ok(ProximaValue::Int64(-7))
+        );
+        assert!(
+            matches!(
+                cast_value(
+                    &ProximaValue::String("3000000000".into()),
+                    &ProximaType::Int32
+                ),
+                Err(ExprError::IntegerOverflow(ProximaType::Int32))
+            ),
+            "an int4 cast of a wider value is an overflow, not a not-a-number"
+        );
+        assert!(matches!(
+            cast_value(
+                &ProximaValue::String("99999999999999999999".into()),
+                &ProximaType::Int64
+            ),
+            Err(ExprError::ArithmeticOverflow)
+        ));
+        assert!(matches!(
+            cast_value(&ProximaValue::String("2.5".into()), &ProximaType::Int32),
+            Err(ExprError::UnsupportedCast { .. })
+        ));
+        assert_eq!(
+            cast_value(&ProximaValue::String(" 2.5 ".into()), &ProximaType::Float32),
+            Ok(ProximaValue::Float32(2.5))
+        );
+    }
+
+    /// A double that a REAL cannot hold is out of range (22003 upstream),
+    /// never stored as `inf` or `0`.
+    #[test]
+    fn double_to_real_refuses_overflow_and_underflow() {
+        for value in [1e300, -1e300, 1e-50, -1e-50] {
+            assert!(
+                matches!(
+                    cast_value(&ProximaValue::Float64(value), &ProximaType::Float32),
+                    Err(ExprError::ArithmeticOverflow)
+                ),
+                "{value}"
+            );
+        }
+        for value in [0.0, 1.5, f64::INFINITY] {
+            let cast = cast_value(&ProximaValue::Float64(value), &ProximaType::Float32);
+            assert!(
+                matches!(cast, Ok(ProximaValue::Float32(_))),
+                "{value}: {cast:?}"
+            );
+        }
+    }
+
+    /// A float assigned to an integer column through `cast_value` — the ON
+    /// CONFLICT DO UPDATE path — rounds half to EVEN as PostgreSQL's float→int
+    /// assignment does (2.5 → 2, 3.5 → 4), and a value past the type, NaN or
+    /// an infinity is an overflow (22003 upstream), never an unsupported cast.
+    #[test]
+    fn cast_float_to_int_rounds_half_even_and_reports_overflow() {
+        for (value, target, expected) in [
+            (
+                ProximaValue::Float64(2.5),
+                ProximaType::Int64,
+                ProximaValue::Int64(2),
+            ),
+            (
+                ProximaValue::Float64(3.5),
+                ProximaType::Int32,
+                ProximaValue::Int32(4),
+            ),
+            (
+                ProximaValue::Float64(-2.5),
+                ProximaType::Int16,
+                ProximaValue::Int16(-2),
+            ),
+            (
+                ProximaValue::Float64(0.5),
+                ProximaType::Int8,
+                ProximaValue::Int8(0),
+            ),
+            (
+                ProximaValue::Float32(0.1),
+                ProximaType::Int32,
+                ProximaValue::Int32(0),
+            ),
+            (
+                ProximaValue::Float32(-3.5),
+                ProximaType::Int64,
+                ProximaValue::Int64(-4),
+            ),
+            (
+                ProximaValue::Float64(-0.5),
+                ProximaType::Int32,
+                ProximaValue::Int32(0),
+            ),
+        ] {
+            assert_eq!(
+                cast_value(&value, &target),
+                Ok(expected),
+                "{value:?} as {target:?}"
+            );
+        }
+        for (value, target) in [
+            (
+                ProximaValue::Float64(9_223_372_036_854_775_808.0),
+                ProximaType::Int64,
+            ),
+            (ProximaValue::Float64(3_000_000_000.0), ProximaType::Int32),
+            (ProximaValue::Float64(40_000.0), ProximaType::Int16),
+            (ProximaValue::Float64(f64::NAN), ProximaType::Int32),
+            (ProximaValue::Float64(f64::INFINITY), ProximaType::Int64),
+            (ProximaValue::Float32(128.0), ProximaType::Int8),
+            (ProximaValue::Float32(f32::NAN), ProximaType::Int16),
+        ] {
+            assert!(
+                matches!(
+                    cast_value(&value, &target),
+                    Err(ExprError::IntegerOverflow(_))
+                ),
+                "{value:?} as {target:?}"
+            );
+        }
     }
 
     // --- Schema -----------------------------------------------------------
@@ -1510,7 +1908,113 @@ mod tests {
             Expr::literal(ProximaValue::Int64(1)),
         );
         let err = e.eval(&Vec::new(), &NoFunctions).unwrap_err();
-        assert!(matches!(err, ExprError::ArithmeticOverflow));
+        assert_eq!(err, ExprError::IntegerOverflow(ProximaType::Int64));
+    }
+
+    /// An integer overflow names its width as PostgreSQL's message does, and
+    /// each typed failure carries PostgreSQL's code and words; anything else
+    /// stays the engine's own (None).
+    #[test]
+    fn typed_failures_carry_postgresql_codes_and_words() {
+        let failure = |e: Expr| e.eval(&Vec::new(), &NoFunctions).unwrap_err().postgresql();
+        assert_eq!(
+            failure(Expr::bin(
+                BinaryOp::Plus,
+                Expr::literal(ProximaValue::Int16(i16::MAX)),
+                Expr::literal(ProximaValue::Int16(1)),
+            )),
+            Some(("22003", "smallint out of range".to_string()))
+        );
+        assert_eq!(
+            failure(Expr::bin(
+                BinaryOp::Plus,
+                Expr::literal(ProximaValue::Int32(i32::MAX)),
+                Expr::literal(ProximaValue::Int32(1)),
+            )),
+            Some(("22003", "integer out of range".to_string()))
+        );
+        assert_eq!(
+            failure(Expr::bin(
+                BinaryOp::Mul,
+                Expr::literal(ProximaValue::Int64(i64::MAX)),
+                Expr::literal(ProximaValue::Int64(2)),
+            )),
+            Some(("22003", "bigint out of range".to_string()))
+        );
+        assert_eq!(
+            failure(Expr::bin(
+                BinaryOp::Minus,
+                Expr::literal(ProximaValue::Int64(1)),
+                Expr::literal(ProximaValue::Int64(i64::MIN)),
+            )),
+            Some(("22003", "bigint out of range".to_string()))
+        );
+        // `- -9223372036854775808` (how a typed parameter under a negation lowers).
+        let negated = Expr::unary(UnaryOp::Neg, Expr::literal(ProximaValue::Int64(i64::MIN)));
+        assert_eq!(
+            failure(negated),
+            Some(("22003", "bigint out of range".to_string()))
+        );
+        assert_eq!(
+            failure(Expr::bin(
+                BinaryOp::Div,
+                Expr::literal(ProximaValue::Int32(1)),
+                Expr::literal(ProximaValue::Int32(0)),
+            )),
+            Some(("22012", "division by zero".to_string()))
+        );
+        // An operator its operand types do not define: 42883 in PostgreSQL's words.
+        assert_eq!(
+            ExprError::OperatorNotDefined {
+                op: "=".into(),
+                left: ProximaType::Int32,
+                right: ProximaType::String,
+            }
+            .postgresql(),
+            Some((
+                "42883",
+                "operator does not exist: integer = text".to_string()
+            ))
+        );
+        assert_eq!(
+            ExprError::UnaryOperatorNotDefined {
+                op: "-".into(),
+                operand: ProximaType::String,
+            }
+            .postgresql(),
+            Some(("42883", "operator does not exist: - text".to_string()))
+        );
+        assert_eq!(
+            ExprError::UnknownColumn {
+                name: "x".into(),
+                available_count: 0
+            }
+            .postgresql(),
+            None
+        );
+        assert_eq!(
+            pg_type_name(&ProximaType::Float64),
+            Some("double precision")
+        );
+        assert_eq!(
+            pg_type_name(&ProximaType::Decimal {
+                precision: 38,
+                scale: 9
+            }),
+            Some("numeric")
+        );
+        assert_eq!(
+            pg_type_name(&ProximaType::DenseVector {
+                element: proximadb_data_model::VectorElement::Float32,
+                dim: 3,
+            }),
+            None
+        );
+        assert_eq!(pg_integer_type_name(&ProximaType::Int16), "smallint");
+        assert_eq!(
+            ExprError::IntegerOverflow(ProximaType::Int32).to_string(),
+            "integer out of range"
+        );
     }
 
     #[test]
@@ -1610,6 +2114,23 @@ mod tests {
     }
 
     // --- Comparison ------------------------------------------------------
+
+    #[test]
+    fn mixed_integer_comparisons_do_not_round_to_float() {
+        use ProximaValue::*;
+        use std::cmp::Ordering::{Equal, Less};
+        for (a, b, expected) in [
+            (Int64(1_i64 << 53), UInt64((1_u64 << 53) + 1), Less),
+            (Int64(i64::MAX), UInt64(1_u64 << 63), Less),
+            (Int8(-1), UInt64(u64::MAX), Less),
+            (UInt32(u32::MAX), Int64(i64::from(u32::MAX)), Equal),
+        ] {
+            assert_eq!(values_equal(&a, &b).unwrap(), expected == Equal);
+            assert_eq!(values_equal(&b, &a).unwrap(), expected == Equal);
+            assert_eq!(compare_ord(&a, &b).unwrap(), expected);
+            assert_eq!(compare_ord(&b, &a).unwrap(), expected.reverse());
+        }
+    }
 
     #[test]
     fn equality_returns_null_when_either_side_null() {
@@ -1888,13 +2409,27 @@ mod tests {
     #[test]
     fn cast_narrowing_overflow_errors() {
         let e = cast_value(&ProximaValue::Int64(i64::MAX), &ProximaType::Int8).unwrap_err();
-        assert!(matches!(e, ExprError::ArithmeticOverflow));
+        assert!(matches!(e, ExprError::IntegerOverflow(_)));
     }
 
     #[test]
     fn cast_int_to_string() {
         let v = cast_value(&ProximaValue::Int64(42), &ProximaType::String).unwrap();
         assert_eq!(v, ProximaValue::String("42".into()));
+        // Every integer width renders through its output function: an Int16
+        // → String arm was missing (`CAST(5 AS smallint)` into TEXT, and an
+        // int2-typed parameter in `ON CONFLICT … SET t = $1`, were 42804).
+        for (value, text) in [
+            (ProximaValue::Int16(5), "5"),
+            (ProximaValue::Int16(i16::MIN), "-32768"),
+            (ProximaValue::Int32(-7), "-7"),
+            (ProximaValue::Int8(0), "0"),
+            (ProximaValue::Int8(i8::MIN), "-128"),
+        ] {
+            let cast = cast_value(&value, &ProximaType::String)
+                .unwrap_or_else(|e| panic!("{value:?}: {e:?}"));
+            assert_eq!(cast, ProximaValue::String(text.into()), "{value:?}");
+        }
     }
 
     #[test]
@@ -1983,6 +2518,65 @@ mod tests {
     // --- result_type ----------------------------------------------------
 
     #[test]
+    fn a_uuid_is_a_value_that_orders_casts_and_prints() {
+        const TEXT: &str = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        let schema = RelationalSchema::new(vec![
+            ColumnInfo::new("u", ProximaType::Uuid, true),
+            ColumnInfo::new("t", ProximaType::String, true),
+        ]);
+        let text = ProximaValue::String(TEXT.to_uppercase());
+        let mut row = vec![text.clone(), text.clone()];
+        read_uuid_cells(&schema, &mut row);
+        let uuid = row[0].clone();
+        assert!(matches!(uuid, ProximaValue::Uuid(_)), "{uuid:?}");
+        assert_eq!(row[1], text, "a text column keeps its text");
+        for other in [ProximaValue::String("x".into()), ProximaValue::Int64(5)] {
+            let mut row = vec![other.clone(), other.clone()];
+            read_uuid_cells(&schema, &mut row);
+            assert_eq!(row, [ProximaValue::Null, other], "no UUID is NULL");
+        }
+        let eval = |op, left: &ProximaValue, right: &ProximaValue| {
+            Expr::bin(
+                op,
+                Expr::literal(left.clone()),
+                Expr::literal(right.clone()),
+            )
+            .eval(&vec![], &NoFunctions)
+        };
+        let low = ProximaValue::Uuid([0; 16]);
+        assert_eq!(
+            eval(BinaryOp::Lt, &low, &uuid),
+            Ok(ProximaValue::Boolean(true))
+        );
+        assert_eq!(
+            eval(BinaryOp::Concat, &uuid, &ProximaValue::String("x".into())),
+            Ok(ProximaValue::String(format!("{TEXT}x")))
+        );
+        assert_eq!(
+            eval(BinaryOp::Concat, &ProximaValue::String("x".into()), &uuid),
+            Ok(ProximaValue::String(format!("x{TEXT}")))
+        );
+        for op in [BinaryOp::Eq, BinaryOp::NotEq, BinaryOp::Gt] {
+            assert!(
+                matches!(
+                    eval(op, &uuid, &text),
+                    Err(ExprError::OperatorNotDefined { .. })
+                ),
+                "{op:?}"
+            );
+        }
+        assert_eq!(
+            cast_value(&uuid, &ProximaType::String),
+            Ok(ProximaValue::String(TEXT.into()))
+        );
+        assert_eq!(cast_value(&text, &ProximaType::Uuid), Ok(uuid));
+        assert!(matches!(
+            cast_value(&ProximaValue::String("nope".into()), &ProximaType::Uuid),
+            Err(ExprError::InvalidTextRepresentation { .. })
+        ));
+    }
+
+    #[test]
     fn result_type_for_common_shapes() {
         assert_eq!(
             Expr::literal(ProximaValue::Int64(1)).result_type(),
@@ -2054,6 +2648,157 @@ mod tests {
             .result_type(),
             ProximaType::Float64
         );
+    }
+
+    /// Negating the minimum of a width is an overflow error (22003 upstream,
+    /// PostgreSQL's `bigint out of range`), never a panic: `- $1` bound to
+    /// the int8 minimum killed the pgwire task (`attempt to negate with
+    /// overflow`). Every other value negates.
+    #[test]
+    fn negating_the_integer_minimum_is_an_overflow_not_a_panic() {
+        for value in [
+            ProximaValue::Int64(i64::MIN),
+            ProximaValue::Int32(i32::MIN),
+            ProximaValue::Int16(i16::MIN),
+            ProximaValue::Int8(i8::MIN),
+        ] {
+            let error = eval_unary(UnaryOp::Neg, &value).expect_err("overflow");
+            assert!(
+                matches!(error, ExprError::IntegerOverflow(_)),
+                "{value:?}: {error:?}"
+            );
+        }
+        for value in [
+            ProximaValue::Int64(i64::MIN + 1),
+            ProximaValue::Int32(i32::MIN + 1),
+            ProximaValue::Int16(i16::MIN + 1),
+            ProximaValue::Int8(i8::MIN + 1),
+            ProximaValue::Int64(0),
+            ProximaValue::Int16(7),
+        ] {
+            let twice = eval_unary(UnaryOp::Neg, &value)
+                .and_then(|v| eval_unary(UnaryOp::Neg, &v))
+                .expect("in range");
+            assert_eq!(twice, value, "{value:?}");
+        }
+    }
+
+    /// Integers of different widths compute as integers: `4 / 100::smallint`
+    /// is 0 (widened to f64 it read 0.04, and `id = 4 / 100::smallint + 1`
+    /// matched no row through the pipeline); a zero divisor is 22012 and an
+    /// overflow 22003; `x % -1` is 0 for every x (int8mod special-cases -1).
+    #[test]
+    fn mixed_width_integer_arithmetic_stays_integer() {
+        assert!(matches!(
+            eval_binary(
+                BinaryOp::Plus,
+                &ProximaValue::Int32(i32::MAX),
+                &ProximaValue::Int16(1)
+            ),
+            Err(ExprError::IntegerOverflow(_))
+        ));
+        for (op, l, r, want) in [
+            (
+                BinaryOp::Div,
+                ProximaValue::Int32(4),
+                ProximaValue::Int16(100),
+                0,
+            ),
+            (
+                BinaryOp::Div,
+                ProximaValue::Int32(4),
+                ProximaValue::Int64(3),
+                1,
+            ),
+            (
+                BinaryOp::Div,
+                ProximaValue::Int16(7),
+                ProximaValue::Int32(-2),
+                -3,
+            ),
+            (
+                BinaryOp::Plus,
+                ProximaValue::Int64(1),
+                ProximaValue::Int16(2),
+                3,
+            ),
+            (
+                BinaryOp::Mul,
+                ProximaValue::Int8(3),
+                ProximaValue::Int32(4),
+                12,
+            ),
+            (
+                BinaryOp::Minus,
+                ProximaValue::Int16(5),
+                ProximaValue::Int64(8),
+                -3,
+            ),
+            (
+                BinaryOp::Mod,
+                ProximaValue::Int32(-7),
+                ProximaValue::Int16(4),
+                -3,
+            ),
+            (
+                BinaryOp::Mod,
+                ProximaValue::Int64(i64::MIN),
+                ProximaValue::Int16(-1),
+                0,
+            ),
+            (
+                BinaryOp::Mod,
+                ProximaValue::Int64(i64::MIN),
+                ProximaValue::Int64(-1),
+                0,
+            ),
+        ] {
+            let got =
+                eval_binary(op, &l, &r).unwrap_or_else(|e| panic!("{op:?} {l:?} {r:?}: {e:?}"));
+            let declared =
+                Expr::bin(op, Expr::literal(l.clone()), Expr::literal(r.clone())).result_type();
+            assert_eq!(proxima_value_type(&got), Some(declared));
+            assert_eq!(signed_integer(&got), Some(want), "{op:?} {l:?} {r:?}");
+        }
+        for (op, l, r) in [
+            (
+                BinaryOp::Div,
+                ProximaValue::Int32(4),
+                ProximaValue::Int16(0),
+            ),
+            (
+                BinaryOp::Mod,
+                ProximaValue::Int32(4),
+                ProximaValue::Int64(0),
+            ),
+        ] {
+            assert!(
+                matches!(eval_binary(op, &l, &r), Err(ExprError::DivisionByZero)),
+                "{op:?} {l:?} {r:?}"
+            );
+        }
+        for (op, l, r) in [
+            (
+                BinaryOp::Div,
+                ProximaValue::Int64(i64::MIN),
+                ProximaValue::Int16(-1),
+            ),
+            (
+                BinaryOp::Plus,
+                ProximaValue::Int64(i64::MAX),
+                ProximaValue::Int16(1),
+            ),
+            (
+                BinaryOp::Mul,
+                ProximaValue::Int64(i64::MAX),
+                ProximaValue::Int16(2),
+            ),
+        ] {
+            assert!(
+                matches!(eval_binary(op, &l, &r), Err(ExprError::IntegerOverflow(_))),
+                "{op:?} {l:?} {r:?}"
+            );
+        }
     }
 
     // --- FunctionRegistry extension -----------------------------------
@@ -2160,5 +2905,28 @@ mod tests {
             pred.eval(&row(10, None, None), &NoFunctions).unwrap(),
             ProximaValue::Null
         );
+    }
+
+    /// PostgreSQL's order: a NaN equals a NaN and is above every number, of
+    /// any width; the two zeros are equal.
+    #[test]
+    fn nan_is_above_every_number() {
+        use ProximaValue::{Float32, Float64, Int64};
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        for (l, r, expected) in [
+            (Float64(f64::NAN), Float64(f64::INFINITY), Greater),
+            (Float64(1.5), Float64(f64::NAN), Less),
+            (Float64(f64::NAN), Float32(f32::NAN), Equal),
+            (Float32(f32::NAN), Float32(1.0), Greater),
+            (Int64(i64::MAX), Float64(f64::NAN), Less),
+            (Float64(-0.0), Float64(0.0), Equal),
+        ] {
+            assert_eq!(compare_ord(&l, &r).unwrap(), expected, "{l:?} {r:?}");
+            assert_eq!(
+                values_equal(&l, &r).unwrap(),
+                expected.is_eq(),
+                "{l:?} {r:?}"
+            );
+        }
     }
 }

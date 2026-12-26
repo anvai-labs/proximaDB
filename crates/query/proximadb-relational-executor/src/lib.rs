@@ -25,6 +25,7 @@
 //! registry.
 
 use async_trait::async_trait;
+use proximadb_data_model::value_order::order_of;
 use proximadb_data_model::{ProximaType, ProximaValue, TimeUnit};
 use proximadb_functions::builtins;
 use proximadb_relational_algebra::{
@@ -73,6 +74,22 @@ pub enum ExecError {
 
     #[error("internal executor error: {0}")]
     Internal(String),
+}
+
+impl ExecError {
+    /// PostgreSQL's (SQLSTATE, message) for a failure whose class the typed
+    /// error names — an operator's expression failed with an overflow (22003),
+    /// a division by zero (22012) or an operator its operand types do not
+    /// define (42883), directly or through a reader's pushed predicate — so
+    /// the wire sends PostgreSQL's own code and words. `None` for any other
+    /// failure, which keeps the executor's message.
+    pub fn postgresql(&self) -> Option<(&'static str, String)> {
+        match self {
+            Self::Expr(expression) => expression.postgresql(),
+            Self::Reader(ReaderError::PredicateEval(expression)) => expression.postgresql(),
+            _ => None,
+        }
+    }
 }
 
 // =========================================================================
@@ -353,7 +370,17 @@ fn build_executor_inner<F: ReaderFactory>(
             let l = build_executor(*left, factory, ctx)?;
             let r = build_executor(*right, factory, ctx)?;
             match strategy {
-                JoinStrategy::Hash { .. } => Box::new(HashJoinExec::new(l, r, kind, on)?),
+                // Recheck externally supplied hash plans too. Mixed
+                // integer widths share an exact key. Other mixed numeric
+                // pairs require the expression evaluator.
+                JoinStrategy::Hash { .. }
+                    if matches!(
+                        proximadb_relational_planner::pick_join_strategy(kind, on.as_ref()),
+                        JoinStrategy::Hash { .. }
+                    ) =>
+                {
+                    Box::new(HashJoinExec::new(l, r, kind, on)?)
+                }
                 _ => Box::new(NestedLoopJoinExec::new(l, r, kind, on)),
             }
         }
@@ -417,7 +444,9 @@ fn build_executor_inner<F: ReaderFactory>(
         } => {
             let l = build_executor(*left, factory, ctx)?;
             let r = build_executor(*right, factory, ctx)?;
-            Box::new(SetOpExec::new(l, r, op, all))
+            let mut set = SetOpExec::new(l, r, op, all);
+            set.cancel = ctx.cancellation_flag.clone();
+            Box::new(set)
         }
     };
     let _ = (DistinctStrategy::Hash, SortStrategy::InMemory); // silence "imported but only matched in path"
@@ -728,9 +757,19 @@ impl ExecNode for ScanExec {
             }
             ScanAccess::PkLookupBatch { keys } => {
                 // Evaluate each constant key tuple, then probe in one batch.
+                // Each distinct key once: `id = 1 OR id = 4 / 100 + 1` names
+                // one key twice (and `IN (1, 1)` too), the batch concatenates
+                // its rows, and the duplicate was read — and counted — twice
+                // (`count(*) … WHERE id = 1 OR id = 1` answered 2 where
+                // PostgreSQL answers 1). Join keys normalize integer widths
+                // and signed zero before comparing the tuple.
+                let mut seen = std::collections::HashSet::new();
                 let mut key_values = Vec::with_capacity(keys.len());
                 for k in keys {
-                    key_values.push(evaluate_key(k)?);
+                    let value = evaluate_key(k)?;
+                    if seen.insert(GroupKey::from_join_values(&value)?) {
+                        key_values.push(value);
+                    }
                 }
                 self.buffered_rows = self.reader.lookup_pk_batch(&key_values).await?;
                 self.buffer_cursor = 0;
@@ -1190,8 +1229,14 @@ impl ExecNode for UnionExec {
 // SetOpExec (INTERSECT / EXCEPT)
 // =========================================================================
 
-/// Binary set operation. Materialises the RIGHT input as a per-row-key count
-/// map at `open`, then streams the LEFT input deciding emission per row. Output
+mod set_counts;
+use set_counts::RightCounts;
+
+#[cfg(test)]
+mod set_tests;
+
+/// Binary set operation. Counts right keys in runs or a hash index at
+/// `open`, then streams the left input consuming matches per row. Output
 /// schema = left's. Set membership uses the same full-row [`GroupKey`] as
 /// `DISTINCT`/`UNION`, so the same nested-type limitation applies.
 ///
@@ -1207,11 +1252,10 @@ pub struct SetOpExec {
     all: bool,
     schema: RelationalSchema,
     /// Per-key occurrence count on the right (built at `open`).
-    right_counts: HashMap<GroupKey, u64>,
-    /// Distinct cases: keys already emitted (emit each at most once).
+    right_counts: RightCounts,
+    /// Only EXCEPT DISTINCT needs to remember absent keys.
     emitted: HashSet<GroupKey>,
-    /// ALL (multiset) cases: how many left rows of each key we've seen so far.
-    left_seen: HashMap<GroupKey, u64>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl SetOpExec {
@@ -1223,10 +1267,46 @@ impl SetOpExec {
             op,
             all,
             schema,
-            right_counts: HashMap::new(),
+            right_counts: RightCounts::default(),
             emitted: HashSet::new(),
-            left_seen: HashMap::new(),
+            cancel: None,
         }
+    }
+
+    fn reset(&mut self) {
+        self.right_counts = RightCounts::default();
+        self.emitted = HashSet::new();
+    }
+
+    async fn build_right(&mut self) -> Result<RightCounts, ExecError> {
+        let mut counts = RightCounts::default();
+        while let Some(row) = self.right.next_row().await? {
+            counts
+                .insert(GroupKey::from_row(&row)?, self.cancel.as_deref())
+                .await?;
+        }
+        Ok(counts)
+    }
+
+    async fn emit(&mut self, key: GroupKey) -> Result<bool, ExecError> {
+        let remaining = self
+            .right_counts
+            .find(&key, self.cancel.as_deref())
+            .await?
+            .filter(|n| **n > 0);
+        Ok(match (self.op, self.all, remaining) {
+            (SetOpKind::Intersect, false, Some(n)) => {
+                *n = 0;
+                true
+            }
+            (SetOpKind::Except, false, None) => self.emitted.insert(key),
+            (_, false, _) => false,
+            (op, true, Some(n)) => {
+                *n -= 1;
+                op == SetOpKind::Intersect
+            }
+            (op, true, None) => op == SetOpKind::Except,
+        })
     }
 }
 
@@ -1237,52 +1317,36 @@ impl ExecNode for SetOpExec {
     }
 
     async fn open(&mut self) -> Result<(), ExecError> {
-        self.right_counts.clear();
-        self.emitted.clear();
-        self.left_seen.clear();
-        // Drain the RIGHT input into a per-key count map, then close it.
+        self.reset();
         self.right.open().await?;
-        while let Some(row) = self.right.next_row().await? {
-            let key = GroupKey::from_row(&row)?;
-            *self.right_counts.entry(key).or_insert(0) += 1;
-        }
-        let _ = self.right.close().await;
-        // Stream the LEFT input.
-        self.left.open().await
+        let built = self.build_right().await;
+        let closed = self.right.close().await;
+        let counts = built?;
+        closed?;
+        self.left.open().await?;
+        self.right_counts = counts;
+        Ok(())
     }
 
     async fn next_row(&mut self) -> Result<Option<RelationalRow>, ExecError> {
+        // A dropped probe may have consumed the final left row before the
+        // conversion yielded. Keep the interruption visible even at EOF.
+        if matches!(self.right_counts, RightCounts::Interrupted) {
+            return Err(ExecError::Cancelled);
+        }
         loop {
             let Some(row) = self.left.next_row().await? else {
                 return Ok(None);
             };
-            let key = GroupKey::from_row(&row)?;
-            let right_count = self.right_counts.get(&key).copied().unwrap_or(0);
-            let emit = match (self.op, self.all) {
-                // Distinct: emit each qualifying key at most once.
-                (SetOpKind::Intersect, false) => right_count > 0 && self.emitted.insert(key),
-                (SetOpKind::Except, false) => right_count == 0 && self.emitted.insert(key),
-                // Multiset: count left occurrences and compare against the right count.
-                (SetOpKind::Intersect, true) => {
-                    let c = self.left_seen.entry(key).or_insert(0);
-                    *c += 1;
-                    *c <= right_count // emit up to min(left, right)
-                }
-                (SetOpKind::Except, true) => {
-                    let c = self.left_seen.entry(key).or_insert(0);
-                    *c += 1;
-                    *c > right_count // suppress the first `right_count`, emit the rest
-                }
-            };
-            if emit {
+            if self.emit(GroupKey::from_row(&row)?).await? {
                 return Ok(Some(row));
             }
         }
     }
 
     async fn close(&mut self) -> Result<(), ExecError> {
-        let _ = self.left.close().await;
-        Ok(())
+        self.reset();
+        self.left.close().await
     }
 }
 
@@ -1473,9 +1537,9 @@ fn compare_values(a: &ProximaValue, b: &ProximaValue) -> std::cmp::Ordering {
         (V::UInt32(x), V::UInt32(y)) => x.cmp(y),
         (V::UInt64(x), V::UInt64(y)) => x.cmp(y),
         (V::Float32(x), V::Float32(y)) | (V::Float16(x), V::Float16(y)) => {
-            x.partial_cmp(y).unwrap_or(Ordering::Equal)
+            proximadb_data_model::numeric_order::float_order(f64::from(*x), f64::from(*y))
         }
-        (V::Float64(x), V::Float64(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (V::Float64(x), V::Float64(y)) => proximadb_data_model::numeric_order::float_order(*x, *y),
         (V::Decimal(x), V::Decimal(y)) => x.cmp(y),
         (V::String(x), V::String(y)) => x.cmp(y),
         (V::Symbol(x), V::Symbol(y)) => x.cmp(y),
@@ -1486,10 +1550,45 @@ fn compare_values(a: &ProximaValue, b: &ProximaValue) -> std::cmp::Ordering {
         (V::TimestampTz(x, _), V::TimestampTz(y, _)) => x.cmp(y),
         (V::Uuid(x), V::Uuid(y)) => x.cmp(y),
         (V::ULID(x), V::ULID(y)) => x.cmp(y),
-        // Mixed types or unsupported: treat as equal so we degrade
-        // gracefully rather than panicking. Phase 3 enforces type
-        // homogeneity at plan-time.
+        // Integers and floats of two types, as in `max(CASE … THEN i ELSE 0
+        // END)`, have one exact order. Any other pair of types is treated as
+        // equal, and a decimal is ordered by its text: such a value may be one
+        // whose cast to text the frontend dropped (TD-RELCAST-1), so `order_of`
+        // cannot take over here before that is fixed (TD-ROWORDER-1).
+        _ if a.as_numeric_f64().is_some() && b.as_numeric_f64().is_some() => order_of(a, b),
         _ => Ordering::Equal,
+    }
+}
+
+#[cfg(test)]
+mod compare_values_tests {
+    use super::compare_values;
+    use proximadb_data_model::ProximaValue::{Float32, Float64, Int16, Int32, Int64};
+    use std::cmp::Ordering;
+
+    #[test]
+    fn numbers_of_two_widths_have_an_order() {
+        for (low, high) in [
+            (Int64(0), Int32(12)),
+            (Int32(12), Int64(9_007_199_254_740_993)),
+            (Int16(3), Int32(7)),
+            (Int64(9_007_199_254_740_992), Int64(9_007_199_254_740_993)),
+            (Int32(1), Float64(1.5)),
+            (Float32(1.5), Float64(2.0)),
+            (Int64(5), Float64(f64::NAN)),
+        ] {
+            assert_eq!(
+                compare_values(&low, &high),
+                Ordering::Less,
+                "{low:?} {high:?}"
+            );
+            assert_eq!(
+                compare_values(&high, &low),
+                Ordering::Greater,
+                "{high:?} {low:?}"
+            );
+        }
+        assert_eq!(compare_values(&Int32(7), &Int64(7)), Ordering::Equal);
     }
 }
 
@@ -1528,7 +1627,7 @@ impl NestedLoopJoinExec {
         kind: JoinKind,
         on: Option<Expr>,
     ) -> Self {
-        let schema = build_join_schema(left.schema(), right.schema(), kind);
+        let schema = kind.output_schema(left.schema().clone(), || right.schema().clone());
         Self {
             left,
             right,
@@ -1652,8 +1751,7 @@ impl ExecNode for NestedLoopJoinExec {
             // AntiNullAware (NOT IN): SQL three-valued semantics. Emit the left row
             // iff the ON is FALSE for EVERY right row; any TRUE (match) or
             // NULL/UNKNOWN (probe key NULL, or a build key NULL → `x = c` is NULL)
-            // excludes it. So `x NOT IN (S)` is empty when S has any NULL, and a NULL
-            // `x` is never emitted.
+            // excludes it. An empty right side admits even a NULL probe.
             if matches!(self.kind, JoinKind::AntiNullAware) {
                 let buf = self.right_buf.as_ref().expect("buf");
                 let mut excluded = false;
@@ -1743,22 +1841,6 @@ impl ExecNode for NestedLoopJoinExec {
     }
 }
 
-fn build_join_schema(
-    left: &RelationalSchema,
-    right: &RelationalSchema,
-    kind: JoinKind,
-) -> RelationalSchema {
-    if matches!(
-        kind,
-        JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
-    ) {
-        return left.clone();
-    }
-    let mut cols = left.columns.clone();
-    cols.extend(right.columns.clone());
-    RelationalSchema::new(cols)
-}
-
 // =========================================================================
 // HashJoinExec
 // =========================================================================
@@ -1809,7 +1891,7 @@ impl HashJoinExec {
                 "AntiNullAware join must use NestedLoop, not Hash".into(),
             ));
         }
-        let schema = build_join_schema(left.schema(), right.schema(), kind);
+        let schema = kind.output_schema(left.schema().clone(), || right.schema().clone());
         let left_width = left.schema().len();
         let eq_pairs = match &on {
             Some(p) => decompose_equi_join(p, left_width).ok_or_else(|| {
@@ -1848,7 +1930,7 @@ impl HashJoinExec {
                 .iter()
                 .map(|(_l, r_idx)| r[*r_idx].clone())
                 .collect();
-            let key = GroupKey::from_values(&key_vals)?;
+            let key = GroupKey::from_join_values(&key_vals)?;
             table.entry(key).or_default().push(r);
         }
         self.build_table = Some(table);
@@ -1940,10 +2022,14 @@ impl ExecNode for HashJoinExec {
                 .iter()
                 .map(|(l_idx, _r)| l[*l_idx].clone())
                 .collect();
-            let key = GroupKey::from_values(&key_vals)?;
+            let key = GroupKey::from_join_values(&key_vals)?;
+            // GROUP BY and set operators group NULLs. For an equijoin,
+            // any NULL component prevents a TRUE match. Keep build-side
+            // NULL rows in the table for the RIGHT/FULL unmatched drain.
             let matches = self
                 .build_table
                 .as_ref()
+                .filter(|_| key.can_match_join())
                 .and_then(|t| t.get(&key))
                 .cloned()
                 .unwrap_or_default();
@@ -2314,6 +2400,23 @@ enum Accumulator {
     },
 }
 
+/// Keeps `value` where it stands `wanted` to the one kept so far; no NULL counts.
+fn keep_extremum(
+    current: &mut Option<ProximaValue>,
+    value: ProximaValue,
+    wanted: std::cmp::Ordering,
+) {
+    if matches!(value, ProximaValue::Null) {
+        return;
+    }
+    if current
+        .as_ref()
+        .is_none_or(|kept| compare_values(&value, kept) == wanted)
+    {
+        *current = Some(value);
+    }
+}
+
 impl Accumulator {
     fn new(agg: &AggregateExpr) -> Self {
         match agg {
@@ -2425,33 +2528,19 @@ impl Accumulator {
                 Ok(())
             }
             (Accumulator::Min { current }, AggregateExpr::Min { arg }) => {
-                let v = arg.eval(row, builtins())?;
-                if matches!(v, ProximaValue::Null) {
-                    return Ok(());
-                }
-                match current {
-                    None => *current = Some(v),
-                    Some(c) => {
-                        if compare_values(&v, c) == std::cmp::Ordering::Less {
-                            *current = Some(v);
-                        }
-                    }
-                }
+                keep_extremum(
+                    current,
+                    arg.eval(row, builtins())?,
+                    std::cmp::Ordering::Less,
+                );
                 Ok(())
             }
             (Accumulator::Max { current }, AggregateExpr::Max { arg }) => {
-                let v = arg.eval(row, builtins())?;
-                if matches!(v, ProximaValue::Null) {
-                    return Ok(());
-                }
-                match current {
-                    None => *current = Some(v),
-                    Some(c) => {
-                        if compare_values(&v, c) == std::cmp::Ordering::Greater {
-                            *current = Some(v);
-                        }
-                    }
-                }
+                keep_extremum(
+                    current,
+                    arg.eval(row, builtins())?,
+                    std::cmp::Ordering::Greater,
+                );
                 Ok(())
             }
             (_, AggregateExpr::StringAgg { .. }) => {
@@ -2516,13 +2605,15 @@ fn numeric_to_f64(v: &ProximaValue) -> Result<f64, ExecError> {
 
 /// Hashable canonicalization of a row of ProximaValues. Used for
 /// distinct, group-by, and hash-join keys. Floats are stored by
-/// bit pattern so NaN == NaN (acceptable for grouping); nested
+/// bit pattern, with one pattern for every NaN; nested
 /// types (Json, Array, Map, Struct, vectors) error out — MVP
 /// declines to define group equality for them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+// Internal run ordering must agree with grouping equality, including float
+// bits and time units. Never use this for ORDER BY or scalar comparisons.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct GroupKey(Vec<KeyComponent>);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum KeyComponent {
     Null,
     Boolean(bool),
@@ -2545,6 +2636,24 @@ enum KeyComponent {
 }
 
 impl GroupKey {
+    // Join equality follows the scalar evaluator. Keep grouping and
+    // duplicate elimination independent of these comparison rules.
+    fn from_join_values(values: &[ProximaValue]) -> Result<Self, ExecError> {
+        let mut key = Self::from_values(values)?;
+        for component in &mut key.0 {
+            if let KeyComponent::Float(bits) = component
+                && *bits == (-0.0_f64).to_bits()
+            {
+                *bits = 0;
+            }
+        }
+        Ok(key)
+    }
+
+    fn can_match_join(&self) -> bool {
+        !self.0.contains(&KeyComponent::Null)
+    }
+
     fn from_row(row: &RelationalRow) -> Result<Self, ExecError> {
         Self::from_values(row.as_slice())
     }
@@ -2557,21 +2666,21 @@ impl GroupKey {
     }
 }
 
+/// Every NaN is one key: it equals a NaN, whatever its bits.
+fn float_key(x: f64) -> KeyComponent {
+    KeyComponent::Float(if x.is_nan() { f64::NAN } else { x }.to_bits())
+}
+
 fn value_to_key(v: &ProximaValue) -> Result<KeyComponent, ExecError> {
     use ProximaValue as V;
+    if let Some(integer) = v.as_integer() {
+        return Ok(KeyComponent::Int(integer));
+    }
     Ok(match v {
         V::Null => KeyComponent::Null,
         V::Boolean(b) => KeyComponent::Boolean(*b),
-        V::Int8(x) => KeyComponent::Int(*x as i128),
-        V::Int16(x) => KeyComponent::Int(*x as i128),
-        V::Int32(x) => KeyComponent::Int(*x as i128),
-        V::Int64(x) => KeyComponent::Int(*x as i128),
-        V::UInt8(x) => KeyComponent::Int(*x as i128),
-        V::UInt16(x) => KeyComponent::Int(*x as i128),
-        V::UInt32(x) => KeyComponent::Int(*x as i128),
-        V::UInt64(x) => KeyComponent::Int(*x as i128),
-        V::Float16(x) | V::Float32(x) => KeyComponent::Float((*x as f64).to_bits()),
-        V::Float64(x) => KeyComponent::Float(x.to_bits()),
+        V::Float16(x) | V::Float32(x) => float_key(f64::from(*x)),
+        V::Float64(x) => float_key(*x),
         V::Decimal(s) => KeyComponent::Decimal(s.clone()),
         V::String(s) => KeyComponent::String(s.clone()),
         V::Symbol(s) => KeyComponent::Symbol(s.clone()),
@@ -3392,7 +3501,7 @@ mod tests {
         out
     }
 
-    async fn run_not_in(left: &[Option<i64>], right: &[Option<i64>]) -> Vec<i64> {
+    async fn run_not_in(left: &[Option<i64>], right: &[Option<i64>]) -> Vec<Option<i64>> {
         let int_schema =
             || RelationalSchema::new(vec![ColumnInfo::new("v", ProximaType::Int64, true)]);
         let to_rows = |vals: &[Option<i64>]| -> Vec<RelationalRow> {
@@ -3426,13 +3535,16 @@ mod tests {
             on: Some(Expr::bin(BinaryOp::Eq, col(0), col(1))),
             strategy: JoinStrategy::NestedLoop,
         };
+        assert_eq!(plan.output_schema(), int_schema());
         let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+        assert_eq!(exec.schema(), &int_schema());
         exec.open().await.unwrap();
         let rows = collect(&mut *exec).await.unwrap();
-        let mut out: Vec<i64> = rows
+        let mut out: Vec<Option<i64>> = rows
             .iter()
             .map(|r| match &r[0] {
-                ProximaValue::Int64(v) => *v,
+                ProximaValue::Int64(v) => Some(*v),
+                ProximaValue::Null => None,
                 other => panic!("expected Int64, got {other:?}"),
             })
             .collect();
@@ -3446,21 +3558,24 @@ mod tests {
         // basic: {1,2,3} NOT IN {2} → {1,3}
         assert_eq!(
             run_not_in(&[Some(1), Some(2), Some(3)], &[Some(2)]).await,
-            vec![1, 3]
+            vec![Some(1), Some(3)]
         );
         // S contains a NULL → the predicate is UNKNOWN for every x → EMPTY.
         assert_eq!(
             run_not_in(&[Some(1), Some(2)], &[None]).await,
-            Vec::<i64>::new()
+            Vec::<Option<i64>>::new()
         );
-        // a NULL x is never emitted; the non-null rows behave normally.
+        // A NULL probe is excluded by a nonempty input.
         // {NULL,1,3} NOT IN {3} → {1}
         assert_eq!(
             run_not_in(&[None, Some(1), Some(3)], &[Some(3)]).await,
-            vec![1]
+            vec![Some(1)]
         );
-        // NOT IN an empty set → all (non-null) left rows. {1,2} NOT IN {} → {1,2}
-        assert_eq!(run_not_in(&[Some(1), Some(2)], &[]).await, vec![1, 2]);
+        // NOT IN an empty relation admits every left row, including NULL.
+        assert_eq!(
+            run_not_in(&[None, Some(1), Some(2)], &[]).await,
+            vec![None, Some(1), Some(2)]
+        );
     }
 
     #[tokio::test]
@@ -3537,6 +3652,196 @@ mod tests {
         let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
         exec.open().await.unwrap();
         assert_right_join_rows(&collect(&mut *exec).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn join_schema_hash_respects_numeric_equality() {
+        use ProximaType as T;
+        use ProximaValue as V;
+        let f = VecReaderFactory::new();
+        let input = |ty: &T, value| {
+            Box::new(PhysicalPlan::Values {
+                rows: vec![vec![Expr::Literal {
+                    value,
+                    ty: ty.clone(),
+                }]],
+                output_schema: RelationalSchema::new(vec![ColumnInfo::new("k", ty.clone(), false)]),
+            })
+        };
+        let col = |ordinal, ty| {
+            Expr::column(ColumnRef {
+                name: "k".into(),
+                ordinal,
+                ty,
+                nullable: false,
+            })
+        };
+        let on = Expr::bin(BinaryOp::Eq, col(0, T::Int64), col(1, T::UInt64));
+        let strategy = proximadb_relational_planner::pick_join_strategy(JoinKind::Inner, Some(&on));
+        assert!(matches!(strategy, JoinStrategy::Hash { .. }));
+        for (right, expected) in [(1_u64 << 53, 1), ((1_u64 << 53) + 1, 0)] {
+            let plan = PhysicalPlan::Join {
+                left: input(&T::Int64, V::Int64(1_i64 << 53)),
+                right: input(&T::UInt64, V::UInt64(right)),
+                on: Some(on.clone()),
+                kind: JoinKind::Inner,
+                strategy,
+            };
+            let mut e = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+            e.open().await.unwrap();
+            assert_eq!(collect(&mut *e).await.unwrap().len(), expected);
+        }
+        // A float in a separate conjunct can force scalar evaluation.
+        // It must not change the precision of the integer pair.
+        let pair = |a, b, av, bv| {
+            Box::new(PhysicalPlan::Values {
+                rows: vec![vec![Expr::literal(av), Expr::literal(bv)]],
+                output_schema: RelationalSchema::new(vec![
+                    ColumnInfo::new("k", a, false),
+                    ColumnInfo::new("v", b, false),
+                ]),
+            })
+        };
+        let mixed = Expr::bin(
+            BinaryOp::And,
+            Expr::bin(BinaryOp::Eq, col(0, T::Int64), col(2, T::UInt64)),
+            Expr::bin(BinaryOp::Eq, col(1, T::Int32), col(3, T::Float64)),
+        );
+        let picked =
+            proximadb_relational_planner::pick_join_strategy(JoinKind::Inner, Some(&mixed));
+        for strategy in [picked, strategy] {
+            for (right, expected) in [(1_u64 << 53, 1), ((1_u64 << 53) + 1, 0)] {
+                let plan = PhysicalPlan::Join {
+                    left: pair(T::Int64, T::Int32, V::Int64(1_i64 << 53), V::Int32(1)),
+                    right: pair(T::UInt64, T::Float64, V::UInt64(right), V::Float64(1.0)),
+                    on: Some(mixed.clone()),
+                    kind: JoinKind::Inner,
+                    strategy,
+                };
+                let mut e = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+                e.open().await.unwrap();
+                assert_eq!(
+                    collect(&mut *e).await.unwrap().len(),
+                    expected,
+                    "{strategy:?}"
+                );
+            }
+        }
+        for (ty, left, right, expected) in [
+            (T::Int64, V::Int64(0), 0.0, 1),
+            (T::Int64, V::Int64(1), 1.0, 1),
+            (T::Float64, V::Float64(-0.0), 0.0, 1),
+            (T::Float64, V::Float64(f64::NAN), f64::NAN, 1),
+            (T::Float64, V::Float64(f64::NAN), -f64::NAN, 1),
+            (T::Float64, V::Float64(f64::NAN), 1.0, 0),
+        ] {
+            let on = Expr::bin(BinaryOp::Eq, col(0, ty.clone()), col(1, T::Float64));
+            for strategy in [
+                JoinStrategy::NestedLoop,
+                JoinStrategy::Hash {
+                    build_side: proximadb_relational_algebra::JoinSide::Right,
+                },
+            ] {
+                let plan = PhysicalPlan::Join {
+                    left: input(&ty, left.clone()),
+                    right: input(&T::Float64, V::Float64(right)),
+                    on: Some(on.clone()),
+                    kind: JoinKind::Inner,
+                    strategy,
+                };
+                let mut e = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+                e.open().await.unwrap();
+                assert_eq!(
+                    collect(&mut *e).await.unwrap().len(),
+                    expected,
+                    "{strategy:?} {left:?} {right}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn join_schema_null_keys_are_unmatched_on_both_sides() {
+        let input = || {
+            Box::new(PhysicalPlan::Values {
+                rows: vec![vec![Expr::Literal {
+                    value: ProximaValue::Null,
+                    ty: ProximaType::Int64,
+                }]],
+                output_schema: RelationalSchema::new(vec![ColumnInfo::new(
+                    "k",
+                    ProximaType::Int64,
+                    true,
+                )]),
+            })
+        };
+        let key = |ordinal| {
+            Expr::column(ColumnRef {
+                name: "k".into(),
+                ordinal,
+                ty: ProximaType::Int64,
+                nullable: true,
+            })
+        };
+        let f = VecReaderFactory::new();
+        for (kind, expected) in [
+            (JoinKind::Full, 2),
+            (JoinKind::Inner, 0),
+            (JoinKind::Semi, 0),
+            (JoinKind::Anti, 1),
+            (JoinKind::Left, 1),
+            (JoinKind::Right, 1),
+        ] {
+            for strategy in [
+                JoinStrategy::NestedLoop,
+                JoinStrategy::Hash {
+                    build_side: proximadb_relational_algebra::JoinSide::Right,
+                },
+            ] {
+                let plan = PhysicalPlan::Join {
+                    left: input(),
+                    right: input(),
+                    kind,
+                    strategy,
+                    on: Some(Expr::bin(BinaryOp::Eq, key(0), key(1))),
+                };
+                let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+                exec.open().await.unwrap();
+                let rows = collect(&mut *exec).await.unwrap();
+                assert_eq!(rows.len(), expected, "{kind:?} {strategy:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn join_schema_covers_every_emitted_null() {
+        for strategy in [
+            JoinStrategy::NestedLoop,
+            JoinStrategy::Hash {
+                build_side: proximadb_relational_algebra::JoinSide::Right,
+            },
+        ] {
+            for kind in [JoinKind::Left, JoinKind::Right, JoinKind::Full] {
+                let f = VecReaderFactory::new();
+                let plan = users_orders_join(kind, orders_with_unmatched(), strategy, &f);
+                let expected = plan.output_schema();
+                let mut exec = build_executor(plan, &f, &ExecutionContext::default()).unwrap();
+                assert_eq!(exec.schema(), &expected);
+                exec.open().await.unwrap();
+                let rows = collect(&mut *exec).await.unwrap();
+                let mut seen = false;
+                for row in rows {
+                    assert_eq!(row.len(), expected.len());
+                    for (v, c) in row.iter().zip(&expected.columns) {
+                        if matches!(v, ProximaValue::Null) {
+                            assert!(c.nullable, "{kind:?} {strategy:?} column {}", c.name);
+                            seen = true;
+                        }
+                    }
+                }
+                assert!(seen);
+            }
+        }
     }
 
     #[tokio::test]
@@ -3714,6 +4019,17 @@ mod tests {
 
     #[tokio::test]
     async fn scan_pk_lookup_batch_returns_matching_rows() {
+        // A duplicate literal and a distinct expression returning the same
+        // key must each leave the two matching rows unchanged.
+        let same_as_one = Expr::bin(
+            BinaryOp::Plus,
+            Expr::bin(
+                BinaryOp::Div,
+                Expr::literal(ProximaValue::Int64(4)),
+                Expr::literal(ProximaValue::Int64(100)),
+            ),
+            Expr::literal(ProximaValue::Int64(1)),
+        );
         let plan = PhysicalPlan::Scan {
             table: TableId::new("users"),
             output_schema: users_schema(),
@@ -3722,8 +4038,12 @@ mod tests {
             limit: None,
             access: ScanAccess::PkLookupBatch {
                 keys: vec![
+                    vec![Expr::literal(ProximaValue::Int16(1))],
                     vec![Expr::literal(ProximaValue::Int64(1))],
+                    vec![Expr::literal(ProximaValue::UInt32(3))],
                     vec![Expr::literal(ProximaValue::Int64(3))],
+                    vec![same_as_one],
+                    vec![Expr::literal(ProximaValue::Int64(1))],
                     vec![Expr::literal(ProximaValue::Int64(999))], // miss
                 ],
             },

@@ -324,7 +324,7 @@ pub struct TimeSeriesEngine {
     downsampled_data: Arc<RwLock<BTreeMap<(String, String, DownsampleInterval), Vec<OHLCBar>>>>,
 
     /// Filesystem factory for I/O operations
-    filesystem_factory: FilesystemFactory,
+    filesystem_factory: Arc<FilesystemFactory>,
 
     /// Optional WAL writer for durability
     /// When set, all writes are logged to WAL before being applied to in-memory state
@@ -353,8 +353,9 @@ impl TimeSeriesEngine {
 
         // Create filesystem factory
         let fs_config = FilesystemConfig::default();
-        let filesystem_factory =
-            futures::executor::block_on(async { FilesystemFactory::create(fs_config).await })?;
+        let filesystem_factory = Arc::new(futures::executor::block_on(async {
+            FilesystemFactory::create(fs_config).await
+        })?);
 
         Ok(Self {
             config,
@@ -1666,20 +1667,7 @@ impl Clone for TimeSeriesEngine {
             compressor: TimeSeriesCompressor::new(self.config.compression),
             asof_join_engine: ASOFJoin::new(),
             downsampled_data: Arc::clone(&self.downsampled_data),
-            filesystem_factory: {
-                // Create a new filesystem factory for the clone
-                let fs_config = FilesystemConfig::default();
-                futures::executor::block_on(async { FilesystemFactory::create(fs_config).await })
-                    .unwrap_or_else(|_| {
-                        // Fallback: create a factory with default config
-                        let fallback_config = FilesystemConfig::default();
-                        #[expect(clippy::expect_used, reason = "default config creation failure is unrecoverable in Clone impl")]
-                        { futures::executor::block_on(async {
-                            FilesystemFactory::create(fallback_config).await
-                        })
-                        .expect("Failed to create fallback FilesystemFactory") }
-                    })
-            },
+            filesystem_factory: Arc::clone(&self.filesystem_factory),
             wal_writer: None, // WAL writer is not cloned; clones are for scan iterators only
         }
     }

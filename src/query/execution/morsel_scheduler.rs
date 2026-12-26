@@ -19,8 +19,9 @@
 //! the scheduler is additive and never a correctness dependency.
 
 use async_trait::async_trait;
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, StreamExt, stream};
 use proximadb_execution_contracts::{BatchStream, ExecutionError, MorselScheduler, Pipeline};
+use tokio::task::JoinSet;
 
 /// Default worker count: `available_parallelism() - 2` (headroom, matching the
 /// repo's build-jobs discipline), floored at 1.
@@ -70,37 +71,42 @@ impl MorselScheduler for TokioMorselScheduler {
             return pipeline.execute(input).await;
         };
 
-        // Fan-in: each lane decodes its row-groups on its own Tokio task and streams
-        // batches into a bounded channel (backpressure). The channel receiver is the
-        // merged, parallel-decoded stream.
-        let (tx, rx) = futures::channel::mpsc::channel::<
-            Result<arrow_array::RecordBatch, ExecutionError>,
-        >(self.workers.saturating_mul(2).max(2));
+        // Keep data bounded and report open/pull failures through the task result.
+        let (tx, rx) = futures::channel::mpsc::channel(self.workers.saturating_mul(2).max(2));
+        let mut workers = JoinSet::<Result<(), ExecutionError>>::new();
         for lane in lanes {
             let mut tx = tx.clone();
-            tokio::spawn(async move {
-                let empty: BatchStream = Box::pin(futures::stream::empty());
-                match lane.execute(empty).await {
-                    Ok(mut s) => {
-                        while let Some(b) = s.next().await {
-                            // Receiver dropped (downstream stopped) → stop this lane.
-                            if tx.send(b).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
+            workers.spawn(async move {
+                let mut source = lane.execute(stream::empty().boxed()).await?;
+                while let Some(batch) = source.next().await {
+                    if tx.send(batch?).await.is_err() {
+                        break;
                     }
                 }
+                Ok(())
             });
         }
-        drop(tx); // close the channel once every lane's sender is dropped
+        drop(tx);
 
-        // Run the downstream operators serially on the merged stream. Their
-        // `execute` returns a `'static` stream (operators clone their state), so
-        // chaining over the borrowed `&pipeline` is sound.
-        let mut stream: BatchStream = Box::pin(rx);
+        // Dropping this stream or returning an error drops the JoinSet and requests
+        // cancellation even for lanes stalled before their next send.
+        // EOF requires both a drained channel and successful joins for all lanes.
+        let mut stream: BatchStream =
+            stream::try_unfold((rx, workers), |(mut rx, mut workers)| async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(result) = workers.join_next() => {
+                            result.map_err(|_| ExecutionError::Execution(
+                                "morsel worker terminated unexpectedly".into()
+                            ))??;
+                        }
+                        Some(batch) = rx.next() => return Ok(Some((batch, (rx, workers)))),
+                        else => return Ok(None),
+                    }
+                }
+            })
+            .boxed();
         for op in &pipeline.operators[1..] {
             stream = op.execute(stream).await?;
         }
@@ -116,6 +122,7 @@ mod tests {
     use async_trait::async_trait;
     use proximadb_execution_contracts::ExecutionOperator;
     use std::sync::Arc;
+    use tokio::sync::Notify;
 
     /// A test source that emits `parts` disjoint single-value batches and splits
     /// round-robin across lanes — lets us assert union-of-lanes == serial output.
@@ -211,5 +218,151 @@ mod tests {
         let sched = TokioMorselScheduler::with_workers(1);
         let got = drain(sched.schedule(&pipeline, empty).await.unwrap()).await;
         assert_eq!(got, (0..10).collect::<Vec<_>>());
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Outcome {
+        Park,
+        OpenError,
+        PullError,
+        Panic,
+        PanicAfterBatch,
+        Empty,
+    }
+
+    /// Hold a sibling open for cancellation checks, or finish it before checking EOF.
+    #[derive(Clone, Debug)]
+    struct ControlledSource {
+        outcome: Outcome,
+        sibling: Outcome,
+        ready: Arc<Notify>,
+        stopped: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl ExecutionOperator for ControlledSource {
+        fn output_schema(&self) -> arrow_schema::SchemaRef {
+            Arc::new(Schema::empty())
+        }
+
+        fn split_parallel(&self, _: usize) -> Option<Vec<Box<dyn ExecutionOperator>>> {
+            Some(vec![
+                Box::new(self.clone()),
+                Box::new(Self {
+                    outcome: self.sibling,
+                    ..self.clone()
+                }),
+            ])
+        }
+
+        async fn execute(&self, _: BatchStream) -> Result<BatchStream, ExecutionError> {
+            if matches!(
+                self.outcome,
+                Outcome::OpenError | Outcome::PullError | Outcome::Panic
+            ) {
+                self.ready.notified().await;
+            }
+            match self.outcome {
+                Outcome::Empty => Ok(stream::empty().boxed()),
+                Outcome::PanicAfterBatch => {
+                    let release = self.ready.clone();
+                    let batch = RecordBatch::new_empty(self.output_schema());
+                    Ok(stream::iter([Ok(batch)])
+                        .chain(stream::once(async move {
+                            release.notified().await;
+                            panic!("private panic payload")
+                        }))
+                        .boxed())
+                }
+                Outcome::Park => {
+                    struct Signal(Arc<Notify>);
+                    impl Drop for Signal {
+                        fn drop(&mut self) {
+                            self.0.notify_one();
+                        }
+                    }
+                    let signal = Signal(self.stopped.clone());
+                    let started = self.ready.clone();
+                    Ok(stream::once(async move {
+                        let _guard = signal;
+                        started.notify_one();
+                        futures::future::pending().await
+                    })
+                    .boxed())
+                }
+                Outcome::OpenError => Err(ExecutionError::Schema("open".into())),
+                Outcome::PullError => {
+                    Ok(stream::iter([Err(ExecutionError::Schema("pull".into()))]).boxed())
+                }
+                Outcome::Panic => Ok(stream::once(async { panic!("injected lane panic") }).boxed()),
+            }
+        }
+    }
+
+    async fn controlled(outcome: Outcome, sibling: Outcome) -> (BatchStream, ControlledSource) {
+        let source = ControlledSource {
+            outcome,
+            sibling,
+            ready: Arc::default(),
+            stopped: Arc::default(),
+        };
+        let pipeline = Pipeline::new(vec![Box::new(source.clone())]);
+        let out = TokioMorselScheduler::with_workers(2)
+            .schedule(&pipeline, stream::empty().boxed())
+            .await
+            .unwrap();
+        (out, source)
+    }
+
+    async fn within<T>(event: impl Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(3), event)
+            .await
+            .expect("scheduler stalled")
+    }
+
+    #[tokio::test]
+    async fn dropping_receiver_cancels_a_stalled_pull() {
+        let (out, source) = controlled(Outcome::Park, Outcome::Empty).await;
+        within(source.ready.notified()).await;
+        drop(out);
+        within(source.stopped.notified()).await;
+    }
+
+    #[tokio::test]
+    async fn panic_after_consumed_batch_must_not_look_like_eof() {
+        let (mut out, source) = controlled(Outcome::PanicAfterBatch, Outcome::Empty).await;
+        within(out.next()).await.unwrap().unwrap();
+        source.ready.notify_one();
+        let err = within(out.next())
+            .await
+            .expect("unexpected EOF")
+            .unwrap_err();
+        assert!(
+            matches!(err, ExecutionError::Execution(msg) if !msg.contains("private panic payload"))
+        );
+        assert!(within(out.next()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn lane_failure_is_terminal_and_cancels_stalled_sibling() {
+        for outcome in [Outcome::OpenError, Outcome::PullError, Outcome::Panic] {
+            let (mut out, source) = controlled(outcome, Outcome::Park).await;
+            let err = within(out.next())
+                .await
+                .expect("unexpected EOF")
+                .unwrap_err();
+            match outcome {
+                Outcome::OpenError => {
+                    assert!(matches!(err, ExecutionError::Schema(s) if s == "open"))
+                }
+                Outcome::PullError => {
+                    assert!(matches!(err, ExecutionError::Schema(s) if s == "pull"))
+                }
+                Outcome::Panic => assert!(matches!(err, ExecutionError::Execution(_))),
+                _ => unreachable!(),
+            }
+            within(source.stopped.notified()).await;
+            assert!(within(out.next()).await.is_none());
+        }
     }
 }

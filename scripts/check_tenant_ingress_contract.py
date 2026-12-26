@@ -13,8 +13,9 @@ def read(relative: str) -> str:
     return (REPO / relative).read_text(encoding="utf-8")
 
 
-def function_body(source: str, function_name: str) -> str:
-    marker = f"async fn {function_name}("
+def function_body(source: str, function_name: str, *, asynchronous: bool = True) -> str:
+    prefix = "async fn" if asynchronous else "fn"
+    marker = f"{prefix} {function_name}("
     start = source.find(marker)
     if start < 0:
         raise ValueError(f"missing function {function_name}")
@@ -80,8 +81,24 @@ def main() -> int:
     multi_server = read("src/network/multi_server.rs")
     if multi_server.count("GrpcTenantModeLayer::new(") < 3:
         errors.append("not every gRPC server composition installs GrpcTenantModeLayer")
-    if multi_server.count("with_tenant_deployment_mode(") < 5:
-        errors.append("not every Flight/pgwire composition receives tenant deployment mode")
+    # Check each entry point separately. A good unified listener cannot
+    # compensate for missing tenant resolution on a dedicated listener.
+    try:
+        shared = function_body(multi_server, "spawn_flight", asynchronous=False)
+        if ".with_tenant_deployment_mode(tenant_deployment_mode)" not in shared:
+            errors.append("shared Flight listener drops tenant deployment mode")
+        for name in ("start", "start_with_cluster"):
+            if "self.spawn_flight(" not in function_body(multi_server, name):
+                errors.append(f"{name} skips the shared Flight listener")
+        for name in ("start", "start_unified"):
+            body = function_body(multi_server, name)
+            if "server.with_tenant_deployment_mode(tenant_deployment_mode)" not in body:
+                errors.append(f"{name} drops pgwire tenant deployment mode")
+        unified = function_body(multi_server, "start_unified")
+        if ".with_tenant_deployment_mode(self.tenant_deployment_mode.clone())" not in unified:
+            errors.append("unified Flight listener drops tenant deployment mode")
+    except ValueError as error:
+        errors.append(f"src/network/multi_server.rs: {error}")
 
     pgwire = read("src/network/postgres/protocol.rs")
     try:

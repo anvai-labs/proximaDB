@@ -227,7 +227,7 @@ curl http://localhost:5678/health
 >
 > Serving it from the host needs pgwire SCRAM (`TD-PGWIRE-AUTH-1`) *before* `[api]
 > pg_port` — setting `pg_port` alone makes the server fail closed at boot. Making the published
-> image reachable over pgwire is roadmap v0.5 (`TD-PGWIRE-CONTAINER-1`). Details:
+> image reachable over pgwire is roadmap gate G1 (`TD-PGWIRE-CONTAINER-1`). Details:
 > `deploy/README.md`.
 
 ### Docker Compose
@@ -329,7 +329,7 @@ port = 5678
 unified_mode = true  # Single port for REST, gRPC and Arrow Flight
 ```
 
-Pass `"engine": "sst"` when you create a collection: a vector collection created without `engine` (and without an index or quantization) is auto-routed to HELIX, which is Beta. See the
+A vector collection created without `engine` uses SST, the Supported engine (the default since v0.5.0, TD-ENGSEL-1); passing `"engine": "sst"` states it explicitly. See the
 [storage engine guide](../05-concepts/storage-engines.adoc) before choosing another engine.
 
 ---
@@ -367,6 +367,11 @@ SDK and SQL variants), kept in one place so the steps cannot drift apart between
 ---
 
 ## Upgrade
+
+Read the release notes of the version you install first. ProximaDB is
+pre-release software: a release can ask for an empty data directory, and
+[v0.8.0](../release-notes/v0.8.0.md) does. The steps below keep the data
+directory.
 
 ### Platform Packages
 

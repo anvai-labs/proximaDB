@@ -241,7 +241,7 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 
 | link:ADR-046-lsn-coherent-merge-read.adoc[ADR-046]
 | LSN-Coherent Single-Copy Analytics Read (LTAP without CDC)
-| Proposed
+| Accepted (2026-12-23); not implemented (TD-LTAP-2)
 | Analytical read obtains the WAL LSN, reads the materialized Parquet/VIPER arm as-of-LSN, then merges the un-materialized WAL-tail delta (MVCC-visible) — a consistent fresh read from ONE governed copy with zero tx impact. The ProximaDB-native LTAP: unify at the storage layer (one WAL authority + one durable core) with specialized compute (ADR-039). Research found Lakebase's *shipping* analytics freshness (CDF) is actually CDC (a second ~15s-synced copy), so a true single-copy LSN-merge is genuinely better. Reuses ADR-020/033/039 + the existing `search_unflushed` merge. Small-table skip. Tracked: TD-LTAP-2
 
 | link:ADR-047-collection-as-table-canonical-schema-multivector.adoc[ADR-047]
@@ -266,8 +266,8 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 
 | link:ADR-051-strong-freshness-default-cheap-under-concurrency.adoc[ADR-051]
 | Strong freshness stays the read default; make it cheap under concurrency
-| Proposed
-| Answers "should typed `/search` stop defaulting to Strong?" — **no.** D1: Strong stays the default (a deliberate, test-asserted read-after-write contract, `default()==Strong`, added because an INSERT→SEARCH visibility gap was a prod bug; matches turbopuffer); weakening globally is rejected — per-collection opt-out is TD-074. D2 (**implemented**): make Strong *cheap* by LSN-pinning cache eligibility — Strong reads (formerly 100% cache-bypassed) may serve a cached entry iff `computed_at_lsn == current_lsn`; any write advances the LSN (miss→recompute) AND evicts the collection, so read-after-write is preserved (belt-and-suspenders). Fixes repeated-query Strong concurrency. D3 (designed → TD-STRONG-1): per-`(collection,lsn)` shared WAL-tail scan for the distinct-query case (the #634 benchmark). **Disclaims** the SST directory-side scan cost (TD-096, the other #634 term). Tracked: TD-STRONG-1
+| D1–D2 Accepted (2026-12-23); D3 withdrawn (#655)
+| Answers "should typed `/search` stop defaulting to Strong?" — **no.** D1: Strong stays the default (a deliberate, test-asserted read-after-write contract, `default()==Strong`, added because an INSERT→SEARCH visibility gap was a prod bug; matches turbopuffer); weakening globally is rejected — per-collection opt-out is TD-074. D2 (**implemented**): make Strong *cheap* by LSN-pinning cache eligibility — Strong reads (formerly 100% cache-bypassed) may serve a cached entry iff `computed_at_lsn == current_lsn`; any write advances the LSN (miss→recompute) AND evicts the collection, so read-after-write is preserved (belt-and-suspenders). Fixes repeated-query Strong concurrency. D3 (withdrawn, dropped in #655): per-`(collection,lsn)` shared WAL-tail scan for the distinct-query case (the #634 benchmark). **Disclaims** the SST directory-side scan cost (TD-096, the other #634 term). Tracked: TD-STRONG-1 (Done)
 | link:ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052]
 | Analytics execution competitiveness — vectorized-over-Arrow reuse, PAX-native scan as the co-designed wedge, scan-avoidance as the dominant cost term
 | Accepted
@@ -352,8 +352,8 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 | Refines mandate #15 without repealing it: the first-party spec stays the contract, while the target shipped surface is a hand facade over narrow generated types and the blocking gate becomes behavioral. The two known Python facade defects are fixed; the live round-trip gate and oracle/gate migration remain open, so the doctrine is not yet accepted.
 | link:ADR-069-wal-local-disk-tiered-flush.adoc[ADR-069]
 | WAL on a local reattachable disk; object store as the coalesced durable tier — bound write-op cost without losing durability on Spot
-| Proposed; S1–S4 core shipped/live-verified (#1117/#1118/#1132)
-| Tiers the per-write WAL onto a reattachable local filesystem while object storage remains the coalesced durable tier. Time/size/capacity policy, live auto-flush, reclamation, trigger metrics, two latent live-path fixes, and default-OFF critical-watermark writer rejection shipped. Acceptance remains open on primary REST batch 429 propagation, fsync/SIGKILL proof, residual canaries, the `file://` guardrail, and sustained soak.
+| Accepted (2026-12-23); status of the work in TD-WAL-1
+| Tiers the per-write WAL onto a reattachable local filesystem while object storage remains the coalesced durable tier. Time/size/capacity policy, live auto-flush, reclamation, trigger metrics, two latent live-path fixes, and default-OFF critical-watermark writer rejection shipped. Open work: see TD-WAL-1 (the multi-hour soak and the DELETE/tombstone admission exemption).
 | link:ADR-070-axis-not-needed-for-codesign-collections.adoc[ADR-070]
 | AXIS is not the default for co-design collections — the PAX scan + memtable cover everything
 | Accepted (2026-07-23)
@@ -477,6 +477,31 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 | One provider-request meter at the HTTP boundary — every billed object-store request is one ledger entry, owned by a tenant or by the operator line
 | Accepted (2026-12-10)
 | TD-METERDIR-1 steps 5-10: the meter is an `object_store` `HttpConnector` installed by one store factory (a guard forbids building cloud clients elsewhere, which closes the `store()`/`store_for_url`/NOVA bypasses structurally); one ledger entry per physical HTTP request (pages, coalesced ranges, multipart parts, retries) recorded into the existing `IoTrace`, owner read from the task-local trace, background work opens owner scopes, unscoped calls go to a visible `_operator` line and fail only under a test-only strict mode; engine write estimates and the duplicate read recorders retire behind it in a six-PR plan. Credential requests go to `_operator/auth`; late entries go to the process sink. Owner decisions recorded 2026-12-10 (the reader pays for a granted cross-tenant read, defaulted and reversible).
+
+| link:ADR-101-native-plan-evidence.adoc[ADR-101]
+| Authorized inspection, execution evidence and adaptive native SQL decisions
+| Proposed (2026-12-14)
+| Specializes ADR-056, ADR-064, ADR-097 and ADR-100 for published SQL. TD-NPLAN-1 gates local scheduling and advisory learning on measured, authorized execution.
+
+| link:ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102]
+| Adopt Anvai Lake I/O as the governed scan and partition-transform layer
+| Proposed (2026-12-17)
+| Adopts pgdatalake 06h: Anvai is a native reader, not an engine; an optional Frame for partition transforms; Arrow major follows the DataFusion pin; host-minted ScanUnits; distribution deferred; proposes an Arrow payload for the existing `execute_sql_stream` seam (ADR-039, ADR-054). TD-LAKEIO-1..5.
+
+| link:ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103]
+| Distribution substrate: worker pools on proven infrastructure and object-store stage exchange
+| Proposed (2026-12-17)
+| On acceptance, resolves ADR-102 D5 for DataFusion-planned and Frame fragments: scale up, then narrow fan-out on host-minted ScanUnits with host-certified coverage, then governed stage exchange through object storage with a commit marker per producer attempt; executors from a warm worker pool on Kubernetes (EKS, AKS, GKE), coordinated commercially; Ballista deferred behind a measured trigger. Proposes amending RFC-0003, ADR-052, ADR-054 §2.3 and §7.3–7.4, and the Ballista blueprint's Decision, P2 and P3; native operators stay under ADR-054 §7.2. TD-DIST-1 gates acceptance on evidence.
+
+| link:ADR-104-quantization-ladder-and-evidence-gates.adoc[ADR-104]
+| Quantization ladder and evidence gates for the canonical vector path
+| Accepted (owner decision 2026-12-18)
+| Restates the training-free ladder the SST engine already runs (RaBitQ sign plane at flush, survivor pool, SQ8 rerank, filter-first, no in-memory index by default) and gates every change to it on one measured matrix. D2: the RaBitQ rotation becomes a structured Walsh–Hadamard transform whose kind is carried by the persisted seed, failing closed on old segments. D3: Region A header v2 carries plane and stride fields. D4: the shortlist is a policy (per-request, per-collection, then the legacy formula) and `index_policy.nprobe` becomes live. D5: an optional refinement plane is the multi-bit tier-1; amends ADR-062's "no new lossy encoding ships" to "opt-in and gated by the matrix" and converges TurboQuant onto it (ADR-021). D6: optional prefix scan. D7: three rerank-precision modes, reconciling TD-PAXPREC-1. D8: product quantization completes as a trained codec and the INT8 distance is fixed. D9: a transposed lossless tier is a spike only. D10: similarity in SQL keeps the exact scan as its floor. D11: reuse before new code. TD-QTIER-1 is the evidence track.
+
+| link:ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105]
+| Product-shape reconcile: one identity, a SQL-read corridor, and the gates that keep scope behind it
+| Accepted (2026-12-23), D1–D9 as annotated
+| The ADR-096 D5.6 conflict audit, run against develop `cc34d2bd6`: the direction documents agree with each other and all documentation gates pass, but the product promises three category identities, keeps its stated difference (SQL) outside the supported corridor, and carries more surface than one team can gate. Decides: one identity with the M1 query on a context table as the proof; a read-only SQL slice as the next corridor surface; a corridor build profile, a freeze list and a work-in-progress ratchet; the canonical record WAL as the single authority; one read token with coverage-stamped projections; declared durability classes; access predicates inside candidate generation; one executor rule; named roadmap gates. Tracked by TD-SHAPE-1 and the existing TDs its §5 names.
 
 | link:ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083]
 | Consolidated catalog identity model — the composite is the SOLE canonical identity; retire the global u64

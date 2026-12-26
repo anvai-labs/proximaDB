@@ -1,0 +1,116 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-PGWIRE-COPY-2: COPY into a relational table answers COPY 0 or COPY n over pgwire and stores nothing
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved (2026-12-23).** `COPY t FROM STDIN` in text and CSV writes a SQL table through the INSERT statement, so it has INSERT's types, constraints, defaults and SQLSTATEs and stores all of its rows or none. Everything else is refused. Seen failing first on develop `a531f789e`: `COPY 0` for three valid rows. The sections below are the filing as written; its line numbers are of `2704b53ef`.
+| Priority | **HIGH.** A client is told a write succeeded. The text format answers the tag `COPY 0` and stores 0 rows; the CSV format answers `COPY 2` and stores 0 rows. A success tag with a count, for a write that did not happen, is worse than an error: nothing in the client's view says to retry.
+| Component | `src/network/postgres/protocol.rs` (`execute_copy` :7795, the completion tag :7857; `receive_copy_data` :7902; `copy_insert` :7985; `process_csv_copy_data` :8072; `process_text_copy_data` :8135; `detect_insert_store_type` :7678); `src/services/operations/vectors/legacy.rs` (`insert_records_only_with_tenant_context` :2726)
+| Relates to | link:TD-PGWIRE-COPY-1-copy-and-write-gate-tenant-parity.adoc[TD-PGWIRE-COPY-1] (the tenant-parity fix of COPY; its section "Pre-existing COPY gaps" deferred relational COPY to a follow-up TD, which is this one), link:TD-CONN-1-surface-parity-gaps.adoc[TD-CONN-1] (COPY partial), link:TD-PGWIRE-PARITY-2-constant-select-differences-from-postgresql.adoc[TD-PGWIRE-PARITY-2] (the parity reference, PostgreSQL 19.0), PR #2738 (its follow-up list records this observation and says it needs its own TD), ADR-018
+| Found | 2026-12-19, from the two reviews of PR #2738, its issue comments 7844276891 (2026-12-18) and 7862677681 (2026-12-19), each having measured it live against the PostgreSQL 19.0 oracle.
+|===
+
+== What was observed
+
+Two reviewers, independently, on servers built from develop `e3c95eeb2` and
+later and from PR #2738's heads, against PostgreSQL 19.0:
+
+[cols="3,2,3", options="header"]
+|===
+| Statement, 2 data rows | PostgreSQL 19.0 | This server
+| `COPY t FROM STDIN` (text, the default) | stores 2 rows, `COPY 2` | `COPY 0`, and 0 rows stored. Not even a row whose values are all within their columns' ranges is stored.
+| `COPY t FROM STDIN WITH (FORMAT CSV)` | stores 2 rows, `COPY 2` | `COPY 2`, and 0 rows stored.
+|===
+
+The target is a relational table, the kind PR #2738's probes create with
+`CREATE TABLE` over pgwire. Neither run was repeated for this filing, and the
+row shapes the reviewers sent are not recorded here beyond what their reports
+state: `COPY 0` with "not even an in-range row" stored for the text rows, and
+`COPY 2` with 0 rows stored for the CSV rows.
+
+== Why it matters
+
+`COPY n` is the CommandComplete tag a client reads as "n rows written". In the
+text case the client sees `COPY 0` for a payload it sent and the connection
+reports no error; in the CSV case it sees `COPY 2` and a later `SELECT`
+answers 0 rows. A bulk loader that trusts the tag loses the load silently.
+The same false success is what TD-PGWIRE-COPY-1 removed for the
+vector-collection path ("Honest completion: a rejected batch is an ERROR,
+never `COPY n` for rows that were not written", the comment on `copy_insert`);
+the relational table has no such guard because it has no row path at all.
+
+== The code path: a reading of the code, not a measurement
+
+* `execute_copy` (`protocol.rs:7795`) parses the table name and format, passes
+  the primary-pod gate on the write tenant (TD-PGWIRE-COPY-1), sends
+  CopyInResponse, calls `receive_copy_data` (`:7902`) and then sends
+  `COPY {row_count}` (`:7857`).
+* `receive_copy_data` collects the CopyData frames until CopyDone and hands
+  the bytes to one processor per format.
+* Every processor builds vector records only. The text processor (`:8135`)
+  splits each line on the first tab and parses the second field with
+  `extract_vector_from_query` (`:5560`); the CSV processor (`:8072`) splits on
+  the first comma and parses with `parse_csv_vector` (`:8125`). A record is
+  one `EmbeddingCell::new_fp32("default", "vector", …)` for the parsed vector.
+  No processor builds a relational row, and the `store_type` that
+  `detect_insert_store_type` (`:7678`) computes is not read by any of them.
+* Text: a line whose second field is not a vector yields no record, so the
+  processor returns `Ok(0)` and the client sees `COPY 0`.
+* CSV: `copy_insert` (`:7985`) calls
+  `insert_records_only_with_tenant_context` (`legacy.rs:2726`) and returns
+  `records.len()`, the number of records it built, when that call reports
+  `success`. The tag therefore counts what was handed to the insert-only
+  vector path, not what the table stored. How the table's rows are left
+  unwritten from there was not traced for this filing.
+
+== Not fixed by
+
+PR #2738 puts range and rounding checks on the INSERT and UPDATE write path.
+Its body records that COPY into a relational table writes nothing on develop
+and on both of its heads, and defers it to its own TD. The "in-range row"
+phrase above is the report's own: it records `COPY 0` and "not even an
+in-range row" stored. The rows the reviewers sent are not detailed in it
+beyond that.
+
+== Acceptance
+
+. `COPY t FROM STDIN`, in text and in CSV, into a table created over pgwire
+  stores the rows and answers `COPY n` with n equal to the rows stored. A row
+  PostgreSQL refuses, such as an out-of-range integer, is refused with
+  PostgreSQL's SQLSTATE and stores nothing, as PR #2738 does for INSERT.
+. A COPY the server cannot serve answers an ERROR, never a success tag.
+. An end-to-end test in a CI lane pins both, run red first on develop
+  `2704b53ef`.
+. TD-PGWIRE-COPY-1's "Pre-existing COPY gaps" item 2 points here.
+
+== What was done (2026-12-23)
+
+* `src/network/postgres/protocol/copy.rs` holds the statement (parsed by the SQL parser, not by
+  substring search), the text and CSV readers, and the write. Options read: `FORMAT`, `DELIMITER`,
+  `NULL`, `HEADER`, `QUOTE`, `ESCAPE`, `ENCODING 'UTF8'`, a column list, and the older spelling
+  without parentheses.
+* Refused before the client sends its rows: `COPY TO`, a server file or program, and binary or
+  Arrow into a SQL table (0A000); an unknown or repeated column (42703, 42701); an option not in
+  that list (0A000, or 42601 when the parser does not know it, as with `ON_ERROR`).
+* COPY also works over the extended protocol, which drivers use: the Sync a driver sends before it
+  has seen the server's answer is passed over.
+* One COPY takes at most 1,000,000 rows and 256 MiB (54000). It is held in memory and written as
+  one batch, so a larger load is several COPYs. A single message over the size limit ends the
+  connection: it is not read, and before this change its bytes were then taken for the next messages, so a
+  payload could run as a statement.
+* Collections created over REST or an SDK keep the insert-only vector path in all four formats. A
+  row that cannot be read there is now an error; it used to be left out, and an Arrow batch that
+  failed to decode or a binary payload that was cut short was dropped.
+* Pinned by `pgwire_copy_into_a_sql_table_stores_the_rows_it_reports` and
+  `pgwire_copy_from_stdin_ingests_vector_rows`, and by unit tests of the readers.
+
+Left open: the size limit is on the payload, and the rows can need many times that in memory. Two
+cases stand out, both into a collection: a compressed Arrow payload is decoded before its rows are
+counted, and a row of text or CSV keeps every field until its vector is built (25 times the payload
+in a review measurement with empty fields).
+
+Also open, all shared with INSERT: a NULL in a NOT NULL column and a malformed DATE, TIMESTAMP,
+JSON, NUMERIC or VECTOR value answer XX000 and not PostgreSQL's code, and BYTEA and TIME columns do
+not take PostgreSQL's text form, so COPY cannot load them. Each of these stores nothing.

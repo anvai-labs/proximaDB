@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: Apache-2.0
+= One deployment for transactions, analytics and custom computation
+:date: 2026-12-14
+:status: Research and proposed experiments, revision 0.1
+:toc:
+:toclevels: 2
+
+== Recommendation
+
+Offer a single governed database to the application. Internally, protect
+short transactions, allow an analytical query to name the freshness it
+needs, and give expensive transformations a bounded worker pool. Preserve
+one authoritative commit history. Derive several physical representations
+where they improve access. Make the cheapest useful deployment fit on
+one machine. A replaceable read worker must be able to start with an
+empty disk.
+
+The most credible starting customer is a team with an operational service,
+a repeatedly refreshed dashboard and occasional expensive computations
+over the same changing data. Measure how much synchronization, idle
+capacity, I/O and application code can be avoided while preserving answers,
+freshness and transaction latency. A price or performance advantage remains
+a hypothesis. This proposal complements the
+link:ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc[physical design] and respects
+link:adr/ADR-096-product-direction-sql-first-context-engine.adoc[ADR-096].
+It does not change the link:../SUPPORTED_SURFACE.adoc[supported surface],
+pricing or release scope.
+
+=== Evidence standard
+
+The observations below distinguish vendor-documented behavior from research
+results. Neither supplies a matched head-to-head test of ProximaDB. Service
+capabilities can depend on cloud, region, edition and preview access.
+The right comparison includes synchronization, maintenance, warm-up and
+idle consumption in addition to foreground execution.
+
+* In the https://www.vldb.org/pvldb/vol17/p3694-saxena.pdf[Redshift fleet study],
+the authors report that at the median cluster roughly four out of five
+queries were exact repetitions. Workload distributions have long tails.
+Repeated SQL can still see new inputs and policies. Start with plan and
+immutable-input reuse before considering result reuse.
+* A https://www.usenix.org/conference/nsdi20/presentation/vuppalapati[Snowflake workload study]
+covers 70 million queries over 14 days. It describes disaggregated storage
+with elastic execution and intermediate state. Use workloads with varying
+arrival rates, state sizes and cache affinity.
+* The https://arxiv.org/abs/2404.15670[HTAP survey] classifies row and
+column organizations, synchronization and scheduling alternatives.
+https://dbgroup.cs.tsinghua.edu.cn/ligl/papers/HyBench.pdf[HyBench]
+makes mixed transactional and analytical behavior a benchmark subject.
+Separate throughput scores obscure freshness loss and interference.
+
+[[market]]
+== Where customers pay for complexity
+
+[cols="2,3,3",options="header"]
+|===
+| System and evidence | Mechanism and trade-off | Test for ProximaDB
+| Databricks
+https://docs.databricks.com/aws/en/oltp/projects/ltap-overview[LTAP] and
+https://docs.databricks.com/aws/en/oltp/projects/query-lakehouse-rt[Lakehouse//RT on Lakebase]
+| The AWS docs distinguish a storage-level architecture from its features.
+Lakehouse//RT on Lakebase is documented as Beta with separate analytical
+compute reading consistent live data. Lakebase Change Data Feed serves
+downstream change history. A federated query can use Postgres compute.
+| Separate analytical scans from the writer. Show the actual source,
+read version and compute path. Test committed changes across publication,
+including multi-table updates.
+| Google https://docs.cloud.google.com/spanner/docs/columnar-engine[Spanner columnar engine]
+and https://docs.cloud.google.com/spanner/docs/databoost/databoost-overview[Data Boost]
+| Compaction builds a columnar representation. A read merges recent
+updates. Independent compute is available for eligible workloads.
+Columnar scans help most when scanning dominates.
+| Measure the crossover between indexed rows, a merged columnar read
+and waiting for the next publication. Vary update rate independently
+of table size.
+| https://docs.pingcap.com/tidb/stable/tiflash-overview/[TiDB and TiFlash]
+| Columnar replicas follow changes asynchronously. Read consistency uses
+Raft progress and MVCC validation. Waiting for progress and maintaining
+a replica consume resources.
+| Prove the visible commit point. Include follower lag, write overhead
+and the cost of waiting for or reconstructing a requested version.
+| https://docs.snowflake.com/en/user-guide/tables-hybrid[Snowflake hybrid tables]
+and https://docs.snowflake.com/en/user-guide/tables-hybrid-limitations[limits]
+| A primary row store serves indexed transactional operations. Data is
+also copied asynchronously to object storage. Workload quotas and feature
+constraints matter when choosing a table type.
+| Show transactional and bulk access paths for one table. Measure index
+write amplification and query latency under mixed concurrency.
+| https://docs.oracle.com/en/database/oracle/oracle-database/26/dbiad/db_inmemoryarea.html[Oracle Database In-Memory]
+| One instance can hold row and column representations in separate memory
+areas. Columnar population and repopulation consume time and memory.
+| Test compact single-node operation with bounded columnar residency.
+Measure recovery with and without warm pages.
+| https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/zero-etl.reqs-lims.html[Aurora zero-ETL]
+and https://learn.microsoft.com/en-us/fabric/database/sql/mirroring-limitations[Fabric SQL mirroring]
+| Managed synchronization reduces application glue. Aurora documents
+resynchronization and type constraints. Fabric documents that some source
+permissions and dynamic masks do not propagate to mirrored data.
+| Test schema evolution, access changes and a refresh interrupted halfway.
+Treat identity, row policy, masks and deletion visibility as separate
+proofs even on an otherwise reusable object.
+|===
+
+=== Cost, elasticity and automatic tuning
+
+[cols="2,3,3",options="header"]
+|===
+| Reference | Observed design pressure | Decision to test
+| https://docs.cloud.google.com/bigquery/docs/best-practices-costs[BigQuery cost controls]
+and https://docs.cloud.google.com/bigquery/docs/history-based-optimizations[history-based optimization]
+| A maximum billed-bytes estimate can refuse a query even when pruning
+would make it cheap. BigQuery applies sufficiently confident history-based
+optimizations and can withdraw unhelpful ones.
+| Expose a preflight range and enforce hard, measured limits during work.
+Offer query-family rollback and a plain plan when confidence falls.
+| https://docs.aws.amazon.com/redshift/latest/mgmt/serverless-billing.html[Redshift Serverless]
+and https://docs.aws.amazon.com/redshift/latest/dg/t_Creating_tables.html[automatic table optimization]
+| Activation and minimum billing units affect intermittent jobs. Redshift
+can change distribution and sort keys according to observed workloads.
+| Compare sporadic, steady and burst workloads at equal freshness.
+Include the cost of reorganizing files and of keeping compute ready.
+| https://docs.snowflake.com/en/user-guide/performance-query-warehouse-cache[Snowflake warehouse cache]
+and https://docs.snowflake.com/en/user-guide/search-optimization/cost-estimation[search optimization]
+| Suspension discards a warehouse cache. Maintaining search paths on
+frequently updated and reclustered tables costs work and storage.
+| Test idle-to-burst transitions. Admit indexes and caches only when
+avoided work over their expected lifetime covers the cost of maintaining them.
+| https://docs.databricks.com/aws/en/optimizations/predictive-optimization[Databricks predictive optimization]
+| Automated statistics, file maintenance and cleanup consume billed
+serverless resources. Cleanup also affects retention.
+| Keep an explicit maintenance budget. Bind cleanup to snapshot retention,
+active readers, backfills and recovery obligations.
+| https://clickhouse.com/blog/clickhouse-cloud-stateless-compute[ClickHouse Cloud compute]
+and https://clickhouse.com/blog/building-a-distributed-cache-for-s3[distributed cache]
+| Moving cache state outside individual workers can preserve hot data when
+compute changes. It adds another network hop, service and capacity budget.
+| Start with disposable local disk. Compare a shared cache only when
+measured loss of locality across workers pays for it.
+| https://motherduck.com/blog/scaling-duckdb-with-ducklings/[MotherDuck]
+and https://trino.io/docs/current/admin/fault-tolerant-execution.html[Trino task retry]
+| Isolated compute can address concurrency. Durable exchange allows task
+retry but also adds intermediate traffic.
+| Benchmark one worker per query, shared local workers and isolated pools
+before remote fan-out. Materialize only when recovery or reuse justifies it.
+|===
+
+A serverless label alone does not predict cost.
+https://arxiv.org/abs/1912.00937[Lambada] and
+https://arxiv.org/abs/2501.08479[Skyrise] explore elastic analytics,
+and https://www.usenix.org/system/files/conference/atc18/atc18-klimovic-serverless.pdf[work on ephemeral storage]
+shows why intermediate state deserves its own experiment. A scale-to-zero
+worker still relies on durable data, an authority service and enough
+available capacity to restart. Measure time to the first useful row
+including those dependencies.
+
+[[freshness]]
+== One deployment with explicit read semantics
+
+....
+                   one SQL endpoint, catalog and policy
+                                  |
+              classify by transaction, freshness and resources
+              /                   |                         \
+     transaction pool       analytical pool           transform pool
+     one fenced writer      read-only workers         isolated compute
+      point indexes         scans and joins           models / simulation
+              |                   ^                         ^
+      durable commit log ------ visible changes ----------- |
+              |                   |                         |
+      publication at B ---> pinned base plus proven tail ---+
+              |
+     Iceberg and Parquet, PAX and rebuildable projections
+....
+
+The diagram is a target for engine-owned data. A published external
+snapshot has its own authority. Do not apply a ProximaDB tail to an
+arbitrary Iceberg table. A PostgreSQL managed cut remains with the host
+that can establish PostgreSQL visibility.
+
+=== Read choices
+
+[cols="2,3,3",options="header"]
+|===
+| Request | Meaning | If the cheap route cannot prove it
+| Transaction snapshot
+| Use the transaction's isolation rules, including reads of its own writes.
+| Keep work with the transaction owner. Do not offload an invisible private
+write set.
+| Latest committed at statement start
+| Capture a committed, complete high-water mark S at the statement's
+snapshot boundary. Return exactly that view under the stated isolation.
+| Serve an equivalent authoritative view, wait for a compatible publication
+or fail within the deadline. A snapshot published after S may be too new.
+| Read at least commit T
+| Choose a coherent committed cut S at or above the supplied dependency
+token. Verify the same database history and lineage.
+| Wait for progress or use the originating authority. Reject a foreign or
+incompatible token.
+| Bounded staleness
+| Use a proven cut within a declared lag bound, reporting its version and
+observation time. Account for idle tables and clock uncertainty.
+| Request a fresher route or fail. File age alone cannot prove staleness.
+| Pinned historical read
+| Name the exact immutable versions and retain current authorization.
+| Return a precise expiry, missing-history or unsupported-feature error.
+Never substitute the latest state.
+|===
+
+=== The critical correctness test
+
+Under one commit authority, pin the schema and choose the latest complete
+publication for each input at or before S. A table with base at B requires
+a complete ordered history of committed changes in (B, S]. Consolidate
+changes by stable row identity and preserve distinct rows with equal values.
+Suppress every superseded base version and emit the correct visible version
+once. Reconcile deletes, aborts, expiry, schema evolution and row policies.
+Apply the query to visible values. Evaluate a change that moves a row into
+a filtered range even if the old base row would be pruned.
+
+....
+ base B=40         order 7 amount=120, position 9 held
+ commit 41         order 7 amount=20 and position 9 closed together
+ query S=41        WHERE amount < 50 sees 7 with 20 and the closed position
+ commit 42         order 7 deleted
+ query S=42        order 7 absent
+....
+
+For S=41, reading a base at 42, omitting the changed row, or joining it
+to the old position are all incorrect. For S=42, a partial overlay can
+resurrect a deletion. If the tail is too large for its budget or contains
+a gap, the router must choose a proven alternative or refuse. For a join
+across independent catalogs, present versioned inputs as independently
+pinned unless a real common snapshot has been established. Comparing LSNs
+from different systems cannot establish it.
+
+Relevant local contracts are
+link:adr/ADR-046-lsn-coherent-merge-read.adoc[ADR-046],
+link:adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095]
+and the link:PUBLICATION_WAL_VISIBILITY_FENCE_2026_10_27.adoc[publication fence].
+The link:../../src/query/execution/olap_delta_merge.rs[merge helper] already
+suppresses changed identities and appends live replacements. The
+link:../../src/query/execution/layer_a/provider.rs[Layer A provider] accounts
+for resident versions and tombstones. A general distributed, multi-table
+snapshot still needs explicit evidence, as do strict TTL semantics and
+the combination of deletion vectors with unpublished changes. Retain
+current refusal paths and direct-grant restrictions until proved.
+
+=== A serverless read tier requires durable truth
+
+. Keep the commit authority and required recovery state on durable storage.
+Acknowledge a transaction only after the declared durability guarantee.
+Fence an obsolete writer. Test restart before, during and after publication.
+. Cache and spill volumes are disposable. A remote worker must bind to an
+approved immutable input, recheck access, and operate correctly after all
+local state vanishes. A lost spill restarts an eligible deterministic
+stage from retained inputs. After client-visible partial output, return
+a failure unless a protocol proves safe continuation.
+. Protect the transaction reserve across CPU, memory, I/O, queue slots and
+metadata requests. Cap statement and tenant use. Reclaim borrowed capacity
+on demand, throttle maintenance first and bound old snapshots. A separate
+thread pool alone cannot isolate a shared SSD or object store.
+. Record measurable interference. Compare transaction p50, p95, p99,
+abort rate, log sync time, freshness and complete throughput at the same
+offered load. Compare one host with separate pools before introducing
+network exchange.
+
+At `55bf06516` the
+link:../../apps/proximadb-server/src/writer_epoch.rs[boot decision]
+still warns about the relational log under `data_dir`. The
+link:../10-quality/td/TD-RELWAL-1-relational-wal-stays-local-under-serverless-mode.adoc[open durability issue]
+blocks a claim that acknowledged SQL writes survive an ephemeral data
+directory. Begin with independently replaceable readers and a durable
+writer. Avoid creating a second transaction log in the analytical path.
+
+[[learning]]
+== How much should the warehouse learn?
+
+Learn the cost of an *already legal* action. Keep SQL truth, access,
+retention, execution limits and routing eligibility deterministic. A
+tenant must be able to inspect a choice, pin the reference plan and
+disable adaptation.
+
+[cols="1,2,3,2",options="header"]
+|===
+| Timescale | Signal | Action to test | Guard
+| Current execution
+| Completed build facts, span density, observed memory, downstream demand
+| Narrow future reads, change a batch kernel, coalesce ranges or spill
+within the current operator
+| Safe switch point and identical observable result
+| Repeated shapes
+| Typed plan family plus parameter regime, warm state, locality and
+resource pressure
+| Rank measured alternatives for a future invocation. Retain the previous
+plan on weak evidence.
+| Holdout, confidence, version and rollback
+| Repeated access
+| Reuse distance, avoided requests per byte, admission and eviction writes
+| Admit metadata, blocks or a validated predicate mask. Avoid polluting
+a small tenant's hot set with an unrelated scan.
+| Lifetime, integrity, current policy and quota
+| Workload cycle
+| Burst timing, hot columns, skew, update rate and query frequency
+| Recommend grouping or clustering, projection, optional index or prewarming
+| Include maintenance, churn, idle cost, retention and freshness
+| Deployment
+| Arrival forecasts, queue time, service objectives and capacity
+| Reserve, resize or activate compute pools
+| Separate operational controls and hard budget. Revert on missed targets.
+|===
+
+=== From observations to a reversible decision
+
+. *Control.* Start with the existing
+link:../../src/query/route_cost_model.rs[route cost model]. Record the
+chosen and declined alternatives, versions, capability checks, predicted
+quantities, actual work, terminal status and objective. Keep unbounded
+identifiers and literal values out of learning keys.
+. *Shadow.* Produce a prediction only. Match trace cohorts by physical
+layout, filters, input versions, state of caches and hardware. Store
+completed observations separately from cancellations, errors and censored
+timeouts. A failed or aborted query cannot become a cheap winner.
+. *Qualification.* Compare candidates on retained, authorized fixtures.
+Use chronological holdouts, new parameter ranges, a new dataset and a
+different host. Compare each with the best fixed legal policy and a
+general baseline. A prediction for an unchosen path has no measured label.
+Report how often the model declines, loss on wrong choices, tails and
+selection overhead.
+. *Canary.* Promote only after correctness, cost and tail criteria are
+declared and passed. Start with reversible read-only decisions. Bind to
+engine, policy capabilities, statistics provenance, storage and kernel
+versions. Withdraw on drift, low confidence, a new layout, budget breaches
+or regressions. No duplicate execution on the customer path for training.
+. *Maintenance.* Price the expected useful lifetime of the improvement.
+Require a positive lower bound on avoided foreground work after charging
+the build, invalidation, extra storage, refresh and recovery. Recommend
+first. Reorganizing data needs a separate safe publication and rollback.
+
+https://arxiv.org/abs/2004.03814[Bao] steers an existing optimizer.
+https://arxiv.org/abs/2306.06798[Kepler] uses execution data and predictive
+uncertainty for parameterized plans. The
+https://arxiv.org/abs/2511.16455[adaptive execution study]
+shows why the engine and workload matter. A
+https://15799.courses.cs.cmu.edu/spring2022/papers/02-selfdriving/p3211-pavlo.pdf[self-driving database design]
+extends the problem to action costs and interference.
+https://arxiv.org/abs/2607.11770[AutoSLO] studies control at multiple
+timescales. These are research inputs. Require the simple, bounded policy
+to lose in held-out tests before paying for a learned model.
+
+=== What to reuse across statements
+
+[cols="2,3,3",options="header"]
+|===
+| Layer | Example | Lifetime and failure test
+| Shape
+| Typed expression structure and vetted kernel alternatives
+| Rebind names, parameters and authority. Invalidate on schema, function,
+semantics or backend change. Never pin an old snapshot implicitly.
+| Metadata and raw blocks
+| Immutable child manifest, footer or a verified PAX range
+| Validate content identity and reauthorize before use. A changed grant,
+moved root, expired retention or replacement under the same path must not
+leak data. An entry can remain useful to an independently authorized caller.
+| Predicate evidence
+| A bitmap of physical positions or ordered runs for a repeated pure predicate
+| Bind file version, row coordinates, type, collation and predicate version.
+Apply current visibility and deletes. A post-policy bitmap is scoped to
+that specific policy and input cut. Compare bitmap bytes and validation
+with the cost of rerunning the filter.
+| Relational state
+| A completed small build, reusable partial aggregate or result
+| Start within one statement. Cross-statement use requires the whole input
+version vector, role, policy, parameters, session settings, function versions
+and deterministic semantics. Volatile and effectful calls are ineligible.
+|===
+
+The https://www.amazon.science/publications/predicate-caching-query-driven-secondary-indexing-for-cloud-data-warehouses[Redshift predicate cache]
+and https://www.vldb.org/cidrdb/papers/2025/p4-duwe.pdf[cloud caching economics]
+motivate testing intermediate reuse before an always-on result cache.
+Physical requests should reconcile with the origin. A coalesced miss is
+one paid operation with multiple consumers. Record the per-consumer
+benefit and the shared cost without billing the same underlying event twice.
+
+[[custom]]
+== Custom logic that stays near the data
+
+[cols="2,3,3",options="header"]
+|===
+| User need | Proposed entry point | Precedent and constraint
+| Decorate rows, validate or score values
+| Typed SQL expression or registered scalar over Arrow arrays
+| https://docs.databricks.com/aws/en/udf/python-batch-udf[Databricks batch UDFs]
+show why crossing a language boundary per row is avoidable. Keep a reviewed
+native kernel for measured hot computations.
+| Transform a partition or return a relation
+| A table function or declared group transform with keys, order, memory
+and output schema
+| https://docs.oracle.com/en/database/oracle/oracle-database/26/addci/using-pipelined-and-parallel-table-functions.html[Oracle pipelined functions]
+and https://docs.snowflake.com/en/developer-guide/udf/python/udf-python-tabular-vectorized[Snowflake vectorized UDTFs]
+distinguish streaming and partition-aware execution.
+| Build a pipeline interactively in Python
+| A lazy DataFrame that constructs the same expressions as SQL, with Arrow
+streaming and an isolated optional Python runner
+| https://spark.apache.org/docs/latest/spark-connect-overview.html[Spark Connect]
+separates client planning from server execution. Evaluate a supported subset
+or connector against real notebooks before describing it as PySpark compatible.
+| Sequence transactions and branches
+| A separately scoped procedural subset with explicit privileges, exception
+rules, transaction boundaries, dependencies and cancellation
+| https://www.postgresql.org/docs/current/plpgsql-transactions.html[PL/pgSQL]
+has transaction rules. Oracle PL/SQL and PGWire compatibility are independent
+obligations. Prioritize the language features demanded by actual routines.
+| Call a model or publish an external change
+| Use a governed worker or workflow with idempotency and an outcome journal
+| https://docs.cloud.google.com/bigquery/docs/remote-functions[BigQuery remote functions]
+can repeat requests. A visible side effect cannot be treated like a pure expression.
+|===
+
+[[simulation]]
+== Design exercise for option valuation and portfolio simulation
+
+Assume a synthetic book. The deliverable is a reproducible calculation
+on a historical cut. Calibrating a market model or advising a trade falls
+outside the test.
+
+....
+ committed trades, positions, curves, model parameters and market data
+                                |
+              capture authorized version set and run manifest
+                                |
+        push date, book, instrument and scenario projections to source
+                                |
+          group by model, maturity grid and computational shape
+                 /                    |                    \
+      analytic controls     simulated path ranges     exercise-date barriers
+                 \                    |                    /
+         merge validated states by model, scenario and portfolio
+                                |
+       publish one governed result and reconciliation receipt per run
+....
+
+. *Freeze inputs.* Pin the book, corporate actions, rates, calendar,
+valuation time, market and volatility data, calibration, correlation
+model, scenario definitions, kernel and numerical policy. Validate units
+and unsupported instruments. A run records all dependencies and grants
+access separately at execution. Retrying a task cannot silently fetch
+new market data.
+. *Choose by model semantics first.* For a simple European control use a
+specified analytical model and verify against the
+https://github.com/lballabio/QuantLib/blob/master/Examples/EquityOption/EquityOption.cpp[QuantLib example].
+For a path-dependent payoff, stream sufficient state such as a running
+average or barrier indicator. An early-exercise method may need a
+backward pass with regression across paths. Give that work an explicit
+barrier. Hardware selection cannot silently change the requested model,
+precision or exercise assumptions.
+. *Give paths stable identities.* Derive the random stream from a
+versioned experiment seed, replicate, market factor, path, time step and
+draw dimension. Specify counter packing, normal transform and bounds.
+Validate disjoint counter domains. Keep task number, attempt, thread order
+and batch size out of the address. Instruments exposed to the same
+scenario must see the same factor draws and the declared covariance.
+Use a counter-based generator such as
+https://random123.com/papers/random123sc11.pdf[Philox] as a candidate.
+A run identifier distinguishes deliveries. It need not perturb a replay's seed.
+. *Bound work.* Schedule rectangular ranges of scenarios and paths.
+Reuse read-only curves. Avoid constructing a SQL cross product for every
+path, instrument and time step. A toy million paths times 252 steps times
+one binary64 factor is 2,016,000,000 bytes before overhead. A chunk of
+4,096 paths holding two binary64 state values per path occupies 65,536
+bytes for that state alone. This arithmetic illustrates the opportunity.
+It excludes random generation, inputs, regression state and temporary arrays.
+. *Reduce carefully.* For independent discounted path values carry a
+count, mean and sum of squared deviations. Merge with a stable pairwise
+algorithm. Keep a fixed leaf order and reduction tree for a reproducible
+mode. Record math implementation, precision, rounding, fused operations
+and accelerator revision. For a portfolio loss distribution sum exposures
+within the same path before computing quantiles. Quantiles of positions
+cannot simply be added. A sketch is eligible only under an explicit
+approximation contract.
+. *Validate uncertainty.* Use independent replicates and a declared
+statistical test. For antithetic sampling, use independent pair averages
+as units. For randomized quasi-Monte Carlo compare independent scrambles
+and preserve https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.qmc.Sobol.html[Sobol balance]
+across the global index set. Do not apply independent-path error bars to
+correlated draws. Report error against the analytic control, time, memory
+and cost at equal accuracy.
+. *Recover exactly once at publication.* A retry is a replacement for
+the same path interval. Verify complete, disjoint coverage, accept one
+winning artifact per interval and reject incompatible state versions.
+A changed model or input creates a new run. Test kill, duplicate completion,
+reordered batches, interrupted publication, expired authority and restart.
+Changing task count must preserve the sample set. Bitwise equality across
+hardware requires a separately qualified numerical profile.
+
+Proposed query shape, with illustrative function names only.
+
+[source,sql]
+----
+WITH book AS (
+    SELECT instrument_id, model_id, expiry, strike, quantity
+    FROM positions
+    WHERE book_id = $1 AND valuation_date = $2
+)
+SELECT scenario_id, path_id, SUM(discounted_pnl) AS portfolio_pnl
+FROM simulate_paths(TABLE book, $3)
+GROUP BY scenario_id, path_id
+----
+
+The third argument refers to a governed run specification. The SQL shape
+states the economic grouping. Fuse the aggregation into the batch worker
+when every contribution for the path is present and the numeric contract
+allows it. Otherwise redistribute by scenario and path, then aggregate.
+Generate no external effects within the worker. Store the run manifest
+and final outputs only through an explicit, separately authorized sink.
+
+[[experiments]]
+== Which opportunities justify investment?
+
+[cols="1,2,3,3",options="header"]
+|===
+| Order | Workload and control | What to measure | Stop or advance
+| 1 | Sporadic BI and scheduled dashboards. Same query and different
+literal, cold host, warm host, suspended and replaced host
+| Separate activation, queueing, bind, proof checks, metadata walks,
+remote waves, useful bytes, first row and completion. Compare identical
+output on every path.
+| Fund metadata reuse first if repeated walks dominate. Avoid a shared
+cache service when local reuse plus a fast cold start wins.
+| 2 | Operational dashboard. Append, update, delete, schema change and
+multi-table commits during scans. Compare publication-only and fresh paths.
+| Correctness at fixed cuts, lag distribution, commit p99, lock waits,
+WAL bytes and replay CPU per changed row
+| Advance merged reads by compatible source class only. An older read
+returned as current blocks promotion.
+| 3 | Repeated filters and prepared statements. Equal selectivity on
+clustered and randomly scattered rows. Change hot keys and update rate.
+| Avoided GETs and bytes, plan-choice regret, mask build and invalidation
+work, peak resident bytes and spill
+| Compare with best fixed policy including decision overhead. Discard
+optimizations that rely on one answer distribution or obsolete statistics.
+| 4 | HTAP under saturation. Mix indexed reads, conflicting writes,
+fresh group-bys, small dashboards and a large analytical spill.
+| At equal offered load, measure transaction and analytical goodput within
+their deadlines, errors, tail latency, snapshot age, maintenance backlog
+and tenant fairness.
+| Select the smallest isolation boundary that meets both objectives.
+Refuse background work that would consume the transaction reserve.
+| 5 | Option book. Scalar reference, native batch, isolated Python,
+later hardware-specific kernels on identical draws and models
+| Paths per second, elapsed time and all-in work at equal error, boundary
+copy bytes, exact coverage, recovery and foreground interference
+| Specialize only if the gain survives end-to-end execution and matched
+quality. Evaluate early-exercise workloads independently.
+| 6 | Context retrieval. Fresh relational eligibility plus PAX vector
+search over changing tenants, permissions, filter density and k
+| Exact top-k, filtered recall, latency to first useful result, requests,
+freshness and bytes per authorized result
+| Retain exactness by default where requested. Report approximate mode
+and excluded or stale candidates separately.
+|===
+
+Use the link:../10-quality/SQL_BENCHMARK_COVERAGE.adoc[full SQL qualification matrix]
+for the correctness baseline. Then add mixed-load patterns from
+https://arxiv.org/abs/2506.12488[Redbench],
+https://github.com/amazon-science/redset[Redset] and HyBench. Redset
+supplies anonymized workload features. Generate corresponding SQL from
+declared fixtures. Synthetic replay is distinct from the original customer's SQL.
+A single pass of each fixed stream supplies no reliable tail distribution.
+
+=== A cost comparison that could disprove the thesis
+
+For each interval collect the following independently.
+
+* Received requests and complete, correct answers delivered within the
+declared freshness and latency bounds. Count aborts and timeouts.
+* Worker activation, busy and idle compute, log and durable state, metadata,
+object requests by method, data transfer, cache, spill and exchange.
+* Ingest, projection refresh, compaction, index maintenance, retention and
+recovery. Keep retries and failed work in the numerator.
+* Customer-visible quantities, internal service cost and operating assumptions
+as separate records. Compare identical durability, region, cache state,
+concurrency, numerical quality and retention. Publish cold and warm losses.
+
+....
+unit cost = all attributable work at disclosed rates / qualifying answers
+....
+
+For a mixed deployment also report cost per fixed workload interval at the
+same arrival trace. Separate interactive queries, commits and batch jobs
+so millions of tiny reads cannot conceal a failed analytical workload.
+For a cache, compare avoided origin requests, compute and transfer over
+its observed residence with validation, writes, capacity, cold-start and
+invalidation work. For an index include maintenance on the write path.
+If no answer qualifies, report the failure and consumed resources.
+Do not infer a lower customer price from fewer GETs alone.
+
+=== Product choices still open
+
+* Which first workload should carry the service objective? The proposed
+starting point is operational analytics over changing data plus scheduled
+simulation, with exact answers and no mandatory remote cluster.
+* Which extension compatibility has demonstrated demand? Gather actual
+procedures and notebooks. Map each to native expressions, batch kernels,
+group transforms or a transaction-aware routine before committing to a language.
+* Which isolation boundary earns its overhead? Offer the same logical
+endpoint in an embedded process, on a single server and with managed read
+workers. Require the read and recovery tests on each deployment before
+advertising it.

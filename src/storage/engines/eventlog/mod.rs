@@ -182,6 +182,11 @@ pub struct EventLogEngineStats {
 }
 
 /// Event sourcing engine for append-only event storage
+/// ADR-100 D3: the operator-line `reason` of the event log's own writes and
+/// start-up scan. The log serves no collection, so its work is the operator's
+/// with a named reason, whichever task emits.
+pub const EVENT_LOG_OPERATOR_REASON: &str = "event_log";
+
 pub struct EventLogEngine {
     /// Configuration
     config: EventLogConfig,
@@ -313,6 +318,16 @@ impl EventLogEngine {
     /// lives inside the payload and the key does not carry it — that cost is the
     /// standing argument for re-keying the log by entity (see TD-EVENTLOG-1 §3).
     pub async fn recover(&self) -> Result<RecoveryReport> {
+        // ADR-100 D3: the server's own start-up scan of the log.
+        crate::observability::io_trace::instrument_operator(
+            EVENT_LOG_OPERATOR_REASON,
+            "bg:event_log",
+            self.recover_inner(),
+        )
+        .await
+    }
+
+    async fn recover_inner(&self) -> Result<RecoveryReport> {
         // TDD RED STUB — replaced by the real scan once the tests are seen failing.
         if std::env::var("TD_EVENTLOG_1_RED").is_ok() {
             return Ok(RecoveryReport::default());
@@ -412,7 +427,22 @@ impl EventLogEngine {
     /// # Returns
     ///
     /// The appended event with assigned sequence number
-    pub async fn append_event(&self, mut event: Event) -> Result<Event> {
+    pub async fn append_event(&self, event: Event) -> Result<Event> {
+        // ADR-100 D3: the event log serves no collection. Its writes are the
+        // operator's with a named reason, whichever task emits — the audit
+        // sink on a request path as much as a detached writer — so a write is
+        // never billed to the tenant that happened to cause it, and never
+        // lands unscoped. Logical read/compute counters stay on the enclosing
+        // query (a background scope emits provider entries only).
+        crate::observability::io_trace::instrument_operator(
+            EVENT_LOG_OPERATOR_REASON,
+            "bg:event_log",
+            self.append_event_inner(event),
+        )
+        .await
+    }
+
+    async fn append_event_inner(&self, mut event: Event) -> Result<Event> {
         // Verify regulatory compliance if enabled
         if self.config.regulatory_mode {
             self.verify_regulatory_compliance(&event)?;
@@ -1038,6 +1068,72 @@ mod tests {
 
         // Cleanup
         let _ = std::fs::remove_dir_all("/tmp/test_eventlog_immutable");
+    }
+
+    /// ADR-100 D3 (PR-2, D5 "event log"): the log's writes and its start-up
+    /// scan are the operator's with a named reason — detached (no owner in
+    /// scope, where they used to be unscoped) and on a request path alike (a
+    /// tenant's audit record is not that tenant's provider bill). Observed at
+    /// the I/O boundary.
+    #[tokio::test]
+    #[serial]
+    async fn event_log_writes_and_recovery_are_operator_scoped() {
+        use crate::storage::persistence::filesystem::test_object_store::OwnerRecordingFileSystem;
+
+        pin_default_layout();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = EventLogConfig {
+            base_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let local = crate::storage::persistence::filesystem::local::LocalFileSystem::new(
+            crate::storage::persistence::filesystem::local::LocalConfig::default(),
+        )
+        .await
+        .expect("local filesystem");
+        let recorder = OwnerRecordingFileSystem::new(Arc::new(local));
+        let fs = Arc::new(UnifiedCachingFilesystem::new(
+            recorder.clone() as Arc<dyn FileSystem>,
+            "eventlog_meter".to_string(),
+            "eventlog".to_string(),
+        ));
+        let engine = EventLogEngine::new(config, fs).expect("engine");
+        assert!(
+            crate::observability::io_trace::current_handle().is_none(),
+            "detached: no owner in scope"
+        );
+        recorder.take();
+        let event = |entity: &str| Event {
+            sequence: 0,
+            entity_id: entity.to_string(),
+            event_type: "AccountCreated".to_string(),
+            data: serde_json::json!({"balance": 1000}),
+            timestamp: Utc::now(),
+            causation_id: None,
+            metadata: HashMap::new(),
+        };
+        engine
+            .append_event(event("account:detached"))
+            .await
+            .expect("append, detached");
+        // The same append from inside a tenant's request.
+        crate::observability::io_trace::instrument(
+            Some("requesting-tenant".to_string()),
+            "rest.v2.collections.create",
+            engine.append_event(event("account:on-request")),
+        )
+        .await
+        .expect("append, on a request path");
+        engine.recover().await.expect("recover");
+
+        let calls = recorder.take_calls();
+        assert!(!calls.is_empty(), "the log did I/O");
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.ends_with(&format!("/{EVENT_LOG_OPERATOR_REASON}"))),
+            "every event-log request is the operator's, with its reason: {calls:#?}"
+        );
     }
 
     // ---- TD-EVENTLOG-1: restart recovery -----------------------------------

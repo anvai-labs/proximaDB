@@ -76,33 +76,54 @@ line below names the test that proves it.
 * **DDL** — `CREATE TABLE` with typed columns (BIGINT, VARCHAR, FLOAT, BOOLEAN, JSON, VECTOR, …;
   full list in `crates/control/proximadb-catalog/src/lib.rs::CatalogDataType`), including
   `WITH (canonical_embedding_precision = 'fp16')`; `DROP TABLE IF EXISTS`; `ALTER TABLE …
-  MATERIALIZE` to publish a Parquet-backed copy that analytical queries route to DataFusion.
+  MATERIALIZE` to publish a Parquet-backed copy that analytical queries route to DataFusion. SQL does not read the
+  copy of a table in the vector store (a REST collection, or a `VECTOR` column without a JSON column).
 * **Queries** — ANSI `SELECT` with joins, aggregates, `GROUP BY`, `ORDER BY` and subqueries.
+  Use PostgreSQL double quotes for quoted identifiers. PgWire SELECT refuses
+  `FROM ONLY`, which requires inheritance support.
   TPC-H (22) and TPC-DS run over pgwire as counted ratchets (`tests/tpch_pgwire_e2e.rs`,
   `tests/tpcds_pgwire_e2e.rs`).
 * **Writes** — single- and multi-row `INSERT … VALUES` (`tests/pgwire_fk_referential_actions_e2e.rs`);
   `UPDATE` and `DELETE` (`tests/pgwire_relational_native_read_after_write_e2e.rs`); `INSERT … SELECT`
   (implemented, but no end-to-end pgwire test yet); `INSERT … ON CONFLICT … DO UPDATE` with UNIQUE and
-  foreign-key enforcement (`tests/pgwire_upsert_constraints_e2e.rs`); `COPY … FROM STDIN`
+  foreign-key enforcement (`tests/pgwire_upsert_constraints_e2e.rs`); `COPY … FROM STDIN` in text and
+  CSV, at most 1,000,000 rows and 256 MiB each
   (`tests/pgwire_td064_write_tenant_isolation_e2e.rs`). Typed values land in `ProximaRecord.props`
   (`tests/pgwire_insert_props_e2e.rs`).
+* **Metadata of a collection** — a table created through the vector API (a collection) has its metadata in
+  the JSON column `props`: `SELECT … WHERE props->>'lang' = 'en'`, and `INSERT` or `UPDATE … SET props = '{…}'`,
+  which replaces the metadata. The columns declared in the collection's schema, filterable ones included,
+  are not part of it in SQL: set them by name, as in `SET category = 'x'`; inside `props` they are refused.
+  `tenant_id`, `created_at_ns` and `updated_at_ns` are set by the server
+  (`tests/pgwire_crossmodal_join_e2e.rs`). Some comparisons are refused (TD-SQLCOLL-2).
 * **Foreign keys** — `ON DELETE RESTRICT | CASCADE | SET NULL` on single-column keys
   (`tests/pgwire_fk_referential_actions_e2e.rs`).
 * **Transactions** — `BEGIN` / `COMMIT` / `ROLLBACK` and read-only transactions (ADR-018 P2.D,
-  `tests/pgwire_transaction_e2e.rs`). *Unreleased (on `develop`, ships in v0.5):* with the opt-in
+  `tests/pgwire_transaction_e2e.rs`). *Since v0.5.0:* with the opt-in
   `[oltp] atomic_commit`, COMMIT is all-or-nothing and crash-atomic (ADR-095,
   `tests/pgwire_atomic_commit_e2e.rs`).
 * **Vectors (Beta)** — `ORDER BY embedding <-> '<literal>'::vector LIMIT k`, over a collection
-  created through REST or the SDK, and over a pgwire table that also has a JSON or JSONB column, such as
-  `(id VARCHAR PRIMARY KEY, embedding VECTOR(n), payload JSONB)` (`tests/mem0_pgwire_filter_e2e.rs`).
-  Not yet: projecting the distance as a column (wrong result, TD-PGVEC-1), the `vector_search()`
-  table function over pgwire, and `VECTOR(n)` in a table without a JSON or JSONB column, where inserts are
-  checked against dimension 1 and fail (TD-XMODAL-4, TD-SQLCOLL-1).
+  created through REST or the SDK, and over a pgwire table with a `VECTOR(n)` column, with or without a
+  JSON column (`tests/pgwire_crossmodal_join_e2e.rs`, `tests/mem0_pgwire_filter_e2e.rs`). The distance
+  can be projected and ordered by its alias. The search reads the whole table (TD-SQLCOLL-1).
+  Not yet: the `vector_search()` table function over pgwire (TD-XMODAL-4).
 * **Protocol** — the extended query protocol with bound parameters for vector search through
   tokio-postgres and asyncpg (`tests/pgwire_extended_param_e2e.rs`; see TD-PGEXT-1 for the drivers
   that fail), query cancellation (`tests/pgwire_cancel_e2e.rs`),
   SCRAM-SHA-256 authentication (`tests/pgwire_scram_auth_e2e.rs`), and the `pg_catalog` views psql
-  needs for `\d` (`tests/pgwire_psql_introspection_e2e.rs`).
+  needs for `\d` (`tests/pgwire_psql_introspection_e2e.rs`). A parameter whose type the client left
+  open is typed as PostgreSQL 19 deduces it (a cast, the expression it is compared with, the column an
+  INSERT writes into) and refused with PostgreSQL's SQLSTATE when nothing types it; where the server
+  cannot deduce a type as PostgreSQL does it refuses with 42P18 rather than guess; a quoted
+  mixed-case name (`"userName"`) matches the catalog's name exactly, an unquoted one as PostgreSQL
+  folds it. A column the server types without a PostgreSQL twin gives its parameter the server's type
+  (`jsonb` → `json` 114; `varchar`, `char`, `time` → `text` 25) where PostgreSQL reports the column's
+  own (3802, 1043, 1042, 1083); this and the other known limits are listed in
+  `scripts/pgwire_drivers/README.md`; a statement without
+  a result is described as NoData; the startup `ParameterStatus` values are PostgreSQL's
+  (`tests/pgwire_parameter_inference_e2e.rs`; asyncpg 0.31, pgx v5.7.5, psycopg2, psycopg 3 and pgjdbc
+  42.7.5 are run against the server and against PostgreSQL 19.0 by the scripts under
+  `scripts/pgwire_drivers/`, with the PostgreSQL answers committed as a fixture).
 
 [NOTE]
 ====
@@ -154,8 +175,8 @@ These return a specific SQLSTATE instead of running:
 * **DDL and `COPY` inside a transaction** — `0A000` (ADR-018 P2.D).
 * **`INSERT … SELECT` inside an atomic transaction** — `0A000`, only when the unreleased
   `[oltp] atomic_commit` gate is on (TD-PGOLTP-1).
-* **Literal-only predicates on vector-profile tables** (`WHERE 1 = 1`) — `XX000`
-  (TD-PGWIRE-LITPRED-1).
+* **Conditions that name no column** (`WHERE 1 = 1`, `WHERE TRUE`) on a single table — `0A000`
+  (TD-PGWIRE-LITPRED-2).
 * **Triggers, stored procedures and PL/pgSQL** — not on the ADR-095 path.
 * **`ON UPDATE` foreign-key actions and composite foreign keys** — TD-110.
 
@@ -186,7 +207,7 @@ These run, but the result can differ from what PostgreSQL would return:
 * **No snapshot isolation or row locks.** Concurrent readers can observe a committed transaction
   while it is being applied (TD-PGOLTP-4).
 * **COMMIT is not atomic.** A COMMIT that fails partway leaves its earlier statements durable. v0.4.x
-  has no opt-in; on `develop`, `[oltp] atomic_commit` (unreleased, ships in v0.5) makes it
+  has no opt-in; since v0.5.0, `[oltp] atomic_commit` makes it
   all-or-nothing (TD-PGOLTP-1).
 * **`INSERT … SELECT` is not one atomic unit** — it writes in 1,024-row batches (TD-PGOLTP-1).
 * **`RETURNING` is not implemented** — the clause is not applied to DML results; sequences are
@@ -195,7 +216,7 @@ These run, but the result can differ from what PostgreSQL would return:
 === Not available
 
 * **Reaching pgwire through a published container port** — in the published image pgwire listens
-  on `127.0.0.1` only until authenticated exposure lands (TD-PGWIRE-CONTAINER-1, roadmap v0.5).
+  on `127.0.0.1` only until authenticated exposure lands (TD-PGWIRE-CONTAINER-1, roadmap gate G1).
 * **Optimistic versioning / conditional writes** — see link:./rest.adoc[REST API Reference].
 
 == Cross-Protocol Contract

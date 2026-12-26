@@ -10,6 +10,9 @@
 /// Pure pgvector helpers: WHERE metadata-filter extraction (TD-100) and
 /// extended-protocol parameter inference + result-column description (TD-102).
 pub mod describe;
+/// PostgreSQL's parameter-type inference for a Parse that leaves a `$N`
+/// parameter's type open (the ParameterDescription OIDs drivers encode by).
+mod param_inference;
 pub mod pgvector_params;
 /// PostgreSQL Protocol v3.0 message parsing and encoding
 pub mod protocol;
@@ -139,6 +142,8 @@ pub struct PostgresServer {
     security_coordinator: Option<Arc<crate::security::SecurityCoordinator>>,
     /// TD-PGWIRE-AUTH-1: the resolved pgwire authentication posture.
     pgwire_auth: protocol::PgwireAuthMode,
+    #[cfg(feature = "native-sql-tiles")]
+    pub(crate) published_host: Option<crate::query::execution::native_published::Host>,
     /// The exact composition-root enforcer used by REST/gRPC and mutated by the
     /// live ABAC admin API. Cloned into each pgwire DML façade at accept time.
     #[cfg(feature = "abac-policy")]
@@ -190,6 +195,8 @@ impl PostgresServer {
             tenant_deployment_mode: proximadb_tenant::TenantDeploymentMode::single_tenant_default(),
             security_coordinator: None,
             pgwire_auth: protocol::PgwireAuthMode::Trust,
+            #[cfg(feature = "native-sql-tiles")]
+            published_host: None,
             #[cfg(feature = "abac-policy")]
             abac_enforcer: None,
             running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -376,11 +383,13 @@ impl PostgresServer {
                     let tenant_deployment_mode = self.tenant_deployment_mode.clone();
                     let security_coordinator = self.security_coordinator.clone();
                     let pgwire_auth = self.pgwire_auth;
+                    #[cfg(feature = "native-sql-tiles")]
+                    let published_host = self.published_host.clone();
                     #[cfg(feature = "abac-policy")]
                     let abac_enforcer = self.abac_enforcer.clone();
 
                     tokio::spawn(async move {
-                        if let Err(e) = Self::handle_connection(
+                        let connection = Self::handle_connection(
                             stream,
                             addr,
                             session_manager,
@@ -404,9 +413,11 @@ impl PostgresServer {
                             pgwire_auth,
                             #[cfg(feature = "abac-policy")]
                             abac_enforcer,
-                        )
-                        .await
-                        {
+                        );
+                        #[cfg(feature = "native-sql-tiles")]
+                        let connection = crate::query::execution::native_published::CONNECTION
+                            .scope(published_host, connection);
+                        if let Err(e) = connection.await {
                             error!("Connection error from {}: {}", addr, e);
                         }
                     });

@@ -1012,6 +1012,38 @@ pub(super) fn l0_trigger_reached(
     })
 }
 
+/// ADR-100 D3: run the flush-triggered L0→L1 compaction on its own task, under
+/// the flush's owner. `tokio::spawn` carries no task-local trace, so the owner
+/// is captured here and rebound in the task: without it every provider request
+/// of the compaction reached storage with no owner (strict mode refused it,
+/// and the default mode billed `_operator/unscoped`). A flush with no owner
+/// leaves the compaction on the operator line (`ownerless_collection`).
+pub(super) fn spawn_l0_to_l1(
+    owner: Option<String>,
+    compactor: Arc<LeveledCompactor>,
+    guard: Arc<tokio::sync::Mutex<()>>,
+    levels: Arc<RwLock<HashMap<usize, Vec<SStableMetadata>>>>,
+) -> tokio::task::JoinHandle<Result<(usize, u64)>> {
+    tokio::spawn(async move {
+        // One compaction per collection at a time: if one is already
+        // running it will see these files on its next trigger.
+        let Some(_running) = acquire_compaction(guard, false).await else {
+            debug!("HELIX: compaction already running for this collection; skipped");
+            return Ok((0, 0));
+        };
+        let result = crate::observability::io_trace::with_collection_scope(
+            owner.as_deref(),
+            "bg:compaction",
+            compactor.compact_l0_to_l1(levels),
+        )
+        .await;
+        if let Err(e) = &result {
+            warn!("Background compaction failed: {}", e);
+        }
+        result
+    })
+}
+
 /// Acquire a collection's compaction guard. `wait = false` (flush-triggered):
 /// skip when a compaction is already running. `wait = true` (explicit
 /// `do_compact`): wait for it. Returns `None` only when skipping.
@@ -1285,6 +1317,92 @@ mod tests {
         }
         std::mem::forget(tmp);
         Outcome { rows }
+    }
+
+    /// ADR-100 D3 (PR-2 review F7): the flush-triggered L0→L1 compaction runs
+    /// on its own task and keeps the flush's owner — every request it issues
+    /// is the collection's tenant's, never one an owner-less task would have
+    /// issued unscoped. Observed at the I/O boundary of a real compaction.
+    #[tokio::test]
+    async fn the_spawned_compaction_keeps_the_flush_owner() {
+        use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
+
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let dir = tmp.path().to_path_buf();
+        let url = format!("file://{}", dir.display());
+        let mut fs_config = FilesystemConfig::default();
+        fs_config.default_fs = Some(url.clone());
+        let mut factory = FilesystemFactory::create(fs_config)
+            .await
+            .unwrap_or_else(|e| panic!("fs factory: {e}"));
+        let recorder =
+            crate::storage::persistence::filesystem::test_object_store::record_local_backend(
+                &mut factory,
+            );
+        let factory = Arc::new(factory);
+        let base = factory
+            .get_filesystem(&url)
+            .unwrap_or_else(|e| panic!("fs: {e}"));
+        let filesystem = Arc::new(UnifiedCachingFilesystem::new(
+            base,
+            "spawned_compaction_owner".to_string(),
+            "helix".to_string(),
+        ));
+        let compactor = LeveledCompactor::new(
+            HelixConfig::default(),
+            filesystem.clone(),
+            dir.clone(),
+            factory,
+        );
+        // The compaction trigger's worth of L0 files, or there is nothing to run.
+        let trigger = HelixConfig::default().level0_file_num_compaction_trigger;
+        let mut l0 = Vec::new();
+        for index in 0..trigger {
+            l0.push(
+                l0_file(
+                    &filesystem,
+                    &dir,
+                    &format!("L0_{index}.sst"),
+                    &pads("a", 8),
+                    true,
+                )
+                .await,
+            );
+        }
+        let levels = Arc::new(RwLock::new(HashMap::from([(0_usize, l0)])));
+        // The seeding writes above are not the compaction's.
+        recorder.take();
+
+        // No owner in scope where the task is spawned from, as once the flush
+        // returned; the owner is the one the flush hands over.
+        assert!(crate::observability::io_trace::current_handle().is_none());
+        super::spawn_l0_to_l1(
+            Some("helix-flush-owner".to_string()),
+            Arc::new(compactor),
+            Arc::new(tokio::sync::Mutex::new(())),
+            levels.clone(),
+        )
+        .await
+        .expect("the spawned compaction task joins")
+        .expect("the spawned compaction succeeds");
+        assert!(
+            !levels
+                .read()
+                .await
+                .get(&1)
+                .cloned()
+                .unwrap_or_default()
+                .is_empty(),
+            "positive control: the compaction ran and wrote L1"
+        );
+
+        let owners = recorder.take();
+        let expected = Some(("helix-flush-owner".to_string(), String::new()));
+        assert!(!owners.is_empty(), "the compaction issued no I/O");
+        assert!(
+            owners.iter().all(|owner| owner == &expected),
+            "every request of the spawned compaction keeps the flush owner: {owners:?}"
+        );
     }
 
     fn deads() -> [(&'static str, VectorRecord); 2] {
@@ -1888,7 +2006,6 @@ mod tests {
             replacement: PathBuf,
             listings: Arc<AtomicUsize>,
             retire_on_list: bool,
-            retire_on_full_read: bool,
             source_ranges: AtomicUsize,
             replacement_ranges: Arc<AtomicUsize>,
             replacement_heads: Arc<AtomicUsize>,
@@ -1913,9 +2030,6 @@ mod tests {
                 }
 
                 async fn read(&self, path: &str) -> FsResult<Vec<u8>> {
-                    if self.retire_on_full_read && path.ends_with("/L0_source.helix") {
-                        tokio::fs::rename(&self.source, &self.replacement).await?;
-                    }
                     self.inner.read(path).await
                 }
 
@@ -1924,9 +2038,9 @@ mod tests {
                     if path.ends_with("/L1_replacement.helix") {
                         self.replacement_ranges.fetch_add(1, Ordering::Relaxed);
                     }
-                    // Exact search reads the footer and then the header.
+                    // A search reads the footer and then the header.
                     // Retire the source before it can read the data block.
-                    if !self.retire_on_list && !self.retire_on_full_read
+                    if !self.retire_on_list
                         && path.ends_with("/L0_source.helix")
                         && self.source_ranges.fetch_add(1, Ordering::Relaxed) == 1
                     {
@@ -1964,7 +2078,7 @@ mod tests {
             let listings = Arc::new(AtomicUsize::new(0));
             let replacement_ranges = Arc::new(AtomicUsize::new(0));
             let replacement_heads = Arc::new(AtomicUsize::new(0));
-            let exact = matches!(reader, Reader::Search(SearchMode::Exact));
+            let searches = matches!(reader, Reader::Search(_));
             let mut factory = FilesystemFactory::create(FilesystemConfig::default()).await?;
             let (_, fs) = compactor_in(&data).await;
             let record = vrec("retained", 500, 1, None, true);
@@ -1985,10 +2099,6 @@ mod tests {
                     replacement,
                     listings: listings.clone(),
                     retire_on_list: !matches!(reader, Reader::Search(_)),
-                    retire_on_full_read: matches!(
-                        reader,
-                        Reader::Search(SearchMode::Approximate { .. })
-                    ),
                     source_ranges: AtomicUsize::new(0),
                     replacement_ranges: replacement_ranges.clone(),
                     replacement_heads: replacement_heads.clone(),
@@ -2048,12 +2158,12 @@ mod tests {
                 }
             }
             assert_eq!(listings.load(Ordering::Relaxed), 2);
-            if exact {
+            if searches {
                 assert_eq!(replacement_heads.load(Ordering::Relaxed), 1);
                 assert_eq!(
                     replacement_ranges.load(Ordering::Relaxed),
                     3,
-                    "exact search reads the footer, header, and block once"
+                    "a search reads the footer, header, and block once"
                 );
             }
         }
@@ -2206,13 +2316,28 @@ mod tests {
 
     #[test]
     fn engine_sites_use_the_scoped_trigger_and_the_guard() {
-        // Structural: both compaction entry points in helix/mod.rs go through
-        // the guard (skip for flush, wait for do_compact) and the scoped trigger.
+        // Structural: both compaction entry points go through the guard (skip
+        // for flush, wait for do_compact) and the scoped trigger. The flush
+        // path spawns through `spawn_l0_to_l1`, which takes the skip guard.
         let engine = include_str!("mod.rs");
         let engine = engine.split("#[cfg(test)]").next().unwrap_or(engine);
+        let this = include_str!("compaction.rs");
+        let spawned = this
+            .split("pub(super) fn spawn_l0_to_l1(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("spawn_l0_to_l1");
         assert!(
-            engine.contains("compaction::acquire_compaction(guard, false)"),
+            engine.contains("compaction::spawn_l0_to_l1("),
+            "the flush path must spawn through spawn_l0_to_l1"
+        );
+        assert!(
+            spawned.contains("acquire_compaction(guard, false)"),
             "flush must skip"
+        );
+        assert!(
+            spawned.contains("crate::observability::io_trace::with_collection_scope("),
+            "the spawned compaction must keep the flush's owner (ADR-100 D3)"
         );
         assert!(
             engine.contains("compaction::acquire_compaction(guard, true)"),

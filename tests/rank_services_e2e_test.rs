@@ -54,8 +54,8 @@ struct NoopBackend;
 
 #[async_trait::async_trait]
 impl HybridSearchBackend for NoopBackend {
-    async fn scope_collection(&self, _collection: &str, _tenant: &str) -> RankResult<()> {
-        Ok(())
+    async fn scope_collection(&self, collection: &str, _tenant: &str) -> RankResult<String> {
+        Ok(collection.to_string())
     }
     async fn bm25_search(
         &self,

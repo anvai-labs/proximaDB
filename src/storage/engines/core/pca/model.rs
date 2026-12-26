@@ -2,7 +2,7 @@
 //!
 //! This module provides a production-ready PCA implementation using
 //! eigendecomposition for true dimensionality reduction. The model is
-//! used by SST, HELIX, and SWIFT engines for spatial curve encoding.
+//! used by SST and HELIX engines for spatial curve encoding.
 
 use anyhow::Result;
 use nalgebra::{DMatrix, DVector, SymmetricEigen};
@@ -12,9 +12,9 @@ use crate::proto::proximadb_v1::VectorRecord;
 
 /// Enhanced PCA model with proper eigendecomposition
 ///
-/// This model is shared across all storage engines (SST, HELIX, SWIFT) for
+/// This model is shared across all storage engines (SST, HELIX) for
 /// dimensionality reduction before spatial curve encoding. Each engine uses
-/// a different spatial curve (Z-order, Hilbert, AdaCurve) but they all share
+/// a different spatial curve (Z-order, Hilbert) but they all share
 /// this PCA infrastructure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnhancedPCAModel {

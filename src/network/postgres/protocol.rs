@@ -7,6 +7,17 @@
 // - Extended query protocol
 // - COPY protocol (for bulk data)
 
+mod bind_shape;
+mod copy;
+mod legacy_select;
+mod row_batch;
+
+use row_batch::RowBatch;
+
+use legacy_select::{LegacySelect, LegacySelectUnsupported};
+
+use super::relational_pipeline::WireProjection;
+
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -26,18 +37,15 @@ use super::types::{FieldDescription, PgType};
 use crate::catalog::CatalogManager;
 use crate::core::utils::find_ascii_ci;
 use crate::graph::GraphService;
-use crate::network::arrow_ipc::ArrowProtoCodec;
 use crate::observability::ObservabilityService;
 use crate::query::execution::{ExecutionControls, ExecutionPipelineResult, RowLimitMode};
 use crate::query::multimodal_router::{self, DataModel};
 use crate::query::sql_frontend::SqlFrontendParser;
+use crate::query::sql_frontend::admission::{
+    MAX_SQL_BYTES, STATEMENT_TOO_COMPLEX, SqlAdmissionError, tokenize_admitted,
+};
 use crate::query::table_write_plan::WriteIntentOverrides;
 use crate::services::VectorOperationsService;
-use crate::services::dml::{
-    RelationalSelectPredicateCondition as SelectPredicateCondition,
-    RelationalSelectPredicateInput as SelectPredicate,
-    RelationalSelectPredicateOperator as SelectPredicateOperator,
-};
 use crate::services::{DdlService, DmlService};
 use crate::storage::document::DocumentService;
 use proximadb_data_model::ProximaType;
@@ -63,9 +71,17 @@ const MAX_STARTUP_MESSAGE_LEN: i32 = 65536;
 /// positive length prefix from requesting an absurd allocation, while
 /// staying well above any legitimate query/batch/bulk-COPY payload.
 const MAX_PGWIRE_MESSAGE_LEN: i32 = 256 * 1024 * 1024;
+/// Parse carries a statement name and up to u16::MAX parameter OIDs.
+const MAX_PARSE_BODY_BYTES: usize =
+    MAX_SQL_BYTES + MAX_STARTUP_MESSAGE_LEN as usize + u16::MAX as usize * 4 + 4;
+/// Bind carries typed values and up to three u16-counted lists. The SQL
+/// text rendered from those values has a separate, tighter budget.
+const MAX_BIND_BODY_BYTES: usize = 2 * MAX_SQL_BYTES;
 
 /// PostgreSQL protocol handler
 pub struct PostgresProtocol {
+    #[cfg(feature = "duckdb")]
+    pinned_duckdb: crate::query::execution::duckdb_pinned::PinnedSession,
     /// TCP stream
     stream: TcpStream,
     /// Session state
@@ -388,22 +404,19 @@ impl TransactionBuffer {
     }
 }
 
-/// An atomic COMMIT whose outcome is unknown (SQLSTATE 08007, sent as FATAL).
+/// A FATAL error the client has already been sent: an atomic COMMIT whose
+/// outcome is unknown (08007), or a COPY message that cannot be read to its end.
 /// Propagating it ends the connection (ADR-095 review F2).
 #[derive(Debug)]
-struct AtomicCommitFatal(String);
+struct FatalSent(String);
 
-impl std::fmt::Display for AtomicCommitFatal {
+impl std::fmt::Display for FatalSent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "atomic COMMIT outcome unknown; connection closed: {}",
-            self.0
-        )
+        write!(f, "connection closed: {}", self.0)
     }
 }
 
-impl std::error::Error for AtomicCommitFatal {}
+impl std::error::Error for FatalSent {}
 
 /// Outcome of [`PostgresProtocol::execute_autocommit_dml`]: an ordinary
 /// statement error (mapped by the caller as before) or a failure of the atomic
@@ -453,7 +466,7 @@ fn dml_error_sqlstate(err: &anyhow::Error, fallback: &'static str) -> &'static s
 /// PostgreSQL's `relation "x" does not exist`). A word inside a user value
 /// (`'table not found'` in a failed INSERT) never matches: the message must
 /// BE the producer's, from its first character.
-fn not_found_sqlstate(message: &str) -> Option<&'static str> {
+pub(super) fn not_found_sqlstate(message: &str) -> Option<&'static str> {
     static PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
         std::sync::LazyLock::new(|| {
             let ident = r#"[^'"\s]+"#;
@@ -484,11 +497,7 @@ fn not_found_sqlstate(message: &str) -> Option<&'static str> {
             .filter_map(|(pattern, code)| regex::Regex::new(&pattern).ok().map(|re| (re, code)))
             .collect()
         });
-    let message = message.trim();
-    PATTERNS
-        .iter()
-        .find(|(re, _)| re.is_match(message))
-        .map(|(_, code)| *code)
+    match_sqlstate(message, &PATTERNS)
 }
 
 /// The SQLSTATE of an execution error: the first cause in its chain that is
@@ -496,6 +505,19 @@ fn not_found_sqlstate(message: &str) -> Option<&'static str> {
 /// Only the classification reads the chain; the client is sent the error's
 /// own message, never its internal causes.
 fn execution_error_sqlstate(error: &anyhow::Error) -> &'static str {
+    if error.is::<LegacySelectUnsupported>() {
+        return "0A000";
+    }
+    // A typed violation (a WHERE whose constant arithmetic overflows: 22003;
+    // a zero divisor: 22012) carries its PostgreSQL class.
+    if let Some(violation) =
+        proximadb_catalog::relational::find_relational_constraint_violation(error)
+    {
+        return violation.sqlstate();
+    }
+    if let Some(admission) = error.downcast_ref::<SqlAdmissionError>() {
+        return admission.sqlstate();
+    }
     error
         .chain()
         .find_map(|cause| not_found_sqlstate(&cause.to_string()))
@@ -505,7 +527,66 @@ fn execution_error_sqlstate(error: &anyhow::Error) -> &'static str {
 /// [`not_found_sqlstate`] for an error that reaches the wire as text only
 /// (the relational pipeline's message), else XX000.
 fn message_error_sqlstate(message: &str) -> &'static str {
-    not_found_sqlstate(message).unwrap_or("XX000")
+    expression_error_sqlstate(message)
+        .or_else(|| not_found_sqlstate(message))
+        .unwrap_or("XX000")
+}
+
+/// The SQLSTATE of an expression failure the relational executor reports as
+/// text — the native engine flattens its typed error into `open: expression
+/// error: …` — for the two PostgreSQL codes by class: an arithmetic overflow
+/// (`-CAST('-9223372036854775808' AS BIGINT)`, `i64::MIN / -1`) is 22003
+/// (`bigint out of range`) and a zero divisor 22012. Matched on the WHOLE
+/// message in the shape the engine writes it, so a user value inside another
+/// error never reads as one.
+///
+/// A query vector of the wrong dimension is text by then too, and is 22000
+/// (data exception), the code pgvector raises for "different vector
+/// dimensions": from `ORDER BY embedding <-> …`, and from `vector_search(…)`.
+fn expression_error_sqlstate(message: &str) -> Option<&'static str> {
+    static PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
+        std::sync::LazyLock::new(|| {
+            [
+                (
+                    r"^query execution error: open: expression error: arithmetic overflow$",
+                    "22003",
+                ),
+                (
+                    r"^query execution error: open: expression error: division by zero$",
+                    "22012",
+                ),
+                (
+                    r"^query execution error: open: (reader error: predicate evaluation failed|expression error): cast from [A-Za-z0-9]+.* is not supported$",
+                    "0A000",
+                ),
+                (
+                    r#"(?s)^query execution error: open: (reader error: predicate evaluation failed|expression error): invalid input syntax for type [A-Z][A-Za-z0-9]+.*: ".*"$"#,
+                    "22P02",
+                ),
+                (
+                    r"^(catalog-table|native collection) vector search failed: [Qq]uery vector has dimension \d+,? but .+ (requires|expects dimension) \d+$",
+                    "22000",
+                ),
+                (
+                    r"^query execution error: [a-z_ ]+: Execution error: vector search: Query vector has dimension \d+ but .+ expects dimension \d+$",
+                    "22000",
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(pattern, code)| regex::Regex::new(pattern).ok().map(|re| (re, code)))
+            .collect()
+        });
+    match_sqlstate(message, &PATTERNS)
+}
+
+fn match_sqlstate(
+    message: &str,
+    patterns: &[(regex::Regex, &'static str)],
+) -> Option<&'static str> {
+    let message = message.trim();
+    patterns
+        .iter()
+        .find_map(|(re, code)| re.is_match(message).then_some(*code))
 }
 
 /// Table names of a `TRUNCATE [TABLE] [ONLY] t[, ...] [RESTART IDENTITY |
@@ -543,8 +624,8 @@ fn parse_truncate_tables(query: &str) -> Option<Vec<String>> {
     Some(tables).filter(|tables| !tables.is_empty())
 }
 
-/// The three canonical pgwire DML verbs (INSERT/DELETE/UPDATE) that share
-/// one pgwire execution body (`execute_dml_via_dml_service`). Carries the
+/// The canonical pgwire write verbs. INSERT, DELETE and UPDATE share one
+/// execution body (`execute_dml_via_dml_service`); COPY has its own. Carries the
 /// per-verb wire differences: the misdirected-write phrase, the
 /// CommandComplete tag shape, and the statement-failure mapping.
 #[derive(Clone, Copy, Debug)]
@@ -552,6 +633,7 @@ enum DmlVerb {
     Insert,
     Delete,
     Update,
+    Copy,
 }
 
 impl DmlVerb {
@@ -560,6 +642,7 @@ impl DmlVerb {
             DmlVerb::Insert => "INSERT",
             DmlVerb::Delete => "DELETE",
             DmlVerb::Update => "UPDATE",
+            DmlVerb::Copy => "COPY",
         }
     }
 
@@ -570,6 +653,7 @@ impl DmlVerb {
             DmlVerb::Insert => "INSERT for",
             DmlVerb::Delete => "DELETE for",
             DmlVerb::Update => "UPDATE for",
+            DmlVerb::Copy => "COPY into",
         }
     }
 
@@ -582,6 +666,7 @@ impl DmlVerb {
             DmlVerb::Insert => "Insert",
             DmlVerb::Delete => "Delete",
             DmlVerb::Update => "Update",
+            DmlVerb::Copy => "COPY",
         }
     }
 
@@ -593,6 +678,7 @@ impl DmlVerb {
             DmlVerb::Insert => format!("INSERT 0 {rows}"),
             DmlVerb::Delete => format!("DELETE {rows}"),
             DmlVerb::Update => format!("UPDATE {rows}"),
+            DmlVerb::Copy => format!("COPY {rows}"),
         }
     }
 }
@@ -1605,8 +1691,17 @@ impl std::error::Error for DescribeMismatch {}
 
 /// TD-PGEXT-1: the result shape a statement will have, resolved at Parse.
 enum DescribedShape {
+    AdmissionRefused(&'static str, String),
     /// Execute will stream exactly these columns (field + its `PgType`).
     Fields(Vec<(FieldDescription, PgType)>),
+    /// Use typed parameters for this enrolled native projection only.
+    #[cfg(feature = "native-sql-tiles")]
+    Published(Vec<(FieldDescription, PgType)>),
+    /// Enrolled inputs must never revert to untyped Bind on planning failure.
+    #[cfg(feature = "native-sql-tiles")]
+    PublishedDeclined,
+    #[cfg(feature = "native-sql-tiles")]
+    Indeterminate(String),
     /// The shape cannot be known without executing: describe it as empty,
     /// the pre-TD-PGEXT-1 behavior, rather than guess.
     Unknown,
@@ -1623,6 +1718,16 @@ struct PreparedStatement {
     translated: String,
     /// Parameter types
     param_types: Vec<PgType>,
+    /// The ParameterDescription OIDs, as the client declared them or as the
+    /// statement deduced them: a declared OID the server has no `PgType` for
+    /// is still reported as declared.
+    param_oids: Vec<i32>,
+    /// The statement answers no rows (a setting, DDL, a transaction command,
+    /// a write without RETURNING, an empty statement): Describe answers NoData
+    /// for it, as PostgreSQL does, never an empty RowDescription.
+    no_result: bool,
+    /// A parse-time binding rule. Never reuse it for authorization.
+    published: bool,
     /// Result columns resolved at Parse time (TD-PGEXT-1): Describe is the
     /// authority for the extended protocol (Execute suppresses its own
     /// RowDescription), so the shape must be computed without executing.
@@ -1633,10 +1738,26 @@ struct PreparedStatement {
     /// A shape the server declines (an unsupported pgvector form): Describe
     /// answers 0A000 instead of a description, as before TD-PGEXT-1.
     describe_error: Option<String>,
+    /// The type OIDs the client declared at Parse, 0 for one it left open. A
+    /// parameter declared TEXT is typed text in a WHERE (`integer = text` has
+    /// no operator); one the server deduced to be text is an untyped `unknown`
+    /// there, as PostgreSQL's open parameter is.
+    declared: Vec<i32>,
+}
+
+/// How the text was produced. Bound text has already lost the original
+/// parameter types. A new catalog lookup cannot change its binding rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PgQueryOrigin {
+    Client,
+    TranslatedShow,
+    PublishedBind,
+    OrdinaryParameters,
 }
 
 /// Portal - a bound statement ready for execution
 struct Portal {
+    origin: PgQueryOrigin,
     /// Statement name this portal was bound from
     #[allow(dead_code)]
     statement_name: String,
@@ -1652,6 +1773,8 @@ struct Portal {
     result_fields: Vec<FieldDescription>,
     /// The statement's describe error, echoed by Describe(portal).
     describe_error: Option<String>,
+    /// The statement answers no rows: Describe(portal) answers NoData.
+    no_result: bool,
     /// Why Execute must refuse this portal, set at Bind.
     execute_refusal: Option<String>,
     /// Its fields carry the names of the statement's text, not the names the
@@ -1689,19 +1812,6 @@ struct PortalExecutionState {
 
 // DataModel imported from crate::query::multimodal_router (canonical definition)
 
-/// COPY format type for bulk data transfer
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CopyFormat {
-    /// Text format (default PostgreSQL)
-    Text,
-    /// CSV format
-    Csv,
-    /// PostgreSQL binary format
-    Binary,
-    /// Arrow IPC format (ProximaDB extension, most efficient)
-    Arrow,
-}
-
 fn pg_type_for_catalog_column(column_type: &str) -> PgType {
     match column_type {
         "bool" | "boolean" => PgType::Bool,
@@ -1710,6 +1820,7 @@ fn pg_type_for_catalog_column(column_type: &str) -> PgType {
         "int8" | "int64" => PgType::Int8,
         "float4" | "float32" => PgType::Float4,
         "float8" | "float64" => PgType::Float8,
+        "numeric" | "decimal" => PgType::Numeric,
         "json" => PgType::Json,
         "jsonb" => PgType::Jsonb,
         "uuid" => PgType::Uuid,
@@ -1800,6 +1911,7 @@ fn pg_type_for_catalog_data_type(data_type: &ProximaType) -> PgType {
         ProximaType::Int64 => PgType::Int8,
         ProximaType::Float32 => PgType::Float4,
         ProximaType::Float64 => PgType::Float8,
+        ProximaType::Decimal { .. } => PgType::Numeric,
         ProximaType::Binary => PgType::Bytea,
         ProximaType::Date => PgType::Date,
         ProximaType::Timestamp(_) => PgType::Timestamp,
@@ -1809,23 +1921,9 @@ fn pg_type_for_catalog_data_type(data_type: &ProximaType) -> PgType {
         ProximaType::DenseVector { .. }
         | ProximaType::SparseVector { .. }
         | ProximaType::BinaryVector { .. } => PgType::Vector,
-        // String / Time / Decimal and any richer ProximaType variant → text.
+        // String / Time and any richer ProximaType variant → text.
         _ => PgType::Text,
     }
-}
-
-/// One ORDER BY key after parsing (ADR-018 Phase 2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OrderByKey {
-    /// Bare column name after identifier-cleanup (lowercased, quotes
-    /// stripped). Empty names are rejected during parse.
-    column: String,
-    /// `true` for `DESC`, `false` for `ASC` (default).
-    desc: bool,
-    /// `true` for `NULLS FIRST`, `false` for `NULLS LAST`. Postgres
-    /// default when no explicit NULLS clause: ASC → NULLS LAST,
-    /// DESC → NULLS FIRST.
-    nulls_first: bool,
 }
 
 /// PostgreSQL message types (frontend)
@@ -1875,6 +1973,8 @@ impl PostgresProtocol {
     ) -> Self {
         Self {
             stream,
+            #[cfg(feature = "duckdb")]
+            pinned_duckdb: Default::default(),
             session: Arc::new(RwLock::new(session)),
             session_manager: None,
             cancel_request_processed: false,
@@ -1963,6 +2063,8 @@ impl PostgresProtocol {
 
         Self {
             stream,
+            #[cfg(feature = "duckdb")]
+            pinned_duckdb: Default::default(),
             session: Arc::new(RwLock::new(session)),
             session_manager: None,
             cancel_request_processed: false,
@@ -2025,6 +2127,8 @@ impl PostgresProtocol {
 
         Self {
             stream,
+            #[cfg(feature = "duckdb")]
+            pinned_duckdb: Default::default(),
             session: Arc::new(RwLock::new(session)),
             session_manager: None,
             cancel_request_processed: false,
@@ -2448,12 +2552,27 @@ impl PostgresProtocol {
             }
 
             // Read message length
-            let length = self
-                .read_validated_length(4, MAX_PGWIRE_MESSAGE_LEN, "message")
-                .await?;
+            let length = self.read_validated_length(4, i32::MAX, "message").await?;
 
             // Read message body
             let body_len = length - 4;
+            let body_limit = match msg_type {
+                b'Q' => MAX_SQL_BYTES + 1, // NUL terminator
+                b'P' => MAX_PARSE_BODY_BYTES,
+                b'B' => MAX_BIND_BODY_BYTES,
+                _ => MAX_SQL_BYTES,
+            };
+            if body_len > body_limit {
+                // The message body is still unread. Close at the frame
+                // boundary rather than allocating it or waiting to drain it.
+                self.send_error(
+                    "FATAL",
+                    STATEMENT_TOO_COMPLEX,
+                    "PGWire message exceeds its size limit",
+                )
+                .await?;
+                return Ok(());
+            }
             let body = self.read_bytes(body_len).await?;
 
             // Extended protocol: after an ErrorResponse, discard every
@@ -2673,15 +2792,43 @@ impl PostgresProtocol {
         // Send authentication OK (trust auth)
         self.send_auth_ok().await?;
 
-        // Send parameter status messages
+        // Send parameter status messages. PostgreSQL 19 sends fifteen at
+        // startup; drivers and ORMs read them to learn the session. Each
+        // value below is one the server applies: the startup packet's
+        // application_name, the session user, read-write transactions, no
+        // standby, postgres-style intervals, UTC times, strings whose
+        // backslashes are literal, the one namespace unqualified names
+        // resolve in (`SHOW search_path` answers the same), and the
+        // iterations SCRAM verifiers are hashed with. `is_superuser` reads a
+        // role attribute the server has none of, so it is not sent.
         self.send_parameter_status("server_version", "16.0").await?;
         self.send_parameter_status("server_encoding", "UTF8")
             .await?;
         self.send_parameter_status("client_encoding", "UTF8")
             .await?;
+        let application_name = params.get("application_name").cloned().unwrap_or_default();
+        self.send_parameter_status("application_name", &application_name)
+            .await?;
+        self.send_parameter_status("default_transaction_read_only", "off")
+            .await?;
+        self.send_parameter_status("in_hot_standby", "off").await?;
+        let session_user = self.session.read().await.user.clone();
+        self.send_parameter_status("session_authorization", &session_user)
+            .await?;
         self.send_parameter_status("DateStyle", "ISO, MDY").await?;
+        self.send_parameter_status("IntervalStyle", "postgres")
+            .await?;
+        self.send_parameter_status("TimeZone", "UTC").await?;
         self.send_parameter_status("integer_datetimes", "on")
             .await?;
+        self.send_parameter_status("standard_conforming_strings", "on")
+            .await?;
+        self.send_parameter_status("search_path", "public").await?;
+        self.send_parameter_status(
+            "scram_iterations",
+            &super::scram::DEFAULT_ITERATIONS.to_string(),
+        )
+        .await?;
 
         // Send backend key data
         self.send_backend_key_data().await?;
@@ -3028,8 +3175,19 @@ impl PostgresProtocol {
         let statements = match Self::split_sql_statements_checked(&raw_query) {
             Ok(statements) => statements,
             Err(error) => {
-                self.send_error("ERROR", "42601", &format!("syntax error: {error}"))
+                if error.sqlstate() == STATEMENT_TOO_COMPLEX
+                    && self.transaction_state_is_failed().await
+                {
+                    self.send_error(
+                        "ERROR",
+                        "25P02",
+                        "current transaction is aborted, commands ignored until end of transaction block",
+                    )
                     .await?;
+                } else {
+                    self.send_error("ERROR", error.sqlstate(), &error.to_string())
+                        .await?;
+                }
                 self.send_ready_for_query(self.transaction_status_byte().await)
                     .await?;
                 return Ok(());
@@ -3152,7 +3310,11 @@ impl PostgresProtocol {
             }
             match stmt_txn {
                 Some(TransactionStatement::Control(control)) => {
+                    let errors_before = self.errors_sent;
                     self.handle_transaction_control(control, false).await?;
+                    if self.errors_sent != errors_before {
+                        break;
+                    }
                     continue;
                 }
                 Some(TransactionStatement::Unsupported(reason)) => {
@@ -3191,7 +3353,7 @@ impl PostgresProtocol {
                         && super::relational_pipeline::constant_selects_are_evaluated()
                         && super::relational_pipeline::is_from_less_select(&to_translate) =>
                 {
-                    to_translate
+                    to_translate.clone()
                 }
                 Ok(t) => t,
                 Err(e) => {
@@ -3206,6 +3368,15 @@ impl PostgresProtocol {
                     break;
                 }
             };
+            // A translator may add syntax (for example nested JSON calls).
+            // Check changed text before dispatch walks it.
+            if translated != to_translate
+                && let Err(error) = tokenize_admitted(&translated)
+            {
+                self.send_error("ERROR", error.sqlstate(), &error.to_string())
+                    .await?;
+                break;
+            }
             // Panic-guard the SQL execution path. Several SELECT
             // shapes (aggregates, JOINs, certain catalog views)
             // currently panic inside the executor; without this
@@ -3225,10 +3396,13 @@ impl PostgresProtocol {
             // An ErrorResponse may be written successfully. PostgreSQL
             // stops the current simple-query batch in that case too.
             let errors_before = self.errors_sent;
-            let exec_result =
-                std::panic::AssertUnwindSafe(self.execute_query(&translated, from_show))
-                    .catch_unwind()
-                    .await;
+            let exec_result = std::panic::AssertUnwindSafe(self.execute_query(
+                &translated,
+                from_show,
+                &to_translate,
+            ))
+            .catch_unwind()
+            .await;
             match exec_result {
                 Ok(Ok(())) if self.errors_sent != errors_before => {
                     self.transaction_fail_if_active().await;
@@ -3238,7 +3412,7 @@ impl PostgresProtocol {
                 // A FATAL (atomic commit outcome unknown) was already sent: end the
                 // connection instead of following it with an ERROR + ReadyForQuery
                 // (review S4a F2).
-                Ok(Err(e)) if e.downcast_ref::<AtomicCommitFatal>().is_some() => return Err(e),
+                Ok(Err(e)) if e.downcast_ref::<FatalSent>().is_some() => return Err(e),
                 Ok(Err(e)) => {
                     let message = format!("execution failed: {e}");
                     self.send_error("ERROR", execution_error_sqlstate(&e), &message)
@@ -3469,7 +3643,7 @@ impl PostgresProtocol {
                             // for ROLLBACK. The error response is already on
                             // the wire.
                             error!("transaction COMMIT replay failed: {error:#}");
-                            if error.downcast_ref::<AtomicCommitFatal>().is_some() {
+                            if error.downcast_ref::<FatalSent>().is_some() {
                                 // FATAL already sent: end the connection.
                                 return Err(error);
                             }
@@ -3540,41 +3714,6 @@ impl PostgresProtocol {
         ))
         .await;
 
-        // Mandate #16b: invalidate whenever the commit may have reached the WAL
-        // — after success, and after an outcome-unknown failure too.
-        // Cascade children are written too (review S4a F11): invalidate every
-        // table the unit wrote, in the session's write tenant.
-        let written: Vec<String> = match &outcome {
-            Ok(done) => done.written_tables.clone(),
-            Err(error) => error.maybe_written_tables().to_vec(),
-        };
-        let maybe_durable = match &outcome {
-            Ok(_) => true,
-            Err(error) => error.maybe_durable(),
-        };
-        if maybe_durable {
-            let mut seen = std::collections::HashSet::new();
-            for entry in &entries {
-                if seen.insert((entry.write_tenant.clone(), entry.table.clone())) {
-                    super::relational_pipeline::invalidate_olap_result_cache_for(
-                        &entry.write_tenant,
-                        &entry.table,
-                    )
-                    .await;
-                }
-            }
-            if let Some(write_tenant) = entries.first().map(|entry| entry.write_tenant.clone()) {
-                for table in &written {
-                    if seen.insert((write_tenant.clone(), table.clone())) {
-                        super::relational_pipeline::invalidate_olap_result_cache_for(
-                            &write_tenant,
-                            table,
-                        )
-                        .await;
-                    }
-                }
-            }
-        }
         match outcome {
             Ok(_) => Ok(()),
             Err(error) => {
@@ -3585,7 +3724,7 @@ impl PostgresProtocol {
                     // connection, so no ROLLBACK tag can follow a committed
                     // transaction.
                     self.send_error("FATAL", "08007", &message).await?;
-                    return Err(AtomicCommitFatal(message).into());
+                    return Err(FatalSent(message).into());
                 }
                 // Nothing was committed and the transaction is over: the session
                 // returns to idle, as after a failed COMMIT in PostgreSQL.
@@ -3657,15 +3796,6 @@ impl PostgresProtocol {
                 .await
                 {
                     Ok(mut done) => {
-                        // The caller invalidates `table`; the cascade children
-                        // were written too (F11).
-                        for child in done.written_tables.iter().filter(|t| t.as_str() != table) {
-                            super::relational_pipeline::invalidate_olap_result_cache_for(
-                                write_tenant,
-                                child,
-                            )
-                            .await;
-                        }
                         return done.results.pop().ok_or_else(|| {
                             AutocommitFailure::Atomic(AtomicTxnError::Setup(anyhow!(
                                 "atomic execution returned no result"
@@ -3687,7 +3817,7 @@ impl PostgresProtocol {
                 }
             }
         }
-        match dml_service.execute_scoped(statement, tenant_ctx).await {
+        let outcome = match dml_service.execute_scoped(statement, tenant_ctx).await {
             Ok(result) => Ok(result),
             // With the gate on, an indeterminate WAL write on the direct path is
             // reported like the atomic path's: outcome unknown, FATAL 08007.
@@ -3734,7 +3864,13 @@ impl PostgresProtocol {
                 Err(AutocommitFailure::Atomic(AtomicTxnError::Commit(error)))
             }
             Err(error) => Err(AutocommitFailure::Statement(error)),
+        };
+        if outcome.is_ok()
+            || matches!(&outcome, Err(AutocommitFailure::Atomic(error)) if error.maybe_durable())
+        {
+            super::relational_pipeline::invalidate_olap_result_cache_for(write_tenant, table).await;
         }
+        outcome
     }
 
     /// Report an [`AutocommitFailure::Atomic`] on the wire. An outcome-unknown
@@ -3742,22 +3878,11 @@ impl PostgresProtocol {
     async fn send_autocommit_atomic_failure(
         &mut self,
         error: crate::services::atomic_txn::AtomicTxnError,
-        write_tenant: &str,
-        table: &str,
     ) -> Result<()> {
         let message = error.message();
         if error.maybe_durable() {
-            super::relational_pipeline::invalidate_olap_result_cache_for(write_tenant, table).await;
-            for written in error
-                .maybe_written_tables()
-                .iter()
-                .filter(|t| t.as_str() != table)
-            {
-                super::relational_pipeline::invalidate_olap_result_cache_for(write_tenant, written)
-                    .await;
-            }
             self.send_error("FATAL", "08007", &message).await?;
-            return Err(AtomicCommitFatal(message).into());
+            return Err(FatalSent(message).into());
         }
         self.send_error("ERROR", error.sqlstate("XX000"), &message)
             .await
@@ -3793,34 +3918,21 @@ impl PostgresProtocol {
         let mut replayed_bytes = 0usize;
         for (index, entry) in entries.iter().enumerate() {
             replayed_bytes = replayed_bytes.saturating_add(entry.approx_bytes);
-            let replay = match timeout_ms {
-                Some(ms) => match tokio::time::timeout(
-                    std::time::Duration::from_millis(ms),
-                    dml_service.execute_scoped(entry.statement.clone(), entry.tenant_ctx.as_ref()),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(anyhow!(
-                        "canceling statement due to statement timeout (transaction replay)"
-                    )),
-                },
-                None => {
-                    dml_service
-                        .execute_scoped(entry.statement.clone(), entry.tenant_ctx.as_ref())
-                        .await
-                }
-            };
+            let replay = Box::pin(dml_service.replay_legacy_statement(
+                entry.statement.clone(),
+                entry.tenant_ctx.clone(),
+                entry.write_tenant.clone(),
+                timeout_ms.map(std::time::Duration::from_millis),
+            ))
+            .await;
             match replay {
-                Ok(_) => {
-                    // Mandate #16b: same tenant-scoped OLAP result-cache
-                    // invalidation the direct write path runs — replay is a
-                    // real write, not a cache-transparent one.
-                    super::relational_pipeline::invalidate_olap_result_cache_for(
-                        &entry.write_tenant,
-                        &entry.table,
-                    )
-                    .await;
+                Ok(_) => {}
+                Err(e) if crate::services::atomic_txn::is_commit_outcome_unknown(&e) => {
+                    self.transaction_buffer.clear();
+                    self.session.write().await.fail_transaction();
+                    let message = format!("{e:#}");
+                    self.send_error("FATAL", "08007", &message).await?;
+                    return Err(FatalSent(message).into());
                 }
                 Err(e) => {
                     // Keep the UNREPLAYED remainder so ROLLBACK is a clean
@@ -3852,10 +3964,10 @@ impl PostgresProtocol {
     /// included) or a comment is not a separator. `Err` where the text does not
     /// tokenize (unterminated string, dollar-quote or comment) — Parse rejects
     /// it with `42601`.
-    fn statement_count(query: &str) -> std::result::Result<usize, String> {
+    fn statement_count(query: &str) -> std::result::Result<usize, SqlAdmissionError> {
         use sqlparser::tokenizer::Token;
 
-        let tokens = tokenize_sql(query).map_err(|err| err.to_string())?;
+        let tokens = tokenize_admitted(query)?;
         let mut count = 0usize;
         let mut has_token = false;
         for tok in tokens {
@@ -3883,10 +3995,12 @@ impl PostgresProtocol {
     /// dollar-quoted strings and inside line or nested block comments are never
     /// treated as separators. Returns `Err` if tokenization fails (e.g. an
     /// unterminated string literal, dollar-quote or comment).
-    fn split_sql_statements_checked(query: &str) -> std::result::Result<Vec<String>, String> {
+    fn split_sql_statements_checked(
+        query: &str,
+    ) -> std::result::Result<Vec<String>, SqlAdmissionError> {
         use sqlparser::tokenizer::Token;
 
-        let tokens = tokenize_sql(query).map_err(|err| err.to_string())?;
+        let tokens = tokenize_admitted(query)?;
         let mut locations = ByteLocations::new(query);
         let mut statements = Vec::new();
         let mut seg_start = 0usize;
@@ -3898,7 +4012,7 @@ impl PostgresProtocol {
                     let (Some(semi_start), Some(semi_end)) =
                         (locations.seek(tok.span.start), locations.seek(tok.span.end))
                     else {
-                        return Err("invalid semicolon span".to_string());
+                        return Err(SqlAdmissionError::InvalidSpan);
                     };
                     if has_token {
                         let slice = query[seg_start..semi_start].trim();
@@ -3945,6 +4059,12 @@ impl PostgresProtocol {
         {
             let mut session = self.session.write().await;
             session.set_parameter(&name, &value);
+        }
+        // PostgreSQL reports a changed application_name to the client; the
+        // server keeps it for the session and reports it the same way.
+        if normalized_name == "application_name" {
+            self.send_parameter_status("application_name", &value)
+                .await?;
         }
         self.send_command_complete("SET").await
     }
@@ -4019,12 +4139,27 @@ impl PostgresProtocol {
     /// A statement of the simple protocol. `from_show` says it is what the
     /// translator made of a `SHOW`: only such a statement is answered by the
     /// settings the translator writes (`SingleValueQuery`).
-    async fn execute_query(&mut self, query: &str, from_show: bool) -> Result<()> {
+    async fn execute_query(
+        &mut self,
+        query: &str,
+        from_show: bool,
+        before_translation: &str,
+    ) -> Result<()> {
         if self.check_pgwire_rate_limit().await? {
             return Ok(());
         }
-        self.execute_query_with_controls(query, ExecutionControls::default(), from_show)
-            .await
+        let origin = if from_show {
+            PgQueryOrigin::TranslatedShow
+        } else {
+            PgQueryOrigin::Client
+        };
+        self.execute_query_with_controls(
+            query,
+            ExecutionControls::default(),
+            origin,
+            (!from_show).then_some(before_translation),
+        )
+        .await
     }
 
     /// E0 (TD-PGPORTAL-1 follow-up): the converged rate-limit check (the SAME
@@ -4070,7 +4205,8 @@ impl PostgresProtocol {
         &mut self,
         query: &str,
         mut controls: ExecutionControls,
-        from_show: bool,
+        origin: PgQueryOrigin,
+        legacy_sql: Option<&str>,
     ) -> Result<()> {
         let cancellation_flag = self.session.read().await.cancellation_flag.clone();
         cancellation_flag.store(false, Ordering::Relaxed);
@@ -4085,7 +4221,7 @@ impl PostgresProtocol {
         // builds otherwise reserve large stack slots for the dispatcher at
         // each wrapper, including on short catalog-only statements.
         let execution =
-            Box::pin(self.execute_query_with_controls_inner(query, controls, from_show));
+            Box::pin(self.execute_query_with_controls_inner(query, controls, origin, legacy_sql));
         proximadb_api::rest::errors::REQUEST_ID
             .scope(
                 request_id.0,
@@ -4103,7 +4239,8 @@ impl PostgresProtocol {
         &mut self,
         query: &str,
         controls: ExecutionControls,
-        from_show: bool,
+        origin: PgQueryOrigin,
+        legacy_sql: Option<&str>,
     ) -> Result<()> {
         if is_empty_sql_statement(query) {
             return self.send_empty_query_response().await;
@@ -4173,6 +4310,14 @@ impl PostgresProtocol {
             }
         }
 
+        if (starts_as_select_or_with(&upper) || upper.starts_with("EXPLAIN"))
+            && LegacySelect::has_only_source(query, &upper)
+        {
+            return self
+                .send_error("ERROR", "0A000", "FROM ONLY requires inheritance support")
+                .await;
+        }
+
         // A SELECT without FROM past the bounds is refused before anything
         // below parses it (the one-value rule and the catalog shortcut read
         // the parse tree first); the pipeline would refuse it with the same
@@ -4185,7 +4330,9 @@ impl PostgresProtocol {
         // Handle SHOW commands converted to SELECT, and the other one-value
         // queries drivers send. Describe reports the same column from the same
         // parse-tree classifier, so both protocols agree.
-        if let Some((single, column)) = Self::single_value(query, &upper, from_show) {
+        if let Some((single, column)) =
+            Self::single_value(query, &upper, origin == PgQueryOrigin::TranslatedShow)
+        {
             let value = match single {
                 SingleValueQuery::ServerVersion | SingleValueQuery::Version => {
                     PGWIRE_SERVER_VERSION.to_string()
@@ -4217,7 +4364,7 @@ impl PostgresProtocol {
         }
 
         if upper.starts_with("EXPLAIN") {
-            return self.execute_explain(query).await;
+            return self.execute_explain(query, controls, origin).await;
         }
 
         if let Some(tables) = parse_truncate_tables(query) {
@@ -4249,12 +4396,12 @@ impl PostgresProtocol {
             // through (e.g. `SELECT current_schema()` and other
             // pg-specific queries the new frontend doesn't accept).
             // TD-064: scope relational-pipeline reads to the connection tenant.
-            if let Some(result) = self
-                .try_run_relational_select_pipeline(query, controls.clone())
-                .await
-            {
+            let pipeline = self.try_run_relational_select_pipeline(query, controls.clone());
+            #[cfg(feature = "duckdb")]
+            let pipeline = self.pinned_duckdb.scope(pipeline);
+            if let Some(result) = pipeline.await {
                 return match result {
-                    Ok(pr) => self.emit_pipeline_result(pr).await,
+                    Ok((pr, projection)) => self.emit_pipeline_result(pr, projection).await,
                     Err(msg) => self.send_relational_error(&msg).await,
                 };
             }
@@ -4282,6 +4429,12 @@ impl PostgresProtocol {
             // answers with the statement's text, as it always did.
             if !super::relational_pipeline::constant_selects_are_evaluated()
                 && let Some((column, value)) = Self::extract_simple_constant_select(query)
+                && (origin == PgQueryOrigin::TranslatedShow
+                    || super::relational_pipeline::is_from_less_select(query)
+                    || Self::legacy_table_from_query(
+                        legacy_sql.map(dispatchable_statement).unwrap_or(query),
+                    )
+                    .is_ok_and(|table| table.is_none()))
             {
                 return self.send_single_value_result(&column, &value).await;
             }
@@ -4310,23 +4463,22 @@ impl PostgresProtocol {
             // with a misleading "Table/Column does not exist". If the
             // relational pipeline declined a multi-table query, say so
             // specifically instead of dispatching it here.
-            if let Some(shape) = Self::legacy_unsupported_from_shape(&upper) {
-                return self
-                    .send_error(
-                        "ERROR",
-                        "0A000",
-                        &format!(
-                            "SELECT with {shape} in FROM is not supported on the legacy \
-                             single-table path; the relational engine declined to lower this \
-                             query (TD-REL-LOWER-1). Run the server with \
-                             RUST_LOG=proximadb=debug to see the decline reason."
-                        ),
-                    )
-                    .await;
-            }
-
-            // Check if this is a simple table query
-            if let Some(table_name) = self.extract_table_name(query) {
+            // The translator can rewrite function-like text in quoted
+            // identifiers. Use the admitted original text for this reader.
+            let legacy_sql = legacy_sql.map(dispatchable_statement).unwrap_or(query);
+            let table = match Self::legacy_table_from_query(legacy_sql) {
+                Ok(table) => table,
+                Err(shape) => {
+                    return self
+                        .send_error(
+                            "ERROR",
+                            "0A000",
+                            &format!("SELECT with {shape} is not supported on the legacy single-table path"),
+                        )
+                        .await;
+                }
+            };
+            if let Some(table_name) = table {
                 // Detect store type from table name or query content
                 let store_type = self.detect_select_store_type(&table_name, &upper);
                 return match store_type {
@@ -4335,9 +4487,21 @@ impl PostgresProtocol {
                         self.execute_observability_query(&table_name, query).await
                     }
                     DataModel::Graph => self.execute_graph_query(&table_name, query).await,
-                    DataModel::Vector => self.execute_collection_query(&table_name, query).await,
+                    // The router reads "vector" from a distance operator in the
+                    // text, and the relational pipeline has declined to search:
+                    // nothing here evaluates the operator (TD-PGVEC-1).
+                    DataModel::Vector => {
+                        self.send_error(
+                            "ERROR",
+                            "0A000",
+                            "a vector distance is supported only in a nearest-neighbour search: \
+                             project the distance itself and ORDER BY it, ascending, by its \
+                             operator, alias or position",
+                        )
+                        .await
+                    }
                     DataModel::Relational | DataModel::Event => {
-                        self.execute_relational_query(query, &table_name).await
+                        self.execute_relational_query(legacy_sql, &table_name).await
                     }
                 };
             }
@@ -4606,8 +4770,13 @@ impl PostgresProtocol {
                     .to_ascii_uppercase()
                     .starts_with("SELECT")
                 {
-                    Box::pin(self.execute_query_with_controls_inner(&translated, controls, true))
-                        .await
+                    Box::pin(self.execute_query_with_controls_inner(
+                        &translated,
+                        controls,
+                        PgQueryOrigin::TranslatedShow,
+                        None,
+                    ))
+                    .await
                 } else {
                     self.send_error(
                         "ERROR",
@@ -4775,30 +4944,17 @@ impl PostgresProtocol {
     async fn emit_pipeline_result(
         &mut self,
         result: ExecutionPipelineResult,
+        projection: WireProjection,
     ) -> anyhow::Result<()> {
         // TD-OLAP-4 result-path probe: time the row encode + socket write, the
         // last unmeasured span of the per-query wall floor.
         let emit_start = std::time::Instant::now();
         // RowDescription.
-        let fields: Vec<crate::network::postgres::types::FieldDescription> = result
-            .schema
-            .columns
-            .iter()
-            .map(|c| {
-                let pg = super::relational_pipeline::pg_type_for(&c.ty);
-                crate::network::postgres::types::FieldDescription::new(&c.name, pg)
-            })
-            .collect();
+        let fields = projection.fields(&result.schema);
         self.send_row_description(&fields).await?;
         // DataRows.
         let n = result.rows.len();
-        for row in &result.rows {
-            let cells: Vec<Option<String>> = row
-                .iter()
-                .map(super::relational_pipeline::wire_text)
-                .collect();
-            self.send_data_row_nullable(&cells).await?;
-        }
+        self.send_pipeline_rows(&result.rows).await?;
         // CommandComplete.
         let done = self.send_command_complete(&format!("SELECT {n}")).await;
         crate::observability::io_trace::record_emit_ms(emit_start.elapsed().as_millis() as u64);
@@ -4824,7 +4980,7 @@ impl PostgresProtocol {
         &self,
         query: &str,
         controls: ExecutionControls,
-    ) -> Option<Result<ExecutionPipelineResult, String>> {
+    ) -> Option<Result<(ExecutionPipelineResult, WireProjection), String>> {
         // Namespace (pgwire `search_path`) + the shared OLAP result cache are a
         // structural key component / a short-circuit. The cache is default-OFF
         // (`PROXIMADB_QUERY_RESULT_CACHE`); `None` ⇒ this path is byte-identical
@@ -4832,7 +4988,8 @@ impl PostgresProtocol {
         let namespace = self.session.read().await.current_schema();
         let olap_cache = super::relational_pipeline::olap_result_cache();
         let identity = self.select_identity().await;
-        super::relational_pipeline::try_run_select(
+        let mut projection = WireProjection::default();
+        super::relational_pipeline::try_run_select_typed(
             query,
             self.dml_service.as_ref(),
             // F4: hand the OLAP route the live vector service so a cross-modal
@@ -4850,44 +5007,82 @@ impl PostgresProtocol {
             true,
             Some(namespace.as_str()),
             olap_cache.as_deref(),
+            &mut projection,
         )
+        .await
+        .map(|outcome| outcome.map(|result| (result, projection)))
+    }
+
+    async fn send_pipeline_rows(
+        &mut self,
+        rows: &[Vec<proximadb_data_model::ProximaValue>],
+    ) -> Result<()> {
+        self.send_nullable_rows(rows.iter().map(|row| {
+            row.iter()
+                .map(super::relational_pipeline::wire_text)
+                .collect::<Vec<_>>()
+        }))
         .await
     }
 
-    /// Send a DataRow that supports `NULL` (length = -1) cells.
-    /// `send_data_row` exists too but takes `&[&str]` — this
-    /// variant is needed by the new pipeline to round-trip
-    /// SQL NULLs correctly.
-    async fn send_data_row_nullable(&mut self, values: &[Option<String>]) -> Result<()> {
-        // TD-PGEXT-1: encode cells the client asked for in binary.
-        let cells = self.encode_row_cells(values.iter().map(|v| v.as_deref()).collect())?;
-        let mut payload_len: usize = 4 /* msg len */ + 2 /* field count */;
-        for value in &cells {
-            payload_len += 4 + value.as_ref().map_or(0, |bytes| bytes.len());
-        }
-        self.write_buffer.put_u8(b'D');
-        self.write_buffer.put_i32(payload_len as i32);
-        self.write_buffer.put_i16(values.len() as i16);
-        for value in &cells {
-            match value {
-                None => {
-                    self.write_buffer.put_i32(-1);
+    async fn send_nullable_rows<R: AsRef<[Option<String>]>>(
+        &mut self,
+        rows: impl Iterator<Item = R>,
+    ) -> Result<()> {
+        let mut batch = RowBatch::default();
+        for row in rows {
+            let values = row.as_ref().iter().map(Option::as_deref).collect();
+            let cells = match self.encode_row_cells(values) {
+                Ok(cells) => cells,
+                Err(error) => {
+                    // Preserve prior complete rows on a late binary conversion failure.
+                    self.write_rows(&mut batch).await?;
+                    return Err(error);
                 }
-                Some(bytes) => {
-                    self.write_buffer.put_i32(bytes.len() as i32);
-                    self.write_buffer.put_slice(bytes);
-                }
+            };
+            if batch.append(&cells) {
+                self.write_rows(&mut batch).await?;
             }
         }
-        // KOU result-egress: wire bytes = tag(1) + payload_len (which already
-        // counts the 4-byte length field + the 2-byte field count + values).
-        self.result_bytes_pending = self
-            .result_bytes_pending
-            .saturating_add(1 + payload_len as u64);
-        self.flush_write_buffer().await
+        self.write_rows(&mut batch).await
     }
 
-    async fn execute_explain(&mut self, query: &str) -> Result<()> {
+    async fn write_rows(&mut self, batch: &mut RowBatch) -> Result<()> {
+        if !batch.bytes().is_empty() {
+            self.stream.write_all(batch.bytes()).await?;
+            self.result_bytes_pending = self
+                .result_bytes_pending
+                .saturating_add(batch.bytes().len() as u64);
+            batch.clear();
+        }
+        Ok(())
+    }
+
+    async fn send_select_explanation(
+        &mut self,
+        explanation: &impl serde::Serialize,
+        analyze: bool,
+    ) -> Result<()> {
+        let json = serde_json::to_string_pretty(explanation)?;
+        let fields = [FieldDescription::new("QUERY PLAN", PgType::Jsonb)];
+        self.send_row_description(&fields).await?;
+        self.send_data_row(&[&json]).await?;
+        self.send_command_complete(if analyze {
+            "EXPLAIN ANALYZE"
+        } else {
+            "EXPLAIN"
+        })
+        .await
+    }
+
+    async fn execute_explain(
+        &mut self,
+        query: &str,
+        #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
+        controls: ExecutionControls,
+        #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
+        origin: PgQueryOrigin,
+    ) -> Result<()> {
         // TD-SPINE-6 round 3 (MED-1): the ONE shared EXPLAIN parser. pgwire's
         // private copy substring-matched "ANALYZE" in the option list, so
         // `EXPLAIN (ANALYZE off) INSERT …` EXECUTED the write; invalid option
@@ -4912,21 +5107,64 @@ impl PostgresProtocol {
         // SELECT route EXPLAIN (course-correction §5 / ADR-004): surface the
         // ComputeScheduler read-route decision as JSON. Additive — does not execute the
         // query. Catalog-free in P0 (routes on query shape).
-        if inner_upper.starts_with("SELECT") || inner_upper.starts_with("WITH") {
+        if starts_as_select_or_with(&inner_upper) {
             // Catalog-aware when a DmlService is available: discloses the planned
             // physical plan (access method, pushdowns, join/agg strategy) for native
             // PATH B queries, not just the route. EXPLAIN ANALYZE additionally executes
             // the (read-only) plan and reports measured rows + elapsed. Falls back to
             // route-only disclosure when no DmlService is available.
-            // TD-064: resolve EXPLAIN's schema/plan under the connection tenant.
-            let explain_tenant = self.pgwire_resolve_read_tenant().await;
-            // TD-ABAC-10b: EXPLAIN ANALYZE executes, so carry the exact whole
-            // session identity used by normal SELECT execution.
-            let session_identity = self.session.read().await.identity.clone();
-            let explain_identity = session_identity
-                .as_ref()
-                .map(proximadb_runtime::PortIdentity::from)
-                .unwrap_or_else(|| proximadb_runtime::PortIdentity::for_tenant(&explain_tenant));
+            let caller = self.select_identity().await;
+            #[cfg(feature = "native-sql-tiles")]
+            if let Some(dml) = self.dml_service.as_ref() {
+                let namespace = self.session.read().await.current_schema();
+                // The portal limit counts EXPLAIN rows (always one), not
+                // rows inside the instrumented SELECT. Keep hard error caps.
+                let mut controls = controls;
+                if controls.prepared_statement
+                    && matches!(controls.row_limit_mode, RowLimitMode::Truncate)
+                {
+                    controls.max_rows = None;
+                }
+                if let Some(outcome) = Box::pin(super::relational_pipeline::inspect_published(
+                    inner_query,
+                    dml,
+                    caller.clone(),
+                    &namespace,
+                    controls,
+                    is_analyze,
+                    origin != PgQueryOrigin::OrdinaryParameters,
+                ))
+                .await
+                {
+                    return match outcome {
+                        Ok(profile) => self.send_select_explanation(&profile, is_analyze).await,
+                        Err(message) => {
+                            // The engine or reader error may contain a private
+                            // URI or expression. Only propagate its classification.
+                            let code = super::relational_pipeline::split_coded_error(&message)
+                                .map(|(code, _)| code)
+                                .unwrap_or_else(|| {
+                                    if message.contains("query execution was cancelled") {
+                                        "57014"
+                                    } else {
+                                        "0A000"
+                                    }
+                                });
+                            self.send_error("ERROR", code, "native published inspection failed")
+                                .await
+                        }
+                    };
+                }
+            }
+            #[cfg(feature = "native-sql-tiles")]
+            if origin == PgQueryOrigin::PublishedBind {
+                // A prepared native inspection must never fall through to
+                // another route if its published binding has disappeared.
+                return self
+                    .send_error("ERROR", "0A000", "published inspection requires reprepare")
+                    .await;
+            }
+            let explain_identity = caller.as_borrowed();
             let routing = match self.dml_service.clone() {
                 Some(dml) if is_analyze => {
                     crate::network::postgres::relational_pipeline::explain_analyze_select_with_catalog(
@@ -4949,18 +5187,7 @@ impl PostgresProtocol {
                 ),
             };
             return match routing {
-                Ok(explanation) => {
-                    let json = serde_json::to_string_pretty(&explanation)?;
-                    let fields = vec![FieldDescription::new("QUERY PLAN", PgType::Jsonb)];
-                    self.send_row_description(&fields).await?;
-                    self.send_data_row(&[&json]).await?;
-                    let tag = if is_analyze {
-                        "EXPLAIN ANALYZE"
-                    } else {
-                        "EXPLAIN"
-                    };
-                    self.send_command_complete(tag).await
-                }
+                Ok(explanation) => self.send_select_explanation(&explanation, is_analyze).await,
                 Err(error) => {
                     self.send_error(
                         "ERROR",
@@ -5378,43 +5605,27 @@ impl PostgresProtocol {
         }
     }
 
-    fn extract_table_name(&self, query: &str) -> Option<String> {
-        // Simple extraction: look for FROM <table>. The scan is
-        // case-insensitive over a length-preserving uppercase copy, but the
-        // slice comes from the ORIGINAL text so the identifier keeps its
-        // as-spelled case (TD-OLAP-18: lowercasing here used to destroy the
-        // declared case, so `SELECT ... FROM CaseTbl` could never resolve
-        // against a declared-case catalog entry). Only the quote characters
-        // are stripped — the DOTTED QUALIFIER must survive, because the
-        // downstream legacy path (`CatalogManager::resolve_table`) parses
-        // `ns.table` for cross-namespace routing (dropping the qualifier, as
-        // `clean_identifier` does for column refs, broke
-        // `pgwire_enforces_cross_namespace_fk_referential_actions`).
-        let from_pos = find_ascii_ci(query, "FROM ")?;
-        let after_from = &query[from_pos + 5..];
+    fn legacy_table_from_query(query: &str) -> Result<Option<String>, &'static str> {
+        if let Some(table) = LegacySelect::source_table(query) {
+            return table;
+        }
+        // Preserve routing for extension SQL without a PostgreSQL SELECT AST.
+        let upper = match Self::screened(query) {
+            Some(screened) => screened.to_ascii_uppercase(),
+            None => return Ok(None),
+        };
+        if let Some(shape) = Self::legacy_unsupported_from_shape(&upper) {
+            return Err(shape);
+        }
+        let Some(from_pos) = Self::find_keyword_outside_literals(query, " FROM ") else {
+            return Ok(None);
+        };
+        let after_from = &query[from_pos + 6..];
         let table_end = after_from
             .find(|c: char| c.is_whitespace() || c == ';')
             .unwrap_or(after_from.len());
         let table = after_from[..table_end].trim();
-        if table.is_empty() {
-            None
-        } else {
-            // The ONE shared decoder (create/read symmetric).
-            Some(crate::core::utils::decode_identifier(table).to_string())
-        }
-    }
-
-    /// Extract vector from query string (e.g., '[0.1, 0.2, 0.3]')
-    fn extract_vector_from_query(&self, query: &str) -> Option<Vec<f32>> {
-        let start = query.find('[')?;
-        let end = query.find(']')?;
-        if end <= start {
-            return None;
-        }
-
-        let vector_str = &query[start + 1..end];
-        let values: Result<Vec<f32>, _> = vector_str.split(',').map(|s| s.trim().parse()).collect();
-        values.ok()
+        Ok((!table.is_empty()).then(|| crate::core::utils::decode_identifier(table).into_owned()))
     }
 
     /// Extract LIMIT value from query
@@ -5453,522 +5664,6 @@ impl PostgresProtocol {
         Some((Self::clean_identifier(column), value))
     }
 
-    fn extract_selected_column_names(query: &str) -> Vec<String> {
-        let Some(select_pos) = find_ascii_ci(query, "SELECT ") else {
-            return Vec::new();
-        };
-        let Some(from_pos) = find_ascii_ci(query, " FROM ") else {
-            return Vec::new();
-        };
-
-        let projection = query[select_pos + 7..from_pos].trim();
-        if projection == "*" {
-            return Vec::new();
-        }
-
-        projection
-            .split(',')
-            .filter_map(|requested| {
-                let column_name = requested
-                    .split_whitespace()
-                    .next()
-                    .map(Self::clean_identifier)
-                    .unwrap_or_default();
-                (!column_name.is_empty() && column_name != "*").then_some(column_name)
-            })
-            .collect()
-    }
-
-    fn extract_select_where_predicates(query: &str) -> Option<Vec<SelectPredicate>> {
-        let predicate = Self::extract_select_where_clause(query)?;
-        if predicate.is_empty() {
-            return None;
-        }
-
-        // OR detected: try to fold `col = v1 OR col = v2` into `col IN (v1, v2)`.
-        // Mixed-column OR, non-equality OR, and AND/OR combinations return None so
-        // the caller falls back to a full scan (over-inclusive but correct).
-        if Self::find_keyword_outside_literals(predicate, " OR ").is_some() {
-            return Self::try_fold_or_as_in(predicate).map(|p| vec![p]);
-        }
-
-        let mut predicates = Vec::new();
-        for part in Self::split_and_predicates(predicate) {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            predicates.push(Self::parse_select_predicate(part)?);
-        }
-
-        Some(predicates)
-    }
-
-    fn extract_legacy_select_predicates(query: &str) -> anyhow::Result<Vec<SelectPredicate>> {
-        let not_delimiter = |ch: char| {
-            ch.is_whitespace()
-                || (ch.is_ascii()
-                    && !crate::core::utils::is_identifier_byte(ch as u8)
-                    && !matches!(ch, '.' | '`' | '"' | '\''))
-        };
-        let mut search_from = 0usize;
-        let mut needs_full_validation = true;
-        let aware_where = loop {
-            let found = if needs_full_validation {
-                needs_full_validation = false;
-                crate::core::utils::find_ascii_ci_at_top_level_checked(query, "WHERE")
-                    .map_err(|reason| anyhow::anyhow!("malformed SELECT structure: {reason}"))?
-            } else {
-                crate::core::utils::find_ascii_ci_at_top_level(&query[search_from..], "WHERE")
-                    .map(|relative| search_from + relative)
-            };
-            let Some(position) = found else {
-                break None;
-            };
-            let end = position + "WHERE".len();
-            if query[..position]
-                .chars()
-                .next_back()
-                .is_none_or(not_delimiter)
-                && query[end..].chars().next().is_none_or(not_delimiter)
-            {
-                break Some(position);
-            }
-            search_from = end;
-        };
-        if Self::extract_select_where_clause(query).is_some() {
-            Self::extract_select_where_predicates(query)
-                .ok_or_else(|| anyhow::anyhow!("unsupported or malformed WHERE predicate"))
-        } else if aware_where.is_some() {
-            Err(anyhow::anyhow!("unsupported or malformed WHERE clause"))
-        } else {
-            Ok(Vec::new())
-        }
-    }
-
-    fn split_or_predicates(predicate: &str) -> Vec<&str> {
-        let mut parts = Vec::new();
-        let mut remaining = predicate;
-        loop {
-            let Some(index) = Self::find_keyword_outside_literals(remaining, " OR ") else {
-                parts.push(remaining);
-                break;
-            };
-            parts.push(&remaining[..index]);
-            remaining = &remaining[index + " OR ".len()..];
-        }
-        parts
-    }
-
-    /// Fold `col = v1 OR col = v2 OR ...` into `col IN (v1, v2, ...)`.
-    ///
-    /// Returns `None` for: multi-column OR, non-equality OR, compound branches
-    /// with AND, or empty input. Caller falls back to full scan on `None`.
-    fn try_fold_or_as_in(predicate: &str) -> Option<SelectPredicate> {
-        let parts = Self::split_or_predicates(predicate);
-        if parts.is_empty() {
-            return None;
-        }
-        let mut column_name: Option<String> = None;
-        let mut literals: Vec<String> = Vec::with_capacity(parts.len());
-        for part in parts {
-            let part = part.trim();
-            // Compound branch (AND inside OR) is not folded
-            if Self::find_keyword_outside_literals(part, " AND ").is_some() {
-                return None;
-            }
-            let (left, operator, right) = Self::split_comparison_predicate(part)?;
-            if operator != SelectPredicateOperator::Equal {
-                return None;
-            }
-            let col = Self::predicate_column_name(left)?;
-            match &column_name {
-                None => column_name = Some(col),
-                Some(existing) if existing.eq_ignore_ascii_case(&col) => {}
-                _ => return None,
-            }
-            literals.push(Self::strip_sql_literal(right));
-        }
-        Some(SelectPredicate {
-            column_name: column_name?,
-            condition: SelectPredicateCondition::In {
-                literals,
-                negated: false,
-            },
-        })
-    }
-
-    fn parse_select_predicate(predicate: &str) -> Option<SelectPredicate> {
-        if let Some((left, right)) = Self::split_keyword_predicate(predicate, " IS NOT NULL") {
-            if !right.trim().is_empty() {
-                return None;
-            }
-            return Some(SelectPredicate {
-                column_name: Self::predicate_column_name(left)?,
-                condition: SelectPredicateCondition::IsNull { negated: true },
-            });
-        }
-        if let Some((left, right)) = Self::split_keyword_predicate(predicate, " IS NULL") {
-            if !right.trim().is_empty() {
-                return None;
-            }
-            return Some(SelectPredicate {
-                column_name: Self::predicate_column_name(left)?,
-                condition: SelectPredicateCondition::IsNull { negated: false },
-            });
-        }
-        if let Some((left, right)) = Self::split_keyword_predicate(predicate, " NOT LIKE ") {
-            return Some(SelectPredicate {
-                column_name: Self::predicate_column_name(left)?,
-                condition: SelectPredicateCondition::Like {
-                    pattern: Self::strip_sql_literal(right),
-                    negated: true,
-                },
-            });
-        }
-        if let Some((left, right)) = Self::split_keyword_predicate(predicate, " LIKE ") {
-            return Some(SelectPredicate {
-                column_name: Self::predicate_column_name(left)?,
-                condition: SelectPredicateCondition::Like {
-                    pattern: Self::strip_sql_literal(right),
-                    negated: false,
-                },
-            });
-        }
-        if let Some((left, right)) = Self::split_keyword_predicate(predicate, " NOT IN ") {
-            return Some(SelectPredicate {
-                column_name: Self::predicate_column_name(left)?,
-                condition: SelectPredicateCondition::In {
-                    literals: Self::parse_sql_literal_list(right)?,
-                    negated: true,
-                },
-            });
-        }
-        if let Some((left, right)) = Self::split_keyword_predicate(predicate, " IN ") {
-            return Some(SelectPredicate {
-                column_name: Self::predicate_column_name(left)?,
-                condition: SelectPredicateCondition::In {
-                    literals: Self::parse_sql_literal_list(right)?,
-                    negated: false,
-                },
-            });
-        }
-
-        let (left, operator, right) = Self::split_comparison_predicate(predicate)?;
-        Some(SelectPredicate {
-            column_name: Self::predicate_column_name(left)?,
-            condition: SelectPredicateCondition::Comparison {
-                operator,
-                literal: Self::strip_sql_literal(right),
-            },
-        })
-    }
-
-    fn predicate_column_name(left: &str) -> Option<String> {
-        let column_name = Self::clean_identifier(left);
-        if column_name.is_empty() {
-            None
-        } else {
-            Some(column_name)
-        }
-    }
-
-    /// Extract `ORDER BY <col> [ASC|DESC] [NULLS FIRST|LAST] [, ...]`.
-    /// Returns one [`OrderByKey`] per declared column in declaration
-    /// order; the sort lex-orders across keys (first key is the
-    /// primary, then ties break by the next, etc.).
-    ///
-    /// Phase 2 of ADR-018: multi-column ORDER BY + explicit NULLS
-    /// placement. Postgres defaults: ASC → NULLS LAST, DESC → NULLS
-    /// FIRST. `Ok(None)` = no ORDER BY present; `Ok(keys)` = parsed
-    /// keys; `Err(reason)` = an ORDER BY clause IS present but cannot
-    /// be parsed — the caller must FAIL CLOSED (TD-185b): silently
-    /// returning unordered rows for an ordered query is a wrong
-    /// answer, not a graceful degradation.
-    fn extract_select_order_by(query: &str) -> Result<Option<Vec<OrderByKey>>, String> {
-        let upper = query.to_ascii_uppercase();
-        let Some(pos) = Self::find_order_by_clause(&upper) else {
-            return Ok(None);
-        };
-        let after = query[pos + " ORDER BY".len()..].trim();
-        // Terminate at LIMIT / OFFSET / `;` / end.
-        let upper_after = after.to_ascii_uppercase();
-        let mut end = after.len();
-        for terminator in [" LIMIT ", " OFFSET "] {
-            if let Some(idx) = Self::find_keyword_outside_literals(&upper_after, terminator)
-                && idx < end
-            {
-                end = idx;
-            }
-        }
-        let clause = after[..end].trim().trim_end_matches(';').trim();
-        if clause.is_empty() {
-            return Err("ORDER BY clause is empty".to_string());
-        }
-        // Split on top-level commas (literal-aware).
-        let segments = Self::split_top_level_commas(clause);
-        if segments.is_empty() {
-            return Err("ORDER BY clause could not be segmented".to_string());
-        }
-        let mut keys: Vec<OrderByKey> = Vec::with_capacity(segments.len());
-        for raw in segments {
-            let Some(parsed) = Self::parse_one_order_by_key(raw.trim()) else {
-                return Err(format!(
-                    "ORDER BY key `{}` is not a supported \
-                     `<col> [ASC|DESC] [NULLS FIRST|LAST]` form on the legacy \
-                     single-table reader (TD-185b)",
-                    raw.trim()
-                ));
-            };
-            keys.push(parsed);
-        }
-        Ok(Some(keys))
-    }
-
-    /// Locate the top-level `ORDER BY` keyword in an uppercased query.
-    /// Unlike a bare `" ORDER BY "` probe, this also matches a clause at
-    /// end-of-string (`… ORDER BY` with nothing after — TD-185b must ERROR
-    /// on that, not silently return unordered rows) and requires a
-    /// non-identifier boundary after `BY`, so `ORDER BYZ`-style text never
-    /// matches. Literal-aware (`ORDER BY` inside a single-quoted string is
-    /// skipped) AND paren-aware: the `ORDER BY` inside a window's
-    /// `OVER (… ORDER BY …)` is a window specification, not the result
-    /// ordering — matching it turned the key into expression tail text (the
-    /// `ts) as delta from cpu` failure the pgwire-accuracy lane caught).
-    fn find_order_by_clause(upper: &str) -> Option<usize> {
-        let mut in_single_quote = false;
-        let mut paren_depth = 0usize;
-        let bytes = upper.as_bytes();
-        let mut index = 0usize;
-        while index < bytes.len() {
-            let ch = upper[index..].chars().next()?;
-            if ch == '\'' {
-                // '' inside a literal is an escaped quote, not a boundary.
-                if in_single_quote && bytes.get(index + 1) == Some(&b'\'') {
-                    index += 2;
-                    continue;
-                }
-                in_single_quote = !in_single_quote;
-                index += 1;
-                continue;
-            }
-            match ch {
-                '(' => paren_depth += 1,
-                ')' => paren_depth = paren_depth.saturating_sub(1),
-                _ => {}
-            }
-            if paren_depth == 0 && !in_single_quote && upper[index..].starts_with(" ORDER BY") {
-                let after = index + " ORDER BY".len();
-                let boundary = bytes
-                    .get(after)
-                    .is_none_or(|b| !crate::core::utils::is_identifier_byte(*b));
-                if boundary {
-                    return Some(index);
-                }
-            }
-            index += ch.len_utf8();
-        }
-        None
-    }
-
-    /// Extract `(source_column, alias)` pairs from the projection list so an
-    /// ORDER BY key can resolve through an output alias (TD-185b):
-    /// `SELECT k.k_person2 AS friend … ORDER BY friend` yields
-    /// `("k_person2", "friend")`. Only explicit `AS` aliases are recognized —
-    /// the implicit `expr alias` form is ambiguous with expression text.
-    fn extract_projection_aliases(query: &str) -> Vec<(String, String)> {
-        let Some(select_pos) = find_ascii_ci(query, "SELECT ") else {
-            return Vec::new();
-        };
-        let Some(from_pos) = find_ascii_ci(query, " FROM ") else {
-            return Vec::new();
-        };
-        let projection = query[select_pos + 7..from_pos].trim();
-        if projection.is_empty() || projection == "*" {
-            return Vec::new();
-        }
-        Self::split_top_level_commas(projection)
-            .iter()
-            .filter_map(|item| {
-                let item = item.trim();
-                let item_upper = item.to_ascii_uppercase();
-                let as_pos = Self::find_keyword_outside_literals(&item_upper, " AS ")?;
-                let source = Self::clean_identifier(item[..as_pos].trim());
-                let alias = Self::clean_identifier(item[as_pos + " AS ".len()..].trim());
-                (!source.is_empty() && !alias.is_empty() && alias != "*").then_some((source, alias))
-            })
-            .collect()
-    }
-
-    /// Parse one `<col> [ASC|DESC] [NULLS FIRST|NULLS LAST]` segment.
-    fn parse_one_order_by_key(segment: &str) -> Option<OrderByKey> {
-        if segment.is_empty() {
-            return None;
-        }
-        let segment_upper = segment.to_ascii_uppercase();
-        // 1. Strip optional NULLS clause from the end.
-        let (without_nulls, nulls_first) =
-            if let Some(stripped_upper) = segment_upper.strip_suffix(" NULLS FIRST") {
-                (
-                    segment[..stripped_upper.len()].trim().to_string(),
-                    Some(true),
-                )
-            } else if let Some(stripped_upper) = segment_upper.strip_suffix(" NULLS LAST") {
-                (
-                    segment[..stripped_upper.len()].trim().to_string(),
-                    Some(false),
-                )
-            } else {
-                (segment.to_string(), None)
-            };
-        // 2. Strip optional ASC/DESC from the (post-NULLS) end.
-        let without_nulls_upper = without_nulls.to_ascii_uppercase();
-        let (col_str, desc) =
-            if let Some(stripped_upper) = without_nulls_upper.strip_suffix(" DESC") {
-                (
-                    without_nulls[..stripped_upper.len()].trim().to_string(),
-                    true,
-                )
-            } else if let Some(stripped_upper) = without_nulls_upper.strip_suffix(" ASC") {
-                (
-                    without_nulls[..stripped_upper.len()].trim().to_string(),
-                    false,
-                )
-            } else {
-                (without_nulls, false)
-            };
-        // 3. Apply Postgres NULL-placement default if not explicit:
-        // ASC → NULLS LAST, DESC → NULLS FIRST.
-        let nulls_first = nulls_first.unwrap_or(desc);
-        let column = Self::clean_identifier(&col_str);
-        if column.is_empty() {
-            return None;
-        }
-        Some(OrderByKey {
-            column,
-            desc,
-            nulls_first,
-        })
-    }
-
-    /// Split `s` on commas that aren't inside string literals. Used by
-    /// the ORDER BY multi-column parser so a literal like `'a, b'`
-    /// inside an expression doesn't false-split.
-    fn split_top_level_commas(s: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut buf = String::new();
-        let mut in_str = false;
-        let mut quote: char = '"';
-        for c in s.chars() {
-            if in_str {
-                buf.push(c);
-                if c == quote {
-                    in_str = false;
-                }
-                continue;
-            }
-            match c {
-                '\'' | '"' => {
-                    quote = c;
-                    in_str = true;
-                    buf.push(c);
-                }
-                ',' => {
-                    out.push(std::mem::take(&mut buf));
-                }
-                _ => buf.push(c),
-            }
-        }
-        if !buf.is_empty() {
-            out.push(buf);
-        }
-        out
-    }
-
-    fn extract_select_where_clause(query: &str) -> Option<&str> {
-        // WHERE locate via the crate's TOP-LEVEL scanner (depth- and
-        // quote-aware). The boundary check excludes identifier bytes,
-        // '.', AND quote/delimiter bytes — a backtick-quoted column
-        // NAMED `where` passed the old check and gutted the predicate
-        // into a silent unfiltered scan.
-        let not_delimiter = |ch: char| {
-            ch.is_whitespace()
-                || (ch.is_ascii()
-                    && !crate::core::utils::is_identifier_byte(ch as u8)
-                    && !matches!(ch, '.' | '`' | '"' | '\''))
-        };
-        let mut predicate = {
-            let mut found = None;
-            let mut search_from = 0usize;
-            while let Some(rel) =
-                crate::core::utils::find_ascii_ci_at_top_level(&query[search_from..], "WHERE")
-            {
-                let pos = search_from + rel;
-                let end = pos + 5;
-                let boundary = query[..pos].chars().next_back().is_none_or(not_delimiter)
-                    && query[end..].chars().next().is_none_or(not_delimiter);
-                if boundary {
-                    found = Some(&query[end..]);
-                    break;
-                }
-                search_from = end;
-            }
-            found?.trim()
-        };
-        for terminator in ["ORDER BY", "GROUP BY", "LIMIT", "OFFSET"] {
-            // Iterate ALL occurrences until one passes the boundary test —
-            // a first match inside `limit_val` must not hide a later real
-            // terminator; the shared not_delimiter class also rejects
-            // qualified ('t.limit') and backtick-quoted (`limit`) names.
-            let mut search_from = 0usize;
-            while let Some(rel) = crate::core::utils::find_ascii_ci_at_top_level(
-                &predicate[search_from..],
-                terminator,
-            ) {
-                let pos = search_from + rel;
-                let end = pos + terminator.len();
-                let boundary = predicate[..pos]
-                    .chars()
-                    .next_back()
-                    .is_none_or(not_delimiter)
-                    && predicate[end..].chars().next().is_none_or(not_delimiter);
-                if boundary {
-                    predicate = predicate[..pos].trim();
-                    break;
-                }
-                search_from = pos + terminator.len();
-            }
-        }
-        Some(predicate.trim_end_matches(';').trim())
-    }
-
-    fn split_and_predicates(predicate: &str) -> Vec<&str> {
-        let mut parts = Vec::new();
-        let mut remaining = predicate;
-        loop {
-            let Some(index) = Self::find_keyword_outside_literals(remaining, " AND ") else {
-                parts.push(remaining);
-                break;
-            };
-            parts.push(&remaining[..index]);
-            remaining = &remaining[index + " AND ".len()..];
-        }
-        parts
-    }
-
-    fn split_keyword_predicate<'a>(
-        predicate: &'a str,
-        keyword: &str,
-    ) -> Option<(&'a str, &'a str)> {
-        let index = Self::find_keyword_outside_literals(predicate, keyword)?;
-        let left = predicate[..index].trim();
-        let right = predicate[index + keyword.len()..].trim();
-        if left.is_empty() {
-            return None;
-        }
-        Some((left, right))
-    }
-
     fn find_keyword_outside_literals(haystack: &str, keyword: &str) -> Option<usize> {
         let mut in_single_quote = false;
         let mut chars = haystack.char_indices().peekable();
@@ -5982,33 +5677,11 @@ impl PostgresProtocol {
                 continue;
             }
             if !in_single_quote
-                && haystack[index..].len() >= keyword.len()
-                && haystack[index..index + keyword.len()].eq_ignore_ascii_case(keyword)
+                && haystack
+                    .get(index..index + keyword.len())
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(keyword))
             {
                 return Some(index);
-            }
-        }
-        None
-    }
-
-    fn split_comparison_predicate(
-        predicate: &str,
-    ) -> Option<(&str, SelectPredicateOperator, &str)> {
-        for (token, operator) in [
-            ("<>", SelectPredicateOperator::NotEqual),
-            ("!=", SelectPredicateOperator::NotEqual),
-            (">=", SelectPredicateOperator::GreaterThanOrEqual),
-            ("<=", SelectPredicateOperator::LessThanOrEqual),
-            ("=", SelectPredicateOperator::Equal),
-            (">", SelectPredicateOperator::GreaterThan),
-            ("<", SelectPredicateOperator::LessThan),
-        ] {
-            if let Some(index) = predicate.find(token) {
-                let left = predicate[..index].trim();
-                let right = predicate[index + token.len()..].trim();
-                if !left.is_empty() && !right.is_empty() {
-                    return Some((left, operator, right));
-                }
             }
         }
         None
@@ -6020,71 +5693,6 @@ impl PostgresProtocol {
             return literal[1..literal.len() - 1].replace("''", "'");
         }
         literal.trim_matches('"').to_string()
-    }
-
-    fn parse_sql_literal_list(literal_list: &str) -> Option<Vec<String>> {
-        let literal_list = literal_list
-            .trim()
-            .trim_end_matches(';')
-            .trim()
-            .strip_prefix('(')?
-            .strip_suffix(')')?;
-        let mut literals = Vec::new();
-        let mut part_start = 0usize;
-        let mut in_single_quote = false;
-        let mut chars = literal_list.char_indices().peekable();
-        while let Some((index, ch)) = chars.next() {
-            if ch == '\'' {
-                if in_single_quote && chars.peek().is_some_and(|(_, next)| *next == '\'') {
-                    chars.next();
-                } else {
-                    in_single_quote = !in_single_quote;
-                }
-                continue;
-            }
-            if ch == ',' && !in_single_quote {
-                let literal = literal_list[part_start..index].trim();
-                if literal.is_empty() {
-                    return None;
-                }
-                literals.push(Self::strip_sql_literal(literal));
-                part_start = index + ch.len_utf8();
-            }
-        }
-        let literal = literal_list[part_start..].trim();
-        if literal.is_empty() || in_single_quote {
-            return None;
-        }
-        literals.push(Self::strip_sql_literal(literal));
-        Some(literals)
-    }
-
-    fn extract_select_limit(query: &str) -> Option<usize> {
-        // The AWARE top-level scanner, LAST occurrence (rfind parity) —
-        // a LIMIT inside a trailing comment or string literal silently
-        // truncated results ('-- LIMIT 1' returned 1 row instead of 5).
-        let bytes = query.as_bytes();
-        let mut last: Option<usize> = None;
-        let mut search_from = 0usize;
-        while let Some(rel) =
-            crate::core::utils::find_ascii_ci_at_top_level(&query[search_from..], "LIMIT")
-        {
-            let pos = search_from + rel;
-            let end = pos + 5;
-            let boundary = pos > 0
-                && !crate::core::utils::is_identifier_byte(bytes[pos - 1])
-                && bytes[pos - 1] != b'.'
-                && bytes[pos - 1] != b'`'
-                && (end >= bytes.len() || !crate::core::utils::is_identifier_byte(bytes[end]));
-            if boundary {
-                last = Some(pos);
-            }
-            search_from = pos + 5;
-        }
-        let limit_pos = last?;
-        let after_limit = query[limit_pos + 5..].trim().trim_end_matches(';').trim();
-        let token = after_limit.split_whitespace().next()?;
-        token.parse::<usize>().ok()
     }
 
     fn clean_identifier(identifier: &str) -> String {
@@ -6118,63 +5726,6 @@ impl PostgresProtocol {
         multimodal_router::detect_store_type_from_query(query, table_name, None)
     }
 
-    /// Execute a query against a vector collection
-    async fn execute_collection_query(
-        &mut self,
-        collection_name: &str,
-        _query: &str,
-    ) -> Result<()> {
-        // TD-064 S3 (read-side): scope collection resolution by the connection's
-        // catalog/tenant so a plain `SELECT * FROM <collection>` cannot reveal
-        // another tenant's collection metadata (name/dimension/vector_count).
-        // Mirrors the vector-search gate (S2): a cross-tenant or missing
-        // collection resolves to `Ok(None)` → empty result (single-tenant
-        // deployments stay unscoped, so no behavior change there).
-        let tenant_id = self.pgwire_resolve_read_tenant().await;
-        let tenant_scope = (!tenant_id.is_empty()).then_some(tenant_id.as_str());
-        // Check if collection exists (tenant-scoped)
-        match self
-            .collection_port
-            .get_collection(collection_name, tenant_scope)
-            .await
-        {
-            Ok(Some(collection)) => {
-                // Return collection info
-                let fields = vec![
-                    FieldDescription::new("collection_name", PgType::Text),
-                    FieldDescription::new("dimension", PgType::Int4),
-                    FieldDescription::new("vector_count", PgType::Int8),
-                ];
-                self.send_row_description(&fields).await?;
-
-                // Get name and dimension from config
-                let name = collection
-                    .config
-                    .as_ref()
-                    .map_or_else(|| collection.id.clone(), |c| c.name.clone());
-                let dim = collection
-                    .config
-                    .as_ref()
-                    .map_or_else(|| "0".to_string(), |c| c.dimension.to_string());
-                let count = collection
-                    .stats
-                    .as_ref()
-                    .map_or_else(|| "0".to_string(), |s| s.vector_count.to_string());
-
-                self.send_data_row(&[&name, &dim, &count]).await?;
-                self.send_command_complete("SELECT 1").await
-            }
-            Ok(None) => {
-                // Collection not found, return empty
-                self.send_empty_result().await
-            }
-            Err(e) => {
-                warn!("Collection query error: {}", e);
-                self.send_empty_result().await
-            }
-        }
-    }
-
     /// Execute a relational query against a cataloged table.
     async fn execute_relational_query(&mut self, query: &str, table_name: &str) -> Result<()> {
         // (the fetch-phase debug! lives in legacy_relational_select_result)
@@ -6187,27 +5738,8 @@ impl PostgresProtocol {
             .await?;
         self.send_row_description(&fields).await?;
 
-        // The SQL LIMIT: with an ORDER BY the fetch retrieved every matching
-        // row (sorted above) and the limit is applied HERE; without one the
-        // scan already pushed it down.
-        let limit = Self::extract_select_limit(query);
-        let mut rows_sent = 0usize;
-        for row in result.rows {
-            // Text-encode each column via the shared nullable converter: SQL NULL
-            // (ProximaValue::Null) → None → pgwire `-1` length sentinel (see
-            // send_data_row_nullable). Non-null values render identically to the
-            // legacy simple-query encoder.
-            let values = row
-                .iter()
-                .map(super::relational_pipeline::wire_text)
-                .collect::<Vec<_>>();
-            self.send_data_row_nullable(&values).await?;
-            rows_sent += 1;
-            if limit.is_some_and(|limit| rows_sent >= limit) {
-                break;
-            }
-        }
-
+        let rows_sent = result.rows.len();
+        self.send_pipeline_rows(&result.rows).await?;
         self.send_command_complete(&format!("SELECT {}", rows_sent))
             .await
     }
@@ -6229,31 +5761,22 @@ impl PostgresProtocol {
     )> {
         debug!("Executing relational query on table: {}", table_name);
 
-        let projection_column_names = Self::extract_selected_column_names(query);
+        let legacy = LegacySelect::parse(query)?;
+        let projection_column_names = legacy.columns.as_slice();
 
         let dml_service = self
             .dml_service
             .clone()
             .ok_or_else(|| anyhow!("no DML service for the legacy single-table reader"))?;
 
-        let limit = Self::extract_select_limit(query);
-        let order_by = match Self::extract_select_order_by(query) {
-            Ok(Some(keys)) => Some(keys),
-            Ok(None) => None,
-            // TD-185b: an unparsable ORDER BY must error, never silently
-            // degrade to storage order.
-            Err(reason) => return Err(anyhow!("{reason}")),
-        };
+        let limit = legacy.limit()?;
+        let order_by = &legacy.order_by;
         // Fetch all matching rows BEFORE LIMIT when we need to ORDER BY —
         // sorting then truncating is the only correct semantics. With no
         // ORDER BY the planner keeps the limit pushdown.
-        let scan_limit = if order_by.is_some() { None } else { limit };
+        let scan_limit = limit.filter(|&limit| limit == 0 || order_by.is_empty());
 
-        // Prefer the faithful boolean WHERE tree (OR / mixed-AND-OR / grouped
-        // predicates push into the scan, reusing the UPDATE/DELETE tree
-        // machinery). If sqlparser can't parse the query (pg-specific syntax)
-        // or its WHERE has an unsupported expression, fall back to the legacy
-        // string-predicate path — over-inclusive full scan, never empty.
+        // Resolve the boolean WHERE tree through the record reader.
         // TD-ABAC-10c (ADR-087): this LEGACY fallback has no row-filter wiring,
         // so under an armed enforcer + a client subject it would serve
         // unenforced rows — the bypass this closes. It fails CLOSED instead of
@@ -6279,37 +5802,46 @@ impl PostgresProtocol {
         let mut result = match SqlFrontendParser::new().parse_select_where_clause(query) {
             Ok(where_clause) => {
                 dml_service
-                    .select_table_records_with_projection_where(
+                    .select_table_records_with_checked_where(
                         table_name,
-                        &projection_column_names,
+                        projection_column_names,
                         scan_limit,
                         where_clause.as_ref(),
+                        &legacy.quoted_predicate_columns,
                         read_tenant_ctx.as_ref(),
                     )
                     .await?
             }
-            Err(_) => {
-                // The aware gate distinguishes a WHERE-less query from a
-                // present but unsupported predicate. The latter must fail
-                // closed instead of becoming an unfiltered legacy scan.
-                let predicates = Self::extract_legacy_select_predicates(query)?;
-                dml_service
-                    .select_table_records_with_projection(
-                        table_name,
-                        &projection_column_names,
-                        scan_limit,
-                        &predicates,
-                        read_tenant_ctx.as_ref(),
-                    )
-                    .await?
+            // Constant arithmetic that overflows or divides by zero is
+            // PostgreSQL's 22003 / 22012, not an unsupported predicate.
+            Err(error)
+                if proximadb_catalog::relational::find_relational_constraint_violation(&error)
+                    .is_some() =>
+            {
+                return Err(error);
+            }
+            // One reader reads a WHERE, for a SELECT as for an UPDATE and a
+            // DELETE: what it cannot read is refused, never read another way.
+            Err(error) => {
+                debug!("WHERE predicate refused: {error:#}");
+                return Err(LegacySelectUnsupported("this WHERE predicate").into());
             }
         };
+        if !legacy.resolves_exact_quotes(
+            result
+                .selected_columns
+                .iter()
+                .map(|column| column.name.as_str()),
+        ) {
+            return Err(LegacySelectUnsupported("a quoted column absent from the catalog").into());
+        }
         let fields = result
             .selected_columns
             .iter()
-            .map(|column| {
+            .enumerate()
+            .map(|(index, column)| {
                 FieldDescription::new(
-                    &column.name,
+                    legacy.column_label(index, &column.name),
                     pg_type_for_catalog_data_type(&column.data_type),
                 )
             })
@@ -6317,10 +5849,10 @@ impl PostgresProtocol {
 
         // Apply ORDER BY if present (ADR-018 Phase 2: multi-column +
         // NULLS handling). Each key compares by value
-        // (`relational_pipeline::order_of`), the first key that differs
+        // (`proximadb_data_model::value_order::order_of`), the first key that differs
         // deciding the row. It used to compare the cells' text, which is
         // not the numbers' order: `ORDER BY id` answered 1, 2, 20, 3, 30.
-        if let Some(keys) = order_by.as_ref() {
+        if !order_by.is_empty() {
             // Resolve each key's column to its row index up-front so
             // the per-row hot path is `Vec<usize>` lookups, not
             // string matching. TD-185b: keys resolve against projected
@@ -6329,39 +5861,41 @@ impl PostgresProtocol {
             // a warn-and-skip — silently returning storage order for
             // an ordered query is a wrong answer (the graph-LDBC
             // ORDER BY drop this closes).
-            let aliases = Self::extract_projection_aliases(query);
-            let mut resolved: Vec<(usize, bool, bool)> = Vec::with_capacity(keys.len());
-            let mut unresolved: Vec<&str> = Vec::new();
-            for k in keys {
-                let idx = result
-                    .selected_columns
+            let mut resolved: Vec<(usize, bool, bool)> = Vec::with_capacity(order_by.len());
+            for k in order_by {
+                let mut outputs = fields
                     .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(&k.column))
+                    .enumerate()
+                    .filter(|(_, field)| !k.qualified && field.name == k.column)
+                    .map(|(index, _)| index);
+                let idx = match outputs.next() {
+                    Some(first) => {
+                        if outputs.any(|other| {
+                            result.selected_columns[first].name
+                                != result.selected_columns[other].name
+                        }) {
+                            return Err(
+                                LegacySelectUnsupported("an ambiguous ORDER BY name").into()
+                            );
+                        }
+                        Some(first)
+                    }
+                    None => DmlService::select_column_index(
+                        &result.selected_columns,
+                        &k.column,
+                        !k.quoted && legacy.columns.is_empty(),
+                    )
                     .or_else(|| {
-                        aliases
-                            .iter()
-                            .find(|(_, alias)| alias.eq_ignore_ascii_case(&k.column))
-                            .and_then(|(source, _)| {
-                                result
-                                    .selected_columns
-                                    .iter()
-                                    .position(|c| c.name.eq_ignore_ascii_case(source))
-                            })
-                    });
-                match idx {
-                    Some(i) => resolved.push((i, k.desc, k.nulls_first)),
-                    None => unresolved.push(&k.column),
-                }
-            }
-            if !unresolved.is_empty() {
-                return Err(anyhow!(
-                    "ORDER BY column(s) `{}` do not resolve to a projected column or \
-                     alias on the legacy single-table reader (TD-185b). Include them in \
-                     the SELECT projection, order by a projected alias, or rewrite the \
-                     query into a relational-pipeline shape (join/GROUP BY/derived \
-                     table/materialized table).",
-                    unresolved.join("`, `")
-                ));
+                        if k.quoted {
+                            return None;
+                        }
+                        legacy.unquoted_projection_index(&k.column)
+                    }),
+                };
+                let idx = idx.ok_or(LegacySelectUnsupported(
+                    "ORDER BY keys that do not resolve to a projected column or alias",
+                ))?;
+                resolved.push((idx, k.descending, k.nulls_first));
             }
             if !resolved.is_empty() {
                 result.rows.sort_by(|a, b| {
@@ -6391,7 +5925,7 @@ impl PostgresProtocol {
                         let (Some(av), Some(bv)) = (a_val, b_val) else {
                             continue;
                         };
-                        let cmp = super::relational_pipeline::order_of(av, bv);
+                        let cmp = proximadb_data_model::value_order::order_of(av, bv);
                         let cmp = if *desc { cmp.reverse() } else { cmp };
                         if cmp != std::cmp::Ordering::Equal {
                             return cmp;
@@ -6402,6 +5936,9 @@ impl PostgresProtocol {
             }
         }
 
+        if let Some(limit) = limit {
+            result.rows.truncate(limit);
+        }
         Ok((fields, result))
     }
     /// Execute a document store query
@@ -7713,61 +7250,14 @@ impl PostgresProtocol {
                             "{} executed via DmlService",
                             verb.as_str()
                         );
-                        // Mandate #16b: invalidate the tenant-scoped OLAP result
-                        // cache for the written table (default-OFF no-op).
-                        super::relational_pipeline::invalidate_olap_result_cache_for(
-                            &write_tenant,
-                            &table,
-                        )
-                        .await;
                         self.send_command_complete(&verb.command_tag(result.rows_affected))
                             .await
                     }
                     Err(AutocommitFailure::Atomic(error)) => {
-                        return self
-                            .send_autocommit_atomic_failure(error, &write_tenant, &table)
-                            .await;
+                        return self.send_autocommit_atomic_failure(error).await;
                     }
                     Err(AutocommitFailure::Statement(e)) => {
-                        if let Some((resource, holder)) =
-                            crate::errors::extract_dml_lock_conflict(&e)
-                        {
-                            let msg = match holder {
-                                Some(h) => {
-                                    format!("lock not available on {resource} (held by {h})")
-                                }
-                                None => format!("lock not available on {resource}"),
-                            };
-                            warn!("DmlService {} blocked by DML lock: {msg}", verb.as_str());
-                            return self.send_error("ERROR", "55P03", &msg).await;
-                        }
-                        match verb {
-                            DmlVerb::Update => {
-                                // DmlService UPDATE returns error for
-                                // not-implemented. This is expected — UPDATE
-                                // requires a delete + insert pattern.
-                                warn!("DmlService UPDATE: {}", e);
-                                let code = dml_error_sqlstate(&e, "0A000");
-                                self.send_error("ERROR", code, &format!("{}", e)).await
-                            }
-                            other => {
-                                warn!("DmlService {} failed: {}", other.as_str(), e);
-                                // TD-DML-1: an integrity violation (INSERT or any
-                                // UPSERT spelling) carries its own SQLSTATE
-                                // (23505/23503/23514/21000) so drivers can key
-                                // on it. A missing table or column has its own
-                                // class; anything else is an internal error (the
-                                // old 42P01 catch-all called a bad value a
-                                // missing table).
-                                let code = dml_error_sqlstate(&e, "XX000");
-                                self.send_error(
-                                    "ERROR",
-                                    code,
-                                    &format!("{} failed: {}", other.failure_label(), e),
-                                )
-                                .await
-                            }
-                        }
+                        self.send_dml_statement_error(verb, e).await
                     }
                 }
             }
@@ -7782,15 +7272,59 @@ impl PostgresProtocol {
             }
             Err(e) => {
                 warn!("Failed to parse {}: {}", verb.as_str(), e);
-                self.send_error("ERROR", "42601", &format!("Parse error: {}", e))
-                    .await
+                // A WHERE whose constant arithmetic overflows or divides by
+                // zero is a typed violation (22003 / 22012), as PostgreSQL
+                // answers it; anything else here is a syntax error.
+                let code = dml_error_sqlstate(&e, "42601");
+                let message = if code == "42601" {
+                    format!("Parse error: {e}")
+                } else {
+                    e.to_string()
+                };
+                self.send_error("ERROR", code, &message).await
             }
         }
     }
 
-    /// Detect store type for INSERT from table name or query content
-    fn detect_insert_store_type(&self, table_name: &str, query: &str) -> DataModel {
-        multimodal_router::detect_store_type_from_query(query, table_name, None)
+    /// The ErrorResponse of a DML statement DmlService refused.
+    async fn send_dml_statement_error(&mut self, verb: DmlVerb, e: anyhow::Error) -> Result<()> {
+        if let Some((resource, holder)) = crate::errors::extract_dml_lock_conflict(&e) {
+            let msg = match holder {
+                Some(h) => {
+                    format!("lock not available on {resource} (held by {h})")
+                }
+                None => format!("lock not available on {resource}"),
+            };
+            warn!("DmlService {} blocked by DML lock: {msg}", verb.as_str());
+            return self.send_error("ERROR", "55P03", &msg).await;
+        }
+        match verb {
+            DmlVerb::Update => {
+                // DmlService UPDATE returns error for
+                // not-implemented. This is expected — UPDATE
+                // requires a delete + insert pattern.
+                warn!("DmlService UPDATE: {}", e);
+                let code = dml_error_sqlstate(&e, "0A000");
+                self.send_error("ERROR", code, &format!("{}", e)).await
+            }
+            other => {
+                warn!("DmlService {} failed: {}", other.as_str(), e);
+                // TD-DML-1: an integrity violation (INSERT or any
+                // UPSERT spelling) carries its own SQLSTATE
+                // (23505/23503/23514/21000) so drivers can key
+                // on it. A missing table or column has its own
+                // class; anything else is an internal error (the
+                // old 42P01 catch-all called a bad value a
+                // missing table).
+                let code = dml_error_sqlstate(&e, "XX000");
+                self.send_error(
+                    "ERROR",
+                    code,
+                    &format!("{} failed: {}", other.failure_label(), e),
+                )
+                .await
+            }
+        }
     }
 
     /// Execute DELETE through canonical catalog-backed DML.
@@ -7896,495 +7430,6 @@ impl PostgresProtocol {
         }
     }
 
-    // ========================================================================
-    // COPY Command Support (Bulk Data Transfer)
-    // ========================================================================
-
-    /// Execute COPY command for bulk data transfer
-    /// Supports:
-    /// - COPY table FROM STDIN [WITH (FORMAT ARROW)]  - Arrow IPC format (most efficient)
-    /// - COPY table FROM STDIN [WITH (FORMAT CSV)]    - CSV format
-    /// - COPY table FROM STDIN [WITH (FORMAT BINARY)] - PostgreSQL binary format
-    /// - COPY table FROM STDIN                        - Text format (default)
-    async fn execute_copy(&mut self, query: &str) -> Result<()> {
-        let upper = query.to_uppercase();
-
-        // Parse COPY command: COPY table FROM STDIN [WITH (...)]
-        if !upper.contains("FROM STDIN") {
-            // COPY TO is not supported (export)
-            return self
-                .send_error(
-                    "ERROR",
-                    "0A000",
-                    "COPY TO is not supported; use SELECT queries",
-                )
-                .await;
-        }
-
-        // Extract table name
-        let copy_pos =
-            find_ascii_ci(query, "COPY ").ok_or_else(|| anyhow::anyhow!("Invalid COPY syntax"))?;
-        let after_copy = query[copy_pos + 5..].trim();
-        let table_end = after_copy
-            .find(|c: char| c.is_whitespace() || c == '(')
-            .unwrap_or(after_copy.len());
-        let table_name = after_copy[..table_end].trim().to_lowercase();
-
-        if table_name.is_empty() {
-            return self
-                .send_error("ERROR", "42601", "Table name required for COPY")
-                .await;
-        }
-
-        // Detect format from WITH clause
-        let format = self.detect_copy_format(&upper);
-
-        debug!("COPY {} FROM STDIN with format {:?}", table_name, format);
-
-        // Detect store type
-        let store_type = self.detect_insert_store_type(&table_name, &upper);
-
-        // TD-PGWIRE-COPY-1: COPY is a pgwire write like INSERT — it resolves the
-        // same tenant, passes the same primary-pod gate, and ingests through the
-        // tenant-scoped insert-only path (`copy_insert`) instead of the unscoped
-        // `insert_batch`. Gate BEFORE CopyInResponse so
-        // a misrouted client never streams its payload to the wrong pod.
-        let write_tenant = match self
-            .resolve_write_tenant_gated("COPY into", &table_name)
-            .await?
-        {
-            Some(write_tenant) => write_tenant,
-            None => return Ok(()),
-        };
-        let tenant_ctx =
-            crate::storage::tenant::context::TenantContext::for_tenant_id(write_tenant.clone());
-
-        // Send CopyInResponse to signal client to start sending data
-        self.send_copy_in_response(&format).await?;
-
-        // Receive and process COPY data
-        let row_count = self
-            .receive_copy_data(&table_name, store_type, &format, &tenant_ctx)
-            .await?;
-
-        // Send command complete
-        self.send_command_complete(&format!("COPY {}", row_count))
-            .await
-    }
-
-    /// Detect COPY format from WITH clause
-    fn detect_copy_format(&self, query: &str) -> CopyFormat {
-        if query.contains("FORMAT ARROW") || query.contains("FORMAT 'ARROW'") {
-            CopyFormat::Arrow
-        } else if query.contains("FORMAT CSV") || query.contains("FORMAT 'CSV'") {
-            CopyFormat::Csv
-        } else if query.contains("FORMAT BINARY") || query.contains("FORMAT 'BINARY'") {
-            CopyFormat::Binary
-        } else {
-            CopyFormat::Text
-        }
-    }
-
-    /// Send CopyInResponse message
-    async fn send_copy_in_response(&mut self, format: &CopyFormat) -> Result<()> {
-        // CopyInResponse format:
-        // - overall format (0=text, 1=binary)
-        // - number of columns (int16)
-        // - format codes for each column (int16 each)
-
-        let overall_format: i8 = match format {
-            CopyFormat::Binary | CopyFormat::Arrow => 1, // Binary
-            _ => 0,                                      // Text
-        };
-
-        // For simplicity, use 2 columns (id, vector) with matching format
-        let num_columns: i16 = 2;
-        let format_code: i16 = overall_format as i16;
-
-        let len = 4 + 1 + 2 + (num_columns as usize * 2);
-        self.write_buffer.put_u8(b'G'); // CopyInResponse
-        self.write_buffer.put_i32(len as i32);
-        self.write_buffer.put_i8(overall_format);
-        self.write_buffer.put_i16(num_columns);
-        for _ in 0..num_columns {
-            self.write_buffer.put_i16(format_code);
-        }
-        self.flush_write_buffer().await
-    }
-
-    /// Receive COPY data from client
-    async fn receive_copy_data(
-        &mut self,
-        table_name: &str,
-        store_type: DataModel,
-        format: &CopyFormat,
-        tenant_ctx: &crate::storage::tenant::context::TenantContext,
-    ) -> Result<usize> {
-        let mut all_data = Vec::new();
-
-        loop {
-            // Read message type
-            let msg_type = self.read_byte().await?;
-
-            match msg_type {
-                b'd' => {
-                    // CopyData message
-                    let length = self
-                        .read_validated_length(4, MAX_PGWIRE_MESSAGE_LEN, "CopyData")
-                        .await?;
-                    let data = self.read_bytes(length - 4).await?;
-                    all_data.extend(data);
-                }
-                b'c' => {
-                    // CopyDone message
-                    let _length = self.read_i32().await?;
-                    debug!("COPY done, received {} bytes", all_data.len());
-                    break;
-                }
-                b'f' => {
-                    // CopyFail message
-                    let length = self
-                        .read_validated_length(4, MAX_PGWIRE_MESSAGE_LEN, "CopyFail")
-                        .await?;
-                    let msg = self.read_bytes(length - 4).await?;
-                    let error_msg = String::from_utf8_lossy(&msg);
-                    warn!("COPY failed: {}", error_msg);
-                    return Err(anyhow::anyhow!("COPY failed: {}", error_msg));
-                }
-                _ => {
-                    warn!("Unexpected message during COPY: {}", msg_type as char);
-                    return Err(anyhow::anyhow!("Unexpected message during COPY"));
-                }
-            }
-        }
-
-        // Process the collected data based on format
-        let row_count = match format {
-            CopyFormat::Arrow => {
-                self.process_arrow_copy_data(table_name, store_type, &all_data, tenant_ctx)
-                    .await?
-            }
-            CopyFormat::Csv => {
-                self.process_csv_copy_data(table_name, store_type, &all_data, tenant_ctx)
-                    .await?
-            }
-            CopyFormat::Text => {
-                self.process_text_copy_data(table_name, store_type, &all_data, tenant_ctx)
-                    .await?
-            }
-            CopyFormat::Binary => {
-                self.process_binary_copy_data(table_name, store_type, &all_data, tenant_ctx)
-                    .await?
-            }
-        };
-
-        info!(
-            "COPY completed: {} rows inserted into '{}'",
-            row_count, table_name
-        );
-        Ok(row_count)
-    }
-
-    /// The one write every COPY format funnels into (TD-PGWIRE-COPY-1).
-    ///
-    /// * Tenant-scoped: records are stamped with — and must agree with — the
-    ///   connection's write tenant (an Arrow `tenant_id` column can no longer
-    ///   forge a different tenant).
-    /// * Insert-only, like INSERT and like COPY's previous `insert_batch`
-    ///   (`insert_vectors_via_wal_insert_only`): a duplicate id within the
-    ///   payload, or an id that already exists, rejects the batch instead of
-    ///   silently overwriting — re-running a `\copy` must not upsert.
-    /// * Honest completion: a rejected batch is an ERROR, never `COPY n` for
-    ///   rows that were not written.
-    async fn copy_insert(
-        &self,
-        format: &str,
-        table_name: &str,
-        records: Vec<proximadb_records::ProximaRecord>,
-        tenant_ctx: &crate::storage::tenant::context::TenantContext,
-    ) -> Result<usize> {
-        let count = records.len();
-        let result = self
-            .vector_ops
-            .insert_records_only_with_tenant_context(table_name, records, Some(tenant_ctx))
-            .await
-            .map_err(|e| anyhow::anyhow!("{format} COPY insert failed: {e}"))?;
-        if !result.success {
-            let reason = if result.errors.is_empty() {
-                "write rejected".to_string()
-            } else {
-                result.errors.join("; ")
-            };
-            let code = result
-                .error_code
-                .map(|code| format!(" [{code}]"))
-                .unwrap_or_default();
-            warn!("{format} COPY into '{table_name}' rejected{code}: {reason}");
-            anyhow::bail!("{format} COPY insert rejected{code}: {reason}");
-        }
-        Ok(count)
-    }
-
-    /// Process Arrow IPC format COPY data (most efficient path)
-    async fn process_arrow_copy_data(
-        &mut self,
-        table_name: &str,
-        _store_type: DataModel,
-        data: &[u8],
-        tenant_ctx: &crate::storage::tenant::context::TenantContext,
-    ) -> Result<usize> {
-        if data.is_empty() {
-            return Ok(0);
-        }
-
-        // Decode Arrow IPC stream
-        let cursor = std::io::Cursor::new(data);
-        let reader = match arrow_ipc::reader::StreamReader::try_new(cursor, None) {
-            Ok(r) => r,
-            Err(e) => {
-                warn!("Failed to parse Arrow IPC stream: {}", e);
-                return self
-                    .send_error("ERROR", "22P02", &format!("Invalid Arrow IPC data: {}", e))
-                    .await
-                    .map(|_| 0);
-            }
-        };
-
-        // Collect all record batches
-        let batches: Vec<arrow_array::RecordBatch> = reader.filter_map(|r| r.ok()).collect();
-
-        if batches.is_empty() {
-            return Ok(0);
-        }
-
-        // Convert Arrow batches directly to canonical ProximaRecord envelopes.
-        let vectors = match ArrowProtoCodec::batches_to_proxima_records(batches) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("Failed to convert Arrow data to ProximaRecords: {}", e);
-                return Err(anyhow::anyhow!("Failed to convert Arrow data: {}", e));
-            }
-        };
-
-        let count = vectors.len();
-        debug!(
-            "Decoded {} vectors from Arrow IPC for COPY into '{}'",
-            count, table_name
-        );
-
-        let inserted = self
-            .copy_insert("Arrow", table_name, vectors, tenant_ctx)
-            .await?;
-        info!(
-            "Arrow COPY inserted {} vectors into '{}'",
-            inserted, table_name
-        );
-        Ok(inserted)
-    }
-
-    /// Process CSV format COPY data
-    async fn process_csv_copy_data(
-        &mut self,
-        table_name: &str,
-        _store_type: DataModel,
-        data: &[u8],
-        tenant_ctx: &crate::storage::tenant::context::TenantContext,
-    ) -> Result<usize> {
-        let text = String::from_utf8_lossy(data);
-        let mut records = Vec::new();
-
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-
-            // Parse CSV: id,vector_data
-            let parts: Vec<&str> = line.splitn(2, ',').collect();
-            if parts.len() < 2 {
-                continue;
-            }
-
-            let id = parts[0].trim().trim_matches('"');
-            let vector_str = parts[1].trim();
-
-            let vector = self.parse_csv_vector(vector_str);
-            if vector.is_empty() {
-                continue;
-            }
-
-            let dim = vector.len() as u32;
-            let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-            records.push(proximadb_records::ProximaRecord {
-                oid: id.to_string(),
-                embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
-                    "default", "vector", dim, vector,
-                )],
-                created_at_ns: now_ns,
-                updated_at_ns: now_ns,
-                record_version: 1,
-                ..Default::default()
-            });
-        }
-
-        let count = records.len();
-        if count == 0 {
-            return Ok(0);
-        }
-
-        self.copy_insert("CSV", table_name, records, tenant_ctx)
-            .await
-    }
-
-    /// Parse vector from CSV string
-    fn parse_csv_vector(&self, s: &str) -> Vec<f32> {
-        // Remove brackets if present
-        let clean = s.trim().trim_start_matches('[').trim_end_matches(']');
-        clean
-            .split(',')
-            .filter_map(|v| v.trim().parse::<f32>().ok())
-            .collect()
-    }
-
-    /// Process text format COPY data (PostgreSQL default)
-    async fn process_text_copy_data(
-        &mut self,
-        table_name: &str,
-        _store_type: DataModel,
-        data: &[u8],
-        tenant_ctx: &crate::storage::tenant::context::TenantContext,
-    ) -> Result<usize> {
-        let text = String::from_utf8_lossy(data);
-        let mut records = Vec::new();
-
-        for line in text.lines() {
-            if line.trim().is_empty() || line == "\\." {
-                continue;
-            }
-
-            // Parse tab-separated: id\tvector_data
-            let parts: Vec<&str> = line.splitn(2, '\t').collect();
-            if parts.len() < 2 {
-                continue;
-            }
-
-            let id = parts[0].trim();
-            let vector = self.extract_vector_from_query(parts[1]);
-
-            if let Some(vector) = vector {
-                let dim = vector.len() as u32;
-                let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-                records.push(proximadb_records::ProximaRecord {
-                    oid: id.to_string(),
-                    embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
-                        "default", "vector", dim, vector,
-                    )],
-                    created_at_ns: now_ns,
-                    updated_at_ns: now_ns,
-                    record_version: 1,
-                    ..Default::default()
-                });
-            }
-        }
-
-        let count = records.len();
-        if count == 0 {
-            return Ok(0);
-        }
-
-        self.copy_insert("Text", table_name, records, tenant_ctx)
-            .await
-    }
-
-    /// Process PostgreSQL binary format COPY data
-    async fn process_binary_copy_data(
-        &mut self,
-        table_name: &str,
-        _store_type: DataModel,
-        data: &[u8],
-        tenant_ctx: &crate::storage::tenant::context::TenantContext,
-    ) -> Result<usize> {
-        if data.len() < 11 {
-            return Ok(0);
-        }
-
-        // PostgreSQL binary format header: PGCOPY\n\377\r\n\0
-        // Then flags (4 bytes), header extension (4 bytes)
-        // Then tuples until -1 field count
-
-        let header = b"PGCOPY\n\xff\r\n\x00";
-        if &data[..11] != header {
-            warn!("Invalid PostgreSQL binary COPY header");
-            return Err(anyhow::anyhow!("Invalid binary COPY format"));
-        }
-
-        let mut cursor = std::io::Cursor::new(&data[11..]);
-        use bytes::Buf;
-
-        // Skip flags and header extension
-        let _flags = cursor.get_i32();
-        let ext_len = cursor.get_i32();
-        cursor.advance(ext_len as usize);
-
-        let mut records = Vec::new();
-
-        loop {
-            if cursor.remaining() < 2 {
-                break;
-            }
-
-            let field_count = cursor.get_i16();
-            if field_count == -1 {
-                // End of data
-                break;
-            }
-
-            // Read id field
-            if cursor.remaining() < 4 {
-                break;
-            }
-            let id_len = cursor.get_i32() as usize;
-            if cursor.remaining() < id_len {
-                break;
-            }
-            let id_bytes: Vec<u8> = (0..id_len).map(|_| cursor.get_u8()).collect();
-            let id = String::from_utf8_lossy(&id_bytes).to_string();
-
-            // Read vector field
-            if cursor.remaining() < 4 {
-                break;
-            }
-            let vec_len = cursor.get_i32() as usize;
-            if cursor.remaining() < vec_len {
-                break;
-            }
-
-            // Parse vector as array of float4
-            let num_floats = vec_len / 4;
-            let vector: Vec<f32> = (0..num_floats).map(|_| cursor.get_f32()).collect();
-
-            let dim = vector.len() as u32;
-            let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-            records.push(proximadb_records::ProximaRecord {
-                oid: id,
-                embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
-                    "default", "vector", dim, vector,
-                )],
-                created_at_ns: now_ns,
-                updated_at_ns: now_ns,
-                record_version: 1,
-                ..Default::default()
-            });
-        }
-
-        let count = records.len();
-        if count == 0 {
-            return Ok(0);
-        }
-
-        self.copy_insert("Binary", table_name, records, tenant_ctx)
-            .await
-    }
-
     /// TD-PGEXT-1: the PostgreSQL binary representation of a cell, from the
     /// server's text rendering of it (`relational_pipeline::wire_text`, which
     /// both the legacy reader and the relational pipeline emit). Covers every
@@ -8437,6 +7482,7 @@ impl PostgresProtocol {
             PgType::Int8 => parse::<i64>(text, "int8").map(|v| v.to_be_bytes().to_vec()),
             PgType::Float4 => parse::<f32>(text, "float4").map(|v| v.to_be_bytes().to_vec()),
             PgType::Float8 => parse::<f64>(text, "float8").map(|v| v.to_be_bytes().to_vec()),
+            PgType::Numeric => proximadb_pgwire_translator::numeric::encode(text),
             // Text-like and JSON: the binary form is the UTF-8 text; jsonb adds
             // its version byte (1).
             PgType::Text | PgType::Varchar | PgType::Unknown | PgType::Json => {
@@ -8586,9 +7632,14 @@ impl PostgresProtocol {
     ///
     /// Everything else is `Unknown`. `tests/pgwire_extended_relational_e2e.rs`
     /// checks Describe against the simple protocol's RowDescription.
-    // `param_types` is read where the engine evaluates FROM-less SELECTs.
-    #[cfg_attr(not(feature = "datafusion-integration"), allow(unused_variables))]
-    async fn describe_select_shape(&self, query: &str, param_types: &[PgType]) -> DescribedShape {
+    // Only a published statement may refine missing client types.
+    #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
+    async fn describe_select_shape(
+        &self,
+        query: &str,
+        param_types: &mut [PgType],
+        supplied: usize,
+    ) -> DescribedShape {
         // Describe what Execute will run: Execute routes the statement
         // without its leading comments or enclosing parentheses, and runs a
         // `SHOW` as the `SELECT` the translator makes of it.
@@ -8626,11 +7677,47 @@ impl PostgresProtocol {
             return DescribedShape::Unknown;
         };
         let upper = screened.trim().to_uppercase();
+        if (starts_as_select_or_with(&upper) || upper.starts_with("EXPLAIN"))
+            && LegacySelect::has_only_source(query, &upper)
+        {
+            return DescribedShape::Declined(
+                "0A000: FROM ONLY requires inheritance support".into(),
+            );
+        }
         if let Some((_, column)) = Self::single_value(query, &upper, from_show) {
             return DescribedShape::Fields(vec![(
                 FieldDescription::new(&column, PgType::Text),
                 PgType::Text,
             )]);
+        }
+        // The extended protocol suppresses RowDescription during Execute.
+        // This describes the outer result only. Never bind inputs at Parse.
+        if upper.starts_with("EXPLAIN")
+            && let Ok(Some((_, inner))) = crate::query::sql_frontend::parse_explain_kind(query)
+            && starts_as_select_or_with(&inner.trim_start().to_ascii_uppercase())
+        {
+            let fields = vec![(
+                FieldDescription::new("QUERY PLAN", PgType::Jsonb),
+                PgType::Jsonb,
+            )];
+            // Keep the inner SELECT's typed parameter rules at Parse and
+            // revalidation at Bind, including range checks. Its result
+            // columns never replace the outer JSONB description.
+            #[cfg(feature = "native-sql-tiles")]
+            if crate::query::execution::native_published::current().is_some() {
+                match Box::pin(self.describe_select_shape(inner, param_types, supplied)).await {
+                    DescribedShape::Published(_) => return DescribedShape::Published(fields),
+                    DescribedShape::PublishedDeclined => return DescribedShape::PublishedDeclined,
+                    refusal @ DescribedShape::AdmissionRefused(..) => return refusal,
+                    DescribedShape::Indeterminate(_) => {
+                        return DescribedShape::Indeterminate(
+                            "could not determine published inspection parameter type".into(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            return DescribedShape::Fields(fields);
         }
         match crate::network::postgres::pgvector_params::described_result_fields(query) {
             Ok(fields) if !fields.is_empty() => {
@@ -8685,8 +7772,18 @@ impl PostgresProtocol {
         if self.session.read().await.current_schema() == "public"
             && let Some(names) = super::relational_pipeline::pinned_query_table_names(query)
         {
-            let count = names.len();
+            let qualified = names.iter().any(|name| name.contains('.'));
+            #[cfg(feature = "native-sql-tiles")]
+            let mut pinned =
+                super::relational_pipeline::published_public_inputs(&names, &dml_service, tenant)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+            #[cfg(not(feature = "native-sql-tiles"))]
             let mut pinned = Vec::new();
+            let count = if qualified { pinned.len() } else { names.len() };
+            let names = if qualified { Vec::new() } else { names };
             for name in names {
                 if let Ok(schema) = dml_service
                     .resolve_relational_schema_exact(&name, tenant)
@@ -8703,22 +7800,113 @@ impl PostgresProtocol {
                 if pinned.len() != count {
                     return DescribedShape::Unknown;
                 }
-                let Ok(columns) = Box::pin(
+                #[cfg(feature = "native-sql-tiles")]
+                let published = crate::query::execution::native_published::current().is_some();
+                #[cfg(feature = "native-sql-tiles")]
+                let written_names = if published && !param_types.is_empty() {
+                    use crate::datafusion::logical_lowering::result_labels::Labels;
+                    let Some(names) = Labels::from_prepared(query) else {
+                        return DescribedShape::PublishedDeclined;
+                    };
+                    Some(names)
+                } else {
+                    None
+                };
+                #[cfg(feature = "native-sql-tiles")]
+                if published
+                    && (supplied < param_types.len() || param_types.contains(&PgType::Unknown))
+                {
+                    let resolved = match Box::pin(
+                        crate::query::execution::datafusion_engine::pinned_parameters(
+                            query, &pinned,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(types) => types,
+                        Err(error) => return DescribedShape::Indeterminate(error),
+                    };
+                    for (i, ty) in param_types.iter_mut().enumerate() {
+                        if i < supplied && *ty != PgType::Unknown {
+                            continue;
+                        }
+                        let name = format!("${}", i + 1);
+                        let Some(inferred) = resolved.get(&name) else {
+                            return DescribedShape::Indeterminate(format!(
+                                "could not determine data type of parameter {name}"
+                            ));
+                        };
+                        *ty = super::relational_pipeline::pg_type_for(inferred);
+                        if *ty == PgType::Text
+                            && written_names
+                                .as_ref()
+                                .is_some_and(|labels| labels.varchar_params.contains(&name))
+                        {
+                            *ty = PgType::Varchar;
+                        }
+                    }
+                }
+                #[cfg(feature = "native-sql-tiles")]
+                let template;
+                #[cfg(feature = "native-sql-tiles")]
+                let query = if published && !param_types.is_empty() {
+                    if param_types
+                        .iter()
+                        .any(|ty| *ty != PgType::Numeric && Self::sql_type_of(ty).is_none())
+                    {
+                        return DescribedShape::PublishedDeclined;
+                    }
+                    match self.bind_parameters_typed(
+                        query,
+                        &vec![None; param_types.len()],
+                        &[],
+                        param_types,
+                        true,
+                    ) {
+                        Ok(text) => {
+                            template = text;
+                            template.as_str()
+                        }
+                        Err(error) => return Self::describe_bind_failure(&error, true),
+                    }
+                } else {
+                    query
+                };
+                let Ok(described) = Box::pin(
                     crate::query::execution::datafusion_engine::describe_pinned_projection(
                         query, pinned,
                     ),
                 )
                 .await
                 else {
+                    #[cfg(feature = "native-sql-tiles")]
+                    if published {
+                        return DescribedShape::PublishedDeclined;
+                    }
                     return DescribedShape::Unknown;
+                };
+                let columns = described.columns;
+                let projection = WireProjection(described.varchar);
+                #[cfg(feature = "native-sql-tiles")]
+                let columns = {
+                    let mut columns = columns;
+                    if let Some(labels) = written_names
+                        && !labels
+                            .assign(columns.len(), |i, name| name.clone_into(&mut columns[i].0))
+                    {
+                        return DescribedShape::PublishedDeclined;
+                    }
+                    columns
                 };
                 let fields = columns
                     .into_iter()
-                    .map(|(name, column_type)| {
-                        let ty = super::relational_pipeline::pg_type_for(&column_type);
-                        (FieldDescription::new(&name, ty.clone()), ty)
-                    })
+                    .enumerate()
+                    .map(|(i, (name, column_type))| projection.field(i, &name, &column_type))
                     .collect();
+                #[cfg(feature = "native-sql-tiles")]
+                if published {
+                    return DescribedShape::Published(fields);
+                }
                 return DescribedShape::Fields(fields);
             }
         }
@@ -8739,6 +7927,10 @@ impl PostgresProtocol {
                 .filter_map(|column| match column {
                     crate::network::postgres::describe::PipelineColumn::Column {
                         source, ..
+                    }
+                    | crate::network::postgres::describe::PipelineColumn::Aggregate {
+                        source,
+                        ..
                     } => Some(source.clone()),
                     crate::network::postgres::describe::PipelineColumn::Count { .. } => None,
                 })
@@ -8780,19 +7972,30 @@ impl PostgresProtocol {
                     crate::network::postgres::describe::PipelineColumn::Count { name } => {
                         (name, PgType::Int8)
                     }
+                    crate::network::postgres::describe::PipelineColumn::Aggregate {
+                        name,
+                        function,
+                        ..
+                    } => {
+                        // The argument's type, resolved from the table as a
+                        // projected column's is, decides the result's.
+                        let Some(catalog) = resolved.next() else {
+                            return DescribedShape::Unknown;
+                        };
+                        let argument = super::relational_pipeline::pg_type_for(&catalog.data_type);
+                        let Some(ty) = function.result_pg_type(&argument) else {
+                            return DescribedShape::Unknown;
+                        };
+                        (name, ty)
+                    }
                 };
                 fields.push((FieldDescription::new(&name, ty.clone()), ty));
             }
             return DescribedShape::Fields(fields);
         }
 
-        // The legacy single-table reader's route, with its own predicates.
-        if Self::extract_simple_constant_select(query).is_some()
-            || Self::legacy_unsupported_from_shape(&upper).is_some()
-        {
-            return DescribedShape::Unknown;
-        }
-        let Some(table_name) = self.extract_table_name(query) else {
+        // The legacy single-table reader and Describe resolve the same AST source.
+        let Ok(Some(table_name)) = Self::legacy_table_from_query(query) else {
             return DescribedShape::Unknown;
         };
         if !matches!(
@@ -8801,17 +8004,42 @@ impl PostgresProtocol {
         ) {
             return DescribedShape::Unknown;
         }
-        let projection = Self::extract_selected_column_names(query);
+        let legacy = match LegacySelect::parse(query) {
+            Ok(legacy) => legacy,
+            Err(error) if error.is::<LegacySelectUnsupported>() => {
+                return DescribedShape::Declined(format!("0A000: {error}"));
+            }
+            Err(error) => {
+                return match proximadb_catalog::relational::find_relational_constraint_violation(
+                    &error,
+                ) {
+                    Some(violation) => {
+                        DescribedShape::Declined(format!("{}: {error}", violation.kind.sqlstate()))
+                    }
+                    None => DescribedShape::Unknown,
+                };
+            }
+        };
         match dml_service
-            .describe_select_columns(&table_name, &projection, tenant)
+            .describe_select_columns(&table_name, &legacy.columns, tenant)
             .await
         {
+            Ok(columns) if !legacy.resolves_exact_quotes(columns.iter().map(|column| column.name.as_str())) => {
+                DescribedShape::Declined("0A000: legacy single-table SELECT cannot serve a quoted column absent from the catalog".into())
+            }
             Ok(columns) => DescribedShape::Fields(
                 columns
                     .iter()
-                    .map(|column| {
+                    .enumerate()
+                    .map(|(index, column)| {
                         let ty = pg_type_for_catalog_data_type(&column.data_type);
-                        (FieldDescription::new(&column.name, ty.clone()), ty)
+                        (
+                            FieldDescription::new(
+                                legacy.column_label(index, &column.name),
+                                ty.clone(),
+                            ),
+                            ty,
+                        )
                     })
                     .collect(),
             ),
@@ -8827,7 +8055,7 @@ impl PostgresProtocol {
     /// the types the engine infers around it (`$1::INTEGER + 1` is a number).
     /// Bind renders each value as a literal of the same type, so the bound
     /// statement has the same column types; its column names are the portal's
-    /// (`bound_constant_select_shape`). A statement that does not plan is
+    /// (`bound_select_shape`). A statement that does not plan is
     /// described as unknown; Execute sends the engine's error.
     #[cfg(feature = "datafusion-integration")]
     async fn describe_constant_select(
@@ -8843,9 +8071,10 @@ impl PostgresProtocol {
                 &vec![None; param_types.len()],
                 &[],
                 param_types,
+                false,
             ) {
                 Ok(planned) => planned,
-                Err(_) => return DescribedShape::Unknown,
+                Err(error) => return Self::describe_bind_failure(&error, false),
             }
         };
         let identity = self.select_identity().await;
@@ -8902,40 +8131,113 @@ impl PostgresProtocol {
     /// an enclosing pair of parentheses removed. Describe planned that form
     /// at Parse, and Execute runs it; a statement written `(SELECT $1)` is the
     /// same statement to all three.
-    async fn bound_constant_select_shape(
+    async fn bound_select_shape(
         &self,
         statement_query: &str,
         bound_query: &str,
         param_values: &[Option<Vec<u8>>],
         described_at_parse: &[FieldDescription],
+        published: bool,
     ) -> Option<std::result::Result<(Vec<FieldDescription>, Vec<PgType>), String>> {
         let statement = dispatchable_statement(statement_query);
         if param_values.is_empty()
             || described_at_parse.is_empty()
-            || !super::relational_pipeline::constant_selects_are_evaluated()
-            || !super::relational_pipeline::is_constant_select(statement)
+            || (!published
+                && (!super::relational_pipeline::constant_selects_are_evaluated()
+                    || !super::relational_pipeline::is_constant_select(statement)))
         {
             return None;
         }
-        match self
-            .describe_select_shape(dispatchable_statement(bound_query), &[])
+        let fields = match self
+            .describe_select_shape(dispatchable_statement(bound_query), &mut [], 0)
             .await
         {
-            DescribedShape::Fields(fields) => {
-                let types: Vec<PgType> = fields.into_iter().map(|(_, ty)| ty).collect();
-                let same_types = types.len() == described_at_parse.len()
-                    && types
-                        .iter()
-                        .zip(described_at_parse)
-                        .all(|(ty, field)| ty.oid() == field.type_oid);
-                Some(if same_types {
-                    Ok((described_at_parse.to_vec(), types))
-                } else {
-                    Err("cached plan must not change result type".to_string())
-                })
+            #[cfg(feature = "native-sql-tiles")]
+            DescribedShape::Published(fields) if published => fields,
+            DescribedShape::Fields(fields) if !published => fields,
+            _ if published => {
+                return Some(Err(
+                    "prepared published projection could not be revalidated".into(),
+                ));
             }
-            _ => None,
+            _ => return None,
+        };
+        let types: Vec<PgType> = fields.into_iter().map(|(_, ty)| ty).collect();
+        let same_types = types.len() == described_at_parse.len()
+            && types
+                .iter()
+                .zip(described_at_parse)
+                .all(|(ty, field)| ty.oid() == field.type_oid);
+        Some(if same_types {
+            Ok((described_at_parse.to_vec(), types))
+        } else {
+            Err("cached plan must not change result type".to_string())
+        })
+    }
+
+    #[cfg(feature = "datafusion-integration")]
+    fn describe_bind_failure(error: &anyhow::Error, published: bool) -> DescribedShape {
+        if let Some(error) = error.downcast_ref::<SqlAdmissionError>() {
+            return DescribedShape::AdmissionRefused(error.sqlstate(), error.to_string());
         }
+        #[cfg(feature = "native-sql-tiles")]
+        if published {
+            return DescribedShape::PublishedDeclined;
+        }
+        let _ = published;
+        DescribedShape::Unknown
+    }
+
+    /// The ParameterDescription OIDs of a statement's parameters: the OID the
+    /// client declared, else the type PostgreSQL deduces from the statement
+    /// and the catalog types of its columns ([`super::param_inference`]). An
+    /// open parameter of a statement the parser does not accept is refused
+    /// (42P18), as one nothing types is.
+    async fn deduce_parameter_types(
+        &self,
+        query: &str,
+        declared: &[i32],
+    ) -> std::result::Result<Vec<i32>, super::param_inference::InferenceError> {
+        use super::param_inference::{ColumnTypes, plan, resolve, unreferenced_open_slot};
+        if crate::network::postgres::pgvector_params::highest_parameter_index(query).is_none() {
+            // No parameter to deduce: a slot the client declared open has
+            // nothing to type it, and PostgreSQL refuses it (42P18) rather
+            // than report OID 0.
+            if let Some(error) = unreferenced_open_slot(declared) {
+                return Err(error);
+            }
+            return Ok(declared.to_vec());
+        }
+        let Some(plan) = plan(query) else {
+            // Nothing deduces an open slot of a statement the parser does
+            // not read: it is refused (42P18) rather than guessed as text.
+            return super::param_inference::without_plan(query, declared);
+        };
+        let tenant = self.pgwire_resolve_read_tenant().await;
+        let tenant = (!tenant.is_empty()).then_some(tenant.as_str());
+        let mut columns = ColumnTypes::default();
+        if let Some(dml_service) = self.dml_service.clone() {
+            for table in &plan.tables {
+                let typed = dml_service
+                    .describe_select_columns(table, &[], tenant)
+                    .await
+                    .map(|list| {
+                        list.iter()
+                            .map(|column| {
+                                (
+                                    column.name.clone(),
+                                    super::relational_pipeline::pg_type_for(&column.data_type)
+                                        .oid(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                if let Ok(typed) = typed {
+                    columns.add_table(table, typed);
+                }
+            }
+        }
+        resolve(&plan, declared, &columns)
     }
 
     /// Handle Parse message (extended query)
@@ -8965,11 +8267,12 @@ impl PostgresProtocol {
                     .await;
             }
         };
-        let mut param_types = Vec::with_capacity(param_count);
+        let mut declared = Vec::with_capacity(param_count);
 
         for _ in 0..param_count {
             let oid = cursor.get_i32();
-            param_types.push(PgType::from_oid(oid));
+            // `unknown` declares nothing, as in PostgreSQL.
+            declared.push(if oid == 705 { 0 } else { oid });
         }
 
         // Lex and count statements: tokenizer errors (unterminated string,
@@ -8977,7 +8280,7 @@ impl PostgresProtocol {
         // non-empty statement fails with PostgreSQL's 42601.
         match Self::statement_count(&query) {
             Err(error) => {
-                self.send_error("ERROR", "42601", &format!("syntax error: {error}"))
+                self.send_error("ERROR", error.sqlstate(), &error.to_string())
                     .await?;
                 return Ok(());
             }
@@ -9019,26 +8322,71 @@ impl PostgresProtocol {
             return self.send_relational_error(&message).await;
         }
 
-        // TD-102: when the client supplies no explicit parameter OIDs (or
-        // fewer OIDs than `$N` placeholders in the statement), fill the missing
-        // tail from inferred placeholder types while preserving every
-        // client-supplied OID.
-        let inferred = crate::network::postgres::pgvector_params::infer_param_types(&query);
-        if param_types.len() < inferred.len() {
-            param_types.extend(inferred.into_iter().skip(param_types.len()));
-        }
+        // A parameter the client left open (no OID, or OID 0) is typed as
+        // PostgreSQL types it: from a cast on it, the expression it is
+        // compared or combined with, the column an INSERT writes into
+        // (`param_inference`). The OID is what asyncpg and pgx encode by, and
+        // what Bind decodes a binary value by. What nothing types, PostgreSQL
+        // refuses at Parse, and so does the server.
+        let mut param_oids = match self.deduce_parameter_types(&query, &declared).await {
+            Ok(oids) => oids,
+            Err(error) => {
+                return self
+                    .send_error_fields(
+                        "ERROR",
+                        error.sqlstate(),
+                        &error.message(),
+                        error.detail().as_deref(),
+                        error.hint(),
+                    )
+                    .await;
+            }
+        };
+        let mut param_types: Vec<PgType> = param_oids
+            .iter()
+            .map(|oid| PgType::from_oid(*oid))
+            .collect();
+        let types_at_parse = param_types.clone();
+        let no_result = super::param_inference::returns_rows(&query) == Some(false);
         // TD-PGEXT-1: resolve the result shape once, here, for EVERY client —
         // Describe(statement/portal) echoes it and Execute encodes binary
         // cells with these types.
-        let (parsed_fields, parsed_field_types, describe_error) =
-            match self.describe_select_shape(&query, &param_types).await {
-                DescribedShape::Fields(fields) => {
-                    let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
-                    (fields, types, None)
-                }
-                DescribedShape::Unknown => (Vec::new(), Vec::new(), None),
-                DescribedShape::Declined(error) => (Vec::new(), Vec::new(), Some(error)),
-            };
+        let (parsed_fields, parsed_field_types, describe_error, published) = match self
+            .describe_select_shape(&query, &mut param_types, param_count)
+            .await
+        {
+            #[cfg(feature = "native-sql-tiles")]
+            DescribedShape::Indeterminate(message) => {
+                return self.send_error("ERROR", "42P18", &message).await;
+            }
+            #[cfg(feature = "native-sql-tiles")]
+            DescribedShape::PublishedDeclined => {
+                return self
+                    .send_error(
+                        "ERROR",
+                        "0A000",
+                        "unsupported published statement or parameter type",
+                    )
+                    .await;
+            }
+            #[cfg(feature = "native-sql-tiles")]
+            DescribedShape::Published(fields) => {
+                let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+                (fields, types, None, true)
+            }
+            DescribedShape::Fields(fields) => {
+                let (fields, types): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+                (fields, types, None, false)
+            }
+            DescribedShape::AdmissionRefused(code, message) => {
+                return self.send_error("ERROR", code, &message).await;
+            }
+            DescribedShape::Unknown => (Vec::new(), Vec::new(), None, false),
+            DescribedShape::Declined(error) => (Vec::new(), Vec::new(), Some(error), false),
+        };
+        // A parameter the shape re-typed is decoded by that type at Bind, so
+        // it is the OID ParameterDescription reports.
+        reported_oids_follow_rewritten_types(&mut param_oids, &types_at_parse, &param_types);
 
         // Translate and store prepared statement
         match self.translator.translate(&query) {
@@ -9049,9 +8397,13 @@ impl PostgresProtocol {
                         query: query.clone(),
                         translated,
                         param_types,
+                        param_oids,
+                        no_result,
+                        published,
                         fields: parsed_fields,
                         field_types: parsed_field_types,
                         describe_error,
+                        declared,
                     },
                 );
 
@@ -9059,8 +8411,16 @@ impl PostgresProtocol {
                 self.send_parse_complete().await?;
             }
             Err(e) => {
-                self.send_error("ERROR", "42601", &format!("Parse error: {}", e))
-                    .await?;
+                // A typed violation (a WHERE whose constant arithmetic
+                // overflows or divides by zero: 22003 / 22012) keeps its
+                // PostgreSQL class; anything else here is a syntax error.
+                let code = dml_error_sqlstate(&e, "42601");
+                let message = if code == "42601" {
+                    format!("Parse error: {e}")
+                } else {
+                    e.to_string()
+                };
+                self.send_error("ERROR", code, &message).await?;
             }
         }
 
@@ -9140,21 +8500,15 @@ impl PostgresProtocol {
             }
         };
 
-        // Normalize parameter format codes to one-per-parameter.
-        let param_formats: Vec<i16> = (0..param_count)
-            .map(|i| match format_codes.len() {
-                0 => 0,
-                1 => format_codes[0],
-                _ => format_codes.get(i).copied().unwrap_or(0),
-            })
-            .collect();
-
         // Get the prepared statement data (extract to avoid borrow conflicts)
         let stmt_data = self.prepared_statements.get(&statement_name).map(|s| {
             (
                 s.query.clone(),
                 s.translated.clone(),
                 s.param_types.clone(),
+                s.declared.clone(),
+                s.no_result,
+                s.published,
                 (
                     s.fields.clone(),
                     s.field_types.clone(),
@@ -9167,6 +8521,9 @@ impl PostgresProtocol {
             stmt_query,
             stmt_translated,
             stmt_param_types,
+            stmt_declared,
+            stmt_no_result,
+            published,
             (stmt_fields, stmt_field_types, stmt_describe_error),
         ) = match stmt_data {
             Some(data) => data,
@@ -9184,6 +8541,20 @@ impl PostgresProtocol {
             }
         };
 
+        if let Err((code, reason)) = bind_shape::validate(
+            stmt_param_types.len(),
+            param_count,
+            &format_codes,
+            cursor.remaining(),
+        ) {
+            return self.send_error("ERROR", code, reason).await;
+        }
+        let param_formats = match format_codes.as_slice() {
+            [] => vec![0; param_count],
+            [code] => vec![*code; param_count],
+            _ => format_codes,
+        };
+
         // PostgreSQL reads a text-format parameter in the client encoding,
         // UTF8, at Bind: a NUL byte or bytes that are not UTF-8 are 22021
         // there, before the statement sees the value. Read lossily, a NUL went
@@ -9193,6 +8564,12 @@ impl PostgresProtocol {
         // Binary TEXT and VARCHAR use the same encoding as text-format values.
         for (i, (value, format)) in param_values.iter().zip(&param_formats).enumerate() {
             let Some(bytes) = value else { continue };
+            if *format == 1
+                && let Err((code, reason)) =
+                    bind_shape::binary_width(&stmt_param_types[i], bytes.len())
+            {
+                return self.send_error("ERROR", code, reason).await;
+            }
             if *format != 0
                 && !matches!(
                     stmt_param_types.get(i),
@@ -9202,7 +8579,86 @@ impl PostgresProtocol {
                 continue;
             }
             let bad = match std::str::from_utf8(bytes) {
-                Ok(text) => text.bytes().position(|b| b == 0),
+                // A NUL byte is reported before any input function reads the
+                // text: PostgreSQL converts the parameter to the server
+                // encoding first (`pq_getmsgstring`), so `2.5\0` for an int8
+                // parameter is 22021, never the input function's 22P02.
+                Ok(text) if text.bytes().any(|byte| byte == 0) => {
+                    text.bytes().position(|byte| byte == 0)
+                }
+                // An integer-typed parameter's text is read by the parameter's
+                // input function (`int2in`/`int4in`/`int8in`) as PostgreSQL
+                // does — at Bind, whatever statement carries it: a value
+                // outside the width is 22003, text that is not an integer
+                // ("2.5" into an int4 parameter) is 22P02, never a silent
+                // fraction.
+                Ok(text)
+                    if *format == 0
+                        && matches!(
+                            stmt_param_types.get(i),
+                            Some(ty) if bind_shape::integer_param_type(ty)
+                        ) =>
+                {
+                    if let Some((code, reason)) =
+                        bind_shape::integer_param_error(&stmt_param_types[i], text)
+                    {
+                        let reason: String = reason;
+                        return self.send_error("ERROR", &code, &reason).await;
+                    }
+                    None
+                }
+                // A float-typed parameter is read by its input function too
+                // (`float4in` / `float8in`): `1e400` is 22003, `x` is 22P02,
+                // never an infinity or a silent zero compared against a row.
+                Ok(text)
+                    if *format == 0
+                        && matches!(
+                            stmt_param_types.get(i),
+                            Some(PgType::Float4 | PgType::Float8)
+                        ) =>
+                {
+                    if let Some((code, reason)) =
+                        bind_shape::float_param_error(&stmt_param_types[i], text)
+                    {
+                        return self.send_error("ERROR", &code, &reason).await;
+                    }
+                    None
+                }
+                Ok(text)
+                    if *format == 0
+                        && published
+                        && bind_shape::integer_overflow(&stmt_param_types[i], text) =>
+                {
+                    return self
+                        .send_error(
+                            "ERROR",
+                            "22003",
+                            &format!("integer out of range for parameter ${}", i + 1),
+                        )
+                        .await;
+                }
+                Ok(text)
+                    if *format == 0
+                        && published
+                        && stmt_param_types[i] == PgType::Numeric
+                        && !text.contains('\0') =>
+                {
+                    if let Err(reason) = proximadb_pgwire_translator::numeric::precision_scale(text)
+                    {
+                        return self
+                            .send_error(
+                                "ERROR",
+                                "22P02",
+                                &format!(
+                                    "invalid numeric input for parameter ${}: {reason}",
+                                    i + 1
+                                ),
+                            )
+                            .await;
+                    }
+                    None
+                }
+                Ok(_) => None,
                 Err(error) => Some(error.valid_up_to()),
             };
             if let Some(at) = bad {
@@ -9239,12 +8695,13 @@ impl PostgresProtocol {
         // SELECT binds them as literals of their types.
         let constant_select = super::relational_pipeline::constant_selects_are_evaluated()
             && super::relational_pipeline::is_constant_select(dispatchable_statement(&stmt_query));
-        let bound = if constant_select {
+        let bound = if constant_select || published {
             self.bind_parameters_typed(
                 &stmt_query,
                 &param_values,
                 &param_formats,
                 &stmt_param_types,
+                published,
             )
         } else {
             self.bind_parameters(
@@ -9252,13 +8709,21 @@ impl PostgresProtocol {
                 &param_values,
                 &param_formats,
                 &stmt_param_types,
+                &stmt_declared,
             )
         };
         let bound_query = match bound {
             Ok(q) => q,
             Err(e) => {
-                // 22P03 = invalid_binary_representation.
-                return self.send_error("ERROR", "22P03", &format!("{}", e)).await;
+                let code = if e.is::<InvalidIntegerText>() {
+                    "22P02"
+                } else if let Some(count) = e.downcast_ref::<RowCountError>() {
+                    count.sqlstate()
+                } else {
+                    e.downcast_ref::<SqlAdmissionError>()
+                        .map_or("22P03", SqlAdmissionError::sqlstate)
+                };
+                return self.send_error("ERROR", code, &e.to_string()).await;
             }
         };
 
@@ -9266,7 +8731,13 @@ impl PostgresProtocol {
         // parameter NULL. Describe(portal) and the binary cell encoding follow
         // the bound statement: its columns are what Execute emits.
         let (stmt_fields, stmt_field_types, execute_refusal, names_from_text) = match self
-            .bound_constant_select_shape(&stmt_query, &bound_query, &param_values, &stmt_fields)
+            .bound_select_shape(
+                &stmt_query,
+                &bound_query,
+                &param_values,
+                &stmt_fields,
+                published,
+            )
             .await
         {
             Some(Ok((fields, types))) => (fields, types, None, true),
@@ -9319,10 +8790,18 @@ impl PostgresProtocol {
             })
             .collect();
         let portal = Portal {
+            origin: if published {
+                PgQueryOrigin::PublishedBind
+            } else if !param_values.is_empty() {
+                PgQueryOrigin::OrdinaryParameters
+            } else {
+                PgQueryOrigin::Client
+            },
             result_formats,
             result_types: stmt_field_types,
             result_fields,
             describe_error: stmt_describe_error,
+            no_result: stmt_no_result,
             execute_refusal,
             names_from_text,
             statement_name: statement_name.clone(),
@@ -9355,9 +8834,114 @@ impl PostgresProtocol {
         param_values: &[Option<Vec<u8>>],
         param_formats: &[i16],
         param_types: &[PgType],
+        declared: &[i32],
     ) -> Result<String> {
-        let rendered = self.render_parameters(param_values, param_formats, param_types)?;
-        Ok(substitute_placeholders(query, &rendered, &[]))
+        let mut rendered = self.render_parameters(param_values, param_formats, param_types)?;
+        let row_counts = row_counts_rounded(query, &mut rendered, param_types)?;
+        // A boolean or number whose text is its literal is written as that
+        // literal: the write path reads `'true'` as a string, not a boolean.
+        let plain: Vec<bool> = rendered
+            .iter()
+            .zip(param_types)
+            .map(|(value, ty)| matches!(value, Some(text) if plain_literal(ty, text)))
+            .collect();
+        // A float-typed number parameter is written as a literal of its type
+        // (`CAST('2.5' AS DOUBLE PRECISION)`), so the statement keeps what a
+        // driver declared: a float rounds half to even into an integer column
+        // and is rendered by its float output function into TEXT (a bare
+        // `2.5` is NUMERIC, half away, digits kept). Integer-typed parameters
+        // stay bare (Bind validated them), and a row count stays bare too —
+        // save an int2 / int8 parameter where its declared width decides the
+        // answer: under a unary or an arithmetic operator, or a cast, a bare
+        // token would read as int4 (`$1 + 1` with $1 = 2147483647 bigint is
+        // 2147483648, not an int4 overflow; `$1 + $1` with $1 = 32767 smallint
+        // is smallint out of range; `$1::bigint + 1` with $1 = the bigint
+        // minimum is not `- (9223372036854775808::bigint)`).
+        // A numeric-typed parameter under an arithmetic operator in a WHERE
+        // is NUMERIC there (PostgreSQL's numeric arithmetic), not a bare int4
+        // token; a text-typed one in a predicate operand is typed text —
+        // `integer = text` has no operator (42883) where the untyped `'1'` is
+        // read as integer. Both stay the tokens develop wrote outside a
+        // WHERE (an `ON CONFLICT DO UPDATE SET` expression is lowered by the
+        // relational frontend, which reads no `CAST(… AS NUMERIC)`).
+        let width_sensitive = if param_types
+            .iter()
+            .zip(&rendered)
+            .any(|(ty, value)| match ty {
+                PgType::Int2 | PgType::Int8 | PgType::Numeric => true,
+                PgType::Int4 => is_int4_minimum(value.as_deref()),
+                _ => false,
+            }) {
+            super::param_inference::width_sensitive_locations(query)
+        } else {
+            Vec::new()
+        };
+        // The record reader alone reads the NUMERIC cast: a statement the
+        // relational engine serves (an aggregate, a join) is lowered by the
+        // frontend, which declines `CAST(… AS NUMERIC)` and would fall back
+        // to the record reader.
+        let numeric_cast = !super::relational_pipeline::select_engages_relational_engine(query)
+            && !super::param_inference::updates_on_conflict(query);
+        // A boolean or number written as its literal states its type itself.
+        let compared: Vec<Option<&'static str>> = param_types
+            .iter()
+            .zip(declared.iter().chain(std::iter::repeat(&0)))
+            .zip(plain.iter().zip(&rendered))
+            .map(|((ty, declared), (plain, value))| {
+                // A NULL has no digits to lose: the engine reads it typed.
+                let numeric = numeric_cast || value.is_none();
+                compared_type(ty, *declared)
+                    .filter(|stated| !plain && (numeric || *stated != "NUMERIC"))
+            })
+            .collect();
+        // The catalog views read `table_name = 'x'` from the statement's
+        // text and no cast: a name written as one lost the filter, and the
+        // query answered every table.
+        let operands = if (compared.iter().any(Option::is_some)
+            || param_types.contains(&PgType::Numeric))
+            && !super::relational_pipeline::is_catalog_read(query)
+        {
+            super::param_inference::predicate_operand_locations(query, numeric_cast)
+        } else {
+            Vec::new()
+        };
+        let uuids = if param_types.contains(&PgType::Uuid)
+            && super::relational_pipeline::select_engages_relational_engine(query)
+            && !super::relational_pipeline::is_catalog_read(query)
+        {
+            super::param_inference::query_parameter_locations(query)
+        } else {
+            Vec::new()
+        };
+        let assigned = if operands.is_empty() {
+            Vec::new()
+        } else {
+            super::param_inference::conflict_assignment_locations(query)
+        };
+        let casts: Vec<Option<&'static str>> = (0..rendered.len())
+            .map(|index| {
+                if row_counts.bare.contains(&(index + 1)) || !plain[index] {
+                    return None;
+                }
+                typed_literal_cast(&param_types[index])
+            })
+            .collect();
+        Ok(substitute_placeholders_counts(
+            query,
+            &rendered,
+            &casts,
+            &plain,
+            param_types,
+            &ParameterSites {
+                width_sensitive: &width_sensitive,
+                operands: &operands,
+                uuids: &uuids,
+                assigned: &assigned,
+                compared: &compared,
+                numeric_cast,
+                rounded: &row_counts.rounded,
+            },
+        )?)
     }
 
     /// [`Self::bind_parameters`] for a FROM-less SELECT: each parameter is a
@@ -9375,12 +8959,50 @@ impl PostgresProtocol {
         param_values: &[Option<Vec<u8>>],
         param_formats: &[i16],
         param_types: &[PgType],
+        published: bool,
     ) -> Result<String> {
-        let rendered = self.render_parameters(param_values, param_formats, param_types)?;
-        let casts: Vec<Option<&'static str>> = (0..rendered.len())
-            .map(|index| param_types.get(index).and_then(Self::sql_type_of))
-            .collect();
-        Ok(substitute_placeholders(query, &rendered, &casts))
+        let mut rendered = self.render_parameters(param_values, param_formats, param_types)?;
+        let row_counts = row_counts_rounded(query, &mut rendered, param_types)?;
+        let mut exact = Vec::with_capacity(rendered.len());
+        for (ty, value) in param_types.iter().zip(&rendered) {
+            exact.push(if *ty == PgType::Numeric {
+                let (precision, scale) = match value {
+                    Some(v) => proximadb_pgwire_translator::numeric::precision_scale(v)
+                        .map_err(anyhow::Error::msg)?,
+                    None => (38, 0),
+                };
+                Some(format!("DECIMAL({precision},{scale})"))
+            } else {
+                None
+            });
+        }
+        let casts = param_types
+            .iter()
+            .zip(&exact)
+            .enumerate()
+            .map(|(index, (ty, decimal))| {
+                if row_counts.bare.contains(&(index + 1)) {
+                    Some("BIGINT")
+                } else if published && *ty == PgType::Varchar {
+                    Some("VARCHAR")
+                } else {
+                    decimal.as_deref().or_else(|| Self::sql_type_of(ty))
+                }
+            })
+            .collect::<Vec<_>>();
+        // A FROM-less SELECT has no predicate; its row counts are still
+        // written as the rounded integer at their own uses.
+        Ok(substitute_placeholders_counts(
+            query,
+            &rendered,
+            &casts,
+            &[],
+            param_types,
+            &ParameterSites {
+                rounded: &row_counts.rounded,
+                ..ParameterSites::default()
+            },
+        )?)
     }
 
     /// The SQL type the engine has for a parameter of this PostgreSQL type.
@@ -9393,6 +9015,7 @@ impl PostgresProtocol {
             PgType::Int8 => Some("BIGINT"),
             PgType::Float4 => Some("REAL"),
             PgType::Float8 => Some("DOUBLE PRECISION"),
+            PgType::Numeric => None, // parameter-specific precision and scale
             PgType::Text | PgType::Varchar | PgType::Unknown => Some("TEXT"),
             PgType::Date => Some("DATE"),
             PgType::Timestamp => Some("TIMESTAMP"),
@@ -9426,6 +9049,57 @@ impl PostgresProtocol {
                     } else {
                         String::from_utf8_lossy(bytes).into_owned()
                     };
+                    // A boolean arrives as `true`, `t`, `1`, … ; the bare
+                    // literal is `true` or `false`.
+                    let text = match param_types.get(i) {
+                        Some(PgType::Bool) => boolean_literal(&text).map_or(text, str::to_string),
+                        _ => text,
+                    };
+                    // An integer parameter is written as the integer its input
+                    // function read (validated at Bind): the canonical decimal
+                    // of `007`, `+7`, `1_000`, `0x1F` or ` 7 `, the text
+                    // PostgreSQL's output function gives the value it stored.
+                    let text = match param_types.get(i) {
+                        Some(PgType::Int2 | PgType::Int4 | PgType::Int8) => {
+                            match crate::services::dml::pg_integer_input(&text) {
+                                crate::services::dml::IntegerInput::Value(value) => {
+                                    value.to_string()
+                                }
+                                _ => text,
+                            }
+                        }
+                        // A numeric parameter is written as the token its input
+                        // function read (` 2.5 ` is `2.5`), exact otherwise.
+                        Some(PgType::Numeric) => text.trim().to_string(),
+                        // A float parameter is written as the number its input
+                        // function read (` 1.5 ` is `1.5`, `0x10` is `16`);
+                        // a non-finite spelling is written as it came.
+                        Some(ty @ (PgType::Float4 | PgType::Float8)) => {
+                            match bind_shape::pg_float_input(ty, &text) {
+                                Ok(Some(value)) => match ty {
+                                    PgType::Float4 => (value as f32).to_string(),
+                                    _ => value.to_string(),
+                                },
+                                _ => text,
+                            }
+                        }
+                        // A date, timestamp or uuid parameter is written as the
+                        // value its input function read: the zone of a
+                        // timestamptz counts whatever column takes it, that
+                        // of a timestamp never does. Text not read here is
+                        // written as it came, and refused where it is used.
+                        Some(PgType::Date) => canonical_parameter_text(ProximaType::Date, text),
+                        Some(PgType::Uuid) => canonical_parameter_text(ProximaType::Uuid, text),
+                        Some(PgType::Timestamp) => canonical_parameter_text(
+                            ProximaType::Timestamp(proximadb_data_model::TimeUnit::Microsecond),
+                            text,
+                        ),
+                        Some(PgType::Timestamptz) => canonical_parameter_text(
+                            ProximaType::TimestampTz(proximadb_data_model::TimeUnit::Microsecond),
+                            text,
+                        ),
+                        _ => text,
+                    };
                     rendered.push(Some(text));
                 }
             }
@@ -9448,7 +9122,7 @@ impl PostgresProtocol {
         };
 
         // Get the portal
-        let (portal_bound_query, execute_refusal) = match self.portals.get(&portal_name) {
+        let (portal_bound_query, execute_refusal, origin) = match self.portals.get(&portal_name) {
             Some(p) => {
                 // TD-PGEXT-1: activate this portal's result formats for the
                 // DataRow writers (binary cells for binary-requesting drivers).
@@ -9459,7 +9133,11 @@ impl PostgresProtocol {
                 // Execute dispatches on trimmed text, as the simple protocol
                 // does (`split_sql_statements_checked`): a leading newline must not
                 // turn a described SELECT into a no-row "OK".
-                (p.bound_query.trim().to_string(), p.execute_refusal.clone())
+                (
+                    p.bound_query.trim().to_string(),
+                    p.execute_refusal.clone(),
+                    p.origin,
+                )
             }
             // PostgreSQL: 34000, for the unnamed portal too. An Execute for a
             // portal that was never bound answered `SELECT 0`.
@@ -9517,7 +9195,7 @@ impl PostgresProtocol {
         // here is a duplicate the client rejects (TD-102).
         self.suppress_row_description = true;
         let result = self
-            .execute_portal_query(&portal_name, &portal_bound_query, max_rows)
+            .execute_portal_query(&portal_name, &portal_bound_query, max_rows, origin)
             .await;
         self.suppress_row_description = false;
         self.active_result_formats.clear();
@@ -9534,7 +9212,7 @@ impl PostgresProtocol {
             }
             // A FATAL (atomic commit outcome unknown) was already sent: end the
             // connection, exactly as the simple-query path does.
-            Err(error) if error.downcast_ref::<AtomicCommitFatal>().is_some() => Err(error),
+            Err(error) if error.downcast_ref::<FatalSent>().is_some() => Err(error),
             // Any other execution error is a SQL error, not a reason to drop the
             // socket (TD-PGEXT-1 review: the extended path closed the
             // connection on every Execute-time error; the simple path has
@@ -9554,6 +9232,7 @@ impl PostgresProtocol {
         portal_name: &str,
         query: &str,
         max_rows: i32,
+        origin: PgQueryOrigin,
     ) -> Result<()> {
         // Hardening: the fast paths below bypass execute_query_with_controls,
         // so enforce the failed-transaction gate here too — a Failed txn must
@@ -9627,7 +9306,8 @@ impl PostgresProtocol {
         self.execute_query_with_controls(
             query,
             Self::execution_controls_for_execute_max_rows(max_rows),
-            false,
+            origin,
+            None,
         )
         .await
     }
@@ -9648,6 +9328,11 @@ impl PostgresProtocol {
             return Ok(PortalFastPathOutcome::Declined);
         };
         let upper = screened.trim().to_uppercase();
+        if starts_as_select_or_with(&upper) && LegacySelect::has_only_source(query, &upper) {
+            self.send_error("ERROR", "0A000", "FROM ONLY requires inheritance support")
+                .await?;
+            return Ok(PortalFastPathOutcome::Handled);
+        }
         // A one-value query drivers send (`SELECT version()`,
         // `current_schema()`, `pg_settings`, …) is the dispatcher's to answer,
         // before any executor. The pipeline takes FROM-less SELECTs now, so
@@ -9669,7 +9354,7 @@ impl PostgresProtocol {
                 .await
             }
         {
-            let result = match result {
+            let (result, projection) = match result {
                 Ok(result) => result,
                 Err(msg) => {
                     self.send_relational_error(&msg).await?;
@@ -9678,14 +9363,7 @@ impl PostgresProtocol {
             };
             // This route never sends a RowDescription, so check the shape
             // against Describe here (TD-PGEXT-1).
-            let fields: Vec<FieldDescription> = result
-                .schema
-                .columns
-                .iter()
-                .map(|c| {
-                    FieldDescription::new(&c.name, super::relational_pipeline::pg_type_for(&c.ty))
-                })
-                .collect();
+            let fields = projection.fields(&result.schema);
             if let Some(mismatch) = self.described_shape_mismatch(&fields) {
                 return Err(anyhow::Error::new(DescribeMismatch(mismatch)));
             }
@@ -9702,7 +9380,7 @@ impl PostgresProtocol {
 
         // TD-PGPORTAL-1: the LEGACY single-table reader materializes into
         // the portal too and pages with PortalSuspended — mirroring the
-        // dispatch `execute_query` uses (extract_table_name +
+        // dispatch `execute_query` uses (legacy_table_from_query +
         // detect_select_store_type), restricted to the Relational/Event
         // stores this reader serves. Before, this shape fell through to
         // `execute_query_with_controls`, which streamed EVERY row plus
@@ -9718,8 +9396,7 @@ impl PostgresProtocol {
             // A FROM-less SELECT that names a relation is an error at Execute
             // (TD-PGEXT-1): this reader must not find its table in a comment.
             && !Self::from_less_select_is_refused(query)
-            && Self::legacy_unsupported_from_shape(&upper).is_none()
-            && let Some(table_name) = self.extract_table_name(query)
+            && let Ok(Some(table_name)) = Self::legacy_table_from_query(query)
             && matches!(
                 self.detect_select_store_type(&table_name, &upper),
                 DataModel::Relational | DataModel::Event
@@ -9741,7 +9418,7 @@ impl PostgresProtocol {
                 .legacy_relational_select_result(query, &table_name)
                 .await
             {
-                Ok((fields, mut result)) => {
+                Ok((fields, result)) => {
                     if cancellation_flag.load(Ordering::Relaxed) {
                         self.send_error(
                             "ERROR",
@@ -9750,13 +9427,6 @@ impl PostgresProtocol {
                         )
                         .await?;
                         return Ok(PortalFastPathOutcome::Handled);
-                    }
-                    // SQL LIMIT parity (review finding 1): with an ORDER BY
-                    // the fetch retrieved every matching row (sorted) and
-                    // the SENDER truncates — the portal must truncate too,
-                    // or a budgeted portal streams past the LIMIT forever.
-                    if let Some(limit) = Self::extract_select_limit(query) {
-                        result.rows.truncate(limit);
                     }
                     // This route never sends a RowDescription, so check the
                     // shape against Describe here (TD-PGEXT-1), same as the
@@ -9788,8 +9458,17 @@ impl PostgresProtocol {
                         .await?;
                     PortalFastPathOutcome::Handled
                 }
-                Err(msg) => {
-                    self.send_relational_error(&msg.to_string()).await?;
+                Err(error) => {
+                    if error.is::<LegacySelectUnsupported>() || error.is::<SqlAdmissionError>() {
+                        self.send_error(
+                            "ERROR",
+                            execution_error_sqlstate(&error),
+                            &error.to_string(),
+                        )
+                        .await?;
+                    } else {
+                        self.send_relational_error(&error.to_string()).await?;
+                    }
                     PortalFastPathOutcome::Handled
                 }
             };
@@ -9832,10 +9511,8 @@ impl PostgresProtocol {
         };
 
         let row_count = offsets.len().saturating_sub(1);
-        for bounds in offsets.windows(2) {
-            self.send_data_row_nullable(&page[bounds[0]..bounds[1]])
-                .await?;
-        }
+        self.send_nullable_rows(offsets.windows(2).map(|bounds| &page[bounds[0]..bounds[1]]))
+            .await?;
         if finished {
             self.send_command_complete(&format!("SELECT {}", row_count))
                 .await
@@ -9891,6 +9568,14 @@ impl PostgresProtocol {
         }
     }
 
+    /// A statement that cannot be described: its own SQLSTATE, 0A000 when it
+    /// carries none.
+    async fn send_describe_error(&mut self, message: &str) -> Result<()> {
+        let (code, message) =
+            super::relational_pipeline::split_coded_error(message).unwrap_or(("0A000", message));
+        self.send_error("ERROR", code, message).await
+    }
+
     /// Handle Describe message
     async fn handle_describe(&mut self, body: &[u8]) -> Result<()> {
         if body.is_empty() {
@@ -9904,23 +9589,28 @@ impl PostgresProtocol {
             'S' => {
                 // Describe statement - clone the query + param_types to avoid
                 // a borrow conflict with the &mut self sends below.
-                if let Some((param_types, fields, describe_error)) =
+                if let Some((param_oids, fields, no_result, describe_error)) =
                     self.prepared_statements.get(&name).map(|s| {
                         (
-                            s.param_types.clone(),
+                            s.param_oids.clone(),
                             s.fields.clone(),
+                            s.no_result,
                             s.describe_error.clone(),
                         )
                     })
                 {
-                    // ParameterDescription: the Parse-time arity and types
-                    // (TD-102).
-                    self.send_parameter_description(&param_types).await?;
-                    // RowDescription: the Parse-time shape (TD-PGEXT-1). Empty
-                    // means unknown — the pre-fix behavior. An unsupported
-                    // pgvector shape fails here, as before (TD-102).
+                    // ParameterDescription: the Parse-time arity and types, as
+                    // the client declared them or PostgreSQL's deduction
+                    // (`param_inference`); the OID drivers encode by.
+                    self.send_parameter_description(&param_oids).await?;
+                    // NoData for a statement without a result, as PostgreSQL
+                    // sends it: an empty RowDescription reads as a query with
+                    // no columns. Otherwise the Parse-time shape (TD-PGEXT-1);
+                    // empty means unknown — the pre-fix behavior. An
+                    // unsupported pgvector shape fails here, as before (TD-102).
                     match describe_error {
-                        Some(error) => self.send_error("ERROR", "0A000", &error).await?,
+                        Some(error) => self.send_describe_error(&error).await?,
+                        None if no_result => self.send_no_data().await?,
                         None => self.send_row_description(&fields).await?,
                     }
                 } else {
@@ -9933,13 +9623,17 @@ impl PostgresProtocol {
                 // result-format codes (TD-PGEXT-1). libpq (`PQsendQueryParams`,
                 // psql `\bind`, psycopg 3), pgjdbc unnamed statements and
                 // Npgsql describe the portal, not the statement.
-                let portal = self
-                    .portals
-                    .get(&name)
-                    .map(|p| (p.result_fields.clone(), p.describe_error.clone()));
+                let portal = self.portals.get(&name).map(|p| {
+                    (
+                        p.result_fields.clone(),
+                        p.no_result,
+                        p.describe_error.clone(),
+                    )
+                });
                 match portal {
-                    Some((_, Some(error))) => self.send_error("ERROR", "0A000", &error).await?,
-                    Some((fields, None)) => self.send_row_description(&fields).await?,
+                    Some((_, _, Some(error))) => self.send_describe_error(&error).await?,
+                    Some((_, true, None)) => self.send_no_data().await?,
+                    Some((fields, false, None)) => self.send_row_description(&fields).await?,
                     None if name.is_empty() => self.send_row_description(&[]).await?,
                     None => {
                         self.send_error(
@@ -10037,6 +9731,20 @@ impl PostgresProtocol {
 
     /// Send error response
     async fn send_error(&mut self, severity: &str, code: &str, message: &str) -> Result<()> {
+        self.send_error_fields(severity, code, message, None, None)
+            .await
+    }
+
+    /// [`Self::send_error`] with PostgreSQL's DETAIL (`D`) and HINT (`H`)
+    /// fields when the refusal has them.
+    async fn send_error_fields(
+        &mut self,
+        severity: &str,
+        code: &str,
+        message: &str,
+        detail: Option<&str>,
+        hint: Option<&str>,
+    ) -> Result<()> {
         // ADR-018 P2.D (TD-076): ANY ERROR inside an active transaction —
         // other than the aborted-transaction marker itself — FAILS the
         // transaction (PostgreSQL semantics: subsequent commands are ignored
@@ -10053,7 +9761,20 @@ impl PostgresProtocol {
             }
         }
         self.errors_sent = self.errors_sent.wrapping_add(1);
-        let len = 4 + 1 + severity.len() + 1 + 1 + code.len() + 1 + 1 + message.len() + 1 + 1;
+        let optional = |field: Option<&str>| field.map_or(0, |text| 1 + text.len() + 1);
+        let len = 4
+            + 1
+            + severity.len()
+            + 1
+            + 1
+            + code.len()
+            + 1
+            + 1
+            + message.len()
+            + 1
+            + 1
+            + optional(detail)
+            + optional(hint);
         self.write_buffer.put_u8(b'E');
         self.write_buffer.put_i32(len as i32);
         self.write_buffer.put_u8(b'S'); // Severity
@@ -10065,6 +9786,13 @@ impl PostgresProtocol {
         self.write_buffer.put_u8(b'M'); // Message
         self.write_buffer.put_slice(message.as_bytes());
         self.write_buffer.put_u8(0);
+        for (field, text) in [(b'D', detail), (b'H', hint)] {
+            if let Some(text) = text {
+                self.write_buffer.put_u8(field);
+                self.write_buffer.put_slice(text.as_bytes());
+                self.write_buffer.put_u8(0);
+            }
+        }
         self.write_buffer.put_u8(0); // Terminator
         self.flush_write_buffer().await
     }
@@ -10198,14 +9926,21 @@ impl PostgresProtocol {
     }
 
     /// Send parameter description
-    async fn send_parameter_description(&mut self, types: &[PgType]) -> Result<()> {
-        let len = 4 + 2 + types.len() * 4;
+    async fn send_parameter_description(&mut self, oids: &[i32]) -> Result<()> {
+        let len = 4 + 2 + oids.len() * 4;
         self.write_buffer.put_u8(b't');
         self.write_buffer.put_i32(len as i32);
-        self.write_buffer.put_u16(types.len() as u16);
-        for t in types {
-            self.write_buffer.put_i32(t.oid());
+        self.write_buffer.put_u16(oids.len() as u16);
+        for oid in oids {
+            self.write_buffer.put_i32(*oid);
         }
+        self.flush_write_buffer().await
+    }
+
+    /// Send NoData: Describe's answer for a statement without a result.
+    async fn send_no_data(&mut self) -> Result<()> {
+        self.write_buffer.put_u8(b'n');
+        self.write_buffer.put_i32(4);
         self.flush_write_buffer().await
     }
 
@@ -10278,16 +10013,365 @@ impl PostgresProtocol {
 /// containing apostrophes), and inside double-quoted identifiers (`"$1"`) is
 /// never mistaken for a placeholder, and substituted values are never
 /// re-scanned. An out-of-range or unparsable `$N` is passed through verbatim.
+#[cfg(test)]
 fn substitute_placeholders(
     query: &str,
     rendered: &[Option<String>],
-    casts: &[Option<&'static str>],
-) -> String {
+    casts: &[Option<&str>],
+) -> std::result::Result<String, SqlAdmissionError> {
+    substitute_placeholders_with(query, rendered, casts, &[], &[], &[])
+}
+
+/// A bound text value its parameter's integer type does not read
+/// (PostgreSQL's `int8in`: 22P02).
+#[derive(Debug, thiserror::Error)]
+#[error("invalid input syntax for type {type_name}: \"{text}\"")]
+struct InvalidIntegerText {
+    type_name: &'static str,
+    text: String,
+}
+
+/// A row-count parameter's refusal at Bind: text its integer type cannot read
+/// (22P02), or a negative count — PostgreSQL's 2201W `LIMIT must not be
+/// negative`, 2201X `OFFSET must not be negative`.
+#[derive(Debug, thiserror::Error)]
+enum RowCountError {
+    #[error(transparent)]
+    IntegerText(#[from] InvalidIntegerText),
+    #[error("{0} must not be negative")]
+    Negative(&'static str),
+}
+
+impl RowCountError {
+    fn sqlstate(&self) -> &'static str {
+        match self {
+            Self::IntegerText(_) => "22P02",
+            Self::Negative("OFFSET") => "2201X",
+            Self::Negative(_) => "2201W",
+        }
+    }
+}
+
+/// How a statement's row-count parameters are written.
+#[derive(Debug, Default)]
+struct RowCounts {
+    /// The parameters written as a bare integer at EVERY occurrence — an
+    /// integer-typed one anywhere (an integer reads the same in a WHERE), or
+    /// a float-typed one used as a count alone: Bind keeps them out of a
+    /// typed `CAST`.
+    bare: Vec<usize>,
+    /// The rounded integer text of a float-typed count parameter, at the
+    /// token of each of its count uses: there it is written bare, where its
+    /// other occurrences keep the value in its typed `CAST`.
+    rounded: Vec<(sqlparser::tokenizer::Location, String)>,
+}
+
+/// A row-count parameter (`LIMIT $n`, `OFFSET +$n`, `FETCH FIRST $n ROWS`) is
+/// written at Bind as the bare integer the reader accepts, whatever type the
+/// driver declared. An integer-typed count is validated as the integer input
+/// functions read it (white space skipped; anything else 22P02) and written in
+/// its canonical form (`+2`, `002`, ` 2 ` are `2`) — wherever else the
+/// parameter appears too, since an integer reads the same in a WHERE. A real
+/// or double precision count is rounded as PostgreSQL rounds it when it
+/// coerces the count to bigint (`rint`: half to even, 2.5 → 2) at each of its
+/// count uses; a fraction elsewhere keeps its value (written as the fraction,
+/// the count read as a numeric literal, which rounds half away from zero:
+/// `LIMIT 2.5` let 3 rows through). A negative count is 2201W, a negative OFFSET 2201X.
+fn row_counts_rounded(
+    query: &str,
+    rendered: &mut [Option<String>],
+    param_types: &[PgType],
+) -> std::result::Result<RowCounts, RowCountError> {
+    use super::param_inference::{row_count_parameters, row_count_uses};
+    let alone = row_count_parameters(query);
+    let mut counts = RowCounts::default();
+    for used in row_count_uses(query) {
+        let parameter = used.parameter;
+        let Some(index) = parameter.checked_sub(1) else {
+            continue;
+        };
+        let Some(Some(text)) = rendered.get(index) else {
+            continue;
+        };
+        let clause = if used.offset { "OFFSET" } else { "LIMIT" };
+        match param_types.get(index) {
+            Some(PgType::Int2 | PgType::Int4 | PgType::Int8) => {
+                let type_name = match &param_types[index] {
+                    PgType::Int2 => "smallint",
+                    PgType::Int4 => "integer",
+                    _ => "bigint",
+                };
+                let digits = text.trim();
+                let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(InvalidIntegerText {
+                        type_name,
+                        text: text.clone(),
+                    }
+                    .into());
+                }
+                // A magnitude past i64 was refused at Bind for a declared
+                // integer type; anything else is left for the engine.
+                if let Ok(value) = text.trim().parse::<i64>() {
+                    if value < 0 {
+                        return Err(RowCountError::Negative(clause));
+                    }
+                    rendered[index] = Some(value.to_string());
+                }
+                counts.bare.push(parameter);
+            }
+            Some(PgType::Float4 | PgType::Float8) => {
+                let Ok(value) = text.trim().parse::<f64>() else {
+                    continue;
+                };
+                let whole = value.round_ties_even();
+                // Out of bigint's range (or not a number): left for the engine to
+                // refuse, as PostgreSQL refuses it (`bigint out of range`).
+                if !whole.is_finite() || whole < i64::MIN as f64 || whole >= i64::MAX as f64 {
+                    continue;
+                }
+                let whole = whole as i64;
+                if whole < 0 {
+                    return Err(RowCountError::Negative(clause));
+                }
+                // The count alone: the parameter is the rounded integer
+                // everywhere. Used elsewhere too: the rounded integer is
+                // written at this count's token alone.
+                if alone.contains(&parameter) {
+                    rendered[index] = Some(whole.to_string());
+                    counts.bare.push(parameter);
+                } else {
+                    counts.rounded.push((used.location, whole.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    // Once per parameter above; the callers only ask whether a parameter is in it.
+    counts.bare.sort_unstable();
+    counts.bare.dedup();
+    Ok(counts)
+}
+
+/// A bound value the SQL layer reads as a literal of its own type, written
+/// without quotes: a boolean (`true`, `false`) or a number (a sign, digits,
+/// a fraction, an exponent; a leading `+` is dropped when written) — a
+/// number of a type [`typed_literal_cast`] names is then written inside its
+/// `CAST`. Nothing else a client sends is ever written raw.
+fn plain_literal(ty: &PgType, text: &str) -> bool {
+    match ty {
+        PgType::Bool => matches!(text, "true" | "false"),
+        PgType::Int2
+        | PgType::Int4
+        | PgType::Int8
+        | PgType::Float4
+        | PgType::Float8
+        | PgType::Numeric => is_number_literal(text),
+        _ => false,
+    }
+}
+
+/// The SQL type a number parameter of type `ty` is written as a `CAST` to, so
+/// the statement keeps its declared type: the float types, whose value a bare
+/// number token cannot say (it is NUMERIC: it would round half away from zero
+/// into an integer column and keep its digits in TEXT). `None` for a type
+/// whose bare token already reads as itself — int2/int4/int8 (validated at
+/// Bind with the integer input rules, then written as the integer literal
+/// develop wrote), NUMERIC, boolean. An int2 / int8 parameter under an
+/// arithmetic operator or a cast is the exception `bind_parameters` handles
+/// itself: a bare token there would read as int4.
+fn typed_literal_cast(ty: &PgType) -> Option<&'static str> {
+    match ty {
+        PgType::Float4 => Some("REAL"),
+        PgType::Float8 => Some("DOUBLE PRECISION"),
+        _ => None,
+    }
+}
+
+/// The type a parameter is written with where a WHERE compares it, so that a
+/// column of another type finds no operator (42883): a bare string would be
+/// read as the column's own type. `declared` is the OID the client gave, 0
+/// where it left the parameter open. A type the WHERE's reader has no value for
+/// is still written, and refused there. `None` for a text the client did not
+/// declare, which PostgreSQL types by the column.
+fn compared_type(ty: &PgType, declared: i32) -> Option<&'static str> {
+    Some(match (ty, declared) {
+        (PgType::Text | PgType::Varchar, 25 | 1043) | (PgType::Unknown, 19) => "TEXT",
+        (PgType::Bool, _) => "BOOLEAN",
+        (PgType::Int2, _) => "SMALLINT",
+        (PgType::Int4, _) => "INTEGER",
+        (PgType::Int8, _) => "BIGINT",
+        (PgType::Float4, _) => "REAL",
+        (PgType::Float8, _) => "DOUBLE PRECISION",
+        (PgType::Numeric, _) => "NUMERIC",
+        (PgType::Date, _) => "DATE",
+        (PgType::Timestamp, _) => "TIMESTAMP",
+        (PgType::Timestamptz, _) => "TIMESTAMP WITH TIME ZONE",
+        (PgType::Uuid, _) => "UUID",
+        (PgType::Json, _) => "JSON",
+        (PgType::Jsonb, _) => "JSONB",
+        (PgType::Bytea, _) => "BYTEA",
+        (PgType::Unknown, 1083) => "TIME",
+        (PgType::Unknown, 1266) => "TIME WITH TIME ZONE",
+        (PgType::Unknown, 1186) => "INTERVAL",
+        (PgType::Unknown, 790) => "MONEY",
+        (PgType::Unknown, 26) => "OID",
+        // `bpchar`, at the greatest length PostgreSQL gives a CHAR.
+        (PgType::Unknown, 1042) => "CHAR(10485760)",
+        (_, 0) => return None,
+        // Any other type a client declares (an array, `xml`, `inet`, an enum):
+        // a name no reader knows, so the comparison is refused.
+        _ => "UNSUPPORTED_PARAMETER_TYPE",
+    })
+}
+
+/// Whether the relational engine has a cast from text to the type `stated`. A
+/// value `ON CONFLICT DO UPDATE` assigns stays a quoted text for any other
+/// type, and the column reads it; a compared one, in the SET or the WHERE, is
+/// refused, since a text would be compared as one.
+fn engine_reads_text_as(stated: &str) -> bool {
+    matches!(
+        stated,
+        "TEXT"
+            | "BOOLEAN"
+            | "SMALLINT"
+            | "INTEGER"
+            | "BIGINT"
+            | "REAL"
+            | "DOUBLE PRECISION"
+            | "UUID"
+    )
+}
+
+/// Whether an int4 parameter is the one value a bare token does not keep at
+/// its width: under a written minus, `- -2147483648` is the bigint constant
+/// 2147483648, where negating the int4 is 22003.
+fn is_int4_minimum(value: Option<&str>) -> bool {
+    value == Some("-2147483648")
+}
+
+/// `12`, `-12`, `12.5`, `12.5e-3`, `1E5`: digits with an optional sign, a
+/// fraction and an exponent, and nothing else.
+fn is_number_literal(text: &str) -> bool {
+    fn digits(rest: &mut &str) -> bool {
+        let count = rest.bytes().take_while(u8::is_ascii_digit).count();
+        *rest = &rest[count..];
+        count > 0
+    }
+    let mut rest = text.strip_prefix(['+', '-']).unwrap_or(text);
+    // Digits before the point, after it, or both (`12`, `12.`, `.5`).
+    let mut any_digit = digits(&mut rest);
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        rest = after_dot;
+        any_digit |= digits(&mut rest);
+    }
+    if !any_digit {
+        return false;
+    }
+    if let Some(after_e) = rest.strip_prefix(['e', 'E']) {
+        rest = after_e.strip_prefix(['+', '-']).unwrap_or(after_e);
+        if !digits(&mut rest) {
+            return false;
+        }
+    }
+    rest.is_empty()
+}
+
+/// The PostgreSQL spellings of a boolean, as the bare literal the SQL layer
+/// reads; `None` for a text that is not one.
+fn boolean_literal(text: &str) -> Option<&'static str> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" | "t" | "yes" | "y" | "on" | "1" => Some("true"),
+        "false" | "f" | "no" | "n" | "off" | "0" => Some("false"),
+        _ => None,
+    }
+}
+
+/// ParameterDescription reports the OID of the type Bind decodes a value by.
+/// Parse deduces the OIDs first; the published plan path
+/// (`native-sql-tiles`) may then re-type an open parameter with its own
+/// planner (`$1 + 1`: integer by PostgreSQL, bigint by that planner). An
+/// entry whose `PgType` was rewritten to a concrete type after Parse reports
+/// that type; an OID the server has no `PgType` for (a declared `bpchar`, …)
+/// stays as it was.
+fn reported_oids_follow_rewritten_types(oids: &mut [i32], at_parse: &[PgType], after: &[PgType]) {
+    for (oid, (at_parse, after)) in oids.iter_mut().zip(at_parse.iter().zip(after)) {
+        if at_parse != after && *after != PgType::Unknown {
+            *oid = after.oid();
+        }
+    }
+}
+
+/// [`substitute_placeholders`] where a `plain[i]` value is written as its
+/// text instead of a quoted string literal (see [`plain_literal`]).
+#[cfg(test)]
+fn substitute_placeholders_with(
+    query: &str,
+    rendered: &[Option<String>],
+    casts: &[Option<&str>],
+    plain: &[bool],
+    param_types: &[PgType],
+    width_sensitive: &[sqlparser::tokenizer::Location],
+) -> std::result::Result<String, SqlAdmissionError> {
+    substitute_placeholders_counts(
+        query,
+        rendered,
+        casts,
+        plain,
+        param_types,
+        &ParameterSites {
+            width_sensitive,
+            ..ParameterSites::default()
+        },
+    )
+}
+
+/// Where a placeholder is written otherwise than its parameter's default.
+#[derive(Default)]
+struct ParameterSites<'a> {
+    /// Tokens under a unary sign, an arithmetic operator or a cast, where an
+    /// int2 / int8 / numeric-typed parameter keeps its declared type.
+    width_sensitive: &'a [sqlparser::tokenizer::Location],
+    /// Tokens that are predicate operands.
+    operands: &'a [sqlparser::tokenizer::Location],
+    /// Tokens where a uuid-typed parameter is written as one.
+    uuids: &'a [sqlparser::tokenizer::Location],
+    /// Tokens in the values an `ON CONFLICT DO UPDATE` assigns.
+    assigned: &'a [sqlparser::tokenizer::Location],
+    /// Per parameter, the type it is written with there ([`compared_type`]).
+    compared: &'a [Option<&'static str>],
+    /// Whether a numeric-typed parameter under WHERE arithmetic is written
+    /// as `CAST(… AS NUMERIC)` (the record reader reads it; the relational
+    /// engine's lowering does not).
+    numeric_cast: bool,
+    /// Row-count uses: each token's location and the bare integer written
+    /// there.
+    rounded: &'a [(sqlparser::tokenizer::Location, String)],
+}
+
+/// [`substitute_placeholders`] with each placeholder written as its sites
+/// say: typed at a width-deciding or text-typed site, the rounded integer at
+/// a row-count use, else its parameter's default.
+fn substitute_placeholders_counts(
+    query: &str,
+    rendered: &[Option<String>],
+    casts: &[Option<&str>],
+    plain: &[bool],
+    param_types: &[PgType],
+    sites: &ParameterSites<'_>,
+) -> std::result::Result<String, SqlAdmissionError> {
+    let ParameterSites {
+        width_sensitive,
+        operands,
+        uuids,
+        assigned,
+        compared,
+        numeric_cast,
+        rounded,
+    } = *sites;
     use sqlparser::tokenizer::Token;
 
-    let Ok(tokens) = tokenize_sql(query) else {
-        return query.to_string();
-    };
+    let tokens = tokenize_admitted(query)?;
     let mut locations = ByteLocations::new(query);
     let mut out = String::with_capacity(query.len() + 16);
     let mut last = 0usize;
@@ -10315,14 +10399,82 @@ fn substitute_placeholders(
         if start < last || end > query.len() {
             continue;
         }
+        // A float-typed parameter at one of its row-count uses is the
+        // rounded integer, bare; its other occurrences are written below as
+        // the value in its typed CAST.
+        if let Some((_, text)) = rounded.iter().find(|(at, _)| *at == tok.span.start) {
+            if out.len() + start - last + text.len() > MAX_SQL_BYTES {
+                return Err(SqlAdmissionError::Bytes);
+            }
+            out.push_str(&query[last..start]);
+            out.push_str(text);
+            last = end;
+            continue;
+        }
+        // Account for the copied prefix, doubled quotes, and CAST wrapper
+        // before expanding a value. A parameter can occur many times.
+        // A single slot may serve both arithmetic and LIMIT. Only wrap the
+        // occurrence whose operator needs the declared integer width.
+        let is_operand = operands.binary_search(&tok.span.start).is_ok()
+            || (param_types.get(num - 1) == Some(&PgType::Uuid)
+                && uuids.binary_search(&tok.span.start).is_ok());
+        let cast = if let Some(stated) = compared.get(num - 1).copied().flatten()
+            && is_operand
+            && (engine_reads_text_as(stated) || !assigned.contains(&tok.span.start))
+        {
+            Some(stated)
+        } else if plain.get(num - 1) == Some(&true)
+            && width_sensitive.binary_search(&tok.span.start).is_ok()
+        {
+            match param_types.get(num - 1) {
+                Some(PgType::Int2) => Some("SMALLINT"),
+                Some(PgType::Int8) => Some("BIGINT"),
+                Some(PgType::Int4) if is_int4_minimum(rendered[num - 1].as_deref()) => {
+                    Some("INTEGER")
+                }
+                Some(PgType::Numeric) if numeric_cast && is_operand => Some("NUMERIC"),
+                _ => casts.get(num - 1).copied().flatten(),
+            }
+        } else {
+            casts.get(num - 1).copied().flatten()
+        };
+        let plain = cast.is_none() && plain.get(num - 1).copied().unwrap_or(false);
+        // A signed bare number is set apart from the text before it: after a
+        // minus, `-5` would otherwise read as `--5`, a comment to the end of
+        // the line that drops the rest of the statement (its WHERE). A number
+        // a client spells with a leading plus is written without it (`+1` is
+        // `1`; written as `+1`, the write path refused it as an expression).
+        let separate = plain
+            && rendered[num - 1]
+                .as_deref()
+                .is_some_and(|value| value.starts_with('-'))
+            && query[last..start]
+                .chars()
+                .next_back()
+                .or_else(|| out.chars().next_back())
+                .is_some_and(|before| {
+                    !before.is_ascii_whitespace() && !matches!(before, '(' | ',')
+                });
+        let value_bytes = match &rendered[num - 1] {
+            Some(value) if plain => value.len() + usize::from(separate),
+            Some(value) => value.len() + value.bytes().filter(|&byte| byte == b'\'').count() + 2,
+            None => "NULL".len(),
+        };
+        let cast_bytes = cast.map_or(0, |ty| "CAST( AS )".len() + ty.len());
+        if out.len() + start - last + value_bytes + cast_bytes > MAX_SQL_BYTES {
+            return Err(SqlAdmissionError::Bytes);
+        }
         out.push_str(&query[last..start]);
-        // Use the same cast syntax for typed values and NULLs. Otherwise
-        // Bind adds one operator per non-null argument to the Parse budget.
-        let cast = casts.get(num - 1).copied().flatten();
         if cast.is_some() {
             out.push_str("CAST(");
         }
         match &rendered[num - 1] {
+            Some(v) if plain => {
+                if separate {
+                    out.push(' ');
+                }
+                out.push_str(v.strip_prefix('+').unwrap_or(v));
+            }
             Some(v) => {
                 out.push('\'');
                 out.push_str(&v.replace('\'', "''"));
@@ -10337,8 +10489,14 @@ fn substitute_placeholders(
         }
         last = end;
     }
+    if out.len() + query.len() - last > MAX_SQL_BYTES {
+        return Err(SqlAdmissionError::Bytes);
+    }
     out.push_str(&query[last..]);
-    out
+    if last != 0 {
+        tokenize_admitted(&out)?;
+    }
+    Ok(out)
 }
 
 /// Decode a **binary-format** (format code 1) bound parameter into its textual
@@ -10388,14 +10546,93 @@ fn decode_binary_param(bytes: &[u8], ty: &PgType) -> std::result::Result<String,
             a.copy_from_slice(bytes);
             Ok(f64::from_be_bytes(a).to_string())
         }
-        PgType::Text | PgType::Varchar | PgType::Json | PgType::Jsonb | PgType::Uuid => {
+        PgType::Text | PgType::Varchar | PgType::Json => {
             Ok(String::from_utf8_lossy(bytes).into_owned())
         }
+        // jsonb: a version byte (1) then the JSON text.
+        PgType::Jsonb => {
+            let text = if bytes.first() == Some(&1) {
+                &bytes[1..]
+            } else {
+                bytes
+            };
+            String::from_utf8(text.to_vec())
+                .map_err(|_| "jsonb parameter is not UTF-8 text".to_string())
+        }
+        // uuid: 16 bytes, written as the hyphenated hex the SQL layer reads.
+        PgType::Uuid => {
+            fixed(16)?;
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            Ok(format!(
+                "{}-{}-{}-{}-{}",
+                &hex[0..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..32]
+            ))
+        }
         PgType::Vector => decode_binary_vector(bytes),
+        PgType::Numeric => proximadb_pgwire_translator::numeric::decode(bytes),
+        // PostgreSQL's binary bytea is the raw bytes; its text form, which the
+        // SQL layer reads, is the hex-escaped `\x...`.
+        PgType::Bytea => Ok(format!(
+            "\\x{}",
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        )),
+        // Microseconds since 2000-01-01: the text form the engine reads, with
+        // the offset for timestamptz.
+        PgType::Timestamp | PgType::Timestamptz => {
+            use chrono::Timelike;
+
+            fixed(8)?;
+            let micros = i64::from_be_bytes(
+                bytes
+                    .try_into()
+                    .map_err(|_| "timestamp parameter expects 8 bytes".to_string())?,
+            );
+            let base = chrono::DateTime::from_timestamp(946_684_800, 0)
+                .map(|stamp| stamp.naive_utc())
+                .ok_or_else(|| "timestamp parameter is out of range".to_string())?;
+            let stamp = base
+                .checked_add_signed(chrono::TimeDelta::microseconds(micros))
+                .ok_or_else(|| "timestamp parameter is out of range".to_string())?;
+            let whole = stamp.format("%Y-%m-%d %H:%M:%S").to_string();
+            let fraction = stamp.nanosecond() / 1_000;
+            let mut text = whole;
+            if fraction != 0 {
+                let digits = format!("{fraction:06}");
+                text.push('.');
+                text.push_str(digits.trim_end_matches('0'));
+            }
+            if *ty == PgType::Timestamptz {
+                text.push_str("+00");
+            }
+            Ok(text)
+        }
+        PgType::Date => {
+            fixed(4)?;
+            let days = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
+                .and_then(|d| d.checked_add_signed(chrono::TimeDelta::days(i64::from(days))))
+                .map(|d| d.to_string())
+                .ok_or_else(|| "date parameter is out of range".into())
+        }
         other => Err(format!(
             "binary format for parameter type '{}' is not supported",
             other.name()
         )),
+    }
+}
+
+/// A date, timestamp or uuid parameter's text in its type's output form.
+fn canonical_parameter_text(data_type: ProximaType, text: String) -> String {
+    match crate::services::dml::input_text::canonical_text(&data_type, &text) {
+        Ok(Some(canonical)) => canonical,
+        _ => text,
     }
 }
 

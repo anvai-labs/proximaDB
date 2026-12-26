@@ -26,7 +26,6 @@
 //! - **SST**: Hybrid columnar (ProximaBlocks) for OLTP, real-time queries
 //! - **NOVA**: Columnar Parquet analytics (VIPER was removed by ADR-093)
 //! - **NOVA**: Hybrid quantized columnar
-//! - **SWIFT**: High-speed hierarchical blocks
 //! - **PRISM**: Tree-based with Proxima
 //! - **RAPTOR**: Matrix-optimized with adaptive PXK
 //!
@@ -266,10 +265,9 @@ pub use proximadb_storage_transaction as transaction;
 pub mod entity_store;
 pub mod relations;
 
-// Key-value storage interface — extracted to the `proximadb-storage-kv` crate
-// (root-crate decomposition Slice A); re-exported here for source compatibility
-// (`crate::storage::kv::{StorageKV, FsKV}`).
-pub use proximadb_storage_kv as kv;
+// Key-value storage interface — lives in `proximadb-storage-traits::kv`;
+// re-exported here for source compatibility (`crate::storage::kv::{StorageKV, FsKV}`).
+pub use proximadb_storage_traits::kv;
 
 // Unified operations coordination (flush, compaction, re-quantization)
 // Extracted to the `proximadb-storage-operations` crate; re-exported here for source
@@ -328,7 +326,7 @@ pub use transaction_coordinator::{
 pub use engine::StorageEngine;
 // Write Buffer system exports
 use crate::core::StorageError;
-pub use metadata::{MetadataStore, SystemMetadata};
+pub use metadata::SystemMetadata;
 pub use persistence::write_ahead_log::{BatchId, WALConfig, WALOperation, WriteAheadLogManager};
 
 // Multi-model transaction exports

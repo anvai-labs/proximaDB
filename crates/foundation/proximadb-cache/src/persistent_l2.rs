@@ -31,7 +31,8 @@ const MAX_KEY_BYTES: usize = 16 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Eviction class for the shared disk budget. Lower-valued classes are
-/// discarded first; immutable search control/invariants survive survivor churn.
+/// discarded first; immutable search control/invariants survive survivor churn
+/// of the same owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum L2Class {
@@ -127,7 +128,110 @@ struct StoreInner {
     evict_hook: std::sync::Mutex<Option<EvictHook>>,
     clock: AtomicU64,
     entries: DashMap<String, Arc<EntryMeta>>,
-    mutation: tokio::sync::Mutex<()>,
+    /// Shared, so that a guard can move into a blocking task and outlive a
+    /// cancelled caller.
+    mutation: Arc<tokio::sync::Mutex<()>>,
+    owner_of: OwnerOf,
+    evicted: std::sync::Mutex<RecentlyEvicted>,
+    /// Test-only: how many times eviction scanned the index.
+    #[cfg(test)]
+    evict_scans: AtomicU64,
+    /// Segments and directories whose bytes are gone for good
+    /// ([`PersistentByteStore::retire`]): a write that finishes afterwards is
+    /// dropped again, whichever writer it came from.
+    retired: std::sync::Mutex<RetiredLocations>,
+}
+
+/// Names who a cached location belongs to, for the fair share of the disk under
+/// pressure. Never an isolation boundary: a wrong answer costs hit rate only.
+pub type OwnerOf = fn(&str) -> &str;
+
+/// The part of the budget an eviction frees beyond what it has to, so that the
+/// next writes do not each scan the whole index again: 1/64 (1.6%).
+const EVICTION_BATCH_DIVISOR: u64 = 64;
+
+/// The fewest evicted keys remembered, whatever the size of the store.
+const MIN_EVICTED_MEMORY: usize = 1024;
+
+/// Digests of the keys evicted last. New entries rank below every entry of their
+/// owner and class that was ever read, so that keys asked for once do not flush
+/// the ones in use; on its own that also keeps a full cache from taking in
+/// anything new. A key written again soon after its eviction is in use, and
+/// enters as if just read.
+#[derive(Debug, Default)]
+struct RecentlyEvicted {
+    /// Eviction order. An older record of a key that was evicted again, or taken
+    /// back in, stays until its turn and is then ignored.
+    order: std::collections::VecDeque<(u64, u64)>,
+    /// Digest to the number of its latest eviction.
+    keys: std::collections::HashMap<u64, u64>,
+    evictions: u64,
+}
+
+impl RecentlyEvicted {
+    fn digest(key: &str) -> u64 {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Remember `key`, and at most the last `limit` evictions in all.
+    fn remember(&mut self, key: &str, limit: usize) {
+        let digest = Self::digest(key);
+        self.evictions += 1;
+        self.keys.insert(digest, self.evictions);
+        self.order.push_back((digest, self.evictions));
+        while self.order.len() > limit
+            && let Some((oldest, eviction)) = self.order.pop_front()
+        {
+            if self.keys.get(&oldest) == Some(&eviction) {
+                self.keys.remove(&oldest);
+            }
+        }
+    }
+
+    /// Whether `key` was evicted recently; asked once per return.
+    fn take(&mut self, key: &str) -> bool {
+        self.keys.remove(&Self::digest(key)).is_some()
+    }
+}
+
+/// How many retired segments, and how many retired directories, are remembered.
+/// It only has to outlast writes that were in flight at the retirement.
+const RETIRED_MEMORY: usize = 4096;
+
+/// Canonical locations retired recently (each list a bounded FIFO, so a burst
+/// of retired segments cannot push out a dropped collection).
+#[derive(Debug, Default)]
+struct RetiredLocations {
+    segments: std::collections::VecDeque<String>,
+    directories: std::collections::VecDeque<String>,
+}
+
+impl RetiredLocations {
+    /// Remember `location` once; a trailing `/` marks a directory.
+    fn remember(&mut self, location: &str) {
+        let list = if location.ends_with('/') {
+            &mut self.directories
+        } else {
+            &mut self.segments
+        };
+        if !list.iter().any(|known| known == location) {
+            if list.len() >= RETIRED_MEMORY {
+                list.pop_front();
+            }
+            list.push_back(location.to_string());
+        }
+    }
+
+    fn covers(&self, location: &str) -> bool {
+        self.segments.iter().any(|segment| segment == location)
+            || self
+                .directories
+                .iter()
+                .any(|directory| location.starts_with(directory))
+    }
 }
 
 impl std::fmt::Debug for StoreInner {
@@ -154,8 +258,18 @@ pub struct PersistentByteStore {
 impl PersistentByteStore {
     /// Open or rebuild a store rooted at `base`, bounded by `max_bytes`.
     pub fn open(base: impl AsRef<Path>, max_bytes: u64) -> std::io::Result<Self> {
+        Self::open_shared(base, max_bytes, |_| "")
+    }
+
+    /// [`Self::open`] for a store several owners share: under pressure an owner
+    /// loses entries only while it holds more than its fair share.
+    pub fn open_shared(
+        base: impl AsRef<Path>,
+        max_bytes: u64,
+        owner_of: OwnerOf,
+    ) -> std::io::Result<Self> {
         let base = base.as_ref().to_path_buf();
-        std::fs::create_dir_all(&base)?;
+        create_private_dir(&base)?;
         // SC4-4: staging files a crash left behind are garbage (an entry is
         // only ever indexed from a completed write under a shard).
         // Best-effort: a cleanup failure must never disable the whole tier
@@ -166,7 +280,7 @@ impl PersistentByteStore {
             let _ = std::fs::remove_dir_all(&staging);
         }
         for shard in 0..SHARDS {
-            std::fs::create_dir_all(base.join(format!("shard_{shard:02}")))?;
+            create_private_dir(&base.join(format!("shard_{shard:02}")))?;
         }
         let inner = Arc::new(StoreInner {
             base,
@@ -185,7 +299,12 @@ impl PersistentByteStore {
             evict_hook: std::sync::Mutex::new(None),
             clock: AtomicU64::new(1),
             entries: DashMap::new(),
-            mutation: tokio::sync::Mutex::new(()),
+            mutation: Arc::default(),
+            owner_of,
+            evicted: std::sync::Mutex::default(),
+            #[cfg(test)]
+            evict_scans: AtomicU64::new(0),
+            retired: std::sync::Mutex::default(),
         });
         let store = Self { inner };
         store.rebuild_index()?;
@@ -271,7 +390,7 @@ impl PersistentByteStore {
     /// be RAM-backed).
     pub fn staging_dir(&self) -> std::io::Result<PathBuf> {
         let dir = self.inner.base.join("staging");
-        std::fs::create_dir_all(&dir)?;
+        create_private_dir(&dir)?;
         Ok(dir)
     }
 
@@ -868,74 +987,10 @@ impl PersistentByteStore {
         class: L2Class,
         value: Arc<[u8]>,
     ) -> std::io::Result<()> {
-        let key = key.into();
-        if key.len() > MAX_KEY_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "persistent cache key exceeds 16 MiB",
-            ));
-        }
-        let admit_key = key.clone();
-        let _guard = self.inner.mutation.lock().await;
-        if let Some(existing) = self.inner.entries.get(&key) {
-            existing.touch.store(self.next_tick(), Ordering::Relaxed);
-            drop(existing);
-            // A re-put of a resident key retries a pin that was skipped
-            // earlier (budget exhausted then, maybe not now).
-            self.protect_on_admit(&key);
-            return Ok(());
-        }
-        let final_path = self.entry_path(&key);
-        let temp_path = final_path.with_extension(format!(
-            "tmp-{}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let key_for_write = key.clone();
-        let value_for_write = value.clone();
-        let final_for_write = final_path.clone();
-        let temp_for_write = temp_path.clone();
-        let write_meta = tokio::task::spawn_blocking(move || {
-            write_entry_file(
-                &temp_for_write,
-                &final_for_write,
-                &key_for_write,
-                class,
-                &value_for_write,
-            )
+        self.admit(key.into(), move |temp, path, key| {
+            write_entry_file(temp, path, key, class, &value)
         })
         .await
-        .map_err(join_error)??;
-
-        if let Some(meta) = write_meta {
-            let file_len = meta.file_len;
-            if let Some(old) = self.inner.entries.insert(key, Arc::new(meta)) {
-                self.inner
-                    .resident_bytes
-                    .fetch_sub(old.file_len, Ordering::Relaxed);
-                self.inner.class_resident_bytes[old.class as usize]
-                    .fetch_sub(old.file_len, Ordering::Relaxed);
-            }
-            self.inner
-                .resident_bytes
-                .fetch_add(file_len, Ordering::Relaxed);
-            self.inner.class_resident_bytes[class as usize].fetch_add(file_len, Ordering::Relaxed);
-        } else if !self.inner.entries.contains_key(&key) {
-            // A prior process may already have published this immutable key.
-            if let Ok((stored_key, meta)) = read_entry_metadata(&final_path)
-                && stored_key == key
-            {
-                self.inner
-                    .resident_bytes
-                    .fetch_add(meta.file_len, Ordering::Relaxed);
-                self.inner.class_resident_bytes[meta.class as usize]
-                    .fetch_add(meta.file_len, Ordering::Relaxed);
-                self.inner.entries.insert(key, Arc::new(meta));
-            }
-        }
-        self.protect_on_admit(&admit_key);
-        self.evict_blocking();
-        Ok(())
     }
 
     /// Atomically persist one byte range from an existing local file without
@@ -954,15 +1009,26 @@ impl PersistentByteStore {
         offset: u64,
         len: u64,
     ) -> std::io::Result<()> {
-        let key = key.into();
+        let source = source.as_ref().to_path_buf();
+        self.admit(key.into(), move |temp, path, key| {
+            write_entry_file_range(temp, path, key, class, &source, offset, len)
+        })
+        .await
+    }
+
+    /// Take `key` in unless it is resident: `write` (temporary path, final path,
+    /// key) makes its file, or returns `None` when a file is already there.
+    async fn admit<W>(&self, key: String, write: W) -> std::io::Result<()>
+    where
+        W: FnOnce(&Path, &Path, &str) -> std::io::Result<Option<EntryMeta>> + Send + 'static,
+    {
         if key.len() > MAX_KEY_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "persistent cache key exceeds 16 MiB",
             ));
         }
-        let admit_key = key.clone();
-        let _guard = self.inner.mutation.lock().await;
+        let guard = Arc::clone(&self.inner.mutation).lock_owned().await;
         if let Some(existing) = self.inner.entries.get(&key) {
             existing.touch.store(self.next_tick(), Ordering::Relaxed);
             drop(existing);
@@ -977,51 +1043,26 @@ impl PersistentByteStore {
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        let source = source.as_ref().to_path_buf();
-        let key_for_write = key.clone();
-        let final_for_write = final_path.clone();
-        let temp_for_write = temp_path.clone();
-        let write_meta = tokio::task::spawn_blocking(move || {
-            write_entry_file_range(
-                &temp_for_write,
-                &final_for_write,
-                &key_for_write,
-                class,
-                &source,
-                offset,
-                len,
-            )
+        let (key_for_write, final_for_write) = (key.clone(), final_path.clone());
+        let written = tokio::task::spawn_blocking(move || {
+            write(&temp_path, &final_for_write, &key_for_write)
         })
         .await
         .map_err(join_error)??;
 
-        if let Some(meta) = write_meta {
-            let file_len = meta.file_len;
-            if let Some(old) = self.inner.entries.insert(key, Arc::new(meta)) {
-                self.inner
-                    .resident_bytes
-                    .fetch_sub(old.file_len, Ordering::Relaxed);
-                self.inner.class_resident_bytes[old.class as usize]
-                    .fetch_sub(old.file_len, Ordering::Relaxed);
-            }
-            self.inner
-                .resident_bytes
-                .fetch_add(file_len, Ordering::Relaxed);
-            self.inner.class_resident_bytes[class as usize].fetch_add(file_len, Ordering::Relaxed);
-        } else if !self.inner.entries.contains_key(&key)
-            && let Ok((stored_key, meta)) = read_entry_metadata(&final_path)
-            && stored_key == key
-        {
-            self.inner
-                .resident_bytes
-                .fetch_add(meta.file_len, Ordering::Relaxed);
-            self.inner.class_resident_bytes[meta.class as usize]
-                .fetch_add(meta.file_len, Ordering::Relaxed);
-            self.inner.entries.insert(key, Arc::new(meta));
+        // Without a new file, a prior process already published this key.
+        let meta = match written {
+            Some(meta) => Some(meta),
+            None if self.inner.entries.contains_key(&key) => None,
+            None => read_entry_metadata(&final_path)
+                .ok()
+                .filter(|(stored_key, _)| *stored_key == key)
+                .map(|(_, meta)| meta),
+        };
+        if let Some(meta) = meta {
+            self.index(key.clone(), meta);
         }
-        self.protect_on_admit(&admit_key);
-        self.evict_blocking();
-        Ok(())
+        self.finish_admission(&key, guard).await
     }
 
     /// Read and checksum-verify a complete value.
@@ -1126,6 +1167,72 @@ impl PersistentByteStore {
         removed
     }
 
+    /// The bytes at `location` are gone for good: a segment, or, with a trailing
+    /// `/`, everything below a directory. Removes every entry made from them, in
+    /// every key family and under any scheme alias or absolute local spelling,
+    /// and drops writes that finish later. Returns how many entries it removed.
+    pub fn retire(&self, location: &str) -> usize {
+        let location = canonical_location(location);
+        // Remember first, then sweep: a write that lands after the sweep sees
+        // the retirement in `finish_admission`.
+        self.retired().remember(&location);
+        let mut only = RetiredLocations::default();
+        only.remember(&location);
+        self.keys_where(|key| only.covers(&canonical_location(entry_location(key))))
+            .into_iter()
+            .filter(|key| self.remove_indexed(key, true))
+            .count()
+    }
+
+    fn retired(&self) -> std::sync::MutexGuard<'_, RetiredLocations> {
+        self.inner
+            .retired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The last step of every write: drop the entry if its bytes were retired
+    /// meanwhile, otherwise pin it when a grant covers it; then make room.
+    /// `writing` is the write's `mutation` guard: eviction keeps it to its end,
+    /// so no write can find a file that is about to be unlinked.
+    async fn finish_admission(
+        &self,
+        key: &str,
+        writing: tokio::sync::OwnedMutexGuard<()>,
+    ) -> std::io::Result<()> {
+        let retired = self
+            .retired()
+            .covers(&canonical_location(entry_location(key)));
+        if retired {
+            self.remove_indexed(key, true);
+        } else {
+            if self.evicted().take(key)
+                && let Some(entry) = self.inner.entries.get(key)
+            {
+                entry.touch.fetch_max(self.next_tick(), Ordering::Relaxed);
+            }
+            self.protect_on_admit(key);
+        }
+        if self.resident_bytes() > self.inner.max_bytes {
+            // A scan of the index and a batch of unlinks: not on a worker thread.
+            let store = self.clone();
+            tokio::task::spawn_blocking(move || {
+                store.evict_blocking();
+                drop(writing);
+            })
+            .await
+            .map_err(join_error)?;
+        }
+        Ok(())
+    }
+
+    fn evicted(&self) -> std::sync::MutexGuard<'_, RecentlyEvicted> {
+        self.inner
+            .evicted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Recency tick for a READ or classification. Always >= 2: new entries
     /// (and entries restored at open) sit at touch 1, so any entry that has
     /// been read or classified resident since outranks every never-read one
@@ -1161,20 +1268,7 @@ impl PersistentByteStore {
                 }
                 match read_entry_metadata(&path) {
                     Ok((key, meta)) => {
-                        let file_len = meta.file_len;
-                        let class = meta.class;
-                        if let Some(old) = self.inner.entries.insert(key, Arc::new(meta)) {
-                            self.inner
-                                .resident_bytes
-                                .fetch_sub(old.file_len, Ordering::Relaxed);
-                            self.inner.class_resident_bytes[old.class as usize]
-                                .fetch_sub(old.file_len, Ordering::Relaxed);
-                        }
-                        self.inner
-                            .resident_bytes
-                            .fetch_add(file_len, Ordering::Relaxed);
-                        self.inner.class_resident_bytes[class as usize]
-                            .fetch_add(file_len, Ordering::Relaxed);
+                        self.index(key, meta);
                     }
                     Err(_) => {
                         let _ = std::fs::remove_file(path);
@@ -1191,21 +1285,87 @@ impl PersistentByteStore {
             // nothing evictable remains, stop over-budget rather than deleting
             // a pin — over-budget is an observable degradation the authority
             // reports, not something the cache silently resolves.
-            let victim = self
-                .inner
-                .entries
-                .iter()
-                .filter(|entry| !entry.value().protected.load(Ordering::Acquire))
-                .min_by_key(|entry| {
-                    (
-                        entry.value().class,
-                        entry.value().touch.load(Ordering::Relaxed),
-                    )
-                })
-                .map(|entry| entry.key().clone());
-            let Some(victim) = victim else {
+            let victims = self.eviction_batch();
+            if victims.is_empty() {
                 break;
-            };
+            }
+            for victim in victims {
+                self.evict_one(&victim);
+            }
+        }
+    }
+
+    /// The entries to evict now: enough to free the excess and a small batch on
+    /// top, and at most one entry more. Each comes from the owner that holds the
+    /// most at that point, so an owner below an equal share of what is not pinned
+    /// loses nothing, and what it leaves unused is shared by the others. An owner
+    /// gives up its least valuable entry: one too large to keep within a share
+    /// (it would otherwise take all its neighbours with it), then by class and
+    /// last use.
+    fn eviction_batch(&self) -> Vec<String> {
+        #[cfg(test)]
+        self.inner.evict_scans.fetch_add(1, Ordering::Relaxed);
+        #[derive(Default)]
+        struct Held {
+            bytes: u64,
+            entries: Vec<(L2Class, u64, String, u64)>,
+        }
+        let mut owners: std::collections::HashMap<String, Held> = std::collections::HashMap::new();
+        let mut evictable = 0u64;
+        for entry in &self.inner.entries {
+            let meta = entry.value();
+            if meta.protected.load(Ordering::Acquire) {
+                continue;
+            }
+            evictable += meta.file_len;
+            let owner = (self.inner.owner_of)(entry_location(entry.key()));
+            if !owners.contains_key(owner) {
+                owners.insert(owner.to_string(), Held::default());
+            }
+            if let Some(held) = owners.get_mut(owner) {
+                held.bytes += meta.file_len;
+                held.entries.push((
+                    meta.class,
+                    meta.touch.load(Ordering::Relaxed),
+                    entry.key().clone(),
+                    meta.file_len,
+                ));
+            }
+        }
+        let batch = self.inner.max_bytes / EVICTION_BATCH_DIVISOR;
+        let mut excess = self
+            .resident_bytes()
+            .saturating_sub(self.inner.max_bytes - batch);
+        let share = fair_share(
+            owners.values().map(|held| held.bytes).collect(),
+            evictable.saturating_sub(excess),
+        );
+        // Only owners above the share can be asked; each is sorted once.
+        let mut largest: std::collections::BinaryHeap<(u64, usize)> = Default::default();
+        let mut queues = Vec::new();
+        for mut held in owners.into_values() {
+            if held.bytes > share {
+                held.entries
+                    .sort_unstable_by(|a, b| (a.3 <= share, a).cmp(&(b.3 <= share, b)));
+                largest.push((held.bytes, queues.len()));
+                queues.push(held.entries.into_iter());
+            }
+        }
+        let mut victims = Vec::new();
+        while excess > 0
+            && let Some((bytes, owner)) = largest.pop()
+        {
+            if let Some((_, _, key, len)) = queues[owner].next() {
+                excess = excess.saturating_sub(len);
+                largest.push((bytes.saturating_sub(len), owner));
+                victims.push(key);
+            }
+        }
+        victims
+    }
+
+    fn evict_one(&self, victim: &str) {
+        {
             // Re-check under the protection mutex: every pin is taken under
             // it, so a pin cannot land between this check and the removal
             // (final SC4-2 review: a concurrent registration sweep could pin
@@ -1221,7 +1381,7 @@ impl PersistentByteStore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .as_ref()
             {
-                hook(self, &victim);
+                hook(self, victim);
             }
             // The unlink runs after the guard drops (review S4): no blocking
             // file I/O under the protection mutex.
@@ -1230,15 +1390,33 @@ impl PersistentByteStore {
                 let path = self
                     .inner
                     .entries
-                    .get(&victim)
+                    .get(victim)
                     .filter(|meta| !meta.protected.load(Ordering::Acquire))
                     .map(|meta| meta.path.clone());
-                path.filter(|_| self.remove_indexed(&victim, false))
+                path.filter(|_| self.remove_indexed(victim, false))
             };
             if let Some(path) = unlink {
+                self.evicted()
+                    .remember(victim, self.entry_count().max(MIN_EVICTED_MEMORY));
                 let _ = std::fs::remove_file(path);
             }
         }
+    }
+
+    /// Index `meta` and count its bytes, in place of what `key` named before.
+    fn index(&self, key: String, meta: EntryMeta) {
+        let (class, file_len) = (meta.class as usize, meta.file_len);
+        if let Some(old) = self.inner.entries.insert(key, Arc::new(meta)) {
+            self.inner
+                .resident_bytes
+                .fetch_sub(old.file_len, Ordering::Relaxed);
+            self.inner.class_resident_bytes[old.class as usize]
+                .fetch_sub(old.file_len, Ordering::Relaxed);
+        }
+        self.inner
+            .resident_bytes
+            .fetch_add(file_len, Ordering::Relaxed);
+        self.inner.class_resident_bytes[class].fetch_add(file_len, Ordering::Relaxed);
     }
 
     fn remove_indexed(&self, key: &str, delete_file: bool) -> bool {
@@ -1303,10 +1481,7 @@ fn write_entry_file(
         )
     })?;
     let value_len = value.len() as u64;
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(temp_path)?;
+    let mut file = create_private_file(temp_path)?;
     let result = (|| {
         file.write_all(MAGIC)?;
         file.write_all(&[class as u8])?;
@@ -1404,11 +1579,7 @@ fn write_entry_file_range(
             "persistent cache entry length overflows u64",
         )
     })?;
-    let mut output = std::fs::OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .open(temp_path)?;
+    let mut output = create_private_file(temp_path)?;
     let result = (|| {
         output.write_all(MAGIC)?;
         output.write_all(&[class as u8])?;
@@ -1792,6 +1963,30 @@ pub fn object_key(path: &str) -> String {
     format!("{OBJECT_KEY_PREFIX}{}", canonical_location(path))
 }
 
+/// Create `path` readable by the server's own user only (entries are copies of
+/// stored rows), and close a directory an earlier version left open.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Create a new entry file readable by the server's own user only.
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// The on-disk size of an entry: what pins and the budget are charged.
 fn stored_len(key: &str, value_len: u64) -> u64 {
     HEADER_LEN
@@ -1817,6 +2012,66 @@ pub fn region_key(group: &str, path: &str) -> String {
 // Version the disposable key namespace: old keys collapsed distinct cloud
 // objects. Never reuse those bytes under the corrected identity contract.
 const OBJECT_KEY_PREFIX: &str = "pax-object-v2/";
+
+/// The most any one owner may keep so that together they keep `target` bytes:
+/// owners that hold less leave the rest to the others.
+fn fair_share(mut held: Vec<u64>, mut target: u64) -> u64 {
+    held.sort_unstable();
+    let owners = held.len();
+    for (i, bytes) in held.into_iter().enumerate() {
+        let share = target / (owners - i) as u64;
+        if bytes > share {
+            return share;
+        }
+        target -= bytes;
+    }
+    u64::MAX
+}
+
+/// The object an entry's bytes came from, for every key family the SST engine
+/// writes; a key of no known family is its own location.
+fn entry_location(key: &str) -> &str {
+    /// Drop the `:{offset}:{length}` of a byte-range key.
+    fn without_range(key: &str) -> &str {
+        key.rsplitn(3, ':').nth(2).unwrap_or(key)
+    }
+    if let Some(location) = [
+        OBJECT_KEY_PREFIX,
+        "invariants/control/",
+        "invariants/region-a/",
+    ]
+    .iter()
+    .find_map(|prefix| key.strip_prefix(prefix))
+    {
+        return location;
+    }
+    if let Some((_, location)) = key
+        .strip_prefix(REGION_KEY_PREFIX)
+        .and_then(|rest| rest.split_once('/'))
+    {
+        return location;
+    }
+    if let Some(rest) = key.strip_prefix("survivor-parent/") {
+        return without_range(rest);
+    }
+    // `survivor-exact/{scope}/{kind}:{location}:{offset}:{length}`
+    // (`CacheKey::persistent_key`); a named scope carries its name's length,
+    // because the name may itself contain `/`.
+    if let Some(rest) = key.strip_prefix("survivor-exact/") {
+        let after_name = rest.strip_prefix("n:").and_then(|named| {
+            let (len, name) = named.split_once(':')?;
+            name.get(len.parse::<usize>().ok()?..)
+        });
+        if let Some((_, location)) = after_name
+            .unwrap_or(rest)
+            .split_once('/')
+            .and_then(|(_, kind_and_range)| kind_and_range.split_once(':'))
+        {
+            return without_range(location);
+        }
+    }
+    key
+}
 
 fn protection_prefix_matches(key: &str, prefix: &str) -> bool {
     // Strip whichever key form this is, then prefix-match the remaining
@@ -1905,6 +2160,343 @@ mod tests {
     };
     use std::io::{Seek, SeekFrom, Write};
     use std::sync::Arc;
+
+    /// The entries are copies of stored rows, so only the server's own user
+    /// may read them: also in a directory an earlier version left open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_files_and_directories_are_private_to_the_server_user() {
+        use std::os::unix::fs::PermissionsExt;
+        fn assert_private(path: &std::path::Path) {
+            let mode = std::fs::metadata(path).expect("stat").permissions().mode() & 0o777;
+            let expected = if path.is_dir() { 0o700 } else { 0o600 };
+            assert_eq!(mode, expected, "{} has mode {mode:o}", path.display());
+            if path.is_dir() {
+                for entry in std::fs::read_dir(path).expect("read dir") {
+                    assert_private(&entry.expect("entry").path());
+                }
+            }
+        }
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let base = dir.path().join("cache");
+        std::fs::create_dir_all(base.join("shard_00")).expect("earlier directory");
+        for open in [base.clone(), base.join("shard_00")] {
+            std::fs::set_permissions(open, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let source = dir.path().join("source");
+        std::fs::write(&source, [7u8; 256]).expect("source");
+
+        let store = PersistentByteStore::open(&base, 1 << 20).expect("open");
+        store
+            .put("a", L2Class::Survivor, Arc::from([1u8; 64].as_slice()))
+            .await
+            .expect("put");
+        store
+            .put_file_range("b".to_string(), L2Class::Invariants, &source, 0, 256)
+            .await
+            .expect("put file");
+        store.staging_dir().expect("staging");
+        assert_eq!(store.entry_count(), 2);
+        assert_private(&base);
+    }
+
+    /// Every key the SST engine derives from the segment at `path`.
+    fn every_key_of(path: &str) -> Vec<String> {
+        use crate::{CacheKey, CacheKind, CacheScope};
+        let exact = |scope| {
+            CacheKey::with_scope(scope, CacheKind::QuantizedCodes, format!("{path}:100:64"))
+                .persistent_key("survivor-exact")
+        };
+        vec![
+            object_key(path),
+            super::region_key("index", path),
+            format!("invariants/control/{path}"),
+            format!("invariants/region-a/{path}"),
+            format!("survivor-parent/{path}:100:64"),
+            exact(CacheScope::Shared),
+            exact(CacheScope::StableTenant(7)),
+            exact(CacheScope::Named("a/2:b".into())),
+        ]
+    }
+
+    async fn put_all(store: &PersistentByteStore, keys: &[String]) {
+        for key in keys {
+            store
+                .put(key, L2Class::Invariants, Arc::from([1u8; 64].as_slice()))
+                .await
+                .expect("put");
+        }
+    }
+
+    /// A dropped collection leaves no entry of any key family, under any
+    /// spelling of its directory, also not from a write that finishes after
+    /// the drop. A sibling whose name merely starts the same keeps its own,
+    /// and may still write.
+    #[tokio::test]
+    async fn retiring_a_directory_drops_every_entry_below_it_for_good() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = PersistentByteStore::open(dir.path(), 1 << 20).expect("open");
+        let doomed = every_key_of("adls://bucket/tenant/collection-12/data/L1.pax");
+        let sibling = every_key_of("az://bucket/tenant/collection-123/data/L1.pax");
+        put_all(&store, &doomed).await;
+        put_all(&store, &sibling).await;
+        assert_eq!(store.entry_count(), doomed.len() + sibling.len());
+
+        assert_eq!(
+            store.retire("az://bucket/tenant/collection-12/"),
+            doomed.len()
+        );
+        put_all(&store, &doomed).await;
+        let source = dir.path().join("source");
+        std::fs::write(&source, [7u8; 64]).expect("source");
+        store
+            .put_file_range(doomed[0].clone(), L2Class::Invariants, &source, 0, 64)
+            .await
+            .expect("put file");
+        for key in &doomed {
+            assert_eq!(store.entry_len(key), None, "{key} came back");
+        }
+        let late_sibling = every_key_of("az://bucket/tenant/collection-123/data/L2.pax");
+        put_all(&store, &late_sibling).await;
+        assert_eq!(store.entry_count(), sibling.len() + late_sibling.len());
+    }
+
+    /// Retiring one segment leaves its neighbours, and a burst of retired
+    /// segments does not make the store forget a dropped collection.
+    #[tokio::test]
+    async fn retired_segments_do_not_push_out_a_retired_directory() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = PersistentByteStore::open(dir.path(), 1 << 20).expect("open");
+        let first = every_key_of("/data/c1/L1.pax");
+        let second = every_key_of("/data/c1/L1.pax2");
+        put_all(&store, &first).await;
+        put_all(&store, &second).await;
+        assert_eq!(store.retire("file:///data/c1/L1.pax"), first.len());
+        assert_eq!(store.entry_count(), second.len());
+
+        store.retire("/data/dropped/");
+        for i in 0..=super::RETIRED_MEMORY {
+            store.retire(&format!("/data/c2/L{i}.pax"));
+        }
+        let late = every_key_of("/data/dropped/L1.pax");
+        put_all(&store, &late).await;
+        assert_eq!(store.entry_count(), second.len(), "the drop is remembered");
+        store.retire("/data/dropped/");
+        assert_eq!(
+            store.retired().directories.len(),
+            1,
+            "a location retired twice is remembered once"
+        );
+    }
+
+    /// Read `key` through the store, as a query does. Returns whether it hit.
+    async fn read_through(store: &PersistentByteStore, key: &str) -> bool {
+        if store.get(key).await.expect("read").is_some() {
+            return true;
+        }
+        store
+            .put(key, L2Class::Survivor, Arc::from([7u8; 1024].as_slice()))
+            .await
+            .expect("put");
+        false
+    }
+
+    /// A full cache whose every entry has been read still takes in a new
+    /// working set, while keys asked for once do not displace it.
+    #[tokio::test]
+    async fn a_full_cache_adapts_to_a_new_working_set() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let room = stored_len("old-00", 1024) * 24;
+        let store = PersistentByteStore::open(dir.path(), room).expect("open");
+        for i in 0..24 {
+            for _ in 0..2 {
+                read_through(&store, &format!("old-{i:02}")).await;
+            }
+        }
+        let mut hits = 0;
+        for _ in 0..20 {
+            for i in 0..6 {
+                hits += u32::from(read_through(&store, &format!("new-{i:02}")).await);
+            }
+        }
+        assert_eq!(hits, 6 * 18, "a miss, a second miss, then only hits");
+        for i in 0..40 {
+            read_through(&store, &format!("one-{i:02}")).await;
+        }
+        for i in 0..6 {
+            assert!(read_through(&store, &format!("new-{i:02}")).await);
+        }
+    }
+
+    /// Under pressure an owner keeps its fair share, however busy another one
+    /// is, and a lone owner can use the whole store.
+    #[tokio::test]
+    async fn a_busy_owner_cannot_take_anothers_share() {
+        fn owner(location: &str) -> &str {
+            location.split('/').next().unwrap_or("")
+        }
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let room = stored_len("a/00", 1024) * 20;
+        let store = PersistentByteStore::open_shared(dir.path(), room, owner).expect("open");
+        let held = |who: &str| store.keys_where(|key| owner(key) == who).len();
+        for i in 0..20 {
+            read_through(&store, &format!("b/{i:02}")).await;
+        }
+        assert_eq!(held("b"), 20, "nobody else needs the room");
+        for i in 0..5 {
+            read_through(&store, &format!("a/{i:02}")).await;
+        }
+        for i in 0..20 {
+            for _ in 0..3 {
+                read_through(&store, &format!("b/{:02}", i + 20)).await;
+            }
+        }
+        assert_eq!(held("a"), 5, "a is below its share");
+        assert!(
+            (14..=15).contains(&held("b")),
+            "b keeps what a leaves, less at most the batch: {}",
+            held("b")
+        );
+    }
+
+    /// Put an entry of `bytes` in the index without writing its file.
+    fn index_only(store: &PersistentByteStore, key: String, bytes: u64) {
+        let meta = super::EntryMeta {
+            path: store.inner.base.join("none"),
+            value_offset: 0,
+            value_len: bytes,
+            file_len: bytes,
+            value_crc: 0,
+            chunk_crcs: Arc::from([]),
+            class: L2Class::Survivor,
+            protected: std::sync::atomic::AtomicBool::new(false),
+            pin_group: std::sync::Mutex::new(None),
+            touch: std::sync::atomic::AtomicU64::new(store.next_tick()),
+        };
+        store.inner.entries.insert(key, Arc::new(meta));
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        store.inner.resident_bytes.fetch_add(bytes, relaxed);
+    }
+
+    /// Owners that hold the same few large entries each do not all give one up
+    /// for a small write.
+    #[test]
+    fn eviction_frees_the_batch_and_at_most_one_entry_more() {
+        const MB: u64 = 1 << 20;
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = PersistentByteStore::open_shared(dir.path(), 10_000 * MB, |location| {
+            location.split('/').next().unwrap_or("")
+        })
+        .expect("open");
+        for owner in 0..50 {
+            for i in 0..2 {
+                index_only(&store, format!("{owner}/{i}"), 100 * MB);
+            }
+        }
+        index_only(&store, "0/small".to_string(), 1024);
+        assert_eq!(
+            store.eviction_batch().len(),
+            2,
+            "156 MiB of 100 MiB entries"
+        );
+    }
+
+    /// An entry too large to keep goes first, not after everything its owner
+    /// has.
+    #[test]
+    fn an_entry_larger_than_a_share_does_not_flush_its_owner() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = PersistentByteStore::open(dir.path(), 1_000_000).expect("open");
+        for i in 0..100 {
+            index_only(&store, format!("k{i}"), 10_000);
+        }
+        index_only(&store, "huge".to_string(), 1_100_000);
+        let victims = store.eviction_batch();
+        assert_eq!(victims[0], "huge");
+        assert!(victims.len() <= 3, "{victims:?}");
+    }
+
+    /// A key counts as recently evicted from its latest eviction, once.
+    #[test]
+    fn the_latest_eviction_of_a_key_is_the_one_remembered() {
+        let mut evicted = super::RecentlyEvicted::default();
+        for key in ["a", "b", "a", "c"] {
+            evicted.remember(key, 2);
+        }
+        assert!(!evicted.take("b"));
+        assert!(evicted.take("a"), "evicted again after b");
+        assert!(!evicted.take("a"), "taken back in once");
+        assert!(evicted.take("c"));
+    }
+
+    /// A caller that goes away while its write evicts does not let another
+    /// write in before the eviction is done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_write_keeps_the_store_locked_until_eviction_ends() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let room = stored_len("k0", 1024) * 2;
+        let store = PersistentByteStore::open(dir.path(), room).expect("open");
+        for key in ["k0", "k1"] {
+            read_through(&store, key).await;
+        }
+        let (selected, evicting) = std::sync::mpsc::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        *store.inner.evict_hook.lock().expect("hook") = Some(Box::new(move |_, _| {
+            let _ = selected.send(());
+            let _ = wait.lock().expect("wait").recv();
+        }));
+        let writer = store.clone();
+        let write = tokio::spawn(async move { read_through(&writer, "k2").await });
+        tokio::task::spawn_blocking(move || evicting.recv().expect("eviction starts"))
+            .await
+            .expect("join");
+        write.abort();
+        assert!(write.await.expect_err("aborted").is_cancelled());
+        assert!(store.inner.mutation.try_lock().is_err(), "still evicting");
+        go_on.send(()).expect("resume");
+        drop(go_on);
+        let _done = store.inner.mutation.lock().await;
+        assert_eq!(
+            store.entry_count(),
+            1,
+            "one for the excess, one for the batch"
+        );
+    }
+
+    #[test]
+    fn a_share_grows_by_what_smaller_owners_leave() {
+        assert_eq!(super::fair_share(vec![10, 100, 100], 110), 50);
+        assert_eq!(super::fair_share(vec![100, 100], 100), 50);
+        assert_eq!(super::fair_share(vec![100], 60), 60);
+        assert_eq!(super::fair_share(vec![10, 20], 30), u64::MAX);
+    }
+
+    /// One scan of the index makes room for a batch of writes.
+    #[tokio::test]
+    async fn eviction_does_not_scan_the_index_for_every_write() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let room = stored_len("k-000", 1024) * 256;
+        let store = PersistentByteStore::open(dir.path(), room).expect("open");
+        let seed = |i: usize| format!("k-{i:03}");
+        read_through(&store, &seed(0)).await;
+        let template = store.inner.entries.get(&seed(0)).expect("seed").clone();
+        for i in 1..256 {
+            store.inner.entries.insert(seed(i), template.clone());
+            store
+                .inner
+                .resident_bytes
+                .fetch_add(template.file_len, std::sync::atomic::Ordering::Relaxed);
+        }
+        for i in 300..312 {
+            read_through(&store, &seed(i)).await;
+        }
+        let scans = store
+            .inner
+            .evict_scans
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert!((1..=3).contains(&scans), "{scans} scans for 12 writes");
+    }
 
     /// TD-IOBUDGET-3: a never-read entry sits at tick 1; classification
     /// (`touch_entry_len`) and reads tick strictly above it, even on a fresh

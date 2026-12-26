@@ -29,6 +29,7 @@ use object_store::{
 use proximadb_kernel::error::StorageError;
 use proximadb_storage_filesystem_types::ObjectAccessTier;
 
+pub mod conditional;
 #[cfg(any(test, feature = "fake-provider"))]
 pub mod fake_provider;
 pub mod meter_owner_store;
@@ -146,6 +147,9 @@ pub struct ProximaObjectStore {
     /// (`PutMode::Update`). Upstream `LocalFileSystem` returns `NotImplemented`
     /// for `PutMode::Update`; `InMemory` and cloud backends support it.
     conditional_replace: bool,
+    /// Only the direct S3 factory has qualified multiple outstanding
+    /// response bodies. A decorated store may hold permits until EOF.
+    overlap_small_gets: bool,
 }
 
 fn strip_transparent_wrappers(mut display: &str) -> &str {
@@ -258,14 +262,15 @@ impl ProximaObjectStore {
     /// Open a store from a URL (see [`store_for_url`]).
     pub fn from_url(url: &str) -> Result<Self, StorageError> {
         let (store, base) = store_for_url(url)?;
-        let backend = ObjectBackendKind::detect(store.as_ref());
-        let conditional_replace = detect_conditional_replace(store.as_ref());
-        Ok(Self {
-            store,
-            base,
-            backend,
-            conditional_replace,
-        })
+        Ok(Self::from_factory(url, store, base))
+    }
+
+    fn from_factory(url: &str, store: Arc<dyn ObjectStore>, base: Path) -> Self {
+        let mut handle = Self::new(store);
+        handle.base = base;
+        handle.overlap_small_gets =
+            url.starts_with("s3://") && handle.backend == ObjectBackendKind::S3;
+        handle
     }
 
     /// Wrap an existing `object_store` handle (base = root). Useful when the store is built
@@ -278,6 +283,7 @@ impl ProximaObjectStore {
             base: Path::default(),
             backend,
             conditional_replace,
+            overlap_small_gets: false,
         }
     }
 
@@ -456,6 +462,110 @@ impl ProximaObjectStore {
             .map_err(|e| os_err("get", e))
     }
 
+    /// Per-object bound for overlapping GETs. Callers with unknown or
+    /// larger files must select width one for unbounded serial reads.
+    pub const SMALL_GET_BYTES: usize = 32 * 1024;
+
+    /// Only direct `s3://` handles qualify for concurrent small reads.
+    pub fn supports_overlapping_gets(&self) -> bool {
+        self.overlap_small_gets
+    }
+
+    /// Ordered GETs for already authorized paths, in groups of at most
+    /// `min(width, 16)`. A serial read retains ordinary whole-object
+    /// behavior. Concurrent reads cap both the reported response size and
+    /// the collected body at [Self::SMALL_GET_BYTES].
+    /// Finish every body in a group before handing control to the decoder:
+    /// an idle response would consume the provider client's timeout budget.
+    /// All work stays on the caller's task, including provider attribution.
+    /// The first error in input order ends the stream. A failed group can
+    /// have other requests in flight, but no later group will start.
+    /// Requests already started may still be billed.
+    pub fn get_ordered(
+        &self,
+        paths: Vec<Path>,
+        width: std::num::NonZeroUsize,
+    ) -> impl futures::Stream<Item = Result<Bytes, StorageError>> + '_ {
+        if !self.supports_overlapping_gets() || width.get() == 1 {
+            return futures::stream::try_unfold(paths.into_iter(), move |mut paths| async move {
+                let Some(path) = paths.next() else {
+                    return Ok(None);
+                };
+                Ok(Some((self.get(&path).await?, paths)))
+            })
+            .left_stream();
+        }
+        let width = width.get().min(16);
+        futures::stream::unfold(Some(paths.into_iter()), move |paths| async move {
+            let mut paths = paths?;
+            if paths.len() == 0 {
+                return None;
+            }
+            let mut completed = Vec::with_capacity(paths.len().min(width));
+            let mut pending = futures::stream::iter(paths.by_ref().take(width))
+                .map(move |path| async move { self.get_small(&path).await })
+                .buffered(width);
+            while let Some(item) = pending.next().await {
+                let failed = item.is_err();
+                completed.push(item);
+                if failed {
+                    return Some((futures::stream::iter(completed), None));
+                }
+            }
+            drop(pending);
+            Some((futures::stream::iter(completed), Some(paths)))
+        })
+        .flatten()
+        .right_stream()
+    }
+
+    async fn get_small(&self, path: &Path) -> Result<Bytes, StorageError> {
+        let result = self
+            .whole_response(path)
+            .await
+            .map_err(|e| os_err("get", e))?;
+        // Check every chunk. The producer's manifest_length is verified
+        // separately by the planner and cannot serve as a memory bound.
+        let size = result.meta.size;
+        let invalid = || StorageError::DiskIO(std::io::Error::other("invalid small GET length"));
+        if size > Self::SMALL_GET_BYTES as u64 {
+            return Err(invalid());
+        }
+        let mut body = result.into_stream();
+        let mut bytes = bytes::BytesMut::with_capacity(size as usize);
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(|e| os_err("get", e))?;
+            if chunk.len() > size as usize - bytes.len() {
+                return Err(invalid());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() as u64 != size {
+            return Err(invalid());
+        }
+        if let Some(recorder) = io_recorder() {
+            recorder.record_full_read(size);
+        }
+        Ok(bytes.freeze())
+    }
+
+    async fn whole_response(&self, path: &Path) -> object_store::Result<object_store::GetResult> {
+        let response = self.store.get(&self.full_path(path)).await?;
+        // An unsolicited 206 or Content-Range cannot certify a complete
+        // object even if Content-Length agrees with a valid Avro prefix.
+        if response
+            .extensions
+            .get::<provider_meter::UnsolicitedS3Partial>()
+            .is_some()
+        {
+            return Err(object_store::Error::Generic {
+                store: "S3",
+                source: "unexpected partial response to a whole-object GET".into(),
+            });
+        }
+        Ok(response)
+    }
+
     /// Read body and metadata from the SAME backend GET, retaining both opaque
     /// revision fields for conditional publication. A separate HEAD then GET is
     /// not a consistent basis for a read/modify/conditional-write transition.
@@ -465,7 +575,7 @@ impl ProximaObjectStore {
     /// one full read only after the body is successfully consumed. Metadata locations retain
     /// upstream semantics; use the original caller-relative path for updates.
     pub async fn get_with_meta(&self, path: &Path) -> object_store::Result<(Bytes, ObjectMeta)> {
-        let result = self.store.get(&self.full_path(path)).await?;
+        let result = self.whole_response(path).await?;
         let meta = result.meta.clone();
         let bytes = result.bytes().await?;
         if let Some(recorder) = io_recorder() {

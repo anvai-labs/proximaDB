@@ -18,8 +18,7 @@
 //!   each declares a mode the server enforces;
 //! * the override: the unmounted configuration boots, with its warning;
 //! * `object_store_serverless` declared with object-store data and no local WAL
-//!   root: boots, with the warning that the relational WAL stays under
-//!   `data_dir`;
+//!   root: requires a volume for the relational WAL, or an explicit override;
 //! * a legacy configuration (`local_volume` inferred): boots, with the migration
 //!   warning;
 //! * local-only storage: boots unchanged, whatever the mode.
@@ -631,18 +630,19 @@ async fn the_volume_preset_declares_a_mode_the_server_enforces() -> anyhow::Resu
 async fn the_serverless_preset_declares_a_mode_the_server_enforces() -> anyhow::Result<()> {
     let layout = Layout::new()?;
     let work = Work(tempfile::tempdir()?);
-    // The preset's data directory is a fixed path the container image owns.
-    // The image overrides it with this variable; so does the test.
-    let extra = [
-        (
-            "PROXIMADB_DATA_DIR",
-            layout._tmp.path().join("standalone").display().to_string(),
-        ),
-        (
-            "PROXIMADB_WAL_LOCAL_DIR",
-            format!("file://{}", layout.elsewhere.display()),
-        ),
-    ];
+    let path = preset("cloud-object-store.toml");
+    let printed = refused_on_config(&path, &preset_env(&[], &layout), work.cwd()).await?;
+    let wal = layout.vol.join("data/pgwire/canonical-records.wal");
+    assert_names(
+        &printed,
+        &["no verified durable volume", &wal.display().to_string()],
+    );
+    assert!(!layout.vol.join("_control").exists());
+
+    let extra = [(
+        "PROXIMADB_WAL_LOCAL_DIR",
+        format!("file://{}", layout.elsewhere.display()),
+    )];
     let env = preset_env(&extra, &layout);
     let printed = refused_on_config(&preset("cloud-object-store.toml"), &env, work.cwd()).await?;
     assert_names(
@@ -723,37 +723,43 @@ async fn a_legacy_inferred_configuration_boots_with_the_migration_warning() -> a
     Ok(())
 }
 
-/// A declared serverless mode on a deployment with object-store data boots,
-/// with one warning: the mode puts the vector WAL on the object store and
-/// leaves the relational WAL under `data_dir`, on local storage.
+/// The relational WAL needs a durable volume even when the vector WAL
+/// follows object-store data. Refuse before initializing the WAL format.
 #[tokio::test]
-async fn a_declared_serverless_mode_boots_with_the_relational_wal_warning() -> anyhow::Result<()> {
+async fn a_declared_serverless_mode_requires_a_volume_for_relational_wal() -> anyhow::Result<()> {
     let layout = Layout::new()?;
     let work = Work(tempfile::tempdir()?);
     let data_dir = layout._tmp.path().join("standalone");
-    let case = Case {
+    let mut case = Case {
         durability_mode: Some("object_store_serverless"),
         object_store_data: true,
         ..Case::local_only(&data_dir)
     };
-    let mut server = Server::spawn(&case, work.cwd())?;
-    server.wait_ready().await?;
-    let printed = server.printed();
     let relational_wal = data_dir.join("pgwire").join("canonical-records.wal");
+    let printed = refused(&case, work.cwd()).await?;
     assert_names(
         &printed,
         &[
+            "refusing to start",
             "declared object_store_serverless",
-            "relational WAL",
+            "no verified durable volume for the relational WAL",
             &relational_wal.display().to_string(),
             "SQL and document tables",
         ],
     );
-    assert!(
-        !printed.contains("refusing to start"),
-        "a serverless mode with no local WAL root is not a conflict:\n{printed}"
+    assert!(!relational_wal.exists());
+    assert!(!data_dir.join("pgwire").join("DATA_FORMAT").exists());
+
+    case.env = vec![(OVERRIDE, "1".to_string())];
+    let mut server = Server::spawn(&case, work.cwd())?;
+    server.wait_ready().await?;
+    assert_names(
+        &server.printed(),
+        &[
+            "PROXIMADB_WAL_MOUNT_CHECK_DISABLE is set",
+            "no verified durable volume for the relational WAL",
+        ],
     );
-    assert!(!printed.contains("inferred as local_volume"), "{printed}");
     drop(server);
     Ok(())
 }

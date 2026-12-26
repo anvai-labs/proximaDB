@@ -148,11 +148,31 @@ impl ReferenceBackend for EngineBackend {
 
     async fn stats(&self, args: &Value) -> Result<Value, BackendError> {
         let id = require_str(args, "collection_id")?;
+        // TD-COLLNAME-1: the statistics registry is keyed by the collection's
+        // canonical id and knows no tenant, so the collection is resolved in
+        // this surface's tenant first — a name means that tenant's collection
+        // (two tenants may hold one name), and an id this tenant may not
+        // resolve is "not found", never another tenant's figures.
+        let collection = self
+            .api_handlers
+            .handle_collection_operation_for_tenant(
+                Self::collection_request(CollectionOperation::CollectionGet, Some(id.clone())),
+                self.tenant(),
+            )
+            .await
+            .map_err(|e| BackendError::internal(format!("collection lookup failed: {e}")))?
+            .collection
+            .ok_or_else(|| BackendError::not_found(format!("collection `{id}` not found")))?;
+        let key = if collection.id.is_empty() {
+            id
+        } else {
+            collection.id
+        };
         // Resident envelope from the flush/compaction write boundary; an empty
         // (epoch-watermark) envelope when no snapshot has populated one yet.
         let envelope = statistics_registry()
-            .envelope(&id)
-            .unwrap_or_else(|| StatisticsSummary::new(&id).to_envelope());
+            .envelope(&key)
+            .unwrap_or_else(|| StatisticsSummary::new(&key).to_envelope());
         serde_json::to_value(&envelope)
             .map_err(|e| BackendError::internal(format!("serialize envelope failed: {e}")))
     }
@@ -271,7 +291,11 @@ impl ReferenceBackend for EngineBackend {
             .map_err(|e| BackendError::invalid_params(e.to_string()))?;
         let k = k as usize;
 
-        let store = VectorMemoryStore::new(vector_ops.clone(), Arc::new(EmbeddingServiceEmbedder));
+        // The collection resolves in the session's configured tenant
+        // (TD-COLLNAME-1), never in the caller-supplied `tenant_id`, which
+        // only filters records.
+        let store = VectorMemoryStore::new(vector_ops.clone(), Arc::new(EmbeddingServiceEmbedder))
+            .with_collection_tenant(self.tenant().unwrap_or(proximadb_tenant::DEFAULT_TENANT));
         let scope = MemoryWriteScope {
             collection,
             tenant_id,
@@ -433,5 +457,129 @@ impl ReferenceBackend for EngineBackend {
             "event_type": appended.event_type,
             "timestamp": appended.timestamp.to_rfc3339(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::proximadb_v1::{
+        CollectionConfig, VectorBatchRequest, VectorOperationResponse,
+    };
+    use proximadb_runtime::UnifiedHandlers;
+
+    /// The MCP tools under test never reach vector operations.
+    struct NoVectorOps;
+
+    #[async_trait]
+    impl proximadb_runtime::VectorOpsPort for NoVectorOps {
+        async fn search(
+            &self,
+            _request: crate::proto::proximadb_v1::VectorSearchRequest,
+            _identity: proximadb_runtime::PortIdentity<'_>,
+        ) -> anyhow::Result<VectorOperationResponse> {
+            Ok(VectorOperationResponse::default())
+        }
+
+        async fn batch_upsert(
+            &self,
+            _request: VectorBatchRequest,
+            _tenant_id: Option<&str>,
+        ) -> anyhow::Result<VectorOperationResponse> {
+            Ok(VectorOperationResponse::default())
+        }
+
+        async fn get_vector(
+            &self,
+            _collection_id: &str,
+            _vector_id: &str,
+            _include_vector: bool,
+            _include_metadata: bool,
+            _tenant_id: Option<&str>,
+        ) -> anyhow::Result<VectorOperationResponse> {
+            Ok(VectorOperationResponse::default())
+        }
+
+        async fn flush_all(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn metrics(&self) -> anyhow::Result<Value> {
+            Ok(json!({}))
+        }
+    }
+
+    /// TD-COLLNAME-1: the MCP surface acts as ONE tenant (its configured one).
+    /// With two tenants holding `x`, list, describe and stats answer that
+    /// tenant's `x` only: by name its own, and the other tenant's id is "not
+    /// found" — never the other tenant's collection or its statistics.
+    #[tokio::test]
+    async fn mcp_reads_answer_the_configured_tenants_collection_only() -> anyhow::Result<()> {
+        let fixture = crate::services::collection::same_name_fixture_tests::held_by_three_tenants(
+            "x",
+            |_: &str| CollectionConfig {
+                dimension: 8,
+                ..Default::default()
+            },
+        )
+        .await?;
+        // Each collection's statistics are published under its own id.
+        for (tenant, rows) in [("acme", 11u64), ("globex", 22u64)] {
+            statistics_registry().update(&fixture.id(tenant), |summary| {
+                summary.set_record_count(rows)
+            });
+        }
+        let handlers = std::sync::Arc::new(UnifiedHandlers::new(
+            fixture.service.clone() as std::sync::Arc<dyn proximadb_runtime::CollectionPort>,
+            std::sync::Arc::new(NoVectorOps),
+            None,
+        ));
+        let backend = EngineBackend::new(handlers, None, None, None, Some("acme".to_string()));
+
+        // list: acme's x, and nothing of globex's. (`BackendError` is a plain
+        // `{code, message}` record, so a failure is named rather than converted.)
+        let unwrapping = |result: Result<Value, BackendError>| {
+            result.map_err(|error| anyhow::anyhow!("{error:?}"))
+        };
+        let listed = unwrapping(backend.list_collections(&json!({})).await)?;
+        let collections = listed["collections"].as_array().expect("collections array");
+        assert!(
+            collections
+                .iter()
+                .any(|entry| entry["collection_id"] == fixture.id("acme")),
+            "{listed}"
+        );
+        assert!(
+            collections
+                .iter()
+                .all(|entry| entry["collection_id"] != fixture.id("globex")),
+            "globex's x must not be listed: {listed}"
+        );
+
+        // describe by name: acme's x.
+        let described = unwrapping(backend.describe(&json!({ "collection_id": "x" })).await)?;
+        assert_eq!(
+            described["collection_id"],
+            fixture.id("acme"),
+            "{described}"
+        );
+        // describe by the other tenant's id: not found.
+        let foreign = backend
+            .describe(&json!({ "collection_id": fixture.id("globex") }))
+            .await
+            .expect_err("another tenant's id is not found on this surface");
+        assert!(foreign.message.contains("not found"), "{foreign:?}");
+
+        // stats by name: acme's figures, keyed by the id the name resolved to.
+        let stats = unwrapping(backend.stats(&json!({ "collection_id": "x" })).await)?;
+        assert_eq!(stats["collection_id"], fixture.id("acme"), "{stats}");
+        assert_eq!(stats["record_count"], 11, "{stats}");
+        // stats by the other tenant's id: not found, never globex's figures.
+        let foreign = backend
+            .stats(&json!({ "collection_id": fixture.id("globex") }))
+            .await
+            .expect_err("another tenant's statistics are not found on this surface");
+        assert!(foreign.message.contains("not found"), "{foreign:?}");
+        Ok(())
     }
 }

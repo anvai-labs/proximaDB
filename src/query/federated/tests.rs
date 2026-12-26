@@ -32,6 +32,9 @@ struct MockVectorEngine {
     results: Vec<OptimizedSearchRecord>,
     query_vectors: Mutex<Vec<Vec<f32>>>,
     storage_urls: Mutex<Vec<String>>,
+    /// The collection each search ran against (the one the query's scope
+    /// resolved).
+    collection_ids: Mutex<Vec<String>>,
 }
 
 impl MockVectorEngine {
@@ -44,6 +47,7 @@ impl MockVectorEngine {
             results,
             query_vectors: Mutex::new(Vec::new()),
             storage_urls: Mutex::new(Vec::new()),
+            collection_ids: Mutex::new(Vec::new()),
         }
     }
 
@@ -59,6 +63,24 @@ impl MockVectorEngine {
             .lock()
             .expect("mock vector engine storage tracking lock should not be poisoned")
             .clone()
+    }
+
+    fn recorded_collection_ids(&self) -> Vec<String> {
+        self.collection_ids
+            .lock()
+            .expect("mock vector engine collection tracking lock should not be poisoned")
+            .clone()
+    }
+
+    fn clear_recorded(&self) {
+        self.storage_urls
+            .lock()
+            .expect("mock vector engine storage tracking lock should not be poisoned")
+            .clear();
+        self.collection_ids
+            .lock()
+            .expect("mock vector engine collection tracking lock should not be poisoned")
+            .clear();
     }
 }
 
@@ -119,6 +141,10 @@ impl UnifiedStorageFormat for MockVectorEngine {
                 .expect("mock vector engine storage tracking lock should not be poisoned")
                 .push(storage_url.to_string());
         }
+        self.collection_ids
+            .lock()
+            .expect("mock vector engine collection tracking lock should not be poisoned")
+            .push(ctx.collection.id.clone());
         Ok(self.results.clone())
     }
 }
@@ -723,6 +749,66 @@ async fn test_vector_search_uses_collection_service_storage_assignment() {
         vector_engine.recorded_storage_urls(),
         vec![expected_storage],
         "federated vector search should reuse the collection storage assignment",
+    );
+}
+
+/// TD-COLLNAME-1 PR-2: a federated vector search resolves its collection
+/// within the tenant the query runs as, never system-wide. Three tenants hold
+/// `x`: a query for each tenant runs against its own collection's storage
+/// assignment, none is refused as an ambiguous name, and an internal query
+/// runs against the default tenant's `x`.
+#[tokio::test]
+async fn two_tenants_hold_one_name_and_each_federated_search_runs_its_own() {
+    use crate::proto::proximadb_v1::{CollectionConfig, StorageEngine};
+    use crate::services::collection::same_name_fixture_tests as same_name_fixture;
+
+    // One x per tenant. What a search runs against is the collection its
+    // scope resolved: the mock engine records that collection.
+    let fixture = same_name_fixture::held_by_three_tenants("x", |_: &str| CollectionConfig {
+        dimension: 2,
+        storage_engine: Some(StorageEngine::Sst as i32),
+        ..Default::default()
+    })
+    .await
+    .expect("three tenants hold x");
+
+    let vector_engine = Arc::new(
+        MockVectorEngine::new(vec![OptimizedSearchRecord::new("doc-1".to_string(), 0.99)]).await,
+    );
+    let vector_store = Arc::new(VectorStore::with_engine(vector_engine.clone()));
+    let storage = Arc::new(MultiModelStorageFacade::new().with_vector_store(vector_store));
+    let ctx =
+        FederatedQueryContext::new(storage).with_collection_port(
+            fixture.service.clone() as Arc<dyn proximadb_runtime::CollectionPort>
+        );
+    let sql = "SELECT id, score FROM VECTOR_SEARCH('x', '[0.1, 0.2]', 1)";
+
+    let mut seen = Vec::new();
+    for tenant in ["acme", "globex"] {
+        let result =
+            crate::query::request_scope::with_request_tenant(tenant, ctx.execute_uncached(sql))
+                .await
+                .unwrap_or_else(|error| panic!("{tenant} searches x: {error}"));
+        assert_eq!(result.row_count(), 1, "{tenant}'s search returns its row");
+        seen.extend(vector_engine.recorded_collection_ids());
+        vector_engine.clear_recorded();
+    }
+    // An internal query runs against the default tenant's x.
+    let internal =
+        crate::query::request_scope::with_internal_scope("test", ctx.execute_uncached(sql))
+            .await
+            .unwrap_or_else(|error| panic!("an internal search of x: {error}"));
+    assert_eq!(internal.row_count(), 1);
+    seen.extend(vector_engine.recorded_collection_ids());
+
+    assert_eq!(
+        seen,
+        vec![
+            fixture.id("acme"),
+            fixture.id("globex"),
+            fixture.id("default")
+        ],
+        "each search runs against the collection its scope resolved"
     );
 }
 
@@ -2129,6 +2215,83 @@ async fn test_document_query_filter_rejects_lowercase_or_clause() {
     );
 }
 
+/// `LOGS`, `METRICS` and `TRACES` read the namespace the tenant's own writes are
+/// stored under; another tenant's storage key reads as missing.
+#[tokio::test]
+async fn observability_functions_read_the_request_tenants_namespace() {
+    let entry = |message: &str| {
+        vec![LogEntry {
+            timestamp_ns: 42,
+            severity: Severity::Info as i32,
+            message: message.to_string(),
+            fields: HashMap::new(),
+            source: None,
+            service: None,
+        }]
+    };
+    let service = Arc::new(MockObservabilityService::new(
+        HashMap::from([
+            ("acme/production".to_string(), entry("acme-line")),
+            ("globex/production".to_string(), entry("globex-line")),
+            ("default/production".to_string(), entry("default-line")),
+            ("production".to_string(), entry("unowned-line")),
+        ]),
+        HashMap::new(),
+    ));
+    let store = ObservabilityStore::new(ObservabilityStoreConfig::default())
+        .with_service(service.clone() as Arc<dyn ObservabilityStorageOperations>);
+    let storage =
+        Arc::new(MultiModelStorageFacade::new().with_observability_store(Arc::new(store)));
+    let ctx = FederatedQueryContext::new(storage);
+    let run = |tenant: &'static str, sql: &'static str| {
+        crate::query::request_scope::with_request_tenant(tenant, ctx.execute_uncached(sql))
+    };
+
+    for (tenant, own) in [
+        ("acme", "acme-line"),
+        ("globex", "globex-line"),
+        ("default", "default-line"),
+    ] {
+        let result = run(tenant, "SELECT * FROM LOGS('production')")
+            .await
+            .unwrap_or_else(|error| panic!("{tenant} reads its logs: {error}"));
+        assert_eq!(result.row_count(), 1);
+        let messages = result.batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("message column should be utf8");
+        assert_eq!(messages.value(0), own);
+
+        run(tenant, "SELECT * FROM METRICS('production')")
+            .await
+            .unwrap_or_else(|error| panic!("{tenant} reads its metrics: {error}"));
+
+        for foreign in [
+            "SELECT * FROM LOGS('acme/production')",
+            "SELECT * FROM METRICS('acme/production')",
+            "SELECT * FROM TRACES('acme/production')",
+        ] {
+            let error = run(tenant, foreign)
+                .await
+                .expect_err("a storage key is not a namespace name");
+            assert!(
+                proximadb_search_types::client_argument::collection_not_found(&error).is_some(),
+                "{error:#}"
+            );
+        }
+    }
+    let read: Vec<String> = service
+        .recorded_metric_params()
+        .into_iter()
+        .map(|(namespace, _)| namespace)
+        .collect();
+    assert_eq!(
+        read,
+        ["acme/production", "globex/production", "default/production"]
+    );
+}
+
 #[tokio::test]
 async fn test_observability_logs_query_executes_against_store() {
     let observability_service = Arc::new(MockObservabilityService::new(
@@ -2454,4 +2617,101 @@ async fn test_lateral_join_still_requires_relational_scan_backend_for_tables() {
         "Expected scan error for 'users' but got: {}",
         msg
     );
+}
+
+#[test]
+fn parse_legacy_federated_query_gate_matches_kill_switch_contract() {
+    use crate::query::federated::parse_legacy_federated_query_gate;
+
+    assert!(parse_legacy_federated_query_gate(None));
+    for enabled in ["1", "true", "TRUE", "on", "ON", "yes", "custom"] {
+        assert!(
+            parse_legacy_federated_query_gate(Some(enabled)),
+            "{enabled:?} should keep legacy federated query enabled"
+        );
+    }
+    for disabled in ["0", "false", "FALSE", "off", "OFF", "no", "NO", "  off  "] {
+        assert!(
+            !parse_legacy_federated_query_gate(Some(disabled)),
+            "{disabled:?} should disable legacy federated query"
+        );
+    }
+}
+
+#[test]
+fn check_legacy_federated_query_enabled_with_fails_closed_with_invalid_query_input() {
+    use crate::query::federated::{
+        LEGACY_FEDERATED_QUERY_ENV, check_legacy_federated_query_enabled_with,
+    };
+
+    assert!(check_legacy_federated_query_enabled_with(true).is_ok());
+
+    let err = check_legacy_federated_query_enabled_with(false)
+        .expect_err("disabled gate must fail closed");
+    assert!(
+        err.downcast_ref::<proximadb_runtime::InvalidQueryInput>()
+            .is_some(),
+        "rejection must carry InvalidQueryInput for HTTP 400 mapping: {err:#}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains(LEGACY_FEDERATED_QUERY_ENV) && msg.contains("/api/v2/sql"),
+        "rejection message must name gate and canonical SQL endpoint: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn federated_query_context_rejects_execution_when_legacy_gate_disabled() {
+    use crate::query::federated::{LEGACY_FEDERATED_QUERY_ENV, with_legacy_gate_override_for_test};
+
+    let (mut ctx, _engine) = document_lateral_ctx(Vec::new()).await;
+    ctx.enable_cache(Arc::new(FederatedQueryResultCache::with_defaults()));
+    let sql = "SELECT * FROM VECTOR_SEARCH('products', '[0.1, 0.2]', 1)";
+
+    // Warm the cache while the gate is ON, then verify toggling OFF still rejects
+    // (gate check must run before cache lookup so cached entries cannot bypass it).
+    let warm = with_legacy_gate_override_for_test(
+        true,
+        crate::query::request_scope::with_internal_scope("test", ctx.execute(sql)),
+    )
+    .await;
+    assert!(
+        warm.is_ok(),
+        "enabled gate must serve and populate cache: {warm:?}"
+    );
+    assert!(
+        ctx.cache_stats().is_some_and(|s| s.entries > 0),
+        "cache must contain the warmed entry before toggling the gate off"
+    );
+
+    for (label, result) in [
+        (
+            "execute",
+            with_legacy_gate_override_for_test(
+                false,
+                crate::query::request_scope::with_internal_scope("test", ctx.execute(sql)),
+            )
+            .await,
+        ),
+        (
+            "execute_uncached",
+            with_legacy_gate_override_for_test(
+                false,
+                crate::query::request_scope::with_internal_scope("test", ctx.execute_uncached(sql)),
+            )
+            .await,
+        ),
+    ] {
+        let err = result.expect_err(&format!("{label} must fail closed when gate is disabled"));
+        assert!(
+            err.downcast_ref::<proximadb_runtime::InvalidQueryInput>()
+                .is_some(),
+            "{label}: expected InvalidQueryInput, got: {err:#}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains(LEGACY_FEDERATED_QUERY_ENV) && msg.contains("/api/v2/sql"),
+            "{label}: unexpected message: {msg}"
+        );
+    }
 }

@@ -26,6 +26,8 @@ pub use async_trait as __async_trait;
 pub use memmap2 as __memmap2;
 /// The object-store URL schemes (TD-IOBUDGET-1 single home).
 pub mod object_store_scheme;
+mod pinned;
+pub use pinned::{ObjectCondition, PinnedObject, PinnedRange};
 
 /// Turning logical byte needs into physical requests (ADR-034 P7).
 pub mod read_ranges_plan;
@@ -54,7 +56,6 @@ pub const OBJECT_STORE_READ_RANGES_INFLIGHT: usize = 16;
 /// [`__set_read_ranges_inflight_for_tests`] instead of the env var.
 pub fn read_ranges_prefetch_inflight(path: &str) -> usize {
     static INFLIGHT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    static PARALLEL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let configured = match inflight_test_override() {
         Some(v) => v,
         None => *INFLIGHT.get_or_init(|| {
@@ -63,15 +64,17 @@ pub fn read_ranges_prefetch_inflight(path: &str) -> usize {
                 .map(|v| v.trim().parse::<usize>().unwrap_or(0))
         }),
     };
-    let parallel = || {
-        *PARALLEL.get_or_init(|| {
-            std::env::var("PROXIMADB_FS_READ_RANGES_PARALLEL")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0)
-        })
-    };
-    resolve_prefetch_width(path, configured, parallel)
+    resolve_prefetch_width(path, configured, decode_parallelism)
+}
+
+fn decode_parallelism() -> usize {
+    static PARALLEL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PARALLEL.get_or_init(|| {
+        std::env::var("PROXIMADB_FS_READ_RANGES_PARALLEL")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+    })
 }
 
 fn resolve_prefetch_width(
@@ -110,29 +113,10 @@ async fn execute_plan<F: FileSystem + ?Sized>(
     inflight: usize,
     identity: bool,
 ) -> FsResult<Vec<Vec<u8>>> {
-    let buffers = if inflight <= 1 {
-        // Sequential: one physical read at a time.
-        let mut buffers = Vec::with_capacity(plan.physical.len());
-        for range in &plan.physical {
-            let length = range.end - range.start;
-            buffers.push(fs.read_range(path, range.start, length).await?);
-        }
-        buffers
-    } else {
-        // Bounded-concurrent with metrics tracking (TD-RDSTRAT-12).
-        let (bufs, metrics) =
-            read_ranges_buffered_with_metrics(plan.physical, inflight, |offset, length| {
-                fs.read_range(path, offset, length)
-            })
-            .await?;
-
-        // Record to global metrics for downstream emission (TD-RDSTRAT-12).
-        // A higher layer (e.g., observability-engine) drains these and forwards to
-        // Prometheus and the per-query io_trace, respecting layer boundaries.
-        record_read_ranges_metrics(metrics);
-
-        bufs
-    };
+    let buffers = read_physical_ranges(plan.physical, inflight, |offset, length| {
+        fs.read_range(path, offset, length)
+    })
+    .await?;
 
     if identity {
         return Ok(buffers);
@@ -221,6 +205,17 @@ pub enum FilesystemError {
     InvalidOperation(String),
 }
 
+impl FilesystemError {
+    /// Whether the file or directory does not exist, however the backend says so.
+    pub fn is_not_found(&self) -> bool {
+        match self {
+            Self::NotFound(_) => true,
+            Self::Io(error) => error.kind() == std::io::ErrorKind::NotFound,
+            _ => false,
+        }
+    }
+}
+
 /// Backwards-compat alias for [`FsFileMetadata`].
 pub type FileMetadata = FsFileMetadata;
 
@@ -283,20 +278,43 @@ pub fn drain_read_ranges_metrics() -> Option<ReadRangesMetrics> {
     READ_RANGES_METRICS.lock().ok().and_then(|mut m| m.take())
 }
 
+/// Serial and bounded waves share the same ordering and concurrency metrics
+/// for both owned and reference-counted physical buffers.
+async fn read_physical_ranges<T, F, Fut>(
+    ranges: Vec<std::ops::Range<u64>>,
+    inflight: usize,
+    read: F,
+) -> FsResult<Vec<T>>
+where
+    F: Fn(u64, u64) -> Fut + Clone,
+    Fut: std::future::Future<Output = FsResult<T>>,
+{
+    if inflight <= 1 {
+        let mut buffers = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            buffers.push(read(range.start, range.end - range.start).await?);
+        }
+        return Ok(buffers);
+    }
+    let (buffers, metrics) = read_ranges_buffered_with_metrics(ranges, inflight, read).await?;
+    record_read_ranges_metrics(metrics);
+    Ok(buffers)
+}
+
 /// Bounded-concurrent, order-preserving, short-circuit-on-error ranged read
 /// **with metrics tracking** (TD-RDSTRAT-12).
 ///
 /// Returns the buffers and the metrics (`fetch_rounds`, `max_inflight`).
 /// The caller should emit the metrics to Prometheus via
 /// `READ_RANGES_FETCH_ROUNDS_TOTAL` and `READ_RANGES_MAX_INFLIGHT`.
-async fn read_ranges_buffered_with_metrics<F, Fut>(
+async fn read_ranges_buffered_with_metrics<T, F, Fut>(
     ranges: Vec<std::ops::Range<u64>>,
     parallel: usize,
     read: F,
-) -> FsResult<(Vec<Vec<u8>>, ReadRangesMetrics)>
+) -> FsResult<(Vec<T>, ReadRangesMetrics)>
 where
     F: Fn(u64, u64) -> Fut + Clone,
-    Fut: std::future::Future<Output = FsResult<Vec<u8>>>,
+    Fut: std::future::Future<Output = FsResult<T>>,
 {
     use futures::stream::{self, StreamExt as _, TryStreamExt as _};
     use std::sync::Arc;
@@ -307,7 +325,7 @@ where
     let max_inflight_snapshot = max_inflight.clone();
     let read = read.clone();
 
-    let buffers: Vec<Vec<u8>> = stream::iter(ranges)
+    let buffers: Vec<T> = stream::iter(ranges)
         .map(move |r| {
             let read = read.clone();
             let in_flight = in_flight.clone();
@@ -822,6 +840,15 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
         read_ranges_plan::coalesce_ranges_with_mapping(ranges, self.range_coalesce_policy())
     }
 
+    /// One nonempty conditional GET. Implementations must validate identity,
+    /// total size and exact span on that response. No unguarded fallback.
+    /// Callers use [`PinnedObject::read`] or [`PinnedObject::read_ranges`].
+    async fn read_pinned_range(&self, _request: PinnedRange<'_>) -> FsResult<bytes::Bytes> {
+        Err(FilesystemError::InvalidOperation(
+            "conditional ranges unsupported on this filesystem".into(),
+        ))
+    }
+
     /// Get self as Any for downcasting to concrete types
     fn as_any(&self) -> &dyn std::any::Any;
 
@@ -880,63 +907,14 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
         path: &str,
         ranges: Vec<std::ops::Range<u64>>,
     ) -> FsResult<Vec<Vec<u8>>> {
-        // `PROXIMADB_FS_READ_RANGES_PARALLEL`: bounded concurrent ranged reads.
-        // Parsed once + cached (fn-local `static` = persists across calls, read
-        // on the hot path without re-parsing env each call).
-        static PARALLEL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let parallel = *PARALLEL.get_or_init(|| {
-            std::env::var("PROXIMADB_FS_READ_RANGES_PARALLEL")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0)
-        });
+        let parallel = decode_parallelism();
         // Plan first: which physical reads serve which logical ranges. With no
         // policy this is the identity plan, so the requests issued below are
         // exactly the ones this method issued before coalescing existed.
         let plan = self.plan_read_ranges(&ranges)?;
         let identity = self.range_coalesce_policy().is_none();
 
-        let buffers = if parallel <= 1 {
-            // Sequential (the default): one physical read at a time.
-            let mut buffers = Vec::with_capacity(plan.physical.len());
-            for range in &plan.physical {
-                let length = range.end - range.start;
-                buffers.push(self.read_range(path, range.start, length).await?);
-            }
-            buffers
-        } else {
-            // Bounded-concurrent with metrics tracking (TD-RDSTRAT-12).
-            // Delegates to `read_ranges_buffered_with_metrics`, which tracks
-            // `fetch_rounds` and `max_inflight` and records them to thread-local
-            // storage for callers with tenant context to emit to Prometheus.
-            let (bufs, metrics) = read_ranges_buffered_with_metrics(
-                plan.physical.clone(),
-                parallel,
-                |offset, length| self.read_range(path, offset, length),
-            )
-            .await?;
-            record_read_ranges_metrics(metrics);
-            bufs
-        };
-
-        if identity {
-            // MOVE the buffers out untouched rather than re-slicing them. A
-            // backend that clamped at EOF returned a short buffer; re-slicing it
-            // through the mapping would clamp it a second time and could differ
-            // from the pre-change loop. Moving makes "policy unset ⇒ byte-identical"
-            // a property of the code, not a hope.
-            return Ok(buffers);
-        }
-
-        Ok(plan
-            .mapping
-            .iter()
-            .map(|slice| match slice.physical {
-                Some(idx) => read_ranges_plan::slice_from_physical(&buffers[idx], *slice),
-                // Zero-length range: satisfied without issuing any request.
-                None => Vec::new(),
-            })
-            .collect())
+        execute_plan(self, path, plan, parallel, identity).await
     }
 
     /// Read multiple byte ranges from file in **pure prefetch mode** (TD-RDSTRAT-12).
@@ -1111,10 +1089,9 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
 
     /// Copy, applying `options` to the DESTINATION object — today its access
     /// tier (TD-TIER-1 SC5): a staged segment's final key must carry the
-    /// collection's tier, and a native copy keeps the SOURCE's. Default:
+    /// collection's tier, which a native copy need not give it. Default:
     /// without a tier, exactly [`Self::copy`]; with one, read whole and write
-    /// whole with the options (what [`Self::copy`] does on object stores
-    /// anyway, so the request cost is unchanged).
+    /// whole with the options.
     async fn copy_with_options(
         &self,
         from: &str,
@@ -1858,6 +1835,20 @@ pub(crate) mod read_ranges_coalescing_tests {
 
     #[async_trait::async_trait]
     impl FileSystem for CountingFake {
+        async fn read_pinned_range(
+            &self,
+            request: crate::PinnedRange<'_>,
+        ) -> FsResult<bytes::Bytes> {
+            assert_eq!(
+                request.pin().condition(),
+                &crate::ObjectCondition::ETag("\"v1\"".into())
+            );
+            let range = request.range();
+            self.read_range(request.pin().path(), range.start, range.end - range.start)
+                .await
+                .map(bytes::Bytes::from)
+        }
+
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }

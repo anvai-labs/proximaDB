@@ -3,6 +3,8 @@
 :toclevels: 3
 :icons: font
 
+WARNING: *Superseded 2026-12-22.* This page proposes three new LSM storage engines, one each for documents, graph and observability, and names VIPER as a live engine. VIPER is removed, and a modality may not own a private WAL or recovery path. Replaced by link:../../12-design/adr/ADR-094-unified-storage-substrate-and-compute-seam.adoc[ADR-094] (one substrate; format follows modality) and link:../../12-design/adr/ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097] (modalities are projections behind seams S1–S9). Found by the ADR-105 audit.
+
 == Overview
 
 ProximaDB's existing storage engines (SST, HELIX, VIPER, NOVA) are all *vector storage engines* optimized for different workload profiles (OLTP, spatial, columnar analytics). None are designed for document, graph, or time-series/observability workloads.

@@ -9,8 +9,7 @@ pub mod ast {
         MultiModelQuery, QueryComponent, SemanticJoinMode,
     };
     pub use proximadb_observability_query::{LogQueryExpr, MetricAggregation, MetricQueryExpr};
-    pub use proximadb_query_clauses::OrderBy;
-    pub use proximadb_query_filter::{FilterOperator, FilterValue};
+    pub use proximadb_query_filter::{FilterOperator, FilterValue, OrderBy};
     pub use proximadb_vector_query::{DistanceMetric, VectorSearchExpr, VectorSearchParams};
 }
 

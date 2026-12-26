@@ -46,7 +46,7 @@
 //! don't leak. `set_var` is `unsafe` (edition 2024).
 
 use proximadb::compute::distance_computation::DistanceMetric;
-use proximadb::core::search::{BlockPruneConfig, BlockPruneMode, SearchMode, SearchParams};
+use proximadb::core::search::{BlockPruneConfig, SearchMode};
 use proximadb::observability::io_trace::{
     VectorAccessPath, VectorCachePolicy, VectorSearchIntent, VectorStorageScope,
 };
@@ -61,16 +61,13 @@ use proximadb::storage::engines::sst::segment_format::{
 };
 use proximadb::storage::engines::sst::survivor_range_cache::SurvivorRangeCache;
 use proximadb::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
-use proximadb::storage::traits::{
-    FlushParameters, StorageQueryContext, StorageQueryMetadata, UnifiedStorageEngine,
-};
+use proximadb::storage::traits::{FlushParameters, StorageQueryContext, UnifiedStorageEngine};
 use proximadb_block_format::{RankMetric, VectorQuant};
+use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
 use proximadb_records::{EmbeddingCell, ProximaRecord};
-use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tempfile::TempDir;
 
@@ -107,58 +104,17 @@ fn directory_file_bytes(path: &Path) -> std::io::Result<u64> {
 // TEXMEX .fvecs / .ivecs loader (std-only, little-endian — no native dep).
 // ---------------------------------------------------------------------------
 
-/// Read up to `limit` records from an `.fvecs`/`.ivecs` file. Each record is
-/// `[count: i32 LE][count × T LE]` where T is f32 for fvecs. `None` = all.
+/// Read up to `limit` records from an `.fvecs` file. The parser lives in the
+/// shared harness (`proximadb::bench::io_cost`) so the CI ratchet and the
+/// user-facing `ann-bench io-cost` tool cannot drift apart (TD-VECEVAL-1).
 fn read_vec_records_f32(path: &Path, limit: Option<usize>) -> std::io::Result<Vec<Vec<f32>>> {
-    let bytes = std::fs::read(path)?;
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 4 <= bytes.len() {
-        let dim = i32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        let need = dim.checked_mul(4).expect("fvecs dim overflow");
-        if pos + need > bytes.len() {
-            break;
-        }
-        let mut v = Vec::with_capacity(dim);
-        for j in 0..dim {
-            let off = pos + j * 4;
-            v.push(f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()));
-        }
-        pos += need;
-        out.push(v);
-        if matches!(limit, Some(n) if out.len() >= n) {
-            break;
-        }
-    }
-    Ok(out)
+    proximadb::bench::io_cost::read_fvecs(path, limit).map_err(std::io::Error::other)
 }
 
 /// Read an `.ivecs` file of integer records → `Vec<Vec<u32>>` (SIFT ground-truth
-/// neighbour indices are non-negative).
+/// neighbour indices are non-negative). Shared harness parser; see above.
 fn read_vec_records_u32(path: &Path, limit: Option<usize>) -> std::io::Result<Vec<Vec<u32>>> {
-    let bytes = std::fs::read(path)?;
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 4 <= bytes.len() {
-        let dim = i32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        let need = dim.checked_mul(4).expect("ivecs dim overflow");
-        if pos + need > bytes.len() {
-            break;
-        }
-        let mut v = Vec::with_capacity(dim);
-        for j in 0..dim {
-            let off = pos + j * 4;
-            v.push(i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as u32);
-        }
-        pos += need;
-        out.push(v);
-        if matches!(limit, Some(n) if out.len() >= n) {
-            break;
-        }
-    }
-    Ok(out)
+    proximadb::bench::io_cost::read_ivecs(path, limit).map_err(std::io::Error::other)
 }
 
 fn dataset_path(filename: &str) -> Option<PathBuf> {
@@ -205,29 +161,21 @@ fn explicit_cache_budget_bytes(configured: Option<&str>, gate: &str) -> Option<u
     }
 }
 
-/// Squared L2 distance (order-preserving — fine for ranking).
-fn l2_sq(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
-}
-
 /// Brute-force exact top-`k` neighbour ids over `base` for `query` (subset GT).
+/// Thin wrapper over the shared harness oracle.
 fn brute_force_topk(base: &[Vec<f32>], query: &[f32], k: usize) -> Vec<String> {
-    let mut sims: Vec<(usize, f32)> = base
-        .iter()
-        .enumerate()
-        .map(|(i, v)| (i, l2_sq(query, v)))
-        .collect();
-    if sims.len() > k {
-        sims.select_nth_unstable_by(k, |a, b| a.1.total_cmp(&b.1));
-        sims.truncate(k);
-    }
-    sims.into_iter().map(|(i, _)| format!("v{i}")).collect()
+    proximadb::bench::io_cost::brute_force_topk(base, query, k, DistanceMetric::Euclidean, |_| true)
+        .expect("exact brute-force oracle")
+        .into_iter()
+        .map(|index: usize| format!("v{index}"))
+        .collect()
 }
 
 /// Build exact top-k sets for a prefix subset without doing a full sort per
 /// query. SIFT's provided top-100 row is still exact after filtering to ids in
 /// the subset whenever it contains at least `TOP_K` such ids. The remaining
-/// rows fall back to a parallel brute-force linear selection.
+/// rows fall back to a parallel brute-force linear selection. Thin wrapper over
+/// the shared harness oracle.
 fn exact_ground_truth(
     base: &[Vec<f32>],
     queries: &[Vec<f32>],
@@ -237,27 +185,15 @@ fn exact_ground_truth(
         .filter(|path| path.exists())
         .map(|path| read_vec_records_u32(path, Some(queries.len())).expect("read gt"))
         .unwrap_or_default();
-    let fallback_count = AtomicUsize::new(0);
-    let result = queries
-        .par_iter()
-        .enumerate()
-        .map(|(qi, query)| {
-            if let Some(row) = provided.get(qi) {
-                let filtered: Vec<u32> = row
-                    .iter()
-                    .copied()
-                    .filter(|id| (*id as usize) < base.len())
-                    .take(TOP_K)
-                    .collect();
-                if filtered.len() == TOP_K {
-                    return filtered.into_iter().map(vid).collect();
-                }
-            }
-            fallback_count.fetch_add(1, Ordering::Relaxed);
-            brute_force_topk(base, query, TOP_K).into_iter().collect()
-        })
-        .collect();
-    (result, fallback_count.load(Ordering::Relaxed))
+    proximadb::bench::io_cost::exact_ground_truth(
+        base,
+        queries,
+        Some(&provided),
+        TOP_K,
+        DistanceMetric::Euclidean,
+        "v",
+    )
+    .expect("exact ground truth")
 }
 
 fn vid(i: u32) -> String {
@@ -284,106 +220,75 @@ fn next_object_id() -> String {
 }
 
 fn collection(id: &str, base_location: String) -> Collection {
-    Collection {
-        // The collection NAME, not a decimal catalog object id — a known defect
-        // tracked by TD-SIFTCOMPACT-1 and deliberately not fixed here.
-        //
-        // The live reason, stated first because the history below explains a
-        // decision whose original justification has lapsed: the id is left as a
-        // name because changing it is not needed and is not free. With the tag,
-        // minting is behaviour-neutral for compaction -- but `get_data_dir` keys
-        // the on-disk layout off `Collection.id`, so minting would move every
-        // temp path for the three CI-carried ratchets that share this helper. No
-        // gain, a re-baseline to verify. If a future change needs the decimal id
-        // here, mint it and re-run those three.
-        //
-        // History, corrected: with the `compaction:off` tag added below, minting an
-        // id here is BEHAVIOUR-NEUTRAL. `should_trigger_compaction` returns
-        // Ok(None) on `!resolve_compaction_armed(tags)` before anything else, and
-        // `params.get_collection_object_id()` is only reached inside the
-        // compaction-due block -- so compaction does not run with or without a
-        // valid id, and the id is never parsed. An earlier revision of this
-        // comment said "these tests do not survive it", which was true BEFORE the
-        // tag and is the justification it used for leaving the name in place.
-        //
-        // What the tag does cost is the attribution experiment: it is what makes
-        // TD-SIFTCOMPACT-1's follow-up un-runnable without dropping the tag, and
-        // it means that TD's "mint an id" step is now safe but no longer
-        // sufficient. The history below is kept because it is why the name is
-        // still here.
-        //
-        // Historically: with a valid id compaction actually ran, and the sibling
-        // ratchet then died on
-        // the FIRST query at `assert_single_vector_access` with ZERO recorded
-        // accesses — no ANN proof is emitted. "No proof emitted" is the
-        // observation; "the cascade declined on the compacted segment" is one of
-        // four candidate explanations and is NOT established -- TD-SIFTCOMPACT-1
-        // lists them and rates the most likely as a harness artifact (that
-        // experiment had no compaction-quiescence barrier either, the same defect
-        // retracted in TD-IVF2ENGAGE-1). So the assertion stays strict because a
-        // zero-proof query is a real signal either way, not because a product
-        // defect has been demonstrated.
-        //
-        // What IS fixed here is the silence: `compaction:off` below states that
-        // these arms measure an uncompacted layout, instead of achieving it by a
-        // swallowed admission error. Behaviour-preserving — compaction does not
-        // run today either.
-        id: id.to_string(),
-        config: Some(CollectionConfig {
-            name: id.to_string(),
-            dimension: DIMENSION as u32,
-            distance_metric: Some(DistanceMetric::Euclidean as i32),
-            storage_engine: Some(StorageEngine::Sst as i32),
-            // States what these arms measure. Without it, compaction is ARMED by
-            // default (`AppendBulk`) and only fails to run because admission
-            // rejects the non-decimal id above — an accident, not a decision.
-            // The IVF2 ratchet builds its Collection inline and is unaffected:
-            // it wants compaction and asserts `compaction_ran`.
-            tags: vec!["compaction:off".to_string()],
-            ..Default::default()
-        }),
-        storage_assignment: Some(StorageAssignment {
-            base_location,
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
+    // The collection NAME, not a decimal catalog object id — a known defect
+    // tracked by TD-SIFTCOMPACT-1 and deliberately not fixed here.
+    //
+    // The live reason, stated first because the history below explains a
+    // decision whose original justification has lapsed: the id is left as a
+    // name because changing it is not needed and is not free. With the tag,
+    // minting is behaviour-neutral for compaction -- but `get_data_dir` keys
+    // the on-disk layout off `Collection.id`, so minting would move every
+    // temp path for the three CI-carried ratchets that share this helper. No
+    // gain, a re-baseline to verify. If a future change needs the decimal id
+    // here, mint it and re-run those three.
+    //
+    // History, corrected: with the `compaction:off` tag added below, minting an
+    // id here is BEHAVIOUR-NEUTRAL. `should_trigger_compaction` returns
+    // Ok(None) on `!resolve_compaction_armed(tags)` before anything else, and
+    // `params.get_collection_object_id()` is only reached inside the
+    // compaction-due block -- so compaction does not run with or without a
+    // valid id, and the id is never parsed. An earlier revision of this
+    // comment said "these tests do not survive it", which was true BEFORE the
+    // tag and is the justification it used for leaving the name in place.
+    //
+    // What the tag does cost is the attribution experiment: it is what makes
+    // TD-SIFTCOMPACT-1's follow-up un-runnable without dropping the tag, and
+    // it means that TD's "mint an id" step is now safe but no longer
+    // sufficient. The history below is kept because it is why the name is
+    // still here.
+    //
+    // Historically: with a valid id compaction actually ran, and the sibling
+    // ratchet then died on
+    // the FIRST query at `assert_single_vector_access` with ZERO recorded
+    // accesses — no ANN proof is emitted. "No proof emitted" is the
+    // observation; "the cascade declined on the compacted segment" is one of
+    // four candidate explanations and is NOT established -- TD-SIFTCOMPACT-1
+    // lists them and rates the most likely as a harness artifact (that
+    // experiment had no compaction-quiescence barrier either, the same defect
+    // retracted in TD-IVF2ENGAGE-1). So the assertion stays strict because a
+    // zero-proof query is a real signal either way, not because a product
+    // defect has been demonstrated.
+    //
+    // What IS fixed here is the silence: `compaction:off` below states that
+    // these arms measure an uncompacted layout, instead of achieving it by a
+    // swallowed admission error. Behaviour-preserving — compaction does not
+    // run today either.
+    // The shared harness builds the same collection the ratchets always built:
+    // the name as id, SIFT's dimension, Euclidean, SST, and the tag below.
+    proximadb::bench::io_cost::sst_collection(
+        id,
+        DIMENSION,
+        DistanceMetric::Euclidean,
+        // States what these arms measure. Without it, compaction is ARMED by
+        // default (`AppendBulk`) and only fails to run because admission
+        // rejects the non-decimal id above — an accident, not a decision.
+        // The IVF2 ratchet builds its Collection inline and is unaffected:
+        // it wants compaction and asserts `compaction_ran`.
+        vec!["compaction:off".to_string()],
+        base_location,
+    )
 }
 
 fn vector_record(i: u32, v: Vec<f32>) -> VectorRecord {
-    VectorRecord {
-        id: vid(i),
-        vector: v,
-        metadata: HashMap::new(),
-        version: Some(1),
-        timestamp: Some(i as i64),
-        updated_at: None,
-        expires_at: None,
-        source: None,
-    }
+    proximadb::bench::io_cost::vector_record(vid(i), v, i as i64)
 }
 
+/// One production flush. Thin wrapper over the shared harness, so the ratchet
+/// and the user-facing tool flush through the same call.
 async fn flush_batch(engine: &SstEngine, collection: &Collection, batch: Vec<VectorRecord>) {
-    let n = batch.len();
-    let params = FlushParameters {
-        collection_id: Some(collection.id.clone()),
-        vector_records: batch.into_iter().map(Into::into).collect(),
-        force: true,
-        synchronous: true,
-        hints: HashMap::new(),
-        timeout_ms: None,
-        trigger_compaction: false,
-        batch_ids: vec![],
-        collection_config: Some(collection.clone()),
-        estimated_size: 0,
-        collection_properties: None,
-    };
-    let result = engine.do_flush(&params).await.expect("flush succeeds");
-    assert!(result.success, "flush should succeed");
-    assert!(
-        result.entries_flushed.unwrap_or(0) > 0,
-        "flush should write vectors (batch of {n})"
-    );
+    proximadb::bench::io_cost::flush_batch(engine, collection, batch)
+        .await
+        .expect("flush succeeds and writes vectors");
 }
 
 async fn search_topk_with_mode(
@@ -392,38 +297,21 @@ async fn search_topk_with_mode(
     query: Vec<f32>,
     search_mode: SearchMode,
 ) -> Vec<String> {
-    let ctx = StorageQueryContext {
-        search_params: Arc::new(SearchParams {
-            query_vectors: Some(vec![query]),
-            top_k: Some(TOP_K as u16),
-            distance_metric: Some(DistanceMetric::Euclidean),
+    proximadb::bench::io_cost::search(
+        engine,
+        collection,
+        proximadb::bench::io_cost::QuerySpec::new(
+            query,
+            TOP_K,
+            DistanceMetric::Euclidean,
             search_mode,
-            block_prune: BlockPruneConfig {
-                radius_k: 0.0,
-                force_exact: false,
-                mode: BlockPruneMode::Ratio,
-                ratio: 1.0,
-                min_keep: 1,
-                max_keep: 0,
-                min_blocks_override: Some(0),
-            },
-            ..Default::default()
-        }),
-        collection: Arc::new(collection.clone()),
-        metadata: StorageQueryMetadata {
-            collection_id: collection.id.clone(),
-            ..Default::default()
-        },
-        user_context: None,
-        tenant_context: None,
-    };
-    engine
-        .search_vectors_unified(&ctx)
-        .await
-        .expect("search succeeds")
-        .into_iter()
-        .map(|r| r.id)
-        .collect()
+        ),
+    )
+    .await
+    .expect("search succeeds")
+    .into_iter()
+    .map(|hit| hit.id)
+    .collect()
 }
 
 async fn search_topk(engine: &SstEngine, collection: &Collection, query: Vec<f32>) -> Vec<String> {
@@ -525,18 +413,22 @@ async fn measured_search(
     query: Vec<f32>,
     search_mode: SearchMode,
 ) -> MeasuredSearch {
-    let started = Instant::now();
-    let (ids, snapshot) = proximadb::observability::io_trace::scope(async {
-        let ids = search_topk_with_mode(engine, collection, query, search_mode).await;
-        let snapshot = proximadb::observability::io_trace::snapshot()
-            .expect("io_trace scope active during measured vector search");
-        (ids, snapshot)
-    })
-    .await;
+    let measured = proximadb::bench::io_cost::measured_search(
+        engine,
+        collection,
+        proximadb::bench::io_cost::QuerySpec::new(
+            query,
+            TOP_K,
+            DistanceMetric::Euclidean,
+            search_mode,
+        ),
+    )
+    .await
+    .expect("measured search inside the io_trace scope");
     MeasuredSearch {
-        ids,
-        elapsed_us: started.elapsed().as_micros() as u64,
-        snapshot,
+        ids: measured.hits.into_iter().map(|hit| hit.id).collect(),
+        elapsed_us: measured.elapsed_us,
+        snapshot: measured.snapshot,
     }
 }
 
@@ -1177,18 +1069,17 @@ async fn sift_coalesced_rabitq_scan_rerank_eval() {
     // ADR-065 Q3: opt-in ranged survivor/OID cache. Set
     // PROXIMADB_SURVIVOR_CACHE_BUDGET_MB (default unset → uncached baseline) to
     // measure the GET/bytes win on the repeated-query working set.
-    let survivor_cache = match std::env::var("PROXIMADB_SURVIVOR_CACHE_BUDGET_MB")
+    let survivor_cache = std::env::var("PROXIMADB_SURVIVOR_CACHE_BUDGET_MB")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|b| *b > 0)
-    {
-        Some(mb) => Some(Arc::new(
-            proximadb::storage::engines::sst::survivor_range_cache::SurvivorRangeCache::new(
-                mb * 1024 * 1024,
-            ),
-        )),
-        None => None,
-    };
+        .map(|mb| {
+            Arc::new(
+                proximadb::storage::engines::sst::survivor_range_cache::SurvivorRangeCache::new(
+                    mb * 1024 * 1024,
+                ),
+            )
+        });
     let engine = engine.with_warm_tier_caches(
         Some(Arc::new(
             proximadb::storage::engines::sst::segment_format::SegmentInvariantsCache::new(
@@ -1371,10 +1262,7 @@ fn csv_usize_env(name: &str, defaults: &[usize]) -> Vec<usize> {
 }
 
 fn percentile_us(sorted: &[u64], percentile: usize) -> u64 {
-    if sorted.is_empty() {
-        return 0;
-    }
-    sorted[(sorted.len() - 1) * percentile.min(100) / 100]
+    proximadb::bench::io_cost::percentile_us(sorted, percentile)
 }
 
 fn write_ivf2_geometry(
@@ -1800,7 +1688,7 @@ async fn sift_ivf2_coarse_probe_recall_ratchet() {
         std::env::set_var("PROXIMADB_PAX_WRITE_A0_TRAIN", "1");
         std::env::set_var(
             "PROXIMADB_IVF_K",
-            &std::env::var("PROXIMADB_SIFT_IVF_K").unwrap_or_else(|_| "64".to_string()),
+            std::env::var("PROXIMADB_SIFT_IVF_K").unwrap_or_else(|_| "64".to_string()),
         );
         std::env::set_var("PROXIMADB_TRACE_GETS", "1");
         // Pin the TD-COMPACT-5 training arm out of the way so only the COUNT arm
@@ -2210,7 +2098,7 @@ async fn sift_ivf2_coarse_probe_recall_ratchet() {
             );
         }
     } else {
-        let engagement_floor = (armed_reads + 1) / 2; // >= 50% of ARMED segment reads
+        let engagement_floor = armed_reads.div_ceil(2); // >= 50% of ARMED segment reads
         if engaged < engagement_floor {
             failures.push(format!(
                 "the coarse probe armed on {armed_reads} segment read(s) but probed on only \
@@ -2224,7 +2112,7 @@ async fn sift_ivf2_coarse_probe_recall_ratchet() {
         // mixes a trained v3 with an untrained L0, or segment discovery skips
         // the v3 for most queries: per-query engagement can be arbitrarily low
         // while the ratio still reads 100%.
-        let query_floor = (measured_probe + 1) / 2;
+        let query_floor = measured_probe.div_ceil(2);
         if queries_with_probe < query_floor {
             failures.push(format!(
                 "only {queries_with_probe} of {measured_probe} measured queries probed at \
@@ -2299,8 +2187,13 @@ fn partition_tag(i: u32) -> String {
     format!("p{}", i % FILTERED_PARTITIONS)
 }
 
-async fn run_sift_filtered_cascade_ratchet() {
-    use proximadb::proto::proximadb_v1::sql_value;
+async fn run_sift_filtered_cascade_ratchet(declare_filterable: bool) {
+    use proximadb::bench::io_cost::{QuerySpec, measured_search};
+    use proximadb::proto::proximadb_v1::{FilterableColumnSpec, sql_value};
+    use proximadb::storage::engines::sst::metrics::STAGE_F_REGION_E;
+    use proximadb::storage::engines::sst::segment_format::{
+        CacheTier, filter_region_read_enabled, filter_region_write_enabled,
+    };
     let base_path = match dataset_path("sift_base.fvecs") {
         Some(p) => p,
         None => {
@@ -2329,7 +2222,15 @@ async fn run_sift_filtered_cascade_ratchet() {
     let engine = SstEngine::new().await.unwrap();
     let tmp = TempDir::new().unwrap();
     let storage_base = format!("file://{}", tmp.path().join("sift_filtered").display());
-    let collection = collection("sift_filtered_ratchet", storage_base);
+    let mut collection = collection("sift_filtered_ratchet", storage_base);
+    if declare_filterable {
+        let config = collection.config.as_mut().expect("collection config");
+        config.enable_proxima_record = Some(true);
+        config.filterable_columns = vec![FilterableColumnSpec {
+            name: "partition".into(),
+            ..Default::default()
+        }];
+    }
 
     // Ingest with a deterministic partition tag in metadata (→ record props).
     let base = read_vec_records_f32(&base_path, Some(n_filter)).expect("read sift_base.fvecs");
@@ -2354,6 +2255,29 @@ async fn run_sift_filtered_cascade_ratchet() {
         flush_batch(&engine, &collection, batch).await;
     }
     eprintln!("filtered ratchet: flushed {n} tagged base vectors");
+    if declare_filterable {
+        let storage_url =
+            get_counts_query_ctx(&collection, vec![0.0; DIMENSION], SearchMode::Exact)
+                .collection_storage_path()
+                .expect("collection storage path");
+        let listing = engine
+            .filesystem()
+            .list(&storage_url)
+            .await
+            .expect("list segments");
+        let mut segment_bytes: Vec<_> = listing
+            .iter()
+            .filter(|entry| entry.name.ends_with(".pax"))
+            .map(|entry| entry.metadata.size)
+            .collect();
+        segment_bytes.sort_unstable();
+        assert_eq!(
+            segment_bytes.len(),
+            n.div_ceil(BATCH_SIZE),
+            "one PAX object per flush"
+        );
+        eprintln!("filtered ratchet: PAX segment bytes = {segment_bytes:?}");
+    }
 
     let query_path = dataset_path("sift_query.fvecs").expect("query corpus");
     let queries: Vec<Vec<f32>> =
@@ -2361,6 +2285,10 @@ async fn run_sift_filtered_cascade_ratchet() {
 
     let mut recall_sum = 0.0f64;
     let mut measured = 0usize;
+    let region_e_before = STAGE_F_REGION_E.get();
+    let mut gets = 0;
+    let mut stage_f_bytes = 0;
+    let mut first_query_gets = 0;
     for (qi, query) in queries.iter().enumerate() {
         let p = partition_tag(qi as u32);
         // Filtered brute-force GT: top-TOP_K among ONLY partition-p rows.
@@ -2384,43 +2312,31 @@ async fn run_sift_filtered_cascade_ratchet() {
             .map(|(i, _)| vid(*i as u32))
             .collect();
 
-        // The REAL dispatch, with the filter the gate keys on.
-        let ctx = StorageQueryContext {
-            search_params: Arc::new(SearchParams {
-                query_vectors: Some(vec![query.clone()]),
-                top_k: Some(TOP_K as u16),
-                distance_metric: Some(DistanceMetric::Euclidean),
-                search_mode: SearchMode::Approximate { nprobe: None },
-                filter_expression: Some(
-                    proximadb_filter_expression::FilterExpression::Comparison {
-                        field: "partition".to_string(),
-                        operator: proximadb_filter_expression::ComparisonOperator::Equals,
-                        value: serde_json::json!(p),
-                    },
-                ),
-                block_prune: BlockPruneConfig {
-                    radius_k: 0.0,
-                    force_exact: false,
-                    mode: BlockPruneMode::Ratio,
-                    ratio: 1.0,
-                    min_keep: 1,
-                    max_keep: 0,
-                    min_blocks_override: Some(0),
-                },
-                ..Default::default()
-            }),
-            collection: Arc::new(collection.clone()),
-            metadata: StorageQueryMetadata {
-                collection_id: collection.id.clone(),
-                ..Default::default()
-            },
-            user_context: None,
-            tenant_context: None,
-        };
-        let results = engine
-            .search_vectors_unified(&ctx)
-            .await
-            .expect("filtered search through the unified dispatch must succeed");
+        // The REAL dispatch, with the filter the gate keys on. The shared
+        // harness builds the context (pass-through block prune, as always here).
+        let search = measured_search(
+            &engine,
+            &collection,
+            QuerySpec::new(
+                query.clone(),
+                TOP_K,
+                DistanceMetric::Euclidean,
+                SearchMode::Approximate { nprobe: None },
+            )
+            .with_filter(Some(FilterExpression::Comparison {
+                field: "partition".to_string(),
+                operator: ComparisonOperator::Equals,
+                value: serde_json::json!(p),
+            })),
+        )
+        .await
+        .expect("filtered search through the unified dispatch must succeed");
+        if qi == 0 {
+            first_query_gets = search.snapshot.get_ops;
+        }
+        gets += search.snapshot.get_ops;
+        stage_f_bytes += search.snapshot.tier_get_bytes[CacheTier::FilterRowAllow as usize];
+        let results = search.hits;
         assert!(!results.is_empty(), "partition {p} must yield hits");
         // Result-count contract: a partition holds ~N/partitions ≫ TOP_K rows,
         // so a filtered query must return a FULL top-k — a short result means
@@ -2462,6 +2378,19 @@ async fn run_sift_filtered_cascade_ratchet() {
         recall_sum += hits_in_gt as f64 / TOP_K as f64;
         measured += 1;
     }
+    if declare_filterable {
+        let region_e_calls = STAGE_F_REGION_E.get() - region_e_before;
+        let expect_region_e = filter_region_write_enabled() && filter_region_read_enabled();
+        assert_eq!(
+            region_e_calls > 0,
+            expect_region_e,
+            "Stage F Region E engagement"
+        );
+        eprintln!(
+            "filtered ratchet: first-query GETs={first_query_gets}, total GETs={gets}, \
+             total Stage F bytes={stage_f_bytes}, Region E calls={region_e_calls}"
+        );
+    }
     let recall = recall_sum / measured.max(1) as f64;
     eprintln!(
         "SIFT FILTERED cascade recall@10 = {recall:.4} over {measured} queries \
@@ -2490,7 +2419,7 @@ async fn sift_pax_filtered_cascade_recall_ratchet() {
         // is pinned so the write side carries the shred field map.
         std::env::set_var("PROXIMADB_PAX_FOOTER_STATS", "1");
     }
-    run_sift_filtered_cascade_ratchet().await;
+    run_sift_filtered_cascade_ratchet(false).await;
     unsafe {
         std::env::remove_var("PROXIMADB_PAX_FOOTER_STATS");
     }
@@ -2498,8 +2427,8 @@ async fn sift_pax_filtered_cascade_recall_ratchet() {
 
 /// The filtered leg at the SHIPPED write defaults: footer stats stay at their
 /// default (OFF), so no footer-resident stats or shred field map is written
-/// unless another default carries it. The leg above pins FOOTER_STATS=1 and so
-/// never measured what production writes; this one does.
+/// unless another default carries it. Declare the filtered column so this leg
+/// exercises Region E when the writer gate is enabled.
 #[tokio::test]
 async fn sift_pax_filtered_cascade_recall_ratchet_shipped_defaults() {
     unsafe {
@@ -2512,7 +2441,7 @@ async fn sift_pax_filtered_cascade_recall_ratchet_shipped_defaults() {
     // Like the sibling leg, this relies on nextest's process-per-test
     // isolation for the env writes above (the repo test standard); the vars
     // set here are the same geometry the sibling pins, so no cleanup is needed.
-    run_sift_filtered_cascade_ratchet().await;
+    run_sift_filtered_cascade_ratchet(true).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -2644,22 +2573,15 @@ fn get_counts_query_ctx(
     query: Vec<f32>,
     mode: SearchMode,
 ) -> StorageQueryContext {
-    StorageQueryContext {
-        search_params: Arc::new(SearchParams {
-            query_vectors: Some(vec![query]),
-            top_k: Some(TOP_K as u16),
-            distance_metric: Some(DistanceMetric::Euclidean),
-            search_mode: mode,
-            ..Default::default()
-        }),
-        collection: Arc::new(collection.clone()),
-        metadata: StorageQueryMetadata {
-            collection_id: collection.id.clone(),
-            ..Default::default()
-        },
-        user_context: None,
-        tenant_context: None,
-    }
+    // This arm sends the engine's DEFAULT block prune, not the pass-through
+    // one the ratchets above use; the spec names it so the two cannot be
+    // confused.
+    proximadb::bench::io_cost::query_context(
+        collection,
+        proximadb::bench::io_cost::QuerySpec::new(query, TOP_K, DistanceMetric::Euclidean, mode)
+            .with_block_prune(BlockPruneConfig::default()),
+    )
+    .expect("a valid query context")
 }
 
 async fn traced_query(

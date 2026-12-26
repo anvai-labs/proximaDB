@@ -21,127 +21,25 @@
 //! handshake. Keeping it in its own file keeps the REST/gRPC fixture
 //! focused.
 
-use std::net::TcpListener;
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
-use tempfile::TempDir;
-use tokio::time::sleep;
+#[path = "common/metrics_scrape.rs"]
+mod metrics_scrape;
+#[path = "common/pg_server.rs"]
+mod pg_server;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
+use pg_server::TestPgServer;
 
-/// In-process test server holding a `ProximaDB` instance bound to a
-/// free pgwire port (plus a REST port so the existing `/health` probe
-/// can report readiness — the pgwire listener doesn't have an
-/// equivalent simple probe). Drop signals shutdown.
-struct PgwireTestServer {
-    pg_port: u16,
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
-
-impl PgwireTestServer {
-    async fn start() -> anyhow::Result<Self> {
-        // SCHEMA_V2 enables the v2 WAL serializer that accepts non-fp32
-        // records. For DDL-only tests this isn't strictly needed, but
-        // we set it so a follow-up INSERT path (when added) doesn't
-        // surprise the test with a v1 refuse-error.
-        unsafe {
-            std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-        }
-
-        let pg_port = free_port();
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.unified_mode = false;
-        // The new field — drives the pgwire bind override in database.rs.
-        config.api.pg_port = Some(pg_port);
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        // Wait for REST /health to confirm boot, then assume pgwire is
-        // up too (they share the same `start()` await; both listeners
-        // bind before `start()` returns).
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match http_client.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!(
-                            "REST server didn't become ready on port {} within 15s",
-                            rest_port
-                        );
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-
-        // Give pgwire's TCP listener a brief moment after REST is up.
-        // The startup path binds both before returning from start(),
-        // but the OS may briefly have one bound and the other not
-        // yet `accept`-ready.
-        sleep(Duration::from_millis(200)).await;
-
-        Ok(Self {
-            pg_port,
-            rest_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
+/// The shared in-process server with this file's env gate set before it boots.
+async fn start_server() -> anyhow::Result<TestPgServer> {
+    // SCHEMA_V2 enables the v2 WAL serializer that accepts non-fp32
+    // records. For DDL-only tests this isn't strictly needed, but
+    // we set it so a follow-up INSERT path (when added) doesn't
+    // surprise the test with a v1 refuse-error.
+    unsafe {
+        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
     }
-
-    fn pg_connection_string(&self) -> String {
-        // sslmode=disable: no TLS on the test fixture
-        // user=postgres: the pgwire impl accepts any user in the
-        // permissive default; we use the standard "postgres" name.
-        format!(
-            "host=127.0.0.1 port={} user=postgres dbname=proximadb sslmode=disable",
-            self.pg_port
-        )
-    }
-
-    fn rest_base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-}
-
-impl Drop for PgwireTestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+    TestPgServer::start().await
 }
 
 /// Connect via a real Postgres wire-protocol client and verify that a
@@ -152,14 +50,13 @@ impl Drop for PgwireTestServer {
 /// in-process API level.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pgwire_create_table_with_canonical_embedding_precision_fp16() {
-    let server = PgwireTestServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
 
     // Connect via tokio-postgres. `connect` returns the client and a
     // future that drives the connection — spawn it onto the runtime.
-    let (client, connection) =
-        tokio_postgres::connect(&server.pg_connection_string(), tokio_postgres::NoTls)
-            .await
-            .expect("tokio-postgres connect");
+    let (client, connection) = tokio_postgres::connect(&server.conn_str(), tokio_postgres::NoTls)
+        .await
+        .expect("tokio-postgres connect");
 
     tokio::spawn(async move {
         if let Err(e) = connection.await {
@@ -202,11 +99,7 @@ async fn pgwire_create_table_with_canonical_embedding_precision_fp16() {
         .no_proxy()
         .build()
         .unwrap();
-    let get_url = format!(
-        "{}/api/v2/collections/{}",
-        server.rest_base_url(),
-        table_name
-    );
+    let get_url = format!("{}/api/v2/collections/{}", server.rest_url(), table_name);
     // Read as the SAME tenant the pgwire session wrote as: the startup
     // `database` (here `proximadb`) is the pgwire tenant boundary, and a REST
     // request with no header would act as the default tenant — a different
@@ -255,4 +148,86 @@ async fn pgwire_create_table_with_canonical_embedding_precision_fp16() {
         "pgwire CREATE TABLE WITH (canonical_embedding_precision='fp16') \
          must persist as Fp16 in the catalog row; REST GET returned: {precision:?}"
     );
+}
+
+/// Embedding bytes written over pgwire are counted once, under the session's
+/// tenant, on every route a vector table can take: a table with a JSON column
+/// writes to the canonical record WAL, one without to the vector WAL. A
+/// transaction on the first is replayed statement by statement, or, with
+/// atomic commit on, appended as one group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgwire_inserts_are_counted_once_on_every_vector_table_route() {
+    const ATOMIC_COMMIT: &str = "PROXIMADB_OLTP_ATOMIC_COMMIT";
+    let server = start_server().await.expect("server start");
+    // `connect` retries until the pgwire listener is up; a plain connect would
+    // race it on a loaded runner.
+    drop(server.connect().await.expect("pgwire listener"));
+    // The database is the tenant.
+    let conn_str = server.conn_str().replace("dbname=proximadb", "dbname=acme");
+    let (client, connection) = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls)
+        .await
+        .expect("pgwire connect");
+    tokio::spawn(connection);
+    let run = async |sql: String| {
+        client
+            .simple_query(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", pg_server::db_err(&e)));
+    };
+    let with_json = server.unique_name("ingest_json");
+    let vector_only = server.unique_name("ingest_vec");
+    let insert = |id: &str| {
+        format!(
+            "INSERT INTO {with_json} (id, embedding, payload) \
+             VALUES ('{id}', '[1,0,0,0]'::vector, '{{}}'::jsonb)"
+        )
+    };
+
+    run(format!(
+        "CREATE TABLE {with_json} (id VARCHAR PRIMARY KEY, embedding VECTOR(4), payload JSONB)"
+    ))
+    .await;
+    run(insert("autocommit")).await;
+    for (id, atomic) in [("replayed", "0"), ("atomic", "1")] {
+        // SAFETY: set between awaited statements, with no request in flight,
+        // and this file's tests run one at a time (`--test-threads=1` in CI,
+        // a process each under nextest).
+        unsafe { std::env::set_var(ATOMIC_COMMIT, atomic) };
+        run("BEGIN".to_string()).await;
+        run(insert(id)).await;
+        run("COMMIT".to_string()).await;
+    }
+    // SAFETY: as above.
+    unsafe { std::env::remove_var(ATOMIC_COMMIT) };
+    run(format!(
+        "CREATE TABLE {vector_only} (id VARCHAR PRIMARY KEY, embedding VECTOR(4))"
+    ))
+    .await;
+    run(format!(
+        "INSERT INTO {vector_only} (id, embedding) VALUES ('a', '[1,0,0,0]'::vector)"
+    ))
+    .await;
+
+    let (http, base_url) = server.rest_client().expect("REST client");
+    let scrape = http
+        .get(format!("{base_url}/metrics/prometheus"))
+        .send()
+        .await
+        .expect("scrape")
+        .text()
+        .await
+        .expect("body");
+    let counted = [&with_json, &vector_only].map(|table| {
+        metrics_scrape::samples(
+            &scrape,
+            metrics_scrape::INGESTED_BYTES,
+            &[
+                ("tenant_id", "acme"),
+                ("collection", table),
+                ("precision", "fp32"),
+            ],
+        )
+    });
+    // rows × 4 dimensions × 4 bytes
+    assert_eq!(counted, [vec![3 * 16], vec![16]], "Scrape:\n{scrape}");
 }

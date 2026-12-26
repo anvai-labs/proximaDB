@@ -45,26 +45,23 @@ pub trait FlushHandler: Send + Sync {
 pub struct FlushHandlerFactory;
 
 impl FlushHandlerFactory {
-    /// Create a flush handler for the specified engine type
+    /// Create the shared flush handler for a storage engine.
+    ///
+    /// SST is the only engine with one in this layer; TST is routed to it. Every
+    /// caller passes `StorageEngineType::SST`, so the remaining engines reach
+    /// `NoSharedFlushHandler`, which reports no file as compactable — where the
+    /// four per-engine stand-ins it replaced reported every file compactable and
+    /// logged a compaction that never ran.
     pub fn create(
         engine_type: super::compaction_utils::StorageEngineType,
     ) -> Box<dyn FlushHandler> {
+        use super::compaction_utils::StorageEngineType;
+
         match engine_type {
-            super::compaction_utils::StorageEngineType::SST => {
+            StorageEngineType::SST | StorageEngineType::TST => {
                 Box::new(SstFlushHandlerAdapter::new())
             }
-            super::compaction_utils::StorageEngineType::NOVA => Box::new(NovaFlushHandler::new()),
-            super::compaction_utils::StorageEngineType::SWIFT => Box::new(SwiftFlushHandler::new()),
-            super::compaction_utils::StorageEngineType::HELIX => Box::new(HelixFlushHandler::new()),
-            super::compaction_utils::StorageEngineType::RAPTOR => {
-                Box::new(RaptorFlushHandler::new())
-            }
-            // TST does not have a dedicated shared flush handler in this layer yet.
-            // Use the SST adapter as the safest fallback until the time-series path is
-            // fully productized through the generic compaction pipeline.
-            super::compaction_utils::StorageEngineType::TST => {
-                Box::new(SstFlushHandlerAdapter::new())
-            }
+            _ => Box::new(NoSharedFlushHandler),
         }
     }
 }
@@ -118,211 +115,58 @@ impl FlushHandler for SstFlushHandlerAdapter {
     }
 }
 
-// Nova engine handler
-struct NovaFlushHandler;
-
-impl NovaFlushHandler {
-    fn new() -> Self {
-        Self
-    }
-}
+/// The answer for an engine that has no shared flush handler in this layer.
+///
+/// Unreachable today (see `FlushHandlerFactory::create`). It declines on both
+/// counts: no file is reported compactable, and a compaction request is an
+/// error rather than a success that compacted nothing.
+struct NoSharedFlushHandler;
 
 #[async_trait]
-impl FlushHandler for NovaFlushHandler {
+impl FlushHandler for NoSharedFlushHandler {
     async fn can_compact_files(&self, _collection_id: &str, _files: &[String]) -> Result<bool> {
-        // Nova uses a columnar format
-        // For now, all files are compactable
-        Ok(true)
+        Ok(false)
     }
 
     async fn compact_files(
         &self,
-        collection_id: &str,
-        files: &[String],
-        output_path: &str,
+        _collection_id: &str,
+        _files: &[String],
+        _output_path: &str,
     ) -> Result<()> {
-        // Implement Nova-specific compaction using unified framework
-        let _compaction_params = crate::storage::traits::CompactionParameters {
-            full_target_segments: None,
-            full: false,
-            collection_id: Some(collection_id.to_string()),
-            force: false,
-            synchronous: true,
-            hints: std::collections::HashMap::new(),
-            timeout_ms: None,
-            priority: crate::storage::traits::OperationPriority::Medium,
-            collection_config: None,
-            estimated_input_size: 0,
-        };
-
-        // Delegate to NOVA engine's unified compaction interface
-        // This would use the actual NOVA engine instance when available
-        info!(
-            "NOVA compaction initiated: {} files -> {} for collection {}",
-            files.len(),
-            output_path,
-            collection_id
-        );
-        Ok(())
+        Err(anyhow::anyhow!(
+            "no shared flush handler is registered for this storage engine"
+        ))
     }
 
     fn engine_name(&self) -> &'static str {
-        "NOVA"
+        "unsupported"
     }
 }
 
-// Swift engine handler
-struct SwiftFlushHandler;
+#[cfg(test)]
+mod tests {
+    use super::FlushHandlerFactory;
+    use crate::core::types::StorageEngineType;
 
-impl SwiftFlushHandler {
-    fn new() -> Self {
-        Self
-    }
-}
-
-#[async_trait]
-impl FlushHandler for SwiftFlushHandler {
-    async fn can_compact_files(&self, _collection_id: &str, _files: &[String]) -> Result<bool> {
-        // Swift uses row-based format with superblocks
-        // For now, all files are compactable
-        Ok(true)
-    }
-
-    async fn compact_files(
-        &self,
-        collection_id: &str,
-        files: &[String],
-        output_path: &str,
-    ) -> Result<()> {
-        // Implement Swift-specific compaction using unified framework
-        let _compaction_params = crate::storage::traits::CompactionParameters {
-            full_target_segments: None,
-            full: false,
-            collection_id: Some(collection_id.to_string()),
-            force: false,
-            synchronous: true,
-            hints: std::collections::HashMap::new(),
-            timeout_ms: None,
-            priority: crate::storage::traits::OperationPriority::Medium,
-            collection_config: None,
-            estimated_input_size: 0,
-        };
-
-        // Delegate to SWIFT engine's unified compaction interface
-        info!(
-            "SWIFT compaction initiated: {} files -> {} for collection {}",
-            files.len(),
-            output_path,
-            collection_id
-        );
-        Ok(())
-    }
-
-    fn engine_name(&self) -> &'static str {
-        "SWIFT"
-    }
-}
-
-// Helix engine handler
-struct HelixFlushHandler;
-
-impl HelixFlushHandler {
-    fn new() -> Self {
-        Self
-    }
-}
-
-#[async_trait]
-impl FlushHandler for HelixFlushHandler {
-    async fn can_compact_files(&self, _collection_id: &str, _files: &[String]) -> Result<bool> {
-        // Helix uses memory-optimized LSM tree
-        // For now, all files are compactable
-        Ok(true)
-    }
-
-    async fn compact_files(
-        &self,
-        collection_id: &str,
-        files: &[String],
-        output_path: &str,
-    ) -> Result<()> {
-        // Implement Helix-specific compaction using unified framework
-        let _compaction_params = crate::storage::traits::CompactionParameters {
-            full_target_segments: None,
-            full: false,
-            collection_id: Some(collection_id.to_string()),
-            force: false,
-            synchronous: true,
-            hints: std::collections::HashMap::new(),
-            timeout_ms: None,
-            priority: crate::storage::traits::OperationPriority::Medium,
-            collection_config: None,
-            estimated_input_size: 0,
-        };
-
-        // Delegate to PRISM engine's unified compaction interface
-        info!(
-            "PRISM compaction initiated: {} files -> {} for collection {}",
-            files.len(),
-            output_path,
-            collection_id
-        );
-        Ok(())
-    }
-
-    fn engine_name(&self) -> &'static str {
-        "PRISM"
-    }
-}
-
-// Raptor engine handler
-struct RaptorFlushHandler;
-
-impl RaptorFlushHandler {
-    fn new() -> Self {
-        Self
-    }
-}
-
-#[async_trait]
-impl FlushHandler for RaptorFlushHandler {
-    async fn can_compact_files(&self, _collection_id: &str, _files: &[String]) -> Result<bool> {
-        // Raptor uses adaptive matrix format
-        // For now, all files are compactable
-        Ok(true)
-    }
-
-    async fn compact_files(
-        &self,
-        collection_id: &str,
-        files: &[String],
-        output_path: &str,
-    ) -> Result<()> {
-        // Implement Raptor-specific compaction using unified framework
-        let _compaction_params = crate::storage::traits::CompactionParameters {
-            full_target_segments: None,
-            full: false,
-            collection_id: Some(collection_id.to_string()),
-            force: false,
-            synchronous: true,
-            hints: std::collections::HashMap::new(),
-            timeout_ms: None,
-            priority: crate::storage::traits::OperationPriority::Medium,
-            collection_config: None,
-            estimated_input_size: 0,
-        };
-
-        // Delegate to RAPTOR engine's unified compaction interface
-        info!(
-            "RAPTOR compaction initiated: {} files -> {} for collection {}",
-            files.len(),
-            output_path,
-            collection_id
-        );
-        Ok(())
-    }
-
-    fn engine_name(&self) -> &'static str {
-        "RAPTOR"
+    #[tokio::test]
+    async fn engines_without_a_shared_handler_decline() {
+        // Every production caller passes SST (see `FlushHandlerFactory::create`). This
+        // pins what the other arms do should one ever become reachable: no file is
+        // reported compactable and a compaction request is an error — never a success
+        // that compacted nothing.
+        for engine in [
+            StorageEngineType::NOVA,
+            StorageEngineType::HELIX,
+            StorageEngineType::RAPTOR,
+        ] {
+            let handler = FlushHandlerFactory::create(engine);
+            let files = ["a.pax".to_string()];
+            // `unwrap_or(true)` keeps the assertion fail-closed without unwrap or expect.
+            let compactable = handler.can_compact_files("c", &files).await.unwrap_or(true);
+            assert!(!compactable);
+            assert!(handler.compact_files("c", &files, "out").await.is_err());
+            assert_eq!(handler.engine_name(), "unsupported");
+        }
     }
 }

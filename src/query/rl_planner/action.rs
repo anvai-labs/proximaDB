@@ -639,7 +639,6 @@ impl ActionSpace {
         let actions = match engine.to_uppercase().as_str() {
             "SST" => Self::sst_actions(),
             "HELIX" => Self::helix_actions(),
-            "SWIFT" => Self::swift_actions(),
             "NOVA" => Self::nova_actions(),
             "RAPTOR" => Self::raptor_actions(),
             _ => Self::default_actions(),
@@ -748,37 +747,6 @@ impl ActionSpace {
         ]
     }
 
-    /// SWIFT engine actions (Ultra-low latency)
-    fn swift_actions() -> Vec<ExecutionAction> {
-        vec![
-            // 1. InMemory + FP32 (baseline)
-            ExecutionAction::default(),
-            // 2. InMemory + INT8
-            ExecutionAction {
-                quantization_stages: vec![QuantizationStage::INT8],
-                ..Default::default()
-            },
-            // 3. Progressive(Binary→INT8→FP32)
-            ExecutionAction::with_progressive_quantization(),
-            // 4. HNSW + InMemory
-            ExecutionAction::with_hnsw(50),
-            // 5. Parallel + Progressive
-            ExecutionAction {
-                quantization_stages: vec![
-                    QuantizationStage::Binary,
-                    QuantizationStage::INT8,
-                    QuantizationStage::FP32,
-                ],
-                parallelism: ParallelismConfig {
-                    num_threads: 8,
-                    enable_simd: true,
-                    batch_size: 512,
-                },
-                ..Default::default()
-            },
-        ]
-    }
-
     /// NOVA engine actions (Progressive columnar)
     fn nova_actions() -> Vec<ExecutionAction> {
         vec![
@@ -879,7 +847,7 @@ mod tests {
 
     #[test]
     fn test_action_space_for_engines() {
-        for engine in &["SST", "HELIX", "SWIFT", "NOVA", "RAPTOR"] {
+        for engine in &["SST", "HELIX", "NOVA", "RAPTOR"] {
             let space = ActionSpace::for_engine(engine);
             assert!(!space.is_empty(), "Empty action space for {}", engine);
             assert!(space.len() >= 5, "Too few actions for {}", engine);

@@ -523,7 +523,7 @@ pub fn register_builtin_scalars(reg: &ProximaFunctionRegistry) {
         Ok(ProximaValue::Float64(as_f64("sqrt", &args[0])?.sqrt()))
     }));
 
-    // concat — variadic strings
+    // concat — variadic strings; a NULL argument adds nothing, unlike `||`
     reg.register_scalar(ScalarFunctionDef {
         signature: FunctionSignature {
             name: "concat".to_string(),
@@ -533,12 +533,15 @@ pub fn register_builtin_scalars(reg: &ProximaFunctionRegistry) {
             volatility: Volatility::Immutable,
         },
         kernel: Arc::new(|args| {
-            if any_null(args) {
-                return Ok(ProximaValue::Null);
-            }
             let mut out = String::new();
             for a in args {
-                out.push_str(as_str("concat", a)?);
+                match a {
+                    ProximaValue::Null => {}
+                    ProximaValue::Uuid(bytes) => {
+                        out.push_str(&proximadb_data_model::uuid_text(bytes));
+                    }
+                    text => out.push_str(as_str("concat", text)?),
+                }
             }
             Ok(ProximaValue::String(out))
         }),
@@ -1013,7 +1016,8 @@ pub fn register_builtin_scalars(reg: &ProximaFunctionRegistry) {
             let mut best_key = as_f64(name, best)?;
             for v in &live[1..] {
                 let key = as_f64(name, v)?;
-                if (want_max && key > best_key) || (!want_max && key < best_key) {
+                let order = proximadb_data_model::numeric_order::float_order(key, best_key);
+                if (want_max && order.is_gt()) || (!want_max && order.is_lt()) {
                     best = v;
                     best_key = key;
                 }
@@ -1031,8 +1035,23 @@ pub fn register_builtin_scalars(reg: &ProximaFunctionRegistry) {
             }
             return Ok((*best).clone());
         }
+        let uuids: Option<Vec<&[u8; 16]>> = live
+            .iter()
+            .map(|value| match value {
+                ProximaValue::Uuid(bytes) => Some(bytes),
+                _ => None,
+            })
+            .collect();
+        if let Some(uuids) = uuids {
+            let best = if want_max {
+                uuids.into_iter().max()
+            } else {
+                uuids.into_iter().min()
+            };
+            return Ok(best.map_or(ProximaValue::Null, |bytes| ProximaValue::Uuid(*bytes)));
+        }
         Err(ExprError::Other(format!(
-            "{name}: arguments must be all-numeric or all-string"
+            "{name}: arguments must be all-numeric, all-string or all-uuid"
         )))
     }
     reg.register_scalar(ScalarFunctionDef {
@@ -1416,6 +1435,19 @@ mod tests {
             .unwrap()
             .unwrap(),
             ProximaValue::String("abc".into())
+        );
+        let concat = |args: &[ProximaValue]| r.dispatch("concat", args).unwrap().unwrap();
+        assert_eq!(
+            concat(&[
+                ProximaValue::Null,
+                ProximaValue::Uuid([0xab; 16]),
+                ProximaValue::String("x".into())
+            ]),
+            ProximaValue::String("abababab-abab-abab-abab-ababababababx".into())
+        );
+        assert_eq!(
+            concat(&[ProximaValue::Null]),
+            ProximaValue::String(String::new())
         );
     }
 

@@ -12,19 +12,16 @@ pub use proximadb_search_types::{
 };
 
 pub use proximadb_cross_modal_fusion::cross_modal_fusion;
-pub mod engine_benchmarks;
 pub mod filter_contract; // Filter contracts for hybrid search (Issue #38, SB-08)
 pub mod filter_pushdown_engine;
 pub mod fusion_route;
 pub mod hybrid;
 pub mod index_based_filter;
-pub mod integrated_search_optimization;
 pub mod merge;
 pub mod metadata_filter_pushdown;
 pub mod multi_tier_deduplication;
 pub use proximadb_mvcc_resolution::mvcc_resolution;
 pub mod progressive_quantization;
-pub mod progressive_search_pipeline;
 pub mod queries;
 pub mod query_preprocessing;
 pub mod rank;
@@ -34,8 +31,6 @@ pub mod strategies;
 
 #[cfg(test)]
 mod early_termination_tests;
-#[cfg(test)]
-mod optimization_tests;
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -78,9 +73,6 @@ pub use search_interface::{
     CollectionConfig, ColumnData, FilterableColumn, IntegratedSearchOptimizer, OptimizationHint,
     SearchPlan, StorageInfo, UnifiedSearchEngine,
 };
-
-// Provide a distinct export for the advanced optimizer to avoid name collisions
-pub use integrated_search_optimization::{AdvancedSearchOptimizer, SearchOptimizer};
 
 // Re-export search strategy pattern (Phase 2 of ISP compliance)
 pub use strategies::{

@@ -974,6 +974,19 @@ mod tests {
     use crate::services::collection::manager::CollectionService;
     use std::sync::Arc;
 
+    /// Lower as explicit internal execution, where a name resolves in the
+    /// default tenant. These tests exercise the lowering itself, not a
+    /// request: a request resolves its tables within its tenant
+    /// (TD-COLLNAME-1 PR-2), and with no scope at all a table is not found.
+    async fn lower(lowering: &QueryLowering, sql: &str) -> Query {
+        crate::query::request_scope::with_internal_scope(
+            "sql lowering test",
+            lowering.lower_sql(sql),
+        )
+        .await
+        .unwrap()
+    }
+
     /// Create mock collection service for testing
     async fn setup_test_collection_service() -> Arc<CollectionService> {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1015,7 +1028,7 @@ mod tests {
         let lowering = QueryLowering::new(collection_service);
         let sql = "SELECT * FROM products ORDER BY VECTOR_SIMILARITY(embedding, [0.1, 0.2, 0.3], 'cosine') DESC LIMIT 5";
 
-        let ast = lowering.lower_sql(sql).await.unwrap();
+        let ast = lower(&lowering, sql).await;
 
         match ast {
             Query::Select(select) => {
@@ -1038,7 +1051,7 @@ mod tests {
         let lowering = QueryLowering::new(collection_service);
         let sql = "SELECT * FROM products WHERE category = $1 AND price > $2";
 
-        let ast = lowering.lower_sql(sql).await.unwrap();
+        let ast = lower(&lowering, sql).await;
 
         match ast {
             Query::Select(select) => {
@@ -1087,10 +1100,7 @@ mod tests {
         // The lowered AST represents metadata access with "metadata.field" identifiers
         // which the execution engine can optimize to O(1) HashMap lookups
 
-        let ast = lowering
-            .lower_sql(&format!("SELECT * FROM products {}", sql))
-            .await
-            .unwrap();
+        let ast = lower(&lowering, &format!("SELECT * FROM products {sql}")).await;
 
         // The lowered AST should represent metadata access in a way that
         // the execution engine can optimize to O(1) HashMap lookups
@@ -1103,7 +1113,7 @@ mod tests {
         let lowering = QueryLowering::new(collection_service);
         let sql = "SELECT * FROM products";
 
-        let ast = lowering.lower_sql(sql).await.unwrap();
+        let ast = lower(&lowering, sql).await;
 
         match ast {
             Query::Select(select) => {
@@ -1116,5 +1126,95 @@ mod tests {
             }
             _ => panic!("Unexpected query type"),
         }
+    }
+
+    /// `Expr::AggCall` has no place for a FILTER clause: the parser refuses
+    /// it rather than aggregate over every row.
+    #[test]
+    fn test_parse_refuses_aggregate_filter_clause() {
+        let parser = SqlFrontendParser::new();
+        let err = parser
+            .parse("SELECT count(*) FILTER (WHERE price > 100) FROM products")
+            .expect_err("a FILTER clause must be refused");
+        assert!(err.to_string().contains("FILTER"), "got {err}");
+        // Negative control: the same aggregate without FILTER parses.
+        assert!(parser.parse("SELECT count(*) FROM products").is_ok());
+    }
+
+    /// The lowering refuses a FILTER clause too, instead of lowering the bare
+    /// call.
+    #[tokio::test]
+    async fn test_lowering_refuses_aggregate_filter_clause() {
+        let collection_service = setup_test_collection_service().await;
+        let lowering = QueryLowering::new(collection_service);
+        // Explicit internal execution, as `lower` does: the table resolves in
+        // the default tenant (TD-COLLNAME-1 PR-2), so the refusal is the
+        // FILTER clause's, not a missing table's.
+        let err = crate::query::request_scope::with_internal_scope(
+            "sql lowering test",
+            lowering.lower_sql("SELECT count(*) FILTER (WHERE price > 100) FROM products"),
+        )
+        .await
+        .expect_err("a FILTER clause must be refused");
+        assert!(err.to_string().contains("FILTER"), "got {err}");
+        // Negative control: the same aggregate without FILTER lowers.
+        lower(&lowering, "SELECT count(*) FROM products").await;
+    }
+
+    /// TD-COLLNAME-1 PR-2: SQL lowering resolves a table name within the
+    /// tenant the query runs as, never system-wide. Three tenants hold `x`:
+    /// each tenant's query lowers `x` to its own collection id, neither is
+    /// refused as an ambiguous name, internal execution lowers the default
+    /// tenant's `x`, and with no scope at all the table is not found.
+    #[tokio::test]
+    async fn two_tenants_hold_one_name_and_each_lowers_its_own() {
+        use crate::query::request_scope::{with_internal_scope, with_request_tenant};
+        use crate::services::collection::same_name_fixture_tests as same_name_fixture;
+
+        let fixture = same_name_fixture::held_by_three_tenants("x", |_: &str| CollectionConfig {
+            dimension: 8,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let lowering = QueryLowering::new(fixture.service.clone());
+        let lowered_id = |query: &Query| match query {
+            Query::Select(select) => select.from[0].name.clone(),
+            _ => panic!("Unexpected query type"),
+        };
+
+        // Each tenant's query lowers `x` to its own collection.
+        for tenant in ["acme", "globex"] {
+            let query = with_request_tenant(tenant, lowering.lower_sql("SELECT * FROM x"))
+                .await
+                .unwrap_or_else(|error| panic!("{tenant} lowers x: {error}"));
+            assert_eq!(
+                lowered_id(&query).as_deref(),
+                Some(fixture.id(tenant).as_str())
+            );
+        }
+        // The same name twice in one tenant's scope: the second lookup is the
+        // same collection (the schema cache is keyed by tenant AND name).
+        let again = with_request_tenant("acme", lowering.lower_sql("SELECT * FROM x"))
+            .await
+            .unwrap();
+        assert_eq!(
+            lowered_id(&again).as_deref(),
+            Some(fixture.id("acme").as_str())
+        );
+        // Internal execution lowers the default tenant's x.
+        let internal = with_internal_scope("test", lowering.lower_sql("SELECT * FROM x"))
+            .await
+            .unwrap();
+        assert_eq!(
+            lowered_id(&internal).as_deref(),
+            Some(fixture.id("default").as_str())
+        );
+        // With no scope at all the table is not found (fail closed).
+        let error = lowering
+            .lower_sql("SELECT * FROM x")
+            .await
+            .expect_err("no scope must not resolve a table");
+        assert!(error.to_string().contains("not found"), "{error}");
     }
 }

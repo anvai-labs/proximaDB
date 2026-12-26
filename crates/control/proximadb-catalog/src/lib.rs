@@ -110,7 +110,6 @@ pub mod corpus_version_fs_store;
 pub mod fc_metamodel;
 #[cfg(feature = "fc-metamodel")]
 pub mod grants;
-pub mod internal;
 pub mod partition_pruning;
 #[cfg(feature = "fc-metamodel")]
 pub mod principal_registry;
@@ -205,10 +204,12 @@ pub use proximadb_catalog_schema::{
     CatalogPhysicalFormat, CatalogPrimaryPod, CatalogPrimaryPodReason, CatalogProjection,
     CatalogProjectionKind, CatalogStorageConfig, CatalogStorageLayout, CatalogStorageLayoutKind,
     CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile, CatalogWriteMode,
-    ColumnConstraint, ObservabilityCompressionHint, PrecisionMigrationState, ProjectionFreshness,
+    ColumnConstraint, GRAPH_COLLECTIONS_NAMESPACE, LEGACY_SCHEMA_FINGERPRINT_SENTINEL,
+    ObservabilityCompressionHint, PrecisionMigrationState, ProjectionFreshness,
     ProjectionFreshnessState, PropsAutoPromotionPolicy, PropsEvaluationCadence,
     RebuildEstimateSource, RebuildRtoSpec, RecallSlo, RecallTargets, ReferentialAction,
-    RelationalCapabilities, StoragePoolClass, catalog_arrow_type, same_column_set,
+    RelationalCapabilities, StoragePoolClass, catalog_arrow_type, is_internal_graph_namespace,
+    same_column_set,
 };
 
 /// Layout property recording the latest Iceberg metadata generation the
@@ -382,7 +383,29 @@ pub struct CatalogNamespace {
     pub storage_pool_class: StoragePoolClass,
 }
 
+/// Apply the upgrade check narrowly. Existing account names can predate the
+/// current request policy, but a dot-only path cannot identify a tenant.
+pub fn validate_registered_tenant(id: &str) -> anyhow::Result<()> {
+    let trimmed = id.trim();
+    anyhow::ensure!(
+        trimmed.is_empty() || !trimmed.bytes().all(|ch| ch == b'.'),
+        "invalid dot-only tenant id {id:?} in catalog; rename the tenant and reconcile its storage paths offline before starting the server"
+    );
+    Ok(())
+}
+
 impl CatalogNamespace {
+    /// A legacy namespace can have an owner without a stable account number.
+    pub fn validate_registered_owners(&self) -> anyhow::Result<()> {
+        for id in [self.tenant_id.as_deref(), self.account_id.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            validate_registered_tenant(id)?;
+        }
+        Ok(())
+    }
+
     /// Create a new namespace with only the Iceberg-REST federation
     /// fields populated. Engine multi-tenant fields are `None` /
     /// defaults; use `with_tenant`, `with_namespace_id`, etc. to set
@@ -2830,6 +2853,23 @@ pub trait Catalog: Send + Sync {
             );
         }
         self.rename_table(from, to).await
+    }
+
+    /// Offline upgrade of a legacy pgwire table and its separate backing
+    /// collection. Validate both identities in preview and again while holding
+    /// the write lock. A backend without an atomic two-row operation must refuse.
+    async fn adopt_pgwire_backing(
+        &self,
+        _from: &TableIdentifier,
+        _to: &TableIdentifier,
+        _collection_id: &str,
+        _table_oid: u64,
+        _dry_run: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "catalog '{}' cannot atomically adopt a pgwire backing",
+            self.name()
+        )
     }
 
     /// Finish any publication recovered from a previous maintenance run.

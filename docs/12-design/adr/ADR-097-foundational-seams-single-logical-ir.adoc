@@ -3,7 +3,7 @@
 = ADR-097: Foundational seams S1–S9 and a single logical IR (DataFusion) with native physical operators
 :toc: left
 :toclevels: 2
-:last-updated: 2026-10-19
+:last-updated: 2026-12-24
 
 [cols="1,3"]
 |===
@@ -219,3 +219,5 @@ read back by an external reader. Two writers mean two sets of snapshot ids for o
 * The exact shape of the `subject` system column and the cross-modal delete protocol
   (TD-SEAM-9).
 * Whether `MultiModelPlan` and UQL are lowered or deleted; each is decided in its P3 slice.
+  _Decided since (owner, 2026-12-24; ADR-105 D8): both are lowered into the single logical IR,
+  not deleted. The P3 slices decide how and when, not whether._

@@ -23,7 +23,6 @@
 //!
 //! - **config.rs**: Configuration types (`UnifiedSearchConfig`, `SearchPlanHints`)
 //! - **hybrid/**: Hybrid query construction for vector+metadata filtering
-//! - **validation/**: Metadata validation and pseudo-query generation
 //! - **search/**: Search operations and progressive pipeline utilities
 //! - **legacy.rs**: Main service implementation (being decomposed)
 //!
@@ -41,9 +40,6 @@ pub mod hybrid;
 
 // Search operations and progressive pipeline
 pub mod search;
-
-// Metadata validation and pseudo-query generation
-pub mod validation;
 
 // Diagnostics / metrics collaborator (Phase 2.1 decomposition)
 mod diagnostics;
@@ -73,19 +69,17 @@ pub use hybrid::build_axis_hybrid_query;
 pub use input_validation::{
     CollectionNotFound, InvalidQueryVector, QueryVectorProblem, client_argument_message,
     collection_not_found, is_client_argument_error, label_client_collection,
+    relabel_client_collection,
 };
-pub(crate) use legacy::rich_filters_to_filter_expression;
 pub use legacy::{
     RichFilterCondition, RichFilterOperator, RichRecordBatchRequest, RichRecordDeleteBatchRequest,
     RichRecordGetRequest, RichRecordGetResponse, RichSearchRequest, RichSearchResponse,
     RichSearchResult, VectorOperationsService, VectorOpsCollectionCompactor,
 };
+pub(crate) use legacy::{rich_filters_to_filter_expression, vector_record_to_rich_result};
 pub use search::{
     executor::{VectorSearchExecutorResult, proto_results_to_vector_records},
     pipeline::{ProgressiveSearchPipeline, StageResult, default_progressive_stages},
-};
-pub use validation::{
-    DefaultPseudoQueryGenerator, PseudoQueryGenerator, apply_pseudo_query_metadata,
 };
 
 #[cfg(test)]
@@ -97,7 +91,6 @@ mod tests {
         // Verify module exports are accessible
         let _config = UnifiedSearchConfig::default();
         let _hints = SearchPlanHints::default();
-        let _generator = DefaultPseudoQueryGenerator;
         let _stages = default_progressive_stages();
     }
 }

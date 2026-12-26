@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Partial: slice 1 strict evaluator (#747), slice 2a strict-by-default on the live hybrid + progressive-search v2 gates (#770), native `ProximaValue` comparison for the strict filter (#775) shipped, and the dead v1 `TypeSafeFilterEvaluator` is gone (no references in `src/`/`crates/`, 2026-10-15); open: slice 2b (lower-level bool-only vector/storage predicates) and retiring the `PROXIMADB_FILTER_FAIL_LOUD=false` / `PROXIMADB_FILTER_STRICT=false` rollback escapes.**
+| Status | **Partial: slice 1 strict evaluator (#747), slice 2a strict-by-default on the live hybrid + progressive-search v2 gates (#770), native `ProximaValue` comparison for the strict filter (#775) shipped, and the dead v1 `TypeSafeFilterEvaluator` is gone (no references in `src/`/`crates/`, 2026-10-15); open: slice 2b (lower-level bool-only vector/storage predicates) and retiring the remaining `PROXIMADB_FILTER_FAIL_LOUD=false` rollback escape (the `PROXIMADB_FILTER_STRICT` escape is gone — its only reader was the retired progressive-search pipeline, 2026-12-18).**
 | Severity | High (silent correctness loss in results — records whose filter field is absent, or a non-scalar leaf, are silently dropped from every non-null comparison with no error)
 | Component | Canonical v2 filter seam: `crates/foundation/proximadb-search-types/src/sql_value_filter.rs` — `evaluate_filter_resolved` (the shared spine, line ~315), `evaluate_filter_proxima` (ProximaTree/ProximaValue adapter, line ~350), `evaluate_filter` (SqlValue adapter).
 | Governs | link:../../12-design/adr/ADR-024-single-canonical-data-type-and-schema.adoc[ADR-024] (single canonical `ProximaValue`/`ProximaRecord` type) + link:../../12-design/adr/ADR-043-unified-relational-expression-evaluation.adoc[ADR-043] (fail-loud predicate evaluation). v2-canonical: only the `ProximaValue`/`ProximaTree` path is extended; the v1 `MetadataValue`/`VectorRecord` path is *not* (see "Re-scope note").
@@ -69,6 +69,11 @@ there is no per-comparison "type mismatch" to surface here. The silent drop on t
   pipeline route v2 metadata gating through `evaluate_filter_proxima_strict` by default.
   `PROXIMADB_FILTER_FAIL_LOUD=false` and `PROXIMADB_FILTER_STRICT=false` are temporary
   compatibility escapes; `MissingField` otherwise propagates as a query error.
+  Update 2026-12-18 (dedup round 5): the progressive-search pipeline this slice covered was
+  production-dead — `UnifiedProgressiveSearchPipeline` was constructed only by an optimizer
+  that nothing constructs — and has been retired with its module, so `PROXIMADB_FILTER_STRICT`
+  lost its only reader and is pruned from the env-gate registry. The `legacy.rs` gate and the
+  hybrid path are untouched.
 * **Slice 2b (remaining):** migrate lower-level vector/storage predicates once their interfaces
   can return `Result` instead of bare `bool`. Do not fake fail-loud semantics by logging and
   returning `false`.

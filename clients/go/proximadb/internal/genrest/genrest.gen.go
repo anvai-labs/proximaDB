@@ -1167,14 +1167,8 @@ type CollectionStatsV2 struct {
 	// IndexedFields Number of indexed fields
 	IndexedFields int32 `json:"indexed_fields"`
 
-	// RecordCount Total number of records, or `null` when the server does not know.
-	//
-	// `null` is a real answer here, not a gap. The counter is maintained by
-	// `MetadataStore::update_stats`, which the record write path does not call,
-	// so a collection that has never had stats written carries none. Reporting
-	// `0` in that case is a *confident wrong answer* — indistinguishable from a
-	// genuinely empty collection, and it cost one downstream project a false
-	// durability bug report before the cause was found (#1527).
+	// RecordCount Last recorded collection count, or `null` when unknown.
+	// This value can lag writes and deletes.
 	RecordCount *int64 `json:"record_count,omitempty"`
 
 	// StorageSizeBytes Total storage size in bytes
@@ -1226,6 +1220,16 @@ type CollectionV2Response struct {
 	// Name Collection name
 	Name string `json:"name"`
 
+	// PaxVectorQuant Resolved PAX vector base quantization strategy for this collection
+	// (TD-RESTQUANT-1): `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+	//
+	// Resolved via the same precedence as SST PAX flushes
+	// (`resolve_pax_vector_quant`: kill-switch / `pax_vector_format:off` >
+	// per-collection `pax_vector_quant` > `PROXIMADB_PAX_VECTOR_QUANT` >
+	// default `"rabitq"`). Optional in the schema for wire compatibility with
+	// older servers; always populated by this server.
+	PaxVectorQuant *string `json:"pax_vector_quant,omitempty"`
+
 	// PoolId Reservation pool the PERFORMANCE grant charges (TD-TIER-1 SC6);
 	// omitted when the default pool applies.
 	PoolId *string `json:"pool_id,omitempty"`
@@ -1270,10 +1274,14 @@ type CollectionV2Summary struct {
 	// Name Collection name
 	Name string `json:"name"`
 
+	// PaxVectorQuant Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+	// `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+	PaxVectorQuant *string `json:"pax_vector_quant,omitempty"`
+
 	// ProximaRecordEnabled Whether ProximaRecord is enabled
 	ProximaRecordEnabled bool `json:"proxima_record_enabled"`
 
-	// RecordCount Record count (if include_stats is true)
+	// RecordCount Last recorded count when include_stats is true and a count is available.
 	RecordCount *int64 `json:"record_count,omitempty"`
 }
 
@@ -1347,9 +1355,9 @@ type CreateCollectionV2Request struct {
 
 	// Engine Storage engine selection
 	//
-	// Options: "auto", "sst", "helix", "swift", "nova", "raptor", "tst"
+	// Options: "auto", "sst", "helix", "nova", "raptor", "tst"
 	// Default: "auto" (system selects optimal engine)
-	// ("viper" is no longer accepted — deprecated by ADR-093)
+	// ("viper" and "swift" are no longer accepted — removed by ADR-093 and ADR-096 §3)
 	// `storage_engine` is accepted as an alias.
 	Engine *string `json:"engine,omitempty"`
 
@@ -1376,6 +1384,22 @@ type CreateCollectionV2Request struct {
 
 	// Name Collection name (required)
 	Name string `json:"name"`
+
+	// PaxVectorQuant Per-collection PAX vector base quantization strategy (TD-RESTQUANT-1).
+	//
+	// Controls the base vector column encoding written by SST PAX flushes and
+	// compaction (distinct from `quantization`, which configures legacy ANN
+	// index quantization levels).
+	//
+	// Accepted values (case-insensitive):
+	// - `"rabitq"` (default when omitted): RaBitQ 1-bit codes + tier-2 rerank
+	// - `"sq8"`: 8-bit scalar quantization
+	// - `"rawf32"` (aliases: `"raw_f32"`, `"raw"`, `"f32"`): exact raw f32
+	// - `"auto"`: defer to the block writer's env-driven legacy selector
+	//
+	// Unrecognized values (including empty or whitespace-only strings) are
+	// rejected with 400.
+	PaxVectorQuant *string `json:"pax_vector_quant,omitempty"`
 
 	// PoolId TD-TIER-1 SC6 policy seam: the reservation pool this PERFORMANCE
 	// collection's grant charges ("pool_id" in [storage.reservation_pools]);
@@ -1435,6 +1459,10 @@ type CreateCollectionV2Response struct {
 
 	// Name Collection name
 	Name string `json:"name"`
+
+	// PaxVectorQuant Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+	// `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+	PaxVectorQuant *string `json:"pax_vector_quant,omitempty"`
 
 	// ProximaRecordEnabled Whether ProximaRecord is enabled
 	ProximaRecordEnabled bool `json:"proxima_record_enabled"`
@@ -2131,13 +2159,22 @@ type IndexPolicyInput struct {
 	// The engine modes force the collection onto that engine/route.
 	Mode *string `json:"mode,omitempty"`
 
-	// Nprobe nprobe override for index modes. 0/omitted ⇒ cost-derived. Rejected when
+	// Nprobe Coarse cells probed. 0/omitted ⇒ cost-derived. On the SST cascade this is
+	// the number of coarse cells each segment's probe reads. Rejected when
 	// `mode = "exact"`.
 	Nprobe *int32 `json:"nprobe,omitempty"`
 
 	// Rehydrate Cold-start index warming: "auto" (default) | "eager" | "lazy" | "never".
-	// Index/auto modes only — rejected when `mode = "exact"`.
+	// Index/auto modes only — rejected when `mode = "exact"`. Reserved: it is
+	// stored and returned, and no component reads it yet.
 	Rehydrate *string `json:"rehydrate,omitempty"`
+
+	// ShortlistMultiplier Shortlist multiplier for the SST cascade (ADR-104 D4): each segment keeps
+	// `top_k × shortlist_multiplier` rows for the rerank, never fewer than
+	// `top_k` and never more than the segment (or the filter's matching rows)
+	// holds. 0/omitted ⇒ the legacy formula, `max(top_k × 100, 1% of the rows,
+	// 1000)`. Rejected when `mode = "exact"`.
+	ShortlistMultiplier *int32 `json:"shortlist_multiplier,omitempty"`
 }
 
 // IndexSpecOutput REST output for a single index config (mirrors gRPC `V2IndexSpec`).
@@ -3354,6 +3391,10 @@ type TypedFilter struct {
 //	}
 //
 // ```
+//
+// A key this type does not declare is refused with 400. It used to be
+// ignored, so a client that sent `filter` in place of `filters` got
+// unfiltered rows and no error.
 type TypedSearchRequest struct {
 	// Debug Return the SearchPlanTrace + a human-readable route explain
 	// in the response (LLD §1 contract). Defaults to `false` so
@@ -3374,6 +3415,18 @@ type TypedSearchRequest struct {
 	//
 	// Vector data can be large, so it is excluded by default.
 	IncludeVector *bool `json:"include_vector,omitempty"`
+
+	// Nprobe Coarse cells for this query's probe to read from each segment (ADR-104 D4).
+	// Omitted or 0 ⇒ cost-derived. Naming a count selects the approximate cascade for
+	// this query: it is the typed `SearchMode::Approximate { nprobe }`.
+	Nprobe *int32 `json:"nprobe,omitempty"`
+
+	// ShortlistMultiplier Shortlist multiplier for this query (ADR-104 D4): each segment keeps
+	// `top_k × shortlist_multiplier` rows for the rerank. Omitted or 0 ⇒ the
+	// collection's `index_policy.shortlist_multiplier`, and when that names none
+	// the engine's formula. Never fewer than `top_k` rows and never more than a
+	// segment (or the filter's matching rows) holds.
+	ShortlistMultiplier *int32 `json:"shortlist_multiplier,omitempty"`
 
 	// TopK Number of results to return
 	TopK int `json:"top_k"`
@@ -3717,6 +3770,13 @@ type Unauthorized = ErrorResponse
 // `error`, NOT the canonical {error:{type,message,code}} envelope
 // other surfaces carry.
 type UnifiedBadRequest = UnifiedBareError
+
+// UnifiedCollectionNotFound Canonical ProximaDB error envelope (`{ error: { type, message, code } }`).
+//
+// `request_id` (also returned in the `X-Request-ID` response header) is present
+// whenever the request passed through the request-id middleware; quote it in
+// bug reports.
+type UnifiedCollectionNotFound = ErrorResponse
 
 // UnifiedDeadlineExceeded The unified surface's BARE error shape — a plain string under
 // `error`, NOT the canonical {error:{type,message,code}} envelope
@@ -26732,6 +26792,8 @@ type ExecuteSqlHTTPResp struct {
 	JSON408 *ErrorResponse
 	// JSON409 the response for an HTTP 409 `application/json` response
 	JSON409 *ErrorResponse
+	// JSON413 the response for an HTTP 413 `application/json` response
+	JSON413 *ErrorResponse
 	// JSON500 the response for an HTTP 500 `application/json` response
 	JSON500 *ErrorResponse
 }
@@ -26759,6 +26821,11 @@ func (r ExecuteSqlHTTPResp) GetJSON408() *ErrorResponse {
 // GetJSON409 returns the response for an HTTP 409 `application/json` response
 func (r ExecuteSqlHTTPResp) GetJSON409() *ErrorResponse {
 	return r.JSON409
+}
+
+// GetJSON413 returns the response for an HTTP 413 `application/json` response
+func (r ExecuteSqlHTTPResp) GetJSON413() *ErrorResponse {
+	return r.JSON413
 }
 
 // GetJSON500 returns the response for an HTTP 500 `application/json` response
@@ -27092,6 +27159,8 @@ type ExecuteDistributedQueryHTTPResp struct {
 	JSON400 *UnifiedBadRequest
 	// JSON401 the response for an HTTP 401 `application/json` response
 	JSON401 *UnifiedMissingIdentity
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *UnifiedCollectionNotFound
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27117,6 +27186,11 @@ func (r ExecuteDistributedQueryHTTPResp) GetJSON400() *UnifiedBadRequest {
 // GetJSON401 returns the response for an HTTP 401 `application/json` response
 func (r ExecuteDistributedQueryHTTPResp) GetJSON401() *UnifiedMissingIdentity {
 	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ExecuteDistributedQueryHTTPResp) GetJSON404() *UnifiedCollectionNotFound {
+	return r.JSON404
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27182,6 +27256,8 @@ type ExecuteUnifiedQueryHTTPResp struct {
 	JSON400 *UnifiedBadRequest
 	// JSON401 the response for an HTTP 401 `application/json` response
 	JSON401 *UnifiedMissingIdentity
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *UnifiedCollectionNotFound
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27207,6 +27283,11 @@ func (r ExecuteUnifiedQueryHTTPResp) GetJSON400() *UnifiedBadRequest {
 // GetJSON401 returns the response for an HTTP 401 `application/json` response
 func (r ExecuteUnifiedQueryHTTPResp) GetJSON401() *UnifiedMissingIdentity {
 	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ExecuteUnifiedQueryHTTPResp) GetJSON404() *UnifiedCollectionNotFound {
+	return r.JSON404
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27272,6 +27353,8 @@ type ExecutePreparedStatementHTTPResp struct {
 	JSON400 *UnifiedBadRequest
 	// JSON401 the response for an HTTP 401 `application/json` response
 	JSON401 *UnifiedMissingIdentity
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *UnifiedCollectionNotFound
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27297,6 +27380,11 @@ func (r ExecutePreparedStatementHTTPResp) GetJSON400() *UnifiedBadRequest {
 // GetJSON401 returns the response for an HTTP 401 `application/json` response
 func (r ExecutePreparedStatementHTTPResp) GetJSON401() *UnifiedMissingIdentity {
 	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ExecutePreparedStatementHTTPResp) GetJSON404() *UnifiedCollectionNotFound {
+	return r.JSON404
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27452,6 +27540,8 @@ type ExecuteFederatedQueryHTTPResp struct {
 	JSON400 *UnifiedBadRequest
 	// JSON401 the response for an HTTP 401 `application/json` response
 	JSON401 *UnifiedMissingIdentity
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *UnifiedCollectionNotFound
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27477,6 +27567,11 @@ func (r ExecuteFederatedQueryHTTPResp) GetJSON400() *UnifiedBadRequest {
 // GetJSON401 returns the response for an HTTP 401 `application/json` response
 func (r ExecuteFederatedQueryHTTPResp) GetJSON401() *UnifiedMissingIdentity {
 	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ExecuteFederatedQueryHTTPResp) GetJSON404() *UnifiedCollectionNotFound {
+	return r.JSON404
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -27542,6 +27637,8 @@ type ExecuteMultiModelQueryHTTPResp struct {
 	JSON400 *UnifiedBadRequest
 	// JSON401 the response for an HTTP 401 `application/json` response
 	JSON401 *UnifiedMissingIdentity
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *UnifiedCollectionNotFound
 	// JSON415 the response for an HTTP 415 `application/json` response
 	JSON415 *UnifiedUnsupportedMediaType
 	// JSON422 the response for an HTTP 422 `application/json` response
@@ -27567,6 +27664,11 @@ func (r ExecuteMultiModelQueryHTTPResp) GetJSON400() *UnifiedBadRequest {
 // GetJSON401 returns the response for an HTTP 401 `application/json` response
 func (r ExecuteMultiModelQueryHTTPResp) GetJSON401() *UnifiedMissingIdentity {
 	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ExecuteMultiModelQueryHTTPResp) GetJSON404() *UnifiedCollectionNotFound {
+	return r.JSON404
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
@@ -35605,6 +35707,13 @@ func ParseExecuteSqlHTTPResp(rsp *http.Response) (*ExecuteSqlHTTPResp, error) {
 		}
 		response.JSON409 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
+		var dest ErrorResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON413 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
 		var dest ErrorResponse
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -35850,6 +35959,13 @@ func ParseExecuteDistributedQueryHTTPResp(rsp *http.Response) (*ExecuteDistribut
 		}
 		response.JSON401 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest UnifiedCollectionNotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -35925,6 +36041,13 @@ func ParseExecuteUnifiedQueryHTTPResp(rsp *http.Response) (*ExecuteUnifiedQueryH
 		}
 		response.JSON401 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest UnifiedCollectionNotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -35999,6 +36122,13 @@ func ParseExecutePreparedStatementHTTPResp(rsp *http.Response) (*ExecutePrepared
 			return nil, err
 		}
 		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest UnifiedCollectionNotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
@@ -36150,6 +36280,13 @@ func ParseExecuteFederatedQueryHTTPResp(rsp *http.Response) (*ExecuteFederatedQu
 		}
 		response.JSON401 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest UnifiedCollectionNotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -36224,6 +36361,13 @@ func ParseExecuteMultiModelQueryHTTPResp(rsp *http.Response) (*ExecuteMultiModel
 			return nil, err
 		}
 		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest UnifiedCollectionNotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
 		var dest UnifiedUnsupportedMediaType

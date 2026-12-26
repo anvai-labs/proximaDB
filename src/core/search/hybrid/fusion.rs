@@ -285,68 +285,50 @@ impl HybridFusionEngine {
 
     /// Reciprocal Rank Fusion (RRF)
     ///
-    /// RRF is robust to differences in score scales and provides
-    /// good results across different retrieval systems.
+    /// Delegates to the canonical [`proximadb_cross_modal_fusion::cross_modal_fusion::fuse_ranked_rrf`]
+    /// primitive (`1.0 / (k + rank + 1.0)` with deterministic tie-breaking).
     fn reciprocal_rank_fusion(
         &self,
         bm25_results: Vec<BM25Result>,
         vector_results: Vec<VectorResult>,
         k: usize,
     ) -> Result<Vec<FusedSearchResult>, FusionError> {
-        let mut fused_map: HashMap<String, FusedSearchResult> = HashMap::new();
+        use proximadb_cross_modal_fusion::cross_modal_fusion::{RankedSource, fuse_ranked_rrf};
 
-        // Process BM25 results
-        for (rank, bm25) in bm25_results.iter().enumerate() {
-            let rrf_score = 1.0 / (k as f64 + rank as f64 + 1.0);
-            fused_map.insert(
-                bm25.doc_id.clone(),
+        let sources = [
+            RankedSource {
+                weight: 1.0,
+                ranked_ids: bm25_results.iter().map(|r| r.doc_id.as_str()).collect(),
+            },
+            RankedSource {
+                weight: 1.0,
+                ranked_ids: vector_results.iter().map(|r| r.doc_id.as_str()).collect(),
+            },
+        ];
+
+        let fused_entries = fuse_ranked_rrf(&sources, k as f64);
+        let fused_results = fused_entries
+            .into_iter()
+            .map(|entry| {
+                let bm25_rank = entry.source_ranks[0];
+                let vector_rank = entry.source_ranks[1];
+                let bm25 = bm25_rank.and_then(|r| bm25_results.get(r - 1));
+                let vector = vector_rank.and_then(|r| vector_results.get(r - 1));
                 FusedSearchResult {
-                    doc_id: bm25.doc_id.clone(),
-                    bm25_score: bm25.score,
-                    vector_score: 0.0,
-                    fused_score: rrf_score,
-                    bm25_rank: rank + 1,
-                    vector_rank: usize::MAX,
-                    highlights: bm25.highlights.clone(),
-                    metadata: bm25.metadata.clone(),
-                },
-            );
-        }
-
-        // Process vector results and merge
-        for (rank, vector) in vector_results.iter().enumerate() {
-            let rrf_score = 1.0 / (k as f64 + rank as f64 + 1.0);
-
-            if let Some(existing) = fused_map.get_mut(&vector.doc_id) {
-                // Document appears in both results - sum RRF scores
-                existing.fused_score += rrf_score;
-                existing.vector_score = vector.score;
-                existing.vector_rank = rank + 1;
-            } else {
-                // Document only in vector results
-                fused_map.insert(
-                    vector.doc_id.clone(),
-                    FusedSearchResult {
-                        doc_id: vector.doc_id.clone(),
-                        bm25_score: 0.0,
-                        vector_score: vector.score,
-                        fused_score: rrf_score,
-                        bm25_rank: usize::MAX,
-                        vector_rank: rank + 1,
-                        highlights: None,
-                        metadata: vector.metadata.clone(),
-                    },
-                );
-            }
-        }
-
-        // Sort by fused score (descending)
-        let mut fused_results: Vec<_> = fused_map.into_values().collect();
-        fused_results.sort_by(|a, b| {
-            b.fused_score
-                .partial_cmp(&a.fused_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+                    doc_id: entry.id,
+                    bm25_score: bm25.map_or(0.0, |b| b.score),
+                    vector_score: vector.map_or(0.0, |v| v.score),
+                    fused_score: entry.score,
+                    bm25_rank: bm25_rank.unwrap_or(usize::MAX),
+                    vector_rank: vector_rank.unwrap_or(usize::MAX),
+                    highlights: bm25.and_then(|b| b.highlights.clone()),
+                    metadata: bm25
+                        .map(|b| b.metadata.clone())
+                        .or_else(|| vector.map(|v| v.metadata.clone()))
+                        .unwrap_or_default(),
+                }
+            })
+            .collect();
 
         Ok(fused_results)
     }
@@ -1053,6 +1035,83 @@ mod tests {
 
         // Should have 2 documents
         assert_eq!(fused.len(), 2);
+    }
+
+    #[test]
+    fn test_rrf_canonical_parity_and_deterministic_tie_breaking() {
+        let engine = HybridFusionEngine::new(FusionStrategy::ReciprocalRank { k: 60 });
+
+        let mut bm25_meta = HashMap::new();
+        bm25_meta.insert("src".to_string(), serde_json::json!("bm25"));
+        let mut vec_meta = HashMap::new();
+        vec_meta.insert("src".to_string(), serde_json::json!("vec"));
+
+        let highlight = crate::core::search::hybrid::TextHighlight {
+            field: "body".to_string(),
+            text: "hit".to_string(),
+            start_offset: 0,
+            end_offset: 3,
+        };
+        let bm25_results = vec![
+            BM25Result {
+                doc_id: "doc_z".to_string(),
+                score: 5.0,
+                highlights: Some(vec![highlight.clone()]),
+                metadata: bm25_meta.clone(),
+            },
+            BM25Result {
+                doc_id: "doc_shared".to_string(),
+                score: 4.0,
+                highlights: None,
+                metadata: bm25_meta,
+            },
+        ];
+        let vector_results = vec![
+            VectorResult {
+                doc_id: "doc_a".to_string(),
+                score: 0.99,
+                distance: 0.01,
+                metadata: vec_meta.clone(),
+            },
+            VectorResult {
+                doc_id: "doc_shared".to_string(),
+                score: 0.85,
+                distance: 0.15,
+                metadata: vec_meta,
+            },
+        ];
+
+        let fused = engine
+            .fuse(bm25_results, vector_results)
+            .expect("RRF fusion should succeed");
+
+        assert_eq!(fused.len(), 3);
+        // doc_shared is in both lists at rank 2 -> 1/62 + 1/62.
+        assert_eq!(fused[0].doc_id, "doc_shared");
+        assert!((fused[0].fused_score - (2.0 / 62.0)).abs() < 1e-12);
+        assert_eq!(fused[0].bm25_rank, 2);
+        assert_eq!(fused[0].vector_rank, 2);
+        assert_eq!(
+            fused[0].metadata.get("src"),
+            Some(&serde_json::json!("bm25"))
+        );
+
+        // doc_a and doc_z tie at 1/61 -> deterministic ascending doc_id order ("doc_a" < "doc_z").
+        assert_eq!(fused[1].doc_id, "doc_a");
+        assert_eq!(fused[2].doc_id, "doc_z");
+        assert!((fused[1].fused_score - (1.0 / 61.0)).abs() < 1e-12);
+        assert!((fused[2].fused_score - (1.0 / 61.0)).abs() < 1e-12);
+        assert_eq!(fused[1].bm25_rank, usize::MAX);
+        assert_eq!(fused[1].vector_rank, 1);
+        assert_eq!(fused[2].bm25_rank, 1);
+        assert_eq!(fused[2].vector_rank, usize::MAX);
+        assert_eq!(
+            fused[2]
+                .highlights
+                .as_ref()
+                .map(|h| h.iter().map(|t| t.text.as_str()).collect::<Vec<_>>()),
+            Some(vec!["hit"])
+        );
     }
 
     // ==================== BORDA COUNT TESTS ====================

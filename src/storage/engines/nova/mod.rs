@@ -96,18 +96,12 @@
 //! - **Schema Management**: Uses the shared Arrow schema builders (storage-common) for consistent schemas
 //! - **Optimization**: Leverages `ColumnarOptimizer` for query planning
 //!
-//! ### 2. Universal Adapter Integration (`universal::`)
-//! - **Progressive Search**: Uses universal's multi-stage refinement pipeline
-//! - **Distance Computation**: All distance calculations through UniversalDistanceAdapter
-//! - **Format Conversion**: Automatic conversion between columnar formats
-//! - **Hardware Acceleration**: SIMD optimization via universal adapter
-//!
-//! ### 3. Compute Module Integration (`compute::`)
+//! ### 2. Compute Module Integration (`compute::`)
 //! - **Quantization**: Uses unified `StorageQuantizationEngine` instead of local impl
 //! - **Distance Metrics**: Full suite of 13 metrics from `UnifiedDistanceCompute`
 //! - **Memory Pools**: Shared `VectorMemoryPool` for buffer reuse
 //!
-//! ### 4. Core Module Integration (`core::`)
+//! ### 3. Core Module Integration (`core::`)
 //! - **Compression**: Uses unified compression with Mixed strategy for columns
 //! - **Hardware Detection**: Automatic SIMD capability detection
 //! - **Serialization**: Arrow-based serialization with VectorRecord compatibility
@@ -561,11 +555,7 @@ mod tests {
 
     mod progressive_search_tests {
         use super::*;
-        use crate::storage::engines::nova::progressive_search::Int8Vector;
-        // SWIFT types exist only under `experimental-engines` (module gated);
-        // tests exercising BinarySketch are compiled in that configuration.
-        #[cfg(feature = "experimental-engines")]
-        use crate::storage::engines::swift::progressive_search::BinarySketch;
+        use crate::storage::engines::nova::progressive_search::{BinarySketch, Int8Vector};
 
         #[test]
         fn test_progressive_search_config() {
@@ -625,17 +615,16 @@ mod tests {
             assert_eq!(heap.pop().unwrap().similarity, 10.0);
         }
 
-        #[cfg(feature = "experimental-engines")]
         #[test]
         fn test_binary_sketch_operations() {
             let vector = vec![0.5, -0.3, 0.8, -0.1, 0.0];
-            let sketch = BinarySketch::from_vector(&vector);
+            let sketch = BinarySketch::from_vector(&vector, 0.0);
 
-            assert_eq!(sketch.dimension, 5);
+            assert_eq!(sketch.bits.len(), 1);
 
             // Test hamming distance
-            let other_vector = vec![0.7, -0.1, 0.9, -0.2, 0.1];
-            let other_sketch = BinarySketch::from_vector(&other_vector);
+            let other_vector = vec![0.7, -0.1, 0.9, -0.2, 0.0];
+            let other_sketch = BinarySketch::from_vector(&other_vector, 0.0);
 
             let distance = sketch.hamming_distance(&other_sketch);
             assert_eq!(distance, 0);
@@ -917,10 +906,7 @@ mod tests {
 
     mod benchmark_tests {
         use super::*;
-        // SWIFT types exist only under `experimental-engines` (module gated);
-        // tests exercising BinarySketch are compiled in that configuration.
-        #[cfg(feature = "experimental-engines")]
-        use crate::storage::engines::swift::progressive_search::BinarySketch;
+        use crate::storage::engines::nova::progressive_search::BinarySketch;
         use std::time::Instant;
 
         #[test]
@@ -948,7 +934,6 @@ mod tests {
             assert!(intersection_time.as_millis() < 100);
         }
 
-        #[cfg(feature = "experimental-engines")]
         #[test]
         fn test_binary_sketch_performance() {
             let vectors = create_large_test_dataset(1000, 768);
@@ -956,7 +941,7 @@ mod tests {
             let start = Instant::now();
             let sketches: Vec<BinarySketch> = vectors
                 .iter()
-                .map(|v| BinarySketch::from_vector(v))
+                .map(|v| BinarySketch::from_vector(v, 0.0))
                 .collect();
             let creation_time = start.elapsed();
 
@@ -964,7 +949,7 @@ mod tests {
             assert!(creation_time.as_millis() < 500);
 
             // Test distance computation performance
-            let query_sketch = BinarySketch::from_vector(&vectors[0]);
+            let query_sketch = BinarySketch::from_vector(&vectors[0], 0.0);
             let start = Instant::now();
 
             let distances: Vec<u32> = sketches

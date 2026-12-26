@@ -54,7 +54,8 @@ const (
 	// value only — the server rejects new selections; use EngineNova for
 	// columnar analytics.
 	EngineViper StorageEngine = "viper"
-	// EngineSwift is the ultra-low latency engine for small collections.
+	// EngineSwift is a REMOVED engine (#2764, ADR-096 §3): retained as a wire
+	// value only — the server rejects new selections; use EngineSst.
 	EngineSwift StorageEngine = "swift"
 	// EngineNova is the progressive columnar engine.
 	EngineNova StorageEngine = "nova"
@@ -153,6 +154,7 @@ type SearchQuery struct {
 	// IncludeVectors indicates whether to include vectors in results.
 	IncludeVectors bool `json:"include_vectors,omitempty"`
 	// IncludeMetadata indicates whether to include metadata in results.
+	// Over REST results always carry their fields and this sends nothing.
 	IncludeMetadata bool `json:"include_metadata,omitempty"`
 }
 

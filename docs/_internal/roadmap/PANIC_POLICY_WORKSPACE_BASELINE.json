@@ -1,10 +1,11 @@
 {
-  "generated_at_utc": "2026-12-09T02:30:44Z",
+  "generated_at_utc": "2026-12-23T15:53:47Z",
+  "mode": "report",
   "modules": {
     "proximadb-abac": {
-      "expect": 1,
+      "expect": 0,
       "path": "crates/control/proximadb-abac",
-      "total": 1,
+      "total": 0,
       "unwrap": 0
     },
     "proximadb-admin-ui": {
@@ -14,9 +15,9 @@
       "unwrap": 0
     },
     "proximadb-ann-bench": {
-      "expect": 7,
+      "expect": 0,
       "path": "apps/proximadb-ann-bench",
-      "total": 7,
+      "total": 0,
       "unwrap": 0
     },
     "proximadb-api": {
@@ -40,12 +41,6 @@
     "proximadb-automl": {
       "expect": 0,
       "path": "crates/horizontal/proximadb-automl",
-      "total": 0,
-      "unwrap": 0
-    },
-    "proximadb-axis-tunnel": {
-      "expect": 0,
-      "path": "crates/horizontal/proximadb-axis-tunnel",
       "total": 0,
       "unwrap": 0
     },
@@ -82,8 +77,8 @@
     "proximadb-catalog": {
       "expect": 0,
       "path": "crates/control/proximadb-catalog",
-      "total": 8,
-      "unwrap": 8
+      "total": 0,
+      "unwrap": 0
     },
     "proximadb-catalog-introspection": {
       "expect": 0,
@@ -128,9 +123,9 @@
       "unwrap": 0
     },
     "proximadb-codec": {
-      "expect": 1,
+      "expect": 0,
       "path": "crates/horizontal/proximadb-codec",
-      "total": 1,
+      "total": 0,
       "unwrap": 0
     },
     "proximadb-compression": {
@@ -188,20 +183,14 @@
       "unwrap": 0
     },
     "proximadb-document": {
-      "expect": 2,
+      "expect": 0,
       "path": "crates/modalities/proximadb-document",
-      "total": 2,
+      "total": 0,
       "unwrap": 0
     },
     "proximadb-document-compression": {
       "expect": 0,
       "path": "crates/horizontal/proximadb-document-compression",
-      "total": 0,
-      "unwrap": 0
-    },
-    "proximadb-document-geo-index": {
-      "expect": 0,
-      "path": "crates/horizontal/proximadb-document-geo-index",
       "total": 0,
       "unwrap": 0
     },
@@ -224,16 +213,16 @@
       "unwrap": 0
     },
     "proximadb-embedding": {
-      "expect": 7,
+      "expect": 6,
       "path": "crates/modalities/proximadb-embedding",
-      "total": 7,
+      "total": 6,
       "unwrap": 0
     },
     "proximadb-engine-core": {
       "expect": 0,
       "path": "crates/storage/proximadb-engine-core",
-      "total": 2,
-      "unwrap": 2
+      "total": 0,
+      "unwrap": 0
     },
     "proximadb-execution-contracts": {
       "expect": 0,
@@ -259,34 +248,16 @@
       "total": 0,
       "unwrap": 0
     },
-    "proximadb-geo-queries": {
+    "proximadb-geo": {
       "expect": 0,
-      "path": "crates/horizontal/proximadb-geo-queries",
-      "total": 0,
-      "unwrap": 0
-    },
-    "proximadb-geo-spatial-index": {
-      "expect": 0,
-      "path": "crates/horizontal/proximadb-geo-spatial-index",
-      "total": 0,
-      "unwrap": 0
-    },
-    "proximadb-geo-types": {
-      "expect": 0,
-      "path": "crates/horizontal/proximadb-geo-types",
-      "total": 0,
-      "unwrap": 0
-    },
-    "proximadb-geohash": {
-      "expect": 0,
-      "path": "crates/horizontal/proximadb-geohash",
+      "path": "crates/horizontal/proximadb-geo",
       "total": 0,
       "unwrap": 0
     },
     "proximadb-graph": {
-      "expect": 3,
+      "expect": 0,
       "path": "crates/modalities/proximadb-graph",
-      "total": 3,
+      "total": 0,
       "unwrap": 0
     },
     "proximadb-graph-engine-traits": {
@@ -302,14 +273,8 @@
       "unwrap": 0
     },
     "proximadb-graph-query": {
-      "expect": 1,
-      "path": "crates/query/proximadb-graph-query",
-      "total": 1,
-      "unwrap": 0
-    },
-    "proximadb-graph-subset": {
       "expect": 0,
-      "path": "crates/query/proximadb-graph-subset",
+      "path": "crates/query/proximadb-graph-query",
       "total": 0,
       "unwrap": 0
     },
@@ -326,14 +291,8 @@
       "unwrap": 0
     },
     "proximadb-iceberg-engine": {
-      "expect": 4,
-      "path": "crates/storage/proximadb-iceberg-engine",
-      "total": 4,
-      "unwrap": 0
-    },
-    "proximadb-implicit-id-generator": {
       "expect": 0,
-      "path": "crates/horizontal/proximadb-implicit-id-generator",
+      "path": "crates/storage/proximadb-iceberg-engine",
       "total": 0,
       "unwrap": 0
     },
@@ -352,12 +311,6 @@
     "proximadb-index-types": {
       "expect": 0,
       "path": "crates/foundation/proximadb-index-types",
-      "total": 0,
-      "unwrap": 0
-    },
-    "proximadb-interner": {
-      "expect": 0,
-      "path": "crates/foundation/proximadb-interner",
       "total": 0,
       "unwrap": 0
     },
@@ -382,12 +335,6 @@
     "proximadb-ledger": {
       "expect": 0,
       "path": "crates/modalities/proximadb-ledger",
-      "total": 0,
-      "unwrap": 0
-    },
-    "proximadb-llm-config": {
-      "expect": 0,
-      "path": "crates/horizontal/proximadb-llm-config",
       "total": 0,
       "unwrap": 0
     },
@@ -448,8 +395,8 @@
     "proximadb-mvcc-resolution": {
       "expect": 0,
       "path": "crates/horizontal/proximadb-mvcc-resolution",
-      "total": 1,
-      "unwrap": 1
+      "total": 0,
+      "unwrap": 0
     },
     "proximadb-network-middleware": {
       "expect": 0,
@@ -482,9 +429,9 @@
       "unwrap": 0
     },
     "proximadb-onnx-runtime": {
-      "expect": 1,
+      "expect": 0,
       "path": "crates/horizontal/proximadb-onnx-runtime",
-      "total": 1,
+      "total": 0,
       "unwrap": 0
     },
     "proximadb-orion-engine": {
@@ -499,16 +446,10 @@
       "total": 0,
       "unwrap": 0
     },
-    "proximadb-pipeline-operator": {
-      "expect": 0,
-      "path": "crates/foundation/proximadb-pipeline-operator",
-      "total": 0,
-      "unwrap": 0
-    },
     "proximadb-proto": {
-      "expect": 10,
+      "expect": 7,
       "path": "crates/foundation/proximadb-proto",
-      "total": 10,
+      "total": 7,
       "unwrap": 0
     },
     "proximadb-pushdown": {
@@ -538,8 +479,8 @@
     "proximadb-query": {
       "expect": 0,
       "path": "crates/query/proximadb-query",
-      "total": 5,
-      "unwrap": 5
+      "total": 0,
+      "unwrap": 0
     },
     "proximadb-query-cache": {
       "expect": 0,
@@ -548,14 +489,8 @@
       "unwrap": 0
     },
     "proximadb-query-capability": {
-      "expect": 4,
-      "path": "crates/query/proximadb-query-capability",
-      "total": 4,
-      "unwrap": 0
-    },
-    "proximadb-query-clauses": {
       "expect": 0,
-      "path": "crates/query/proximadb-query-clauses",
+      "path": "crates/query/proximadb-query-capability",
       "total": 0,
       "unwrap": 0
     },
@@ -572,9 +507,9 @@
       "unwrap": 0
     },
     "proximadb-queue": {
-      "expect": 5,
+      "expect": 4,
       "path": "crates/horizontal/proximadb-queue",
-      "total": 5,
+      "total": 4,
       "unwrap": 0
     },
     "proximadb-rank-core": {
@@ -584,10 +519,10 @@
       "unwrap": 0
     },
     "proximadb-rank-expr": {
-      "expect": 10,
+      "expect": 9,
       "path": "crates/modalities/proximadb-rank-expr",
-      "total": 13,
-      "unwrap": 3
+      "total": 9,
+      "unwrap": 0
     },
     "proximadb-rank-features": {
       "expect": 0,
@@ -598,8 +533,8 @@
     "proximadb-rank-onnx": {
       "expect": 0,
       "path": "crates/modalities/proximadb-rank-onnx",
-      "total": 1,
-      "unwrap": 1
+      "total": 0,
+      "unwrap": 0
     },
     "proximadb-rank-profile": {
       "expect": 0,
@@ -632,16 +567,16 @@
       "unwrap": 0
     },
     "proximadb-records": {
-      "expect": 2,
+      "expect": 0,
       "path": "crates/foundation/proximadb-records",
-      "total": 2,
+      "total": 0,
       "unwrap": 0
     },
     "proximadb-relational-algebra": {
       "expect": 0,
       "path": "crates/query/proximadb-relational-algebra",
-      "total": 1,
-      "unwrap": 1
+      "total": 0,
+      "unwrap": 0
     },
     "proximadb-relational-engine": {
       "expect": 0,
@@ -724,8 +659,8 @@
     "proximadb-serialization": {
       "expect": 1,
       "path": "crates/horizontal/proximadb-serialization",
-      "total": 2,
-      "unwrap": 1
+      "total": 1,
+      "unwrap": 0
     },
     "proximadb-server": {
       "expect": 0,
@@ -746,10 +681,10 @@
       "unwrap": 0
     },
     "proximadb-storage-common": {
-      "expect": 3,
+      "expect": 0,
       "path": "crates/storage/proximadb-storage-common",
-      "total": 9,
-      "unwrap": 6
+      "total": 0,
+      "unwrap": 0
     },
     "proximadb-storage-encryption": {
       "expect": 0,
@@ -760,12 +695,6 @@
     "proximadb-storage-filesystem-types": {
       "expect": 0,
       "path": "crates/storage/proximadb-storage-filesystem-types",
-      "total": 0,
-      "unwrap": 0
-    },
-    "proximadb-storage-kv": {
-      "expect": 0,
-      "path": "crates/storage/proximadb-storage-kv",
       "total": 0,
       "unwrap": 0
     },
@@ -866,10 +795,10 @@
       "unwrap": 0
     },
     "proximadb-vector": {
-      "expect": 16,
+      "expect": 1,
       "path": "crates/modalities/proximadb-vector",
-      "total": 24,
-      "unwrap": 8
+      "total": 1,
+      "unwrap": 0
     },
     "proximadb-vector-query": {
       "expect": 0,
@@ -880,8 +809,8 @@
     "proximadb-wal-segment-header": {
       "expect": 0,
       "path": "crates/storage/proximadb-wal-segment-header",
-      "total": 5,
-      "unwrap": 5
+      "total": 0,
+      "unwrap": 0
     },
     "proximadb-write-intent": {
       "expect": 0,
@@ -890,10 +819,15 @@
       "unwrap": 0
     }
   },
+  "repo": "fix-workspace-panic-burndown",
+  "scan_scope": "crates/*/*/ and apps/*/ (per-crate module groups) excluding tests/legacy/test-benchmark-example files and #[cfg(test)] blocks; ignores parser-internal self.expect(...) calls",
   "scope": "workspace",
+  "source_root": "workspace",
+  "status": "pass",
   "totals": {
-    "expect": 95,
-    "total": 138,
-    "unwrap": 43
-  }
+    "expect": 45,
+    "total": 47,
+    "unwrap": 2
+  },
+  "violations": []
 }

@@ -12,8 +12,9 @@ use anyhow::{Context, Result};
 
 use proximadb_catalog::{
     CatalogColumn, CatalogIndex, CatalogIndexType, CatalogPhysicalFormat, CatalogProjection,
-    CatalogProjectionKind, CatalogStorageLayout, CatalogStorageLayoutKind, CatalogTableSchema,
-    ProjectionFreshness, PropsAutoPromotionPolicy, TableIdentifier,
+    CatalogProjectionKind, CatalogStorageLayout, CatalogStorageLayoutKind,
+    CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile, ProjectionFreshness,
+    PropsAutoPromotionPolicy, TableIdentifier,
 };
 use proximadb_data_model::ProximaType;
 
@@ -25,6 +26,57 @@ use crate::proto::proximadb_v1::{
 const TYPED_ACCOUNT_ID_LAYOUT_PROPERTY: &str = "typed_account_id";
 const TYPED_NAMESPACE_ID_LAYOUT_PROPERTY: &str = "typed_namespace_id";
 const TYPED_COLLECTION_ID_LAYOUT_PROPERTY: &str = "typed_collection_id";
+
+/// Attach only a collection's physical address to an existing SQL layout.
+/// DDL owns the layout kind, format, capabilities, indexes and projections.
+/// Logical table ids and the collection's physical ids need not coincide.
+pub(crate) fn install_backing_storage(
+    table: &mut CatalogTableSchema,
+    backing: &CatalogTableSchema,
+) -> Result<()> {
+    let physical = backing
+        .storage_layouts
+        .first()
+        .context("missing backing layout")?;
+    let location = physical.location.as_ref().or(backing.location.as_ref());
+    if let Some(primary) = table.storage_layouts.first_mut() {
+        // A federated scan keeps its original origin and layout contract.
+        if !primary.authority.is_proxima_authoritative() {
+            return Ok(());
+        }
+        for key in [
+            "collection_id",
+            "storage_engine",
+            TYPED_ACCOUNT_ID_LAYOUT_PROPERTY,
+            TYPED_NAMESPACE_ID_LAYOUT_PROPERTY,
+            TYPED_COLLECTION_ID_LAYOUT_PROPERTY,
+        ] {
+            let value = physical.properties.get(key);
+            anyhow::ensure!(
+                primary
+                    .properties
+                    .get(key)
+                    .is_none_or(|old| Some(old) == value),
+                "conflicting backing layout property {key}"
+            );
+            if let Some(value) = value {
+                primary.properties.insert(key.into(), value.clone());
+            }
+        }
+        anyhow::ensure!(
+            primary.location.is_none() || primary.location.as_ref() == location,
+            "conflicting backing layout location"
+        );
+        primary.location = location.cloned();
+    } else {
+        let mut layout = physical.clone();
+        layout.location = location.cloned();
+        table.storage_layouts.push(layout);
+    }
+    // schema.location is the SQL warehouse prefix used by bulk append.
+    // It must never inherit a shared collection storage root.
+    Ok(())
+}
 
 /// Catalog-asset property key holding the canonical ProximaType columns
 /// (ADR-047 / TD-TBL-1). The narrow v1 `CollectionConfig` cannot represent the
@@ -262,6 +314,7 @@ pub(crate) fn merge_canonical_band(
             .properties
             .insert(DECLARED_ORDINAL_PROPERTY.to_string(), ordinal.to_string());
     }
+    schema.refresh_fingerprint();
     Ok(())
 }
 
@@ -686,7 +739,11 @@ pub(crate) fn catalog_schema_from_collection(
         ))
         .with_column(CatalogColumn::new(8, "props", ProximaType::Json))
         .with_column(embedding_column)
-        .with_primary_key(vec!["oid".to_string()]);
+        .with_primary_key(vec!["oid".to_string()])
+        // Its rows are in the vector engine: this is what sends a SQL statement
+        // to that store and not to the relational one (TD-SQLCOLL-1).
+        .with_workload_profile(CatalogWorkloadProfile::Vector)
+        .with_storage_specialization(CatalogStorageSpecialization::VectorAnn);
 
     for (idx, column) in config.filterable_columns.iter().enumerate() {
         if column.name.is_empty() {
@@ -926,6 +983,7 @@ pub(crate) fn catalog_schema_from_collection(
         "collection.config_json".to_string(),
         serde_json::to_string(config).context("serializing collection config for catalog asset")?,
     );
+    schema.refresh_fingerprint();
 
     Ok(schema)
 }
@@ -1448,5 +1506,61 @@ mod tests {
                 .to_string()
                 .contains("incomplete typed account/namespace/collection identity")
         );
+    }
+
+    #[test]
+    fn catalog_schema_from_collection_stamps_and_refreshes_deterministic_fingerprint() {
+        let mk_collection = |dim: u32, extra_col: Option<&str>| {
+            let mut filterable_columns = Vec::new();
+            if let Some(col_name) = extra_col {
+                filterable_columns.push(FilterableColumnSpec {
+                    name: col_name.to_string(),
+                    data_type: FilterableDataType::FilterableString as i32,
+                    indexed: true,
+                    supports_range: false,
+                    estimated_cardinality: None,
+                });
+            }
+            Collection {
+                id: "101".to_string(),
+                config: Some(CollectionConfig {
+                    name: "fp_docs".to_string(),
+                    dimension: dim,
+                    storage_engine: Some(StorageEngine::Sst as i32),
+                    filterable_columns,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+
+        let s1 = catalog_schema_from_collection(&mk_collection(384, None)).expect("s1");
+        let s2 = catalog_schema_from_collection(&mk_collection(384, None)).expect("s2");
+        let s_dim = catalog_schema_from_collection(&mk_collection(768, None)).expect("s_dim");
+        let mut s_col =
+            catalog_schema_from_collection(&mk_collection(384, Some("category"))).expect("s_col");
+
+        assert_ne!(s1.fingerprint, 0);
+        assert_eq!(s1.fingerprint, s2.fingerprint);
+        assert_ne!(s1.fingerprint, s_dim.fingerprint);
+        assert_ne!(s1.fingerprint, s_col.fingerprint);
+
+        // Merging canonical columns refreshes the fingerprint deterministically.
+        let before_merge = s_col.fingerprint;
+        let canonical = collection_schema_columns_to_catalog_columns(&[
+            proximadb_runtime::CollectionSchemaColumn {
+                name: "score".to_string(),
+                data_type: ProximaType::Float64,
+                nullable: false,
+                indexed: false,
+                filterable: true,
+                text_storage: None,
+                max_length: None,
+            },
+        ]);
+        merge_canonical_band(&mut s_col, canonical).expect("merge canonical band");
+        assert_ne!(s_col.fingerprint, 0);
+        assert_ne!(s_col.fingerprint, before_merge);
+        assert_eq!(s_col.fingerprint, s_col.compute_fingerprint());
     }
 }

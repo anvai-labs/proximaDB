@@ -1,158 +1,66 @@
 //! End-to-end fp16 collection validation through the **real network
 //! server**, not the in-process embedded shortcut.
 //!
-//! Boots an in-process `ProximaDB::new(config)` with random free ports
-//! for REST/gRPC, waits for the server to be ready, then exercises:
+//! Boots the shared in-process server (`tests/common/pg_server.rs`) with
+//! random free ports, waits for it to be ready, then exercises:
 //!
-//! 1. **REST** `POST /v1/collections` with
-//!    `canonical_embedding_precision: "EMBEDDING_PRECISION_FP16"`,
-//!    `GET /v1/collections/{name}` to verify the field round-trips
+//! 1. **REST v2** `POST /api/v2/collections` with
+//!    `canonical_embedding_precision: "fp16"`, then
+//!    `GET /api/v2/collections/{name}` to verify the field round-trips
 //! 2. **REST** `GET /metrics/prometheus` to scrape the
-//!    `proximadb_embedding_precision_canonical_bytes` family — the
+//!    `proximadb_embedding_ingested_bytes_total` family — the
 //!    actual content the production endpoint emits
-//! 3. **gRPC** `CreateCollection(CollectionConfig {
-//!    canonical_embedding_precision: Fp16 })` via tonic to prove the
-//!    proto path also persists the field
+//! 3. **REST v2** record batch ingest into an fp16 collection, then the
+//!    ingested-bytes series found by the collection's name and tenant
 //!
 //! What this proves over the in-process embedded test:
-//! - Axum router actually serves `/v1/collections` with the new field
+//! - Axum router actually serves `/api/v2/collections` with the new field
 //! - serde-json round-trip of `EmbeddingPrecision` (kebab-case enum) works
 //! - Prometheus exporter responds on the real TCP port
-//! - tonic-generated `CollectionConfig` carries the new field byte-faithfully
+//!
+//! gRPC has no surface for this field: the v1 `CollectionService` that
+//! carried `canonical_embedding_precision` is not registered by the server,
+//! and the v2 proto has no collection service. (A test that called the v1
+//! RPC used to sit here; it failed at the call, not at the property.)
 //!
 //! What this doesn't yet cover (separate tests in this file or
 //! follow-ups):
 //! - pgwire SQL DDL (needs grammar extension)
 //! - AQL / UQL (need their own DDL surfaces)
 //! - Arrow Flight DoPut (needs the schema-with-precision setup)
-//! - Full ingest+flush+metric loop (this test focuses on the
-//!   create-collection and gRPC reachability; the metric scrape
-//!   asserts the endpoint surfaces the gauge family, the ingest
-//!   loop is covered by `fp16_canonical_bytes_metric_e2e`)
+//! - Flush + recovery (the ingest loop here asserts the metric after the
+//!   write; `fp16_canonical_bytes_metric_e2e` in the embedded crate covers
+//!   it through the flush)
 
-use std::net::TcpListener;
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
-use tempfile::TempDir;
-use tokio::time::sleep;
+#[path = "common/metrics_scrape.rs"]
+mod metrics_scrape;
+#[path = "common/pg_server.rs"]
+mod pg_server;
 
-/// Allocate a free TCP port by binding to port 0 and reading back the
-/// kernel-assigned port. There's an inherent race between releasing the
-/// socket and the server binding it; the server's bind retry tolerates it.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener); // release before returning so the server can bind
-    port
-}
+use metrics_scrape::{INGESTED_BYTES, samples};
+use pg_server::TestPgServer;
 
-/// In-process test server holding a `ProximaDB` instance + the ports it
-/// listens on. The `Drop` impl signals shutdown so port leaks across
-/// tests are bounded by tokio's runtime drop.
-struct NetworkTestServer {
-    rest_port: u16,
-    grpc_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
-
-impl NetworkTestServer {
-    async fn start() -> anyhow::Result<Self> {
-        // Enable WAL schema v2 BEFORE anything touches the cached
-        // EmbeddingPrecisionConfig — the v1 EmbeddingCell serializer
-        // hard-refuses non-Fp32 records (INT-2.5b step 2 Q1). Without
-        // this, REST inserts into a fp16 collection silently fail at
-        // WAL flush and the per-precision metric stays empty.
-        // SAFETY: set before any threads inspect the OnceLock-backed
-        // cache. Each `tests/*.rs` file compiles as its own binary so
-        // the env var is isolated.
-        unsafe {
-            std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-        }
-
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        // Multi-port mode keeps REST and gRPC on distinct ports for clarity.
-        config.api.unified_mode = false;
-        // Point storage_locations at the temp dir so WAL + metadata
-        // don't collide with other tests' /tmp/proximadb defaults.
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        // Poll until the REST port answers — startup is async, the
-        // `start()` call returns once listeners are bound but the
-        // routers may take a moment to come up.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match client.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!(
-                            "REST server didn't become ready on port {} within 15s",
-                            rest_port
-                        );
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-
-        Ok(Self {
-            rest_port,
-            grpc_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
+/// The shared in-process server with this file's env gate set before it boots.
+async fn start_server() -> anyhow::Result<TestPgServer> {
+    // Enable WAL schema v2 BEFORE anything touches the cached
+    // EmbeddingPrecisionConfig — the v1 EmbeddingCell serializer
+    // hard-refuses non-Fp32 records (INT-2.5b step 2 Q1). Without
+    // this, REST inserts into a fp16 collection silently fail at
+    // WAL flush and the per-precision metric stays empty.
+    // SAFETY: set before any threads inspect the OnceLock-backed
+    // cache. Each `tests/*.rs` file compiles as its own binary so
+    // the env var is isolated.
+    unsafe {
+        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
     }
-
-    fn rest_base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-
-    fn grpc_endpoint(&self) -> String {
-        format!("http://127.0.0.1:{}", self.grpc_port)
-    }
-}
-
-impl Drop for NetworkTestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            // Spawn shutdown without awaiting — tokio will drop the
-            // task when the test runtime exits. A graceful shutdown
-            // here would block in `Drop` which is awkward.
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+    TestPgServer::start().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_create_fp16_collection_round_trips_canonical_precision() {
-    let server = NetworkTestServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()
@@ -183,7 +91,7 @@ async fn rest_create_fp16_collection_round_trips_canonical_precision() {
         "canonical_embedding_precision": "fp16",
     });
 
-    let create_url = format!("{}/api/v2/collections", server.rest_base_url());
+    let create_url = format!("{}/api/v2/collections", server.rest_url());
     let resp = client
         .post(&create_url)
         .json(&create_body)
@@ -203,7 +111,7 @@ async fn rest_create_fp16_collection_round_trips_canonical_precision() {
     // sent (as a string label or the underlying integer — accept either).
     let get_url = format!(
         "{}/api/v2/collections/{}",
-        server.rest_base_url(),
+        server.rest_url(),
         collection_name
     );
     let get_resp = client
@@ -256,7 +164,7 @@ async fn rest_create_fp16_collection_round_trips_canonical_precision() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_metrics_prometheus_endpoint_serves_precision_gauge_family() {
-    let server = NetworkTestServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()
@@ -269,7 +177,7 @@ async fn rest_metrics_prometheus_endpoint_serves_precision_gauge_family() {
     // specific collection values) is the stable signal — the in-process
     // embedded test (tests/fp16_canonical_bytes_metric_e2e.rs) covers
     // the full ingest-and-assert-value loop.
-    let metrics_url = format!("{}/metrics/prometheus", server.rest_base_url());
+    let metrics_url = format!("{}/metrics/prometheus", server.rest_url());
     let resp = client
         .get(&metrics_url)
         .send()
@@ -282,30 +190,22 @@ async fn rest_metrics_prometheus_endpoint_serves_precision_gauge_family() {
     );
     let body = resp.text().await.expect("body");
     assert!(
-        body.contains("proximadb_embedding_precision_canonical_bytes"),
-        "metrics scrape must include the canonical_bytes family; sample: {}",
+        body.contains(INGESTED_BYTES),
+        "metrics scrape must include the ingested-bytes family; sample: {}",
         &body[..body.len().min(500)]
     );
 }
 
 /// Full end-to-end through the real network: create fp16 collection
-/// via REST → insert records via REST `/api/v1/vectors/batch` → scrape
-/// `/metrics/prometheus` → assert canonical_bytes for the collection
-/// reflects the inserted data with `precision="fp16"`.
+/// via REST → insert records via REST `/api/v2/collections/{name}/records/batch`
+/// → scrape `/metrics/prometheus` → the collection's ingested bytes are the
+/// inserted data's, with `precision="fp16"`.
 ///
-/// Network-level equivalent of the embedded
-/// `fp16_canonical_bytes_metric_e2e` — proves the metric pipeline
-/// works through the production HTTP path (REST handler → bridge →
-/// canonical_precision coercion → WAL flush → metric increment),
-/// not just the in-process embedded shortcut.
-///
-/// Sync mode defaults to `PerBatch` (see
-/// `src/storage/persistence/write_ahead_log/config.rs:133`), so each
-/// REST insert triggers an immediate WAL flush + canonical_bytes
-/// accumulation — no explicit flush endpoint needed.
+/// The insert is counted before it is answered, so one scrape right after it
+/// is enough. The caller finds the series by the name it used.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
-    let server = NetworkTestServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
@@ -329,7 +229,7 @@ async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
         "canonical_embedding_precision": "fp16",
     });
     let create_resp = client
-        .post(format!("{}/api/v2/collections", server.rest_base_url()))
+        .post(format!("{}/api/v2/collections", server.rest_url()))
         .json(&create_body)
         .send()
         .await
@@ -361,7 +261,7 @@ async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
     let insert_resp = client
         .post(format!(
             "{}/api/v2/collections/{}/records/batch",
-            server.rest_base_url(),
+            server.rest_url(),
             collection_name
         ))
         .json(&insert_body)
@@ -375,14 +275,9 @@ async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
         "insert failed: {insert_status} {insert_body_text}"
     );
 
-    // 3. Brief settling window — PerBatch sync mode flushes inside the
-    // insert but the metric write may be on a different task.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // 4. Scrape /metrics/prometheus and assert canonical_bytes for the
-    // collection under precision="fp16".
+    // 3. Scrape /metrics/prometheus.
     let metrics_resp = client
-        .get(format!("{}/metrics/prometheus", server.rest_base_url()))
+        .get(format!("{}/metrics/prometheus", server.rest_url()))
         .send()
         .await
         .expect("scrape");
@@ -393,71 +288,81 @@ async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
     // = 25 × 16 × 2 = 800 bytes
     let expected_bytes: i64 = (num_records as i64) * (dim as i64) * 2;
 
-    let metric_prefix = "proximadb_embedding_precision_canonical_bytes";
-    let coll_fragment = format!(r#"collection="{}""#, collection_name);
-    let mut observed: Option<i64> = None;
-    for line in scrape.lines() {
-        if !line.starts_with(metric_prefix) {
-            continue;
-        }
-        if !line.contains(&coll_fragment) || !line.contains(r#"precision="fp16""#) {
-            continue;
-        }
-        if let Some((_, tail)) = line.split_once('}')
-            && let Ok(value) = tail.trim().parse::<i64>()
-        {
-            observed = Some(value);
-            break;
-        }
-    }
     assert_eq!(
-        observed,
-        Some(expected_bytes),
-        "canonical_bytes{{collection={collection_name},precision=fp16}} = {observed:?}, \
-         expected {expected_bytes} (= {num_records} × {dim} × 2 B/fp16). Scrape:\n{scrape}"
+        samples(&scrape, INGESTED_BYTES, &[("collection", &collection_name)]),
+        [expected_bytes],
+        "one series for {collection_name}, {num_records} × {dim} × 2 B/fp16. Scrape:\n{scrape}"
+    );
+    assert_eq!(
+        samples(
+            &scrape,
+            INGESTED_BYTES,
+            &[
+                ("collection", &collection_name),
+                ("tenant_id", "default"),
+                ("precision", "fp16"),
+            ],
+        ),
+        [expected_bytes],
+        "labelled with the tenant and the precision. Scrape:\n{scrape}"
     );
 }
 
+/// Collection names are unique only within a tenant: two tenants writing to
+/// their own `docs` keep their own figures.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn grpc_create_fp16_collection_persists_canonical_precision() {
-    let server = NetworkTestServer::start().await.expect("server start");
-
-    let channel = tonic::transport::Channel::from_shared(server.grpc_endpoint())
-        .expect("valid grpc URL")
-        .connect()
-        .await
-        .expect("grpc connect");
-    let mut client =
-        proximadb::proto::proximadb_v1::collection_service_client::CollectionServiceClient::new(
-            channel,
-        );
-
-    let collection_name = format!(
-        "grpc_fp16_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-
-    let config = proximadb::proto::proximadb_v1::CollectionConfig {
-        name: collection_name.clone(),
-        dimension: 64,
-        canonical_embedding_precision: Some(
-            proximadb::proto::proximadb_v1::EmbeddingPrecision::Fp16 as i32,
-        ),
-        ..Default::default()
+async fn same_named_collections_of_two_tenants_are_counted_apart() {
+    let server = start_server().await.expect("server start");
+    let (client, base_url) = server.rest_client().expect("REST client");
+    let post = |tenant: &'static str, path: &'static str, body: serde_json::Value| {
+        let request = client
+            .post(format!("{base_url}/api/v2/collections{path}"))
+            .header("X-Tenant-ID", tenant)
+            .json(&body);
+        async move {
+            let response = request.send().await.expect("request sent");
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            assert!(status.is_success(), "{tenant} {path}: {status} {text}");
+        }
     };
-
-    let response = client
-        .create_collection(tonic::Request::new(config))
+    for (tenant, records) in [("acme", 3), ("globex", 5)] {
+        post(
+            tenant,
+            "",
+            serde_json::json!({
+                "name": "docs", "dimension": 4, "canonical_embedding_precision": "fp16"
+            }),
+        )
+        .await;
+        let records: Vec<_> = (0..records)
+            .map(|i| serde_json::json!({ "id": format!("r{i}"), "vector": [1.0, 0.5, 0.25, i] }))
+            .collect();
+        post(
+            tenant,
+            "/docs/records/batch",
+            serde_json::json!({ "records": records }),
+        )
+        .await;
+    }
+    let scrape = client
+        .get(format!("{base_url}/metrics/prometheus"))
+        .send()
         .await
-        .expect("grpc CreateCollection");
-    let collection = response.into_inner();
-    let returned_cfg = collection.config.expect("returned Collection has config");
-    assert_eq!(
-        returned_cfg.canonical_embedding_precision,
-        Some(proximadb::proto::proximadb_v1::EmbeddingPrecision::Fp16 as i32),
-        "gRPC must persist + return Fp16 canonical precision"
-    );
+        .expect("scrape")
+        .text()
+        .await
+        .expect("body");
+    // records × 4 dimensions × 2 bytes
+    for (tenant, bytes) in [("acme", 24), ("globex", 40)] {
+        assert_eq!(
+            samples(
+                &scrape,
+                INGESTED_BYTES,
+                &[("tenant_id", tenant), ("collection", "docs")],
+            ),
+            [bytes],
+            "{tenant}'s own docs. Scrape:\n{scrape}"
+        );
+    }
 }

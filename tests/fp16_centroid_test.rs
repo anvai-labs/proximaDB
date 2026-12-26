@@ -1,6 +1,6 @@
 //! FP16 Centroid Quantization Tests
 //!
-//! Validates FP16 centroid quantization implementation across SST, SWIFT, and HELIX engines.
+//! Validates FP16 centroid quantization implementation across SST and HELIX engines.
 //!
 //! Tests cover:
 //! - FP32 ↔ FP16 conversion accuracy
@@ -276,19 +276,5 @@ mod sst_integration {
         // 1. IndexEntry with centroid_fp16 = Some(...) serializes correctly
         // 2. Deserialization reconstructs centroid_fp16
         // 3. Old files without centroid_fp16 deserialize with centroid_fp16 = None
-    }
-}
-
-#[cfg(test)]
-mod swift_integration {
-
-    #[test]
-    fn test_swift_superblock_fp16() {
-        // This test requires access to SWIFT internals
-        // TODO: Add test for SuperBlock with FP16 centroids
-        // Verify that:
-        // 1. SuperBlock search prefers FP16 centroid when available
-        // 2. Falls back to FP32 when FP16 is None
-        // 3. Distance computations are within 0.1% error
     }
 }

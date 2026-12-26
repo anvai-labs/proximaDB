@@ -31,6 +31,7 @@ use crate::graph::GraphOperationsService;
 use crate::graph::model::{Edge, Node};
 use crate::network::hybrid_search::HybridFullTextIndexMap;
 use crate::services::VectorOperationsService;
+use crate::services::operations::vectors::relabel_client_collection;
 use proximadb_search_types::search_params::LexicalQueryMode;
 
 /// T1.2: Retry with exponential backoff for transient vector search failures.
@@ -535,9 +536,35 @@ impl FusionService {
             .filter(|t| !t.is_empty())
             .map(crate::storage::tenant::context::TenantContext::for_tenant_id);
 
+        // TD-COLLNAME-1: resolve the vector collection ONCE in the request tenant; the ABAC
+        // target, the vector leg and the document leg all act on the resolved id. Below this
+        // service a NAME resolves through the internal lookup (the default tenant's collection
+        // of that name), so a named tenant's raw name must never reach it. A named tenant that
+        // may not resolve the name gets "not found"; for the default tenant an unresolved name
+        // stays as given (the internal lookup resolves in the same tenant).
+        let named_tenant = params
+            .tenant
+            .as_deref()
+            .filter(|t| !t.is_empty() && *t != proximadb_tenant::DEFAULT_TENANT);
+        let collection = match self
+            .vector
+            .collection_id_in_tenant(&params.vector_collection, Some(&tenant_str))
+            .await?
+        {
+            Some(id) => id,
+            None if named_tenant.is_some() => {
+                return Err(
+                    crate::services::operations::vectors::CollectionNotFound::new(
+                        params.vector_collection.as_str(),
+                    )
+                    .into(),
+                );
+            }
+            None => params.vector_collection.clone(),
+        };
+
         // 1. Vector ANN seed with T1.2 retry logic (max 2 retries, exponential backoff).
         let vector = self.vector.clone();
-        let collection = params.vector_collection.clone();
         let query_vector = params.query_vector.clone();
 
         #[cfg(feature = "abac-policy")]
@@ -568,7 +595,7 @@ impl FusionService {
                 "fusion_service (no client subject)",
             ),
         };
-        let mut hits = retry_vector_search(
+        let searched = retry_vector_search(
             &collection,
             || {
                 vector.unified_search_native_with_tenant_context(
@@ -584,13 +611,19 @@ impl FusionService {
             },
             2,
         )
-        .await
-        .with_context(|| {
-            format!(
-                "vector search failed for fusion (collection='{}', graph_id='{}')",
-                collection, params.graph_id
-            )
-        })?;
+        .await;
+        // The search was handed the object id (the tenant boundary above
+        // requires that), so it labels a query-vector error with that id as
+        // "the identifier its caller supplied". Put the caller's identifier
+        // back (TD-SECSCAN-1 §5).
+        let mut hits = searched
+            .map_err(|e| relabel_client_collection(e, &collection, &params.vector_collection))
+            .with_context(|| {
+                format!(
+                    "vector search failed for fusion (collection='{}', graph_id='{}')",
+                    params.vector_collection, params.graph_id
+                )
+            })?;
 
         // 1b. RBAC (leg 1): drop seed hits whose backing record the principal cannot access. The seed
         //     `id` is the canonical co-indexed `oid`, resolved via the graph service's canonical store.
@@ -708,17 +741,32 @@ impl FusionService {
         if let Some(spec) = params.document.as_ref()
             && !spec.text_query.is_empty()
         {
-            let collection = spec
-                .collection
-                .as_deref()
-                .unwrap_or(&params.vector_collection);
-            let doc_source = self.document.expand(
-                collection,
-                &spec.text_query,
-                spec.k.unwrap_or(limit),
-                spec.weight,
-            );
-            sources.push(normalize_source_keys(doc_source, params.oid_key));
+            // The full-text index map is keyed by collection id (TD-COLLNAME-1): a document
+            // collection named in the spec is resolved in the request tenant, as the vector
+            // collection is above. One a named tenant may not resolve contributes nothing
+            // (fail-closed, like a missing index); with no named tenant an unresolved
+            // identifier stays as given (an embedded caller passes the id it resolved).
+            let document_key = match spec.collection.as_deref() {
+                None => Some(collection.clone()),
+                Some(named) => match self
+                    .vector
+                    .collection_id_in_tenant(named, Some(&tenant_str))
+                    .await?
+                {
+                    Some(id) => Some(id),
+                    None if named_tenant.is_some() => None,
+                    None => Some(named.to_string()),
+                },
+            };
+            if let Some(document_key) = document_key {
+                let doc_source = self.document.expand(
+                    &document_key,
+                    &spec.text_query,
+                    spec.k.unwrap_or(limit),
+                    spec.weight,
+                );
+                sources.push(normalize_source_keys(doc_source, params.oid_key));
+            }
         }
 
         // 3c. Optional cost routing (TD-141): budget each modality by weight and drop negligible ones.

@@ -10,10 +10,13 @@
 //!   vector for a file replaces the previous one and must include its positions).
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 
 use bytes::Bytes;
+use futures::StreamExt;
 use object_store::path::Path;
 use proximadb_kernel::error::StorageError;
+use proximadb_object_store::ProximaObjectStore;
 
 use crate::deletion_vector::PositionDeletes;
 use crate::{IcebergObjectStoreBridge, iceberg, metadata, puffin, read_err};
@@ -49,6 +52,13 @@ fn to_u64(v: i64, what: &str) -> Result<u64, StorageError> {
     u64::try_from(v).map_err(|_| invalid(format!("negative {what} {v}")))
 }
 
+/// Per-file row count and byte size decoded from an Iceberg manifest data-file entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DataFileTotals {
+    pub record_count: Option<u64>,
+    pub file_size_in_bytes: Option<u64>,
+}
+
 /// A snapshot as a planner reads it (TD-SPINE-4): the data files and deletion
 /// vectors of [`IcebergSnapshotFiles`], plus each data file's manifest column
 /// metrics and the schema those metrics' field ids refer to. Every part is a
@@ -59,6 +69,9 @@ pub struct IcebergSnapshotPlan {
     /// `(data file, its manifest column metrics)`, one per data file, in
     /// manifest order. Metrics are keyed by Iceberg field id.
     pub file_stats: Vec<(Path, Vec<iceberg::ColumnFileStats>)>,
+    /// `(data file, row count & byte size)` from each manifest data entry,
+    /// parallel to `file_stats` (TD-PLANSTATS-1).
+    pub file_totals: Vec<(Path, DataFileTotals)>,
     /// The metadata document's current schema (primitive fields only).
     pub fields: Vec<iceberg::IcebergField>,
 }
@@ -98,6 +111,29 @@ struct ProducerSnapshot {
     snapshot_id: i64,
     manifest_list: Option<String>,
     key_id: Option<String>,
+}
+
+/// Warehouse metadata may contain legacy relative keys. Only a pinned
+/// producer's canonical resolver proves every child is under the approved
+/// table root before a GET can be issued ahead of the current manifest.
+#[derive(Clone, Copy)]
+enum ManifestSource {
+    Warehouse,
+    PinnedV2,
+    PinnedV3(Option<i32>),
+}
+
+impl ManifestSource {
+    fn width(self, manifests: &[iceberg::ManifestFileMeta]) -> NonZeroUsize {
+        if matches!(self, Self::Warehouse)
+            || manifests.iter().any(|m| {
+                !(1..=ProximaObjectStore::SMALL_GET_BYTES as i64).contains(&m.manifest_length)
+            })
+        {
+            return NonZeroUsize::MIN;
+        }
+        NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN)
+    }
 }
 
 impl IcebergObjectStoreBridge {
@@ -334,8 +370,11 @@ impl IcebergObjectStoreBridge {
                 list,
                 iceberg::current_schema_fields(json),
                 snapshot_id,
-                meta.format_version == 3,
-                summary_spec,
+                if meta.format_version == 3 {
+                    ManifestSource::PinnedV3(summary_spec)
+                } else {
+                    ManifestSource::PinnedV2
+                },
                 resolve,
             )
             .await?;
@@ -392,9 +431,13 @@ impl IcebergObjectStoreBridge {
             .strip_suffix("metadata")
             .map(|p| p.trim_end_matches('/'))
             .unwrap_or("");
-        self.read_manifest_plan(&list_loc, fields, version, true, None, |path| {
-            Ok(self.resolve_recorded_path(path, table_location.as_deref(), table_prefix))
-        })
+        self.read_manifest_plan(
+            &list_loc,
+            fields,
+            version,
+            ManifestSource::Warehouse,
+            |path| Ok(self.resolve_recorded_path(path, table_location.as_deref(), table_prefix)),
+        )
         .await
     }
 
@@ -403,26 +446,66 @@ impl IcebergObjectStoreBridge {
         list_loc: &str,
         fields: Vec<iceberg::IcebergField>,
         snapshot: impl std::fmt::Display,
-        allow_deletion_vectors: bool,
-        summary_spec: Option<i32>,
+        source: ManifestSource,
         resolve: impl Fn(&str) -> Result<Path, StorageError>,
     ) -> Result<IcebergSnapshotPlan, StorageError> {
         let list_bytes = self.store.get(&resolve(list_loc)?).await?;
-        let mut out = IcebergSnapshotFiles::default();
-        let mut file_stats = Vec::new();
-        let mut vectors = Vec::new();
-        let mut sequences = Vec::new();
-        for m in iceberg::read_manifest_list_checked(&list_bytes, summary_spec)? {
-            if m.content == iceberg::ManifestContent::Deletes && !allow_deletion_vectors {
+        let summary_spec = match source {
+            ManifestSource::PinnedV3(spec) => spec,
+            ManifestSource::PinnedV2 | ManifestSource::Warehouse => None,
+        };
+        let manifests = iceberg::read_manifest_list_checked(&list_bytes, summary_spec)?;
+        drop(list_bytes);
+        // Resolve every child against this snapshot's scope before allowing
+        // the first speculative request. File and DV targets are still
+        // checked during decoding, before the plan can escape.
+        let mut paths = Vec::with_capacity(manifests.len());
+        for m in &manifests {
+            if m.content == iceberg::ManifestContent::Deletes
+                && matches!(source, ManifestSource::PinnedV2)
+            {
                 return Err(invalid("delete manifests in Iceberg v2 are unsupported"));
             }
-            let bytes = self.store.get(&resolve(&m.manifest_path)?).await?;
+            paths.push(resolve(&m.manifest_path)?);
+        }
+        // Overlap small GETs. Decode bodies in list order, so sequence
+        // inheritance, metric positions and the first decode error are stable.
+        let reads = self.store.get_ordered(paths, source.width(&manifests));
+        futures::pin_mut!(reads);
+        let mut out = IcebergSnapshotFiles::default();
+        let mut file_stats = Vec::new();
+        let mut file_totals = Vec::new();
+        let mut vectors = Vec::new();
+        let mut sequences = Vec::new();
+        for m in manifests {
+            let bytes = reads
+                .next()
+                .await
+                .ok_or_else(|| invalid("incomplete manifest reads"))??;
+            // A whole-object GET can end cleanly at an Avro sync marker.
+            // Neither decoding nor Content-Length detects a missing block
+            // if the server reported only the length of that prefix. Check
+            // Iceberg field 501 for every sized pinned child, even in a
+            // serial list, before accepting either data or delete entries.
+            if !matches!(source, ManifestSource::Warehouse)
+                && m.manifest_length > 0
+                && usize::try_from(m.manifest_length).ok() != Some(bytes.len())
+            {
+                return Err(invalid("manifest length disagrees with the pinned list"));
+            }
             match m.content {
                 iceberg::ManifestContent::Data => {
                     for entry in iceberg::read_data_entries(&bytes, summary_spec)? {
                         sequences.push(entry.data_sequence(m.sequence_number, false)?);
                         let df = entry.file;
                         let path = resolve(&df.file_path)?;
+                        file_totals.push((
+                            path.clone(),
+                            DataFileTotals {
+                                record_count: u64::try_from(df.record_count).ok(),
+                                file_size_in_bytes: u64::try_from(df.file_size_in_bytes).ok(),
+                            },
+                        ));
                         file_stats.push((path.clone(), df.column_stats));
                         out.data_files.push(path);
                     }
@@ -472,6 +555,7 @@ impl IcebergObjectStoreBridge {
         Ok(IcebergSnapshotPlan {
             files: out,
             file_stats,
+            file_totals,
             fields,
         })
     }

@@ -188,6 +188,13 @@ pub mod gcs_store;
 /// physical request (`PROXIMADB_TEST_FS_LATENCY_MS`).
 #[cfg(test)]
 pub(crate) mod latency;
+/// The one `FileSystem` implementation the two `object_store` back-ends
+/// (`aws_s3`, `azure_blob`) share: path schemes, tier mapping, store builder
+/// and error words are the only things that differ between them.
+/// Tests build it too: the request counts below are those of this body over a
+/// fake provider, on the default lane.
+#[cfg(any(feature = "aws", feature = "azure", test))]
+pub mod object_store_fs;
 pub mod scheme_validation;
 /// Test-only in-memory object store for exercising a remote (`s3://`) target
 /// without a cloud backend.
@@ -204,7 +211,6 @@ pub mod caching_filesystem;
 pub mod disk_cache;
 pub mod metadata_cache;
 pub mod metadata_traits;
-pub mod orchestrator_integration;
 pub mod prefetch_engine;
 pub mod range_optimizer;
 pub mod smart_io;
@@ -842,7 +848,6 @@ impl FilesystemFactory {
                 "sst" => Arc::new(crate::storage::engines::core::sst_format_serializer::SstUnifiedMetadataSerializer::new()),
                 "raptor" => Arc::new(crate::storage::engines::core::matrix_trinity_serializer::RaptorUnifiedMetadataSerializer::new()),
                 "nova" => Arc::new(crate::storage::engines::core::columnar_format_serializer::NovaUnifiedMetadataSerializer::new()),
-                "swift" => Arc::new(crate::storage::engines::core::proximablocks_compact_serializer::SwiftUnifiedMetadataSerializer::new()),
                 "helix" => Arc::new(crate::storage::engines::core::proximablocks_format_serializer::HelixUnifiedMetadataSerializer::new()),
                 _ => {
                     // Default serializer for other engines
@@ -917,8 +922,7 @@ impl FilesystemFactory {
         // (the TD-096 PROXIMADB_COUNT_FS_IO CountingFileSystem) mint a fresh Arc
         // per lookup and would silently defeat a ptr_eq check. Only cloud groups
         // take this path — their whole-object copy() avoids the unsupported
-        // streaming API (today's backend copy() is client-side read+write;
-        // server-side copy is a follow-up optimization).
+        // streaming API, and on S3 the store copies the object itself.
         let same_cloud_backend = match (extract_scheme(from_url), extract_scheme(to_url)) {
             (Ok(from_scheme), Ok(to_scheme)) => {
                 use crate::storage::persistence::filesystem::scheme_validation::FilesystemScheme;
@@ -1277,7 +1281,7 @@ impl FilesystemFactory {
         } else {
             // Case 3: Cloud schemes (s3://, az://, adls://, abfs://, gs://, ...).
             // The cloud backends parse the FULL url themselves to recover the
-            // container/bucket + blob key — e.g. `AzureBlobFileSystem::parse`
+            // container/bucket + blob key — e.g. the Azure back-end's `split`
             // strips the `az://` scheme and split_once('/')s the container off
             // the blob. Returning only `parsed_url.path()` here drops the host
             // (the container), so the backend rejects it: TD-FLUSH-6 root cause
@@ -1473,7 +1477,7 @@ impl FilesystemFactory {
         fs: Arc<dyn FileSystem>,
         ranges: Vec<std::ops::Range<u64>>,
     ) -> FsResult<Vec<Vec<u8>>> {
-        let Some(policy) = Self::range_coalesce_policy_for(url) else {
+        let Some((policy, budget, inflight)) = Self::range_wave_for(url) else {
             return fs.read_ranges(path, ranges).await;
         };
 
@@ -1492,11 +1496,6 @@ impl FilesystemFactory {
         // A wave is one set of already-pruned extents for the same object.
         // Keep legacy execution serial unless the operator opts into bounded
         // growth. In particular, a missing or invalid budget must not opt in.
-        let budget = range_growth_budget(
-            std::env::var("PROXIMADB_FS_READ_RANGES_GROWTH_BYTES")
-                .ok()
-                .as_deref(),
-        );
         // An encrypted ranged read can materialize the whole object. Use
         // the backend's one-decryption batch path instead of parallel copies.
         if budget.is_some() && self.config.global_options.encryption.is_some() {
@@ -1507,9 +1506,6 @@ impl FilesystemFactory {
             }
             return fs.read_ranges(path, ranges).await;
         }
-        let inflight = budget.map_or(1, |_| {
-            proximadb_storage_filesystem_types::read_ranges_prefetch_inflight(url)
-        });
         proximadb_storage_filesystem_types::read_budgeted_ranges(
             fs.as_ref(),
             path,
@@ -1543,6 +1539,19 @@ impl FilesystemFactory {
                 .as_deref(),
             budget.max,
         )
+    }
+
+    /// One policy for ordinary and conditional reads, including the legacy
+    /// serial path when the operator has not configured a growth budget.
+    fn range_wave_for(url: &str) -> Option<(RangeCoalescePolicy, Option<u64>, usize)> {
+        let policy = Self::range_coalesce_policy_for(url)?;
+        let budget = range_growth_budget(
+            std::env::var("PROXIMADB_FS_READ_RANGES_GROWTH_BYTES")
+                .ok()
+                .as_deref(),
+        );
+        let inflight = budget.map_or(1, |_| read_ranges_prefetch_inflight(url));
+        Some((policy, budget, inflight))
     }
 
     pub async fn write(
@@ -2000,7 +2009,7 @@ mod inline_tests {
     }
 
     /// TD-FLUSH-6 regression: cloud-scheme URLs must be passed through VERBATIM
-    /// to the backend. The cloud backends (`AzureBlobFileSystem::parse`,
+    /// to the backend. The cloud backends (`AzureBlobFileSystem`,
     /// `AwsS3FileSystem`, ...) recover the container/bucket + blob key from the
     /// full url themselves; stripping to `Url::path()` here dropped the host
     /// (container) and made `list`/`copy`/`delete` fail with
@@ -2285,7 +2294,7 @@ mod range_coalesce_gate_tests {
 /// `scheme://bucket/key` → `(bucket, key)` for the object-store backends.
 /// `schemes` are the accepted prefixes; `(article, name)` names the backend
 /// in errors and `part` what follows the bucket.
-#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp", test))]
 pub(crate) fn split_object_url(
     path: &str,
     schemes: &[&str],
@@ -2310,7 +2319,7 @@ pub(crate) fn split_object_url(
 }
 
 /// Error mapping shared by the `object_store`-backed backends (S3, Azure).
-#[cfg(any(feature = "aws", feature = "azure"))]
+#[cfg(any(feature = "aws", feature = "azure", test))]
 pub(crate) mod object_store_errors {
     use super::{FilesystemError, FsResult};
 
@@ -2375,28 +2384,6 @@ pub async fn check_missing_object_contract(fs: &dyn FileSystem, key: &str) -> Re
     match fs.exists(key).await {
         Ok(false) => Ok(()),
         other => Err(format!("exists: expected Ok(false), got {other:?}")),
-    }
-}
-
-/// Object-store backends against an emulator (run by the `--restart` scope of
-/// `scripts/run_cloud_emulator_tests.sh`, which exports
-/// `PROXIMADB_OBJECT_STORE_URL`).
-#[cfg(test)]
-mod object_store_contract_tests {
-    use super::*;
-
-    #[tokio::test]
-    #[ignore = "requires an object-store emulator (PROXIMADB_OBJECT_STORE_URL)"]
-    async fn a_missing_object_is_not_found_on_object_store() {
-        let base = std::env::var("PROXIMADB_OBJECT_STORE_URL")
-            .expect("set PROXIMADB_OBJECT_STORE_URL to an emulator prefix");
-        let run = uuid::Uuid::new_v4().simple().to_string();
-        let key = format!("{base}/missing-object/{run}/never-written.json");
-        let factory = FilesystemFactory::create_default().await.expect("factory");
-        let fs = factory.get_filesystem(&key).expect("backend for the key");
-        if let Err(violation) = check_missing_object_contract(fs.as_ref(), &key).await {
-            panic!("{violation}");
-        }
     }
 }
 

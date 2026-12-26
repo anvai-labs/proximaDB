@@ -44,7 +44,7 @@ graph TB
 
     subgraph "TLS & Encryption"
         TLS_CRATE["🔐 TLS Crate\ncrates/horizontal/proximadb-tls\n- Certificate management\n- TLS config"]
-        ENCRYPTION["🔐 Storage Encryption\ncrates/storage/proximadb-storage-encryption\n- At-rest encryption\n- Key management"]
+        ENCRYPTION["🔐 Storage Encryption\ncrates/storage/proximadb-storage-encryption\n- Not wired into the server (TD-ENC-1)"]
         SEC_HORIZ["🔐 Security Crate\ncrates/horizontal/proximadb-security\n- Shared security primitives\n- Crypto utilities"]
     end
 
@@ -72,7 +72,6 @@ graph TB
     METRICS --> TELEM
 
     TLS_CRATE --> AUTH_MOD
-    ENCRYPTION --> SEC_COORD
 
     classDef coord fill:#bbdefb,stroke:#1565c0
     classDef auth fill:#ffe0b2,stroke:#f57c00

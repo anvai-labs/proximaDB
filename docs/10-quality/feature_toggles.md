@@ -51,7 +51,7 @@ cargo build --features tenant_access
 
 ⚠️ **WARNING**: Experimental features are incomplete and may cause panics or data loss.
 
-- **`experimental-engines`** - SWIFT and RAPTOR storage engines (archived research engines)
+- **`experimental-engines`** - RAPTOR storage engine (archived research engine; SWIFT was removed on 2026-12-22, #2764)
 - **`simd-experimental`** - Experimental SIMD optimizations (unstable)
 - **`avx512`** - AVX-512 intrinsics (requires nightly Rust)
 
@@ -59,7 +59,7 @@ cargo build --features tenant_access
 **Test Coverage**: 30-50%  
 **Backward Compatibility**: NOT guaranteed  
 **Known Issues**:
-- SWIFT/RAPTOR: Archived research engines, superseded by SST/NOVA
+- RAPTOR: Archived research engine, superseded by SST/NOVA (SWIFT is removed)
 
 **How to Enable**:
 ```bash

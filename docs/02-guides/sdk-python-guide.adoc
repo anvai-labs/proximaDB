@@ -116,7 +116,7 @@ creates that omit the engine also get SST (TD-ENGSEL-1); HELIX is an explicit op
 | Vector and context search, real-time ingestion
 | `storage_engine="sst"`
 
-| HELIX (Beta)
+| HELIX (Experimental)
 | Locality-ordered high-dimensional embeddings (measure recall first)
 | `storage_engine="helix"`
 
@@ -125,8 +125,8 @@ creates that omit the engine also get SST (TD-ENGSEL-1); HELIX is an explicit op
 | `storage_engine="nova"`
 |===
 
-VIPER was removed (ADR-093 stage 3), and SWIFT/RAPTOR are experimental
-engines a stock server rejects. For analytical SQL, use a relational table over pgwire and
+VIPER and SWIFT were removed (ADR-093 stage 3; #2764), and RAPTOR is an experimental
+engine a stock server rejects. For analytical SQL, use a relational table over pgwire and
 `ALTER TABLE … MATERIALIZE` it.
 
 [source,python]
@@ -355,7 +355,7 @@ results = semantic_search_with_graph(
 
 A client-side heuristic that suggests an engine for a workload. It runs locally and does not
 measure your data; treat it as a starting point and measure recall before committing. It can
-name an engine the server rejects (VIPER was removed; SWIFT and RAPTOR are experimental), so
+name an engine the server rejects (VIPER and SWIFT were removed; RAPTOR is experimental), so
 check the suggestion against the
 link:../05-concepts/storage-engines.adoc[engine tiers].
 

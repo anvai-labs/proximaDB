@@ -114,6 +114,33 @@ CATALOG_CRATE_SERVICES = {
 # Value: (class, note).
 # ---------------------------------------------------------------------------
 CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
+    (
+        'Catalog::create_namespace_for_tenant',
+        'src/services/graph_collection.rs',
+        'persist_graph_to_catalog_inner',
+        'catalog',
+    ): (
+        'structural',
+        'graph collection descriptor namespace partitioned by tenant ([tenant, "__graph_collections"] or ["__graph_collections"])',
+    ),
+    (
+        'Catalog::replace_table',
+        'src/services/graph_collection.rs',
+        'persist_graph_to_catalog_inner',
+        'catalog',
+    ): (
+        'structural',
+        'graph collection descriptor stored in tenant-partitioned internal __graph_collections namespace (ADR-098 L0)',
+    ),
+    (
+        'Catalog::create_namespace',
+        'src/services/graph_collection.rs',
+        'stamp_legacy_migration_complete',
+        'catalog',
+    ): (
+        'system',
+        'internal __graph_collections root namespace carrying one-time legacy JSON migration-complete marker',
+    ),
     # --- `replace_table` creates a row when none exists; `create_index` is the
     # --- catalog's index writer. In scope since the review of #2600. ---
     (
@@ -455,19 +482,13 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
     (
         'CollectionService::create_collection_with_tenant_context',
         'crates/binding/proximadb-embedded/src/lib.rs',
-        'create_collection',
+        'create_collection_as_configured',
         'self.shared_services.collection_service',
-    ): ('single-tenant-only', 'embedded binding: in-process, no server tenant mode; stamps the configured tenant'),
+    ): ('single-tenant-only', 'embedded binding: in-process, no server tenant mode; stamps the configured tenant (create_collection and create_collection_with_index share it)'),
     (
         'CollectionService::create_collection',
         'crates/binding/proximadb-embedded/src/lib.rs',
-        'create_collection',
-        'self.shared_services.collection_service',
-    ): ('single-tenant-only', 'embedded binding: in-process, no server tenant mode'),
-    (
-        'CollectionService::create_collection',
-        'crates/binding/proximadb-embedded/src/lib.rs',
-        'create_collection_with_index',
+        'create_collection_as_configured',
         'self.shared_services.collection_service',
     ): ('single-tenant-only', 'embedded binding: in-process, no server tenant mode'),
     (
@@ -601,18 +622,6 @@ NOT_A_CREATION_PATH: dict[tuple[str, str, str, str], str] = {
         'write_atomic',
         'self',
     ): "the Open Delta format's own schema registry",
-    (
-        'CollectionService::create_collection',
-        'src/storage/metadata/store.rs',
-        'create_collection',
-        'atomic_store',
-    ): 'the legacy metadata backend, no longer written by the collection service',
-    (
-        'CollectionService::create_collection',
-        'src/storage/metadata/store.rs',
-        'batch_operations',
-        'self',
-    ): 'the legacy metadata backend, no longer written by the collection service',
 }
 
 

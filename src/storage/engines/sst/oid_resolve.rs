@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! TD-DELVEC-1 WI-3c-1c: the oid→segment→position resolve API + lazy-load.
 //!
-//! Feature-gated `cold-deletion-vectors`. `resolve_oid_positions` is the
+//! `resolve_oid_positions` (feature `cold-deletion-vectors`) is the
 //! O(segments) delete-time scan: list the collection's `.pax` files, probe each
 //! segment's cached resolver (`OidResolverCache`, WI-3c-1a/b), lazy-load on miss
 //! (read the footer region via `fs.read_range`, mirroring Region-A/B). Returns
@@ -19,25 +19,90 @@ use proximadb_storage_common::segment_layout::{SEG_TAIL_LEN, SegmentFooterIndex}
 use crate::storage::engines::sst::oid_resolver_cache::OidResolverCache;
 use crate::storage::persistence::filesystem::FilesystemFactory;
 
+/// Normalize a segment URL/path for set membership comparisons (such as
+/// excluding freshly materialized `L0_recovery_*` segments regardless of
+/// whether one caller produced `file:///tmp/...` and another `/tmp/...`).
+#[cfg(feature = "cold-deletion-vectors")]
+pub(crate) fn normalize_segment_path(path: &str) -> String {
+    let stripped = path.strip_prefix("file://").unwrap_or(path);
+    let trimmed = stripped.trim_end_matches('/');
+    let mut collapsed = String::with_capacity(trimmed.len());
+    let rest = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        collapsed.push_str(scheme);
+        collapsed.push_str("://");
+        rest
+    } else {
+        trimmed
+    };
+    let mut prev_slash = false;
+    for ch in rest.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    collapsed
+}
+
 impl super::core::SstEngine {
-    /// TD-DELVEC-1 WI-3c: resolve an oid to all `(segment_path, position)` hits
-    /// across the collection's cold `.pax` segments. O(segments) in-memory probes
-    /// (cache hits) + lazy footer-region reads on miss. Returns ALL hits (MVCC).
-    pub async fn resolve_oid_positions(
+    /// Snapshot all currently published `.pax` segment URLs for `collection_id`.
+    ///
+    /// TD-DELVEC-2 Step 1: write paths call this BEFORE appending to the WAL so
+    /// post-append supersede marking probes ONLY segments that existed before
+    /// the write. Because `.pax` segments are immutable write-once objects with
+    /// unique paths, any segment materialized at or after the WAL append is
+    /// structurally absent from this snapshot and can never be self-deleted.
+    #[cfg(feature = "cold-deletion-vectors")]
+    pub async fn list_pax_segments(&self, collection_id: &str) -> Result<Vec<String>> {
+        let files = self.list_collection_files(collection_id).await?;
+        Ok(files.into_iter().filter(|p| p.ends_with(".pax")).collect())
+    }
+
+    /// Resolve `oid` to `(segment_path, position)` hits across an explicit slice
+    /// of `.pax` segment paths (avoiding per-OID directory re-listings and
+    /// enforcing caller-supplied eligibility such as pre-append snapshots or
+    /// recovery exclusions). If a segment in `segments` was concurrently retired
+    /// from storage before its resolver could be loaded, it is skipped without
+    /// aborting resolution across the remaining segments.
+    #[cfg(feature = "cold-deletion-vectors")]
+    pub async fn resolve_oid_positions_in_segments(
         &self,
-        collection_id: &str,
+        segments: &[String],
         oid: &str,
     ) -> Result<Vec<(String, u32)>> {
         let Some(ref cache) = self.oid_resolver_cache else {
             return Ok(Vec::new()); // cache disabled → tombstone fallback
         };
-        let files = self.list_collection_files(collection_id).await?;
         let mut hits = Vec::new();
-        for path in &files {
+        for path in segments {
             if !path.ends_with(".pax") {
                 continue;
             }
-            if let Some(resolver) = self.get_or_load_resolver(path, cache).await?
+            let resolver = match self.get_or_load_resolver(path, cache).await {
+                Ok(r) => r,
+                Err(e) => {
+                    // A concurrent compaction may have retired a pre-snapshotted
+                    // segment between the snapshot and this probe. Skip gone
+                    // segments; propagate genuine errors on still-live segments.
+                    let gone = self
+                        .filesystem()
+                        .get_filesystem(path)
+                        .ok()
+                        .map(|fs| async move { matches!(fs.exists(path).await, Ok(false)) });
+                    if let Some(check) = gone
+                        && check.await
+                    {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(resolver) = resolver
                 && let Some(pos) = resolver.position_of(oid)
             {
                 hits.push((path.clone(), pos));
@@ -46,19 +111,51 @@ impl super::core::SstEngine {
         Ok(hits)
     }
 
+    /// The resolver of a segment whose footer is known, from the cache or its region.
+    /// `None`: the segment has none.
+    pub(crate) async fn segment_resolver(
+        &self,
+        path: &str,
+        footer: &SegmentFooterIndex,
+    ) -> Result<Option<Arc<OidPositionResolver>>> {
+        let cache = self.oid_resolver_cache.as_ref();
+        if let Some(resolver) = cache.and_then(|cache| cache.get(path)) {
+            return Ok(Some(resolver));
+        }
+        let fs = self.filesystem().get_filesystem(path)?;
+        let loaded = read_resolver_region(fs.as_ref(), path, footer).await?;
+        if let (Some(cache), Some(resolver)) = (cache, &loaded) {
+            cache_resolver(cache, path, resolver).await?;
+        }
+        Ok(loaded)
+    }
+
+    /// TD-DELVEC-1 WI-3c: resolve an oid to all `(segment_path, position)` hits
+    /// across the collection's cold `.pax` segments. O(segments) in-memory probes
+    /// (cache hits) + lazy footer-region reads on miss. Returns ALL hits (MVCC).
+    #[cfg(feature = "cold-deletion-vectors")]
+    pub async fn resolve_oid_positions(
+        &self,
+        collection_id: &str,
+        oid: &str,
+    ) -> Result<Vec<(String, u32)>> {
+        let segments = self.list_pax_segments(collection_id).await?;
+        self.resolve_oid_positions_in_segments(&segments, oid).await
+    }
+
     /// Cache-then-lazy-load a segment's resolver. On cache miss, reads the
     /// footer region via `fs.read_range` (mirrors Region-A/B) + deserializes.
     async fn get_or_load_resolver(
         &self,
         path: &str,
-        cache: &OidResolverCache,
+        cache: &Arc<OidResolverCache>,
     ) -> Result<Option<Arc<OidPositionResolver>>> {
         if let Some(r) = cache.get(path) {
             return Ok(Some(r)); // HIT
         }
         let loaded = self.read_resolver(path).await?;
         if let Some(ref r) = loaded {
-            cache.put(path.to_string(), r.clone());
+            cache_resolver(cache, path, r).await?;
         }
         Ok(loaded)
     }
@@ -71,6 +168,16 @@ impl super::core::SstEngine {
     async fn read_resolver(&self, path: &str) -> Result<Option<Arc<OidPositionResolver>>> {
         read_segment_resolver(self.filesystem(), path).await
     }
+}
+
+/// Put a resolver in the cache. That hashes every id, so not on the async worker.
+async fn cache_resolver(
+    cache: &Arc<OidResolverCache>,
+    path: &str,
+    resolver: &Arc<OidPositionResolver>,
+) -> Result<()> {
+    let (cache, path, resolver) = (cache.clone(), path.to_string(), resolver.clone());
+    Ok(tokio::task::spawn_blocking(move || cache.put(path, resolver)).await?)
 }
 
 /// Lazy-load a resolver from the segment's footer region — a free fn usable by
@@ -124,6 +231,15 @@ pub async fn read_segment_resolver(
     let footer = SegmentFooterIndex::parse(&footer_bytes)
         .map_err(|e| anyhow!("resolver load: footer parse for {storage_url}: {e}"))?;
 
+    read_resolver_region(fs.as_ref(), &storage_url, &footer).await
+}
+
+/// Read a resolver region that a parsed footer names. `None`: the footer names none.
+async fn read_resolver_region(
+    fs: &dyn proximadb_storage_filesystem_types::FileSystem,
+    storage_url: &str,
+    footer: &SegmentFooterIndex,
+) -> Result<Option<Arc<OidPositionResolver>>> {
     // No resolver region → None (tombstone fallback).
     if footer.opr_len == 0 {
         return Ok(None);
@@ -131,10 +247,12 @@ pub async fn read_segment_resolver(
 
     // Read + deserialize the resolver region (CRC-validated by deserialize).
     let region = fs
-        .read_range_resident(&storage_url, footer.opr_off, footer.opr_len)
+        .read_range_resident(storage_url, footer.opr_off, footer.opr_len)
         .await
         .map_err(|e| anyhow!("resolver load: region read for {storage_url}: {e:?}"))?;
-    let resolver = OidPositionResolver::deserialize(&region)
+    // Sorts every id, so not on the async worker.
+    let resolver = tokio::task::spawn_blocking(move || OidPositionResolver::deserialize(&region))
+        .await?
         .map_err(|e| anyhow!("resolver load: deserialize for {storage_url}: {e}"))?;
     Ok(Some(Arc::new(resolver)))
 }

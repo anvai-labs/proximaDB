@@ -787,7 +787,12 @@ pub struct MetricsConfig {
     /// Flush interval for metrics updates in seconds
     pub flush_interval_seconds: u64,
 
-    /// Retention period in days (max: 30, default: 7)
+    /// Retention period in days (max: 30, default: 7).
+    ///
+    /// Currently consumed by no runtime path: the bulk-snapshot writer that
+    /// applied it (`MetricsPersistenceLayer::create_snapshots`) was retired as
+    /// dead code on 2026-12-18 (its only trigger never had a caller). Kept as
+    /// config surface; `validate` still clamps it.
     pub retention_days: u32,
 
     /// Threshold for parallel scan optimization (number of files)
@@ -799,7 +804,10 @@ pub struct MetricsConfig {
     /// Size threshold for quantization recommendations (bytes)
     pub quantization_size_threshold: u64,
 
-    /// Snapshot interval for metrics aggregation in seconds
+    /// Snapshot interval for metrics aggregation in seconds.
+    ///
+    /// Currently consumed by no runtime path — see `retention_days`: the
+    /// snapshot trigger it paced was retired as dead code on 2026-12-18.
     pub snapshot_interval_seconds: u64,
 
     /// Maximum memory usage in MB for metrics cache

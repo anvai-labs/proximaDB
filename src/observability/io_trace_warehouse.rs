@@ -54,6 +54,13 @@ use uuid::Uuid;
 use crate::observability::trace_envelope::{TraceEnvelope, TracePayload};
 use crate::storage::trait_components::path_resolver::DrPathBuilder;
 
+/// ADR-100 D3: the operator-line `reason` of the io-trace warehouse compactor's
+/// own object-store requests. It reads `_operator/io_trace/` and writes
+/// `_operator/warehouse/`: the trace log serves no tenant, so a compaction pass
+/// is the operator's with a named reason — and the compactor runs detached, so
+/// nothing else is in scope when it reads the watermark, lists and publishes.
+pub const IO_TRACE_WAREHOUSE_OPERATOR_REASON: &str = "io_trace_warehouse";
+
 const T_HEADER: &str = "trace_header";
 const T_RELATIONAL: &str = "trace_relational";
 const T_EXEC: &str = "trace_exec";
@@ -129,6 +136,20 @@ impl IoTraceWarehouse {
     /// Compact every not-yet-processed source segment into the warehouse. `now_ms`
     /// stamps the Iceberg snapshot commit time (passed in for determinism/testing).
     pub async fn compact(&self, now_ms: i64) -> Result<CompactionSummary, StorageError> {
+        // ADR-100 D3: the pass is the operator's, with its named reason. The
+        // compactor runs detached: without the scope its watermark GET was
+        // refused under strict mode and read as "absent", and the listing
+        // failed the pass; in the default mode every request was
+        // `_operator/unscoped`.
+        crate::observability::io_trace::instrument_operator(
+            IO_TRACE_WAREHOUSE_OPERATOR_REASON,
+            "bg:io_trace_warehouse",
+            self.compact_inner(now_ms),
+        )
+        .await
+    }
+
+    async fn compact_inner(&self, now_ms: i64) -> Result<CompactionSummary, StorageError> {
         let mut watermark = self.read_watermark().await?;
         let segments = self.list_new_segments(&watermark).await?;
         let mut summary = CompactionSummary::default();
@@ -638,6 +659,11 @@ fn vector_access_schema() -> SchemaRef {
         opt("storage_scope", DataType::Utf8),
         // Appended/nullable for mixed-read safety with pre-policy satellites.
         opt("cache_policy", DataType::Utf8),
+        // Appended/nullable (ADR-104 D4): the shortlist a query ran with. Satellites
+        // written before the pool was a per-query value carry none of the three.
+        opt("shortlist_multiplier", DataType::Int64),
+        opt("shortlist_source", DataType::Utf8),
+        opt("coarse_nprobe", DataType::Int64),
     ]))
 }
 
@@ -671,6 +697,9 @@ fn opt_str_arr(v: Vec<Option<String>>) -> ArrayRef {
     Arc::new(StringArray::from_iter(v))
 }
 fn i64_arr(v: Vec<i64>) -> ArrayRef {
+    Arc::new(Int64Array::from(v))
+}
+fn opt_i64_arr(v: Vec<Option<i64>>) -> ArrayRef {
     Arc::new(Int64Array::from(v))
 }
 
@@ -965,6 +994,9 @@ fn build_vector_access_batch(envs: &[TraceEnvelope]) -> Result<Option<RecordBatc
     let mut actual_path = Vec::new();
     let mut storage_scope = Vec::new();
     let mut cache_policy = Vec::new();
+    let mut shortlist_multiplier = Vec::new();
+    let mut shortlist_source = Vec::new();
+    let mut coarse_nprobe = Vec::new();
     for envelope in envs {
         if let TracePayload::VectorAnn(payload) = &envelope.payload {
             for (index, access) in payload.access_paths.iter().enumerate() {
@@ -980,6 +1012,26 @@ fn build_vector_access_batch(envs: &[TraceEnvelope]) -> Result<Option<RecordBatc
                 actual_path.push(access.actual_path.as_str().to_string());
                 storage_scope.push(access.storage_scope.as_str().to_string());
                 cache_policy.push(access.cache_policy.as_str().to_string());
+                shortlist_multiplier.push(
+                    access
+                        .shortlist
+                        .as_ref()
+                        .and_then(|shortlist| shortlist.multiplier)
+                        .map(i64::from),
+                );
+                shortlist_source.push(
+                    access
+                        .shortlist
+                        .as_ref()
+                        .map(|shortlist| shortlist.source.clone()),
+                );
+                coarse_nprobe.push(
+                    access
+                        .shortlist
+                        .as_ref()
+                        .and_then(|shortlist| shortlist.coarse_nprobe)
+                        .map(i64::from),
+                );
             }
         }
     }
@@ -999,6 +1051,9 @@ fn build_vector_access_batch(envs: &[TraceEnvelope]) -> Result<Option<RecordBatc
         str_arr(actual_path),
         str_arr(storage_scope),
         str_arr(cache_policy),
+        opt_i64_arr(shortlist_multiplier),
+        opt_str_arr(shortlist_source),
+        opt_i64_arr(coarse_nprobe),
     ];
     RecordBatch::try_new(vector_access_schema(), cols)
         .map(Some)
@@ -1173,6 +1228,7 @@ mod tests {
                     actual_path: VectorAccessPath::Exact,
                     storage_scope: VectorStorageScope::Remote,
                     cache_policy: VectorCachePolicy::Full,
+                    shortlist: None,
                 }],
                 ..Default::default()
             }),
@@ -1292,6 +1348,7 @@ mod tests {
                                 actual_path: VectorAccessPath::Exact,
                                 storage_scope: proximadb_observability_engine::io_trace::VectorStorageScope::Local,
                                 cache_policy: proximadb_observability_engine::io_trace::VectorCachePolicy::Disabled,
+                                shortlist: None,
                             },
                             VectorAccessTrace {
                                 engine: "sst".to_string(),
@@ -1302,6 +1359,7 @@ mod tests {
                                 actual_path: VectorAccessPath::Ann,
                                 storage_scope: proximadb_observability_engine::io_trace::VectorStorageScope::Remote,
                                 cache_policy: proximadb_observability_engine::io_trace::VectorCachePolicy::Full,
+                                shortlist: None,
                             },
                         ],
                         centroid_total_blocks: 64,
@@ -1518,5 +1576,54 @@ mod tests {
         );
         shutdown().await;
         assert_eq!(total_rows(&read_table(&store, T_HEADER).await), 1);
+    }
+
+    /// ADR-100 D3: a compaction pass's requests are the operator's, with a
+    /// named reason. The compactor runs detached: before the scope, under
+    /// strict mode, its watermark GET was refused and swallowed as "absent"
+    /// and its LIST failed the pass — every request it did issue was
+    /// `_operator/unscoped`. Observed at the provider boundary, on a store
+    /// built as the factory builds one, under strict mode.
+    #[tokio::test]
+    #[serial_test::serial(adr100_operator_line)]
+    async fn compaction_passes_are_operator_scoped_with_a_named_reason() {
+        use crate::metrics::consumption_metrics::install_billing_observer;
+        use crate::testing::{fake_provider_store, family_delta, provider_family_by_owner};
+        use proximadb_object_store::fake_provider::FakeProvider;
+
+        install_billing_observer();
+        let fake = FakeProvider::new();
+        let store = ProximaObjectStore::new(fake_provider_store(
+            "iotrace-warehouse-meter",
+            &fake,
+            Some(true),
+        ));
+        let warehouse = IoTraceWarehouse::new(store, "_operator/io_trace/", "_operator/warehouse/");
+        assert!(
+            crate::observability::io_trace::current_handle().is_none(),
+            "detached: no owner in scope where the compactor runs"
+        );
+
+        let before = provider_family_by_owner();
+        let served_before = fake.received().len();
+        run_compaction_pass(&warehouse).await;
+        let delta = family_delta(&before, &provider_family_by_owner());
+        let served = fake.received().len() - served_before;
+
+        assert!(
+            served > 0,
+            "the pass reached the provider (the watermark read and the listing): {delta:?}"
+        );
+        assert_eq!(
+            delta.values().sum::<u64>() as usize,
+            served,
+            "one entry per request the provider served: {delta:?}"
+        );
+        for ((tenant, reason), _) in &delta {
+            assert!(
+                tenant == "_operator" && reason == IO_TRACE_WAREHOUSE_OPERATOR_REASON,
+                "every compaction request is the operator's, under its own reason: {delta:?}"
+            );
+        }
     }
 }

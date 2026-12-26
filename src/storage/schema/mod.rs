@@ -95,7 +95,7 @@ pub use header_loaders::{
     HeaderLoaderRegistry,
     // Parquet-based loaders (NOVA, RAPTOR)
     ParquetHeaderLoader,
-    // ProximaBlocks-based loaders (SST, HELIX, SWIFT)
+    // ProximaBlocks-based loaders (SST, HELIX)
     ProximaBlocksHeaderLoader,
 };
 

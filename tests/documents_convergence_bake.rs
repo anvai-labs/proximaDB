@@ -29,7 +29,6 @@
 //!   Run: cargo test --test documents_convergence_bake -- --nocapture
 
 use std::collections::{HashMap, HashSet};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -43,17 +42,14 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::sleep;
 
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
+
 // ---------------------------------------------------------------------------
 // Shared server harness (mirrors documents_convergence_e2e.rs + vector_ann_recall_e2e.rs)
 // ---------------------------------------------------------------------------
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
-
 struct TestServer {
     rest_port: u16,
     grpc_port: u16,

@@ -1,7 +1,7 @@
 //! Codebook Metadata Storage for Quantized Vectors
 //!
 //! This module provides unified codebook serialization and storage for all engines.
-//! - ProximaBlock engines (SST, SWIFT, HELIX): Store as footer metadata
+//! - ProximaBlock engines (SST, HELIX): Store as footer metadata
 //! - Parquet engines (NOVA): Store as sidecar files
 //!
 //! Integrates with existing UnifiedQuantizationEngine and GlobalQuantizationCache.

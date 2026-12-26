@@ -13,7 +13,7 @@
 //!                    ┌──────────────────┴───────────────────┐
 //!                    │         Storage Engines               │
 //!                    ├────────────────────────────────────────┤
-//!                    │ SST │ NOVA │ SWIFT │ RAPTOR │ HELIX │
+//!                    │ SST │ NOVA │ RAPTOR │ HELIX         │
 //!                    └────────────────────────────────────────┘
 //!                                       ↓
 //!                         Core Infrastructure (Shared)
@@ -34,7 +34,6 @@
 //! - **`impls/`**: Engine implementations with unique characteristics
 //!   - `sst/`: Hybrid columnar SSTable (ProximaBlocks) for OLTP workloads
 //!   - `nova/`: Hybrid quantized columnar engine
-//!   - `swift/`: High-speed hierarchical blocks
 //!   - `raptor/`: Matrix-optimized with adaptive PXK
 //!
 //! ## Engine Selection Guide
@@ -43,7 +42,6 @@
 //! |--------|----------|----------------|--------------|
 //! | **SST** | Real-time queries, frequent updates | Hybrid columnar (ProximaBlocks) | Three-stage filtering, bloom filters |
 //! | **NOVA** | Mixed workloads | Hybrid columnar | Quantized columns, progressive search |
-//! | **SWIFT** | High-throughput | Hierarchical blocks | Superblock caching, ID indexing |
 //! | **RAPTOR** | Matrix operations | Matrix-optimized | Adaptive PXK, boundary detection |
 //!
 //! ## Performance Characteristics
@@ -105,25 +103,19 @@ pub mod nova; // Phase 1: Moved from impls/nova/
 #[cfg(feature = "experimental-engines")]
 pub mod raptor; // Phase 1: Moved from impls/raptor/
 pub mod sst; // Phase 1: Moved from impls/sst/
-// SWIFT: deprecated, slated for removal at v1.0 (TD-152). Gated exactly like
-// RAPTOR — dead weight in every default build before this (compiled,
-// unlinted-against, and unroutable since the factory bails without the
-// feature).
-#[cfg(feature = "experimental-engines")]
-pub mod swift; // Phase 1: Moved from impls/swift/
+// SWIFT: retired per ADR-096 §3. The proto enum value and string conversions
+// remain for wire compatibility; the factory rejects it.
 // VIPER: removed (ADR-093 stage 3 / TD-VIPER-1 S3). The proto enum value and
 // string conversions remain for wire compatibility; the factory rejects it.
+// CEDAR: retired in favor of CanonicalDocumentStore. The proto enum value and
+// string conversions remain for wire compatibility; the factory rejects it.
 // Phase 2: Moved remaining specialized engines from impls/
-pub mod cedar; // CEDAR: Columnar Extensible Document Archive
 pub mod eventlog; // Event Sourcing Engine
-pub mod sequoia; // SEQUOIA: Relational row-store with typed schema validation
 pub mod tst; // TST: Time-Series Storage
 
 // Keep these at the top level for now (will be moved/refactored later)
-pub mod event_log_integration;
 pub mod factory;
 pub mod migration;
-pub mod universal;
 
 // Re-export traits (legacy names kept for back-compat; the format-vocabulary
 // aliases are surfaced below).
@@ -144,13 +136,8 @@ pub use nova::NovaEngine; // Phase 1: Moved from impls/
 pub use raptor::RaptorEngine; // Phase 1: Moved from impls/
 #[allow(deprecated)]
 pub use sst::SstEngine; // Phase 1: Moved from impls/
-#[cfg(feature = "experimental-engines")]
-#[allow(deprecated)]
-pub use swift::SwiftEngine; // Phase 1: Moved from impls/
 // Phase 2: Moved remaining specialized engines from impls/
-pub use cedar::CedarEngine;
 pub use eventlog::EventLogEngine;
-pub use sequoia::SequoiaEngine;
 pub use tst::TimeSeriesEngine;
 
 // Re-export constants
@@ -163,12 +150,6 @@ pub use factory::{EngineComparison, EngineRequirements, StorageEngineFactory, Wo
 // same paths the engine names are reached (see NAMING_CONVENTIONS.adoc).
 pub use crate::storage::traits::{StorageFormatStrategy, UnifiedStorageFormat};
 pub use factory::StorageFormatFactory;
-
-// Re-export universal adapter
-pub use universal::{
-    CandidateVector, DistanceComputationRequest, DistanceComputationResult,
-    UniversalDistanceAdapter,
-};
 
 // InsertResult structure
 #[derive(Debug, Clone)]

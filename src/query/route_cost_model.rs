@@ -161,7 +161,7 @@ impl VectorCacheOutcome {
 /// intent and completed cache outcome are durable evidence but not cell
 /// dimensions: either would prevent a truthful exact-vs-ANN comparison.
 pub fn vector_access_shape(access: &VectorAccessTrace) -> String {
-    format!(
+    let mut shape = format!(
         "vector/engine={}/dim={}/k={}/filter={}/storage={}/cache_policy={}",
         access.engine,
         access.dimensions,
@@ -169,7 +169,19 @@ pub fn vector_access_shape(access: &VectorAccessTrace) -> String {
         if access.has_filter { "yes" } else { "no" },
         access.storage_scope.as_str(),
         access.cache_policy.as_str(),
-    )
+    );
+    // ADR-104 D4: a shortlist multiplier or a probe count the query named changes what
+    // the access costs, so it belongs to the cell. The legacy policy adds nothing: every
+    // cell observed before either could be named keeps its identity.
+    if let Some(shortlist) = &access.shortlist {
+        if let Some(multiplier) = shortlist.multiplier {
+            shape.push_str(&format!("/shortlist=kx{multiplier}"));
+        }
+        if let Some(coarse_nprobe) = shortlist.coarse_nprobe {
+            shape.push_str(&format!("/nprobe={coarse_nprobe}"));
+        }
+    }
+    shape
 }
 
 /// Fold a completed vector query into the shared measured-cost cell store.
@@ -890,7 +902,6 @@ fn parse_backend_label(label: &str) -> Option<ComputeBackend> {
         "Native(Volcano)" => Some(ComputeBackend::Native),
         "DataFusionLocal" => Some(ComputeBackend::DataFusionLocal),
         "DataFusionDistributed" => Some(ComputeBackend::DataFusionDistributed),
-        "PolarsLocal" => Some(ComputeBackend::PolarsLocal),
         "DuckDbCompat" => Some(ComputeBackend::DuckDbCompat),
         _ => label
             .strip_prefix("ExternalDelegated(")
@@ -1433,6 +1444,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vector_cost_cells_name_a_shortlist_the_query_named() {
+        use crate::observability::io_trace::{
+            VectorAccessPath, VectorCachePolicy, VectorSearchIntent, VectorShortlistTrace,
+            VectorStorageScope,
+        };
+
+        let legacy = VectorAccessTrace {
+            engine: "sst".to_string(),
+            dimensions: 128,
+            top_k: 10,
+            has_filter: false,
+            requested_mode: VectorSearchIntent::Adaptive,
+            actual_path: VectorAccessPath::Ann,
+            storage_scope: VectorStorageScope::Local,
+            cache_policy: VectorCachePolicy::Full,
+            shortlist: None,
+        };
+        let base = "vector/engine=sst/dim=128/k=10/filter=no/storage=local/cache_policy=full";
+        assert_eq!(vector_access_shape(&legacy), base);
+
+        // The legacy policy, reported: the same cell as before it could be reported.
+        let formula = VectorAccessTrace {
+            shortlist: Some(VectorShortlistTrace {
+                multiplier: None,
+                source: "formula".to_string(),
+                coarse_nprobe: None,
+            }),
+            ..legacy.clone()
+        };
+        assert_eq!(vector_access_shape(&formula), base);
+
+        let named = VectorAccessTrace {
+            shortlist: Some(VectorShortlistTrace {
+                multiplier: Some(20),
+                source: "collection".to_string(),
+                coarse_nprobe: Some(16),
+            }),
+            ..legacy
+        };
+        assert_eq!(
+            vector_access_shape(&named),
+            format!("{base}/shortlist=kx20/nprobe=16")
+        );
+    }
+
+    #[test]
     fn vector_cost_cells_use_route_time_cache_policy_not_completed_outcome() {
         use crate::observability::io_trace::{
             VectorAccessPath, VectorCachePolicy, VectorSearchIntent, VectorStorageScope,
@@ -1447,6 +1504,7 @@ mod tests {
             actual_path: VectorAccessPath::Exact,
             storage_scope: VectorStorageScope::Remote,
             cache_policy: VectorCachePolicy::Full,
+            shortlist: None,
         };
         let cold = IoTraceSnapshot {
             get_ops: 1,
@@ -1504,6 +1562,7 @@ mod tests {
 
         let disabled = VectorAccessTrace {
             cache_policy: VectorCachePolicy::Disabled,
+            shortlist: None,
             ..enabled.clone()
         };
         assert_ne!(
@@ -1588,6 +1647,7 @@ mod tests {
             actual_path: VectorAccessPath::Ann,
             storage_scope: VectorStorageScope::Local,
             cache_policy: policy,
+            shortlist: None,
         };
 
         // Disabled policy + physical GETs ⇒ Bypass, with and without io-trace.
@@ -1652,6 +1712,7 @@ mod tests {
                 actual_path: VectorAccessPath::Exact,
                 storage_scope: crate::observability::io_trace::VectorStorageScope::Local,
                 cache_policy: VectorCachePolicy::Unknown,
+                shortlist: None,
             }],
             get_ops: 1,
             ..Default::default()
@@ -1661,6 +1722,7 @@ mod tests {
         let unknown_outcome = IoTraceSnapshot {
             vector_accesses: vec![VectorAccessTrace {
                 cache_policy: VectorCachePolicy::Disabled,
+                shortlist: None,
                 ..unknown_policy.vector_accesses[0].clone()
             }],
             ..Default::default()
@@ -2161,6 +2223,7 @@ mod tests {
             actual_path: VectorAccessPath::Exact,
             storage_scope: crate::observability::io_trace::VectorStorageScope::Local,
             cache_policy: VectorCachePolicy::Disabled,
+            shortlist: None,
         };
         let model = RouteCostModel::new();
         let single = IoTraceSnapshot {
@@ -2659,6 +2722,23 @@ mod tests {
                 .any(|c| backend_label(&c.backend) == "DuckDbCompat"),
             "a build without the duckdb feature must never rank DuckDbCompat"
         );
+    }
+
+    /// A label is the cost table's key: every backend must read back from
+    /// the label it is written under.
+    #[test]
+    fn every_backend_label_parses_back_to_its_backend() {
+        for backend in [
+            ComputeBackend::Native,
+            ComputeBackend::DataFusionLocal,
+            ComputeBackend::DataFusionDistributed,
+            ComputeBackend::DuckDbCompat,
+            ComputeBackend::ExternalDelegated("trino".to_string()),
+        ] {
+            let label = backend_label(&backend);
+            assert_eq!(parse_backend_label(&label), Some(backend), "{label}");
+        }
+        assert_eq!(parse_backend_label("PolarsLocal"), None);
     }
 
     #[test]

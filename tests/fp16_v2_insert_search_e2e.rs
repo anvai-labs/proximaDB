@@ -2,7 +2,7 @@
 //!
 //! Existing coverage:
 //! - `fp16_network_e2e::rest_insert_into_fp16_collection_increments_canonical_bytes_metric`
-//!   proves v1 INSERT updates the canonical_bytes metric, but never
+//!   proves an INSERT is counted in the ingested-bytes metric, but never
 //!   reads the records back.
 //! - `fp16_rust_sdk_e2e` and friends prove CREATE-only round-trips.
 //!
@@ -12,97 +12,43 @@
 //! query vector that exactly matches a stored record. Bounded by fp16
 //! quantisation tolerance.
 
-use std::net::TcpListener;
+#[path = "common/metrics_scrape.rs"]
+mod metrics_scrape;
+
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use serde_json::json;
-use tempfile::TempDir;
 use tokio::time::sleep;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::TestPgServer;
+
+/// The shared in-process server with this file's env gate set before it boots.
+async fn start_server() -> anyhow::Result<TestPgServer> {
+    unsafe {
+        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
+    }
+    TestPgServer::start().await
 }
 
-struct V2InsertSearchServer {
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
-
-impl V2InsertSearchServer {
-    async fn start() -> anyhow::Result<Self> {
-        unsafe {
-            std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-        }
-
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let flight_port = free_port();
-        let pg_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.arrow_flight_port = flight_port;
-        config.api.pg_port = Some(pg_port);
-        config.api.unified_mode = false;
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match http_client.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!("REST didn't become ready in 15s");
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-
-        Ok(Self {
-            rest_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
-    }
-
-    fn base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-}
-
-impl Drop for V2InsertSearchServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+/// POST `records` to `collection`'s v2 batch route; anything but a 2xx fails.
+async fn insert_records(
+    http: &reqwest::Client,
+    server: &TestPgServer,
+    collection: &str,
+    records: &[serde_json::Value],
+) {
+    let url = format!(
+        "{}/api/v2/collections/{collection}/records/batch",
+        server.rest_url()
+    );
+    let response = http.post(url).json(&json!({ "records": records })).send();
+    let response = response.await.expect("v2 insert");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    assert!(status.is_success(), "v2 insert: {status} {body}");
 }
 
 /// Insert vectors via v2 records/batch into an fp16 collection, then
@@ -124,7 +70,7 @@ impl Drop for V2InsertSearchServer {
 /// match query proves the fp16 round-trip preserves direction).
 /// Proves the v2 records/batch INSERT path converts vectors to the
 /// collection's canonical precision (fp16 here) at write time, by
-/// scraping the per-precision canonical_bytes Prometheus metric.
+/// scraping the per-precision ingested-bytes metric.
 ///
 /// Pre-fix: the v2 handler skipped the precision coercion that v1 does
 /// — records arrived as fp32 off the wire and the metric accumulated
@@ -136,14 +82,14 @@ impl Drop for V2InsertSearchServer {
 /// **RE-ENABLED 2026-05-28 (TD-080 closure)** — this test was briefly
 /// `#[ignore]`'d during the round-1 reconciliation because the embedded
 /// `ProximaDB::new` path didn't register a default catalog, so
-/// `precision_resolver` never wired and fp16 records emitted canonical_bytes
+/// `precision_resolver` never wired and fp16 records were counted
 /// under `precision="fp32"`. Fixed in `SharedServices::new` by explicitly
 /// calling `catalog_manager.set_default_catalog("default")` after creating
 /// the native catalog; the resolver now wires in both test harnesses and
 /// production. Reconciliation: TD-080 in `docs/10-quality/TECHNICAL_DEBT.adoc`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_v2_insert_into_fp16_collection_accumulates_canonical_bytes_metric() {
-    let server = V2InsertSearchServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
@@ -161,7 +107,7 @@ async fn rest_v2_insert_into_fp16_collection_accumulates_canonical_bytes_metric(
     let n: usize = 8;
 
     let create_resp = http
-        .post(format!("{}/api/v2/collections", server.base_url()))
+        .post(format!("{}/api/v2/collections", server.rest_url()))
         .json(&json!({
             "name": name,
             "dimension": dim,
@@ -188,29 +134,11 @@ async fn rest_v2_insert_into_fp16_collection_accumulates_canonical_bytes_metric(
             json!({ "id": format!("rec-{i}"), "vector": v })
         })
         .collect();
-    let insert_resp = http
-        .post(format!(
-            "{}/api/v2/collections/{}/records/batch",
-            server.base_url(),
-            name
-        ))
-        .json(&json!({ "records": records }))
-        .send()
-        .await
-        .expect("v2 insert");
-    let insert_status = insert_resp.status();
-    let insert_body = insert_resp.text().await.unwrap_or_default();
-    assert!(
-        insert_status.is_success(),
-        "v2 insert: {insert_status} {insert_body}"
-    );
+    insert_records(&http, &server, &name, &records).await;
 
-    // Brief settling — PerBatch sync flushes inline but metric update
-    // may be on a different task.
-    sleep(Duration::from_millis(500)).await;
-
+    // Counted before the insert was answered: no wait.
     let scrape = http
-        .get(format!("{}/metrics/prometheus", server.base_url()))
+        .get(format!("{}/metrics/prometheus", server.rest_url()))
         .send()
         .await
         .expect("scrape")
@@ -219,28 +147,14 @@ async fn rest_v2_insert_into_fp16_collection_accumulates_canonical_bytes_metric(
         .expect("text");
 
     let expected: i64 = (n as i64) * (dim as i64) * 2; // fp16 = 2 B/element
-    let prefix = "proximadb_embedding_precision_canonical_bytes";
-    let coll_label = format!(r#"collection="{}""#, name);
-    let mut observed: Option<i64> = None;
-    for line in scrape.lines() {
-        if !line.starts_with(prefix) {
-            continue;
-        }
-        if !line.contains(&coll_label) || !line.contains(r#"precision="fp16""#) {
-            continue;
-        }
-        if let Some((_, tail)) = line.split_once('}')
-            && let Ok(v) = tail.trim().parse::<i64>()
-        {
-            observed = Some(v);
-            break;
-        }
-    }
     assert_eq!(
-        observed,
-        Some(expected),
-        "v2 INSERT should accumulate {prefix}{{collection={name},precision=fp16}} = {expected} \
-         ({n} × {dim} × 2 B/fp16). Got {observed:?}."
+        metrics_scrape::samples(
+            &scrape,
+            metrics_scrape::INGESTED_BYTES,
+            &[("collection", &name), ("precision", "fp16")],
+        ),
+        [expected],
+        "a v2 insert into {name} counts {n} × {dim} × 2 B/fp16, once. Scrape:\n{scrape}"
     );
 }
 
@@ -260,7 +174,7 @@ async fn rest_v2_insert_into_fp16_collection_accumulates_canonical_bytes_metric(
 /// Each fix is annotated inline; this test is the regression gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_v2_insert_and_search_fp16_collection_round_trips() {
-    let server = V2InsertSearchServer::start().await.expect("server start");
+    let server = start_server().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
@@ -279,7 +193,7 @@ async fn rest_v2_insert_and_search_fp16_collection_round_trips() {
 
     // 1. CREATE via v2 with canonical_embedding_precision="fp16".
     let create_resp = http
-        .post(format!("{}/api/v2/collections", server.base_url()))
+        .post(format!("{}/api/v2/collections", server.rest_url()))
         .json(&json!({
             "name": name,
             "dimension": dim,
@@ -313,22 +227,7 @@ async fn rest_v2_insert_and_search_fp16_collection_round_trips() {
             })
         })
         .collect();
-    let insert_resp = http
-        .post(format!(
-            "{}/api/v2/collections/{}/records/batch",
-            server.base_url(),
-            name
-        ))
-        .json(&json!({ "records": records }))
-        .send()
-        .await
-        .expect("v2 insert");
-    let insert_status = insert_resp.status();
-    let insert_body = insert_resp.text().await.unwrap_or_default();
-    assert!(
-        insert_status.is_success(),
-        "v2 insert failed: {insert_status} {insert_body}"
-    );
+    insert_records(&http, &server, &name, &records).await;
 
     // 3. Settling — matches api_v2_integration_test::test_search_basic
     // (1s). Index update lags the insert reply.
@@ -342,7 +241,7 @@ async fn rest_v2_insert_and_search_fp16_collection_round_trips() {
     let search_resp = http
         .post(format!(
             "{}/api/v2/collections/{}/search",
-            server.base_url(),
+            server.rest_url(),
             name
         ))
         .json(&json!({

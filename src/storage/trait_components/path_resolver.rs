@@ -502,6 +502,30 @@ pub(crate) fn is_typed_triple([account, namespace, collection]: [&str; 3]) -> bo
         })
 }
 
+/// Whose bytes a storage location holds, for sharing a cache fairly: the
+/// `tenants/{tenant}` or, without one, the `accounts/{account}` part of it;
+/// empty for a location that names neither (the default tenant's
+/// `{base}/{collection}`). The LAST such part counts: the server appends it to a
+/// base that an operator, or a client's `storage_path`, chose and that may hold
+/// such a segment itself. (In the untyped layout a tenant named `tenants` is
+/// seen as one owner per collection.) Not an isolation boundary, so it does not validate.
+pub(crate) fn storage_owner(location: &str) -> &str {
+    ["tenants", "accounts"]
+        .into_iter()
+        .find_map(|kind| {
+            let start = location.rmatch_indices(kind).find_map(|(at, _)| {
+                let after = at + kind.len();
+                let whole_segment = (at == 0 || location[..at].ends_with('/'))
+                    && location[after..].starts_with('/');
+                whole_segment.then_some(at)
+            })?;
+            let id = start + kind.len() + 1;
+            let len = location[id..].find('/').filter(|len| *len > 0)?;
+            Some(&location[start..id + len])
+        })
+        .unwrap_or("")
+}
+
 /// `true` when `key` has an empty segment: it starts with `/` or contains
 /// `//`. No builder here emits one, and no inverse reads a key that has it.
 pub(crate) fn has_empty_segment(key: &str) -> bool {
@@ -1253,18 +1277,14 @@ impl DrPathBuilder {
 
     /// Canonical validation for a single tenant-isolated path ID segment
     /// (tenant_id / namespace_id / collection_id). Rejects empty, non-ASCII,
-    /// path-separator/NUL, whitespace, and `..` traversal. Public so callers
+    /// path separators, NUL, whitespace, relative dot segments and reserved
+    /// system IDs. Public so callers
     /// that must build a path before the full `CatalogNamespace` is available
     /// (e.g. the warehouse materializer over the not-yet-backfilled native
     /// catalog) can apply the same injection/traversal guard per segment.
     pub fn validate_id(field: &'static str, value: &str) -> Result<(), PathResolverError> {
-        if value.is_empty() {
-            return Err(PathResolverError::InvalidId {
-                field,
-                value: value.to_string(),
-                reason: "must not be empty",
-            });
-        }
+        use proximadb_tenant::PathSegmentError;
+
         if !value.is_ascii() {
             return Err(PathResolverError::InvalidId {
                 field,
@@ -1272,31 +1292,21 @@ impl DrPathBuilder {
                 reason: "must be ASCII",
             });
         }
-        for ch in value.chars() {
-            // Forbid characters that could escape the prefix, traverse
-            // up the tree, or break provider rule filters.
-            if matches!(ch, '/' | '\\' | '\0') {
-                return Err(PathResolverError::InvalidId {
-                    field,
-                    value: value.to_string(),
-                    reason: "must not contain path separators or NUL",
-                });
-            }
-            if ch.is_whitespace() {
-                return Err(PathResolverError::InvalidId {
-                    field,
-                    value: value.to_string(),
-                    reason: "must not contain whitespace",
-                });
-            }
-        }
-        if value.contains("..") {
-            return Err(PathResolverError::InvalidId {
+        proximadb_tenant::validate_path_segment(value).map_err(|error| {
+            let reason = match error {
+                PathSegmentError::Empty => "must not be empty",
+                PathSegmentError::InvalidChar('.') => "must not contain traversal sequence",
+                PathSegmentError::InvalidChar(ch) if ch.is_whitespace() => {
+                    "must not contain whitespace"
+                }
+                PathSegmentError::InvalidChar(_) => "must not contain path separators or NUL",
+            };
+            PathResolverError::InvalidId {
                 field,
                 value: value.to_string(),
-                reason: "must not contain traversal sequence",
-            });
-        }
+                reason,
+            }
+        })?;
         // TD-164: reserve the underscore-prefixed system segments so a
         // user-supplied id (tenant / namespace / collection / operator subpath)
         // can never collide with a control-plane or per-tenant system subtree
@@ -1924,6 +1934,31 @@ mod tests {
     }
 
     #[test]
+    fn the_storage_owner_is_the_tenant_then_the_account() {
+        for (location, owner) in [
+            ("s3://b/base/tenants/acme/7/data/L1.pax", "tenants/acme"),
+            (
+                "/d/tenants/acme/accounts/000001/001/000002/data/L1.pax",
+                "tenants/acme",
+            ),
+            (
+                "az://c/accounts/000001/001/000002/data/L1.pax",
+                "accounts/000001",
+            ),
+            ("tenants/acme/x", "tenants/acme"),
+            (
+                "s3://b/tenants/prod/tenants/acme/7/data/L1.pax",
+                "tenants/acme",
+            ),
+            ("s3://b/my-tenants/acme/7/data/L1.pax", ""),
+            ("s3://b/base/7/data/L1.pax", ""),
+            ("s3://b/tenants//x", ""),
+        ] {
+            assert_eq!(super::storage_owner(location), owner, "{location}");
+        }
+    }
+
+    #[test]
     fn legacy_flat_render_when_account_absent() {
         // No account → byte-identical to the pre-Phase-5 contract (mixed-safe).
         let ns = dr_addressable_namespace();
@@ -2373,10 +2408,11 @@ mod tests {
 
     /// Ids `validate_id` accepts, including ones that differ only in case or
     /// punctuation and ones that look like a path of their own.
-    const ACCEPTED_IDS: [&str; 9] = ["a_b", "a.b", ".", "ABC", "abc", "a-b", "-", "0", "_x"];
+    const ACCEPTED_IDS: [&str; 8] = ["a_b", "a.b", "ABC", "abc", "a-b", "-", "0", "_x"];
     /// Ids `validate_id` refuses: separators, whitespace, traversal, empty,
     /// non-ASCII and the reserved system segments.
-    const REFUSED_IDS: [&str; 11] = [
+    const REFUSED_IDS: [&str; 12] = [
+        ".",
         "a/b",
         "a b",
         "..",
@@ -2614,7 +2650,7 @@ mod tests {
             (None, "ABC"),
             (None, "abc"),
             (None, "a_b"),
-            (None, "."),
+            (Some("acct_acme"), "sales.us"),
         ] {
             let sys = DrPathBuilder::build_tenant_system(account, tenant).unwrap();
             for prefix in [

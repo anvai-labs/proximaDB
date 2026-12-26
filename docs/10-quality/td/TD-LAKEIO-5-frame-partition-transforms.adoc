@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: Apache-2.0
+= TD-LAKEIO-5: Frame partition transforms in ProximaDB and the Python DataFrame
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | Open. Filed 2026-12-17.
+| Priority | P2
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D4; owning contracts pgdatalake https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[06h], https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06g-arrow-transforms.md[06g], https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/02g-predicate-evidence.md[02g], https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/01k-execution-decision.md[01k], https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/05d-parquet-emission.md[05d] and https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/07-transactions.md[07], all at `bd61f878f1c`
+| Depends on | 06h Group 6 (Frame crate) and F4 (expression subset); TD-LAKEIO-1 (row-policy and mask parity); TD-LAKEIO-4 (Admission, required by F7 isolation); ADR-101 acceptance for evidence
+| Stop condition | Stop if Frame execution cannot be reported separately from DataFusion and native execution.
+|===
+
+== Problem
+
+ProximaDB's Python DataFrame (`crates/binding/proximadb-embedded/src/python_dataframe.rs`)
+has no `mapInArrow`, `foreach` or `foreachPartition`, and its actions
+materialize. Partition transforms need defined retry and idempotency
+semantics.
+
+== Scope decided (owner, 2026-12-24; ADR-105 §3.2)
+
+Python first; a Rust-facing DataFrame API is a later goal and is not in this TD. The transforms
+take Arrow record batches one partition at a time, and return them except for the sink action.
+Arbitrary closures over rows with lineage, as in Spark's RDD, are out of scope.
+
+Not part of the owner's decision, a fact for this work: the binding's `execute_distributed`
+method only calls `sql` today, whatever its comment says. What happens to it is to be decided
+with this work.
+
+== Plan
+
+. Consume the Anvai Frame (06h F3, F4, F7, F8) for the narrow prefix of a plan
+  over each ScanUnit, through the adapter crate (ADR-102 D2). The
+  fragment enters as a physical `ExecutionPlan` adapter; the Frame plan
+  never replaces or extends the logical IR (ADR-097 D1). Wide operators
+  stay in DataFusion or native operators.
+. Add lazy streaming actions in the embedded build outside the server
+  workspace (ADR-102 D2), wrapping the `proximadb-embedded` DataFrame:
+  `map_batches`, `map_partitions`, `foreach_partition`, and an Arrow C
+  stream export. `proximadb-embedded` gains no feature or dependency for
+  them. The Python binding releases the GIL around `run_partition`, and a
+  Python Authority is consulted only on the caller's thread (06h Decision 3).
+. Report Frame, native and DataFusion execution separately (06h F10).
+
+== Acceptance
+
+The 06h Frame acceptance vectors pass in ProximaDB, including empty
+partitions, revocation during a callback and a writer failure after
+partial output. The F9 vector runs against an export sink outside
+ProximaDB-managed tables (ADR-102 D2), and only on the Writer's released
+artifacts once the Writer has its own release receipts; until both hold,
+the Frame declines `write` (06h Group 8F). On a table with a row policy or
+mask, the policy applies before any callback sees a batch, or the Frame
+refuses before any object request (ADR-097 S9).
+
+== Proposed terminal table action (2026-12-21)
+
+Evaluate the proposed
+https://github.com/anvai-labs/pgdatalake/blob/4ad78460cc28dbf022ccb2eb6fee80167b1c5874/specs/lakehouse/modules/06k-arrow-table-writes.md[06k table action]
+and its
+https://github.com/anvai-labs/pgdatalake/blob/4ad78460cc28dbf022ccb2eb6fee80167b1c5874/specs/lakehouse/modules/06h-lake-io-frame.md[06h F9 extension]
+under ADR-102 D2. This reference pins the design under evaluation.
+The released adapter pin and existing adoption remain unchanged. The first integration is a single-node export to an
+explicitly writable, unpartitioned Iceberg target. No syntax or runtime
+capability is enabled by this proposal. The 8F release and authority
+gates above still apply.
+
+=== Current boundaries
+
+At `de4edbe98`, `src/query/table_write_plan.rs` expresses
+append and overwrite intent. CTAS needs a distinct staged-create intent.
+Routing alone cannot execute these operations. The frontend rejects CTAS. `src/services/dml/mod.rs`
+refuses writes to external file tables. In
+`src/query/table_write_executor.rs` the record-store source reader
+rejects a query source. The DataFusion table writer's Parquet branch
+awaits each write of a batch of records. Preserve these refusals until
+a separately authorized end-to-end route can replace each one.
+
+....
+ SQL or DataFrame -> one logical plan -> admitted physical operators
+                                               |
+                                    Arrow output partitions
+                                     /                    \
+                        client requested rows         table action
+                         PGWire / Flight             bounded writers
+                                                           |
+                                                   complete receipts
+                                                           |
+                                               single publisher + fence
+                                                           |
+                                                  command completion
+....
+
+=== Durability and routing
+
+Reuse the write-intent router. Its default bulk hints are 500 rows or
+2 MiB in `crates/horizontal/proximadb-write-intent/src/write_intent.rs`.
+These guide selection inside eligible routes. Direct append also needs
+durability authority, batch-local constraint sufficiency and the parent
+delete guard. The DataFusion executor already has a `BulkAppendCommit`
+branch that writes parts via the object-store bridge without calling the
+record mutation loop. It does not establish a SQL export capability.
+
+* An Iceberg-authoritative bulk export writes immutable objects directly.
+  Preserve the existing manifest publisher and snapshot guard. Require
+  zero per-row WAL mutations and zero client data rows. A durable
+  operation marker and outcome reconciliation still apply. No global
+  switch disables WAL. For an external-only destination without direct
+  authority, refuse instead of writing a local copy.
+* Small transactional VALUES inserts normally use `WalCurrentState`.
+  Keep the same contract for managed current-state data regardless of
+  statement size. Preserve existing constraints, index and recovery
+  obligations. An estimated row count never grants authority.
+* One CTAS has one target even with multiple source tables. Freeze each
+  input binding once per operation and preserve the pins on retry.
+  Workers emit files only. Publish the target once after full coverage,
+  with zero source commits. A one-row CTAS still needs atomic creation.
+  Independent source pins give no global timestamp. Reject an unmet
+  common-snapshot requirement or a multi-target atomic operation.
+
+=== Plan and ownership
+
+. Extend existing table-write planning and routing with a terminal
+  consumer for typed physical output. Reuse the same bound source
+  plan and the streaming seam of TD-LAKEIO-2. No SQL text replanning
+  inside the writer. No Arrow to record to Arrow conversion. No result
+  client or result-cache round trip. Reject unsupported RETURNING and
+  transaction shapes before opening sources.
+. Keep pinned external bindings read-only. A distinct export capability
+  must identify the target catalog, namespace, permitted location,
+  operation, schema and expected head or create intent. Check tenant,
+  row policies, masks, source permissions and destination privileges
+  independently. Deny aliasing by UUID and storage overlap. Recheck
+  revocation before publication. Never infer write permission from a
+  catalog-cache hit, Flight ticket or user-supplied object URI.
+. Push only proven filters and projections into the governed scan.
+  Preserve residuals and required hidden columns. Feed the terminal
+  partition stream after any global operator. Borrow compatible Arrow
+  arrays with retained charges. Budget copies, output codecs, queues,
+  receipts and in-flight uploads against TD-LAKEIO-4. The host allocates
+  worker slots across all partitions. Keep the shared 05d layout policy.
+  Never create a file per RecordBatch. A blocked writer must stop its
+  producer without preventing funded writers from draining.
+. For external exports, the released F9 adapter may prepare immutable
+  files only. Route validated receipts through the authorized Iceberg
+  publisher under ADR-097 D3. No parallel metadata logs. A destination
+  the publisher cannot conditionally commit is unsupported. Managed
+  tables keep S1–S4, WAL, system columns and ParquetWritePolicy. Any
+  vectorized managed ingestion needs its own ADR-097 decision.
+. Commit once after validating every expected output unit and its
+  attempt fence. CTAS needs an atomic staged create. Append checks
+  target identity and head. Full overwrite requires exact live-file
+  replacement at the pinned head. Reject deletes and partition overwrite
+  initially. Keep old pins readable. Never implement overwrite as two
+  visible transactions. Reconcile an ambiguous reply by durable operation
+  identity before retrying or deleting output. Return affected rows only
+  after the operation is known committed.
+
+=== Qualification sequence
+
+. Compare 1, 2 and 100 VALUES rows, both sides of each bulk threshold
+  and an unknown-size SELECT. Count row mutations, uploads, catalog
+  commits and effects after restart. Include a two-source join CTAS.
+. Pin the present refusals. Prove an unauthorized operation makes no
+  write request. Compare a typed stream against an independent Iceberg
+  and Arrow oracle, including empty input, NULLs, decimals and residuals.
+. Start with one writer on filtered append. Require first upload before
+  source EOF on forced rollover. Show zero client result rows, bounded
+  bytes as input grows and one committed snapshot. Count actual source
+  files, row groups, data requests and bytes with pruning on and off.
+. Compare one, two and four writer slots with the same source pins,
+  output policy and total CPU and memory. Record time to first upload,
+  overlap, finalization, request cost, file size distribution and peak
+  charged bytes. Separate catalog time from file I/O. A Python prototype
+  is only a feasibility control. It cannot qualify this native route.
+. Then gate CTAS and full overwrite on failed lanes, stale heads, lost
+  replies, restart, cancellation and reads at both pins. Confirm that
+  a missing or duplicate unit cannot publish. Empty overwrite clears
+  the target. Empty CTAS creates the typed table.
+. Keep source-file reuse disabled. Even an identity projection can
+  become unreadable after source expiration. Require the complete
+  ownership, retention, delete and layout proofs in 06k before a future
+  metadata-only path. Report data bytes and metadata traffic separately.

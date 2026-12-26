@@ -316,7 +316,15 @@ impl VectorIndex for FlatIndex {
             neighbors.push(Neighbor { id, distance });
         }
 
-        neighbors.sort_by(|a, b| a.distance.partial_cmp(&b.distance).unwrap());
+        // Sort NaN distances unconditionally last regardless of sign bit:
+        // IEEE 754 `f32::total_cmp` orders `-qNaN` (produced by x86_64 `0.0 / 0.0`)
+        // before finite numbers.
+        neighbors.sort_by(|a, b| match (a.distance.is_nan(), b.distance.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => a.distance.total_cmp(&b.distance),
+        });
         neighbors.truncate(k);
         Ok(neighbors)
     }
@@ -425,5 +433,24 @@ mod tests {
         let stats = index.stats();
         assert_eq!(stats.count, 0);
         assert_eq!(stats.dimension, 3);
+    }
+
+    #[test]
+    fn test_flat_index_search_handles_nan_without_panic() {
+        let mut index = FlatIndex::new(2, DistanceMetric::Cosine);
+        // Zero vector produces NaN cosine distance (0.0 / 0.0: +qNaN on aarch64,
+        // -qNaN on x86_64); explicit negative qNaN exercises the sign-bit case on
+        // every architecture.
+        index.add_vector(1, vec![0.0, 0.0]).unwrap();
+        index
+            .add_vector(3, vec![f32::from_bits(0xFFC0_0000), 0.0])
+            .unwrap();
+        index.add_vector(2, vec![1.0, 0.0]).unwrap();
+
+        let results = index.search(&[1.0, 0.0], 3).unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].id, 2);
+        assert!(results[1].distance.is_nan());
+        assert!(results[2].distance.is_nan());
     }
 }

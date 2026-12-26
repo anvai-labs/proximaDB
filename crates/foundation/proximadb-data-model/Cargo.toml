@@ -18,9 +18,13 @@ arrow-schema = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 rmp-serde = "1.1"
+dashmap.workspace = true
+proximadb-kernel.workspace = true
 proximadb-proto.workspace = true
-proximadb-interner.workspace = true
 prost-types.workspace = true
+
+[dev-dependencies]
+bincode.workspace = true
 
 [lints]
 workspace = true

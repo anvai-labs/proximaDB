@@ -150,7 +150,7 @@ crate::forward_filesystem_impl! {
         as_any, filesystem_type, supports_mmap, range_coalesce_policy, read_ranges,
         get_mmap, write, publish_immutable_file, supports_bounded_local_file_write, write_local_file,
         write_if_absent, append, supports_append, supports_conditional_replace, exists,
-        metadata, list, create_dir, create_dir_all, copy, move_file, sync, sync_file,
+        metadata, list, create_dir, create_dir_all, copy, copy_with_options, move_file, sync, sync_file,
         sync_data, open_file,
     ];
     {
@@ -161,6 +161,13 @@ crate::forward_filesystem_impl! {
             }
             self.inner.read(path).await
         }
+        async fn read_pinned_range(&self, request: crate::PinnedRange<'_>) -> FsResult<bytes::Bytes> {
+            if let Some(error) = self.read_fault(request.pin().path()) {
+                return Err(error);
+            }
+            self.inner.read_pinned_range(request).await
+        }
+
         async fn read_range(&self, path: &str, offset: u64, length: u64) -> FsResult<Vec<u8>> {
             if let Some(error) = self.read_fault(path) {
                 return Err(error);

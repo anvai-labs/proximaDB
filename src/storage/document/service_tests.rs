@@ -88,6 +88,75 @@ impl UnifiedStorageFormat for MockStorageEngine {
     }
 }
 
+/// In-memory `RecordStore` + `RecordScan` (= `RecordStorage`) double for
+/// canonical-document-store unit tests.
+#[cfg(feature = "canonical-document-store")]
+#[derive(Default)]
+struct InMemoryRecordStore {
+    records: dashmap::DashMap<String, proximadb_records::ProximaRecord>,
+}
+
+#[cfg(feature = "canonical-document-store")]
+#[async_trait]
+impl proximadb_records::RecordStore for InMemoryRecordStore {
+    async fn upsert_record(
+        &self,
+        record: proximadb_records::ProximaRecord,
+    ) -> proximadb_records::RecordStoreResult<proximadb_records::ProximaRecord> {
+        self.records.insert(record.oid.clone(), record.clone());
+        Ok(record)
+    }
+
+    async fn get_record(
+        &self,
+        key: &proximadb_records::RecordKey,
+    ) -> proximadb_records::RecordStoreResult<Option<proximadb_records::ProximaRecord>> {
+        Ok(self
+            .records
+            .get(&key.oid)
+            .map(|entry| entry.value().clone()))
+    }
+
+    async fn delete_record(
+        &self,
+        key: &proximadb_records::RecordKey,
+    ) -> proximadb_records::RecordStoreResult<bool> {
+        Ok(self.records.remove(&key.oid).is_some())
+    }
+}
+
+#[cfg(feature = "canonical-document-store")]
+#[async_trait]
+impl proximadb_records::RecordScan for InMemoryRecordStore {
+    async fn scan_records(
+        &self,
+        limit: usize,
+    ) -> proximadb_records::RecordStoreResult<Vec<proximadb_records::ProximaRecord>> {
+        Ok(self
+            .records
+            .iter()
+            .take(limit)
+            .map(|entry| entry.value().clone())
+            .collect())
+    }
+
+    async fn scan_records_with_options(
+        &self,
+        options: proximadb_records::RecordScanOptions,
+    ) -> proximadb_records::RecordStoreResult<Vec<proximadb_records::ProximaRecord>> {
+        let limit = options.limit.unwrap_or(usize::MAX);
+        Ok(self
+            .records
+            .iter()
+            .filter_map(|entry| {
+                let record = entry.value();
+                options.matches_record(record).then(|| record.clone())
+            })
+            .take(limit)
+            .collect())
+    }
+}
+
 // =========================================================================
 // Helpers
 // =========================================================================
@@ -626,12 +695,10 @@ async fn create_collection_without_route_stays_legacy_no_panic() {
 /// Set up a canonical-record-backed service with a pre-created collection.
 #[cfg(feature = "canonical-document-store")]
 async fn canonical_service_with_collection(collection_name: &str) -> DocumentService {
-    use crate::storage::engines::cedar::CedarEngine;
     use proximadb_records::RecordStorage;
 
-    let cedar = Arc::new(CedarEngine::new().expect("cedar engine"));
-    let storage_engine: Arc<dyn UnifiedStorageFormat> = cedar.clone();
-    let record_store: Arc<dyn RecordStorage> = cedar;
+    let storage_engine: Arc<dyn UnifiedStorageFormat> = Arc::new(MockStorageEngine);
+    let record_store: Arc<dyn RecordStorage> = Arc::new(InMemoryRecordStore::default());
     let svc = DocumentService::with_canonical_record_store(storage_engine, record_store);
 
     svc.create_collection(
@@ -1168,12 +1235,10 @@ async fn test_canonical_document_service_parity_with_legacy_path() {
 #[cfg(feature = "canonical-document-store")]
 #[tokio::test]
 async fn test_canonical_document_query_uses_record_oid_projection_keys() {
-    use crate::storage::engines::cedar::CedarEngine;
     use proximadb_records::RecordStorage;
 
-    let cedar = Arc::new(CedarEngine::new().expect("cedar engine"));
-    let storage_engine: Arc<dyn UnifiedStorageFormat> = cedar.clone();
-    let record_store: Arc<dyn RecordStorage> = cedar;
+    let storage_engine: Arc<dyn UnifiedStorageFormat> = Arc::new(MockStorageEngine);
+    let record_store: Arc<dyn RecordStorage> = Arc::new(InMemoryRecordStore::default());
     let svc = DocumentService::with_canonical_record_store(storage_engine, record_store);
 
     svc.create_collection(
@@ -1242,7 +1307,6 @@ async fn test_canonical_document_query_uses_record_oid_projection_keys() {
 #[cfg(feature = "canonical-document-store")]
 #[tokio::test]
 async fn test_canonical_document_wal_recovery_replays_into_record_store() {
-    use crate::storage::engines::cedar::CedarEngine;
     use proximadb_records::RecordStorage;
 
     let temp_dir = tempfile::tempdir().expect("temp wal dir");
@@ -1250,9 +1314,8 @@ async fn test_canonical_document_wal_recovery_replays_into_record_store() {
     let collection_id = "wal_docs_upsert";
     let document_id = "doc-upsert";
 
-    let first_cedar = Arc::new(CedarEngine::new().expect("cedar engine"));
-    let first_storage_engine: Arc<dyn UnifiedStorageFormat> = first_cedar.clone();
-    let first_record_store: Arc<dyn RecordStorage> = first_cedar;
+    let first_storage_engine: Arc<dyn UnifiedStorageFormat> = Arc::new(MockStorageEngine);
+    let first_record_store: Arc<dyn RecordStorage> = Arc::new(InMemoryRecordStore::default());
     let first = DocumentService::with_canonical_record_store_and_wal(
         first_storage_engine,
         first_record_store,
@@ -1317,9 +1380,8 @@ async fn test_canonical_document_wal_recovery_replays_into_record_store() {
     );
     drop(first);
 
-    let restarted_cedar = Arc::new(CedarEngine::new().expect("restarted cedar engine"));
-    let restarted_storage_engine: Arc<dyn UnifiedStorageFormat> = restarted_cedar.clone();
-    let restarted_record_store: Arc<dyn RecordStorage> = restarted_cedar;
+    let restarted_storage_engine: Arc<dyn UnifiedStorageFormat> = Arc::new(MockStorageEngine);
+    let restarted_record_store: Arc<dyn RecordStorage> = Arc::new(InMemoryRecordStore::default());
     let restarted_record_probe = restarted_record_store.clone();
     let restarted = DocumentService::with_canonical_record_store_and_wal(
         restarted_storage_engine,
@@ -1374,7 +1436,6 @@ async fn test_canonical_document_wal_recovery_replays_into_record_store() {
 #[cfg(feature = "canonical-document-store")]
 #[tokio::test]
 async fn test_canonical_document_wal_recovery_replays_deletes_into_record_store() {
-    use crate::storage::engines::cedar::CedarEngine;
     use proximadb_records::RecordStorage;
 
     let temp_dir = tempfile::tempdir().expect("temp wal dir");
@@ -1382,9 +1443,8 @@ async fn test_canonical_document_wal_recovery_replays_deletes_into_record_store(
     let collection_id = "wal_docs_delete";
     let document_id = "doc-delete";
 
-    let first_cedar = Arc::new(CedarEngine::new().expect("cedar engine"));
-    let first_storage_engine: Arc<dyn UnifiedStorageFormat> = first_cedar.clone();
-    let first_record_store: Arc<dyn RecordStorage> = first_cedar;
+    let first_storage_engine: Arc<dyn UnifiedStorageFormat> = Arc::new(MockStorageEngine);
+    let first_record_store: Arc<dyn RecordStorage> = Arc::new(InMemoryRecordStore::default());
     let first = DocumentService::with_canonical_record_store_and_wal(
         first_storage_engine,
         first_record_store,
@@ -1420,9 +1480,8 @@ async fn test_canonical_document_wal_recovery_replays_deletes_into_record_store(
     first.flush_wal().await.expect("flush wal");
     drop(first);
 
-    let restarted_cedar = Arc::new(CedarEngine::new().expect("restarted cedar engine"));
-    let restarted_storage_engine: Arc<dyn UnifiedStorageFormat> = restarted_cedar.clone();
-    let restarted_record_store: Arc<dyn RecordStorage> = restarted_cedar;
+    let restarted_storage_engine: Arc<dyn UnifiedStorageFormat> = Arc::new(MockStorageEngine);
+    let restarted_record_store: Arc<dyn RecordStorage> = Arc::new(InMemoryRecordStore::default());
     let restarted_record_probe = restarted_record_store.clone();
     let restarted = DocumentService::with_canonical_record_store_and_wal(
         restarted_storage_engine,

@@ -13,7 +13,6 @@
 //! this file with `cargo test --test <file> -- --test-threads=1`, so every
 //! boot in it shares one process.
 
-use std::net::TcpListener;
 use std::path::Path;
 use std::time::Duration;
 
@@ -23,17 +22,14 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::sleep;
 
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
+
 const DIM: usize = 8;
 const TENANT: &str = "acme";
 const DOCS: &str = "acme_shutdown_bytes";
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
-
 async fn boot(tmp: &TempDir) -> anyhow::Result<(ProximaDB, u16)> {
     let rest_port = free_port();
     let mut config = Config::default();
@@ -163,7 +159,7 @@ async fn bytes_at_rest_pending_at_graceful_shutdown_are_applied_before_the_serve
         insert("first", 40),
     )
     .await;
-    db.force_flush_collection(DOCS).await?;
+    db.force_flush_tenant_collection(TENANT, DOCS).await?;
     // Taking the snapshot folds the first flush's delta into the catalog.
     let after_first_flush = pax_bytes(tmp.path());
     let usage = db.tenant_storage_snapshot().await?;
@@ -178,7 +174,7 @@ async fn bytes_at_rest_pending_at_graceful_shutdown_are_applied_before_the_serve
         insert("second", 90),
     )
     .await;
-    db.force_flush_collection(DOCS).await?;
+    db.force_flush_tenant_collection(TENANT, DOCS).await?;
     let on_disk = pax_bytes(tmp.path());
     assert!(
         on_disk > after_first_flush,

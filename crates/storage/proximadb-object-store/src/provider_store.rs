@@ -25,7 +25,7 @@ use object_store::ObjectStore;
 use object_store::ObjectStoreScheme;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
-use object_store::client::{HttpConnector, ReqwestConnector};
+use object_store::client::HttpConnector;
 use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use object_store::path::Path;
 use proximadb_kernel::error::StorageError;
@@ -100,7 +100,7 @@ impl ProviderStoreOptions {
         let inner: Arc<dyn HttpConnector> = self
             .connector
             .clone()
-            .unwrap_or_else(|| Arc::new(ReqwestConnector::default()));
+            .unwrap_or_else(|| Arc::new(crate::conditional::ProviderConnector));
         let sink = match &self.sink {
             Some(sink) => MeterSinkSource::Explicit(sink.clone()),
             None => MeterSinkSource::Installed,
@@ -110,6 +110,16 @@ impl ProviderStoreOptions {
             MeteringHttpConnector::new(inner, provider, storage, sink.clone(), strict),
             sink,
         )
+    }
+}
+
+/// object_store retains the spelling of deferred options. Authority resolution
+/// and the guarded transport must interpret them exactly as the SDK does.
+pub(crate) fn sdk_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" | "y" => Some(true),
+        "0" | "false" | "off" | "no" | "n" => Some(false),
+        _ => None,
     }
 }
 
@@ -231,7 +241,11 @@ fn s3_parse_url_mirror(url: &Url) -> Result<S3UrlParsed, StorageError> {
 /// config fold), then `s3_endpoint.or(endpoint)` and the final match.
 fn s3_storage_authority(b: &AmazonS3Builder, url: Option<&Url>) -> Result<Authority, StorageError> {
     let cfg = |k: AmazonS3ConfigKey| b.get_config_value(&k).filter(|v| !v.is_empty());
-    if cfg(AmazonS3ConfigKey::S3Express).is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+    if cfg(AmazonS3ConfigKey::S3Express)
+        .as_deref()
+        .and_then(sdk_bool)
+        == Some(true)
+    {
         return Err(build_err(
             "s3",
             "S3 Express zonal endpoints are not supported by the metered factory",
@@ -264,7 +278,9 @@ fn s3_storage_authority(b: &AmazonS3Builder, url: Option<&Url>) -> Result<Author
     });
     let virtual_hosted = parsed.virtual_hosted.unwrap_or_else(|| {
         cfg(AmazonS3ConfigKey::VirtualHostedStyleRequest)
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            .as_deref()
+            .and_then(sdk_bool)
+            == Some(true)
     });
     // The path of the resolved bucket endpoint carries no authority.
     let endpoint = match (endpoint, virtual_hosted) {
@@ -360,7 +376,11 @@ fn azure_storage_authority(
     url: Option<&Url>,
 ) -> Result<Authority, StorageError> {
     let cfg = |k: AzureConfigKey| b.get_config_value(&k).filter(|v| !v.is_empty());
-    if cfg(AzureConfigKey::UseEmulator).is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+    if cfg(AzureConfigKey::UseEmulator)
+        .as_deref()
+        .and_then(sdk_bool)
+        == Some(true)
+    {
         let emulator = std::env::var("AZURITE_BLOB_STORAGE_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:10000".to_string());
         return authority_of("azure", &emulator);
@@ -375,7 +395,10 @@ fn azure_storage_authority(
         return authority_of("azure", &url);
     }
     let fabric = parsed.fabric.unwrap_or_else(|| {
-        cfg(AzureConfigKey::UseFabricEndpoint).is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        cfg(AzureConfigKey::UseFabricEndpoint)
+            .as_deref()
+            .and_then(sdk_bool)
+            == Some(true)
     });
     let account = parsed
         .account

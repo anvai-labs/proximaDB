@@ -12,9 +12,7 @@ use std::sync::Arc;
 use tracing::{debug, info};
 
 use crate::core::types::StorageEngineType;
-use crate::proto::proximadb_v1::VectorRecord;
 use crate::services::events::log::{EventLogService, event_log_service};
-use crate::storage::engines::FlushParameters;
 
 /// SST flush handler that notifies EventLog
 pub struct SstFlushHandler {
@@ -27,65 +25,6 @@ impl SstFlushHandler {
         Self {
             event_log: event_log_service(),
         }
-    }
-
-    /// Notify EventLog after successful flush (synchronous acknowledgment)
-    pub async fn notify_flush_complete(
-        &self,
-        params: &FlushParameters,
-        flushed_files: Vec<String>,
-        records: &[VectorRecord],
-    ) -> Result<()> {
-        // Only notify if EventLog service is available
-        let event_log = match &self.event_log {
-            Some(service) => service,
-            None => {
-                debug!("EventLog service not available, skipping notification");
-                return Ok(());
-            }
-        };
-
-        let collection_id = match params.collection_id.as_ref() {
-            Some(id) => id,
-            None => {
-                debug!("No collection ID in flush params, skipping EventLog notification");
-                return Ok(());
-            }
-        };
-
-        // Detect what representations we have
-        let has_quantized = params
-            .collection_config
-            .as_ref()
-            .and_then(|c| c.config.as_ref())
-            .and_then(|cfg| cfg.quantization.as_ref())
-            .and_then(|q| q.enabled)
-            .unwrap_or(false);
-
-        // SST always stores FP32
-        let has_fp32 = true;
-
-        // Synchronously notify and wait for acknowledgment
-        // This ensures flush knows the event has been recorded
-        event_log
-            .notify_flush(
-                collection_id,
-                flushed_files.clone(),
-                records.len(),
-                has_quantized,
-                has_fp32,
-                StorageEngineType::SST,
-            )
-            .await?;
-
-        info!(
-            "EventLog acknowledged SST flush: {} files, {} vectors for collection {}",
-            flushed_files.len(),
-            records.len(),
-            collection_id
-        );
-
-        Ok(())
     }
 
     /// Check if files can be compacted (consults EventLog)

@@ -6,7 +6,7 @@
 //! ## Migration Note
 //!
 //! This module now re-exports from the shared PCA infrastructure to enable
-//! code reuse across SST, HELIX, and SWIFT engines. All functionality remains
+//! code reuse across SST and HELIX engines. All functionality remains
 //! the same - existing code using `helix::pca_impl::EnhancedPCAModel` will
 //! continue to work unchanged.
 

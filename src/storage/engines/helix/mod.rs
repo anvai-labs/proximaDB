@@ -79,7 +79,7 @@
 //!
 //! ## ❌ WHEN TO AVOID HELIX
 //!
-//! - **Random Access Patterns**: Use SST or SWIFT instead
+//! - **Random Access Patterns**: Use SST instead
 //! - **Heavy Write Workloads**: SST handles writes better
 //! - **Small Collections**: Overhead not justified for <10K vectors
 //! - **Frequent Schema Changes**: Static PCA model becomes outdated
@@ -102,13 +102,11 @@ use tracing::{debug, info, warn};
 // Core modules
 pub mod clustering;
 pub mod compaction;
-pub mod eventlog_integration;
 pub mod extraction;
 pub mod hilbert_curve;
 pub mod liquid_clustering;
 pub mod pca_impl;
 pub mod pca_manager;
-pub mod progressive_search;
 pub mod proxima;
 pub mod query_optimization;
 pub mod readers;
@@ -193,7 +191,7 @@ impl Default for HelixConfig {
             pca_dimensions: 64, // Max PCA dims (actual dims selected adaptively: 8-64 based on vector dim)
             proxima_block_size: block_sizes::HELIX_DEFAULT_VECTORS_PER_BLOCK, // Centralized constant
             enable_liquid_clustering: true,
-            storage_quantization: true, // Enable progressive quantization (Binary → INT8 → FP32)
+            storage_quantization: true, // Computed at flush, not stored yet (TD-HELIX-3)
             bloom_filter_bits_per_key: 10,
             block_cache_size_mb: 1024,
             pca_retrain_interval_hours: 24,
@@ -420,18 +418,6 @@ pub struct HelixEngine {
     ///
     /// RwLock allows concurrent reads during queries
     metrics: Arc<RwLock<EngineMetrics>>,
-
-    /// **Progressive Search Coordinator**
-    ///
-    /// Multi-stage search with quantization for performance:
-    /// - Stage 1: SSTable pruning by Hilbert range
-    /// - Stage 2: Binary quantization filtering (10-50x speedup)
-    /// - Stage 3: INT8 refinement (~95% recall, 2-5x speedup)
-    /// - Stage 4: PQ refinement for high precision
-    /// - Stage 5: FP32 final reranking
-    ///
-    /// Used for approximate searches to achieve 2-3x speedup
-    progressive_search_coordinator: Arc<progressive_search::ProgressiveSearchCoordinator>,
 }
 
 /// Engine metrics for monitoring
@@ -674,14 +660,6 @@ impl HelixEngine {
             300,  // Cache TTL (5 minutes)
         ));
 
-        // Create progressive search coordinator for multi-stage quantized search
-        let progressive_search_coordinator =
-            Arc::new(progressive_search::ProgressiveSearchCoordinator::new(
-                config.clone(),
-                distance_compute.clone(),
-                storage_quantization_engine.clone(),
-            ));
-
         // Create engine instance (stateless - no collection-specific state)
         let engine = Self {
             config,
@@ -698,7 +676,6 @@ impl HelixEngine {
             axis_manager: None, // AXIS manager will be set externally if available
             filename_codec: FilenameCodec::new(),
             metrics: Arc::new(RwLock::new(EngineMetrics::default())),
-            progressive_search_coordinator,
         };
 
         // PCA model will be loaded at runtime from collection-specific paths
@@ -1181,6 +1158,27 @@ impl HelixEngine {
         Ok(sstables)
     }
 
+    /// An adaptive search scans the whole collection when it is small enough,
+    /// by the rule the SST engine applies.
+    fn adaptive_scans_everything(
+        ctx: &StorageQueryContext,
+        dimension: usize,
+        sstables: &[SStableMetadata],
+    ) -> bool {
+        use crate::storage::engines::sst::search::{exact_scan_fits, resolve_exact_budget};
+        let SearchMode::Adaptive { threshold } = ctx.search_params.search_mode else {
+            return false;
+        };
+        let policy = ctx
+            .collection
+            .config
+            .as_ref()
+            .and_then(|config| config.index_policy.as_ref());
+        let (byte_budget, pin_exact) = resolve_exact_budget(policy);
+        let count = sstables.iter().map(|sstable| sstable.num_vectors).sum();
+        pin_exact || exact_scan_fits(count, dimension, byte_budget, threshold)
+    }
+
     fn is_missing_segment(error: &anyhow::Error) -> bool {
         match error.downcast_ref::<FilesystemError>() {
             Some(FilesystemError::NotFound(_)) => true,
@@ -1240,13 +1238,20 @@ impl UnifiedStorageFormat for HelixEngine {
         let collection_id = self.get_collection_id_from_params(params)?;
         info!("HELIX flush started for collection {}", collection_id);
 
+        // A segment holds no superseded version of an id: a search that skips
+        // blocks could otherwise read the older one and miss the newer.
+        let mut newest = proximadb_records::NewestVersionIndex::new();
+        for record in &params.vector_records {
+            newest.observe(&record.oid, record.version_key());
+        }
         // Convert ProximaRecord → VectorRecord for HELIX engine internals (protocol adapter boundary)
         let records: Vec<VectorRecord> = params
             .vector_records
             .iter()
+            .filter(|record| newest.is_newest(&record.oid, &record.version_key()))
             .map(proxima_record_to_vector)
             .collect();
-        let num_records = records.len();
+        let num_records = params.vector_records.len();
 
         if records.is_empty() {
             return Ok(FlushResult {
@@ -1423,7 +1428,7 @@ impl UnifiedStorageFormat for HelixEngine {
                 path: file_path.clone(),
                 level: 0,
                 hilbert_range, // Now L0 files have Hilbert ranges!
-                num_vectors: num_records,
+                num_vectors: sorted_records.len(),
                 size_bytes: bytes_written,
                 created_at: chrono::Utc::now(),
                 blocks: proxima::extract_helix_metadata(
@@ -1458,7 +1463,7 @@ impl UnifiedStorageFormat for HelixEngine {
         // Update metrics
         {
             let mut metrics = self.metrics.write().await;
-            metrics.total_vectors += num_records as u64;
+            metrics.total_vectors += sorted_records.len() as u64;
             metrics.total_sstables += 1;
             metrics.total_size_bytes += bytes_written;
         }
@@ -1473,17 +1478,13 @@ impl UnifiedStorageFormat for HelixEngine {
             ));
             let levels = self.levels.clone();
             let guard = self.compaction_guard(&collection_dir);
-            tokio::spawn(async move {
-                // One compaction per collection at a time: if one is already
-                // running it will see these files on its next trigger.
-                let Some(_running) = compaction::acquire_compaction(guard, false).await else {
-                    debug!("HELIX: compaction already running for this collection; skipped");
-                    return;
-                };
-                if let Err(e) = compactor.compact_l0_to_l1(levels).await {
-                    warn!("Background compaction failed: {}", e);
-                }
-            });
+            // ADR-100 D3: the spawned compaction keeps the flush's owner.
+            compaction::spawn_l0_to_l1(
+                crate::observability::io_trace::current_tenant(),
+                compactor,
+                guard,
+                levels,
+            );
         }
 
         Ok(FlushResult {
@@ -1770,7 +1771,10 @@ impl UnifiedStorageFormat for HelixEngine {
                 None
             };
 
-            let read_pruning_metadata = !exact_mode && query_hilbert.is_some();
+            // The headers give the Hilbert ranges, and the vector count that an
+            // adaptive search decides on.
+            let adaptive = matches!(ctx.search_params.search_mode, SearchMode::Adaptive { .. });
+            let read_pruning_metadata = adaptive || (!exact_mode && query_hilbert.is_some());
             // The compaction map can contain a subset of a collection after
             // restart or when another engine instance publishes a segment.
             // Discover the serving inventory independently for every search.
@@ -1781,6 +1785,14 @@ impl UnifiedStorageFormat for HelixEngine {
                     read_pruning_metadata,
                 )
                 .await?;
+
+            // With several files, a skipped file or block could hold the newer copy
+            // of a record that another file returns (TD-DELVEC-2). The adaptive
+            // mode accepts that above its limits; an explicit request does not.
+            let several_files = discovered_sstables.len() > 1;
+            let scan_everything = exact_mode
+                || (!adaptive && several_files)
+                || Self::adaptive_scans_everything(ctx, query_vector.len(), &discovered_sstables);
 
             // Prune and select SSTables to search
             let mut sstables_to_search = Vec::new();
@@ -1797,7 +1809,7 @@ impl UnifiedStorageFormat for HelixEngine {
                     sstable.hilbert_range
                 );
                 // Pruning logic based on Hilbert range
-                if read_pruning_metadata
+                if !scan_everything
                     && let (Some(query_key), Some((min_key, max_key))) =
                         (query_hilbert, sstable.hilbert_range)
                 {
@@ -1865,65 +1877,13 @@ impl UnifiedStorageFormat for HelixEngine {
             // Get filter expression from context for type-safe SqlValue filtering
             let filter_expression = ctx.search_params.filter_expression.as_ref();
 
-            // CRITICAL FIX: When SearchMode::Exact is used, disable block-level pruning
-            // to ensure 100% recall. Block pruning should only happen in approximate mode.
-            let effective_block_prune = if matches!(ctx.search_params.search_mode, SearchMode::Exact) {
-                let mut config = ctx.search_params.block_prune.clone();
-                config.force_exact = true; // Disable centroid-based block pruning
-                debug!("[HELIX] SearchMode::Exact detected - forcing block-level exact search");
-                config
-            } else {
-                ctx.search_params.block_prune.clone()
-            };
-
-            // OPTIMIZATION: Route approximate searches through progressive search pipeline
-            // This provides 2-3x speedup via Binary → INT8 → FP32 filtering stages
-            if matches!(
-                ctx.search_params.search_mode,
-                SearchMode::Approximate { .. }
-            ) {
-                info!(
-                    "[HELIX] Using progressive search for approximate mode ({} SSTables)",
-                    sstables_to_search.len()
-                );
-
-                // Convert SStableMetadata Vec to references for progressive search
-                let results = self
-                    .progressive_search_coordinator
-                    .progressive_search(
-                        query_vector,
-                        query_hilbert,
-                        &sstables_to_search,
-                        k,
-                        distance_metric,
-                        &filesystem,
-                    )
-                    .await?;
-
-                // Record query execution for learning
-                let latency_ms = start.elapsed().as_millis() as u64;
-                let accessed_files: Vec<String> = sstables_to_search
-                    .iter()
-                    .map(|s| s.path.to_string_lossy().to_string())
-                    .collect();
-                self.query_optimizer
-                    .record_execution(
-                        query_hash,
-                        query_hilbert,
-                        results.clone(),
-                        accessed_files,
-                        latency_ms,
-                    )
-                    .await;
-
-                tracing::debug!(
-                    "[HELIX] Progressive search complete: {} results, latency={}ms, k={}",
-                    results.len(),
-                    latency_ms,
-                    k
-                );
-
-                return Ok(results);
+            let mut effective_block_prune = ctx.search_params.block_prune.clone();
+            // A search that scans everything must not skip blocks either.
+            effective_block_prune.force_exact |= scan_everything;
+            if let SearchMode::Approximate { nprobe } = ctx.search_params.search_mode {
+                // `nprobe` asks for at least that many blocks.
+                effective_block_prune.min_keep =
+                    effective_block_prune.min_keep.max(nprobe.unwrap_or(0));
             }
 
             // Decide whether to use parallel or sequential search based on config
@@ -1945,12 +1905,10 @@ impl UnifiedStorageFormat for HelixEngine {
                 // Use the Vec directly for parallel search
                 let sstables_vec = sstables_to_search;
 
-                // Use parallel search with Hilbert key for block-level pruning
                 let results = readers::parallel_search(
                     filesystem.clone(),
                     sstables_vec,
                     query_vector.to_vec(),
-                    query_hilbert, // CRITICAL: Pass Hilbert key for 80-90% block pruning!
                     k,
                     distance_metric,
                     self.distance_compute.clone(),
@@ -1978,7 +1936,6 @@ impl UnifiedStorageFormat for HelixEngine {
                         &filesystem,
                         &sstable,
                         query_vector,
-                        query_hilbert, // CRITICAL: Pass Hilbert key for 80-90% block pruning!
                         k * 2,         // Get more candidates for better quality
                         &distance_metric,
                         &self.distance_compute,

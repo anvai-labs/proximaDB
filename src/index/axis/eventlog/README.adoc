@@ -106,7 +106,7 @@ pub enum ServiceMode {
 === 1. Storage Engines → EventLog
 
 **When**: After flush/compaction completes
-**Who**: All storage engines (SST, NOVA, NOVA, SWIFT, RAPTOR, HELIX)
+**Who**: All storage engines (SST, NOVA, RAPTOR, HELIX)
 **How**: Via `src/services/events/log.rs` wrapper
 
 [source,rust]
@@ -255,15 +255,6 @@ Located in `event_log.rs` and `event_log_manager.rs`:
 [source,bash]
 ----
 cargo test --lib index::axis::eventlog
-----
-
-=== Integration Tests
-
-Located in `src/storage/engines/event_log_integration.rs`:
-
-[source,bash]
-----
-cargo test --lib storage::engines::event_log_integration
 ----
 
 == Future Enhancements

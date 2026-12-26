@@ -725,6 +725,9 @@ impl SystemCatalog {
                 }
             };
 
+        // All recovery paths converge here, before owner publication.
+        state.validate_registered_tenants()?;
+
         // Seed the appender's sequence floor from the snapshot watermark so a
         // fresh local WAL (compacted-to-empty, or a peer's snapshot adopted into
         // a different local sequence space) cannot mint a sequence the in-RAM
@@ -899,9 +902,17 @@ impl SystemCatalog {
     fn check_namespace_tenant_placement(&self, deltas: &[CatalogDelta]) -> Result<()> {
         let mut accounts: Option<std::collections::HashSet<String>> = None;
         for delta in deltas {
-            let CatalogDelta::UpsertNamespace { namespace } = delta else {
-                continue;
+            let namespace = match delta {
+                CatalogDelta::UpsertAccount { account, .. } => {
+                    proximadb_catalog::validate_registered_tenant(account)?;
+                    continue;
+                }
+                CatalogDelta::UpsertNamespace { namespace } => namespace,
+                _ => continue,
             };
+            namespace
+                .validate_registered_owners()
+                .map_err(|e| anyhow!("invalid namespace tenant id: {e}"))?;
             let Some(tenant) = namespace.tenant_id.as_deref() else {
                 continue;
             };
@@ -2446,6 +2457,48 @@ impl Catalog for SystemCatalog {
         .await
     }
 
+    async fn adopt_pgwire_backing(
+        &self,
+        from: &TableIdentifier,
+        to: &TableIdentifier,
+        collection_id: &str,
+        table_oid: u64,
+        dry_run: bool,
+    ) -> Result<()> {
+        let _guard = self.write_lock.lock().await;
+        let namespace = self.get_namespace(&to.namespace).await?;
+        anyhow::ensure!(
+            namespace
+                .tenant_id
+                .as_ref()
+                .is_none_or(|owner| Some(owner) == to.namespace.first()),
+            "SQL namespace owner disagrees with the destination tenant"
+        );
+        let schema = crate::services::collection::catalog_rekey::reconcile_pgwire_rows(
+            from,
+            to,
+            collection_id,
+            table_oid,
+            self.require_table(from)?,
+            self.require_table(to)?,
+        )?;
+        validate_schema(&schema)?;
+        if dry_run {
+            return Ok(());
+        }
+        // One durable batch. Upsert preserves the SQL table's statistics.
+        self.commit_batch_locked(vec![
+            CatalogDelta::DropTable {
+                identifier: from.clone(),
+            },
+            CatalogDelta::UpsertTable {
+                identifier: to.clone(),
+                schema: Box::new(schema),
+            },
+        ])
+        .await
+    }
+
     async fn confirm_pending_publication(&self) -> Result<()> {
         let Some(cfg) = &self.snapshot else {
             return Ok(());
@@ -2805,6 +2858,49 @@ mod tests {
         SystemCatalog::open("default", dir.join("catalog.wal"))
             .await
             .expect("open system catalog")
+    }
+
+    #[tokio::test]
+    async fn dot_only_tenant_refuses_catalog_recovery() -> Result<()> {
+        for delta in [
+            CatalogDelta::UpsertAccount {
+                account: ".".into(),
+                stable_id: 2,
+            },
+            CatalogDelta::UpsertNamespace {
+                namespace: Box::new(CatalogNamespace::new(nslevels(&["legacy"])).with_tenant(".")),
+            },
+            CatalogDelta::UpsertNamespace {
+                namespace: Box::new(CatalogNamespace::new(nslevels(&["legacy"])).with_account(".")),
+            },
+        ] {
+            let dir = tempfile::tempdir()?;
+            let cat = catalog(dir.path()).await;
+            assert!(cat.commit(delta.clone()).await.is_err());
+            assert!(cat.appender.read_all_entries().await?.is_empty());
+            // Model an older binary by appending below the admission guard.
+            cat.appender
+                .append_operations(vec![delta.to_operation()?], None)
+                .await?;
+            drop(cat);
+            let reopened = SystemCatalog::open("default", dir.path().join("catalog.wal")).await;
+            let err = reopened.err().expect("invalid registry must stop startup");
+            assert!(
+                err.to_string().contains(r#"dot-only tenant id ".""#),
+                "{err}"
+            );
+        }
+        let dir = tempfile::tempdir()?;
+        let cat = catalog(dir.path()).await;
+        cat.account_id_u32("sales.us").await?;
+        drop(cat);
+        assert!(
+            catalog(dir.path())
+                .await
+                .account_id_u32_lookup("sales.us")
+                .is_some()
+        );
+        Ok(())
     }
 
     fn nslevels(levels: &[&str]) -> Vec<String> {
@@ -3850,6 +3946,197 @@ mod tests {
         assert!(!reopened.table_exists(&to).await?);
         reopened.rename_table(&from, &to).await?;
         assert_eq!(reopened.get_table(&to).await?.object_id, original.object_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_pgwire_rekey_preserves_both_identities_and_the_sql_row_on_replay() -> Result<()>
+    {
+        use crate::proto::proximadb_v1::{
+            Collection, CollectionConfig, StorageAssignment, StorageEngine,
+        };
+        use crate::storage::metadata::collection_mapping::{
+            catalog_schema_from_collection, collection_from_catalog_schema,
+        };
+        use proximadb_catalog::collection_keys::{collection_key, rekey_with_pgwire};
+
+        let dir = tempfile::tempdir()?;
+        let cat = catalog(dir.path()).await;
+        let from = collection_key("docs", "default");
+        let to = collection_key("docs", "acme");
+        for key in [&from, &to] {
+            cat.create_namespace(&key.namespace, HashMap::new()).await?;
+        }
+        let mut table = vec_schema("docs");
+        table
+            .properties
+            .insert("schema_kind".into(), "relational".into());
+        table
+            .storage_layouts
+            .push(CatalogStorageLayout::proxima_authoritative_pax("primary"));
+        let sql = cat.create_table(&to, table).await?;
+        let oid = sql.object_id.context("DDL id")?;
+        cat.update_statistics(
+            &to,
+            CatalogTableStatistics {
+                row_count: 17,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let mut cfg = CollectionConfig {
+            name: "docs".into(),
+            description: Some("Relational table backing collection: docs".into()),
+            dimension: 1,
+            storage_engine: Some(StorageEngine::Sst as i32),
+            ..Default::default()
+        };
+        proximadb_tenant::stamp_collection_owner(&mut cfg, "acme");
+        let collection = Collection {
+            id: "51".into(),
+            config: Some(cfg),
+            storage_assignment: Some(StorageAssignment {
+                base_location: "file:///fixture".into(),
+                typed_account_id: Some(1),
+                typed_namespace_id: Some(2),
+                typed_collection_id: Some(3),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut backing = catalog_schema_from_collection(&collection)?;
+        backing.object_id = Some(51);
+        let backing = cat.create_table(&from, backing).await?;
+        let approvals = HashMap::from([("51".to_string(), oid)]);
+        let verify = |source: &CatalogTableSchema, dest: &CatalogTableSchema| {
+            crate::services::collection::catalog_rekey::reconcile_pgwire_rows(
+                &from,
+                &to,
+                "51",
+                dest.object_id.unwrap(),
+                source.clone(),
+                dest.clone(),
+            )
+        };
+        let mut altered = backing.clone();
+        altered.schema_version = 2;
+        assert!(verify(&altered, &sql).is_err());
+        let mut recreated = sql.clone();
+        recreated.object_id = Some(52);
+        assert!(verify(&backing, &recreated).is_err());
+        let mut external = sql.clone();
+        external
+            .storage_layouts
+            .push(CatalogStorageLayout::external_authoritative(
+                "external",
+                proximadb_catalog::CatalogPhysicalFormat::Parquet,
+                "file:///external",
+            ));
+        assert!(verify(&backing, &external).is_err());
+        let mut claimed = sql.clone();
+        claimed.properties.insert("owner".into(), "other".into());
+        assert!(verify(&backing, &claimed).is_err());
+        let mut corrupt = backing.clone();
+        corrupt.stable_collection_id = Some(42);
+        assert!(verify(&corrupt, &sql).is_err());
+        let mut other_engine = backing.clone();
+        other_engine.storage_layouts[0]
+            .properties
+            .insert("storage_engine".into(), "Helix".into());
+        assert!(verify(&other_engine, &sql).is_err());
+        let mut vector = sql.clone();
+        vector
+            .properties
+            .insert("schema_kind".into(), "relational_vector".into());
+        vector.columns.push(backing.columns.last().unwrap().clone());
+        verify(&backing, &vector)?;
+        vector
+            .columns
+            .last_mut()
+            .unwrap()
+            .properties
+            .insert("dimension".into(), "128".into());
+        assert!(verify(&backing, &vector).is_err());
+
+        // A later incompatible backing must block the entire plan, including
+        // an unrelated, ordinary move that sorts before it.
+        let plain = collection_key("alpha", "default");
+        let mut ordinary = vec_schema("alpha");
+        ordinary.properties.extend([
+            ("collection.name".into(), "alpha".into()),
+            ("collection.id".into(), "75".into()),
+            ("owner".into(), "acme".into()),
+            ("tags".into(), "tenant:acme,tenant_isolated:true".into()),
+        ]);
+        cat.create_table(&plain, ordinary).await?;
+        let moves = proximadb_catalog::collection_keys::misplaced_collection_entries(&cat).await?;
+        assert_eq!(
+            moves.iter().map(|entry| &entry.at).collect::<Vec<_>>(),
+            [&plain, &from]
+        );
+        let mut evolved = backing.clone();
+        evolved
+            .columns
+            .push(CatalogColumn::new(200, "custom", ProximaType::String));
+        cat.replace_table(&from, evolved).await?;
+        for dry_run in [true, false] {
+            let err = rekey_with_pgwire(&cat, &approvals, dry_run)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("evolved"), "{err}");
+            assert!(cat.table_exists(&plain).await?);
+            assert!(cat.table_exists(&from).await?);
+        }
+        cat.drop_table(&plain, false).await?;
+        cat.replace_table(&from, backing).await?;
+        for dry_run in [true, false] {
+            for wrong in [
+                HashMap::new(),
+                HashMap::from([("51".into(), oid + 1)]),
+                HashMap::from([("51".into(), oid), ("99".into(), oid)]),
+            ] {
+                assert!(rekey_with_pgwire(&cat, &wrong, dry_run).await.is_err());
+            }
+        }
+        let preview = rekey_with_pgwire(&cat, &approvals, true).await?;
+        assert_eq!(preview.len(), 1);
+        assert!(cat.table_exists(&from).await?);
+        assert!(
+            !cat.get_table(&to)
+                .await?
+                .properties
+                .contains_key("collection.id")
+        );
+        assert_eq!(rekey_with_pgwire(&cat, &approvals, false).await?, preview);
+        drop(cat);
+
+        let reopened = catalog(dir.path()).await;
+        assert!(!reopened.table_exists(&from).await?);
+        let row = reopened.get_table(&to).await?;
+        assert_eq!(row.object_id, Some(oid));
+        assert_eq!(row.location, sql.location);
+        assert_eq!(row.primary_key, sql.primary_key);
+        assert_eq!(
+            serde_json::to_value(&row.columns)?,
+            serde_json::to_value(&sql.columns)?
+        );
+        assert_eq!(
+            row.storage_layouts[0].layout_kind,
+            sql.storage_layouts[0].layout_kind
+        );
+        assert_eq!(reopened.get_statistics(&to).await?.row_count, 17);
+        let read = collection_from_catalog_schema(&to, &row)?.context("backing")?;
+        assert_eq!(read.id, "51");
+        let assignment = read.storage_assignment.context("assignment")?;
+        assert_eq!(assignment.typed_account_id, Some(1));
+        assert_eq!(assignment.typed_namespace_id, Some(2));
+        assert_eq!(assignment.typed_collection_id, Some(3));
+        assert!(
+            rekey_with_pgwire(&reopened, &HashMap::new(), false)
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -5372,7 +5659,7 @@ mod tests {
         let backing = Arc::new(object_store::memory::InMemory::new());
         let ledger = Arc::new(IoLedger::default());
         let owner = open_owner_counting(&dir.path().join("owner.wal"), &ledger, &backing).await?;
-        for hostile in ["a/b", "a b", "..", "_operator", "_default"] {
+        for hostile in ["a/b", "a b", ".", "..", "_operator", "_default"] {
             let ns = nslevels(&["hostile", "ns"]);
             let error = owner
                 .create_namespace_for_tenant(&ns, HashMap::new(), Some(hostile))
@@ -7647,6 +7934,71 @@ mod tests {
                 .await?,
             "B's committed t2 must survive A's same-account stale-base publish"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn schema_fingerprint_stamps_survives_restart_and_updates_on_evolution() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wal = dir.path().join("fp.wal");
+        let ns = vec!["default".to_string()];
+        let id = TableIdentifier::new(ns.clone(), "fp_table");
+
+        let created_fp = {
+            let cat = SystemCatalog::open("default", &wal).await?;
+            cat.create_namespace(&ns, HashMap::new()).await?;
+            let mut emb_col = CatalogColumn::new(
+                2,
+                "embedding",
+                ProximaType::DenseVector {
+                    element: proximadb_data_model::VectorElement::Float32,
+                    dim: 128,
+                },
+            );
+            emb_col
+                .properties
+                .insert("dimension".to_string(), "128".to_string());
+            let schema = CatalogTableSchema::new("fp_table")
+                .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false))
+                .with_column(emb_col)
+                .with_primary_key(vec!["id".to_string()]);
+            assert_eq!(schema.fingerprint, 0, "fresh builder starts unstamped");
+            let created = cat.create_table(&id, schema).await?;
+            assert_ne!(created.fingerprint, 0);
+            assert_eq!(created.fingerprint, created.compute_fingerprint());
+            created.fingerprint
+        };
+
+        // Restart from WAL and verify fingerprint round-trips verbatim.
+        let reopened = SystemCatalog::open("default", &wal).await?;
+        let loaded = reopened.get_table(&id).await?;
+        assert_eq!(loaded.fingerprint, created_fp);
+        assert_eq!(loaded.effective_fingerprint(), created_fp);
+
+        // Evolving the schema refreshes the fingerprint deterministically.
+        let evolved = proximadb_catalog::schema::apply_evolution(
+            &loaded,
+            &CatalogSchemaEvolution {
+                changes: vec![proximadb_catalog::SchemaChange::AddColumn {
+                    name: "tag".to_string(),
+                    data_type: ProximaType::String,
+                    nullable: true,
+                    default_value: None,
+                    comment: None,
+                    after: None,
+                }],
+            },
+        )?;
+        assert_ne!(evolved.fingerprint, 0);
+        assert_ne!(evolved.fingerprint, created_fp);
+        let replaced = reopened.replace_table(&id, evolved).await?;
+        assert_ne!(replaced.fingerprint, created_fp);
+        assert_eq!(replaced.fingerprint, replaced.compute_fingerprint());
+
+        // Reopen again to confirm evolved fingerprint persisted.
+        let reopened2 = SystemCatalog::open("default", &wal).await?;
+        let loaded2 = reopened2.get_table(&id).await?;
+        assert_eq!(loaded2.fingerprint, replaced.fingerprint);
         Ok(())
     }
 }

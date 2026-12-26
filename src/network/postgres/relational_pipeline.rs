@@ -39,30 +39,34 @@ use proximadb_relational_engine::{
     EngineReaderFactory, InMemoryRelationalEngine, RelationalWriter,
 };
 use proximadb_relational_executor::{ExecError, NodeMetric, ReaderFactory};
-use proximadb_relational_frontend::{CatalogLookup, LoweringDecline, lower_sql};
+use proximadb_relational_frontend::{CatalogLookup, FrontendError, LoweringDecline, lower_sql};
 use proximadb_relational_planner::{
     CapabilityResolver, PhysicalPlan, Planner, StaticCapabilities, explain_physical,
     measure_geometry, stack_probe,
 };
 use proximadb_relational_reader::{ReaderCapabilities, ReaderError, RelationalReader, ScanContext};
-use proximadb_relational_types::{ColumnInfo, Expr, ExprError, RelationalRow, RelationalSchema};
+use proximadb_relational_types::{
+    ColumnInfo, Expr, ExprError, RelationalRow, RelationalSchema, read_uuid_cells,
+};
 use sqlparser::ast::{
-    BinaryOperator, Expr as SqlExpr, GroupByExpr, LimitClause, OrderByKind, Query as SqlQuery,
-    SelectItem, SetExpr, SetOperator, Statement, TableFactor, TableWithJoins, Value, Visit,
+    BinaryOperator, DataType, Expr as SqlExpr, GroupByExpr, LimitClause, OrderByKind,
+    Query as SqlQuery, Select, SelectItem, SetExpr, SetOperator, Statement, TableFactor,
+    TableWithJoins, Value, Visit,
 };
 use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
-// The tokenizer's `$n` parameter token, under a name the capability-facade
-// ratchet does not read as a marker of an unfinished function.
-use sqlparser::tokenizer::Token::Placeholder as ParameterToken;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::core::search::VectorFreshnessMode;
-use crate::query::cache::invalidation_coordinator::CacheInvalidationCoordinator;
+pub use crate::query::cache::olap::{
+    GLOBAL_OLAP_CACHE_COORDINATOR, GLOBAL_OLAP_RESULT_CACHE, invalidate_olap_result_cache_for,
+    olap_cache_coordinator, olap_result_cache,
+};
 use crate::query::cache::query_result_cache::{QueryKey, QueryResultCache, StructuralKey};
 use crate::services::dml::DmlService;
+use crate::services::record_store::TableRecordStoreRoute;
 use crate::storage::tenant::context::TenantContext;
 use proximadb_runtime::{OwnedPortIdentity, PortIdentity};
 use proximadb_vector_query::{VectorSearchExpr, VectorSearchParams};
@@ -81,7 +85,27 @@ use super::types::PgType;
 #[derive(Debug, Clone, PartialEq)]
 struct PgVectorSelectPlan {
     search: VectorSearchExpr,
+    /// The WHERE and the relation it names, as written. A table's rows are
+    /// filtered by it as [`vector_row_filter`] reads it, a collection's as
+    /// [`Self::collection_search`] does.
+    selection: Option<(SqlExpr, TableFactor)>,
     output: Vec<PgVectorOutputColumn>,
+}
+
+impl PgVectorSelectPlan {
+    /// The search of a native collection, whose filter knows comparisons of
+    /// fields and constants only.
+    fn collection_search(&self) -> Result<VectorSearchExpr, String> {
+        let filter = self
+            .selection
+            .as_ref()
+            .map(|(selection, _)| lower_vector_filter(selection))
+            .transpose()?;
+        Ok(VectorSearchExpr {
+            filter,
+            ..self.search.clone()
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,8 +139,32 @@ impl PgVectorOutputColumn {
 /// k`) that [`try_run_select`] would execute through a vector search service
 /// — for callers that hold none, so they can reject it with a typed,
 /// actionable error instead of an untyped execution failure.
+///
+/// True for a search that would be refused as well: it is no other route's
+/// statement.
 pub(crate) fn is_pgvector_knn_select(sql: &str) -> bool {
-    matches!(lower_pgvector_select(sql), Ok(Some(_)))
+    !matches!(lower_pgvector_select(sql), Ok(None))
+}
+
+/// Apply `lower` to the search `sql` asks for; `None` when it is not one query
+/// ordered by a pgvector distance. A refusal carries its SQLSTATE: 0A000 unless
+/// it names another.
+fn with_pgvector_search<T>(
+    sql: &str,
+    lower: impl FnOnce(&PgVectorSearch<'_>) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    let Ok(statements) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
+        return Ok(None);
+    };
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return Ok(None);
+    };
+    pgvector_search(query)
+        .and_then(|search| search.as_ref().map(lower).transpose())
+        .map_err(|error| match split_coded_error(&error) {
+            Some(_) => error,
+            None => coded_error("0A000", error),
+        })
 }
 
 /// Lower the supported pgvector nearest-neighbour SELECT into one typed plan.
@@ -124,20 +172,132 @@ pub(crate) fn is_pgvector_knn_select(sql: &str) -> bool {
 /// is present, malformed or unsupported semantics are errors; they must never
 /// fall through to a string parser or silently widen a metadata predicate.
 fn lower_pgvector_select(sql: &str) -> Result<Option<PgVectorSelectPlan>, String> {
-    let statements = match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
-        Ok(statements) => statements,
-        Err(_) => return Ok(None),
-    };
-    let [Statement::Query(query)] = statements.as_slice() else {
+    with_pgvector_search(sql, lower_pgvector_query)
+}
+
+fn lower_pgvector_query(search: &PgVectorSearch<'_>) -> Result<PgVectorSelectPlan, String> {
+    let PgVectorSearch {
+        ordering,
+        relation,
+        table,
+        projection,
+        selection,
+        limit,
+    } = search;
+    if !matches!(
+        ordering.options.sort,
+        None | Some(sqlparser::ast::OrderBySort::Asc)
+    ) {
+        return Err("pgvector nearest-neighbour ORDER BY must be ascending".to_string());
+    }
+    let (vector_column, query_vector) = pgvector_operands(ordering.left, ordering.right)?;
+
+    let top_k = parse_positive_usize(limit, "LIMIT")?;
+    let top_k = u32::try_from(top_k)
+        .map_err(|_| "pgvector LIMIT exceeds the supported u32 result cardinality".to_string())?;
+    // Shared server top_k cap (TD-SECSCAN-1 §5).
+    proximadb_search_types::top_k_limit::check_top_k(u64::from(top_k))
+        .map_err(|e| format!("pgvector LIMIT: {e}"))?;
+
+    let output = lower_pgvector_projection(projection, ordering, Operands::Bound)?;
+
+    Ok(PgVectorSelectPlan {
+        search: VectorSearchExpr {
+            collection: table.to_string(),
+            vector_column: Some(vector_column),
+            query_vector,
+            top_k,
+            threshold: None,
+            metric: ordering.metric,
+            filter: None,
+            params: VectorSearchParams::default(),
+        },
+        selection: selection.map(|selection| (selection.clone(), (*relation).clone())),
+        output,
+    })
+}
+
+/// The pgvector distance a query orders by.
+struct PgVectorOrdering<'a> {
+    metric: proximadb_distance_types::DistanceMetric,
+    left: &'a SqlExpr,
+    right: &'a SqlExpr,
+    options: &'a sqlparser::ast::OrderByOptions,
+}
+
+/// The parts of a pgvector search. Every other clause has been refused.
+struct PgVectorSearch<'a> {
+    ordering: PgVectorOrdering<'a>,
+    relation: &'a TableFactor,
+    table: &'a sqlparser::ast::ObjectName,
+    projection: &'a [SelectItem],
+    selection: Option<&'a SqlExpr>,
+    limit: &'a SqlExpr,
+}
+
+/// Whether every parameter of the statement has its value yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operands {
+    /// The statement runs: an operand that is no vector is an error.
+    Bound,
+    /// The statement is described before Bind: an operand without a value is
+    /// compared when the statement runs.
+    MayBeUnbound,
+}
+
+/// The parts of the query, when it is a pgvector search. The search reads one
+/// table and returns its nearest rows, so a clause it would drop is an error:
+/// the answer would be to another question. The three patterns name every field
+/// the parser has, so a clause it learns later does not compile until it is
+/// handled here.
+fn pgvector_search(query: &SqlQuery) -> Result<Option<PgVectorSearch<'_>>, String> {
+    let Some(ordering) = pgvector_ordering(query)? else {
         return Ok(None);
     };
-    let Some(metric) = pgvector_ordering_metric(query)? else {
-        return Ok(None);
-    };
-    let SetExpr::Select(select) = query.body.as_ref() else {
+    let SqlQuery {
+        with,
+        body,
+        order_by,
+        limit_clause,
+        fetch,
+        locks,
+        for_clause,
+        settings,
+        format_clause,
+        pipe_operators,
+    } = query;
+    let SetExpr::Select(select) = body.as_ref() else {
         return Err("pgvector operators require a simple SELECT body".to_string());
     };
-    let [from] = select.from.as_slice() else {
+    let Select {
+        select_token: _,
+        // A hint changes no answer.
+        optimizer_hints: _,
+        distinct,
+        select_modifiers,
+        top,
+        // Where the clause was written; the clause itself is below.
+        top_before_distinct: _,
+        projection,
+        exclude,
+        into,
+        from,
+        lateral_views,
+        prewhere,
+        selection,
+        connect_by,
+        group_by,
+        cluster_by,
+        distribute_by,
+        sort_by,
+        having,
+        named_window,
+        qualify,
+        window_before_qualify: _,
+        value_table_mode,
+        flavor: _,
+    } = select.as_ref();
+    let [from] = from.as_slice() else {
         return Err("pgvector operators require exactly one source collection".to_string());
     };
     if !from.joins.is_empty() {
@@ -147,114 +307,251 @@ fn lower_pgvector_select(sql: &str) -> Result<Option<PgVectorSelectPlan>, String
         );
     }
     let TableFactor::Table {
-        name,
+        name: table,
+        alias,
         args: None,
         with_hints,
-        ..
+        version,
+        with_ordinality,
+        partitions,
+        json_path,
+        sample,
+        index_hints,
     } = &from.relation
     else {
         return Err("pgvector operators require a collection table source".to_string());
     };
-    if !with_hints.is_empty() {
-        return Err("table hints are not supported for pgvector search".to_string());
+    let grouped = match group_by {
+        GroupByExpr::All(_) => true,
+        GroupByExpr::Expressions(exprs, modifiers) => !exprs.is_empty() || !modifiers.is_empty(),
+    };
+    let filled = order_by.as_ref().is_some_and(|order_by| {
+        order_by.interpolate.is_some()
+            || matches!(&order_by.kind, OrderByKind::Expressions(exprs)
+                if exprs.iter().any(|order| order.with_fill.is_some()))
+    });
+    let dropped = [
+        ("WITH", with.is_some()),
+        ("FETCH", fetch.is_some()),
+        ("FOR UPDATE or FOR SHARE", !locks.is_empty()),
+        ("FOR", for_clause.is_some()),
+        ("SETTINGS", settings.is_some()),
+        ("FORMAT", format_clause.is_some()),
+        ("pipe operators", !pipe_operators.is_empty()),
+        (
+            "DISTINCT",
+            matches!(
+                distinct,
+                Some(sqlparser::ast::Distinct::Distinct | sqlparser::ast::Distinct::On(_))
+            ),
+        ),
+        ("SELECT modifiers", select_modifiers.is_some()),
+        ("TOP", top.is_some()),
+        ("EXCLUDE", exclude.is_some()),
+        ("INTO", into.is_some()),
+        ("LATERAL VIEW", !lateral_views.is_empty()),
+        ("PREWHERE", prewhere.is_some()),
+        ("CONNECT BY", !connect_by.is_empty()),
+        ("GROUP BY", grouped),
+        ("CLUSTER BY", !cluster_by.is_empty()),
+        ("DISTRIBUTE BY", !distribute_by.is_empty()),
+        ("SORT BY", !sort_by.is_empty()),
+        ("HAVING", having.is_some()),
+        ("WINDOW", !named_window.is_empty()),
+        ("QUALIFY", qualify.is_some()),
+        ("SELECT AS", value_table_mode.is_some()),
+        (
+            "column names in the table alias",
+            alias
+                .as_ref()
+                .is_some_and(|alias| !alias.columns.is_empty()),
+        ),
+        ("table hints", !with_hints.is_empty()),
+        ("a table version", version.is_some()),
+        ("WITH ORDINALITY", *with_ordinality),
+        ("PARTITION", !partitions.is_empty()),
+        ("a path into the table", json_path.is_some()),
+        ("TABLESAMPLE", sample.is_some()),
+        ("index hints", !index_hints.is_empty()),
+        ("NULLS FIRST", ordering.options.nulls_first == Some(true)),
+        ("WITH FILL", filled),
+    ];
+    if let Some((clause, _)) = dropped.iter().find(|(_, present)| *present) {
+        return Err(format!("pgvector search does not support {clause}"));
     }
+    let limit = match limit_clause {
+        Some(LimitClause::LimitOffset {
+            limit: Some(limit),
+            offset: None,
+            limit_by,
+        }) if limit_by.is_empty() => limit,
+        None
+        | Some(LimitClause::LimitOffset {
+            limit: None,
+            offset: None,
+            ..
+        }) => {
+            return Err("pgvector search requires a LIMIT".to_string());
+        }
+        Some(_) => {
+            return Err("pgvector search supports LIMIT without OFFSET or LIMIT BY".to_string());
+        }
+    };
+    Ok(Some(PgVectorSearch {
+        ordering,
+        relation: &from.relation,
+        table,
+        projection,
+        selection: selection.as_ref(),
+        limit,
+    }))
+}
 
+/// The distance the query orders by, written as the operator itself or, as
+/// PostgreSQL reads a bare name or number in ORDER BY, as the alias or the
+/// position of a projected distance. `None` when no ordering expression is a
+/// pgvector distance. Literal/comment text is deliberately irrelevant to this
+/// routing decision.
+fn pgvector_ordering(query: &SqlQuery) -> Result<Option<PgVectorOrdering<'_>>, String> {
     let Some(order_by) = query.order_by.as_ref() else {
-        return Err("pgvector nearest-neighbour SELECT requires ORDER BY".to_string());
+        return Ok(None);
     };
     let OrderByKind::Expressions(order_exprs) = &order_by.kind else {
-        return Err("ORDER BY ALL is not valid for pgvector search".to_string());
+        return Ok(None);
     };
-    let [order] = order_exprs.as_slice() else {
+    let projection = match query.body.as_ref() {
+        SetExpr::Select(select) => select.projection.as_slice(),
+        _ => &[],
+    };
+    let mut ordering = None;
+    for order in order_exprs {
+        let Some((metric, left, right)) =
+            pgvector_distance_expr(ordered_output(&order.expr, projection)?)
+        else {
+            continue;
+        };
+        ordering.get_or_insert(PgVectorOrdering {
+            metric,
+            left,
+            right,
+            options: &order.options,
+        });
+    }
+    let Some(ordering) = ordering else {
+        return Ok(None);
+    };
+    if order_exprs.len() != 1 {
         return Err(
             "pgvector search requires exactly one distance expression in ORDER BY".to_string(),
         );
-    };
-    if !matches!(
-        order.options.sort,
-        None | Some(sqlparser::ast::OrderBySort::Asc)
-    ) {
-        return Err("pgvector nearest-neighbour ORDER BY must be ascending".to_string());
     }
+    Ok(Some(ordering))
+}
 
-    let SqlExpr::BinaryOp { left, op, right } = &order.expr else {
-        return Err("ORDER BY must contain a pgvector distance operator".to_string());
+/// The projected expression an ORDER BY item names by output name or position,
+/// or the item itself when it names none. As in PostgreSQL, a name that two
+/// different outputs carry is ambiguous; it is an error here when one of them
+/// is a distance.
+fn ordered_output<'a>(
+    expr: &'a SqlExpr,
+    projection: &'a [SelectItem],
+) -> Result<&'a SqlExpr, String> {
+    let named = match expr {
+        SqlExpr::Identifier(name) => {
+            let mut outputs = projection
+                .iter()
+                .filter(|item| {
+                    output_name(item).is_some_and(|output| same_identifier(output, name))
+                })
+                .filter_map(output_expr);
+            let first = outputs.next();
+            if let Some(first) = first {
+                let is_distance = |expr: &SqlExpr| pgvector_distance_expr(expr).is_some();
+                for other in outputs {
+                    if other != first && (is_distance(first) || is_distance(other)) {
+                        return Err(coded_error(
+                            "42702",
+                            format!("ORDER BY {name} is ambiguous"),
+                        ));
+                    }
+                }
+            }
+            first
+        }
+        SqlExpr::Value(value) => match &value.value {
+            Value::Number(position, _) => position
+                .parse::<usize>()
+                .ok()
+                .and_then(|position| projection.get(position.checked_sub(1)?))
+                .and_then(output_expr),
+            _ => None,
+        },
+        _ => None,
     };
-    debug_assert_eq!(pgvector_metric(op), Some(metric));
+    Ok(named.unwrap_or(expr))
+}
+
+fn output_expr(item: &SelectItem) -> Option<&SqlExpr> {
+    match item {
+        SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => Some(expr),
+        _ => None,
+    }
+}
+
+/// The name a projected item has in the result: its alias, or its column's name.
+fn output_name(item: &SelectItem) -> Option<&sqlparser::ast::Ident> {
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias),
+        SelectItem::UnnamedExpr(SqlExpr::Identifier(name)) => Some(name),
+        SelectItem::UnnamedExpr(SqlExpr::CompoundIdentifier(parts)) => parts.last(),
+        _ => None,
+    }
+}
+
+/// PostgreSQL folds an unquoted identifier to lower case and keeps a quoted one.
+fn same_identifier(a: &sqlparser::ast::Ident, b: &sqlparser::ast::Ident) -> bool {
+    let folded = |ident: &sqlparser::ast::Ident| match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_ascii_lowercase(),
+    };
+    folded(a) == folded(b)
+}
+
+/// `expr` as a pgvector distance: its metric and its two operands. A cast to a
+/// floating-point type keeps the order; any other cast changes what the
+/// statement sorts by, so such an expression is not the distance.
+fn pgvector_distance_expr(
+    expr: &SqlExpr,
+) -> Option<(proximadb_distance_types::DistanceMetric, &SqlExpr, &SqlExpr)> {
+    match expr {
+        SqlExpr::Nested(expr) => pgvector_distance_expr(expr),
+        SqlExpr::Cast {
+            expr,
+            data_type:
+                DataType::Float(_)
+                | DataType::Float4
+                | DataType::Float8
+                | DataType::Real
+                | DataType::Double(_)
+                | DataType::DoublePrecision,
+            ..
+        } => pgvector_distance_expr(expr),
+        SqlExpr::BinaryOp { left, op, right } => {
+            pgvector_metric(op).map(|metric| (metric, left.as_ref(), right.as_ref()))
+        }
+        _ => None,
+    }
+}
+
+/// The vector column and the query vector of a pgvector distance.
+fn pgvector_operands(left: &SqlExpr, right: &SqlExpr) -> Result<(String, Vec<f32>), String> {
     let vector_column = sql_column_name(left)
         .ok_or_else(|| "pgvector distance left operand must be a vector column".to_string())?;
     let query_vector = parse_vector_expr(right)?;
     if query_vector.is_empty() {
         return Err("pgvector query vector must not be empty".to_string());
     }
-
-    let top_k = match query.limit_clause.as_ref() {
-        None => 10,
-        Some(LimitClause::LimitOffset {
-            limit: Some(limit),
-            offset: None,
-            limit_by,
-        }) if limit_by.is_empty() => parse_positive_usize(limit, "LIMIT")?,
-        Some(_) => {
-            return Err("pgvector search supports LIMIT without OFFSET or LIMIT BY".to_string());
-        }
-    };
-    let top_k = u32::try_from(top_k)
-        .map_err(|_| "pgvector LIMIT exceeds the supported u32 result cardinality".to_string())?;
-    // Shared server top_k cap (TD-SECSCAN-1 §5).
-    proximadb_search_types::top_k_limit::check_top_k(u64::from(top_k))
-        .map_err(|e| format!("pgvector LIMIT: {e}"))?;
-
-    let filter = select
-        .selection
-        .as_ref()
-        .map(lower_vector_filter)
-        .transpose()?;
-    let output = lower_pgvector_projection(&select.projection, metric)?;
-
-    Ok(Some(PgVectorSelectPlan {
-        search: VectorSearchExpr {
-            collection: name.to_string(),
-            vector_column: Some(vector_column),
-            query_vector,
-            top_k,
-            threshold: None,
-            metric,
-            filter,
-            params: VectorSearchParams::default(),
-        },
-        output,
-    }))
-}
-
-/// Return the metric only when the parsed query's ordering expression is a
-/// pgvector operator. Literal/comment text is deliberately irrelevant to this
-/// routing decision.
-fn pgvector_ordering_metric(
-    query: &SqlQuery,
-) -> Result<Option<proximadb_distance_types::DistanceMetric>, String> {
-    let Some(order_by) = query.order_by.as_ref() else {
-        return Ok(None);
-    };
-    let OrderByKind::Expressions(order_exprs) = &order_by.kind else {
-        return Ok(None);
-    };
-    let metrics = order_exprs
-        .iter()
-        .filter_map(|order| match &order.expr {
-            SqlExpr::BinaryOp { op, .. } => pgvector_metric(op),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if metrics.is_empty() {
-        return Ok(None);
-    }
-    if order_exprs.len() != 1 || metrics.len() != 1 {
-        return Err(
-            "pgvector search requires exactly one distance expression in ORDER BY".to_string(),
-        );
-    }
-    Ok(metrics.first().copied())
+    Ok((vector_column, query_vector))
 }
 
 fn pgvector_metric(operator: &BinaryOperator) -> Option<proximadb_distance_types::DistanceMetric> {
@@ -270,7 +567,8 @@ fn pgvector_metric(operator: &BinaryOperator) -> Option<proximadb_distance_types
 
 fn lower_pgvector_projection(
     projection: &[SelectItem],
-    order_metric: proximadb_distance_types::DistanceMetric,
+    ordering: &PgVectorOrdering<'_>,
+    operands: Operands,
 ) -> Result<Vec<PgVectorOutputColumn>, String> {
     if matches!(projection, [SelectItem::Wildcard(_)]) {
         return Ok(vec![
@@ -303,11 +601,29 @@ fn lower_pgvector_projection(
                     _ => Err(format!("unsupported pgvector projection column: {column}")),
                 };
             }
-            let SqlExpr::BinaryOp { op, .. } = uncast(expr) else {
+            let Some((metric, left, right)) = pgvector_distance_expr(expr) else {
                 return Err(format!("unsupported pgvector projection: {item}"));
             };
-            if pgvector_metric(op) != Some(order_metric) {
+            if metric != ordering.metric {
                 return Err("projected vector distance must use the ORDER BY metric".to_string());
+            }
+            // The search computes one distance per row: the ordering's. Another
+            // column or vector here would be answered with that distance.
+            let same_column = matches!(
+                (sql_column_name(left), sql_column_name(ordering.left)),
+                (Some(projected), Some(ordered)) if projected.eq_ignore_ascii_case(&ordered)
+            );
+            let same_vector = uncast(right) == uncast(ordering.right)
+                || match (parse_vector_expr(right), parse_vector_expr(ordering.right)) {
+                    (Ok(projected), Ok(ordered)) => projected == ordered,
+                    _ => operands == Operands::MayBeUnbound,
+                };
+            if !same_column || !same_vector {
+                return Err(
+                    "projected vector distance must be the distance in ORDER BY: the same column \
+                     and the same query vector"
+                        .to_string(),
+                );
             }
             Ok(PgVectorOutputColumn::Distance(
                 alias.unwrap_or("distance").to_string(),
@@ -319,38 +635,14 @@ fn lower_pgvector_projection(
 pub(super) fn describe_pgvector_select(
     sql: &str,
 ) -> Result<Option<Vec<super::types::FieldDescription>>, String> {
-    let statements = match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
-        Ok(statements) => statements,
-        Err(_) => return Ok(None),
-    };
-    let [Statement::Query(query)] = statements.as_slice() else {
-        return Ok(None);
-    };
-    let Some(metric) = pgvector_ordering_metric(query)? else {
-        return Ok(None);
-    };
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return Err("pgvector operators require a simple SELECT body".to_string());
-    };
-    let Some(order_by) = query.order_by.as_ref() else {
-        return Err("pgvector nearest-neighbour SELECT requires ORDER BY".to_string());
-    };
-    let OrderByKind::Expressions(order_exprs) = &order_by.kind else {
-        return Err("ORDER BY ALL is not valid for pgvector search".to_string());
-    };
-    let [order] = order_exprs.as_slice() else {
-        return Err("pgvector search requires one distance ORDER BY".to_string());
-    };
-    let SqlExpr::BinaryOp { op, .. } = &order.expr else {
-        return Err("ORDER BY must contain a pgvector distance operator".to_string());
-    };
-    debug_assert_eq!(pgvector_metric(op), Some(metric));
-    Ok(Some(
-        lower_pgvector_projection(&select.projection, metric)?
-            .iter()
-            .map(PgVectorOutputColumn::field_description)
-            .collect(),
-    ))
+    with_pgvector_search(sql, |search| {
+        Ok(
+            lower_pgvector_projection(search.projection, &search.ordering, Operands::MayBeUnbound)?
+                .iter()
+                .map(PgVectorOutputColumn::field_description)
+                .collect(),
+        )
+    })
 }
 
 fn sql_column_name(expr: &SqlExpr) -> Option<String> {
@@ -469,6 +761,44 @@ fn lower_vector_filter(
     }
 }
 
+/// The WHERE of a vector search over a table. A comparison of a path into a
+/// JSON column is no predicate of the table's other SELECTs, so it is read as
+/// [`lower_vector_filter`] reads it; every other condition as they read it.
+fn vector_row_filter(
+    expr: &SqlExpr,
+    relation: &TableFactor,
+) -> anyhow::Result<crate::services::dml::VectorRowFilter> {
+    use crate::services::dml::VectorRowFilter;
+    match expr {
+        SqlExpr::Nested(inner) => vector_row_filter(inner, relation),
+        SqlExpr::BinaryOp {
+            left,
+            op: op @ (BinaryOperator::And | BinaryOperator::Or),
+            right,
+        } => {
+            let parts = vec![
+                vector_row_filter(left, relation)?,
+                vector_row_filter(right, relation)?,
+            ];
+            Ok(if matches!(op, BinaryOperator::And) {
+                VectorRowFilter::All(parts)
+            } else {
+                VectorRowFilter::Any(parts)
+            })
+        }
+        SqlExpr::BinaryOp { left, .. }
+            if sql_column_name(left).is_none() && vector_filter_field(left).is_some() =>
+        {
+            lower_vector_filter(expr)
+                .map(VectorRowFilter::Path)
+                .map_err(anyhow::Error::msg)
+        }
+        _ => crate::query::sql_frontend::SqlFrontendParser::new()
+            .select_where_clause(expr.clone(), Some(relation))
+            .map(VectorRowFilter::Columns),
+    }
+}
+
 fn vector_filter_field(expr: &SqlExpr) -> Option<String> {
     if let Some(field) = sql_column_name(expr) {
         return Some(field);
@@ -565,13 +895,17 @@ async fn execute_pgvector_plan(
             matches!(column, PgVectorOutputColumn::Metadata { source, .. } if source.eq_ignore_ascii_case("metadata"))
         }))
         .then_some(requested_metadata.as_slice());
+        let filter = plan
+            .selection
+            .as_ref()
+            .map(|(selection, relation)| vector_row_filter(selection, relation));
         let exact = match dml
             .search_table_vectors_exact(
                 &plan.search.collection,
                 vector_column,
                 &plan.search.query_vector,
                 plan.search.top_k as usize,
-                plan.search.filter.as_ref(),
+                filter,
                 plan.search.metric,
                 metadata_columns,
                 tenant_context,
@@ -584,20 +918,26 @@ async fn execute_pgvector_plan(
             // it: fall through to the collection path, which answers exactly
             // as for a name that does not exist.
             Err(error) if proximadb_catalog::TableNotVisible::is(&error) => None,
-            other => {
-                other.map_err(|error| format!("catalog-table vector search failed: {error}"))?
-            }
+            other => other.map_err(|error| {
+                match proximadb_catalog::relational::find_relational_constraint_violation(&error) {
+                    Some(violation) => coded_error(violation.sqlstate(), &error),
+                    None => match super::protocol::not_found_sqlstate(&error.to_string()) {
+                        Some(sqlstate) => coded_error(sqlstate, &error),
+                        None => format!("catalog-table vector search failed: {error}"),
+                    },
+                }
+            })?,
         };
         match exact {
             Some(results) => results,
             None => vector_ops
-                .unified_search_native(&plan.search, identity)
+                .unified_search_native(&plan.collection_search()?, identity)
                 .await
                 .map_err(|error| format!("native collection vector search failed: {error}"))?,
         }
     } else {
         vector_ops
-            .unified_search_native(&plan.search, identity)
+            .unified_search_native(&plan.collection_search()?, identity)
             .await
             .map_err(|error| format!("native collection vector search failed: {error}"))?
     };
@@ -706,88 +1046,6 @@ fn bootstrap_demo_table(engine: &Arc<InMemoryRelationalEngine>) {
     }
 }
 
-// =========================================================================
-// Process-wide OLAP result cache (default-OFF; ADR-051 D2 / mandate #16)
-// =========================================================================
-
-/// Master switch for the pgwire OLAP result cache. **Default-OFF.** Set
-/// `PROXIMADB_QUERY_RESULT_CACHE` to a truthy token (`1`/`true`/`on`/`yes`,
-/// case-insensitive) to enable structurally tenant-keyed caching of OLAP SELECT
-/// results with Strong LSN-pinned freshness. Pure + split out so it is
-/// unit-testable without mutating the process environment.
-fn olap_result_cache_on(var: Option<&str>) -> bool {
-    match var.map(str::trim) {
-        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"),
-        None => false,
-    }
-}
-
-fn olap_result_cache_enabled() -> bool {
-    olap_result_cache_on(
-        std::env::var("PROXIMADB_QUERY_RESULT_CACHE")
-            .ok()
-            .as_deref(),
-    )
-}
-
-/// Process-wide OLAP result cache, keyed structurally on
-/// `(tenant, namespace, query)`. Shared across every pgwire + REST/gRPC
-/// connection (mirrors [`GLOBAL_ENGINE`]'s singleton pattern).
-pub static GLOBAL_OLAP_RESULT_CACHE: Lazy<Arc<QueryResultCache<ExecutionPipelineResult>>> =
-    Lazy::new(|| Arc::new(QueryResultCache::with_defaults()));
-
-/// Process-wide invalidation coordinator with the OLAP result cache attached,
-/// so writes/DDL drop tenant-scoped entries in one fan-out call (mandate #16b).
-///
-/// Only the `result_cache` arm is attached, deliberately:
-/// - **PlanCache** is already invalidated *lazily* — every
-///   `invalidate_collection` call bumps `CorpusVersionRegistry`, and `PlanCache`
-///   consults that version on lookup → stale entries already miss. An eager
-///   `with_plan_cache` arm would only free memory slightly sooner.
-/// - **BatchGroupCache** has no production instance (test-only) and is keyed on
-///   `(batch_id, group_id)`, not `(tenant, collection)` — there's no
-///   `(tenant, collection) → batch_id` mapping to drive it. Wire it when a live
-///   batch registry lands.
-pub static GLOBAL_OLAP_CACHE_COORDINATOR: Lazy<Arc<CacheInvalidationCoordinator>> =
-    Lazy::new(|| {
-        Arc::new(
-            CacheInvalidationCoordinator::empty()
-                .with_result_cache(GLOBAL_OLAP_RESULT_CACHE.clone()),
-        )
-    });
-
-/// Returns the shared OLAP result cache only when the feature is enabled
-/// (default-OFF). Callers pass `.as_deref()` of this as the `result_cache`
-/// argument to [`try_run_select`].
-pub fn olap_result_cache() -> Option<Arc<QueryResultCache<ExecutionPipelineResult>>> {
-    if olap_result_cache_enabled() {
-        Some(GLOBAL_OLAP_RESULT_CACHE.clone())
-    } else {
-        None
-    }
-}
-
-/// The shared invalidation coordinator (always reachable; its result-cache arm
-/// is a no-op when the flag is off because nothing was ever inserted).
-pub fn olap_cache_coordinator() -> Arc<CacheInvalidationCoordinator> {
-    GLOBAL_OLAP_CACHE_COORDINATOR.clone()
-}
-
-/// Tenant-scoped invalidation of the OLAP result cache after a write/DDL. Drops
-/// every cached entry registered under `(tenant, normalize_table_key(table))`.
-/// The table name is normalized here (matching the read-side dependency keys,
-/// which are `snapshot.tables` keys) so callers can pass the raw parsed name.
-/// Default-OFF: a cheap no-op when the cache flag is unset. Call from the
-/// pgwire INSERT/UPDATE/DELETE/DDL success paths (mandate #16b).
-pub async fn invalidate_olap_result_cache_for(tenant: &str, table: &str) {
-    if olap_result_cache().is_some() {
-        let normalized = normalize_table_key(table);
-        olap_cache_coordinator()
-            .invalidate_collection(tenant, &normalized, &[])
-            .await;
-    }
-}
-
 /// Cheap canonical-WAL LSN read — the Strong-freshness anchor (ADR-051 D2 /
 /// ADR-046). Returns `0` when WAL-manifest tracking is unavailable, which makes
 /// Strong lookups bypass (never serve) — the safe default. Same source as the
@@ -885,23 +1143,15 @@ pub(super) fn is_constant_select(sql: &str) -> bool {
     )
 }
 
-/// The most operands a set operation of FROM-less SELECTs may have
-/// (`SELECT 1 UNION SELECT 2 …`).
-pub(super) const FROM_LESS_MAX_OPERANDS: usize = 256;
+use crate::query::sql_frontend::admission::ShapeSize;
+pub(super) use crate::query::sql_frontend::admission::{
+    MAX_OPERATORS as FROM_LESS_MAX_OPERATORS, MAX_PARENTHESIS_NESTING,
+    MAX_SET_OPERANDS as FROM_LESS_MAX_OPERANDS, STATEMENT_TOO_COMPLEX, is_literal_token,
+};
+
 /// PostgreSQL MaxTupleAttributeNumber. Count actual targets per operand
 /// rather than separators inside expressions or across a UNION.
 const FROM_LESS_MAX_COLUMNS: usize = 1664;
-/// The most operators a FROM-less SELECT may hold (`1 + 1 + …`, `a AND b
-/// AND …`): a chain of them is a tree as deep as it is long.
-pub(super) const FROM_LESS_MAX_OPERATORS: usize = 1024;
-/// The deepest a FROM-less SELECT, or a statement around which the dispatcher
-/// takes enclosing parentheses away, may nest parentheses.
-pub(super) const MAX_PARENTHESIS_NESTING: usize = 256;
-
-/// The answer to a FROM-less SELECT past the bounds above: SQLSTATE 54001
-/// (`statement_too_complex`), PostgreSQL's code for a statement deeper than
-/// its stack allows.
-pub(super) const STATEMENT_TOO_COMPLEX: &str = "54001";
 
 /// The message of [`STATEMENT_TOO_COMPLEX`].
 pub(super) fn statement_too_complex_message() -> String {
@@ -1034,109 +1284,6 @@ pub(super) fn postgresql_column_names(sql: &str) -> Option<Vec<String>> {
             )
         })
         .flatten()
-}
-
-/// The size of a statement, read off its tokens: the operands of its set
-/// operations, its operators, and how deep it nests parentheses. Each counts
-/// the whole statement, so it is an upper bound on what any one branch of
-/// the parse tree holds.
-struct ShapeSize {
-    operands: usize,
-    operators: usize,
-    nesting: usize,
-}
-
-impl ShapeSize {
-    fn of(tokens: &[sqlparser::tokenizer::Token]) -> Self {
-        use sqlparser::keywords::Keyword;
-        use sqlparser::tokenizer::Token;
-
-        let mut size = ShapeSize {
-            operands: 1,
-            operators: 0,
-            nesting: 0,
-        };
-        let mut depth = 0usize;
-        for token in tokens {
-            match token {
-                Token::LParen => {
-                    depth += 1;
-                    size.nesting = size.nesting.max(depth);
-                }
-                Token::RParen => depth = depth.saturating_sub(1),
-                Token::Word(word) if word.quote_style.is_none() => match word.keyword {
-                    Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT | Keyword::MINUS => {
-                        size.operands += 1;
-                    }
-                    Keyword::AND
-                    | Keyword::OR
-                    | Keyword::XOR
-                    | Keyword::NOT
-                    | Keyword::IS
-                    | Keyword::IN
-                    | Keyword::BETWEEN
-                    | Keyword::LIKE
-                    | Keyword::ILIKE
-                    | Keyword::SIMILAR
-                    | Keyword::REGEXP
-                    | Keyword::RLIKE
-                    | Keyword::AT
-                    | Keyword::COLLATE
-                    | Keyword::OVERLAPS
-                    | Keyword::DIV
-                    | Keyword::MEMBER
-                    | Keyword::OPERATOR => size.operators += 1,
-                    _ => {}
-                },
-                Token::Word(_)
-                | Token::Number(..)
-                | ParameterToken(_)
-                | Token::Comma
-                | Token::SemiColon
-                | Token::Whitespace(_)
-                | Token::EOF => {}
-                // A literal of any quoting is no operator; every other token is
-                // a symbol, and an unknown one counts.
-                other if is_literal_token(other) => {}
-                _ => size.operators += 1,
-            }
-        }
-        size
-    }
-
-    fn exceeds_bounds(&self) -> bool {
-        self.operands > FROM_LESS_MAX_OPERANDS
-            || self.operators > FROM_LESS_MAX_OPERATORS
-            || self.nesting > MAX_PARENTHESIS_NESTING
-    }
-}
-
-/// Whether `token` is a literal of any quoting (`'…'`, `E'…'`, `$$…$$`, …).
-pub(super) fn is_literal_token(token: &sqlparser::tokenizer::Token) -> bool {
-    use sqlparser::tokenizer::Token;
-
-    matches!(
-        token,
-        Token::SingleQuotedString(_)
-            | Token::DoubleQuotedString(_)
-            | Token::TripleSingleQuotedString(_)
-            | Token::TripleDoubleQuotedString(_)
-            | Token::DollarQuotedString(_)
-            | Token::SingleQuotedByteStringLiteral(_)
-            | Token::DoubleQuotedByteStringLiteral(_)
-            | Token::TripleSingleQuotedByteStringLiteral(_)
-            | Token::TripleDoubleQuotedByteStringLiteral(_)
-            | Token::SingleQuotedRawStringLiteral(_)
-            | Token::DoubleQuotedRawStringLiteral(_)
-            | Token::TripleSingleQuotedRawStringLiteral(_)
-            | Token::TripleDoubleQuotedRawStringLiteral(_)
-            | Token::NationalStringLiteral(_)
-            | Token::QuoteDelimitedStringLiteral(_)
-            | Token::NationalQuoteDelimitedStringLiteral(_)
-            | Token::EscapedStringLiteral(_)
-            | Token::UnicodeStringLiteral(_)
-            | Token::HexStringLiteral(_)
-    )
 }
 
 /// Before parsing, look for a FROM clause at the depth of each SELECT
@@ -1378,7 +1525,6 @@ pub(super) async fn describe_constant_select(
 /// `"<SQLSTATE>: <message>"`. PostgreSQL codes an engine failure by its class,
 /// which `not_found_sqlstate` cannot read back from every engine's message;
 /// the code travels in front of the message instead, and the wire sends both.
-#[cfg(feature = "datafusion-integration")]
 pub(crate) fn coded_error(sqlstate: &str, message: impl std::fmt::Display) -> String {
     format!("{sqlstate}: {message}")
 }
@@ -1550,6 +1696,62 @@ fn is_sqlstate_class(class: &str) -> bool {
 pub async fn try_run_select(
     sql: &str,
     dml: Option<&Arc<DmlService>>,
+    vector_ops: Option<Arc<dyn proximadb_runtime::VectorOpsPort>>,
+    graph_ops: Option<Arc<dyn proximadb_graph_query::service::GraphQueryReadService>>,
+    identity: PortIdentity<'_>,
+    controls: ExecutionControls,
+    require_engagement: bool,
+    namespace: Option<&str>,
+    result_cache: Option<&QueryResultCache<ExecutionPipelineResult>>,
+) -> Option<Result<ExecutionPipelineResult, String>> {
+    try_run_select_typed(
+        sql,
+        dml,
+        vector_ops,
+        graph_ops,
+        identity,
+        controls,
+        require_engagement,
+        namespace,
+        result_cache,
+        &mut WireProjection::default(),
+    )
+    .await
+}
+
+/// Only the winning execution path can refine its output types. An ordinary
+/// pipeline, a cache hit or another engine always uses the default mapping.
+/// Kept query-local and separate from grants and cached result rows.
+#[derive(Default)]
+pub(super) struct WireProjection(pub Vec<bool>);
+
+impl WireProjection {
+    pub(super) fn field(
+        &self,
+        slot: usize,
+        name: &str,
+        ty: &ProximaType,
+    ) -> (super::types::FieldDescription, PgType) {
+        let ty = match (pg_type_for(ty), self.0.get(slot)) {
+            (PgType::Text, Some(true)) => PgType::Varchar,
+            (ty, _) => ty,
+        };
+        (super::types::FieldDescription::new(name, ty.clone()), ty)
+    }
+
+    pub(super) fn fields(&self, schema: &RelationalSchema) -> Vec<super::types::FieldDescription> {
+        schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| self.field(i, &c.name, &c.ty).0)
+            .collect()
+    }
+}
+
+pub(super) async fn try_run_select_typed(
+    sql: &str,
+    dml: Option<&Arc<DmlService>>,
     #[cfg_attr(not(feature = "datafusion-integration"), allow(unused_variables))]
     vector_ops: Option<Arc<dyn proximadb_runtime::VectorOpsPort>>,
     #[cfg_attr(not(feature = "datafusion-integration"), allow(unused_variables))] graph_ops: Option<
@@ -1573,6 +1775,8 @@ pub async fn try_run_select(
     // execution; a miss falls through normally and the result is stamped on the
     // real-data success paths.
     result_cache: Option<&QueryResultCache<ExecutionPipelineResult>>,
+    #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
+    projection: &mut WireProjection,
 ) -> Option<Result<ExecutionPipelineResult, String>> {
     let identity = identity.into_owned();
     let tenant = identity.tenant_id.as_deref();
@@ -1599,6 +1803,14 @@ pub async fn try_run_select(
     // worker's stack. Within them the order below is unchanged.
     #[cfg(feature = "datafusion-integration")]
     if let Some(error) = from_less_select_is_too_complex(sql) {
+        return Some(Err(error));
+    }
+
+    // A FILTER clause on a function that is not an aggregate is an error in
+    // PostgreSQL (42809). Refuse it here, before any route: a lowering that
+    // drops the clause, or an engine planner that never reads it, would
+    // answer as if it were absent.
+    if let Some(error) = filter_on_non_aggregate_error(sql) {
         return Some(Err(error));
     }
 
@@ -1690,7 +1902,25 @@ pub async fn try_run_select(
     let mut tables: HashMap<String, PreparedTable> = HashMap::new();
     let mut seen_sql_names = std::collections::HashSet::new();
     let mut unresolved = None;
+    #[cfg(feature = "native-sql-tiles")]
+    let mut pinned = if namespace == Some("public") {
+        published_public_inputs(&sql_names, dml, tenant)
+            .await
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    #[cfg(not(feature = "native-sql-tiles"))]
     let mut pinned = HashMap::new();
+    // Qualified inputs are resolved as a set. Never mix a public alias
+    // with an unresolved table or a conventional catalog read.
+    let explicit_public = !pinned.is_empty();
+    let sql_names = if explicit_public {
+        Vec::new()
+    } else {
+        sql_names
+    };
+    let mut in_vector_store = false;
     // P1: per-table Parquet location (object-store backed), populated only under the
     // `datafusion-integration` feature so the OLAP DataFusion route is never taken
     // (nor advertised) when the build can't honor it.
@@ -1747,6 +1977,8 @@ pub async fn try_run_select(
         };
         match resolved {
             Ok(catalog_schema) => {
+                in_vector_store |= TableRecordStoreRoute::for_schema(&catalog_schema)
+                    != TableRecordStoreRoute::RelationalStorage;
                 if catalog_schema
                     .storage_layouts
                     .iter()
@@ -1837,25 +2069,36 @@ pub async fn try_run_select(
     }
 
     if !pinned.is_empty() {
-        if disable_pipeline || relational_abac_required {
-            return Some(Err(
-                "pinned external read is unavailable under the active execution policy".into(),
-            ));
-        }
-        if namespace.is_some_and(|ns| ns != "public")
-            || !tables.is_empty()
-            || unresolved.is_some()
-            || names.iter().any(|name| name.contains('.'))
-            || !query_reads_only_bound_relations(query)
-        {
-            return Some(Err(
-                "pinned external reads require only unqualified pinned tables or CTEs".into(),
-            ));
+        if let Err(error) = admit_pinned_query(
+            query,
+            &names,
+            namespace,
+            explicit_public,
+            !tables.is_empty() || unresolved.is_some(),
+            disable_pipeline || relational_abac_required,
+        ) {
+            return Some(Err(error));
         }
         #[cfg(not(feature = "datafusion-integration"))]
         return Some(Err(
             "pinned external reads require datafusion-integration".into()
         ));
+        #[cfg(feature = "native-sql-tiles")]
+        if let Some(host) = crate::query::execution::native_published::current() {
+            let native = crate::query::execution::native_published::execute(
+                host,
+                sql,
+                pinned,
+                identity,
+                controls,
+                setup_start,
+            )
+            .await;
+            return Some(native.map(|(rows, varchar)| {
+                projection.0 = varchar;
+                rows
+            }));
+        }
         #[cfg(feature = "datafusion-integration")]
         return Some(
             execute_pinned_external_select(sql, pinned, identity, controls, setup_start).await,
@@ -2423,7 +2666,9 @@ pub async fn try_run_select(
         Some(Ok(p)) => p,
         Some(Err(e)) => return Some(Err(e)),
         None if !require_engagement => return None,
-        None => return window_decline(query, relational_abac_required).map(Err),
+        None => {
+            return window_decline(query, relational_abac_required || in_vector_store).map(Err);
+        }
     };
     crate::observability::io_trace::record_setup_ms(setup_start.elapsed().as_millis() as u64);
     match execute_physical(physical, &snapshot, controls).await {
@@ -2468,6 +2713,55 @@ async fn execute_pinned_external_select(
     use crate::datafusion::engine_adapters::pinned_external;
     use crate::query::table_write_plan::ComputeBackend;
 
+    #[cfg(feature = "duckdb")]
+    let benchmark = {
+        use crate::services::ddl::pinned_external::PinnedExternalFormat;
+        crate::query::execution::duckdb_pinned::PinnedSession::current().filter(|_| {
+            crate::query::execution::duckdb_pinned::eligible_sql(sql)
+                && !controls.prepared_statement
+                && pinned.iter().all(|(name, schema)| {
+                    !name.bytes().any(|b| b.is_ascii_uppercase())
+                        && schema.storage_layouts.iter().any(|layout| {
+                            PinnedExternalFormat::for_layout(layout)
+                                == Some(PinnedExternalFormat::Iceberg)
+                        })
+                })
+        })
+    };
+
+    #[cfg(feature = "duckdb")]
+    if let Some(session) = benchmark {
+        use crate::observability::io_trace;
+        use futures::{StreamExt, stream};
+        io_trace::record_route("external-pinned", "DuckDbCompat");
+        // Only the isolated experiment binds concurrently. Drain every
+        // started attempt so the trace also accounts for failed inventories.
+        let bindings: Vec<_> = stream::iter(pinned)
+            .map(|(name, schema)| {
+                let controls = &controls;
+                async move {
+                    let table = pinned_external::open_table(&schema, controls).await;
+                    controls.check_cancelled().map_err(|e| e.to_string())?;
+                    let provider =
+                        table.map_err(|e| format!("pinned external table {name}: {e:#}"))?;
+                    Ok::<_, String>((name, provider.into_source()))
+                }
+            })
+            .buffered(4)
+            .collect()
+            .await;
+        io_trace::record_setup_ms(setup_start.elapsed().as_millis() as u64);
+        let sources = bindings.into_iter().collect::<Result<_, _>>()?;
+        tracing::info!(target:"proximadb::duckdb_pinned", setup_us=setup_start.elapsed().as_micros() as u64,"bound pinned inventories");
+        // Only unqualified public names reach this point. Match the floor's
+        // full executor timer, including dispatch, conversion and failures.
+        let start = std::time::Instant::now();
+        let result = session
+            .execute(sql, "public", identity, sources, controls)
+            .await;
+        io_trace::record_compute_ms("DuckDbCompat", start.elapsed().as_millis() as u64);
+        return result.map_err(|e| format!("pinned DuckDB: {e}"));
+    }
     let mut providers: Vec<(String, Arc<dyn datafusion::datasource::TableProvider>)> =
         Vec::with_capacity(pinned.len());
     for (name, schema) in pinned {
@@ -2571,12 +2865,23 @@ async fn execute_physical<F: ReaderFactory>(
     let started = std::time::Instant::now();
     let result = NativeVolcanoEngine::execute_physical(physical, factory, controls)
         .await
-        .map_err(|e| e.to_string());
+        .map_err(execution_error_text);
     crate::observability::io_trace::record_compute_ms(
         "native",
         started.elapsed().as_millis() as u64,
     );
     result
+}
+
+/// A native execution failure as the pipeline's text error channel carries
+/// it: a typed operator failure with a PostgreSQL class keeps its code in
+/// front of its message ([`coded_error`]); anything else is the engine's
+/// message.
+fn execution_error_text(error: crate::query::execution::engine::ExecutionError) -> String {
+    match error.postgresql() {
+        Some((code, message)) => coded_error(code, message),
+        None => error.to_string(),
+    }
 }
 
 /// Like [`execute_physical`] but meters every operator (EXPLAIN ANALYZE): returns the
@@ -2595,7 +2900,7 @@ async fn execute_physical_metered<F: ReaderFactory>(
     }
     NativeVolcanoEngine::execute_physical_metered(physical, factory, ExecutionControls::default())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(execution_error_text)
 }
 
 /// Availability boundary for TD-REL-LOWER-2: after planner normalization,
@@ -2636,6 +2941,12 @@ fn plan_over_snapshot(
 ) -> Option<Result<PhysicalPlan, String>> {
     let logical = match lower_sql(sql, snapshot) {
         Ok(p) => p,
+        // A refusal of the statement, not a decline: no other reader has the
+        // operator, or reads the text.
+        Err(e @ FrontendError::UndefinedOperator(_)) => {
+            return Some(Err(coded_error("42883", e)));
+        }
+        Err(e @ FrontendError::InvalidUuid(_)) => return Some(Err(coded_error("22P02", e))),
         Err(e) => {
             tracing::debug!(
                 target: "proximadb::pgwire::new_pipeline",
@@ -3173,15 +3484,29 @@ fn native_result(
 // compiled and `try_run_select` behaves exactly as before (Volcano only).
 // =========================================================================
 
+/// The layout MATERIALIZE publishes.
+#[cfg(feature = "datafusion-integration")]
+const PUBLISHED_COPY: &str = "parquet-snapshot";
+
 /// If `schema` is backed by an external Parquet file (object store / open format),
 /// return its location URI. Detects the `CatalogStorageLayout` the route branches on:
 /// `physical_format == Parquet` + a read-federation/external authority + a location.
+///
+/// A copy MATERIALIZE published from a table in the vector store is not one: that
+/// store has no change feed, so nothing can tell the reader which rows changed
+/// after the copy. SQL reads such a table's own rows; the copy stays available to
+/// Iceberg readers.
 #[cfg(feature = "datafusion-integration")]
 fn catalog_table_is_parquet_backed(
     schema: &proximadb_catalog::CatalogTableSchema,
 ) -> Option<String> {
     use proximadb_catalog::{CatalogAuthorityMode, CatalogPhysicalFormat};
+    let has_change_feed =
+        TableRecordStoreRoute::for_schema(schema) == TableRecordStoreRoute::RelationalStorage;
     schema.storage_layouts.iter().find_map(|layout| {
+        if layout.name == PUBLISHED_COPY && !has_change_feed {
+            return None;
+        }
         let format_ok = matches!(layout.physical_format, CatalogPhysicalFormat::Parquet);
         let authority_ok = matches!(
             layout.authority,
@@ -3542,6 +3867,14 @@ impl DmlTableReader {
         }
         Ok(Arc::new(RelationalSchema::new(cols)))
     }
+
+    /// Whole rows of the store as the engine's expressions read them.
+    fn engine_rows(&self, mut rows: Vec<RelationalRow>) -> Vec<RelationalRow> {
+        for row in &mut rows {
+            read_uuid_cells(&self.full_schema, row);
+        }
+        rows
+    }
 }
 
 #[async_trait]
@@ -3586,15 +3919,20 @@ impl RelationalReader for DmlTableReader {
         // engine could not evaluate dropped every row and presented as a clean empty
         // result. `scan_table_relational` now surfaces the captured error; a query
         // native cannot serve fails loudly and the OLAP route answers it (ADR-039).
+        let full_schema = Arc::clone(&self.full_schema);
         let row_pred = move |full_row: &[ProximaValue]| -> Result<bool, ExprError> {
             match &predicate {
-                Some(expr) => match expr.eval(&full_row.to_vec(), builtins())? {
-                    ProximaValue::Boolean(b) => Ok(b),
-                    // SQL three-valued logic: NULL (and any non-boolean predicate
-                    // result) is not TRUE, so the row is excluded — this is a
-                    // *value*, not an error, and is the correct filter semantics.
-                    _ => Ok(false),
-                },
+                Some(expr) => {
+                    let mut row = full_row.to_vec();
+                    read_uuid_cells(&full_schema, &mut row);
+                    match expr.eval(&row, builtins())? {
+                        ProximaValue::Boolean(b) => Ok(b),
+                        // SQL three-valued logic: NULL (and any non-boolean predicate
+                        // result) is not TRUE, so the row is excluded — this is a
+                        // *value*, not an error, and is the correct filter semantics.
+                        _ => Ok(false),
+                    }
+                }
                 None => Ok(true),
             }
         };
@@ -3606,7 +3944,7 @@ impl RelationalReader for DmlTableReader {
             None
         };
         let limit = ctx.limit.map(|l| l as usize);
-        let (_schema, rows) = self
+        let (_schema, mut rows) = self
             .dml
             .scan_table_relational(
                 &self.table_name,
@@ -3617,7 +3955,10 @@ impl RelationalReader for DmlTableReader {
                 self.identity.as_borrowed(),
             )
             .await
-            .map_err(|e| ReaderError::Storage(e.to_string()))?;
+            .map_err(reader_error)?;
+        for row in &mut rows {
+            read_uuid_cells(&output_schema, row);
+        }
         self.open_state = Some(ReaderOpenState {
             output_schema,
             rows,
@@ -3662,6 +4003,7 @@ impl RelationalReader for DmlTableReader {
         self.dml
             .point_lookup_relational(&self.table_name, &key_str, self.tenant.as_ref())
             .await
+            .map(|row| self.engine_rows(row.into_iter().collect()).pop())
             .map_err(|e| ReaderError::Storage(e.to_string()))
     }
 
@@ -3696,6 +4038,7 @@ impl RelationalReader for DmlTableReader {
         self.dml
             .point_lookup_batch_relational(&self.table_name, &key_strs, self.tenant.as_ref())
             .await
+            .map(|rows| self.engine_rows(rows))
             .map_err(|e| ReaderError::Storage(e.to_string()))
     }
 
@@ -3736,12 +4079,24 @@ impl RelationalReader for DmlTableReader {
                 self.tenant.as_ref(),
             )
             .await
+            .map(|rows| rows.map(|rows| self.engine_rows(rows)))
             .map_err(|e| ReaderError::Storage(e.to_string()))
     }
 
     async fn close(&mut self) -> Result<(), ReaderError> {
         self.open_state = None;
         Ok(())
+    }
+}
+
+/// A DML scan failure as the reader reports it. A predicate's typed
+/// evaluation error stays typed ([`ReaderError::PredicateEval`]), so its
+/// PostgreSQL class — 22003 an overflow, 22012 a zero divisor — reaches the
+/// wire; anything else is the service's own message.
+fn reader_error(error: anyhow::Error) -> ReaderError {
+    match error.downcast_ref::<ExprError>() {
+        Some(expression) => ReaderError::PredicateEval(expression.clone()),
+        None => ReaderError::Storage(error.to_string()),
     }
 }
 
@@ -3762,6 +4117,7 @@ pub fn pg_type_for(t: &ProximaType) -> PgType {
         ProximaType::UInt32 | ProximaType::UInt64 => PgType::Int8,
         ProximaType::Float16 | ProximaType::Float32 => PgType::Float4,
         ProximaType::Float64 => PgType::Float8,
+        ProximaType::Decimal { .. } => PgType::Numeric,
         ProximaType::String | ProximaType::Symbol => PgType::Text,
         ProximaType::Binary => PgType::Bytea,
         ProximaType::Date => PgType::Date,
@@ -3771,17 +4127,6 @@ pub fn pg_type_for(t: &ProximaType) -> PgType {
         ProximaType::Jsonb => PgType::Jsonb,
         ProximaType::Uuid | ProximaType::ULID => PgType::Uuid,
         _ => PgType::Text,
-    }
-}
-
-/// Nanoseconds in one `unit`.
-fn unit_nanos(unit: proximadb_data_model::TimeUnit) -> i64 {
-    use proximadb_data_model::TimeUnit as U;
-    match unit {
-        U::Second => 1_000_000_000,
-        U::Millisecond => 1_000_000,
-        U::Microsecond => 1_000,
-        U::Nanosecond => 1,
     }
 }
 
@@ -3810,7 +4155,7 @@ pub fn wire_text(v: &ProximaValue) -> Option<String> {
     use ProximaValue as V;
     let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?.and_hms_opt(0, 0, 0)?;
     let datetime = |ticks: i64, unit| {
-        let nanos = (ticks as i128) * (unit_nanos(unit) as i128);
+        let nanos = proximadb_data_model::value_order::nanoseconds_of(ticks, unit);
         let secs = nanos.div_euclid(1_000_000_000) as i64;
         let sub = nanos.rem_euclid(1_000_000_000) as u32;
         chrono::DateTime::from_timestamp(secs, sub).map(|d| d.naive_utc())
@@ -3838,6 +4183,10 @@ pub fn wire_text(v: &ProximaValue) -> Option<String> {
                 .map(|d| pg_time_of_day(d.time()))
                 .unwrap_or_else(|| t.to_string()),
         ),
+        // As the float output functions print them (`1e+15`, `Infinity`); a
+        // secondary index and a lookup key keep `text_encode`'s form.
+        V::Float16(x) | V::Float32(x) => Some(crate::core::float_text::float4_text(*x)),
+        V::Float64(x) => Some(crate::core::float_text::float8_text(*x)),
         other => text_encode(other),
     }
 }
@@ -3872,25 +4221,7 @@ pub fn text_encode(v: &ProximaValue) -> Option<String> {
         }
         V::Date(d) => d.to_string(),
         V::Time(t, _) | V::Timestamp(t, _) | V::TimestampTz(t, _) => t.to_string(),
-        V::Uuid(u) | V::ULID(u) => format!(
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            u[0],
-            u[1],
-            u[2],
-            u[3],
-            u[4],
-            u[5],
-            u[6],
-            u[7],
-            u[8],
-            u[9],
-            u[10],
-            u[11],
-            u[12],
-            u[13],
-            u[14],
-            u[15]
-        ),
+        V::Uuid(u) | V::ULID(u) => proximadb_data_model::uuid_text(u),
         V::Json(j) | V::Jsonb(j) => j.to_string(),
         V::Array(values) => {
             // Element NULL renders as the empty field in a Postgres array
@@ -3915,784 +4246,6 @@ pub fn text_encode(v: &ProximaValue) -> Option<String> {
         })
         .to_string(),
     })
-}
-
-/// A total order over [`ProximaValue`] for `ORDER BY`.
-///
-/// The single-table reader used to compare the cells' text, which is right
-/// for strings and wrong for numbers: `ORDER BY id` answered 1, 2, 20, 3, 30.
-///
-/// The relation is an order in the mathematical sense (reflexive, antisymmetric
-/// and transitive), across kinds too, which `slice::sort_by` relies on: since
-/// Rust 1.81 it may panic under a comparison that is not.
-///
-/// * `Null` is the least value. A sort that places NULLs first or last decides
-///   that before it calls `order_of`.
-/// * Numbers (every integer width, floats and the decimals that parse) compare
-///   by their exact value, as PostgreSQL orders them: minus infinity below
-///   every finite value, plus infinity above it, a NaN above everything and
-///   equal to another NaN, and the two zeros equal. A decimal against another
-///   decimal is compared through its text, with nothing copied.
-/// * Booleans, text, binary, UUIDs, ULIDs, dates, times and timestamps compare
-///   by their value, times and timestamps by their nanoseconds whatever unit
-///   each is written in. A decimal that does not parse orders by its text.
-/// * An array compares element by element, a shorter prefix first; inside an
-///   array a NULL comes after every other element, as in PostgreSQL.
-/// * JSON orders as PostgreSQL's `jsonb`: a null, then a string, a number, a
-///   boolean, an array and an object. A number compares by its value; an array
-///   by its length and then element by element; an object by its number of
-///   pairs and then pair by pair, its keys taken shorter first and keys of one
-///   length by their bytes, as PostgreSQL stores them. A JSON value that
-///   is itself an empty array is below every other value, as in PostgreSQL.
-/// * Vectors, maps and structs compare deterministically within their kind.
-/// * Values of two kinds keep a fixed order of kinds.
-pub fn order_of(a: &ProximaValue, b: &ProximaValue) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-
-    let ka = OrderKey::from_value(a);
-    let kb = OrderKey::from_value(b);
-    let rank_cmp = ka.rank().cmp(&kb.rank());
-    if rank_cmp != Ordering::Equal {
-        return rank_cmp;
-    }
-    match (ka, kb) {
-        (OrderKey::Null, OrderKey::Null) => Ordering::Equal,
-        (OrderKey::Boolean(x), OrderKey::Boolean(y)) => x.cmp(&y),
-        (OrderKey::Number(x), OrderKey::Number(y)) => cmp_numeric(&x, &y),
-        (OrderKey::Text(x), OrderKey::Text(y)) => x.cmp(y),
-        (OrderKey::Binary(x), OrderKey::Binary(y)) => x.cmp(y),
-        (OrderKey::Uuid(x), OrderKey::Uuid(y)) => x.cmp(y),
-        (OrderKey::Ulid(x), OrderKey::Ulid(y)) => x.cmp(y),
-        (OrderKey::Date(x), OrderKey::Date(y)) => x.cmp(&y),
-        (OrderKey::Time(x), OrderKey::Time(y)) => x.cmp(&y),
-        (OrderKey::Timestamp(x), OrderKey::Timestamp(y)) => x.cmp(&y),
-        (OrderKey::TimestampTz(x), OrderKey::TimestampTz(y)) => x.cmp(&y),
-        (OrderKey::UnparsedDecimal(x), OrderKey::UnparsedDecimal(y)) => x.cmp(y),
-        (OrderKey::BinaryVector(x), OrderKey::BinaryVector(y)) => x.cmp(y),
-        (OrderKey::DenseVector(x), OrderKey::DenseVector(y)) => cmp_f32_slice(x, y),
-        (OrderKey::SparseVector(ix, vx), OrderKey::SparseVector(iy, vy)) => {
-            ix.cmp(iy).then_with(|| cmp_f32_slice(vx, vy))
-        }
-        (OrderKey::Array(x), OrderKey::Array(y)) => cmp_value_slice(x, y),
-        (OrderKey::Json(x), OrderKey::Json(y)) => cmp_json_root(x, y),
-        (OrderKey::Map(x), OrderKey::Map(y)) | (OrderKey::Struct(x), OrderKey::Struct(y)) => {
-            cmp_map(x, y)
-        }
-        // Unreachable: distinct ranks returned above.
-        _ => Ordering::Equal,
-    }
-}
-
-enum OrderKey<'a> {
-    Null,
-    Boolean(bool),
-    Number(Numeric<'a>),
-    Text(&'a str),
-    Binary(&'a [u8]),
-    Uuid(&'a [u8; 16]),
-    Ulid(&'a [u8; 16]),
-    Date(i32),
-    Time(i128),
-    Timestamp(i128),
-    TimestampTz(i128),
-    UnparsedDecimal(&'a str),
-    BinaryVector(&'a [u8]),
-    DenseVector(&'a [f32]),
-    SparseVector(&'a [u32], &'a [f32]),
-    Array(&'a [ProximaValue]),
-    Json(&'a serde_json::Value),
-    Map(&'a std::collections::HashMap<String, ProximaValue>),
-    Struct(&'a std::collections::HashMap<String, ProximaValue>),
-}
-
-impl<'a> OrderKey<'a> {
-    fn from_value(value: &'a ProximaValue) -> Self {
-        use ProximaValue as V;
-        match value {
-            V::Null => Self::Null,
-            V::Boolean(b) => Self::Boolean(*b),
-            V::Int8(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::Int16(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::Int32(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::Int64(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::UInt8(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::UInt16(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::UInt32(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::UInt64(x) => Self::Number(Numeric::Int(i128::from(*x))),
-            V::Float16(x) | V::Float32(x) => Self::Number(Numeric::Float(f64::from(*x))),
-            V::Float64(x) => Self::Number(Numeric::Float(*x)),
-            V::Decimal(s) => match DecimalRef::parse(s) {
-                Some(dec) => Self::Number(Numeric::Decimal(dec)),
-                None => Self::UnparsedDecimal(s),
-            },
-            V::String(s) | V::Symbol(s) => Self::Text(s),
-            V::Binary(b) => Self::Binary(b),
-            V::Uuid(u) => Self::Uuid(u),
-            V::ULID(u) => Self::Ulid(u),
-            V::Date(d) => Self::Date(*d),
-            V::Time(count, unit) => Self::Time(nanoseconds_of(*count, *unit)),
-            V::Timestamp(count, unit) => Self::Timestamp(nanoseconds_of(*count, *unit)),
-            V::TimestampTz(count, unit) => Self::TimestampTz(nanoseconds_of(*count, *unit)),
-            V::BinaryVector(b) => Self::BinaryVector(b),
-            V::DenseVector(v) => Self::DenseVector(v),
-            V::SparseVector { indices, values } => Self::SparseVector(indices, values),
-            V::Array(items) => Self::Array(items),
-            V::Json(j) | V::Jsonb(j) => Self::Json(j),
-            V::Map(m) => Self::Map(m),
-            V::Struct(m) => Self::Struct(m),
-        }
-    }
-
-    fn rank(&self) -> u8 {
-        match self {
-            Self::Null => 0,
-            Self::Boolean(_) => 1,
-            Self::Number(_) => 2,
-            Self::Text(_) => 3,
-            Self::Binary(_) => 4,
-            Self::Uuid(_) => 5,
-            Self::Ulid(_) => 6,
-            Self::Date(_) => 7,
-            Self::Time(_) => 8,
-            Self::Timestamp(_) => 9,
-            Self::TimestampTz(_) => 10,
-            Self::UnparsedDecimal(_) => 11,
-            Self::BinaryVector(_) => 12,
-            Self::DenseVector(_) => 13,
-            Self::SparseVector(_, _) => 14,
-            Self::Array(_) => 15,
-            Self::Json(_) => 16,
-            Self::Map(_) => 17,
-            Self::Struct(_) => 18,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Numeric<'a> {
-    Int(i128),
-    Float(f64),
-    Decimal(DecimalRef<'a>),
-}
-
-/// A decimal as its text writes it. Nothing is copied: the significant
-/// digits are positions in the text, so a decimal against another decimal
-/// is compared without an allocation.
-#[derive(Clone, Copy)]
-enum DecimalRef<'a> {
-    NegInf,
-    Zero,
-    PosInf,
-    Nan,
-    Finite {
-        negative: bool,
-        /// The digits before and after the dot; every character is `0` to `9`.
-        whole: &'a str,
-        fraction: &'a str,
-        /// Where the significant digits start in `whole` followed by `fraction`,
-        /// and how many there are: no leading or trailing zero, at least one.
-        first: usize,
-        len: usize,
-        /// The value is `(-1)^negative * 0.d_0 d_1 ... * 10^exp10`.
-        exp10: i64,
-    },
-}
-
-enum ParsedDecimal {
-    NegInf,
-    Finite {
-        negative: bool,
-        /// Significant base-10 digits (`0..=9`), no leading or trailing zeros,
-        /// always non-empty. Value is `(-1)^negative * 0.d_0 d_1 ... * 10^exp10`.
-        digits: Vec<u8>,
-        exp10: i64,
-    },
-    Zero,
-    PosInf,
-    Nan,
-}
-
-fn cmp_numeric(a: &Numeric, b: &Numeric) -> std::cmp::Ordering {
-    use Numeric as N;
-    match (a, b) {
-        (N::Int(x), N::Int(y)) => x.cmp(y),
-        (N::Float(x), N::Float(y)) => float_order(*x, *y),
-        (N::Int(x), N::Float(y)) => cmp_i128_f64(*x, *y),
-        (N::Float(x), N::Int(y)) => cmp_i128_f64(*y, *x).reverse(),
-        (N::Decimal(x), N::Decimal(y)) => cmp_decimal_ref(*x, *y),
-        (N::Int(x), N::Decimal(y)) => cmp_decimal(&decimal_from_i128(*x), &y.into_owned()),
-        (N::Decimal(x), N::Int(y)) => cmp_decimal(&x.into_owned(), &decimal_from_i128(*y)),
-        (N::Float(x), N::Decimal(y)) => cmp_decimal(&decimal_from_f64(*x), &y.into_owned()),
-        (N::Decimal(x), N::Float(y)) => cmp_decimal(&x.into_owned(), &decimal_from_f64(*y)),
-    }
-}
-
-/// Two floats as PostgreSQL orders them: a NaN is greater than every other
-/// value and equal to another NaN; a positive and a negative zero are equal.
-fn float_order(x: f64, y: f64) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (x.is_nan(), y.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        // Neither operand is NaN, so IEEE ordering is total (and +0.0 == -0.0).
-        (false, false) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-    }
-}
-
-/// Exact mathematical comparison of an `i128` against an IEEE 754 `f64`
-/// (`-inf < finite < +inf < NaN`, `+0.0 == -0.0`).
-fn cmp_i128_f64(i: i128, f: f64) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    if f.is_nan() || f == f64::INFINITY {
-        return Ordering::Less;
-    }
-    if f == f64::NEG_INFINITY {
-        return Ordering::Greater;
-    }
-    // `i128::MIN = -2^127` and `-i128::MIN = +2^127` are exact in IEEE 754 f64.
-    const MIN_I128_F64: f64 = i128::MIN as f64;
-    const TWO_POW_127: f64 = -(i128::MIN as f64);
-    if f < MIN_I128_F64 {
-        return Ordering::Greater;
-    }
-    if f >= TWO_POW_127 {
-        return Ordering::Less;
-    }
-    // `f` lies in `[-2^127, 2^127)`: `f.trunc()` is an exact integer in `i128`.
-    let trunc = f.trunc();
-    let ti = trunc as i128;
-    let frac = f - trunc;
-    i.cmp(&ti)
-        .then_with(|| 0.0_f64.partial_cmp(&frac).unwrap_or(Ordering::Equal))
-}
-
-impl<'a> DecimalRef<'a> {
-    /// The decimal a text writes, or `None` when it writes none.
-    fn parse(text: &'a str) -> Option<Self> {
-        let s = text.trim();
-        if s.is_empty() {
-            return None;
-        }
-        if s.eq_ignore_ascii_case("nan")
-            || s.eq_ignore_ascii_case("+nan")
-            || s.eq_ignore_ascii_case("-nan")
-        {
-            return Some(Self::Nan);
-        }
-        if s.eq_ignore_ascii_case("inf")
-            || s.eq_ignore_ascii_case("+inf")
-            || s.eq_ignore_ascii_case("infinity")
-            || s.eq_ignore_ascii_case("+infinity")
-        {
-            return Some(Self::PosInf);
-        }
-        if s.eq_ignore_ascii_case("-inf") || s.eq_ignore_ascii_case("-infinity") {
-            return Some(Self::NegInf);
-        }
-
-        let (negative, rest) = if let Some(r) = s.strip_prefix('-') {
-            (true, r)
-        } else if let Some(r) = s.strip_prefix('+') {
-            (false, r)
-        } else {
-            (false, s)
-        };
-
-        let (mantissa, exp) = match rest.find(['e', 'E']) {
-            Some(pos) => {
-                let exp_str = &rest[pos + 1..];
-                if exp_str.is_empty() {
-                    return None;
-                }
-                let exp_digits = exp_str.strip_prefix(['+', '-']).unwrap_or(exp_str);
-                if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                let exp_val = exp_str.parse::<i64>().ok()?;
-                (&rest[..pos], exp_val)
-            }
-            None => (rest, 0_i64),
-        };
-
-        let (whole, fraction) = match mantissa.find('.') {
-            Some(pos) => {
-                let after = &mantissa[pos + 1..];
-                if after.contains('.') {
-                    return None;
-                }
-                (&mantissa[..pos], after)
-            }
-            None => (mantissa, ""),
-        };
-
-        if (whole.is_empty() && fraction.is_empty())
-            || !whole.bytes().all(|b| b.is_ascii_digit())
-            || !fraction.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-
-        // The `i`-th digit of the mantissa, the dot left out.
-        let digit = |i: usize| -> u8 {
-            if i < whole.len() {
-                whole.as_bytes()[i] - b'0'
-            } else {
-                fraction.as_bytes()[i - whole.len()] - b'0'
-            }
-        };
-        let total = whole.len() + fraction.len();
-        let Some(first) = (0..total).find(|&i| digit(i) != 0) else {
-            return Some(Self::Zero);
-        };
-        let len = (first..total)
-            .rev()
-            .find(|&i| digit(i) != 0)
-            .map_or(0, |last| last - first + 1);
-        let dot_pos = i64::try_from(whole.len()).ok()?;
-        let exp10 = dot_pos
-            .checked_sub(i64::try_from(first).ok()?)?
-            .checked_add(exp)?;
-        Some(Self::Finite {
-            negative,
-            whole,
-            fraction,
-            first,
-            len,
-            exp10,
-        })
-    }
-
-    /// The `k`-th significant digit, counted from zero.
-    fn digit(self, k: usize) -> u8 {
-        let Self::Finite {
-            whole,
-            fraction,
-            first,
-            ..
-        } = self
-        else {
-            return 0;
-        };
-        let i = first + k;
-        if i < whole.len() {
-            whole.as_bytes()[i] - b'0'
-        } else {
-            fraction.as_bytes()[i - whole.len()] - b'0'
-        }
-    }
-
-    /// The same decimal with its digits copied out, for the comparison that
-    /// needs them: the rare one against an integer or a float.
-    fn into_owned(self) -> ParsedDecimal {
-        match self {
-            Self::NegInf => ParsedDecimal::NegInf,
-            Self::Zero => ParsedDecimal::Zero,
-            Self::PosInf => ParsedDecimal::PosInf,
-            Self::Nan => ParsedDecimal::Nan,
-            Self::Finite {
-                negative,
-                exp10,
-                len,
-                ..
-            } => ParsedDecimal::Finite {
-                negative,
-                digits: (0..len).map(|k| self.digit(k)).collect(),
-                exp10,
-            },
-        }
-    }
-}
-
-/// Two decimals written as text, by their value. Nothing is allocated: the
-/// exponents decide, then the digits, the shorter padded with zeros.
-fn cmp_decimal_ref(a: DecimalRef, b: DecimalRef) -> std::cmp::Ordering {
-    use DecimalRef as D;
-    use std::cmp::Ordering;
-    let tier = |d: D| -> u8 {
-        match d {
-            D::NegInf => 0,
-            D::Finite { negative: true, .. } => 1,
-            D::Zero => 2,
-            D::Finite {
-                negative: false, ..
-            } => 3,
-            D::PosInf => 4,
-            D::Nan => 5,
-        }
-    };
-    let by_tier = tier(a).cmp(&tier(b));
-    if by_tier != Ordering::Equal {
-        return by_tier;
-    }
-    let (
-        D::Finite {
-            negative,
-            exp10: exp_a,
-            len: len_a,
-            ..
-        },
-        D::Finite {
-            exp10: exp_b,
-            len: len_b,
-            ..
-        },
-    ) = (a, b)
-    else {
-        return Ordering::Equal;
-    };
-    let by_exponent = exp_a.cmp(&exp_b);
-    if by_exponent != Ordering::Equal {
-        return if negative {
-            by_exponent.reverse()
-        } else {
-            by_exponent
-        };
-    }
-    for k in 0..len_a.max(len_b) {
-        let digit_a = if k < len_a { a.digit(k) } else { 0 };
-        let digit_b = if k < len_b { b.digit(k) } else { 0 };
-        let by_digit = digit_a.cmp(&digit_b);
-        if by_digit != Ordering::Equal {
-            return if negative {
-                by_digit.reverse()
-            } else {
-                by_digit
-            };
-        }
-    }
-    Ordering::Equal
-}
-
-fn decimal_from_i128(n: i128) -> ParsedDecimal {
-    if n == 0 {
-        return ParsedDecimal::Zero;
-    }
-    let negative = n < 0;
-    let mut mag = n.unsigned_abs();
-    let mut digits = Vec::with_capacity(40);
-    while mag > 0 {
-        digits.push((mag % 10) as u8);
-        mag /= 10;
-    }
-    let exp10 = digits.len() as i64;
-    digits.reverse();
-    while digits.last() == Some(&0) {
-        digits.pop();
-    }
-    ParsedDecimal::Finite {
-        negative,
-        digits,
-        exp10,
-    }
-}
-
-/// Exact decimal expansion of an IEEE 754 `f64`, used only when comparing a
-/// float cell against a decimal cell so cross-type numeric ordering is exact
-/// and strictly transitive.
-fn decimal_from_f64(f: f64) -> ParsedDecimal {
-    if f.is_nan() {
-        return ParsedDecimal::Nan;
-    }
-    if f == f64::INFINITY {
-        return ParsedDecimal::PosInf;
-    }
-    if f == f64::NEG_INFINITY {
-        return ParsedDecimal::NegInf;
-    }
-    if f == 0.0 {
-        return ParsedDecimal::Zero;
-    }
-
-    let bits = f.to_bits();
-    let negative = (bits >> 63) != 0;
-    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
-    let frac_bits = bits & ((1u64 << 52) - 1);
-    let (mut mantissa, mut exp2) = if exp_bits == 0 {
-        (frac_bits, -1074_i32)
-    } else {
-        ((1u64 << 52) | frac_bits, exp_bits - 1023 - 52)
-    };
-    let tz = mantissa.trailing_zeros() as i32;
-    mantissa >>= tz;
-    exp2 += tz;
-
-    const BASE: u64 = 1_000_000_000;
-    let mut limbs: Vec<u32> = Vec::with_capacity(90);
-    let mut v = mantissa;
-    while v > 0 {
-        limbs.push((v % BASE) as u32);
-        v /= BASE;
-    }
-    let mul_small = |limbs: &mut Vec<u32>, factor: u64| {
-        let mut carry = 0u64;
-        for limb in limbs.iter_mut() {
-            let prod = u64::from(*limb) * factor + carry;
-            *limb = (prod % BASE) as u32;
-            carry = prod / BASE;
-        }
-        while carry > 0 {
-            limbs.push((carry % BASE) as u32);
-            carry /= BASE;
-        }
-    };
-    if exp2 > 0 {
-        let mut rem = exp2 as u32;
-        while rem >= 29 {
-            mul_small(&mut limbs, 1u64 << 29);
-            rem -= 29;
-        }
-        if rem > 0 {
-            mul_small(&mut limbs, 1u64 << rem);
-        }
-    } else if exp2 < 0 {
-        let mut rem = (-exp2) as u32;
-        const POW5_12: u64 = 244_140_625;
-        while rem >= 12 {
-            mul_small(&mut limbs, POW5_12);
-            rem -= 12;
-        }
-        if rem > 0 {
-            mul_small(&mut limbs, 5u64.pow(rem));
-        }
-    }
-
-    let mut digits = Vec::with_capacity(limbs.len() * 9);
-    for (idx, &limb) in limbs.iter().rev().enumerate() {
-        let mut buf = [0u8; 9];
-        let mut x = limb;
-        for slot in buf.iter_mut().rev() {
-            *slot = (x % 10) as u8;
-            x /= 10;
-        }
-        if idx == 0 {
-            let first = buf.iter().position(|&d| d != 0).unwrap_or(buf.len());
-            digits.extend_from_slice(&buf[first..]);
-        } else {
-            digits.extend_from_slice(&buf);
-        }
-    }
-    let total_digits = digits.len() as i64;
-    while digits.last() == Some(&0) {
-        digits.pop();
-    }
-    let exp10 = if exp2 < 0 {
-        total_digits + i64::from(exp2)
-    } else {
-        total_digits
-    };
-    ParsedDecimal::Finite {
-        negative,
-        digits,
-        exp10,
-    }
-}
-
-fn cmp_decimal(a: &ParsedDecimal, b: &ParsedDecimal) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let tier = |d: &ParsedDecimal| -> u8 {
-        match d {
-            ParsedDecimal::NegInf => 0,
-            ParsedDecimal::Finite { negative: true, .. } => 1,
-            ParsedDecimal::Zero => 2,
-            ParsedDecimal::Finite {
-                negative: false, ..
-            } => 3,
-            ParsedDecimal::PosInf => 4,
-            ParsedDecimal::Nan => 5,
-        }
-    };
-    let t = tier(a).cmp(&tier(b));
-    if t != Ordering::Equal {
-        return t;
-    }
-    match (a, b) {
-        (
-            ParsedDecimal::Finite {
-                negative: true,
-                digits: da,
-                exp10: ea,
-            },
-            ParsedDecimal::Finite {
-                negative: true,
-                digits: db,
-                exp10: eb,
-            },
-        ) => eb.cmp(ea).then_with(|| db.cmp(da)),
-        (
-            ParsedDecimal::Finite {
-                negative: false,
-                digits: da,
-                exp10: ea,
-            },
-            ParsedDecimal::Finite {
-                negative: false,
-                digits: db,
-                exp10: eb,
-            },
-        ) => ea.cmp(eb).then_with(|| da.cmp(db)),
-        _ => Ordering::Equal,
-    }
-}
-
-/// A time or a timestamp in nanoseconds, in a width no unit overflows.
-fn nanoseconds_of(count: i64, unit: proximadb_data_model::TimeUnit) -> i128 {
-    use proximadb_data_model::TimeUnit;
-    match unit {
-        TimeUnit::Second => i128::from(count) * 1_000_000_000,
-        TimeUnit::Millisecond => i128::from(count) * 1_000_000,
-        TimeUnit::Microsecond => i128::from(count) * 1_000,
-        TimeUnit::Nanosecond => i128::from(count),
-    }
-}
-
-fn cmp_f32_slice(a: &[f32], b: &[f32]) -> std::cmp::Ordering {
-    for (x, y) in a.iter().zip(b.iter()) {
-        let c = float_order(f64::from(*x), f64::from(*y));
-        if c != std::cmp::Ordering::Equal {
-            return c;
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
-fn cmp_value_slice(a: &[ProximaValue], b: &[ProximaValue]) -> std::cmp::Ordering {
-    use ProximaValue as V;
-    use std::cmp::Ordering;
-    for (x, y) in a.iter().zip(b.iter()) {
-        let by_element = match (x, y) {
-            (V::Null, V::Null) => Ordering::Equal,
-            (V::Null, _) => Ordering::Greater,
-            (_, V::Null) => Ordering::Less,
-            _ => order_of(x, y),
-        };
-        if by_element != Ordering::Equal {
-            return by_element;
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
-/// Two JSON values as PostgreSQL orders `jsonb` inside a value: a null first,
-/// then a string, a number, a boolean, an array and an object; two of one kind
-/// by their value. An array of a different length comes before a longer one,
-/// whatever either holds.
-fn cmp_json(a: &serde_json::Value, b: &serde_json::Value) -> std::cmp::Ordering {
-    use serde_json::Value as J;
-    use std::cmp::Ordering;
-    let kind = |v: &J| -> u8 {
-        match v {
-            J::Null => 0,
-            J::String(_) => 1,
-            J::Number(_) => 2,
-            J::Bool(_) => 3,
-            J::Array(_) => 4,
-            J::Object(_) => 5,
-        }
-    };
-    let by_kind = kind(a).cmp(&kind(b));
-    if by_kind != Ordering::Equal {
-        return by_kind;
-    }
-    match (a, b) {
-        (J::String(x), J::String(y)) => x.cmp(y),
-        (J::Number(x), J::Number(y)) => cmp_numeric(&json_number(x), &json_number(y)),
-        (J::Bool(x), J::Bool(y)) => x.cmp(y),
-        (J::Array(x), J::Array(y)) => {
-            // PostgreSQL orders two arrays of different lengths by the length.
-            let by_len = x.len().cmp(&y.len());
-            if by_len != Ordering::Equal {
-                return by_len;
-            }
-            for (x, y) in x.iter().zip(y.iter()) {
-                let by_element = cmp_json(x, y);
-                if by_element != Ordering::Equal {
-                    return by_element;
-                }
-            }
-            Ordering::Equal
-        }
-        (J::Object(x), J::Object(y)) => cmp_json_object(x, y),
-        _ => Ordering::Equal,
-    }
-}
-
-/// Two JSON values as PostgreSQL orders `jsonb` when each is a value of its
-/// own: at the root an empty array is below every other value. Inside a value
-/// PostgreSQL has no such rule, so an empty array there takes its place among
-/// the arrays.
-fn cmp_json_root(a: &serde_json::Value, b: &serde_json::Value) -> std::cmp::Ordering {
-    use serde_json::Value as J;
-    use std::cmp::Ordering;
-    let empty_array = |v: &J| matches!(v, J::Array(items) if items.is_empty());
-    match (empty_array(a), empty_array(b)) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        (false, false) => cmp_json(a, b),
-    }
-}
-
-/// Two JSON objects as PostgreSQL orders them: the one with fewer pairs
-/// first, then pair by pair in the order PostgreSQL stores the keys (the
-/// shorter key first), each key by its bytes and then the value under it.
-fn cmp_json_object(
-    a: &serde_json::Map<String, serde_json::Value>,
-    b: &serde_json::Map<String, serde_json::Value>,
-) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let by_len = a.len().cmp(&b.len());
-    if by_len != Ordering::Equal {
-        return by_len;
-    }
-    let a = sorted_pairs(a);
-    let b = sorted_pairs(b);
-    for ((key_a, value_a), (key_b, value_b)) in a.iter().zip(b.iter()) {
-        let by_pair = key_a.cmp(key_b).then_with(|| cmp_json(value_a, value_b));
-        if by_pair != Ordering::Equal {
-            return by_pair;
-        }
-    }
-    Ordering::Equal
-}
-
-/// A JSON object's pairs in the order PostgreSQL's `jsonb` stores them and
-/// walks them when it compares two objects: the shorter key first, keys of
-/// one length by their bytes.
-fn sorted_pairs(m: &serde_json::Map<String, serde_json::Value>) -> Vec<(&str, &serde_json::Value)> {
-    let mut pairs: Vec<(&str, &serde_json::Value)> =
-        m.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    pairs.sort_unstable_by_key(|(k, _)| (k.len(), *k));
-    pairs
-}
-
-/// A JSON number for the numeric comparison: an integer of either width, or
-/// a float.
-fn json_number(n: &serde_json::Number) -> Numeric<'static> {
-    if let Some(i) = n.as_i64() {
-        Numeric::Int(i128::from(i))
-    } else if let Some(u) = n.as_u64() {
-        Numeric::Int(i128::from(u))
-    } else {
-        Numeric::Float(n.as_f64().unwrap_or(f64::NAN))
-    }
-}
-
-fn cmp_map(
-    a: &std::collections::HashMap<String, ProximaValue>,
-    b: &std::collections::HashMap<String, ProximaValue>,
-) -> std::cmp::Ordering {
-    let mut ka: Vec<(&str, &ProximaValue)> = a.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    let mut kb: Vec<(&str, &ProximaValue)> = b.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    ka.sort_unstable_by_key(|(k, _)| *k);
-    kb.sort_unstable_by_key(|(k, _)| *k);
-    for ((k1, v1), (k2, v2)) in ka.iter().zip(kb.iter()) {
-        let c = k1.cmp(k2).then_with(|| order_of(v1, v2));
-        if c != std::cmp::Ordering::Equal {
-            return c;
-        }
-    }
-    ka.len().cmp(&kb.len())
 }
 
 // =========================================================================
@@ -5015,6 +4568,81 @@ async fn build_snapshot(
     })
 }
 
+/// The scope-aware collector has already excluded CTE references and
+/// retained quotes around indivisible identifiers containing a dot.
+/// Accept only a bare name or an explicit, normalized public schema.
+#[cfg(feature = "native-sql-tiles")]
+fn public_bare_names(names: &[String]) -> Option<Vec<&str>> {
+    if !names.iter().any(|n| n.starts_with("public.")) {
+        return None;
+    }
+    names
+        .iter()
+        .map(|name| {
+            let bare = name.strip_prefix("public.").unwrap_or(name);
+            (!bare.is_empty() && !bare.contains('.')).then_some(bare)
+        })
+        .collect()
+}
+
+/// PGWire exposes the default schema as public. A catalog can also
+/// have a literal namespace of that name. Never shadow it, broaden
+/// search_path, case-fold a quoted identifier, or rewrite SQL text.
+#[cfg(feature = "native-sql-tiles")]
+pub(super) async fn published_public_inputs(
+    names: &[String],
+    dml: &DmlService,
+    tenant: Option<&str>,
+) -> Option<HashMap<String, proximadb_catalog::CatalogTableSchema>> {
+    public_bare_names(names)?;
+    crate::query::execution::native_published::current()?;
+    lookup_published_inputs(names, dml, tenant)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Preserve a partial published match even when a missing input comes first.
+/// A literal public namespace always takes precedence over its default alias.
+#[cfg(feature = "native-sql-tiles")]
+async fn lookup_published_inputs(
+    names: &[String],
+    dml: &DmlService,
+    tenant: Option<&str>,
+) -> Result<Option<HashMap<String, proximadb_catalog::CatalogTableSchema>>, String> {
+    let mut tables = HashMap::new();
+    let mut incomplete = false;
+    for original in names {
+        let name = match original.strip_prefix("public.") {
+            Some(bare) if !bare.is_empty() && !bare.contains('.') => {
+                match dml.table_visible_for_tenant(original, tenant).await {
+                    Ok(false) => bare,
+                    Ok(true) => original.as_str(),
+                    Err(_) => return Err("0A000: cannot resolve published namespace".into()),
+                }
+            }
+            _ => original.as_str(),
+        };
+        if tables.contains_key(name) {
+            continue;
+        }
+        match dml.resolve_relational_schema_exact(name, tenant).await {
+            Ok(table) if table.storage_layouts.iter().any(is_pinned_external_layout) => {
+                incomplete |= name.contains('.');
+                tables.insert(name.to_owned(), table);
+            }
+            _ => incomplete = true,
+        }
+    }
+    if tables.is_empty() {
+        Ok(None)
+    } else if incomplete {
+        Err("0A000: partial published binding".into())
+    } else {
+        Ok(Some(tables))
+    }
+}
+
 /// Name the exact scoped inputs for the restricted pinned pgwire route.
 #[cfg(feature = "datafusion-integration")]
 pub(super) fn pinned_query_table_names(sql: &str) -> Option<Vec<String>> {
@@ -5026,12 +4654,101 @@ pub(super) fn pinned_query_table_names(sql: &str) -> Option<Vec<String>> {
         return None;
     }
     let (_, mut names) = crate::core::utils::collect_query_binding_names(query);
-    if names.is_empty() || names.iter().any(|name| name.contains('.')) {
+    if names.is_empty() {
+        return None;
+    }
+    if names.iter().any(|name| name.contains('.')) {
+        // Qualified names belong to regular catalog Describe unless the
+        // published host is resolving an explicit default-schema reference.
+        #[cfg(feature = "native-sql-tiles")]
+        if crate::query::execution::native_published::current().is_none()
+            || public_bare_names(&names).is_none()
+        {
+            return None;
+        }
+        #[cfg(not(feature = "native-sql-tiles"))]
         return None;
     }
     names.sort_unstable();
     names.dedup();
     Some(names)
+}
+
+/// The native route must authorize a complete, exact set of published
+/// bindings. Never turn a partial match into a preview of the other tables.
+#[cfg(feature = "native-sql-tiles")]
+pub(super) async fn inspect_published(
+    sql: &str,
+    dml: &DmlService,
+    identity: proximadb_runtime::OwnedPortIdentity,
+    namespace: &str,
+    controls: ExecutionControls,
+    analyze: bool,
+    compatible_binding: bool,
+) -> Option<Result<crate::query::execution::native_published::Inspection, String>> {
+    use crate::query::execution::native_published;
+    let host = native_published::current()?;
+    let start = std::time::Instant::now();
+    if let Some(error) = from_less_select_is_too_complex(sql) {
+        return Some(Err(error));
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return None;
+    };
+    let (names, sql_names) = crate::core::utils::collect_query_binding_names(query);
+    let tenant = identity.tenant_id.as_deref();
+    let tables = match lookup_published_inputs(&sql_names, dml, tenant).await {
+        Ok(Some(tables)) => tables,
+        Ok(None) => return None,
+        Err(error) => return Some(Err(error)),
+    };
+    // An ordinary Bind may have rendered int4 values as quoted text.
+    // Never re-interpret that SQL as a typed published statement, even
+    // after a search_path change between Bind and Execute.
+    if !compatible_binding {
+        return Some(Err(coded_error(
+            "0A000",
+            "published inspection requires reprepare",
+        )));
+    }
+    let explicit_public = public_bare_names(&sql_names).is_some();
+    #[cfg(feature = "abac-policy")]
+    let governed = dml.relational_abac_required(identity.as_borrowed());
+    #[cfg(not(feature = "abac-policy"))]
+    let governed = false;
+    if let Err(error) = admit_pinned_query(
+        query,
+        &names,
+        Some(namespace),
+        explicit_public,
+        false,
+        relational_pipeline_disabled() || governed,
+    ) {
+        return Some(Err(error));
+    }
+    Some(native_published::inspect(host, sql, tables, identity, controls, start, analyze).await)
+}
+
+fn admit_pinned_query(
+    query: &SqlQuery,
+    names: &[String],
+    namespace: Option<&str>,
+    explicit_public: bool,
+    incomplete: bool,
+    disabled: bool,
+) -> Result<(), String> {
+    if disabled {
+        return Err("pinned external read is unavailable under the active execution policy".into());
+    }
+    if namespace.is_some_and(|ns| ns != "public")
+        || incomplete
+        || (!explicit_public && names.iter().any(|name| name.contains('.')))
+        || !query_reads_only_bound_relations(query)
+    {
+        return Err("pinned external reads require only unqualified pinned tables or CTEs".into());
+    }
+    Ok(())
 }
 
 /// Catalog-free `EXPLAIN SELECT` route (shape only). Reports the Volcano/Native route;
@@ -5333,632 +5050,6 @@ fn annotate_plan_lines(lines: Vec<String>, metrics: &[NodeMetric]) -> Vec<String
         })
         .collect()
 }
-
-#[cfg(test)]
-mod order_tests {
-    use super::*;
-    use proximadb_data_model::TimeUnit;
-
-    /// `ORDER BY` compares values, not their text.
-    ///
-    /// Fails at the first assertion if numbers are compared as text.
-    #[test]
-    fn order_is_by_value_not_by_text() {
-        use ProximaValue as V;
-        use std::cmp::Ordering::{Equal, Greater, Less};
-
-        // Integers of any width: 2 is less than 10, and exactly so beyond
-        // the range a float keeps whole.
-        assert_eq!(order_of(&V::Int32(2), &V::Int32(10)), Less);
-        assert_eq!(order_of(&V::Int64(10), &V::Int32(2)), Greater);
-        assert_eq!(order_of(&V::UInt8(255), &V::Int16(-1)), Greater);
-        assert_eq!(
-            order_of(
-                &V::Int64(9_007_199_254_740_993),
-                &V::Int64(9_007_199_254_740_992)
-            ),
-            Greater
-        );
-        // An integer and a float, two floats, a decimal.
-        assert_eq!(order_of(&V::Float64(1.5), &V::Int64(2)), Less);
-        assert_eq!(order_of(&V::Int64(2), &V::Float32(2.0)), Equal);
-        assert_eq!(order_of(&V::Decimal("2.5".into()), &V::Int32(3)), Less);
-        assert_eq!(
-            order_of(&V::Decimal("10".into()), &V::Decimal("9.5".into())),
-            Greater
-        );
-        // Two decimals that share an exponent: their digits decide, and a
-        // trailing zero or a plus sign makes no difference.
-        assert_eq!(
-            order_of(&V::Decimal("1.5".into()), &V::Decimal("1.25".into())),
-            Greater
-        );
-        assert_eq!(
-            order_of(&V::Decimal("-1.5".into()), &V::Decimal("-1.25".into())),
-            Less
-        );
-        assert_eq!(
-            order_of(&V::Decimal("0.5".into()), &V::Decimal("0.50".into())),
-            Equal
-        );
-        assert_eq!(
-            order_of(&V::Decimal("+7.0".into()), &V::Decimal("7".into())),
-            Equal
-        );
-        // As PostgreSQL: NaN is greatest, and the two zeros are equal.
-        assert_eq!(
-            order_of(&V::Float64(f64::NAN), &V::Float64(f64::INFINITY)),
-            Greater
-        );
-        assert_eq!(
-            order_of(&V::Float64(f64::NAN), &V::Float64(f64::NAN)),
-            Equal
-        );
-        assert_eq!(order_of(&V::Float64(f64::NEG_INFINITY), &V::Int32(0)), Less);
-        assert_eq!(order_of(&V::Float64(0.0), &V::Float64(-0.0)), Equal);
-        // A decimal that does not parse orders after numeric values and by text among unparsed decimals.
-        assert_eq!(
-            order_of(&V::Decimal("x".into()), &V::Decimal("10".into())),
-            Greater
-        );
-        assert_eq!(
-            order_of(&V::Decimal("a".into()), &V::Decimal("b".into())),
-            Less
-        );
-        // By value: booleans, dates, bytes.
-        assert_eq!(order_of(&V::Boolean(false), &V::Boolean(true)), Less);
-        assert_eq!(order_of(&V::Date(2), &V::Date(10)), Less);
-        assert_eq!(
-            order_of(&V::Binary(vec![1, 255]), &V::Binary(vec![2, 0])),
-            Less
-        );
-        // A time and a timestamp by their nanoseconds, whatever the unit.
-        assert_eq!(
-            order_of(
-                &V::Time(1, TimeUnit::Second),
-                &V::Time(999, TimeUnit::Millisecond)
-            ),
-            Greater
-        );
-        assert_eq!(
-            order_of(
-                &V::Time(1, TimeUnit::Second),
-                &V::Time(1_000, TimeUnit::Millisecond)
-            ),
-            Equal
-        );
-        assert_eq!(
-            order_of(
-                &V::TimestampTz(-1, TimeUnit::Second),
-                &V::TimestampTz(1, TimeUnit::Nanosecond)
-            ),
-            Less
-        );
-        // Strings keep the text's order, and NULL sorts before every value.
-        assert_eq!(
-            order_of(&V::String("10".into()), &V::String("2".into())),
-            Less
-        );
-        assert_eq!(order_of(&V::Null, &V::Int32(-5)), Less);
-        assert_eq!(order_of(&V::Int32(5), &V::Null), Greater);
-        // Two values of different kinds keep the order of kinds; JSON numbers,
-        // like every other number, compare by their value.
-        assert_eq!(order_of(&V::Boolean(true), &V::String("zzz".into())), Less);
-        assert_eq!(
-            order_of(
-                &V::Json(serde_json::json!(10)),
-                &V::Json(serde_json::json!(9))
-            ),
-            Greater
-        );
-        // Exact precision across integers, floats, and arbitrary-precision decimals.
-        assert_eq!(
-            order_of(
-                &V::Int64(9_007_199_254_740_993),
-                &V::Float64(9_007_199_254_740_992.0)
-            ),
-            Greater
-        );
-        assert_eq!(
-            order_of(
-                &V::Decimal("9007199254740993".into()),
-                &V::Decimal("9007199254740992".into())
-            ),
-            Greater
-        );
-        assert_eq!(
-            order_of(
-                &V::Decimal("1000000000000000000.02".into()),
-                &V::Decimal("1000000000000000000.01".into())
-            ),
-            Greater
-        );
-        assert_eq!(order_of(&V::Decimal("-0.00".into()), &V::Int32(0)), Equal);
-        assert_eq!(
-            order_of(&V::Decimal("1.50".into()), &V::Float64(1.5)),
-            Equal
-        );
-        assert_eq!(
-            order_of(&V::Decimal("NaN".into()), &V::Float64(f64::INFINITY)),
-            Greater
-        );
-        assert_eq!(
-            order_of(&V::Decimal("NaN".into()), &V::Float64(f64::NAN)),
-            Equal
-        );
-        assert_eq!(
-            order_of(&V::Decimal("-Infinity".into()), &V::Int64(i64::MIN)),
-            Less
-        );
-        assert_eq!(order_of(&V::UInt64(u64::MAX), &V::Float64(1e300)), Less);
-        assert_eq!(
-            order_of(&V::Array(vec![V::Int32(2)]), &V::Array(vec![V::Int32(10)])),
-            Less
-        );
-        // An array compares element by element, and inside it a NULL comes last.
-        assert_eq!(
-            order_of(&V::Array(vec![V::Null]), &V::Array(vec![V::Int32(1)])),
-            Greater
-        );
-        assert_eq!(
-            order_of(&V::Array(vec![V::Null]), &V::Array(vec![V::Null])),
-            Equal
-        );
-        assert_eq!(
-            order_of(
-                &V::Array(vec![V::Int32(1)]),
-                &V::Array(vec![V::Int32(1), V::Null])
-            ),
-            Less
-        );
-
-        // JSON as PostgreSQL orders jsonb: a null, a string, a number, a
-        // boolean, an array, an object; a number by its value.
-        let json = |v: serde_json::Value| V::Json(v);
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!(null)),
-                &json(serde_json::json!("a"))
-            ),
-            Less
-        );
-        assert_eq!(
-            order_of(&json(serde_json::json!("10")), &json(serde_json::json!(9))),
-            Less
-        );
-        assert_eq!(
-            order_of(&json(serde_json::json!(9)), &json(serde_json::json!(false))),
-            Less
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!(false)),
-                &json(serde_json::json!(true))
-            ),
-            Less
-        );
-        // A boolean comes before an array that holds anything.
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!(true)),
-                &json(serde_json::json!([null]))
-            ),
-            Less
-        );
-        assert_eq!(
-            order_of(&json(serde_json::json!([])), &json(serde_json::json!({}))),
-            Less
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!([1, 10])),
-                &json(serde_json::json!([1, 9]))
-            ),
-            Greater
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!([1])),
-                &json(serde_json::json!([1, null]))
-            ),
-            Less
-        );
-        // An object: fewer pairs first, then its keys in order and their values.
-        // The order its keys were written in does not matter.
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!({"a": 1})),
-                &json(serde_json::json!({"a": 1, "b": 2}))
-            ),
-            Less
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!({"a": 2, "b": 1})),
-                &json(serde_json::json!({"a": 1, "b": 9}))
-            ),
-            Greater
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!({"a": 1, "b": 2})),
-                &json(serde_json::json!({"b": 2, "a": 1}))
-            ),
-            Equal
-        );
-        // Two arrays of different lengths: the shorter first, whatever either
-        // holds; two of one length: element by element.
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!([true])),
-                &json(serde_json::json!([null, 1]))
-            ),
-            Less
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!([2])),
-                &json(serde_json::json!([1, 1]))
-            ),
-            Less
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!([null])),
-                &json(serde_json::json!([0]))
-            ),
-            Less
-        );
-        assert_eq!(
-            order_of(
-                &json(serde_json::json!([1, null])),
-                &json(serde_json::json!([1, []]))
-            ),
-            Less
-        );
-        // A JSON value that is itself an empty array is below every other value.
-        assert_eq!(
-            order_of(&json(serde_json::json!([])), &json(serde_json::json!(null))),
-            Less
-        );
-        assert_eq!(
-            order_of(&json(serde_json::json!([])), &json(serde_json::json!({}))),
-            Less
-        );
-        assert_eq!(
-            order_of(&json(serde_json::json!([])), &json(serde_json::json!([]))),
-            Equal
-        );
-    }
-
-    /// PostgreSQL 14.25's order of these JSON values, read on 2026-12-09 with
-    /// `ORDER BY v::jsonb`. Strings a collation could order differently are
-    /// left out: JSON strings compare by their bytes here.
-    ///
-    /// The answers are recorded here, so the test needs no PostgreSQL. To read
-    /// them again, on the PostgreSQL you target:
-    ///
-    /// ```sql
-    /// SELECT string_agg(v, chr(10) ORDER BY v::jsonb)
-    /// FROM unnest(ARRAY[<the values below, as quoted text>]::text[]) AS v;
-    /// ```
-    ///
-    /// One value per line comes back, least first. A different answer is a
-    /// finding about this order, not a fixture to refresh quietly.
-    const POSTGRESQL_JSONB_ORDER: &[&str] = &[
-        "[]",
-        "null",
-        "\"\"",
-        "\"a\"",
-        "\"ab\"",
-        "\"abc\"",
-        "\"b\"",
-        "-1e300",
-        "-1",
-        "0",
-        "0.5",
-        "2",
-        "3.14159",
-        "10",
-        "1000",
-        "100000000000000000000",
-        "false",
-        "true",
-        "[null]",
-        "[0]",
-        "[2]",
-        "[true]",
-        "[[1]]",
-        "[[[]]]",
-        "[{}]",
-        "[{\"a\":1}]",
-        "[{\"ab\":1,\"b\":1}]",
-        "[{\"aa\":1,\"c\":1}]",
-        "[null,1]",
-        "[0,9]",
-        "[1,1]",
-        "[1,2]",
-        "[1,[]]",
-        "[[],1]",
-        "[[1],[5]]",
-        "{}",
-        "{\"a\":null}",
-        "{\"a\":1}",
-        "{\"a\":2}",
-        "{\"a\":[]}",
-        "{\"a\":[1]}",
-        "{\"a\":{}}",
-        "{\"aa\":1}",
-        "{\"abc\":1}",
-        "{\"b\":1}",
-        "{\"x\":{\"ab\":1,\"b\":1}}",
-        "{\"x\":{\"aa\":1,\"c\":1}}",
-        "{\"a\":1,\"b\":2}",
-        "{\"a\":2,\"b\":1}",
-        "{\"zz\":1,\"a\":9}",
-        "{\"b\":0,\"c\":0}",
-        "{\"b\":1,\"aa\":2}",
-        "{\"ab\":1,\"b\":1}",
-        "{\"aa\":1,\"c\":1}",
-        "{\"x\":1,\"y\":2,\"z\":3}",
-    ];
-
-    /// JSON orders as PostgreSQL orders `jsonb`: these values, sorted from
-    /// the reverse of PostgreSQL's order, come back in PostgreSQL's order.
-    #[test]
-    fn json_orders_as_postgresql_orders_jsonb() {
-        let parse =
-            |s: &str| serde_json::from_str::<serde_json::Value>(s).expect("the golden JSON parses");
-        let want: Vec<String> = POSTGRESQL_JSONB_ORDER
-            .iter()
-            .map(|s| parse(s).to_string())
-            .collect();
-        let mut values: Vec<ProximaValue> = POSTGRESQL_JSONB_ORDER
-            .iter()
-            .rev()
-            .map(|s| ProximaValue::Json(parse(s)))
-            .collect();
-        values.sort_by(order_of);
-        let got: Vec<String> = values
-            .iter()
-            .map(|v| match v {
-                ProximaValue::Json(v) => v.to_string(),
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(got, want);
-    }
-
-    /// `order_of` satisfies reflexivity, antisymmetry, and transitivity on
-    /// every triple across all `ProximaValue` variants, so `slice::sort_by`
-    /// can never panic on an ordering violation.
-    #[test]
-    fn order_of_is_a_strict_weak_ordering_across_all_variants() {
-        use ProximaValue as V;
-        use std::cmp::Ordering;
-        use std::collections::HashMap;
-
-        let mut map_a = HashMap::new();
-        map_a.insert("a".to_string(), V::Int32(2));
-        map_a.insert("b".to_string(), V::Int32(10));
-        let mut map_b = HashMap::new();
-        map_b.insert("b".to_string(), V::Int32(10));
-        map_b.insert("a".to_string(), V::Int32(2));
-        let mut map_c = HashMap::new();
-        map_c.insert("a".to_string(), V::Int32(10));
-
-        let corpus = vec![
-            V::Null,
-            V::Boolean(false),
-            V::Boolean(true),
-            V::Float64(f64::NEG_INFINITY),
-            V::Decimal("-Infinity".into()),
-            V::Float64(-1e300),
-            V::Int64(i64::MIN),
-            V::Int8(-10),
-            V::Int16(-2),
-            V::Decimal("-0.5".into()),
-            V::Float64(-0.0),
-            V::Int32(0),
-            V::Decimal("0.00".into()),
-            V::Float64(0.0),
-            V::Float64(f64::MIN_POSITIVE),
-            V::Float64(f64::from_bits(1)), // smallest subnormal
-            V::Decimal("0.1".into()),
-            V::Float64(0.1),
-            V::Float16(1.5),
-            V::Float32(0.5),
-            V::Decimal("1.50".into()),
-            V::UInt8(2),
-            V::UInt16(10),
-            V::UInt32(20),
-            V::Int64(9_007_199_254_740_992),
-            V::Float64(9_007_199_254_740_992.0),
-            V::Int64(9_007_199_254_740_993),
-            V::Decimal("9007199254740993".into()),
-            V::UInt64(u64::MAX),
-            V::Float64(f64::MAX),
-            V::Decimal("1e400".into()),
-            V::Float64(f64::INFINITY),
-            V::Decimal("Infinity".into()),
-            V::Float64(f64::NAN),
-            V::Decimal("NaN".into()),
-            V::String("10".into()),
-            V::Symbol("2".into()),
-            V::Binary(vec![1, 255]),
-            V::Uuid([0; 16]),
-            V::ULID([1; 16]),
-            V::Date(-1),
-            V::Date(10),
-            V::Time(999, TimeUnit::Millisecond),
-            V::Time(1, TimeUnit::Second),
-            V::Timestamp(1, TimeUnit::Second),
-            V::TimestampTz(1, TimeUnit::Nanosecond),
-            V::Decimal("not-a-number".into()),
-            V::Decimal("zzz".into()),
-            V::BinaryVector(vec![0xff]),
-            V::DenseVector(vec![1.0, f32::NAN]),
-            V::SparseVector {
-                indices: vec![0, 2],
-                values: vec![1.0, 2.0],
-            },
-            V::Array(vec![V::Int32(2)]),
-            V::Array(vec![V::Int32(10)]),
-            V::Array(vec![V::Null]),
-            V::Json(serde_json::json!({"k": 1})),
-            V::Jsonb(serde_json::json!({"k": 2})),
-            V::Json(serde_json::json!({"a": 1, "b": 2})),
-            V::Json(serde_json::json!({"b": 2, "a": 1})),
-            V::Json(serde_json::json!([])),
-            V::Json(serde_json::json!([true])),
-            V::Json(serde_json::json!([null, 1])),
-            V::Json(serde_json::json!([1, []])),
-            V::Map(map_a),
-            V::Map(map_b),
-            V::Struct(map_c),
-        ];
-
-        for (i, a) in corpus.iter().enumerate() {
-            assert_eq!(order_of(a, a), Ordering::Equal, "reflexivity failed at {i}");
-            for (j, b) in corpus.iter().enumerate() {
-                let ab = order_of(a, b);
-                let ba = order_of(b, a);
-                assert_eq!(ab, ba.reverse(), "antisymmetry failed for ({i}, {j})");
-                for (k, c) in corpus.iter().enumerate() {
-                    let bc = order_of(b, c);
-                    let ac = order_of(a, c);
-                    if ab != Ordering::Greater && bc != Ordering::Greater {
-                        assert_ne!(
-                            ac,
-                            Ordering::Greater,
-                            "transitivity of <= failed for ({i}, {j}, {k}): {a:?} <= {b:?} <= {c:?} but {a:?} > {c:?}"
-                        );
-                    }
-                    if ab == Ordering::Equal && bc == Ordering::Equal {
-                        assert_eq!(
-                            ac,
-                            Ordering::Equal,
-                            "transitivity of == failed for ({i}, {j}, {k}): {a:?} == {b:?} == {c:?} but {ac:?}"
-                        );
-                    }
-                    if (ab == Ordering::Less && bc != Ordering::Greater)
-                        || (ab != Ordering::Greater && bc == Ordering::Less)
-                    {
-                        assert_eq!(
-                            ac,
-                            Ordering::Less,
-                            "strict transitivity failed for ({i}, {j}, {k}): {a:?}, {b:?}, {c:?}"
-                        );
-                    }
-                }
-            }
-        }
-
-        // Sort reversed and interleaved copies with driftsort (panics in Rust 2024 on bad Ord).
-        let mut rev: Vec<ProximaValue> = corpus.iter().rev().cloned().collect();
-        rev.sort_by(order_of);
-        for pair in rev.windows(2) {
-            assert_ne!(order_of(&pair[0], &pair[1]), Ordering::Greater);
-        }
-    }
-
-    #[test]
-    fn order_matches_exact_golden_vectors() {
-        use ProximaValue as V;
-        use std::cmp::Ordering::{Equal, Greater, Less};
-
-        let to_ord = |code: i8| match code {
-            -1 => Less,
-            0 => Equal,
-            1 => Greater,
-            other => panic!("unexpected golden ordering code {other}"),
-        };
-
-        for &(bits, exact, lower, upper) in super::order_golden::EXPANSIONS {
-            let f = f64::from_bits(bits);
-            assert_eq!(
-                order_of(&V::Float64(f), &V::Decimal(exact.into())),
-                Equal,
-                "float {f} ({bits:#018x}) must equal its exact expansion {exact}"
-            );
-            assert_eq!(
-                order_of(&V::Float64(f), &V::Decimal(lower.into())),
-                Greater,
-                "float {f} ({bits:#018x}) must be greater than lower bracket {lower}"
-            );
-            assert_eq!(
-                order_of(&V::Float64(f), &V::Decimal(upper.into())),
-                Less,
-                "float {f} ({bits:#018x}) must be less than upper bracket {upper}"
-            );
-        }
-
-        for &(i, bits, want) in super::order_golden::INT_VS_FLOAT {
-            let f = f64::from_bits(bits);
-            let expected = to_ord(want);
-            assert_eq!(
-                cmp_i128_f64(i, f),
-                expected,
-                "cmp_i128_f64({i}, {f} [{bits:#018x}])"
-            );
-            if let Ok(i64_v) = i64::try_from(i) {
-                assert_eq!(
-                    order_of(&V::Int64(i64_v), &V::Float64(f)),
-                    expected,
-                    "order_of(Int64({i64_v}), Float64({f}))"
-                );
-                assert_eq!(
-                    order_of(&V::Float64(f), &V::Int64(i64_v)),
-                    expected.reverse(),
-                    "order_of(Float64({f}), Int64({i64_v}))"
-                );
-            } else if let Ok(u64_v) = u64::try_from(i) {
-                assert_eq!(
-                    order_of(&V::UInt64(u64_v), &V::Float64(f)),
-                    expected,
-                    "order_of(UInt64({u64_v}), Float64({f}))"
-                );
-            }
-        }
-
-        for &(dec_str, i, want) in super::order_golden::DECIMAL_VS_INT {
-            let expected = to_ord(want);
-            let parsed = DecimalRef::parse(dec_str)
-                .map(DecimalRef::into_owned)
-                .unwrap_or_else(|| panic!("golden decimal must parse: {dec_str}"));
-            assert_eq!(
-                cmp_decimal(&parsed, &decimal_from_i128(i)),
-                expected,
-                "cmp_decimal({dec_str}, {i})"
-            );
-            if let Ok(i64_v) = i64::try_from(i) {
-                assert_eq!(
-                    order_of(&V::Decimal(dec_str.into()), &V::Int64(i64_v)),
-                    expected,
-                    "order_of(Decimal({dec_str}), Int64({i64_v}))"
-                );
-            }
-        }
-
-        for &(a, b, want) in super::order_golden::DECIMAL_PAIRS {
-            let expected = to_ord(want);
-            assert_eq!(
-                order_of(&V::Decimal(a.into()), &V::Decimal(b.into())),
-                expected,
-                "order_of(Decimal({a}), Decimal({b}))"
-            );
-            assert_eq!(
-                order_of(&V::Decimal(b.into()), &V::Decimal(a.into())),
-                expected.reverse(),
-                "antisymmetry on ({b}, {a})"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-#[path = "relational_pipeline_order_golden.rs"]
-mod order_golden;
 
 #[cfg(test)]
 mod route_explain_tests {
@@ -6541,6 +5632,97 @@ fn expr_is_string_heavy(expr: &SqlExpr) -> bool {
     }
 }
 
+/// Aggregate function names a FILTER clause may follow: PostgreSQL's general
+/// and statistical aggregates, the engines' extras, and every aggregate in the
+/// shared function registry. A name outside the set is refused with a FILTER;
+/// an aggregate missing here is refused loudly, never answered unfiltered.
+fn is_aggregate_function_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "array_agg"
+            | "string_agg"
+            | "bool_and"
+            | "bool_or"
+            | "every"
+            | "bit_and"
+            | "bit_or"
+            | "bit_xor"
+            | "json_agg"
+            | "jsonb_agg"
+            | "json_object_agg"
+            | "jsonb_object_agg"
+            | "range_agg"
+            | "range_intersect_agg"
+            | "xmlagg"
+            | "any_value"
+            | "stddev"
+            | "stddev_pop"
+            | "stddev_samp"
+            | "variance"
+            | "var_pop"
+            | "var_samp"
+            | "corr"
+            | "covar_pop"
+            | "covar_samp"
+            | "regr_avgx"
+            | "regr_avgy"
+            | "regr_count"
+            | "regr_intercept"
+            | "regr_r2"
+            | "regr_slope"
+            | "regr_sxx"
+            | "regr_sxy"
+            | "regr_syy"
+            | "mode"
+            | "percentile_cont"
+            | "percentile_disc"
+            | "median"
+            | "approx_distinct"
+            | "approx_median"
+            | "approx_percentile_cont"
+    ) || builtins().lookup_aggregate(&lower).is_some()
+}
+
+/// PostgreSQL's 42809 for `f(x) FILTER (WHERE p)` where `f` is not an
+/// aggregate, or `None`. Only statements that mention FILTER are parsed.
+fn filter_on_non_aggregate_error(sql: &str) -> Option<String> {
+    if !sql.to_ascii_lowercase().contains("filter") {
+        return None;
+    }
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        .or_else(|_| Parser::parse_sql(&GenericDialect {}, sql))
+        .ok()?;
+    let mut refused = None;
+    let _ = sqlparser::ast::visit_expressions(&statements, |expr| {
+        if let SqlExpr::Function(function) = expr
+            && function.filter.is_some()
+        {
+            let name = match function.name.0.last() {
+                Some(sqlparser::ast::ObjectNamePart::Identifier(id)) => id.value.clone(),
+                _ => function.name.to_string(),
+            };
+            if !is_aggregate_function_name(&name) {
+                refused = Some(coded_error(
+                    "42809",
+                    format!(
+                        "FILTER specified, but {} is not an aggregate function",
+                        name.to_ascii_lowercase()
+                    ),
+                ));
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    refused
+}
+
 /// Is this projection item a `COUNT`/`MIN`/`MAX` aggregate (footer-elidable, unlike
 /// `SUM`/`AVG` which need column data)?
 fn select_item_is_elidable_aggregate(item: &SelectItem) -> bool {
@@ -6549,6 +5731,11 @@ fn select_item_is_elidable_aggregate(item: &SelectItem) -> bool {
         _ => return false,
     };
     if let SqlExpr::Function(f) = expr {
+        // A FILTER clause reads column data, so `count(*) FILTER (WHERE p)` is
+        // not answerable from footer statistics.
+        if f.filter.is_some() {
+            return false;
+        }
         let n = f.name.to_string().to_ascii_lowercase();
         matches!(n.rsplit('.').next().unwrap_or(&n), "count" | "min" | "max")
     } else {
@@ -6814,10 +6001,10 @@ fn query_window_function_name(query: &SqlQuery) -> Option<String> {
 
 /// TD-USUB-2: the pgwire decline for a windowed query no DataFusion route
 /// serves. `MATERIALIZE` is offered only where it would help: the Parquet route
-/// is closed to ABAC-governed sessions.
-fn window_decline(query: &SqlQuery, abac_governed: bool) -> Option<String> {
+/// is closed to ABAC-governed sessions and to tables in the vector store.
+fn window_decline(query: &SqlQuery, parquet_route_closed: bool) -> Option<String> {
     let name = query_window_function_name(query)?;
-    let materialize = if abac_governed {
+    let materialize = if parquet_route_closed {
         ""
     } else {
         " or ALTER TABLE ... MATERIALIZE"
@@ -6901,14 +6088,16 @@ fn set_expr_engages(body: &SetExpr) -> bool {
             // TD-187: a bare window function (`LAG`/`LEAD`/`ROW_NUMBER`/`RANK`/etc.)
             // in the projection, with no GROUP BY/derived-table/aggregate-named
             // wrapper to accidentally trip one of the checks above, previously fell
-            // through to the legacy single-table path — whose `extract_selected_column_names`
-            // has no expression parser and mis-extracts the first bare token of a
-            // computed projection as a literal column name (`usage_user - lag(usage_user)
-            // over (...) as delta` was read as requesting the plain `usage_user` column
-            // a second time), silently returning `delta == usage_user` instead of the
-            // real lagged difference. Engage the relational/OLAP route so ANY windowed
-            // projection reaches DataFusion's real window executor.
+            // through to the legacy single-table path. Engage the relational/OLAP route
+            // so a windowed projection can reach DataFusion's window executor.
             let has_window = select.projection.iter().any(select_item_has_window);
+            // TD-USUB-2: PostgreSQL `SELECT DISTINCT ON (...)` is beyond the legacy
+            // single-table path (`legacy_select` declines it with 0A000). Engage
+            // the relational/OLAP route so materialized tables and native tables
+            // with `PROXIMADB_NATIVE_TABLE_PROVIDER=1` reach the DataFusion floor;
+            // native tables with the gate OFF decline in lowering and keep the
+            // same 0A000 decline.
+            let has_distinct_on = matches!(select.distinct, Some(sqlparser::ast::Distinct::On(_)));
             has_join
                 || has_group_by
                 || select.having.is_some()
@@ -6919,6 +6108,7 @@ fn set_expr_engages(body: &SetExpr) -> bool {
                 || has_json_extract
                 || has_table_function
                 || has_window
+                || has_distinct_on
         }
         _ => false,
     }
@@ -7060,6 +6250,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn filter_on_a_non_aggregate_function_is_refused_with_42809() {
+        for (sql, name) in [
+            ("SELECT abs(grp) FILTER (WHERE grp > 15) FROM t", "abs"),
+            (
+                "SELECT grp, count(*) FROM t GROUP BY grp HAVING ABS(grp) FILTER (WHERE false) > 0",
+                "abs",
+            ),
+            (
+                "SELECT count(*) FROM t WHERE abs(grp) FILTER (WHERE false) > 15",
+                "abs",
+            ),
+            (
+                "SELECT * FROM (SELECT upper(n) FILTER (WHERE true) AS u FROM t) s",
+                "upper",
+            ),
+        ] {
+            assert_eq!(
+                filter_on_non_aggregate_error(sql),
+                Some(format!(
+                    "42809: FILTER specified, but {name} is not an aggregate function"
+                )),
+                "`{sql}`"
+            );
+        }
+        // Aggregates (built-in, PostgreSQL-only, registry) take a FILTER; a
+        // statement without FILTER is not parsed at all.
+        for sql in [
+            "SELECT count(*) FILTER (WHERE flag), SUM(big) FILTER (WHERE flag) FROM t",
+            "SELECT bool_or(flag) FILTER (WHERE grp = 30) FROM t",
+            "SELECT product(big) FILTER (WHERE flag) FROM t",
+            "SELECT abs(grp) FROM t",
+            "SELECT filter_col FROM t",
+        ] {
+            assert_eq!(filter_on_non_aggregate_error(sql), None, "`{sql}`");
+        }
+    }
+
+    #[test]
+    fn a_filtered_count_is_not_footer_elidable() {
+        let item = |sql: &str| {
+            let statements = Parser::parse_sql(&GenericDialect {}, sql).expect("parse");
+            let [Statement::Query(query)] = statements.as_slice() else {
+                panic!("one query");
+            };
+            let SetExpr::Select(select) = query.body.as_ref() else {
+                panic!("select");
+            };
+            select.projection[0].clone()
+        };
+        assert!(select_item_is_elidable_aggregate(&item(
+            "SELECT count(*) FROM t"
+        )));
+        assert!(!select_item_is_elidable_aggregate(&item(
+            "SELECT count(*) FILTER (WHERE flag) FROM t"
+        )));
+        assert!(!select_item_is_elidable_aggregate(&item(
+            "SELECT max(v) FILTER (WHERE flag) FROM t"
+        )));
+    }
+
+    #[test]
+    fn statement_local_casts_only_refine_text_at_their_own_positions() {
+        let schema = RelationalSchema::new(vec![
+            ColumnInfo::new("varchar", ProximaType::String, true),
+            ColumnInfo::new("a", ProximaType::String, true),
+            ColumnInfo::new("b", ProximaType::Int32, true),
+        ]);
+        let oids = |shape: WireProjection| {
+            shape
+                .fields(&schema)
+                .iter()
+                .map(|field| field.type_oid)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            oids(WireProjection(vec![false, true, true])),
+            [25, 1043, 23]
+        );
+        assert_eq!(oids(WireProjection::default()), [25, 25, 23]);
+    }
+
+    #[test]
     fn pgvector_operator_lowers_to_typed_vector_plan() {
         let plan = lower_pgvector_select(
             "SELECT id, payload FROM public.memories \
@@ -7088,7 +6360,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            plan.search.filter,
+            plan.collection_search()
+                .expect("a collection's filter")
+                .filter,
             Some(proximadb_filter_expression::FilterExpression::And(vec![
                 proximadb_filter_expression::FilterExpression::Comparison {
                     field: "payload.type".to_string(),
@@ -7134,7 +6408,9 @@ mod tests {
         .expect("vector operator must engage");
 
         assert_eq!(
-            plan.search.filter,
+            plan.collection_search()
+                .expect("a collection's filter")
+                .filter,
             Some(proximadb_filter_expression::FilterExpression::Comparison {
                 field: "payload.type".to_string(),
                 operator: proximadb_filter_expression::ComparisonOperator::Equals,
@@ -7218,6 +6494,205 @@ mod tests {
     }
 
     #[test]
+    fn pgvector_ordering_by_alias_or_position_is_the_operator_form() {
+        let select = "SELECT id, embedding <-> '[1,0]'::vector AS distance FROM docs";
+        let operator = format!("{select} ORDER BY embedding <-> '[1,0]' LIMIT 3");
+        let expected = lower_pgvector_select(&operator)
+            .expect("vector SQL must parse")
+            .expect("vector operator must engage");
+        assert_eq!(expected.search.query_vector, vec![1.0, 0.0]);
+        for order in ["distance", "Distance", "\"distance\"", "2", "distance ASC"] {
+            let sql = format!("{select} ORDER BY {order} LIMIT 3");
+            assert_eq!(
+                lower_pgvector_select(&sql),
+                Ok(Some(expected.clone())),
+                "{sql}"
+            );
+            assert_eq!(
+                describe_pgvector_select(&sql).map(|fields| fields.map(|fields| fields.len())),
+                Ok(Some(2)),
+                "describe must make the same routing decision: {sql}"
+            );
+        }
+        // Not the distance: another output, a quoted name that differs in case,
+        // a position outside the list, a qualified name (a column, never an alias).
+        for order in ["id", "1", "\"Distance\"", "3", "0", "docs.distance"] {
+            let sql = format!("{select} ORDER BY {order} LIMIT 3");
+            assert_eq!(lower_pgvector_select(&sql), Ok(None), "{sql}");
+        }
+        for order in ["distance DESC", "distance, id", "distance NULLS FIRST"] {
+            let sql = format!("{select} ORDER BY {order} LIMIT 3");
+            assert!(lower_pgvector_select(&sql).is_err(), "{sql}");
+        }
+        // The other two metrics, by alias.
+        for (operator, metric) in [
+            ("<=>", proximadb_distance_types::DistanceMetric::Cosine),
+            (
+                "<#>",
+                proximadb_distance_types::DistanceMetric::InnerProduct,
+            ),
+        ] {
+            let sql =
+                format!("SELECT embedding {operator} '[1,0]' AS d FROM docs ORDER BY d LIMIT 3");
+            let plan = lower_pgvector_select(&sql)
+                .expect("parses")
+                .expect("engages");
+            assert_eq!(plan.search.metric, metric, "{sql}");
+        }
+    }
+
+    #[test]
+    fn pgvector_projected_distance_must_be_the_ordered_one() {
+        for projected in ["embedding <-> '[0,1]'", "other <-> '[1,0]'"] {
+            let sql = format!(
+                "SELECT id, {projected} AS d FROM docs ORDER BY embedding <-> '[1,0]' LIMIT 3"
+            );
+            let error = lower_pgvector_select(&sql).expect_err("another distance");
+            assert!(error.contains("the same column"), "{error}");
+        }
+        // The same vector written differently is the same distance, and an
+        // unbound parameter is the same operand as itself.
+        let spaced =
+            "SELECT embedding <-> '[1, 0]' AS d FROM docs ORDER BY embedding <-> '[1,0]' LIMIT 3";
+        assert!(matches!(lower_pgvector_select(spaced), Ok(Some(_))));
+        let bound = "SELECT embedding <-> $1 AS d FROM docs ORDER BY d LIMIT 3";
+        assert!(matches!(describe_pgvector_select(bound), Ok(Some(_))));
+        // A column is the same however it is qualified or cased.
+        for column in ["Embedding", "docs.embedding"] {
+            let sql = format!(
+                "SELECT {column} <-> '[1,0]' AS d FROM docs ORDER BY embedding <-> '[1,0]' LIMIT 3"
+            );
+            assert!(matches!(lower_pgvector_select(&sql), Ok(Some(_))), "{sql}");
+        }
+    }
+
+    /// A driver that numbers each use of a vector separately sends `$1` and
+    /// `$2`: they are compared when they have values, not when described.
+    #[test]
+    fn pgvector_operands_without_values_are_compared_when_the_statement_runs() {
+        let sql = "SELECT embedding <-> $1 AS d FROM docs ORDER BY embedding <-> $2 LIMIT 3";
+        assert!(matches!(describe_pgvector_select(sql), Ok(Some(_))));
+        let bound = |projected: &str, ordered: &str| {
+            lower_pgvector_select(&sql.replace("$1", projected).replace("$2", ordered))
+        };
+        assert!(matches!(bound("'[1,0]'", "'[1,0]'"), Ok(Some(_))));
+        assert!(bound("'[0,1]'", "'[1,0]'").is_err());
+        assert!(bound("$1", "'[1,0]'").is_err(), "no value when it runs");
+        // The column is known before Bind.
+        let other = "SELECT other <-> $1 AS d FROM docs ORDER BY embedding <-> $2 LIMIT 3";
+        assert!(describe_pgvector_select(other).is_err());
+    }
+
+    /// The search would drop these clauses and answer another question.
+    #[test]
+    fn pgvector_search_refuses_the_clauses_it_would_drop() {
+        let distance = "embedding <-> '[1,0]'";
+        // {d}: the projection; {o}: the ordering, by name or by operator.
+        for (clause, shape) in [
+            (
+                "does not support WITH",
+                "WITH docs AS (SELECT * FROM docs WHERE id = 'a') \
+                 SELECT {d} FROM docs ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support FETCH",
+                "SELECT {d} FROM docs ORDER BY {o} FETCH FIRST 3 ROWS ONLY",
+            ),
+            (
+                "does not support FOR UPDATE",
+                "SELECT {d} FROM docs ORDER BY {o} LIMIT 3 FOR UPDATE",
+            ),
+            (
+                "does not support DISTINCT",
+                "SELECT DISTINCT {d} FROM docs ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support INTO",
+                "SELECT {d} INTO nearest FROM docs ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support TABLESAMPLE",
+                "SELECT {d} FROM docs TABLESAMPLE BERNOULLI (1) ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support column names in the table alias",
+                "SELECT {d} FROM docs AS t(id, embedding) ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support GROUP BY",
+                "SELECT {d} FROM docs GROUP BY id ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support HAVING",
+                "SELECT {d} FROM docs HAVING true ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support WINDOW",
+                "SELECT {d} FROM docs WINDOW w AS (ORDER BY id) ORDER BY {o} LIMIT 3",
+            ),
+            (
+                "does not support NULLS FIRST",
+                "SELECT {d} FROM docs ORDER BY {o} NULLS FIRST LIMIT 3",
+            ),
+            ("requires a LIMIT", "SELECT {d} FROM docs ORDER BY {o}"),
+            (
+                "requires a LIMIT",
+                "SELECT {d} FROM docs ORDER BY {o} LIMIT ALL",
+            ),
+            (
+                "without OFFSET",
+                "SELECT {d} FROM docs ORDER BY {o} LIMIT 3 OFFSET 1",
+            ),
+        ] {
+            for order in ["d", distance] {
+                let sql = shape
+                    .replace("{d}", &format!("{distance} AS d"))
+                    .replace("{o}", order);
+                for error in [
+                    lower_pgvector_select(&sql).expect_err(&sql),
+                    describe_pgvector_select(&sql).expect_err(&sql),
+                ] {
+                    assert!(
+                        error.starts_with("0A000: ") && error.contains(clause),
+                        "{sql}: {error}"
+                    );
+                }
+                assert!(is_pgvector_knn_select(&sql), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn pgvector_ordering_reads_names_and_casts_as_postgresql_does() {
+        // Two outputs of one name, one of them the distance.
+        for projection in [
+            "embedding <-> '[1,0]' AS d, id AS d",
+            "id AS d, embedding <-> '[1,0]' AS d",
+        ] {
+            let sql = format!("SELECT {projection} FROM docs ORDER BY d LIMIT 3");
+            let error = lower_pgvector_select(&sql).expect_err(&sql);
+            assert!(
+                error.starts_with("42702: ") && error.contains("ambiguous"),
+                "{sql}: {error}"
+            );
+        }
+        let implicit = "SELECT id, embedding <-> '[1,0]' AS id FROM docs ORDER BY id LIMIT 3";
+        assert!(lower_pgvector_select(implicit).is_err());
+        // A floating-point cast keeps the order; text sorts differently.
+        let cast = |ty: &str| {
+            lower_pgvector_select(&format!(
+                "SELECT (embedding <-> '[1,0]')::{ty} AS d FROM docs ORDER BY d LIMIT 3"
+            ))
+        };
+        for ty in ["float8", "float4", "real", "double precision", "float"] {
+            assert!(matches!(cast(ty), Ok(Some(_))), "{ty}");
+        }
+        for ty in ["text", "int"] {
+            assert_eq!(cast(ty), Ok(None), "{ty}");
+        }
+    }
+
+    #[test]
     fn pgvector_projection_alias_does_not_replace_its_catalog_source() {
         let plan = lower_pgvector_select(
             "SELECT payload AS body FROM docs \
@@ -7241,6 +6716,9 @@ mod tests {
             "SELECT id FROM docs WHERE lower(category) = 'fact' \
              ORDER BY embedding <-> '[1,2]'::vector LIMIT 2",
         )
+        .expect("vector SQL must parse")
+        .expect("vector operator must engage")
+        .collection_search()
         .expect_err("unsupported filter must not widen to an unfiltered search");
 
         assert!(
@@ -7439,6 +6917,37 @@ mod tests {
             "SELECT id FROM t ORDER BY row_number() OVER (ORDER BY val)"
         ));
         assert!(!engages("SELECT id, abs(val) FROM t"));
+    }
+
+    /// A copy published from the vector store is never read back: nothing tells
+    /// the reader which rows changed after it. Parquet files the table was declared
+    /// over are read whatever its columns are.
+    #[cfg(feature = "datafusion-integration")]
+    #[test]
+    fn a_published_copy_of_a_vector_store_table_is_not_a_read_route() {
+        use proximadb_catalog::{
+            CatalogAuthorityMode, CatalogPhysicalFormat, CatalogStorageLayout,
+            CatalogStorageSpecialization, CatalogTableSchema,
+        };
+        let read_from = |name: &str, specialization| {
+            let mut schema =
+                CatalogTableSchema::new("t").with_storage_specialization(specialization);
+            schema.storage_layouts = vec![CatalogStorageLayout {
+                name: name.to_string(),
+                authority: CatalogAuthorityMode::ProjectionPublication,
+                physical_format: CatalogPhysicalFormat::Parquet,
+                location: Some("file:///w/t/data".to_string()),
+                ..Default::default()
+            }];
+            catalog_table_is_parquet_backed(&schema).is_some()
+        };
+        let vector = CatalogStorageSpecialization::VectorAnn;
+        assert!(read_from(
+            PUBLISHED_COPY,
+            CatalogStorageSpecialization::default()
+        ));
+        assert!(!read_from(PUBLISHED_COPY, vector));
+        assert!(read_from("open_table", vector));
     }
 
     /// The recorded (version, LSN) pair the OLAP merge trusts must come from the
@@ -8173,6 +7682,59 @@ mod tests {
         )));
     }
 
+    #[cfg(feature = "datafusion-integration")]
+    #[test]
+    fn ordinary_qualified_names_keep_catalog_describe_without_a_published_host() {
+        for sql in [
+            "SELECT count(*) FROM sales.orders",
+            "SELECT k FROM public.t",
+            r#"SELECT * FROM "a.b""#,
+        ] {
+            assert!(pinned_query_table_names(sql).is_none(), "{sql}");
+        }
+        assert_eq!(pinned_query_table_names("SELECT k FROM t").unwrap(), ["t"]);
+    }
+
+    #[cfg(feature = "native-sql-tiles")]
+    #[test]
+    fn explicitly_public_references_respect_cte_scope_and_quoting() {
+        let names =
+            |sql: &str| crate::core::utils::collect_query_binding_names(&parse_query(sql)).1;
+        let sql = r#"WITH t AS (SELECT * FROM public."Sales") SELECT * FROM t UNION ALL SELECT * FROM PUBLIC.t"#;
+        let n = names(sql);
+        assert_eq!(n, ["public.Sales", "public.t"]);
+        assert_eq!(public_bare_names(&n).unwrap(), ["Sales", "t"]);
+        for sql in [
+            r#"SELECT * FROM "public.t""#,
+            r#"SELECT * FROM "PUBLIC".t"#,
+            "SELECT * FROM private.t",
+            "SELECT * FROM db.public.t",
+            "SELECT * FROM public.t JOIN private.t other ON true",
+            r#"SELECT * FROM public."other.t""#,
+            "SELECT * FROM t",
+        ] {
+            assert!(public_bare_names(&names(sql)).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn published_inspection_and_select_share_admission() {
+        let q = parse_query("SELECT k FROM public.t");
+        let names = crate::core::utils::collect_query_binding_names(&q).0;
+        let eligible = |ns, alias, mixed, blocked| {
+            admit_pinned_query(&q, &names, Some(ns), alias, mixed, blocked).is_ok()
+        };
+        assert!(eligible("public", true, false, false));
+        assert!(!eligible("private", true, false, false));
+        assert!(!eligible("public", false, false, false));
+        assert!(!eligible("public", true, true, false));
+        assert!(!eligible("public", true, false, true));
+        let into = parse_query("SELECT k INTO new_table FROM t");
+        assert!(
+            admit_pinned_query(&into, &["t".into()], Some("public"), false, false, false).is_err()
+        );
+    }
+
     #[test]
     fn collect_table_names_treats_cte_names_as_engine_local_not_catalog_tables() {
         // TD-185a: the CTE name must not be collected as a catalog table (that
@@ -8207,6 +7769,22 @@ mod tests {
         assert!(query_engages_relational_engine(&parse_query(
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 9) \
              SELECT sum(n) FROM r"
+        )));
+    }
+
+    #[test]
+    fn distinct_on_engages_the_relational_engine() {
+        // TD-USUB-2: DISTINCT ON cannot be served by the legacy single-table path
+        // and must reach the DataFusion floor on both materialized and native
+        // (gate-ON) tables, while plain OLTP point-lookups stay off the gate.
+        assert!(query_engages_relational_engine(&parse_query(
+            "SELECT DISTINCT ON (grp) grp, id, val FROM t ORDER BY grp, val DESC, id ASC"
+        )));
+        assert!(!query_engages_relational_engine(&parse_query(
+            "SELECT DISTINCT grp FROM t"
+        )));
+        assert!(!query_engages_relational_engine(&parse_query(
+            "SELECT id, val FROM t WHERE id = 2"
         )));
     }
 
@@ -8295,7 +7873,19 @@ mod tests {
             wire_text(&ProximaValue::Time(3_723_500_000, TimeUnit::Microsecond)),
             Some("01:02:03.5".into())
         );
-        // Non-temporal values are unchanged, and the KEY form stays the raw count.
+        assert_eq!(
+            wire_text(&ProximaValue::Float64(f64::INFINITY)),
+            Some("Infinity".into())
+        );
+        assert_eq!(
+            wire_text(&ProximaValue::Float32(f32::NEG_INFINITY)),
+            Some("-Infinity".into())
+        );
+        assert_eq!(
+            text_encode(&ProximaValue::Float64(f64::INFINITY)),
+            Some("inf".into())
+        );
+        // Key encoding remains independent of client text formatting.
         assert_eq!(wire_text(&ProximaValue::Int64(7)), Some("7".into()));
         assert_eq!(wire_text(&ProximaValue::Null), None);
         assert_eq!(

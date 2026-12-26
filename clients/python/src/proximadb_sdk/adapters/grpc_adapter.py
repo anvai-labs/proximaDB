@@ -338,28 +338,7 @@ class GrpcProtocolAdapter(RecordOpsMixin, SyncGraphDelegations, BaseProtocolAdap
     # ==========================================================================
     # Vector Compatibility Aliases
     # ==========================================================================
-
-    def insert_vectors(
-        self,
-        collection_id: str,
-        vectors: list[VectorRecord] | list[dict[str, Any]],
-        **kwargs,
-    ) -> VectorOperationResponse:
-        """Compatibility alias for record-native inserts."""
-        return self._batch_to_vector_response(
-            self.insert_records(collection_id, vectors, **kwargs), "INSERT"
-        )
-
-    def upsert_vectors(
-        self,
-        collection_id: str,
-        vectors: list[VectorRecord] | list[dict[str, Any]],
-        **kwargs,
-    ) -> VectorOperationResponse:
-        """Compatibility alias for record-native upserts."""
-        return self._batch_to_vector_response(
-            self.upsert_records(collection_id, vectors, **kwargs), "UPSERT"
-        )
+    # ``insert_vectors`` / ``upsert_vectors`` live on ``RecordOpsMixin``.
 
     def get_vectors(
         self,

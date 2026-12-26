@@ -9,6 +9,10 @@ temperature it records wall latency and the per-query I/O trace snapshot
 (TD-158: `bytes_read`, `range_gets`, footer hits, per-engine `compute_ms`)
 into a versioned JSON ledger artifact. ProximaDB latency and bytes-scanned on the TPC workloads are measured by this harness per query on both routes.
 
+For matched PostgreSQL and ProximaDB diagnostics see the
+link:DUCKDB_PINNED_QUALIFICATION.adoc[pinned DuckDB comparison].
+Keep its synthetic probes separate from this workload ledger.
+
 == How to run
 
 [source,bash]
@@ -25,6 +29,10 @@ profile run. Production worker sizing and larger-scale runs have separate
 validation requirements.
 
 == Full open-table SQL qualification
+
+See link:SQL_BENCHMARK_COVERAGE.adoc[the complete query index and benchmark plan]
+for the fixed SQL hashes, split PostgreSQL statements, oracle rules and
+separate generated-stream requirements.
 
 Generate both suites with the DuckDB extensions for the same release. Use the
 extension's fixed parameters. The fixture contains all 22 TPC-H or 99 TPC-DS

@@ -39,9 +39,21 @@ class TypedSearchRequest:
     }
     ```
 
+    A key this type does not declare is refused with 400. It used to be
+    ignored, so a client that sent `filter` in place of `filters` got
+    unfiltered rows and no error.
+
         Attributes:
             vector (list[float]): Query vector
             top_k (int): Number of results to return
+            shortlist_multiplier (int | None | Unset): Shortlist multiplier for this query (ADR-104 D4): each segment keeps
+                `top_k × shortlist_multiplier` rows for the rerank. Omitted or 0 ⇒ the
+                collection's `index_policy.shortlist_multiplier`, and when that names none
+                the engine's formula. Never fewer than `top_k` rows and never more than a
+                segment (or the filter's matching rows) holds.
+            nprobe (int | None | Unset): Coarse cells for this query's probe to read from each segment (ADR-104 D4).
+                Omitted or 0 ⇒ cost-derived. Naming a count selects the approximate cascade for
+                this query: it is the typed `SearchMode::Approximate { nprobe }`.
             filters (list[TypedFilter] | None | Unset): Typed filters with operator support
             include_text (bool | None | Unset): Whether to include TEXT fields in results (default: false)
 
@@ -58,11 +70,12 @@ class TypedSearchRequest:
 
     vector: list[float]
     top_k: int
+    shortlist_multiplier: int | None | Unset = UNSET
+    nprobe: int | None | Unset = UNSET
     filters: list[TypedFilter] | None | Unset = UNSET
     include_text: bool | None | Unset = UNSET
     include_vector: bool | None | Unset = UNSET
     debug: bool | None | Unset = UNSET
-    additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.typed_filter import TypedFilter  # noqa: PLC0415
@@ -70,6 +83,18 @@ class TypedSearchRequest:
         vector = self.vector
 
         top_k = self.top_k
+
+        shortlist_multiplier: int | None | Unset
+        if isinstance(self.shortlist_multiplier, Unset):
+            shortlist_multiplier = UNSET
+        else:
+            shortlist_multiplier = self.shortlist_multiplier
+
+        nprobe: int | None | Unset
+        if isinstance(self.nprobe, Unset):
+            nprobe = UNSET
+        else:
+            nprobe = self.nprobe
 
         filters: list[dict[str, Any]] | None | Unset
         if isinstance(self.filters, Unset):
@@ -102,13 +127,17 @@ class TypedSearchRequest:
             debug = self.debug
 
         field_dict: dict[str, Any] = {}
-        field_dict.update(self.additional_properties)
+
         field_dict.update(
             {
                 "vector": vector,
                 "top_k": top_k,
             }
         )
+        if shortlist_multiplier is not UNSET:
+            field_dict["shortlist_multiplier"] = shortlist_multiplier
+        if nprobe is not UNSET:
+            field_dict["nprobe"] = nprobe
         if filters is not UNSET:
             field_dict["filters"] = filters
         if include_text is not UNSET:
@@ -128,6 +157,26 @@ class TypedSearchRequest:
         vector = cast(list[float], d.pop("vector"))
 
         top_k = d.pop("top_k")
+
+        def _parse_shortlist_multiplier(data: object) -> int | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(int | None | Unset, data)
+
+        shortlist_multiplier = _parse_shortlist_multiplier(
+            d.pop("shortlist_multiplier", UNSET)
+        )
+
+        def _parse_nprobe(data: object) -> int | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(int | None | Unset, data)
+
+        nprobe = _parse_nprobe(d.pop("nprobe", UNSET))
 
         def _parse_filters(data: object) -> list[TypedFilter] | None | Unset:
             if data is None:
@@ -183,27 +232,12 @@ class TypedSearchRequest:
         typed_search_request = cls(
             vector=vector,
             top_k=top_k,
+            shortlist_multiplier=shortlist_multiplier,
+            nprobe=nprobe,
             filters=filters,
             include_text=include_text,
             include_vector=include_vector,
             debug=debug,
         )
 
-        typed_search_request.additional_properties = d
         return typed_search_request
-
-    @property
-    def additional_keys(self) -> list[str]:
-        return list(self.additional_properties.keys())
-
-    def __getitem__(self, key: str) -> Any:
-        return self.additional_properties[key]
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        self.additional_properties[key] = value
-
-    def __delitem__(self, key: str) -> None:
-        del self.additional_properties[key]
-
-    def __contains__(self, key: str) -> bool:
-        return key in self.additional_properties

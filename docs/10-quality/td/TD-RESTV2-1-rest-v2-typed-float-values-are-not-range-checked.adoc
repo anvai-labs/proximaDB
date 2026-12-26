@@ -1,0 +1,87 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-RESTV2-1: a typed float32 value out of its range is stored as Infinity (or 0.0) by the REST v2 record batch route
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved (2026-12-23).** Reproduced red-first on `origin/develop` `5ddceae8c`, fixed in `src/network/rest/v2/records.rs`, and verified green by `api_v2_integration_test::td_restv2_1_typed_float_values_are_range_checked` (CI `rust-integration-test-baseline` lane).
+| Priority | **MEDIUM.** A wrong value was stored in a success. PostgreSQL answers 22003 for the same value on its write path, and PR #2738 made the SQL write path do the same; the REST v2 record path kept the unchecked cast. The integer types on the same path were already checked, so the omission was specific to the float types.
+| Component | `src/network/rest/v2/records.rs` (`typed_json_value`: `"float32"` delegates to `proximadb_relational_types::cast_value`, `"float16"` validates via `half::f16::from_f64`); `src/network/rest/v2/mod.rs` (batch route)
+| Relates to | PR #2738 (the sibling fix on the SQL write path; its follow-up list names this cast), link:TD-PGWIRE-PARITY-2-constant-select-differences-from-postgresql.adoc[TD-PGWIRE-PARITY-2] (the parity reference, PostgreSQL 19.0), link:TD-RESTERR-1-rest-error-body-shapes.adoc[TD-RESTERR-1] (the error body the 400 travels in), link:TD-CONN-1-surface-parity-gaps.adoc[TD-CONN-1] (two surfaces, one value, two answers)
+| Found | 2026-12-19, from the review of PR #2738 (2026-12-18). Resolved 2026-12-23.
+|===
+
+== What was observed
+
+By the reviewer of PR #2738, on a server built from develop and on a server
+built from that PR's head, with the same result on both:
+
+[cols="3,2,3", options="header"]
+|===
+| Request body value | PostgreSQL 19.0 for `REAL` | This server
+| `{"type": "float32", "value": 1e300}` on `POST /api/v2/collections/<id>/records/batch` | 22003 `… is out of range for type real` | stored; the record reads back as `Infinity`, which the JSON response carries as `null`
+| `{"type": "float32", "value": 1e-50}` on the same route | 22003 | stored; reads back as `0.0`
+| `{"type": "int32", "value": 3000000000}` on the same route | 22003 | HTTP 400 `int32 out of range`
+|===
+
+The PostgreSQL column is the comparison the reviewer made, not a statement
+about this server's SQL path, which PR #2738 changes.
+
+The same was reported for `PUT …/records/<id>`. On develop `2704b53ef` no PUT
+handler is routed at that path: `src/network/rest/v2/mod.rs:158–160` routes
+GET and DELETE only, and the OpenAPI spec documents those two. That half of
+the report could not be tied to a route and is recorded as reported, not
+verified.
+
+== The code: a reading, not a measurement
+
+`rest_value_to_proxima` (`records.rs:389`) sends a typed value to
+`typed_json_value` (`:427`), which converts by `type_name`. The integer arms
+narrow with `try_from` and answer
+`ApiError::InvalidArgument("<type> out of range")` (`:459–487`), which the
+surface serves as 400. The `"float32"` arm reads the JSON number as an f64 and
+casts with `v as f32` (`:502`); the `"float16"` arm does the same (`:498`).
+A finite f64 above f32's range becomes infinity under `as f32`, and a non-zero
+f64 below f32's smallest subnormal becomes `0.0`; neither result is checked,
+and the value is stored. The `"float64"` arm passes the f64 through
+(`:504–507`). The float16 arm was not exercised by the reviewer; by reading it
+has the same cast.
+
+== Not fixed by
+
+PR #2738. On its head (`5817b8165`) the SQL write path narrows a column value
+through `literal_to_column_float` (`src/services/dml/mod.rs:10891`), which
+refuses a value a REAL cannot hold with 22003; on develop that path still
+casts (`dml/mod.rs:10460`). The PR does not touch `src/network/rest`, and the
+REST v2 typed-value path does not go through its helpers.
+
+== Fix direction (untested)
+
+In `typed_json_value`, refuse a float cast that loses finiteness or a
+non-zero magnitude, with the integer arms' shape (`InvalidArgument("float32
+out of range")`), so the surface answers 400 as it does for `int32`. If the
+relational-types helper PR #2738 extends (`cast_value`) can be called from
+here once that PR merges, route both arms through it instead, so the two
+surfaces share one rule and one message; a second copy of the check is the
+duplication CLAUDE.md #19 retires.
+
+== Acceptance
+
+. `{"type": "float32", "value": 1e300}` and `… 1e-50` on the batch route
+  answer 400 and store nothing; a value within f32's range (for example
+  `1e-30`) is stored and reads back as a finite, non-zero value.
+. The `float16` arm answers the same for a value f16 cannot hold.
+. An end-to-end test in a CI lane pins the batch route, run red first on
+  develop `2704b53ef`.
+. The `PUT …/records/<id>` half of the report is either reproduced on a route
+  that exists or dropped from this entry.
+
+== Resolution (2026-12-23)
+
+* **Red-first reproduction on `origin/develop` (`5ddceae8c`):** `api_v2_integration_test::td_restv2_1_typed_float_values_are_range_checked` failed on `{"type": "float32", "value": 1e300}`, receiving `200 OK` (`{"inserted_count":1,"failed_count":0,...}`) instead of `400 Bad Request`.
+* **Fix (`src/network/rest/v2/records.rs::typed_json_value`):**
+  ** `"float32"` delegates directly to `proximadb_relational_types::cast_value(&ProximaValue::Float64(v), &ProximaType::Float32)` (single canonical narrowing rule shared with SQL per CLAUDE.md #19), mapping overflow/underflow errors to `ApiError::InvalidArgument("float32 out of range")`.
+  ** `"float16"` narrows via `half::f16::from_f64(v)` and rejects non-finite inputs, overflow (`narrowed.is_infinite()`), and non-zero underflow (`v != 0.0 && narrowed.to_f32() == 0.0`) with `ApiError::InvalidArgument("float16 out of range")`.
+* **`PUT …/records/<id>` audit:** verified against `src/network/rest/v2/mod.rs:158–160`, `src/network/rest/v2/records.rs`, and `docs/openapi/proximadb-openapi.yaml:536` that `/api/v2/collections/{collection_id}/records/{record_id}` routes `GET` and `DELETE` only — no `PUT` handler exists on that path. That half of the original report is dropped.
+* **Verification test (CI `rust-integration-test-baseline` lane):** `tests/api_v2_integration_test.rs::td_restv2_1_typed_float_values_are_range_checked` (pins HTTP 400 + nothing stored for `float32` `1e300`/`1e-50` and `float16` `1e5`/`1e-10`, and HTTP 200 + finite read-back for `float32` `1e-30`/`0.0` and `float16` `1.5`/`0.0`).

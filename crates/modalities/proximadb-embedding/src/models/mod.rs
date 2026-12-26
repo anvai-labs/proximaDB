@@ -78,7 +78,7 @@ impl ModelRegistry {
         let new = Arc::new(bge::BgeModel::initialize(variant)?);
         match slot.set(new.clone()) {
             Ok(()) => Ok(new),
-            Err(_existing) => Ok(slot.get().expect("slot just lost a set race").clone()),
+            Err(fallback) => Ok(slot.get().cloned().unwrap_or(fallback)),
         }
     }
 

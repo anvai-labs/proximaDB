@@ -35,6 +35,9 @@ pub struct UnifiedSearchConfig {
     ///
     /// [`VectorFreshnessMode::Strong`]: crate::core::search::VectorFreshnessMode::Strong
     pub freshness_mode: Option<crate::core::search::VectorFreshnessMode>,
+    /// ADR-104 D4: a shortlist multiplier named on the request. `None` leaves the
+    /// pool to the collection's policy, then the legacy formula.
+    pub shortlist_multiplier: Option<u32>,
 }
 
 impl Default for UnifiedSearchConfig {
@@ -49,6 +52,7 @@ impl Default for UnifiedSearchConfig {
             scenario: None,
             search_mode: crate::core::search::SearchMode::default(),
             freshness_mode: None,
+            shortlist_multiplier: None,
         }
     }
 }

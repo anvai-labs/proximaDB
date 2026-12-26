@@ -5,10 +5,13 @@
 //! Key architectural improvement: Uses HashMap metadata filtering for O(1) lookups
 //! instead of Vec<MetadataItem> linear scans, achieving 10x performance gain.
 
+pub(crate) mod arrow_rows;
 pub mod datafusion_bridge;
 pub mod datafusion_engine;
 #[cfg(feature = "duckdb")]
 pub mod duckdb_engine;
+#[cfg(feature = "duckdb")]
+pub(crate) mod duckdb_pinned;
 pub mod engine;
 
 pub mod executor;
@@ -20,6 +23,8 @@ pub mod native_engine;
 pub mod native_join_ops;
 pub mod native_ops;
 pub mod native_parquet_scan;
+#[cfg(feature = "native-sql-tiles")]
+pub mod native_published;
 pub mod native_scan;
 pub mod native_shadow;
 pub mod native_table_provider;

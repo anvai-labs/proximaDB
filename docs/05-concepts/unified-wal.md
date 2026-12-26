@@ -21,7 +21,6 @@ flowchart LR
 
   subgraph WAL["Unified WAL"]
     BUF[Buffer]
-    ENCRYPT[Encryption]
     COMPRESS[Compression]
     SYNC[Fsync]
   end
@@ -31,7 +30,7 @@ flowchart LR
     SST[SSTables]
   end
 
-  Inputs --> BUF --> ENCRYPT --> COMPRESS --> SYNC --> MEM --> SST
+  Inputs --> BUF --> COMPRESS --> SYNC --> MEM --> SST
 
   style SYNC fill:#e74c3c,color:#fff
   style BUF fill:#3498db,color:#fff
@@ -162,14 +161,8 @@ level = 3
 
 ### 4. Encryption
 
-At-rest encryption for WAL:
-
-```toml
-[storage.wal.encryption]
-enabled = true
-key_file = "/etc/proximadb/wal.key"
-algorithm = "aes-256-gcm"
-```
+ProximaDB does not encrypt the WAL or its data files, and no setting turns that on
+(TD-ENC-1). Encrypt the volume that holds the WAL and the bucket that holds the data.
 
 ---
 

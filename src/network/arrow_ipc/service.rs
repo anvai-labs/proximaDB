@@ -11,6 +11,9 @@
 //! Note: This uses tonic 0.13 (via arrow-flight), which is different from
 //! the main codebase's tonic 0.10. Types are carefully managed to avoid conflicts.
 
+#[cfg(feature = "native-sql-tiles")]
+mod native;
+
 use anyhow::{Context, Result};
 use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
@@ -213,6 +216,8 @@ fn graph_flight_err(e: anyhow::Error) -> FlightError {
 /// - **.arrow**: Arrow IPC files (from SST, HELIX engines)
 /// - **.parquet**: Parquet files (from Nova)
 pub struct ProximaFlightService {
+    #[cfg(feature = "native-sql-tiles")]
+    native_reads: Option<native::NativeReads>,
     // TD-104 S3 / TD-FLIGHT-1: the Flight service depends on ports + the
     // concrete services it actually uses, not a monolithic handler. Canonical
     // v2 vector search goes through `RecordSearchPort`, record-batch ingest
@@ -319,6 +324,15 @@ fn check_flight_primary_pod_gate(
 }
 
 impl ProximaFlightService {
+    #[cfg(feature = "native-sql-tiles")]
+    pub(crate) fn with_published_host(
+        mut self,
+        host: Option<crate::query::execution::native_published::Host>,
+    ) -> Self {
+        self.native_reads = host.map(native::NativeReads::new);
+        self
+    }
+
     /// Create a new Arrow Flight service from injected ports + concrete services.
     ///
     /// TD-104 S3-c: the Flight service no longer depends on the concrete root
@@ -339,6 +353,8 @@ impl ProximaFlightService {
             record_search_port,
             vector_operations_service,
             collection_service,
+            #[cfg(feature = "native-sql-tiles")]
+            native_reads: None,
             security_coordinator: None,
             tenant_header_trust: proximadb_tenant::HeaderTrustPolicy::default(),
             tier_header_trust: proximadb_tenant::HeaderTrustPolicy::default(),
@@ -1406,10 +1422,22 @@ impl FlightService for ProximaFlightService {
 
     async fn handshake(
         &self,
-        _request: TonicRequest<TonicStreaming<HandshakeRequest>>,
+        request: TonicRequest<TonicStreaming<HandshakeRequest>>,
     ) -> TonicResult<Self::HandshakeStream> {
-        // No authentication for now (future enhancement)
-        Ok(TonicResponse::new(Box::pin(stream::empty())))
+        // Fail-closed auth parity with every other Flight RPC: reject missing or
+        // invalid credentials with UNAUTHENTICATED when security is enabled, and
+        // continue to pass in single-tenant open mode when security is disabled.
+        let _auth_context = self
+            .authenticated_flight_context(request.metadata(), request.peer_certs())
+            .await?;
+
+        let response = HandshakeResponse {
+            protocol_version: 0,
+            payload: Default::default(),
+        };
+        Ok(TonicResponse::new(Box::pin(stream::iter(std::iter::once(
+            Ok(response),
+        )))))
     }
 
     async fn list_flights(
@@ -1621,6 +1649,20 @@ impl FlightService for ProximaFlightService {
         let auth_context = self
             .authenticated_flight_context(request.metadata(), request.peer_certs())
             .await?;
+        #[cfg(feature = "native-sql-tiles")]
+        if let Some(name) = request.get_ref().ticket.strip_prefix(native::PREFIX) {
+            if !request
+                .remote_addr()
+                .is_some_and(|addr| addr.ip().is_loopback())
+            {
+                return Err(TonicStatus::permission_denied("native read unavailable"));
+            }
+            let reads = self
+                .native_reads
+                .as_ref()
+                .ok_or_else(|| TonicStatus::permission_denied("native read unavailable"))?;
+            return reads.read(name, &auth_context, edge).await;
+        }
         let ticket = request.into_inner();
 
         // Check if this is an arrow file export ticket
@@ -2423,7 +2465,12 @@ impl FlightService for ProximaFlightService {
                     "Arrow Flight: get_vectors"
                 );
 
-                self.collection_service
+                // Resolved within the request tenant; the reads act on the
+                // RESOLVED id. TD-COLLNAME-1: handing the caller's name on
+                // would resolve it through the internal lookup, i.e. the
+                // default tenant's collection of that name.
+                let resolved = self
+                    .collection_service
                     .get_collection_with_tenant_context(collection_id, Some(&tenant_context))
                     .await
                     .map_err(|e| TonicStatus::internal(format!("Failed to get collection: {}", e)))?
@@ -2436,7 +2483,7 @@ impl FlightService for ProximaFlightService {
                 for vector_id in &vector_ids {
                     if let Ok(Some(record)) = self
                         .vector_operations_service
-                        .vector(collection_id, vector_id, include_vectors, include_metadata)
+                        .vector(&resolved.id, vector_id, include_vectors, include_metadata)
                         .await
                     {
                         found_vectors.push(serde_json::json!({

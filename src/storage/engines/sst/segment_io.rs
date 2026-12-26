@@ -20,8 +20,8 @@
 //!   evicted again).
 //! * [`seed_object_from_local_file`] — the same from a local file the writer
 //!   already holds (compaction's local-spill path; no GET).
-//! * [`forget_object`] — retirement; also records the path so a backfill that
-//!   raced the retirement removes its late copy.
+//! * [`forget_object`] — retirement; the store also drops a copy whose write
+//!   finishes after it.
 //!
 //! Inert unless a grant's protection group exists: with none, reads take one
 //! lock-free flag check and nothing is written.
@@ -39,8 +39,7 @@ use proximadb_storage_filesystem_types::{FileSystem, FilesystemError, FsResult};
 
 /// Whole-object fetches are staged in chunks of this size (bounded RAM).
 const WARM_CHUNK_BYTES: u64 = 64 << 20;
-/// Recently retired object keys remembered for the backfill race.
-const RETIRED_MEMORY: usize = 4096;
+
 /// Whole-object fetches in flight across EVERY warm path in the process
 /// (post-flush, post-compaction, backfills): bounds RAM (one chunk each),
 /// staging disk, and how far concurrent warms can overshoot the advisory
@@ -381,26 +380,6 @@ fn warn_rate_limited(message: &str) {
     }
 }
 
-/// Object keys retired recently (bounded FIFO): a backfill that listed a
-/// segment, then lost the race to its retirement, removes its late copy.
-fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<String>> {
-    static RETIRED: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<String>>> =
-        std::sync::OnceLock::new();
-    RETIRED
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// After a put: if the object was retired meanwhile, drop the late copy.
-fn drop_if_retired(store: &PersistentByteStore, key: &str) -> bool {
-    if retired().iter().any(|retired| retired == key) {
-        store.remove(key);
-        return true;
-    }
-    false
-}
-
 /// The store, when `path` is a grant-covered object not yet resident whose
 /// `len` bytes the grant's budget can pin.
 fn warm_target(path: &str, len: u64) -> Option<(Arc<PersistentByteStore>, String)> {
@@ -522,7 +501,7 @@ pub async fn warm_object(
         .put_file_range(key.clone(), L2Class::Invariants, staged.path(), 0, len)
         .await
         .map_err(|error| anyhow::anyhow!("warm put {path}: {error}"))?;
-    Ok(!drop_if_retired(&store, &key))
+    Ok(store.entry_len(&key).is_some())
 }
 
 /// Make the object published at `path` resident from a local file holding
@@ -538,28 +517,24 @@ pub async fn seed_object_from_local_file(path: &str, local: &Path) -> anyhow::Re
         .put_file_range(key.clone(), L2Class::Invariants, local, 0, len)
         .await
         .map_err(|error| anyhow::anyhow!("seed {path}: {error}"))?;
-    Ok(!drop_if_retired(&store, &key))
+    Ok(store.entry_len(&key).is_some())
 }
 
-/// Retirement: drop the resident copy and remember the key, so a backfill
-/// that raced this retirement drops its late copy too.
+/// Retirement of one segment: the disk cache drops everything it holds of
+/// `path`, and any write that finishes later
+/// ([`PersistentByteStore::retire`]).
 pub fn forget_object(path: &str) {
-    let key = object_key(path);
-    {
-        let mut recent = retired();
-        // A key retired twice (a directory generation dropped as g-1, then
-        // collected) is remembered once, so it does not double its share of
-        // the bounded set.
-        if !recent.iter().any(|retired| retired == &key) {
-            if recent.len() >= RETIRED_MEMORY {
-                recent.pop_front();
-            }
-            recent.push_back(key.clone());
-        }
-    }
     if let Some(store) = proximadb_cache::process_store() {
-        store.remove(&key);
+        store.retire(path);
     }
+}
+
+/// [`forget_object`] for everything below a dropped collection's `directory`.
+/// Returns how many entries were removed.
+pub(crate) fn forget_directory(directory: &str) -> usize {
+    proximadb_cache::process_store().map_or(0, |store| {
+        store.retire(&format!("{}/", directory.trim_end_matches('/')))
+    })
 }
 
 /// Detached [`warm_object`] for a just-published segment, so a whole-object
@@ -597,17 +572,29 @@ pub fn spawn_warm_prefixes(
         tracing::warn!("TD-TIER-1 SC4: residency warm skipped outside a runtime");
         return;
     };
+    // ADR-100 D3: the spawned warm keeps the caller's owner (the flush or
+    // compaction that granted residency), as `spawn_warm_object` does; with
+    // none in scope it is the operator line's, never unscoped.
+    let owner = crate::observability::io_trace::current_tenant();
     runtime.spawn(async move {
-        for prefix in prefixes {
-            let data_url = prefix.trim_end_matches('/').to_string();
-            let Ok(fs) = factory.get_filesystem(&data_url) else {
-                continue;
-            };
-            match warm_collection(fs.as_ref(), &data_url, CONCURRENCY).await {
-                Ok(report) => tracing::debug!("TD-TIER-1 SC4: warmed {data_url}: {report:?}"),
-                Err(error) => warn_rate_limited(&format!("warm of {data_url}: {error}")),
+        let warm = async {
+            for prefix in prefixes {
+                let data_url = prefix.trim_end_matches('/').to_string();
+                let Ok(fs) = factory.get_filesystem(&data_url) else {
+                    continue;
+                };
+                match warm_collection(fs.as_ref(), &data_url, CONCURRENCY).await {
+                    Ok(report) => tracing::debug!("TD-TIER-1 SC4: warmed {data_url}: {report:?}"),
+                    Err(error) => warn_rate_limited(&format!("warm of {data_url}: {error}")),
+                }
             }
-        }
+        };
+        crate::observability::io_trace::with_collection_scope(
+            owner.as_deref(),
+            "bg:warm_prefixes",
+            warm,
+        )
+        .await;
     });
 }
 
@@ -1056,6 +1043,45 @@ mod tests {
         set_warm_prefix_budgets(Vec::new());
     }
 
+    /// ADR-100 D3 (PR-2 review F7): the detached prefix warm runs on its own
+    /// task and keeps the owner in scope where it was spawned (the flush or
+    /// compaction that granted residency). Before, the task carried no trace
+    /// and every request it issued reached storage unscoped.
+    #[tokio::test]
+    async fn the_spawned_prefix_warm_keeps_the_callers_owner() {
+        use crate::observability::io_trace::with_collection_scope;
+        use crate::storage::persistence::filesystem::FilesystemFactory;
+        use crate::storage::persistence::filesystem::test_object_store::TestObjectStore;
+
+        let store = TestObjectStore::new();
+        let mut factory = FilesystemFactory::create_default().await.expect("factory");
+        factory.register_test_backend("s3", store.clone());
+        let factory = Arc::new(factory);
+        let data_url = "s3://warm-prefix-meter/c1/data";
+        let _armed = arm(Path::new(data_url), "s3-warm-prefix-meter", 64 << 20);
+        let seeded = store.requests().len();
+
+        with_collection_scope(Some("warm-prefix-owner"), "bg:compaction", async {
+            spawn_warm_prefixes(factory, vec![data_url.to_string()]);
+        })
+        .await;
+
+        // Detached: wait for the warm to reach storage.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while store.requests().len() == seeded {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the spawned warm issued a request");
+        let requests = store.requests()[seeded..].to_vec();
+        let expected = Some(("warm-prefix-owner".to_string(), String::new()));
+        assert!(
+            requests.iter().all(|request| request.owner == expected),
+            "every request of the spawned warm keeps the caller's owner: {requests:?}"
+        );
+    }
+
     /// F1 regression (SC6 measurement): the resident batched-prefetch path
     /// serves the SAME coalesced physical plan the remote path uses —
     /// bridging small gaps, slicing logical ranges back out — byte-exactly
@@ -1222,6 +1248,56 @@ mod tests {
         assert!(!warm_object(fs.as_ref(), &path, None).await.expect("warm"));
         assert_eq!(armed.store.entry_len(&object_key(&path)), None);
         assert_eq!(armed.store.covered_bytes("race"), 0, "nothing stays pinned");
+    }
+
+    /// Dropping a collection leaves none of its pinned copies on local disk,
+    /// also not from a warm or a region seed that finishes after the drop; a
+    /// sibling whose directory name starts the same keeps its copy and can
+    /// still warm.
+    #[tokio::test]
+    async fn a_dropped_collection_leaves_no_copy() {
+        use super::super::cache_policy::residency::{region_group_resident, seed_region_group};
+        let root = tempfile::tempdir().expect("root");
+        let (doomed, sibling) = (
+            root.path().join("c1/data"),
+            root.path().join("c1/data-other"),
+        );
+        for dir in [&doomed, &sibling] {
+            std::fs::create_dir_all(dir).expect("dirs");
+        }
+        let armed = arm(&root.path().join("c1"), "drop", 32 << 20);
+        let (fs, _) = counting_local(root.path()).await;
+        let (path, _) = segment(&doomed, "L1_d.pax", 2_048);
+        let (late, _) = segment(&doomed, "L1_late.pax", 2_048);
+        let (kept, _) = segment(&sibling, "L1_d.pax", 2_048);
+        let (kept_late, _) = segment(&sibling, "L1_late.pax", 2_048);
+        let warm = |path: String| {
+            let fs = fs.clone();
+            async move { warm_object(fs.as_ref(), &path, None).await.expect("warm") }
+        };
+        let seed = |path: String| async move {
+            seed_region_group("index", &path, Arc::from([3u8; 64].as_slice()))
+                .await
+                .expect("seed")
+        };
+        assert!(warm(path.clone()).await && warm(kept.clone()).await);
+        seed(path.clone()).await;
+        assert!(region_group_resident("index", &path));
+
+        crate::storage::engines::sst::core::purge_warm_tier_prefix(&doomed.to_string_lossy()).await;
+        assert_eq!(
+            resident_len(&path),
+            None,
+            "the copy went with the collection"
+        );
+        assert!(!region_group_resident("index", &path));
+
+        assert!(!warm(late.clone()).await, "a late warm leaves nothing");
+        seed(late.clone()).await;
+        assert!(!region_group_resident("index", &late));
+        assert!(resident_len(&kept).is_some(), "the sibling keeps its copy");
+        assert!(warm(kept_late).await, "and can still warm");
+        drop(armed);
     }
 
     /// Review S5: an object the grant's budget cannot pin is not fetched at
@@ -1475,16 +1551,6 @@ mod tests {
         );
         let root = object_key("/data/c1/");
         assert!(!object_key("/mnt/data/c1/L0.pax").starts_with(root.as_str()));
-    }
-
-    /// A key retired twice is remembered once (review NIT on SC4-5).
-    #[test]
-    fn retiring_a_key_twice_records_it_once() {
-        let path = format!("mem://retire-twice/{}/L0.pax", std::process::id());
-        forget_object(&path);
-        forget_object(&path);
-        let key = object_key(&path);
-        assert_eq!(retired().iter().filter(|k| **k == key).count(), 1);
     }
 
     /// Guard: the SST segment readers never read through the filesystem

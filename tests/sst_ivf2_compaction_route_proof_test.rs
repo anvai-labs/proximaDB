@@ -16,132 +16,20 @@
 //! as its own test/process and must produce NO v3 segment.
 
 use anyhow::Result;
-use proximadb::compute::distance_computation::DistanceMetric;
-use proximadb::core::search::{BlockPruneConfig, BlockPruneMode, SearchParams};
 use proximadb::storage::engines::sst::SstEngine;
-use proximadb::storage::traits::{
-    FlushParameters, FlushResult, StorageQueryContext, StorageQueryMetadata, UnifiedStorageEngine,
-};
-use proximadb_proto::v1::{Collection, CollectionConfig, StorageAssignment, StorageEngine};
-use proximadb_records::{EmbeddingCell, ProximaRecord};
+use proximadb_proto::v1::Collection;
 use proximadb_storage_common::coarse_directory::CoarseDirectory;
 use proximadb_storage_common::segment_layout::{
     SEG_LAYOUT_VERSION, SegmentHeaderPrefix, is_coalesced_segment,
 };
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-const DIM: usize = 8;
-/// Per-flush batch size — two batches merge to 128 rows at compaction, above
-/// the 64-usable-row training floor so the IVF probe model actually trains.
-const BATCH: usize = 64;
-const TOP_K: usize = 5;
+#[path = "common/sst_compaction_fixture.rs"]
+mod fixture;
 
-fn vector_for(row: usize) -> Vec<f32> {
-    // Deterministic xorshift per row — distinct, well-spread vectors so the
-    // top-1 self-match assertion is tie-free.
-    let mut s = (row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..DIM)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            (s >> 11) as f32 / (1u64 << 53) as f32
-        })
-        .collect()
-}
-
-fn record(row: usize) -> ProximaRecord {
-    ProximaRecord {
-        oid: format!("v{row:04}"),
-        created_at_ns: 1_000 + row as i64,
-        updated_at_ns: 1_000 + row as i64,
-        record_version: 1,
-        embeddings: vec![EmbeddingCell::new_fp32(
-            "test",
-            "dense_vector",
-            DIM as u32,
-            vector_for(row),
-        )],
-        ..ProximaRecord::default()
-    }
-}
-
-/// Mint a catalog-style decimal collection object id (ADR-075: `CollectionObjectId = u64`).
-/// The SST flush / compaction-admission path is fail-closed on a decimal id
-/// (`FlushParams::get_collection_object_id`), so a bare-engine test must supply
-/// one — the human name lives in `CollectionConfig.name`. Mirrors the production
-/// catalog's monotonic mint without standing up the full catalog.
-fn next_object_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed).to_string()
-}
-
-fn collection(name: &str, base_location: &str) -> Collection {
-    Collection {
-        id: next_object_id(),
-        config: Some(CollectionConfig {
-            name: name.to_string(),
-            dimension: DIM as u32,
-            distance_metric: Some(DistanceMetric::Euclidean as i32),
-            storage_engine: Some(StorageEngine::Sst as i32),
-            // Armed AppendBulk with a tiny threshold: the second flush crosses
-            // L0 >= 2 and executes compaction inline (the production trigger).
-            tags: vec!["workload_profile:append".into(), "l0_threshold:2".into()],
-            ..Default::default()
-        }),
-        storage_assignment: Some(StorageAssignment {
-            base_location: base_location.to_string(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
-}
-
-async fn flush_batch(
-    engine: &SstEngine,
-    coll: &Collection,
-    rows: std::ops::Range<usize>,
-) -> Result<FlushResult> {
-    let params = FlushParameters {
-        collection_id: Some(coll.id.clone()),
-        vector_records: rows.map(record).collect(),
-        force: true,
-        synchronous: true,
-        collection_config: Some(coll.clone()),
-        ..Default::default()
-    };
-    engine.do_flush(&params).await
-}
-
-fn compaction_ran(result: &FlushResult) -> bool {
-    result
-        .engine_metrics
-        .get("compaction_ran")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-}
-
-/// Every `.pax` segment under `dir`, recursively.
-fn pax_segments(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.extension().is_some_and(|e| e == "pax") {
-                out.push(p);
-            }
-        }
-    }
-    out
-}
+use fixture::{
+    BATCH, collection, compaction_ran, flush_batch, pax_segments, quiesce, search_ids, vector_for,
+};
 
 /// Layout versions of every coalesced `.pax` segment under `dir`.
 fn coalesced_versions(dir: &Path) -> Vec<(PathBuf, u8)> {
@@ -155,40 +43,6 @@ fn coalesced_versions(dir: &Path) -> Vec<(PathBuf, u8)> {
             let h = SegmentHeaderPrefix::parse(&bytes).ok()?;
             Some((p, h.layout_version))
         })
-        .collect()
-}
-
-async fn search_ids(engine: &SstEngine, coll: &Collection, query: Vec<f32>) -> Vec<String> {
-    let ctx = StorageQueryContext {
-        search_params: Arc::new(SearchParams {
-            query_vectors: Some(vec![query]),
-            top_k: Some(TOP_K as u16),
-            distance_metric: Some(DistanceMetric::Euclidean),
-            block_prune: BlockPruneConfig {
-                radius_k: 0.0,
-                force_exact: false,
-                mode: BlockPruneMode::Ratio,
-                ratio: 1.0,
-                min_keep: 1,
-                max_keep: 0,
-                min_blocks_override: Some(0),
-            },
-            ..Default::default()
-        }),
-        collection: Arc::new(coll.clone()),
-        metadata: StorageQueryMetadata {
-            collection_id: coll.id.clone(),
-            ..Default::default()
-        },
-        user_context: None,
-        tenant_context: None,
-    };
-    engine
-        .search_vectors_unified(&ctx)
-        .await
-        .expect("search succeeds")
-        .into_iter()
-        .map(|r| r.id)
         .collect()
 }
 
@@ -230,12 +84,7 @@ async fn flush_to_compaction(id: &str) -> Result<(tempfile::TempDir, SstEngine, 
     // v3/v1 .pax segment the assertions below read) isn't written until the
     // worker drains the task — await quiescence before returning so the callers
     // observe the post-compaction layout.
-    if let Some(cm) = engine.compaction_manager() {
-        let quiet = cm
-            .await_compaction_quiescence(std::time::Duration::from_secs(30))
-            .await;
-        assert!(quiet, "enqueued compaction did not complete within 30s");
-    }
+    quiesce(&engine).await;
     Ok((dir, engine, coll))
 }
 
@@ -279,7 +128,7 @@ async fn test_ivf2_compaction_route_emits_v3_and_searches() -> Result<()> {
     let ids = search_ids(&engine, &coll, vector_for(17)).await;
     assert_eq!(
         ids.first().map(String::as_str),
-        Some("v0017"),
+        Some("v00017"),
         "top-1 self-match over the compacted v3 segment (got {ids:?})"
     );
     Ok(())
@@ -315,6 +164,6 @@ async fn test_ivf2_off_compaction_route_stays_v1() -> Result<()> {
         );
     }
     let ids = search_ids(&engine, &coll, vector_for(17)).await;
-    assert_eq!(ids.first().map(String::as_str), Some("v0017"));
+    assert_eq!(ids.first().map(String::as_str), Some("v00017"));
     Ok(())
 }

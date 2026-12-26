@@ -19,10 +19,11 @@
 //! Implements level-based compaction strategy to prevent unbounded growth
 //! of SST files. Uses background workers to merge files when thresholds are exceeded.
 
+use super::block_cluster::CollectionModelScope;
 use super::block_format::BlockFormat;
 use super::compactor_impl::{SstCompactor, ZeroCopyCompactionStats};
 use super::retirement_ledger;
-use crate::core::search::mvcc_resolution::MvccResolver;
+use crate::core::search::mvcc_resolution::{DeadWinners, MvccResolver};
 use crate::core::{SstConfig, String}; // OPTIMIZED: VectorRecord imported above
 use crate::proto::proximadb_v1::VectorRecord; // OPTIMIZED: Added VectorRecord import
 use crate::storage::Result;
@@ -197,6 +198,10 @@ pub struct SstCompactionTask {
     /// RaBitQ, silently re-encoding an sq8 or RawF32 collection on its first
     /// compaction.
     pub vector_quant: Option<proximadb_block_format::VectorQuant>,
+    /// The collection's distance metric, resolved by the task producer; the probe
+    /// calibration finds true neighbours with it (TD-RDSTRAT-15). `None` = not
+    /// known, and the output is not calibrated.
+    pub distance_metric: Option<proximadb_distance_kernel::engine::DistanceMetric>,
     /// TD-TIER-1 SC5: the collection's access tier for the compaction OUTPUT
     /// object, resolved by the task producer from the collection config.
     /// `None` = the account default (also what config-free producers set).
@@ -212,6 +217,15 @@ pub struct SstCompactionTask {
 }
 
 impl SstCompactionTask {
+    /// The metric to calibrate the output's probe under: the collection's, when
+    /// the server's probe policy reads calibrations and the cascade ranks it.
+    fn calibration_metric(&self) -> Option<proximadb_distance_kernel::engine::DistanceMetric> {
+        self.distance_metric.filter(|metric| {
+            super::segment_format::probe_calibration_requested()
+                && super::core::SstEngine::is_pax_cascade_metric(*metric)
+        })
+    }
+
     /// The collection's resolved base quant for this task's PAX output.
     fn resolved_vector_quant(&self) -> proximadb_block_format::VectorQuant {
         self.vector_quant
@@ -272,6 +286,7 @@ impl SstCompactionTask {
         self.collection_identity = origin.collection_identity;
         self.rg_layout = origin.rg_layout;
         self.vector_quant = origin.vector_quant;
+        self.distance_metric = origin.distance_metric;
         self.precision_hint = origin.precision_hint;
         self.block_size_kb = origin.block_size_kb;
         self.compression_config = origin.compression_config.clone();
@@ -515,6 +530,72 @@ fn output_level_of(output_file: &Path) -> u32 {
     crate::storage::common::compaction_orchestrator::FilenameCodec::new().parse_level(&filename)
 }
 
+/// ADR-100 D3: the operator-line `reason` of a retirement sweep over a
+/// directory no tenant owns (see [`sweep_owner`]).
+pub(crate) const RETIREMENT_SWEEP_OPERATOR_REASON: &str = "retirement_sweep";
+
+/// Who owns the reconciler sweep of one collection directory (ADR-100 D3).
+enum SweepOwner {
+    Tenant(String),
+    Operator,
+}
+
+/// ADR-100 D3 (ruling 2026-12-16): the owner of the reconciler sweep of the
+/// collection directory at `dir_url`. The retirement sidecar
+/// (`retire-pending.json`) is per collection, so its owner is read from the
+/// directory's own path through the attribution engine
+/// (`storage::object_attribution`), the rule the storage listing bills by: a
+/// directory that names a tenant (`data/{tenant}/…`), or that a catalog row
+/// claims for one, is that tenant's. Anything else — a directory no tenant
+/// owns (`Unattributed`), or one whose owner could not be established
+/// (`Unresolved`) — is the operator's, under [`RETIREMENT_SWEEP_OPERATOR_REASON`]:
+/// never `ownerless_collection`, which means only a collection that has no
+/// owner.
+async fn sweep_owner(dir_url: &str) -> SweepOwner {
+    use crate::storage::object_attribution::{
+        Attribution, BaseRole, CatalogRead, CatalogView, ConfiguredBase, attribute,
+    };
+    // The directory as a listing sees it: its container and its key.
+    let (container, key) = match ConfiguredBase::read_url(dir_url, BaseRole::CollectionStore) {
+        Ok(Some(directory)) => (directory.container, directory.key_prefix),
+        // A path the object store does not open (a bare local path): no tenant to read.
+        Ok(None) | Err(_) => return SweepOwner::Operator,
+    };
+    let (rows, catalog_read) =
+        match crate::storage::persistence::write_ahead_log::get_global_catalog()
+            .read()
+            .await
+            .clone()
+        {
+            Some(_) => {
+                let rows: Vec<_> =
+                    crate::storage::persistence::write_ahead_log::list_collections_from_catalog()
+                        .await
+                        .into_iter()
+                        .map(|meta| meta.collection)
+                        .collect();
+                (rows, CatalogRead::Succeeded)
+            }
+            None => (
+                Vec::new(),
+                CatalogRead::Failed {
+                    error: "no catalog is wired".to_string(),
+                },
+            ),
+        };
+    // The directory's container, at its root: the engine reads a key relative
+    // to the base it lies under, and `data/{tenant}/…` names the tenant only
+    // when the base is the container root.
+    let base = ConfiguredBase::new(container.as_str(), "", BaseRole::CollectionStore);
+    let view = CatalogView::build(&[base], &rows, catalog_read);
+    match attribute(&container, &key, &view) {
+        Attribution::Tenant { tenant, .. } => SweepOwner::Tenant(tenant),
+        Attribution::Operator { .. }
+        | Attribution::Unattributed { .. }
+        | Attribution::Unresolved { .. } => SweepOwner::Operator,
+    }
+}
+
 /// Manages background compaction of SST files
 pub struct Compaction {
     config: SstConfig,
@@ -561,6 +642,14 @@ pub struct Compaction {
     /// without `set_training_in_flight` (e.g. the worker's `temp_manager`)
     /// carry a disconnected empty set — correct, since they never arm the guard.
     training_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// TD-DELVEC-2 Step 1: shared per-engine `DeletionVectorStore` linked from
+    /// `SstEngine` before `start_workers` so compaction reads live DVs and
+    /// evicts retired segments from the engine's in-memory DV store (no stale
+    /// orphaned entries after compaction). Falls back to an ad-hoc store when
+    /// `Compaction` is constructed standalone in tests.
+    #[cfg(feature = "cold-deletion-vectors")]
+    deletion_vector_store:
+        Option<Arc<crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore>>,
 }
 
 impl std::fmt::Debug for Compaction {
@@ -803,6 +892,34 @@ impl Compaction {
             // `set_training_in_flight` links this instance to the owning
             // `SstEngine`'s guard (done in core.rs before `start_workers`).
             training_in_flight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            #[cfg(feature = "cold-deletion-vectors")]
+            deletion_vector_store: None,
+        })
+    }
+
+    /// TD-DELVEC-2 Step 1: share the owning `SstEngine`'s `DeletionVectorStore`
+    /// with this `Compaction` manager so input retirement evicts compacted-away
+    /// segments from the live in-memory DV store (preventing orphaned entries).
+    #[cfg(feature = "cold-deletion-vectors")]
+    pub fn set_deletion_vector_store(
+        &mut self,
+        store: Arc<crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore>,
+    ) {
+        self.deletion_vector_store = Some(store);
+    }
+
+    /// Return the linked per-engine `DeletionVectorStore`, or construct a
+    /// standalone disk-backed store for unlinked test instances.
+    #[cfg(feature = "cold-deletion-vectors")]
+    fn dv_store(
+        &self,
+    ) -> Arc<crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore> {
+        self.deletion_vector_store.clone().unwrap_or_else(|| {
+            Arc::new(
+                crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore::new(
+                    self.filesystem_factory.clone(),
+                ),
+            )
         })
     }
 
@@ -900,6 +1017,27 @@ impl Compaction {
         }
 
         Ok(self)
+    }
+
+    /// ADR-100 D3: the owner of a queued task's provider requests. The owner in
+    /// scope at enqueue wins, never a catalog read. A task queued without one
+    /// (boot, recovery, an unscoped caller) takes its collection's owner from
+    /// the catalog, by id; a collection nobody owns stays ownerless.
+    async fn task_owner(
+        &self,
+        task: &SstCompactionTask,
+        captured: Option<String>,
+    ) -> Option<String> {
+        use crate::observability::io_trace::normalize_owner;
+        match captured {
+            Some(tenant) if normalize_owner(Some(tenant.as_str()), None).is_some() => Some(tenant),
+            _ => {
+                crate::storage::persistence::write_ahead_log::collection_owner_by_id(
+                    &task.collection_object_id.to_string(),
+                )
+                .await
+            }
+        }
     }
 
     /// Start background compaction workers. Takes `self: &Arc<Self>` so each
@@ -1238,6 +1376,7 @@ impl Compaction {
         precision_hint: Option<proximadb_records::EmbeddingScalarType>,
         rg_layout: Option<bool>,
         vector_quant: Option<proximadb_block_format::VectorQuant>,
+        distance_metric: Option<proximadb_distance_kernel::engine::DistanceMetric>,
         access_tier: Option<proximadb_storage_filesystem_types::ObjectAccessTier>,
         collection_tags: &[String],
     ) -> Result<bool> {
@@ -1254,6 +1393,7 @@ impl Compaction {
         };
         task.rg_layout = rg_layout;
         task.vector_quant = vector_quant;
+        task.distance_metric = distance_metric;
         // TD-TIER-1 SC5: a `tier_by_level:` tag re-resolves the output tier by
         // the task's OUTPUT level; without it the collection's flat tier is
         // exactly today's behavior.
@@ -1288,6 +1428,7 @@ impl Compaction {
         precision_hint: Option<proximadb_records::EmbeddingScalarType>,
         rg_layout: Option<bool>,
         vector_quant: Option<proximadb_block_format::VectorQuant>,
+        distance_metric: Option<proximadb_distance_kernel::engine::DistanceMetric>,
         access_tier: Option<proximadb_storage_filesystem_types::ObjectAccessTier>,
         timeout: std::time::Duration,
         collection_tags: &[String],
@@ -1480,6 +1621,7 @@ impl Compaction {
                 precision_hint,
                 rg_layout,
                 vector_quant,
+                distance_metric,
                 // TD-TIER-1 SC5: full passes publish L1 outputs by design
                 // (re-pairing; see the filename comment above), so a
                 // `tier_by_level:` policy always resolves its first entry
@@ -1881,6 +2023,7 @@ impl Compaction {
                 precision_hint,
                 rg_layout: None,
                 vector_quant: None,
+                distance_metric: None,
                 access_tier: None,
                 min_live_segments: None,
             }));
@@ -2035,6 +2178,10 @@ impl Compaction {
                     "Compaction resource reservation admitted"
                 );
                 let _running_metric = CompactionRunningMetricGuard::begin();
+
+                // ADR-100 D3: the owner in scope at enqueue wins; a task queued
+                // without one takes its collection's owner from the catalog.
+                let tenant_id = compaction.task_owner(&task, tenant_id).await;
 
                 // Reuse the persistent Compaction instance (shared Arc). The
                 // former code built a fresh `Compaction` per task via
@@ -2449,10 +2596,7 @@ impl Compaction {
         };
         let warm_caches = crate::storage::engines::sst::core::get_warm_tier_caches();
         #[cfg(feature = "cold-deletion-vectors")]
-        let dv_store =
-            crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore::new(
-                self.filesystem_factory.clone(),
-            );
+        let dv_store = self.dv_store();
         let mut failed = Vec::new();
         for input_file in inputs {
             let input_path = input_file.to_string_lossy();
@@ -2581,15 +2725,39 @@ impl Compaction {
         present
     }
 
+    /// What a PAX output takes over from its inputs and its collection: the shred
+    /// spec and schema fingerprint (TD-FPRUNE-1 A1), and the shared cell model to
+    /// classify with (TD-PAXDIR-1 D3).
+    async fn pax_output_inheritance(
+        &self,
+        task: &CompactionTask,
+        collection_id: &str,
+    ) -> (
+        Vec<proximadb_block_format::ShredColumn>,
+        u64,
+        Option<Arc<proximadb_storage_common::centroid_directory::SharedCellSpace>>,
+    ) {
+        let (shred_spec, schema_fingerprint) =
+            Self::extract_shred_spec_and_fingerprint_from_inputs(
+                &self.filesystem_port(),
+                &task.input_files,
+                collection_id,
+            )
+            .await;
+        let collection_model = self.shared_collection_model(task).await;
+        (shred_spec, schema_fingerprint, collection_model)
+    }
+
     /// TD-PAXDIR-1 D3: the collection's shared cell space for an output in
     /// `output`'s directory — the space covering the most rows in the newest
     /// valid centroid directory — when `PROXIMADB_PAX_WRITE_SHARED_MODEL` is
     /// on. It needs a published directory, so it also requires the directory
     /// write gate (no LIST or GET otherwise). `None` trains as before; the
-    /// writer still retrains on drift, growth or a dimension mismatch.
+    /// writer still retrains on drift, growth, a dimension mismatch, or a model
+    /// narrower than the width floor that this output replaces.
     async fn shared_collection_model(
         &self,
-        output: &Path,
+        task: &CompactionTask,
     ) -> Option<Arc<proximadb_storage_common::centroid_directory::SharedCellSpace>> {
         use super::centroid_directory_publisher::{
             centroid_directory_write_enabled, load_newest_directory,
@@ -2597,11 +2765,16 @@ impl Compaction {
         if !super::block_cluster::shared_model_enabled() || !centroid_directory_write_enabled() {
             return None;
         }
-        let dir_url = output.parent()?.to_string_lossy().into_owned();
+        let dir_url = task.output_file.parent()?.to_string_lossy().into_owned();
         let fs = self.filesystem_factory.get_filesystem(&dir_url).ok()?;
+        let retiring: Vec<&str> = task
+            .input_files
+            .iter()
+            .filter_map(|input| input.file_name()?.to_str())
+            .collect();
         load_newest_directory(fs.as_ref(), &dir_url)
             .await?
-            .collection_model()
+            .collection_model_for_compaction(&retiring)
             .map(Arc::new)
     }
 
@@ -2657,15 +2830,34 @@ impl Compaction {
             return;
         }
         for dir in retirement_ledger::known_collection_dirs() {
-            // A sweep spans unrelated collections, including pre-restart
-            // obligations with no owner in the durable sidecar. Never bill
-            // these to the task that happened to trigger the sweep.
-            let _ = crate::observability::io_trace::with_collection_scope(
-                None,
-                "bg:retirement_sweep",
-                self.drain_pending_for_dir(Path::new(&dir)),
-            )
-            .await;
+            self.sweep_collection_dir(dir).await;
+        }
+    }
+
+    /// One collection directory of the reconciler sweep. A sweep spans
+    /// unrelated collections, including pre-restart obligations with no owner
+    /// in the durable sidecar, so it is never billed to the task that happened
+    /// to trigger the sweep: it takes the directory's own owner, read from its
+    /// path (see [`sweep_owner`]).
+    async fn sweep_collection_dir(&self, dir: String) {
+        let drain = self.drain_pending_for_dir(Path::new(&dir));
+        match sweep_owner(&dir).await {
+            SweepOwner::Tenant(tenant) => {
+                let _ = crate::observability::io_trace::with_collection_scope(
+                    Some(tenant.as_str()),
+                    "bg:retirement_sweep",
+                    drain,
+                )
+                .await;
+            }
+            SweepOwner::Operator => {
+                let _ = crate::observability::io_trace::instrument_operator(
+                    RETIREMENT_SWEEP_OPERATOR_REASON,
+                    "bg:retirement_sweep",
+                    drain,
+                )
+                .await;
+            }
         }
     }
 
@@ -2792,6 +2984,19 @@ impl Compaction {
     ///
     /// A declined task is `Ok(Err(reason))` (typed, not an error); an input the
     /// tier probe cannot read aborts with `Err` and keeps the inputs.
+    #[cfg(test)]
+    pub(crate) async fn test_perform_local_spill_compaction(
+        &self,
+        task: &SstCompactionTask,
+    ) -> Result<std::result::Result<EnhancedSstCompactionStats, CompactionDeclineReason>> {
+        let plan = CompactionResourcePlan {
+            mode: CompactionExecutionMode::LocalSpill,
+            memory_bytes: 16 * 1024 * 1024,
+            scratch_bytes: 16 * 1024 * 1024,
+        };
+        self.perform_local_spill_compaction(task, plan).await
+    }
+
     async fn perform_local_spill_compaction(
         &self,
         task: &SstCompactionTask,
@@ -2821,6 +3026,8 @@ impl Compaction {
         let f32_tier = match task.resolved_vector_quant() {
             VectorQuant::RaBitQ => input_tiers.f32_tier,
             VectorQuant::RawF32 if input_tiers.f32_tier => true,
+            // Delete markers only: there is no vector to keep exact.
+            VectorQuant::RawF32 if !input_tiers.carries_vectors => false,
             VectorQuant::RawF32 => return Ok(Err(CompactionDeclineReason::SpillInputsNotExact)),
             _ => return Ok(Err(CompactionDeclineReason::SpillBaseQuantUnsupported)),
         };
@@ -2841,7 +3048,7 @@ impl Compaction {
         };
 
         enum SpillOrdering {
-            Ivf(ExternalClusterOutput),
+            Ivf(Box<ExternalClusterOutput>),
             Mvcc(ExternalMvccOutput),
         }
 
@@ -2912,15 +3119,16 @@ impl Compaction {
         let scratch_root = task_scratch.path().to_path_buf();
 
         #[cfg(feature = "cold-deletion-vectors")]
-        let dv_store =
-            crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore::new(
-                self.filesystem_factory.clone(),
-            );
+        let dv_store = self.dv_store();
         #[cfg(feature = "cold-deletion-vectors")]
         let deleted_positions = {
             let mut all = Vec::with_capacity(input_paths.len());
             for path in &input_paths {
-                let _ = dv_store.load(path).await;
+                dv_store.reload(path).await.map_err(|error| {
+                    crate::core::StorageError::SstEngine(format!(
+                        "local-spill compaction DV reload failed for {path}; refusing to compact without authoritative DV: {error}"
+                    ))
+                })?;
                 let positions = if let Some(vector) = dv_store.get(path).await {
                     vector.deleted_positions().into_iter().collect()
                 } else {
@@ -2940,6 +3148,7 @@ impl Compaction {
             run_buffer_bytes,
             merge_fan_in,
             Self::current_time_ns(),
+            self.dead_winners(task).await,
             &[],
             &[],
             None,
@@ -2997,7 +3206,8 @@ impl Compaction {
 
         let use_ivf = crate::storage::engines::sst::block_cluster::block_cluster_enabled()
             && crate::storage::engines::sst::block_cluster::ivf_probe_enabled()
-            && mvcc_stats.output_records >= 64;
+            // Kept markers have no vector to train on.
+            && mvcc_stats.records_with_vector >= 64;
         let ordering = if use_ivf {
             task_scratch
                 .update_phase("ivf-ordering", None)
@@ -3007,11 +3217,9 @@ impl Compaction {
                     ))
                 })?;
             // TD-PAXDIR-1 D3: classify with the collection's shared model.
-            let collection_model = self.shared_collection_model(&task.output_file).await;
+            let collection_model = self.shared_collection_model(task).await;
             let model_scope =
-                crate::storage::engines::sst::block_cluster::CollectionModelScope::enter(
-                    collection_model,
-                );
+                CollectionModelScope::enter(collection_model, task.calibration_metric());
             let clustered = cluster_external_mvcc(
                 winners,
                 &scratch_root,
@@ -3021,11 +3229,11 @@ impl Compaction {
                 task.output_file.to_str(),
             );
             drop(model_scope);
-            SpillOrdering::Ivf(clustered.map_err(|error| {
+            SpillOrdering::Ivf(Box::new(clustered.map_err(|error| {
                 crate::core::StorageError::SstEngine(format!(
                     "local-spill IVF ordering failed: {error}"
                 ))
-            })?)
+            })?))
         } else {
             SpillOrdering::Mvcc(winners)
         };
@@ -3126,11 +3334,28 @@ impl Compaction {
             };
             // TD-PAXRG-1 / TD-READFID-2: the exact tier was resolved by the
             // spill entry from the inputs (intersection rule, port reads).
+            // Resolve schema_fingerprint via catalog lookup or bounded 64-byte
+            // ranged header reads (NEVER full-object read_object_bytes in spill).
+            let port = self.filesystem_port();
+            let schema_fingerprint =
+                crate::storage::engines::sst::segment_format::resolve_compaction_schema_fingerprint_bounded(
+                    &port,
+                    &task.input_files,
+                    &collection_id,
+                )
+                .await;
+            let shred_spec =
+                if crate::storage::engines::sst::segment_format::filter_region_write_enabled() {
+                    Self::extract_shred_spec_from_inputs(&port, &task.input_files).await
+                } else {
+                    Vec::new()
+                };
             let mut writer =
                 crate::storage::engines::sst::segment_format::pax_spill_compaction_writer(
                     Path::new(staged.local_path()),
                     &scratch_root,
                     &collection_id,
+                    schema_fingerprint,
                     1,
                     proximadb_block_format::VectorQuant::Sq8,
                     f32_tier,
@@ -3145,6 +3370,8 @@ impl Compaction {
                             "local-spill output row count exceeds usize".to_string(),
                         )
                     })?,
+                    mvcc_stats.records_with_vector > 0,
+                    shred_spec,
                     model,
                 )
                 .map_err(|error| {
@@ -3459,7 +3686,7 @@ impl Compaction {
     /// footer region (position → oid). The canonical merge loses each record's
     /// source segment/position, so this is computed up front from the inputs.
     /// Feature-gated.
-    #[cfg(feature = "cold-deletion-vectors")]
+    #[cfg(all(test, feature = "cold-deletion-vectors"))]
     pub(crate) async fn build_deleted_oids(
         filesystem: &crate::storage::persistence::filesystem::FilesystemFactory,
         dv_store: &crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore,
@@ -3523,6 +3750,9 @@ impl Compaction {
             task.level
         );
 
+        #[cfg(feature = "cold-deletion-vectors")]
+        let dv_store = self.dv_store();
+
         for input_file in &task.input_files {
             let input_path = input_file.to_string_lossy();
 
@@ -3551,6 +3781,39 @@ impl Compaction {
                     if records.is_empty() {
                         warn!("No records extracted from SST file: {}", input_path);
                     }
+
+                    // TD-DELVEC-1 WI-6 + TD-DELVEC-2 Step 1: filter DV-deleted
+                    // rows PER-SEGMENT BY ROW POSITION (never globally by OID).
+                    // Under supersede-on-upsert, an older segment S1 has v1's
+                    // position marked deleted while newer segment S2 holds live
+                    // v2 with the same OID; global OID filtering would destroy
+                    // live v2. Positional filtering drops only S1's superseded
+                    // row while keeping S2's live v2 intact.
+                    #[cfg(feature = "cold-deletion-vectors")]
+                    let records = {
+                        dv_store.reload(&input_path).await.map_err(|error| {
+                            crate::core::StorageError::SstEngine(format!(
+                                "canonical compaction DV reload failed for {input_path}; refusing to compact without authoritative DV: {error}"
+                            ))
+                        })?;
+                        if let Some(vdv) = dv_store.get(&input_path).await {
+                            let positions: std::collections::HashSet<u32> =
+                                vdv.deleted_positions().into_iter().collect();
+                            if !positions.is_empty() {
+                                let mut kept = Vec::with_capacity(records.len());
+                                for (pos, record) in records.into_iter().enumerate() {
+                                    if !positions.contains(&(pos as u32)) {
+                                        kept.push(record);
+                                    }
+                                }
+                                kept
+                            } else {
+                                records
+                            }
+                        } else {
+                            records
+                        }
+                    };
 
                     all_records.extend(records);
                 }
@@ -3581,26 +3844,10 @@ impl Compaction {
             memtrace.sample_record(record);
         }
 
-        // TD-DELVEC-1 WI-6: materialize deletion-vector OIDs before source
-        // identity is lost by MVCC resolution. Remove every version of a
-        // deleted OID from the owned canonical corpus so neither the writer nor
-        // optional AXIS merged-vector tracking can observe a deleted row. Keep
-        // this store alive through input retirement below so the corresponding
-        // `.dv` objects are removed only after the replacement is published.
-        #[cfg(feature = "cold-deletion-vectors")]
-        let dv_store =
-            crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore::new(
-                self.filesystem_factory.clone(),
-            );
-        #[cfg(feature = "cold-deletion-vectors")]
-        let deleted_oids =
-            Self::build_deleted_oids(&self.filesystem_factory, &dv_store, &task.input_files).await;
-        #[cfg(feature = "cold-deletion-vectors")]
-        all_records.retain(|record| !deleted_oids.contains(&record.oid));
-
         let mut prepared = Self::prepare_canonical_records(
             all_records,
             Self::current_time_ns(),
+            self.dead_winners(task).await,
             merged_vector_tracking,
         );
         memtrace.stage("mvcc_resolved_in_place", prepared.records.len());
@@ -3611,15 +3858,14 @@ impl Compaction {
 
         let expired_records_count = prepared.expired_records_count;
         let tombstones_removed_count = prepared.tombstones_removed_count;
+        // Do NOT emit DV-dropped OIDs into `deleted_vector_ids`: under
+        // TD-DELVEC-2 supersede-on-upsert, a DV bit on an input segment means
+        // either "deleted" OR "superseded by a live newer version" that may
+        // reside in a segment outside `task.input_files` or in the WAL
+        // memtable. Emitting DV-dropped OIDs from a partial-subset compaction
+        // would falsely remove live updated vectors from AXIS indexes (matching
+        // `perform_local_spill_compaction`, which also omits them).
         let deleted_vector_ids = std::mem::take(&mut prepared.deleted_vector_ids);
-        #[cfg(feature = "cold-deletion-vectors")]
-        let deleted_vector_ids = {
-            let mut deleted_vector_ids = deleted_vector_ids;
-            deleted_vector_ids.extend(deleted_oids);
-            deleted_vector_ids.sort_unstable();
-            deleted_vector_ids.dedup();
-            deleted_vector_ids
-        };
         let merged_vectors = std::mem::take(&mut prepared.merged_vectors);
         let mut records = prepared.records;
 
@@ -3817,24 +4063,18 @@ impl Compaction {
                     // / schema in hand at compaction). The merged records keep their
                     // `props` (ADR-055), so re-shred with the same spec reproduces
                     // the columns. Empty (legacy/non-shredded inputs) ⇒ byte-identical.
-                    let shred_spec = Self::extract_shred_spec_from_inputs(
-                        &self.filesystem_port(),
-                        &task.input_files,
-                    )
-                    .await;
-                    // TD-PAXDIR-1 D3: classify with the collection's shared
-                    // model (scoped to the synchronous write below).
-                    let collection_model = self.shared_collection_model(&task.output_file).await;
+                    let (shred_spec, schema_fingerprint, collection_model) =
+                        self.pax_output_inheritance(task, &collection_id).await;
+                    // Scoped to the synchronous write below.
                     let model_scope =
-                        crate::storage::engines::sst::block_cluster::CollectionModelScope::enter(
-                            collection_model,
-                        );
+                        CollectionModelScope::enter(collection_model, task.calibration_metric());
                     if cache_on_write.includes_invariants() {
                         let write = crate::storage::engines::sst::segment_format::
-                            write_pax_segment_compacted_with_cache_seed_shredded(
+                            write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
                                 &staging_file_path,
                                 &records,
                                 &collection_id,
+                                schema_fingerprint,
                                 embedding_count,
                                 base_quant,
                                 rerank_quant,
@@ -3851,10 +4091,11 @@ impl Compaction {
                             })?;
                         pax_cache_seed = write.cache_seed;
                     } else {
-                        crate::storage::engines::sst::segment_format::write_pax_segment_compacted_shredded(
+                        crate::storage::engines::sst::segment_format::write_pax_segment_compacted_shredded_with_fingerprint(
                             &staging_file_path,
                             &records,
                             &collection_id,
+                            schema_fingerprint,
                             embedding_count,
                             base_quant,
                             rerank_quant,
@@ -4005,24 +4246,18 @@ impl Compaction {
                     // TD-FPRUNE-1 A1: preserve shredded filterable-tag columns across
                     // compaction (see the atomic arm above) — rebuild the spec from an
                     // input segment's self-describing footer.
-                    let shred_spec = Self::extract_shred_spec_from_inputs(
-                        &self.filesystem_port(),
-                        &task.input_files,
-                    )
-                    .await;
-                    // TD-PAXDIR-1 D3: classify with the collection's shared
-                    // model (scoped to the synchronous write below).
-                    let collection_model = self.shared_collection_model(&task.output_file).await;
+                    let (shred_spec, schema_fingerprint, collection_model) =
+                        self.pax_output_inheritance(task, &collection_id).await;
+                    // Scoped to the synchronous write below.
                     let model_scope =
-                        crate::storage::engines::sst::block_cluster::CollectionModelScope::enter(
-                            collection_model,
-                        );
+                        CollectionModelScope::enter(collection_model, task.calibration_metric());
                     if cache_on_write.includes_invariants() {
                         let write = crate::storage::engines::sst::segment_format::
-                            write_pax_segment_compacted_with_cache_seed_shredded(
+                            write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
                                 &task.output_file,
                                 &records,
                                 &collection_id,
+                                schema_fingerprint,
                                 embedding_count,
                                 base_quant,
                                 rerank_quant,
@@ -4039,10 +4274,11 @@ impl Compaction {
                             })?;
                         pax_cache_seed = write.cache_seed;
                     } else {
-                        crate::storage::engines::sst::segment_format::write_pax_segment_compacted_shredded(
+                        crate::storage::engines::sst::segment_format::write_pax_segment_compacted_shredded_with_fingerprint(
                             &task.output_file,
                             &records,
                             &collection_id,
+                            schema_fingerprint,
                             embedding_count,
                             base_quant,
                             rerank_quant,
@@ -4359,26 +4595,52 @@ impl Compaction {
         factory: &Arc<dyn proximadb_storage_ports::FilesystemPort>,
         input_files: &[PathBuf],
     ) -> Vec<proximadb_block_format::ShredColumn> {
-        use proximadb_storage_common::segment_layout::SegmentFooterIndex;
+        use crate::storage::engines::sst::segment_format::read_coalesced_segment_footer;
+
         for input in input_files {
-            let url = input.to_string_lossy();
-            let Ok(bytes) =
-                crate::storage::engines::sst::staged_write::read_object_bytes(factory, &url).await
-            else {
-                continue;
-            };
-            if let Ok(Some(footer)) = SegmentFooterIndex::locate_in_segment(&bytes)
+            if let Ok(Some(footer)) =
+                read_coalesced_segment_footer(factory, &input.to_string_lossy()).await
                 && !footer.shred_field_map.is_empty()
             {
-                // TD-FPRUNE-1 P5 slice 3: the v2 field-map carries the
-                // declared types, so compaction preserves residual outputs
-                // (typed re-shred) instead of regressing to the complete
-                // tail on rewrite. A v1 map (untyped, all-legacy) parses as
-                // untyped columns — the conservative complete-tail rewrite.
+                // Preserve declared types for residual tails. Older maps
+                // provide untyped columns and keep the complete tail.
                 return footer.shred_field_map;
             }
         }
         Vec::new()
+    }
+
+    async fn extract_shred_spec_and_fingerprint_from_inputs(
+        factory: &Arc<dyn proximadb_storage_ports::FilesystemPort>,
+        input_files: &[PathBuf],
+        collection_id: &str,
+    ) -> (Vec<proximadb_block_format::ShredColumn>, u64) {
+        use crate::storage::engines::sst::segment_format::{
+            merge_input_schema_fingerprints, read_pax_schema_fingerprint_bounded,
+        };
+        let shred_spec = Self::extract_shred_spec_from_inputs(factory, input_files).await;
+        let mut fingerprints = Vec::with_capacity(input_files.len());
+        for input in input_files {
+            let url = input.to_string_lossy();
+            if let Ok(fp) = read_pax_schema_fingerprint_bounded(factory, &url).await {
+                fingerprints.push(fp);
+            }
+        }
+        // Inspect ALL inputs for agreement: if evolved inputs carry differing
+        // non-zero fingerprints, resolve the authoritative fingerprint from the
+        // catalog or fall back to 0 (never stamp an older stale fingerprint).
+        let schema_fingerprint = match merge_input_schema_fingerprints(fingerprints) {
+            Some(fp) => fp,
+            None => {
+                crate::storage::persistence::write_ahead_log::resolve_collection_meta_by_id_from_catalog(
+                    collection_id,
+                )
+                .await
+                .map(|meta| meta.schema_fingerprint)
+                .unwrap_or(0)
+            }
+        };
+        (shred_spec, schema_fingerprint)
     }
 
     /// 🚀 NEW: Read all records from SSTable using unified reader with compaction optimizations
@@ -4473,25 +4735,56 @@ impl Compaction {
         }
     }
 
+    /// What `task` does with an id whose newest copy is dead (TD-MVCCRES-3). Only a compaction of every
+    /// published segment may drop it. If the segments cannot be listed, it is kept.
+    async fn dead_winners(&self, task: &SstCompactionTask) -> DeadWinners {
+        use crate::storage::common::compaction_orchestrator::TieredFileRegistry;
+
+        let directory = task.output_file.parent().unwrap_or(Path::new(""));
+        let listed = TieredFileRegistry::new()
+            .published_segments(&self.filesystem_factory, &directory.to_string_lossy())
+            .await;
+        let read = |name: &String| {
+            task.input_files.iter().any(|input| {
+                input
+                    .file_name()
+                    .is_some_and(|input| input == name.as_str())
+            })
+        };
+        match listed {
+            // An object store lists a prefix that it does not know as empty.
+            Ok(names) if names.len() == task.input_files.len() && names.iter().all(read) => {
+                DeadWinners::Drop
+            }
+            Ok(_) => DeadWinners::Keep,
+            Err(error) => {
+                warn!("SST compaction keeps its delete markers: listing {directory:?}: {error}");
+                DeadWinners::Keep
+            }
+        }
+    }
+
     fn prepare_canonical_records(
         records: Vec<ProximaRecord>,
         current_time_ns: i64,
+        dead: DeadWinners,
         merged_vector_tracking: MergedVectorTracking,
     ) -> PreparedCompactionRecords {
+        use proximadb_records::is_record_dead;
         const TOMBSTONE_RETENTION_NS: i64 = 60 * 60 * 1_000_000_000;
 
         let mut expired_records_count = 0u64;
         let mut tombstones_removed_count = 0u64;
         let mut deleted_vector_ids = Vec::new();
         for record in &records {
-            let is_expired = record
-                .valid_to_ns
-                .is_some_and(|valid_to_ns| valid_to_ns < current_time_ns);
-            if !is_expired {
+            if !is_record_dead(record.valid_to_ns, current_time_ns) {
                 continue;
             }
 
             deleted_vector_ids.push(record.oid.clone());
+            if dead == DeadWinners::Keep {
+                continue;
+            }
             if record.embeddings.is_empty() {
                 let age_ns = current_time_ns.saturating_sub(record.created_at_ns);
                 if age_ns >= TOMBSTONE_RETENTION_NS {
@@ -4505,7 +4798,15 @@ impl Compaction {
         deleted_vector_ids.dedup();
 
         let resolver = MvccResolver::with_timestamp_ns(current_time_ns);
-        let records = resolver.resolve_sorted_batch(records);
+        let records = resolver.resolve_sorted_batch(records, dead);
+        // An id whose newest copy is live was written again after it expired.
+        deleted_vector_ids.retain(|oid| {
+            records
+                .binary_search_by(|record| record.oid.as_str().cmp(oid))
+                .map_or(true, |index| {
+                    is_record_dead(records[index].valid_to_ns, current_time_ns)
+                })
+        });
         let merged_vectors = match merged_vector_tracking {
             MergedVectorTracking::Disabled => Vec::new(),
             MergedVectorTracking::Enabled => records
@@ -4606,7 +4907,6 @@ async fn purge_retired_segment_cache_entries(
     // segment — BEFORE the warm_caches guard, so it fires even when the warm-tier
     // pair is None (independent cache). Miss-safe (no-op if the resolver was never
     // loaded for this path).
-    #[cfg(feature = "cold-deletion-vectors")]
     if let Some(cache) = crate::storage::engines::sst::core::get_global_oid_resolver_cache() {
         cache.invalidate(path);
     }
@@ -4666,6 +4966,7 @@ mod compaction_format_tests {
             vector_quant,
             access_tier: None,
             min_live_segments: None,
+            distance_metric: None,
         }
     }
 

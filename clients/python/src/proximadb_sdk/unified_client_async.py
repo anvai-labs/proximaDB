@@ -51,6 +51,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 logger = logging.getLogger(__name__)
 
 from .protocols.rest_async import ProximaDBAsyncClient as RestAsyncClient
+from .protocols.rest_sync import ProximaDBClient as _RestSyncClient
 
 
 def _grpc_available() -> bool:
@@ -643,7 +644,13 @@ class ProximaDBAsyncUnified:
         for rank, item in enumerate(data.get("results", []) or [], start=1):
             if not isinstance(item, dict):
                 continue
-            props = item.get("props") if isinstance(item.get("props"), dict) else None
+            # The route sends typed cells; metadata holds plain values, as in
+            # the sync client.
+            props = (
+                _RestSyncClient._unwrap_props_cells(item["props"])
+                if isinstance(item.get("props"), dict)
+                else None
+            )
             results.append(
                 SearchResult(
                     id=str(item.get("id", "")),

@@ -1,0 +1,51 @@
+{
+  "scale": 10,
+  "sql": {
+    "pg103.001": "85ad09031d1f4d3768f241b784304a9c13585d1a470a78cee97be9da71d08e58",
+    "pg103.085": "e87244fb3133bde974a03d6e12a8072e01e56d4e7954312e932bd533130bd08e"
+  },
+  "assignments": "e41b74fad5111f3ea3807fb8b5cbe27d6ffeef881fa619287f3f2fc023d8af89",
+  "tables": "f6f3bf834469e0e1dc1bc0c5586ce786d9355a71d5f47e0c2e6124806578a474",
+  "reference": "DuckDB 1.4.4",
+  "binary": "dc3d063102035a6211c9b6924e407934af127fccec77ed91462fe091701754cd",
+  "records": [
+    {
+      "key": "pg103.001",
+      "rows": 100,
+      "reference_sha256": "fc26a4d9811a42ecf572aafe5c5f4b19aaac74cc8a4f04464a7d7d410c22a7b7",
+      "native_sha256": "404fef17ec27dafbee515123029e337c54f67b04389b6c831af380833c979070",
+      "references": {
+        "postgres": {
+          "source": "PostgreSQL 19",
+          "initial": "timeout",
+          "result": "reference_timeout"
+        },
+        "independent": {
+          "source": "Python integer arithmetic over pinned Iceberg",
+          "digest": "404fef17ec27dafbee515123029e337c54f67b04389b6c831af380833c979070",
+          "result": "match"
+        }
+      },
+      "alternate": "match"
+    },
+    {
+      "key": "pg103.085",
+      "rows": 100,
+      "reference_sha256": "30072eca0b78495c57b2b516204b8654d972ef7d11d9f7a7126b32cec55fe5c6",
+      "native_sha256": "cc64c3c93e471b97515cdf6e9f27afdaccae687998df79e3dd93a853577dea69",
+      "references": {
+        "postgres": {
+          "source": "PostgreSQL 19",
+          "initial": "timeout",
+          "result": "reference_timeout"
+        },
+        "independent": {
+          "source": "Python integer arithmetic over pinned Iceberg",
+          "digest": "cc64c3c93e471b97515cdf6e9f27afdaccae687998df79e3dd93a853577dea69",
+          "result": "match"
+        }
+      },
+      "alternate": "match"
+    }
+  ]
+}

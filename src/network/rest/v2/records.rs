@@ -495,12 +495,27 @@ fn typed_json_value(type_name: &str, value: &serde_json::Value) -> Result<Proxim
             }),
         "float16" => value
             .as_f64()
-            .map(|v| ProximaValue::Float16(v as f32))
-            .ok_or_else(|| ApiError::InvalidArgument("float16 requires a number".to_string())),
+            .ok_or_else(|| ApiError::InvalidArgument("float16 requires a number".to_string()))
+            .and_then(|v| {
+                let narrowed = half::f16::from_f64(v);
+                let as_f32 = narrowed.to_f32();
+                if !v.is_finite() || narrowed.is_infinite() || (v != 0.0 && as_f32 == 0.0) {
+                    return Err(ApiError::InvalidArgument(
+                        "float16 out of range".to_string(),
+                    ));
+                }
+                Ok(ProximaValue::Float16(as_f32))
+            }),
         "float32" => value
             .as_f64()
-            .map(|v| ProximaValue::Float32(v as f32))
-            .ok_or_else(|| ApiError::InvalidArgument("float32 requires a number".to_string())),
+            .ok_or_else(|| ApiError::InvalidArgument("float32 requires a number".to_string()))
+            .and_then(|v| {
+                proximadb_relational_types::cast_value(
+                    &ProximaValue::Float64(v),
+                    &proximadb_data_model::ProximaType::Float32,
+                )
+                .map_err(|_| ApiError::InvalidArgument("float32 out of range".to_string()))
+            }),
         "float64" | "float" | "number" => value
             .as_f64()
             .map(ProximaValue::Float64)
@@ -1391,7 +1406,12 @@ async fn insert_records_inner(
 ///     "include_text": true
 /// }
 /// ```
+///
+/// A key this type does not declare is refused with 400. It used to be
+/// ignored, so a client that sent `filter` in place of `filters` got
+/// unfiltered rows and no error.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TypedSearchRequest {
     /// Query vector
     #[schema(value_type = Vec<f32>, min_items = 1)]
@@ -1399,6 +1419,18 @@ pub struct TypedSearchRequest {
     /// Number of results to return
     #[schema(minimum = 1)]
     pub top_k: usize,
+    /// Shortlist multiplier for this query (ADR-104 D4): each segment keeps
+    /// `top_k × shortlist_multiplier` rows for the rerank. Omitted or 0 ⇒ the
+    /// collection's `index_policy.shortlist_multiplier`, and when that names none
+    /// the engine's formula. Never fewer than `top_k` rows and never more than a
+    /// segment (or the filter's matching rows) holds.
+    #[schema(minimum = 0)]
+    pub shortlist_multiplier: Option<u32>,
+    /// Coarse cells for this query's probe to read from each segment (ADR-104 D4).
+    /// Omitted or 0 ⇒ cost-derived. Naming a count selects the approximate cascade for
+    /// this query: it is the typed `SearchMode::Approximate { nprobe }`.
+    #[schema(minimum = 0)]
+    pub nprobe: Option<u32>,
     /// Typed filters with operator support
     pub filters: Option<Vec<TypedFilter>>,
     /// Whether to include TEXT fields in results (default: false)
@@ -1579,7 +1611,26 @@ pub async fn search_with_typed_filters(
     Path(collection): Path<String>,
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
-    Json(request): Json<TypedSearchRequest>,
+    payload: Result<Json<TypedSearchRequest>, JsonRejection>,
+) -> Response {
+    // The request type denies unknown fields, so a rejected body must be the
+    // documented 400 ApiError envelope naming the field, not axum's plain-text
+    // 422 (the reason `json_body` exists, TD-RESTGET-1).
+    let request = match super::json_body(payload) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match search_with_typed_filters_inner(collection, state, tenant, request).await {
+        Ok(response) => response.into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn search_with_typed_filters_inner(
+    collection: String,
+    state: AppState,
+    tenant: TenantContext,
+    request: TypedSearchRequest,
 ) -> ApiResult<Json<TypedSearchResponse>> {
     let start_time = std::time::Instant::now();
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -1643,6 +1694,11 @@ pub async fn search_with_typed_filters(
         collection_id: collection.clone(),
         query_vector: request.vector.clone(),
         top_k: request.top_k as u32,
+        // ADR-104 D4: the wire's `0` means "unset" and is read as such where these are
+        // used — `request_nprobe_search_mode` for the count, `ShortlistOverride::new`
+        // for the multiplier — so an explicit `0` passes through like an omitted field.
+        shortlist_multiplier: request.shortlist_multiplier,
+        nprobe: request.nprobe,
         filters,
     };
 
@@ -1661,6 +1717,7 @@ pub async fn search_with_typed_filters(
         egress_bytes,
         object_store_gets,
         object_store_bytes_read,
+        shortlist,
     ) = crate::observability::io_trace::instrument_with_stable_tenant(
         Some(tenant.tenant_id.clone()),
         tenant.tenant_stable_id,
@@ -1703,10 +1760,19 @@ pub async fn search_with_typed_filters(
             // future completes). Flowed into the response SearchPlanTrace as
             // object_store_gets / object_store_bytes_read (the physical KRU
             // billing input, TD-IOTRACE-3). 0 when no I/O occurred.
-            let (egress_bytes, object_store_gets, object_store_bytes_read) =
+            // ADR-104 D4: the shortlist the engine reported for its last physical
+            // vector access — its pool, where that came from, and the probe's width —
+            // so EXPLAIN says what the query actually ran with.
+            let (egress_bytes, object_store_gets, object_store_bytes_read, shortlist) =
                 crate::observability::io_trace::snapshot()
-                    .map(|s| (s.egress_bytes, s.range_gets, s.bytes_read))
-                    .unwrap_or((0, 0, 0));
+                    .map(|s| {
+                        let shortlist = s
+                            .vector_accesses
+                            .last()
+                            .and_then(|access| access.shortlist.clone());
+                        (s.egress_bytes, s.range_gets, s.bytes_read, shortlist)
+                    })
+                    .unwrap_or((0, 0, 0, None));
             (
                 outcome,
                 downgraded,
@@ -1716,6 +1782,7 @@ pub async fn search_with_typed_filters(
                 egress_bytes,
                 object_store_gets,
                 object_store_bytes_read,
+                shortlist,
             )
         }),
     )
@@ -1905,15 +1972,27 @@ pub async fn search_with_typed_filters(
                 // TD-064 / LLD §5: surface the recall-probe gate state to
                 // EXPLAIN so the route_explain hint chain can emit
                 // RECALL_PROBE_CLOSED when the model wanted the quantized
-                // route but the gate isn't open for this (tenant, collection)
-                // scope. Only paid on debug=true requests — non-debug
-                // searches skip the lock acquisition entirely.
+                // route but the gate isn't open for this collection's scope.
+                // Only paid on debug=true requests — non-debug searches skip
+                // the lock acquisition entirely.
                 let recall_probe_open = match &state.recall_probe_gate {
                     Some(gate) => {
-                        let scope = crate::catalog::ProbeScope::new(
-                            tenant.tenant_id.clone(),
-                            collection.clone(),
-                        );
+                        // The gate is the AXIS probe's, keyed by the collection's
+                        // canonical id — resolved in the request tenant, since a
+                        // name is unique only within a tenant (TD-COLLNAME-1).
+                        let scope = match state
+                            .record_ops
+                            .resolve_collection_identity_for_tenant(
+                                &collection,
+                                Some(&tenant.tenant_id),
+                            )
+                            .await
+                        {
+                            Ok(Some((canonical_id, _))) => {
+                                crate::catalog::ProbeScope::for_collection(&canonical_id)
+                            }
+                            _ => crate::catalog::ProbeScope::for_collection(&collection),
+                        };
                         Some(gate.is_open(&scope).await)
                     }
                     None => None,
@@ -1930,6 +2009,7 @@ pub async fn search_with_typed_filters(
                         quantized_route_downgraded,
                         cold_stage1_only,
                         vector_bounds_pruned_blocks,
+                        shortlist: shortlist.as_ref(),
                     },
                 );
                 (Some(trace.clone()), Some(explain))
@@ -2593,8 +2673,8 @@ pub struct ChangesQuery {
 /// `GET /api/v2/collections/{collection_id}/changes?since_lsn=N` — CDC change-feed.
 ///
 /// Returns row-level changes (op + lsn + after-image) for the table, ordered by lsn, from
-/// the unified canonical store — so it reflects writes made over ANY surface (REST/gRPC/
-/// pgwire). The cursor is the `lsn`: pass the highest seen `lsn` back as `since_lsn` to poll
+/// the relational store, whichever surface wrote them. A collection or table whose rows are
+/// in the vector store has no feed and answers `unsupported_capability`. The cursor is the `lsn`: pass the highest seen `lsn` back as `since_lsn` to poll
 /// incrementally.
 pub async fn get_changes(
     Path(collection_id): Path<String>,
@@ -2603,10 +2683,24 @@ pub async fn get_changes(
     Query(q): Query<ChangesQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     // The table is resolved within the request tenant, and the feed carries only
-    // that tenant's writes; a table outside the tenant reads as missing.
+    // that tenant's writes; a table outside the tenant reads as missing. The
+    // feed is keyed by table name, so an identifier that is a collection id is
+    // resolved to that collection's name first (TD-COLLNAME-1: within the
+    // request tenant — another tenant's id is not this tenant's collection).
+    let table = match state
+        .collection_service
+        .collection_for_tenant(&collection_id, Some(&tenant.tenant_id))
+        .await
+    {
+        Ok(Some(collection)) => collection
+            .config
+            .map(|config| config.name)
+            .unwrap_or_else(|| collection_id.clone()),
+        _ => collection_id.clone(),
+    };
     let changes = state
         .record_ops
-        .table_changes_for_tenant(&collection_id, &tenant.tenant_id, q.since_lsn)
+        .table_changes_for_tenant(&table, &tenant.tenant_id, q.since_lsn)
         .await
         .map_err(change_feed_error)?
         .ok_or_else(|| ApiError::CollectionNotFound(collection_id.clone()))?;
@@ -2635,6 +2729,9 @@ fn change_feed_error(error: anyhow::Error) -> ApiError {
             truncated.retained_from,
             truncated.retained_from.saturating_sub(1)
         ));
+    }
+    if let Some(none) = error.downcast_ref::<crate::services::record_store::NoChangeFeed>() {
+        return ApiError::UnsupportedCapability(none.to_string());
     }
     ApiError::Internal(format!("change-feed read failed: {error}"))
 }

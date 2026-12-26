@@ -1823,7 +1823,10 @@ pub struct SstConfig {
 /// override per call; the `PROXIMADB_PAX_READ_PROBE_*` policy envs are
 /// SNAPSHOTTED once per settings generation (a live-process change needs a
 /// re-seed; see ENV_GATE_REGISTRY).
+///
+/// A key left out of the section takes its value from [`Default`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CoarseProbeConfig {
     /// READ kill-switch: search probes the A0 coarse directory. Default ON.
     pub enable_read_probe: bool,
@@ -1855,13 +1858,11 @@ pub struct CoarseProbeConfig {
     /// Per-collection retune arrives with the probe.* property carrier
     /// (TD-RDSTRAT-14 §Deferred); until then this is process-global.
     /// Operators may lower this only with a representative recall gate.
-    #[serde(default = "default_nprobe_multiplier")]
     pub nprobe_multiplier: f32,
     /// Minimum nprobe (floor). Default 3.
-    #[serde(default = "default_nprobe_min")]
     pub nprobe_min: usize,
-    /// Maximum nprobe (0 = unlimited; capped at ncells anyway). Default 0.
-    #[serde(default)]
+    /// Maximum nprobe (0 = unlimited; capped at ncells anyway). Default 0. Under
+    /// `calibrated` the floor and the ceiling hold for each calibrated segment.
     pub nprobe_max: usize,
     /// WRITE gate (TD-IVF-3): floor on the coarse-PCA projection width used to
     /// train the A0 directory. **0 = disabled** (the legacy
@@ -1871,22 +1872,20 @@ pub struct CoarseProbeConfig {
     /// 768-d), and wider widths are markedly more robust to poor cell geometry
     /// (degrading `k_c` 90→30 costs +21% at width 32 but only +2.6% at 64) —
     /// which matters because production `k_c` is derived from corpus size and
-    /// varies over orders of magnitude. Ships at 0 pending the seed-sensitivity
-    /// and PCA-conditioning bake. Env: `PROXIMADB_IVF_NCOMP_FLOOR`.
-    #[serde(default)]
+    /// varies over orders of magnitude. Default 64 since 2026-12-24 (owner
+    /// decision, TD-IVF-3): it ranks the cells of text embeddings better at the
+    /// same number of cells read. Env: `PROXIMADB_IVF_NCOMP_FLOOR`.
     pub ncomp_floor: usize,
     /// TD-RDSTRAT-14: the probe-band ALGORITHM (see
     /// `proximadb-storage-common::probe_policy`). One of sqrt|cbrt|
-    /// fourth_root|log|fixed|byte_budget. Default "sqrt" — byte-for-byte
+    /// fourth_root|log|fixed|byte_budget|calibrated. Default "sqrt" — byte-for-byte
     /// the historical `ceil(sqrt(k_c) × nprobe_multiplier)` behavior; a
     /// different default requires the recall-gated bed experiment + a
     /// ledger claim. Fail-closed at load: an unknown name aborts boot.
-    #[serde(default = "default_probe_algorithm")]
     pub algorithm: String,
     /// Base per-query probe byte budget for the `byte_budget` form (MiB).
     /// The root and `log` forms are cell-count functions and ignore it
     /// (pinned by a unit test). Default 4.
-    #[serde(default = "default_probe_base_mb")]
     pub base_mb: u64,
     /// Probe byte cap (MiB; 0 = none). Default 32. Read ONLY by the
     /// `byte_budget` algorithm — the root/log/fixed forms are cell-count
@@ -1894,8 +1893,10 @@ pub struct CoarseProbeConfig {
     /// per-segment (filtered) path each segment resolves its own cap, and
     /// the collection-directory path may exceed it to meet the top-k row
     /// floor (recall floor beats a cost knob).
-    #[serde(default = "default_probe_cap_mb")]
     pub cap_mb: u64,
+    /// The recall@k the `calibrated` algorithm aims for (0.5 to 0.99; default
+    /// 0.95). Read by that algorithm only.
+    pub target_recall: f64,
 }
 
 fn default_probe_algorithm() -> String {
@@ -1948,6 +1949,9 @@ fn default_nprobe_multiplier() -> f32 {
 fn default_nprobe_min() -> usize {
     3
 }
+fn default_ncomp_floor() -> usize {
+    64
+}
 
 impl Default for CoarseProbeConfig {
     fn default() -> Self {
@@ -1957,10 +1961,11 @@ impl Default for CoarseProbeConfig {
             nprobe_multiplier: default_nprobe_multiplier(),
             nprobe_min: default_nprobe_min(),
             nprobe_max: 0,
-            ncomp_floor: 0, // TD-IVF-3: disabled until the bake clears it
+            ncomp_floor: default_ncomp_floor(),
             algorithm: default_probe_algorithm(),
             base_mb: default_probe_base_mb(),
             cap_mb: default_probe_cap_mb(),
+            target_recall: proximadb_storage_common::probe_policy::DEFAULT_TARGET_RECALL,
         }
     }
 }
@@ -1978,7 +1983,7 @@ impl CoarseProbeConfig {
         // two copies of the same condition drift (#2419 review round 14).
         let Some(algorithm) = ProbeAlgorithm::parse(&self.algorithm) else {
             return Err(format!(
-                "{section}.algorithm must be one of sqrt|cbrt|fourth_root|log|fixed|byte_budget (got '{}')",
+                "{section}.algorithm must be one of sqrt|cbrt|fourth_root|log|fixed|byte_budget|calibrated (got '{}')",
                 self.algorithm
             ));
         };
@@ -1986,6 +1991,15 @@ impl CoarseProbeConfig {
             return Err(format!(
                 "{section}.algorithm = \"{}\" is experimental (no recall@k eval gates it yet, mandate #13); set PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL=1 for bench/staging use, or keep \"sqrt\"",
                 self.algorithm
+            ));
+        }
+        let targets = proximadb_storage_common::probe_policy::TARGET_RECALL_RANGE;
+        if !targets.contains(&self.target_recall) {
+            return Err(format!(
+                "{section}.target_recall must be between {} and {} (got {})",
+                targets.start(),
+                targets.end(),
+                self.target_recall
             ));
         }
         let byte_budget = algorithm == ProbeAlgorithm::ByteBudget;
@@ -2305,7 +2319,25 @@ impl SstConfig {
 
 #[cfg(test)]
 mod sst_config_validation_tests {
-    use super::{CompactionConfig, SstConfig, StorageConfig};
+    use super::{CoarseProbeConfig, CompactionConfig, SstConfig, StorageConfig};
+
+    /// A `[coarse_probe]` section may name any subset of its keys: the rest keep
+    /// their defaults (TD-IVF-3: the width floor is not 0). An explicit 0 still
+    /// means the formula alone, and is enough on its own.
+    #[test]
+    fn a_partial_coarse_probe_section_keeps_the_default_width_floor() -> Result<(), toml::de::Error>
+    {
+        let partial: CoarseProbeConfig = toml::from_str("nprobe_min = 4")?;
+        assert_eq!(partial.nprobe_min, 4);
+        assert_eq!(partial.ncomp_floor, 64);
+        assert!(partial.enable_read_probe && partial.enable_write_train);
+        assert_eq!(partial.algorithm, CoarseProbeConfig::default().algorithm);
+        assert_eq!(CoarseProbeConfig::default().ncomp_floor, 64);
+        let off: CoarseProbeConfig = toml::from_str("ncomp_floor = 0")?;
+        assert_eq!(off.ncomp_floor, 0);
+        assert!(off.enable_read_probe && off.enable_write_train);
+        Ok(())
+    }
 
     #[test]
     fn compaction_multiplier_guard_is_soft_but_invalid_values_fail() {

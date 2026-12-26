@@ -88,14 +88,6 @@ pub trait StorageScan: Send + Sync {
                 supports_consolidated_reading: true,
                 ..Default::default()
             },
-            StorageFormatStrategy::Swift => ScanCapabilities {
-                supports_bloom_filters: true,
-                supports_block_cache: true,
-                supports_range_scans: true,
-                supports_index_scans: true,
-                supports_tier_aware_scanning: true,
-                ..Default::default()
-            },
             StorageFormatStrategy::Helix => ScanCapabilities {
                 supports_row_group_pruning: true,
                 supports_block_cache: true,

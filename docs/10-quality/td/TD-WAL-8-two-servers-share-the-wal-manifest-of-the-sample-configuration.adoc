@@ -1,0 +1,36 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-WAL-8: two servers started from the sample configuration share one WAL manifest
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-26).
+| Priority | **MEDIUM**: it needs two servers on one machine, or a second start with other data directories, but then a server recovers from another server's WAL.
+| Component | `config/config.toml` (`global_manifest_url = "file:///tmp/proximadb/manifest"`), `src/storage/persistence/write_ahead_log/` (the global manifest).
+| Relates to | TD-WAL-4 (write buffer relative to the working directory: the same class of fault), TD-WAL-7.
+| Found | 2026-12-26, by a run: a server with a new, empty data directory failed to start on a WAL file of another server's directory.
+|===
+
+== Problem
+
+The sample configuration keeps the manifest that lists every WAL file at a fixed path in
+`/tmp`. Changing every data directory and leaving this line makes two servers write to one
+manifest. Collection ids start at 1 in each, so a server that recovers its collection 1
+follows entries that name the other server's files. In the observed run one of those files
+could not be read, and the start failed. Whether readable files would be replayed into the
+wrong collection has not been tested.
+
+`/tmp` is also cleared by the operating system, which loses the manifest.
+
+== Wanted
+
+. The manifest is placed below the server's own data directory unless a path is configured,
+  and the sample configuration does not configure one.
+. An entry names the deployment that wrote it, and recovery refuses one of another
+  deployment with an error that names both.
+
+== Acceptance
+
+Two servers with different data directories and the sample configuration each create a
+collection, write, are killed and start again; each reads back its own rows only.

@@ -47,7 +47,7 @@ use proximadb_catalog::{
     relational::{
         CatalogRow, RelationalConstraintKind, RelationalConstraintViolation,
         RelationalMutationKind, RelationalRecordOptions, RelationalWriteProfile,
-        encode_primary_key_tuple, split_primary_key_tuple,
+        encode_primary_key_tuple, find_relational_constraint_violation, split_primary_key_tuple,
     },
 };
 use proximadb_data_model::ProximaType;
@@ -57,8 +57,10 @@ use proximadb_relational_types::ExprError;
 use proximadb_runtime::PortIdentity;
 use tracing::{debug, info, warn};
 
+use self::like_pattern::LikeMatcher;
 use crate::catalog::CatalogManager;
 use crate::cluster::partition_lease::{DmlLockGuard, DmlLockScope, DmlLockService, LockIntent};
+use crate::core::float_text::{float4_text, float8_text};
 use crate::query::execution::ExecutionControls;
 use crate::query::table_write_executor::{
     DataFusionTableWriteExecutor, NativeTableWriteExecutor, ParentTableResolver,
@@ -76,8 +78,8 @@ use crate::services::operations::vectors::RichSearchResult;
 use crate::services::record_store::{
     CatalogRoutingTableRecordStore, DirectWalTableRecordStore, ObjectStoreIcebergRecordStore,
     ObjectStoreVectorRecordStore, TableRecordGetRequest, TableRecordMutation,
-    TableRecordMutationKind, TableRecordScanRequest, TableRecordStore, VectorOpsTableRecordStore,
-    proxima_value_to_unique_text,
+    TableRecordMutationKind, TableRecordScanRequest, TableRecordStore, TableRecordStoreRoute,
+    VectorOpsTableRecordStore, proxima_value_to_unique_text,
 };
 use crate::services::{
     WriteDurabilityRequirement, WriteIntent, WriteLane, WriteLaneDecision, WriteLaneRouter,
@@ -86,10 +88,13 @@ use crate::services::{
 use crate::storage::tenant::context::TenantContext;
 use crate::storage::trait_components::path_resolver::DrPathBuilder;
 use proximadb_catalog::TableIdentifier;
+use proximadb_catalog::table_properties::is_collection;
+use proximadb_data_model::numeric_order::DecimalRef;
+use proximadb_data_model::value_order::order_within_kind;
 use proximadb_storage_common::object_store_bridge::ObjectStoreBridge;
 use proximadb_storage_common::parquet_multipart::MultipartParquetWriter;
 use proximadb_storage_common::parquet_write_policy::{ParquetLayoutHints, ParquetWritePolicy};
-use proximadb_storage_common::proxima_arrow::proxima_records_to_record_batch;
+use proximadb_storage_common::proxima_arrow::{proxima_records_to_record_batch, unnamed_vector};
 
 /// Count of Iceberg snapshot publishes that failed during `ALTER TABLE …
 /// MATERIALIZE` (TD-USUB-9).
@@ -102,7 +107,7 @@ use proximadb_storage_common::proxima_arrow::proxima_records_to_record_batch;
 /// Registered lazily and tolerantly, exactly like the relational memtable gauge:
 /// observability must never take down a write path, so a construction error
 /// yields `None` and a duplicate registration leaves a working-but-unexported
-/// counter. No `.expect()` — this is `src/` production code (mandate #4).
+/// counter. No panicking expect — this is `src/` production code (mandate #4).
 static ICEBERG_PUBLISH_FAILURES: std::sync::LazyLock<Option<prometheus::IntCounter>> =
     std::sync::LazyLock::new(|| {
         let counter = prometheus::IntCounter::new(
@@ -390,19 +395,35 @@ pub enum RelationalSelectPredicateOperator {
     GreaterThanOrEqual,
 }
 
-/// Catalog-shaped predicate condition for simple relational scans.
+impl RelationalSelectPredicateOperator {
+    /// The operator as PostgreSQL writes it in an operator message.
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Equal => "=",
+            Self::NotEqual => "<>",
+            Self::LessThan => "<",
+            Self::LessThanOrEqual => "<=",
+            Self::GreaterThan => ">",
+            Self::GreaterThanOrEqual => ">=",
+        }
+    }
+}
+
+/// Predicate condition for simple relational scans: over the statement's
+/// literals as a facade writes it, and over values once it is resolved against
+/// the catalog ([`RelationalSelectPredicate`]).
 #[derive(Debug, Clone)]
-pub enum RelationalSelectPredicateCondition {
+pub enum RelationalSelectPredicateCondition<Literal = SqlValueLiteral> {
     Comparison {
         operator: RelationalSelectPredicateOperator,
-        literal: String,
+        literal: Literal,
     },
     In {
-        literals: Vec<String>,
+        literals: Vec<Literal>,
         negated: bool,
     },
     Like {
-        pattern: String,
+        pattern: LikeMatcher,
         negated: bool,
     },
     IsNull {
@@ -414,20 +435,20 @@ pub enum RelationalSelectPredicateCondition {
 #[derive(Debug, Clone)]
 pub struct RelationalSelectPredicate {
     pub column: proximadb_catalog::CatalogColumn,
-    pub condition: RelationalSelectPredicateCondition,
+    /// Each value is the one the literal has for the column's type.
+    pub condition: RelationalSelectPredicateCondition<ProximaValue>,
 }
 
 /// Resolved boolean predicate tree for UPDATE/DELETE `WHERE` evaluation. Leaves
 /// are the same catalog-resolved [`RelationalSelectPredicate`] used by SELECT;
 /// the And/Or/Not nodes let UPDATE/DELETE honor full boolean `WHERE` clauses
 /// (OR, nested groups, NOT BETWEEN) while reusing the exact same catalog-aware
-/// leaf comparison (`compare_catalog_value`, PK-by-oid resolution).
+/// leaf comparison (`eval_predicate_leaf`, PK-by-oid resolution).
 #[derive(Debug, Clone)]
 enum RelationalPredicateTree {
-    Leaf(RelationalSelectPredicate),
+    Leaf(Box<RelationalSelectPredicate>),
     And(Vec<RelationalPredicateTree>),
     Or(Vec<RelationalPredicateTree>),
-    Not(Box<RelationalPredicateTree>),
 }
 
 impl RelationalPredicateTree {
@@ -438,23 +459,19 @@ impl RelationalPredicateTree {
         match self {
             Self::Leaf(_) => 1,
             Self::And(children) | Self::Or(children) => children.iter().map(Self::leaf_count).sum(),
-            Self::Not(child) => child.leaf_count(),
         }
     }
 }
 
-/// Map an Arrow column type (the materialized Parquet's physical type) to the Iceberg
-/// primitive type name for the published `TableMetadata` schema. Kept in lock-step with
-/// Parse a SQL literal into a JSON value for the pushdown filter: integers and
-/// floats become JSON numbers (so i64/f64 zone-map pruning fires); everything
-/// else stays a string (string-equality hash pruning).
-fn literal_to_json(literal: &str) -> serde_json::Value {
-    if let Ok(i) = literal.parse::<i64>() {
-        serde_json::Value::from(i)
-    } else if let Ok(f) = literal.parse::<f64>() {
-        serde_json::json!(f)
-    } else {
-        serde_json::Value::String(literal.to_string())
+/// A predicate's value as the storage pushdown filter reads it, where that
+/// filter represents the comparison faithfully. Decimals, floats, dates, times
+/// and UUIDs are held in a form its JSON-valued zone maps do not compare.
+fn pushdown_literal(value: &ProximaValue) -> Option<serde_json::Value> {
+    match value {
+        ProximaValue::Int64(value) => Some(serde_json::Value::from(*value)),
+        ProximaValue::String(text) => Some(serde_json::Value::String(text.clone())),
+        ProximaValue::Boolean(value) => Some(serde_json::Value::String(value.to_string())),
+        _ => None,
     }
 }
 
@@ -469,9 +486,15 @@ fn literal_to_json(literal: &str) -> serde_json::Value {
 /// (`!=`, `NOT IN`, `LIKE`, `IS NULL`) return `None`.
 fn predicate_tree_to_filter_expression(
     tree: &RelationalPredicateTree,
+    table_schema: &CatalogTableSchema,
 ) -> Option<proximadb_filter_expression::FilterExpression> {
     use proximadb_filter_expression::{ComparisonOperator as FxOp, FilterExpression as Fx};
     match tree {
+        RelationalPredicateTree::Leaf(pred)
+            if !collection_columns::can_push_down(&pred.column, table_schema) =>
+        {
+            None
+        }
         RelationalPredicateTree::Leaf(pred) => {
             let field = pred.column.name.clone();
             match &pred.condition {
@@ -489,7 +512,7 @@ fn predicate_tree_to_filter_expression(
                     Some(Fx::Comparison {
                         field,
                         operator: op,
-                        value: literal_to_json(literal),
+                        value: pushdown_literal(literal)?,
                     })
                 }
                 RelationalSelectPredicateCondition::In {
@@ -499,7 +522,10 @@ fn predicate_tree_to_filter_expression(
                     field,
                     operator: FxOp::In,
                     value: serde_json::Value::Array(
-                        literals.iter().map(|l| literal_to_json(l)).collect(),
+                        literals
+                            .iter()
+                            .map(pushdown_literal)
+                            .collect::<Option<Vec<_>>>()?,
                     ),
                 }),
                 _ => None,
@@ -508,7 +534,7 @@ fn predicate_tree_to_filter_expression(
         RelationalPredicateTree::And(children) => {
             let parts: Vec<_> = children
                 .iter()
-                .filter_map(predicate_tree_to_filter_expression)
+                .filter_map(|child| predicate_tree_to_filter_expression(child, table_schema))
                 .collect();
             if parts.is_empty() {
                 None
@@ -521,12 +547,73 @@ fn predicate_tree_to_filter_expression(
             // branch could be wrongly skipped.
             let parts: Option<Vec<_>> = children
                 .iter()
-                .map(predicate_tree_to_filter_expression)
+                .map(|child| predicate_tree_to_filter_expression(child, table_schema))
                 .collect();
             parts.map(Fx::Or)
         }
-        // Negation cannot be soundly pruned by a min/max zone map.
-        RelationalPredicateTree::Not(_) => None,
+    }
+}
+
+/// The WHERE of a vector search over a table.
+pub enum VectorRowFilter<Columns = WhereClause> {
+    All(Vec<Self>),
+    Any(Vec<Self>),
+    /// Conditions on columns, read as every other SELECT of the table reads
+    /// them.
+    Columns(Columns),
+    /// A comparison of a path into a JSON column.
+    Path(proximadb_filter_expression::FilterExpression),
+}
+
+impl VectorRowFilter {
+    /// The filter with its columns and their constants resolved.
+    fn resolve(
+        self,
+        columns: &impl Fn(WhereClause) -> Result<RelationalPredicateTree>,
+    ) -> Result<VectorRowFilter<RelationalPredicateTree>> {
+        let each = |parts: Vec<Self>| {
+            parts
+                .into_iter()
+                .map(|part| part.resolve(columns))
+                .collect::<Result<Vec<_>>>()
+        };
+        Ok(match self {
+            Self::All(parts) => VectorRowFilter::All(each(parts)?),
+            Self::Any(parts) => VectorRowFilter::Any(each(parts)?),
+            Self::Columns(predicate) => VectorRowFilter::Columns(columns(predicate)?),
+            Self::Path(comparison) => VectorRowFilter::Path(comparison),
+        })
+    }
+}
+
+impl VectorRowFilter<RelationalPredicateTree> {
+    /// Whether the row of `columns` satisfies the filter.
+    fn holds(&self, columns: &[CatalogColumn], row: &[ProximaValue]) -> bool {
+        match self {
+            Self::All(parts) => parts.iter().all(|part| part.holds(columns, row)),
+            Self::Any(parts) => parts.iter().any(|part| part.holds(columns, row)),
+            Self::Columns(tree) => DmlService::tree_holds(tree, &|predicate| {
+                let cell = columns
+                    .iter()
+                    .position(|column| column.name == predicate.column.name)
+                    .and_then(|at| row.get(at))
+                    .filter(|value| !matches!(value, ProximaValue::Null))
+                    .map(|value| {
+                        DmlService::typed_cell(std::borrow::Cow::Borrowed(value), &predicate.column)
+                    });
+                DmlService::condition_holds(cell, &predicate.condition)
+            }),
+            Self::Path(comparison) => {
+                let props = columns
+                    .iter()
+                    .zip(row)
+                    .map(|(column, value)| {
+                        (column.name.clone(), ProximaTreeNode::Value(value.clone()))
+                    })
+                    .collect();
+                crate::core::search::sql_value_filter::evaluate_filter_proxima(comparison, &props)
+            }
+        }
     }
 }
 
@@ -708,8 +795,89 @@ pub struct OnConflictClause {
 /// to the canonical relational [`proximadb_relational_types::Expr`] over the
 /// row `existing ++ proposed` (see `lower_on_conflict_expr`).
 struct BoundOnConflictUpdate {
-    assignments: Vec<(String, proximadb_relational_types::Expr)>,
+    assignments: Vec<(String, BoundAssignment)>,
     selection: Option<proximadb_relational_types::Expr>,
+    /// The columns of `existing`, and of `proposed`.
+    schema: proximadb_relational_types::RelationalSchema,
+}
+
+/// Whether an expression is a cast as written, through parentheses.
+fn is_written_cast(expr: &sqlparser::ast::Expr) -> bool {
+    match expr {
+        sqlparser::ast::Expr::Nested(inner) => is_written_cast(inner),
+        _ => matches!(expr, sqlparser::ast::Expr::Cast { .. }),
+    }
+}
+
+/// Whether a value `expr` can have is a constant text that its length cuts
+/// (`COALESCE('31x'::varchar(2), '7')`): a text to its column, not untyped.
+fn yields_cut_text(expr: &sqlparser::ast::Expr) -> bool {
+    use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments};
+    match expr {
+        Expr::Nested(inner) => yields_cut_text(inner),
+        Expr::Case {
+            conditions,
+            else_result,
+            ..
+        } => {
+            conditions.iter().any(|when| yields_cut_text(&when.result))
+                || else_result.as_deref().is_some_and(yields_cut_text)
+        }
+        Expr::Function(function) => {
+            let name = function.name.to_string().to_ascii_lowercase();
+            let values = match name.as_str() {
+                "coalesce" | "greatest" | "least" => usize::MAX,
+                "nullif" => 1,
+                _ => 0,
+            };
+            matches!(&function.args, FunctionArguments::List(list)
+            if list.args.iter().take(values).any(|arg| matches!(
+                arg,
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) if yields_cut_text(value)
+            )))
+        }
+        Expr::Cast { .. } => matches!(
+            DmlService::constant_dml_literal(expr),
+            Some(Ok(SqlValueLiteral::Text(_)))
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a cast to a character type.
+fn is_written_text(expr: &sqlparser::ast::Expr) -> bool {
+    use sqlparser::ast::Expr;
+    match expr {
+        Expr::Nested(inner) => is_written_text(inner),
+        Expr::Cast { data_type, .. } => {
+            crate::query::sql_frontend::parser::is_character_type(data_type)
+        }
+        _ => false,
+    }
+}
+
+/// A quoted text or a NULL as written, which takes the type of its column.
+fn is_untyped_literal(expr: &sqlparser::ast::Expr) -> bool {
+    use sqlparser::ast::{Expr, Value};
+    match expr {
+        Expr::Nested(inner) => is_untyped_literal(inner),
+        Expr::Value(value) => {
+            matches!(value.value, Value::SingleQuotedString(_) | Value::Null)
+        }
+        _ => false,
+    }
+}
+
+// The relational evaluator represents fractional SQL literals as doubles.
+// Keep a NUMERIC operand exact until the integer side has evaluated.
+enum BoundAssignment {
+    /// The value as the column stores it.
+    Constant(ProximaValue),
+    Scalar(proximadb_relational_types::Expr),
+    Decimal {
+        expression: Box<sqlparser::ast::Expr>,
+        ordinals: Vec<usize>,
+    },
 }
 
 /// TD-DML-3: an existing row read for UPDATE / DO UPDATE / arbitration.
@@ -749,8 +917,31 @@ pub enum SqlValueLiteral {
     Integer(i64),
     /// Float literal
     Float(f64),
+    /// Float literal of REAL width (a `CAST(… AS REAL)`, how Bind writes a
+    /// float4-typed parameter): rendered by the float4 output function and
+    /// already a REAL, where a double of the same text would double-round.
+    Float32(f32),
+    /// Exact numeric token, kept until a predicate's column type is known.
+    NumericText(String),
     /// String literal
     String(String),
+    /// Text of a TEXT-typed operand — `CAST('x' AS TEXT)`, how Bind writes a
+    /// text-typed parameter into a WHERE. Compared as text; against a column
+    /// of another type there is no operator (42883), where an untyped string
+    /// literal would have been read as the column's type.
+    Text(String),
+    /// Text a date, time or UUID literal or cast states the type of (`DATE
+    /// '2026-01-15'`), in a WHERE. It has an operator with a column of its own
+    /// kind only (42883), where the untyped string is read as the column's.
+    Typed {
+        /// The type the literal states.
+        data_type: ProximaType,
+        /// Its text, as that type prints it.
+        text: String,
+    },
+    /// A NULL a cast or a parameter states the type of, in a WHERE: no row
+    /// satisfies it, and a column of another type has no operator for it.
+    TypedNull(ProximaType),
     /// Binary data (hex or base64 encoded)
     Binary(Vec<u8>),
     /// Array literal (for vectors)
@@ -824,8 +1015,14 @@ pub enum Condition {
     Like {
         /// Column name to test.
         column: String,
-        /// SQL LIKE pattern (supports `%` and `_` wildcards).
-        pattern: String,
+        /// The LIKE pattern (supports `%` and `_` wildcards) with the type
+        /// PostgreSQL gives it; `None` for a NULL pattern, which makes LIKE
+        /// and NOT LIKE unknown.
+        /// Text, or a literal `~~` has no operator for; a NULL is no pattern.
+        pattern: SqlValueLiteral,
+        /// The character that makes the one after it stand for itself: a
+        /// backslash unless an `ESCAPE` says otherwise, `None` for `ESCAPE ''`.
+        escape: Option<char>,
         /// When `true`, the condition is `NOT LIKE`.
         negated: bool,
     },
@@ -836,6 +1033,165 @@ pub enum Condition {
         /// Logical operator applied to inner conditions.
         operator: LogicalOperator,
     },
+}
+
+/// The type PostgreSQL gives a literal; `None` for an untyped one (a quoted
+/// string, a bare NULL), which takes the type of what it meets.
+fn literal_type(literal: &SqlValueLiteral) -> Option<ProximaType> {
+    let integer = |value: i64| match i32::try_from(value) {
+        Ok(_) => ProximaType::Int32,
+        Err(_) => ProximaType::Int64,
+    };
+    match literal {
+        SqlValueLiteral::Text(_) => Some(ProximaType::String),
+        SqlValueLiteral::Boolean(_) => Some(ProximaType::Boolean),
+        SqlValueLiteral::Float(_) => Some(ProximaType::Float64),
+        SqlValueLiteral::Float32(_) => Some(ProximaType::Float32),
+        SqlValueLiteral::Integer(value) => Some(integer(*value)),
+        SqlValueLiteral::NumericText(text) => Some(text.trim().parse().map_or(NUMERIC, integer)),
+        SqlValueLiteral::Typed { data_type, .. } | SqlValueLiteral::TypedNull(data_type) => {
+            Some(data_type.clone())
+        }
+        _ => None,
+    }
+}
+
+/// `numeric`, of no stated precision.
+pub(crate) const NUMERIC: ProximaType = ProximaType::Decimal {
+    precision: 38,
+    scale: 9,
+};
+
+/// The name operator resolution has for a literal's type.
+fn literal_type_name(literal: &SqlValueLiteral) -> String {
+    literal_type(literal).map_or_else(|| "unknown".to_string(), |ty| pg_type_name(&ty))
+}
+
+/// Where a number type stands in PostgreSQL's implicit casts, each type
+/// casting to those above it.
+fn number_rank(ty: &ProximaType) -> Option<u8> {
+    Some(match ty {
+        ProximaType::Int8 | ProximaType::Int16 => 0,
+        ProximaType::Int32 => 1,
+        ProximaType::Int64 => 2,
+        ProximaType::Decimal { .. } => 3,
+        ProximaType::Float32 => 4,
+        ProximaType::Float64 => 5,
+        _ => return None,
+    })
+}
+
+/// [`number_rank`] for dates and timestamps.
+fn instant_rank(ty: &ProximaType) -> Option<u8> {
+    Some(match ty {
+        ProximaType::Date => 0,
+        ProximaType::Timestamp(_) => 1,
+        ProximaType::TimestampTz(_) => 2,
+        _ => return None,
+    })
+}
+
+/// Whether PostgreSQL compares values of these two types: numbers with
+/// numbers, dates with timestamps, any other type with itself.
+pub(crate) fn types_compare(a: &ProximaType, b: &ProximaType) -> bool {
+    (number_rank(a).is_some() && number_rank(b).is_some())
+        || (instant_rank(a).is_some() && instant_rank(b).is_some())
+        || matches!(
+            (a, b),
+            (ProximaType::String, ProximaType::String)
+                | (ProximaType::Boolean, ProximaType::Boolean)
+                | (ProximaType::Time(_), ProximaType::Time(_))
+                | (ProximaType::Uuid, ProximaType::Uuid)
+        )
+}
+
+/// A NUMERIC token's exponent as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecimalExponent<'a> {
+    /// No exponent.
+    None,
+    /// `e` followed by a sign and digits.
+    Digits { digits: &'a str, negative: bool },
+}
+
+/// A NUMERIC token's parts: its sign, integer and fraction digits (each all
+/// digits, not both empty) and its exponent as written — `None` when the text
+/// is not `[sign] digits[.digits][e[sign]digits]`. The exponent stays text so
+/// that a reader may treat one too wide for an i64 as it will.
+#[allow(clippy::type_complexity)]
+fn decimal_token_parts(text: &str) -> Option<(bool, &str, &str, DecimalExponent<'_>)> {
+    let (negative, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (mantissa, exponent) = match rest.find(['e', 'E']) {
+        Some(at) => {
+            let exponent = &rest[at + 1..];
+            let (negative, digits) = match exponent.strip_prefix('-') {
+                Some(digits) => (true, digits),
+                None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
+            };
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            (&rest[..at], DecimalExponent::Digits { digits, negative })
+        }
+        None => (rest, DecimalExponent::None),
+    };
+    let (integer_part, fraction_part) = match mantissa.split_once('.') {
+        Some((integer_part, fraction_part)) => (integer_part, fraction_part),
+        None => (mantissa, ""),
+    };
+    if (integer_part.is_empty() && fraction_part.is_empty())
+        || !integer_part.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction_part.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((negative, integer_part, fraction_part, exponent))
+}
+
+/// The exponent as an i64; `None` when it does not fit one.
+fn exponent_i64(exponent: DecimalExponent<'_>) -> Option<i64> {
+    match exponent {
+        DecimalExponent::None => Some(0),
+        DecimalExponent::Digits { digits, negative } => {
+            let value = digits.parse::<i64>().ok()?;
+            if negative {
+                value.checked_neg()
+            } else {
+                Some(value)
+            }
+        }
+    }
+}
+
+/// 42883 for an operator PostgreSQL has no candidate for: `operator does not
+/// exist: <left> <operator> <right>`.
+pub(crate) fn undefined_operator(left: &str, operator: &str, right: &str) -> anyhow::Error {
+    RelationalConstraintViolation::new(
+        RelationalConstraintKind::UndefinedFunction,
+        format!("operator does not exist: {left} {operator} {right}"),
+    )
+    .into()
+}
+
+/// 42883 for a sign before a value of a type that has none (`- date`).
+pub(crate) fn undefined_sign(sign: &str, ty: &ProximaType) -> anyhow::Error {
+    RelationalConstraintViolation::new(
+        RelationalConstraintKind::UndefinedFunction,
+        format!("operator does not exist: {sign} {}", pg_type_name(ty)),
+    )
+    .into()
+}
+
+/// The PostgreSQL name of a type in an operator message, as
+/// `pg_column_type_name` says it; a type that does not name is written as its
+/// own (lower-cased) name.
+fn pg_type_name(ty: &ProximaType) -> String {
+    pg_column_type_name(ty)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{ty:?}").to_lowercase())
 }
 
 /// Comparison operators
@@ -853,6 +1209,20 @@ pub enum ComparisonOperator {
     GreaterThan,
     /// `>=`
     GreaterThanOrEqual,
+}
+
+impl ComparisonOperator {
+    /// The same comparison with its operands exchanged (`c < col` is
+    /// `col > c`); the equalities are their own mirror.
+    pub(crate) fn mirrored(self) -> Self {
+        match self {
+            Self::Equal | Self::NotEqual => self,
+            Self::LessThan => Self::GreaterThan,
+            Self::LessThanOrEqual => Self::GreaterThanOrEqual,
+            Self::GreaterThan => Self::LessThan,
+            Self::GreaterThanOrEqual => Self::LessThanOrEqual,
+        }
+    }
 }
 
 /// Logical operators for combining conditions
@@ -967,6 +1337,9 @@ enum RowWriteConstraintMode<'a> {
         updated: &'a std::collections::HashSet<String>,
     },
 }
+
+mod collection_columns;
+pub(crate) mod legacy_replay;
 
 /// DML Service for executing DML statements
 pub struct DmlService {
@@ -1261,6 +1634,20 @@ pub enum TxnLockScope {
     UpdateColumns(Vec<String>),
 }
 
+/// The schema of a table a catalog listing named, `None` when it was dropped
+/// since: a DELETE reads every table for its foreign keys, and one dropped by
+/// another connection meanwhile references nothing.
+async fn listed_table(
+    catalog: &dyn crate::catalog::Catalog,
+    id: &crate::catalog::TableIdentifier,
+) -> Result<Option<CatalogTableSchema>> {
+    match catalog.get_table(id).await {
+        Ok(schema) => Ok(Some(schema)),
+        Err(_) if !catalog.table_exists(id).await? => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// TD-110 / TD-RELIDEQ-2: the child tables (anywhere in the tenant's namespace
 /// subtree) whose FOREIGN KEY references `parent_id`'s declared key or one of
 /// its UNIQUE sets, in full and in order. Self-references are excluded.
@@ -1294,7 +1681,9 @@ async fn child_references(
         if child_id.name == parent_id.name && child_id.namespace == parent_id.namespace {
             continue; // Self-referencing FK on the same table: out of scope.
         }
-        let child_schema = catalog.get_table(&child_id).await?;
+        let Some(child_schema) = listed_table(catalog.as_ref(), &child_id).await? else {
+            continue;
+        };
         for constraint in &child_schema.relational_capabilities.constraints {
             let proximadb_catalog::ColumnConstraint::ForeignKey {
                 columns,
@@ -1877,6 +2266,23 @@ impl DmlService {
         self.abac_enforcer.is_some()
     }
 
+    async fn write_record_mutations(
+        &self,
+        table_schema: &CatalogTableSchema,
+        mutations: Vec<TableRecordMutation>,
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<crate::services::record_store::TableRecordWriteResult> {
+        legacy_replay::begin_write(&table_schema.name)?;
+        let result = self
+            .record_store
+            .write_mutations(table_schema, mutations, tenant_context)
+            .await?;
+        if result.success && !result.record_ids.is_empty() {
+            legacy_replay::record_possible_durable_write();
+        }
+        Ok(result)
+    }
+
     /// Execute a DML statement (single-tenant / unscoped).
     pub async fn execute(&self, statement: DmlStatement) -> Result<DmlResult> {
         self.execute_scoped(statement, None).await
@@ -1974,15 +2380,36 @@ impl DmlService {
             table_name: table_id.name.clone(),
         };
 
-        let guard = lock_service
-            .acquire_dml_lock_guard(
-                tenant_id,
-                Some(namespace_id.as_str()),
-                scope,
-                intent,
-                Self::now_unix_ms(),
-            )
-            .await;
+        let guard = if legacy_replay::active() {
+            // A replay deadline can drop this wait. Keep the durable lease
+            // acquisition owned through registration and guard construction.
+            // A completed guard with no waiting caller releases on drop.
+            let lock_service = lock_service.clone();
+            let tenant_id = tenant_id.to_string();
+            let namespace_id = namespace_id.clone();
+            legacy_replay::spawn_in_request_scope(async move {
+                lock_service
+                    .acquire_dml_lock_guard_with_clock(
+                        &tenant_id,
+                        Some(namespace_id.as_str()),
+                        scope,
+                        intent,
+                        Self::now_unix_ms,
+                    )
+                    .await
+            })
+            .await?
+        } else {
+            lock_service
+                .acquire_dml_lock_guard_with_clock(
+                    tenant_id,
+                    Some(namespace_id.as_str()),
+                    scope,
+                    intent,
+                    Self::now_unix_ms,
+                )
+                .await
+        };
         match guard {
             Ok(g) => Ok(Some(g)),
             Err(e) => {
@@ -2064,6 +2491,7 @@ impl DmlService {
     /// The feed then keeps only WAL entries written by `tenant`, across the table's
     /// partition keys (stable object id and legacy bare name). Entries written
     /// before tenant stamping (no `tenant_id`) belong to the default tenant.
+    /// A table in the vector store has no feed: `NoChangeFeed`.
     pub async fn changes_since_for_tenant(
         &self,
         table_name: &str,
@@ -2090,6 +2518,13 @@ impl DmlService {
                 return Ok(None);
             }
         };
+        // An empty answer would say that nothing changed.
+        if TableRecordStoreRoute::for_schema(&schema) != TableRecordStoreRoute::RelationalStorage {
+            return Err(crate::services::record_store::NoChangeFeed {
+                table: table_name.to_string(),
+            }
+            .into());
+        }
         let (primary, legacy) = crate::services::record_store::memtable_partition_keys(&schema);
         let mut keys = vec![primary];
         keys.extend(legacy);
@@ -2192,9 +2627,38 @@ impl DmlService {
         where_clause: Option<&WhereClause>,
         tenant_context: Option<&TenantContext>,
     ) -> Result<RelationalSelectResult> {
+        self.select_table_records_with_checked_where(
+            table_name,
+            projection_column_names,
+            limit,
+            where_clause,
+            &[],
+            tenant_context,
+        )
+        .await
+    }
+
+    pub(crate) async fn select_table_records_with_checked_where(
+        &self,
+        table_name: &str,
+        projection_column_names: &[String],
+        limit: Option<usize>,
+        where_clause: Option<&WhereClause>,
+        quoted_predicate_columns: &[String],
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<RelationalSelectResult> {
         let (table_schema, table_id_name) = self
             .resolve_select_table(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
             .await?;
+        for name in quoted_predicate_columns {
+            if Self::select_column_index(&table_schema.columns, name, false).is_none() {
+                return Err(anyhow!(
+                    "Column '{}' does not exist in table '{}'",
+                    name,
+                    table_schema.name
+                ));
+            }
+        }
         Self::ensure_native_select_layout(&table_schema)?;
         let selected_columns =
             Self::resolve_select_projection(&table_schema, projection_column_names)?;
@@ -2556,12 +3020,7 @@ impl DmlService {
             .relational_read_prelude(table_name, tenant_context, identity)
             .await?;
         // Full column set — predicates are evaluated against a complete row.
-        let all_columns: Vec<String> = table_schema
-            .columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect();
-        let full_selected = Self::resolve_select_projection(&table_schema, &all_columns)?;
+        let full_selected = Self::every_column(&table_schema)?;
         // Output column set the caller wants emitted (defaults to all columns).
         let output_selected = match output_columns {
             Some(cols) => Self::resolve_select_projection(&table_schema, cols)?,
@@ -2626,7 +3085,9 @@ impl DmlService {
             .await?;
 
         if let Some(e) = pred_err.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            return Err(anyhow!("predicate evaluation failed: {e}"));
+            // The typed error stays in the chain: its PostgreSQL class —
+            // 22003 an overflow, 22012 a zero divisor — reaches the wire.
+            return Err(anyhow::Error::new(e).context("predicate evaluation failed"));
         }
 
         let rows = Self::project_select_rows(&records, &table_schema, &output_selected)?;
@@ -2649,7 +3110,7 @@ impl DmlService {
         vector_column: &str,
         query_vector: &[f32],
         top_k: usize,
-        filter: Option<&proximadb_filter_expression::FilterExpression>,
+        filter: Option<Result<VectorRowFilter>>,
         metric: proximadb_distance_types::DistanceMetric,
         metadata_columns: Option<&[String]>,
         tenant_context: Option<&TenantContext>,
@@ -2723,16 +3184,17 @@ impl DmlService {
         }
 
         let filter_columns = schema.columns.clone();
+        let filter = filter
+            .transpose()?
+            .map(|filter| {
+                filter
+                    .resolve(&|predicate| self.where_clause_to_predicate_tree(&predicate, &schema))
+            })
+            .transpose()?;
         let filter_predicate = |row: &[ProximaValue]| -> Result<bool, ExprError> {
-            let Some(filter) = filter else {
-                return Ok(true);
-            };
-            let props = filter_columns
-                .iter()
-                .zip(row)
-                .map(|(column, value)| (column.name.clone(), ProximaTreeNode::Value(value.clone())))
-                .collect();
-            Ok(crate::core::search::sql_value_filter::evaluate_filter_proxima(filter, &props))
+            Ok(filter
+                .as_ref()
+                .is_none_or(|filter| filter.holds(&filter_columns, row)))
         };
         let (scan_schema, rows) = self
             .scan_table_relational(
@@ -2976,6 +3438,58 @@ impl DmlService {
     /// * the catalog flip is forward-only: it never replaces a layout that
     ///   already records a newer Iceberg metadata version.
     pub async fn materialize_table_to_parquet_fenced(
+        &self,
+        bridge: &dyn ObjectStoreBridge,
+        warehouse_root_url: &str,
+        table_name: &str,
+        tenant_context: Option<&TenantContext>,
+        fence: &dyn crate::services::ddl::PublishFence,
+    ) -> Result<String> {
+        // ADR-100 D3 (PR-2 review F4): the publication is the TABLE's work, so
+        // it runs under the table's owner — the namespace's tenant, else the
+        // tenant the publication is resolved for — whichever tenant issued the
+        // statement (an administrator materializing another tenant's table used
+        // to bill that tenant's writes to the administrator, and its metadata GC
+        // read the ambient request tenant). Detached from any request it used to
+        // run unscoped. A table nobody owns stays `ownerless_collection`.
+        let scope_tenant = tenant_context.map(|tc| tc.tenant_id.as_str());
+        let owner = self.materialize_owner(table_name, scope_tenant).await?;
+        crate::observability::io_trace::with_collection_scope(
+            owner.as_deref(),
+            "bg:materialize",
+            self.materialize_table_scoped(
+                bridge,
+                warehouse_root_url,
+                table_name,
+                tenant_context,
+                fence,
+            ),
+        )
+        .await
+    }
+
+    /// ADR-100 D3: the owner of a table's publication (see
+    /// [`Self::materialize_table_to_parquet_fenced`]): the namespace's tenant
+    /// when the catalog records one, else the tenant scope the publication is
+    /// resolved for.
+    async fn materialize_owner(
+        &self,
+        table_name: &str,
+        scope_tenant: Option<&str>,
+    ) -> Result<Option<String>> {
+        let (catalog, table_id) = self
+            .catalog_manager
+            .resolve_table_scoped(table_name, scope_tenant)
+            .await?;
+        Ok(catalog
+            .get_namespace(&table_id.namespace)
+            .await
+            .ok()
+            .and_then(|namespace| namespace.tenant_id)
+            .or_else(|| scope_tenant.map(str::to_string)))
+    }
+
+    async fn materialize_table_scoped(
         &self,
         bridge: &dyn ObjectStoreBridge,
         warehouse_root_url: &str,
@@ -3786,21 +4300,14 @@ impl DmlService {
         //     `metadata_prefix` only (DrPathBuilder-derived), clock-free, and
         //     best effort: a failure here never fails the publication.
         if !proximadb_iceberg_engine::retention::metadata_gc_disabled() {
-            // Use the namespace owner or the explicit tenant used to resolve
-            // this publication even when no request trace is bound.
-            let caller = crate::observability::io_trace::current_tenant();
-            let gc_tenant = ns_meta
-                .as_ref()
-                .and_then(|ns| ns.tenant_id.as_deref())
-                .or(scope_tenant)
-                .or(caller.as_deref());
-            let gc_work = bridge.gc_iceberg_metadata(&metadata_prefix, version, retained);
-            let gc_fut = crate::observability::io_trace::with_collection_scope(
-                gc_tenant,
-                "bg:metadata_gc",
-                gc_work,
-            );
-            match gc_fut.await {
+            // ADR-100 D3 (PR-2 review F4): the GC inherits the publication's
+            // owner scope (opened by `materialize_table_to_parquet_fenced`). It
+            // used to read the AMBIENT request tenant, which billed another
+            // tenant's GC to whoever issued the statement.
+            match bridge
+                .gc_iceberg_metadata(&metadata_prefix, version, retained)
+                .await
+            {
                 Ok(report) => {
                     if let Some(reason) = &report.skipped {
                         debug!(table = %table_name, version, "MATERIALIZE metadata GC skipped: {reason}");
@@ -4103,33 +4610,18 @@ impl DmlService {
         key: &str,
         tenant_context: Option<&TenantContext>,
     ) -> Result<Option<Vec<ProximaValue>>> {
-        let (table_schema, table_id_name) = self
-            .resolve_select_table(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
-            .await?;
-        let all_columns: Vec<String> = table_schema
-            .columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect();
-        let full_selected = Self::resolve_select_projection(&table_schema, &all_columns)?;
-        let record = self
-            .record_store
-            .get_by_key(
+        let (table_schema, table_id_name, full_selected) =
+            self.resolve_full_rows(table_name, tenant_context).await?;
+        match self
+            .record_by_key(
                 &table_schema,
-                TableRecordGetRequest {
-                    table_id: table_id_name,
-                    key: key.to_string(),
-                    include_vector: true,
-                    include_props: true,
-                },
+                &table_id_name,
+                key.to_string(),
                 tenant_context,
-                #[cfg(feature = "abac-policy")]
-                &ReadContext::system(SystemReadReason::Statistics, "dml [CLIENT-PLACEHOLDER]"),
             )
-            .await?;
-        match record {
-            Some(rich) => {
-                let record = Self::rich_result_to_record(rich);
+            .await?
+        {
+            Some(record) => {
                 let row = Self::project_one_record(&record, &table_schema, &full_selected)?;
                 Ok(Some(row))
             }
@@ -4151,15 +4643,8 @@ impl DmlService {
         keys: &[String],
         tenant_context: Option<&TenantContext>,
     ) -> Result<Vec<Vec<ProximaValue>>> {
-        let (table_schema, table_id_name) = self
-            .resolve_select_table(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
-            .await?;
-        let all_columns: Vec<String> = table_schema
-            .columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect();
-        let full_selected = Self::resolve_select_projection(&table_schema, &all_columns)?;
+        let (table_schema, table_id_name, full_selected) =
+            self.resolve_full_rows(table_name, tenant_context).await?;
         let mut rows = Vec::with_capacity(keys.len());
         for key in keys {
             let record = self
@@ -4219,12 +4704,7 @@ impl DmlService {
         else {
             return Ok(None);
         };
-        let all_columns: Vec<String> = table_schema
-            .columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect();
-        let full_selected = Self::resolve_select_projection(&table_schema, &all_columns)?;
+        let full_selected = Self::every_column(&table_schema)?;
         let mut rows = Vec::with_capacity(candidate_oids.len());
         for oid in candidate_oids {
             let record = self
@@ -4266,55 +4746,18 @@ impl DmlService {
         tree: &RelationalPredicateTree,
         tenant_context: Option<&TenantContext>,
     ) -> Result<(RelationalSelectAccessPath, Vec<ProximaRecord>)> {
-        let primary_key = table_schema.primary_key.first().map(String::as_str);
-
-        // PK fast-path: only fires under a top-level conjunction (extract_pk_candidate_ids
-        // returns empty under top-level OR, so `id = 5 OR status = 'x'` correctly scans).
-        // Each candidate is re-checked against the FULL tree before counting as a match.
-        let pk_candidates = self.extract_pk_candidate_ids(where_clause, table_schema)?;
-        // TD-RELIDEQ-1: with no declared key the "key" is the `id`/`record_id`
-        // fallback, which equals the record oid only for collections written
-        // through the record API. A keyless pgwire row has a generated oid, so a
-        // miss there proves nothing: fall through to the predicate scan.
-        let key_is_declared = Self::table_declares_primary_key(table_schema);
-        let mut fallback_key_missed = false;
-        if !pk_candidates.is_empty() {
-            let cap = limit.unwrap_or(usize::MAX);
-            let mut records = Vec::new();
-            for candidate in pk_candidates {
-                if records.len() >= cap {
-                    break;
-                }
-                let Some(rich) = self
-                    .record_store
-                    .get_by_key(
-                        table_schema,
-                        TableRecordGetRequest {
-                            table_id: table_id_name.to_string(),
-                            key: candidate,
-                            include_vector: true,
-                            include_props: true,
-                        },
-                        tenant_context,
-                        #[cfg(feature = "abac-policy")]
-                        &ReadContext::system(
-                            SystemReadReason::Statistics,
-                            "dml [CLIENT-PLACEHOLDER]",
-                        ),
-                    )
-                    .await?
-                else {
-                    fallback_key_missed |= !key_is_declared;
-                    continue;
-                };
-                let record = Self::rich_result_to_record(rich);
-                if Self::eval_predicate_tree(&record, tree, primary_key) {
-                    records.push(record);
-                }
-            }
-            if !fallback_key_missed {
-                return Ok((RelationalSelectAccessPath::PrimaryKeyLookup, records));
-            }
+        if let Some(records) = self
+            .records_found_by_key(
+                table_schema,
+                table_id_name,
+                limit,
+                where_clause,
+                tree,
+                tenant_context,
+            )
+            .await?
+        {
+            return Ok((RelationalSelectAccessPath::PrimaryKeyLookup, records));
         }
 
         // TD-127 secondary-index fast-path: a single-column equality / IN-list on
@@ -4337,29 +4780,13 @@ impl DmlService {
                     if records.len() >= cap {
                         break;
                     }
-                    let Some(rich) = self
-                        .record_store
-                        .get_by_key(
-                            table_schema,
-                            TableRecordGetRequest {
-                                table_id: table_id_name.to_string(),
-                                key: oid,
-                                include_vector: true,
-                                include_props: true,
-                            },
-                            tenant_context,
-                            #[cfg(feature = "abac-policy")]
-                            &ReadContext::system(
-                                SystemReadReason::Statistics,
-                                "dml [CLIENT-PLACEHOLDER]",
-                            ),
-                        )
+                    let Some(record) = self
+                        .record_by_key(table_schema, table_id_name, oid, tenant_context)
                         .await?
                     else {
                         continue;
                     };
-                    let record = Self::rich_result_to_record(rich);
-                    if Self::eval_predicate_tree(&record, tree, primary_key) {
+                    if Self::eval_predicate_tree(&record, tree, table_schema) {
                         records.push(record);
                     }
                 }
@@ -4368,7 +4795,7 @@ impl DmlService {
         }
 
         // No usable PK predicate: push the full tree into the store scan + limit.
-        let pred = |record: &ProximaRecord| Self::eval_predicate_tree(record, tree, primary_key);
+        let pred = |record: &ProximaRecord| Self::eval_predicate_tree(record, tree, table_schema);
         let predicate: Option<&proximadb_records::RecordScanPredicate<'_>> = Some(&pred);
         let records = self
             .record_store
@@ -4377,7 +4804,7 @@ impl DmlService {
                 TableRecordScanRequest {
                     // Block/row-group pushdown for object-store vector tables; the
                     // `predicate` closure remains the row-exact authority.
-                    filter: predicate_tree_to_filter_expression(tree),
+                    filter: predicate_tree_to_filter_expression(tree, table_schema),
                     table_id: table_id_name.to_string(),
                     limit,
                     include_vector: true,
@@ -4433,6 +4860,28 @@ impl DmlService {
             .await
             .ok()
             .map(|(_, collection_id)| collection_id)
+    }
+
+    fn every_column(table_schema: &CatalogTableSchema) -> Result<Vec<CatalogColumn>> {
+        let names: Vec<String> = table_schema
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect();
+        Self::resolve_select_projection(table_schema, &names)
+    }
+
+    /// [`Self::resolve_select_table`], with every column of the table selected.
+    async fn resolve_full_rows(
+        &self,
+        table_name: &str,
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<(CatalogTableSchema, String, Vec<CatalogColumn>)> {
+        let (table_schema, table_id_name) = self
+            .resolve_select_table(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
+            .await?;
+        let full_selected = Self::every_column(&table_schema)?;
+        Ok((table_schema, table_id_name, full_selected))
     }
 
     async fn resolve_select_table(
@@ -4494,13 +4943,12 @@ impl DmlService {
                     &ReadContext::system(SystemReadReason::Statistics, "dml [CLIENT-PLACEHOLDER]"),
                 )
                 .await?;
-            let primary_key = table_schema.primary_key.first().map(String::as_str);
             return Ok((
                 RelationalSelectAccessPath::PrimaryKeyLookup,
                 record
                     .map(Self::rich_result_to_record)
                     .filter(|record| {
-                        Self::record_matches_select_predicates(record, predicates, primary_key)
+                        Self::record_matches_select_predicates(record, predicates, table_schema)
                     })
                     .into_iter()
                     .take(limit.unwrap_or(usize::MAX))
@@ -4511,9 +4959,8 @@ impl DmlService {
         // Push the resolved `WHERE` predicate + limit INTO the scan so the store
         // filters during iteration and stops at the limit — instead of cloning
         // the whole table (embeddings included) and filtering in memory here.
-        let primary_key = table_schema.primary_key.first().map(String::as_str);
         let pred = |record: &ProximaRecord| {
-            Self::record_matches_select_predicates(record, predicates, primary_key)
+            Self::record_matches_select_predicates(record, predicates, table_schema)
         };
         let predicate: Option<&proximadb_records::RecordScanPredicate<'_>> =
             if predicates.is_empty() {
@@ -5115,6 +5562,22 @@ impl DmlService {
         }
     }
 
+    fn resolve_select_column<'a>(
+        table_schema: &'a CatalogTableSchema,
+        name: &str,
+    ) -> Result<&'a CatalogColumn> {
+        let bare = Self::unqualified_column(name);
+        Self::select_column_index(&table_schema.columns, bare, true)
+            .map(|index| &table_schema.columns[index])
+            .ok_or_else(|| {
+                anyhow!(
+                    "Column '{}' does not exist in table '{}'",
+                    name,
+                    table_schema.name
+                )
+            })
+    }
+
     fn resolve_select_predicates(
         table_schema: &CatalogTableSchema,
         predicates: &[RelationalSelectPredicateInput],
@@ -5122,25 +5585,74 @@ impl DmlService {
         predicates
             .iter()
             .map(|predicate| {
-                let bare = Self::unqualified_column(&predicate.column_name);
-                let column = table_schema
-                    .columns
-                    .iter()
-                    .find(|column| column.name.eq_ignore_ascii_case(bare))
-                    .cloned()
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Column '{}' does not exist in table '{}'",
-                            predicate.column_name,
-                            table_schema.name
-                        )
-                    })?;
+                let column = Self::resolve_select_column(table_schema, &predicate.column_name)?;
+                // `~~` is defined for text only: a LIKE on a column of any
+                // other type has no operator (42883). The text reader, which
+                // reads the pattern from the statement's text, sees every
+                // pattern as an untyped `unknown`.
+                if let RelationalSelectPredicateCondition::Like { negated, .. } =
+                    &predicate.condition
+                    && !matches!(column.data_type, ProximaType::String)
+                {
+                    return Err(undefined_operator(
+                        &pg_type_name(&column.data_type),
+                        if *negated { "!~~" } else { "~~" },
+                        "unknown",
+                    ));
+                }
+                let condition = match &predicate.condition {
+                    RelationalSelectPredicateCondition::Comparison { operator, literal } => {
+                        RelationalSelectPredicateCondition::Comparison {
+                            operator: *operator,
+                            literal: Self::comparison_value(column, operator.symbol(), literal)?,
+                        }
+                    }
+                    RelationalSelectPredicateCondition::In { literals, negated } => {
+                        RelationalSelectPredicateCondition::In {
+                            literals: Self::list_operands(column, literals)?
+                                .into_iter()
+                                .map(|value| value.ok_or_else(|| anyhow!("NULL in an IN list")))
+                                .collect::<Result<_>>()?,
+                            negated: *negated,
+                        }
+                    }
+                    RelationalSelectPredicateCondition::Like { pattern, negated } => {
+                        RelationalSelectPredicateCondition::Like {
+                            pattern: pattern.clone(),
+                            negated: *negated,
+                        }
+                    }
+                    RelationalSelectPredicateCondition::IsNull { negated } => {
+                        RelationalSelectPredicateCondition::IsNull { negated: *negated }
+                    }
+                };
                 Ok(RelationalSelectPredicate {
-                    column,
-                    condition: predicate.condition.clone(),
+                    column: column.clone(),
+                    condition,
                 })
             })
             .collect()
+    }
+
+    /// Resolve a selected catalog name exactly, then allow a unique folded
+    /// match for callers using an unquoted identifier.
+    pub(crate) fn select_column_index(
+        columns: &[CatalogColumn],
+        name: &str,
+        allow_folded: bool,
+    ) -> Option<usize> {
+        if let Some(index) = columns.iter().position(|column| column.name == name) {
+            return Some(index);
+        }
+        if !allow_folded {
+            return None;
+        }
+        let mut folded = columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| column.name.eq_ignore_ascii_case(name).then_some(index));
+        let candidate = folded.next()?;
+        folded.next().is_none().then_some(candidate)
     }
 
     fn resolve_select_projection(
@@ -5153,21 +5665,7 @@ impl DmlService {
 
         projection_column_names
             .iter()
-            .map(|column_name| {
-                let bare = Self::unqualified_column(column_name);
-                table_schema
-                    .columns
-                    .iter()
-                    .find(|column| column.name.eq_ignore_ascii_case(bare))
-                    .cloned()
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Column '{}' does not exist in table '{}'",
-                            column_name,
-                            table_schema.name
-                        )
-                    })
-            })
+            .map(|column_name| Self::resolve_select_column(table_schema, column_name).cloned())
             .collect()
     }
 
@@ -5230,7 +5728,7 @@ impl DmlService {
     ) -> Option<String> {
         let primary_key = table_schema.primary_key.first()?;
         predicates.iter().find_map(|predicate| {
-            if !predicate.column.name.eq_ignore_ascii_case(primary_key) {
+            if predicate.column.name.as_str() != primary_key {
                 return None;
             }
             let RelationalSelectPredicateCondition::Comparison {
@@ -5240,7 +5738,7 @@ impl DmlService {
             else {
                 return None;
             };
-            Some(literal.clone())
+            Self::key_text(&Self::stored_form(literal)?)
         })
     }
 
@@ -5266,10 +5764,8 @@ impl DmlService {
                 .collect(),
             embeddings,
             record_version: result.version.map(u64::from).unwrap_or_default(),
-            created_at_ns: result
-                .timestamp
-                .map(|timestamp_ms| timestamp_ms.saturating_mul(1_000_000))
-                .unwrap_or_default(),
+            created_at_ns: result.created_at_ns,
+            updated_at_ns: result.updated_at_ns,
             origin: result.source,
             ..ProximaRecord::default()
         }
@@ -5309,25 +5805,22 @@ impl DmlService {
         primary_key: Option<&str>,
         table_schema: &CatalogTableSchema,
     ) -> Result<ProximaValue> {
+        if let Some(value) = collection_columns::read(record, column, table_schema) {
+            return Ok(value);
+        }
         if let Some(proximadb_records::ProximaTreeNode::Value(value)) =
             record.props.get(&column.name)
         {
             return Ok(value.clone());
         }
-        if primary_key.is_some_and(|primary_key| column.name.eq_ignore_ascii_case(primary_key)) {
+        if primary_key.is_some_and(|primary_key| column.name == primary_key) {
             return Self::primary_key_string_to_proxima_value(
                 &column.name,
                 &record.oid,
                 table_schema,
             );
         }
-        if matches!(
-            column.data_type,
-            ProximaType::DenseVector { .. }
-                | ProximaType::SparseVector { .. }
-                | ProximaType::BinaryVector { .. }
-        ) && let Some(embedding) = record.embeddings.first()
-        {
+        if let Some(embedding) = unnamed_vector(record, column, &table_schema.columns) {
             return Ok(ProximaValue::DenseVector(embedding.values.to_fp32_owned()));
         }
         Ok(ProximaValue::Null)
@@ -5337,11 +5830,11 @@ impl DmlService {
     pub fn record_matches_select_predicates(
         record: &ProximaRecord,
         predicates: &[RelationalSelectPredicate],
-        primary_key: Option<&str>,
+        table_schema: &CatalogTableSchema,
     ) -> bool {
         predicates
             .iter()
-            .all(|predicate| Self::eval_predicate_leaf(record, predicate, primary_key))
+            .all(|predicate| Self::eval_predicate_leaf(record, predicate, table_schema))
     }
 
     /// Evaluate a single catalog-resolved leaf predicate against a record
@@ -5350,31 +5843,52 @@ impl DmlService {
     fn eval_predicate_leaf(
         record: &ProximaRecord,
         predicate: &RelationalSelectPredicate,
-        primary_key: Option<&str>,
+        table_schema: &CatalogTableSchema,
     ) -> bool {
-        let value = Self::record_column_value_for_predicate(record, &predicate.column, primary_key);
-        match &predicate.condition {
+        Self::condition_holds(
+            Self::record_column_value_for_predicate(record, &predicate.column, table_schema),
+            &predicate.condition,
+        )
+    }
+
+    /// Whether a cell, as a predicate compares it, satisfies a condition.
+    fn condition_holds(
+        cell: Option<std::borrow::Cow<'_, ProximaValue>>,
+        condition: &RelationalSelectPredicateCondition<ProximaValue>,
+    ) -> bool {
+        // A NULL column value is `None`: unknown, which no comparison, IN or
+        // LIKE answers true — negated or not — and which `IS NULL` names.
+        let Some(value) = cell else {
+            return matches!(
+                condition,
+                RelationalSelectPredicateCondition::IsNull { negated: false }
+            );
+        };
+        match condition {
+            RelationalSelectPredicateCondition::IsNull { negated } => *negated,
             RelationalSelectPredicateCondition::Comparison { operator, literal } => {
-                Self::compare_catalog_value(&value, literal, *operator, &predicate.column.data_type)
+                order_within_kind(&value, literal)
+                    .is_some_and(|ordering| operator_accepts(*operator, ordering))
             }
+            // `x IN (…, NULL)` is true only through its other values, and
+            // `x NOT IN (…, NULL)` is never true: both are settled where the
+            // predicate tree is built, so a leaf's list holds values only.
             RelationalSelectPredicateCondition::In { literals, negated } => {
-                let matches = literals.iter().any(|literal| {
-                    Self::compare_catalog_value(
-                        &value,
-                        literal,
-                        RelationalSelectPredicateOperator::Equal,
-                        &predicate.column.data_type,
-                    )
-                });
-                if *negated { !matches } else { matches }
+                // Every literal has the kind of the column, so a stored value
+                // of another kind has no answer to either form.
+                let orders: Option<Vec<_>> = literals
+                    .iter()
+                    .map(|literal| order_within_kind(&value, literal))
+                    .collect();
+                orders.is_some_and(|orders| {
+                    orders.iter().any(|ordering| ordering.is_eq()) != *negated
+                })
             }
+            // A NULL pattern never reaches a leaf (the tree lowers it to an
+            // empty OR), and LIKE is refused on every column but a text one.
             RelationalSelectPredicateCondition::Like { pattern, negated } => {
-                let matches = Self::sql_like_matches(&value, pattern);
-                if *negated { !matches } else { matches }
-            }
-            RelationalSelectPredicateCondition::IsNull { negated } => {
-                let matches = value.is_empty();
-                if *negated { !matches } else { matches }
+                matches!(value.as_ref(), ProximaValue::String(text)
+                    if pattern.matches(text) != *negated)
             }
         }
     }
@@ -5383,20 +5897,24 @@ impl DmlService {
     fn eval_predicate_tree(
         record: &ProximaRecord,
         tree: &RelationalPredicateTree,
-        primary_key: Option<&str>,
+        table_schema: &CatalogTableSchema,
+    ) -> bool {
+        Self::tree_holds(tree, &|predicate| {
+            Self::eval_predicate_leaf(record, predicate, table_schema)
+        })
+    }
+
+    fn tree_holds(
+        tree: &RelationalPredicateTree,
+        leaf: &impl Fn(&RelationalSelectPredicate) -> bool,
     ) -> bool {
         match tree {
-            RelationalPredicateTree::Leaf(predicate) => {
-                Self::eval_predicate_leaf(record, predicate, primary_key)
+            RelationalPredicateTree::Leaf(predicate) => leaf(predicate),
+            RelationalPredicateTree::And(children) => {
+                children.iter().all(|child| Self::tree_holds(child, leaf))
             }
-            RelationalPredicateTree::And(children) => children
-                .iter()
-                .all(|child| Self::eval_predicate_tree(record, child, primary_key)),
-            RelationalPredicateTree::Or(children) => children
-                .iter()
-                .any(|child| Self::eval_predicate_tree(record, child, primary_key)),
-            RelationalPredicateTree::Not(child) => {
-                !Self::eval_predicate_tree(record, child, primary_key)
+            RelationalPredicateTree::Or(children) => {
+                children.iter().any(|child| Self::tree_holds(child, leaf))
             }
         }
     }
@@ -5412,160 +5930,319 @@ impl DmlService {
         Ok(Self::record_matches_select_predicates(
             record,
             &predicates,
-            table_schema.primary_key.first().map(String::as_str),
+            table_schema,
         ))
     }
 
-    fn record_column_value_for_predicate(
-        record: &ProximaRecord,
-        column: &proximadb_catalog::CatalogColumn,
-        primary_key: Option<&str>,
-    ) -> String {
-        if let Some(proximadb_records::ProximaTreeNode::Value(value)) =
-            record.props.get(&column.name)
-        {
-            return Self::proxima_value_to_predicate_text(value);
-        }
-        if primary_key.is_some_and(|primary_key| column.name.eq_ignore_ascii_case(primary_key)) {
-            return record.oid.clone();
-        }
-        // Vector-typed columns are not meaningfully comparable via SQL scalar
-        // predicates; emitting a CSV stringification per row (potentially KB-sized)
-        // is wasted work and the comparison can never succeed semantically. Return
-        // empty so IsNull behaves correctly and all ordered/equality predicates
-        // evaluate to false.
-        String::new()
-    }
+    /// A record's cell as a predicate compares it, or `None` for a NULL — an
+    /// absent column or a NULL value — which no scalar predicate answers true
+    /// and `IS NULL` names. The empty string is a value like any other.
+    ///
+    /// A primary key lives in the record's `oid` as text, and a UUID is stored
+    /// as text: both are read as their column's literals are. Text the column's
+    /// type does not read stays text, which compares with no value of the type.
+    fn record_column_value_for_predicate<'a>(
+        record: &'a ProximaRecord,
+        column: &CatalogColumn,
+        table_schema: &CatalogTableSchema,
+    ) -> Option<std::borrow::Cow<'a, ProximaValue>> {
+        use std::borrow::Cow;
 
-    fn proxima_value_to_predicate_text(value: &ProximaValue) -> String {
-        // Single source of truth shared with the record store (TD-110 Slice C),
-        // so the value rendered for a UNIQUE/PK index/probe matches the value
-        // rendered for predicate evaluation.
-        proxima_value_to_unique_text(value)
-    }
-
-    fn compare_catalog_value(
-        value: &str,
-        literal: &str,
-        operator: RelationalSelectPredicateOperator,
-        data_type: &ProximaType,
-    ) -> bool {
-        match data_type {
-            ProximaType::Boolean => {
-                let left = Self::normalize_bool_literal(value);
-                let right = Self::normalize_bool_literal(literal);
-                Self::compare_ordered_values(left, right, operator)
+        if let Some(value) = collection_columns::read(record, column, table_schema) {
+            return (!matches!(value, ProximaValue::Null))
+                .then(|| Self::typed_cell(Cow::Owned(value), column));
+        }
+        let stored = match record.props.get(&column.name) {
+            Some(ProximaTreeNode::Value(ProximaValue::Null)) => return None,
+            Some(ProximaTreeNode::Value(value)) => Cow::Borrowed(value),
+            _ if table_schema.primary_key.first() == Some(&column.name) => {
+                Cow::Owned(ProximaValue::String(record.oid.clone()))
             }
-            ProximaType::Int8
-            | ProximaType::Int16
-            | ProximaType::Int32
-            | ProximaType::Int64
-            | ProximaType::Float32
-            | ProximaType::Float64
-            | ProximaType::Decimal { .. } => {
-                let Ok(left) = value.parse::<f64>() else {
-                    return false;
-                };
-                let Ok(right) = literal.parse::<f64>() else {
-                    return false;
-                };
-                match operator {
-                    RelationalSelectPredicateOperator::Equal => (left - right).abs() < f64::EPSILON,
-                    RelationalSelectPredicateOperator::NotEqual => {
-                        (left - right).abs() >= f64::EPSILON
-                    }
-                    RelationalSelectPredicateOperator::LessThan => left < right,
-                    RelationalSelectPredicateOperator::LessThanOrEqual => left <= right,
-                    RelationalSelectPredicateOperator::GreaterThan => left > right,
-                    RelationalSelectPredicateOperator::GreaterThanOrEqual => left >= right,
+            _ => return None,
+        };
+        Some(Self::typed_cell(stored, column))
+    }
+
+    /// A stored cell in its column's type (see
+    /// [`Self::record_column_value_for_predicate`]).
+    fn typed_cell<'a>(
+        stored: std::borrow::Cow<'a, ProximaValue>,
+        column: &CatalogColumn,
+    ) -> std::borrow::Cow<'a, ProximaValue> {
+        // A collection's record may hold a value of another kind than its
+        // column declares, as REST received it: `5` in a text field, `1` in a
+        // boolean one. SQL shows the text of it, and that is what compares.
+        let text = match (&column.data_type, stored.as_ref()) {
+            (ProximaType::String, ProximaValue::String(_))
+            | (ProximaType::Boolean, ProximaValue::Boolean(_)) => return stored,
+            (_, ProximaValue::String(text)) => text.clone(),
+            (ProximaType::String | ProximaType::Boolean, other) => match other {
+                ProximaValue::Float32(value) => float4_text(*value),
+                ProximaValue::Float64(value) => float8_text(*value),
+                other => proxima_value_to_unique_text(other),
+            },
+            _ => return stored,
+        };
+        if matches!(column.data_type, ProximaType::String) {
+            return std::borrow::Cow::Owned(ProximaValue::String(text));
+        }
+        let literal = SqlValueLiteral::String(text);
+        Self::comparison_value(column, "=", &literal).map_or(stored, std::borrow::Cow::Owned)
+    }
+
+    /// The value `literal` has where it is compared with `column`, by the
+    /// rules PostgreSQL resolves `column operator literal` with: a quoted
+    /// string is read by the column type's input function, and any other
+    /// literal keeps its own type, for which an operator exists (`integer =
+    /// numeric`) or does not (42883). Read once, where the predicate is
+    /// resolved, so a literal the type cannot read is refused before any row
+    /// is.
+    fn comparison_value(
+        column: &CatalogColumn,
+        operator: &str,
+        literal: &SqlValueLiteral,
+    ) -> Result<ProximaValue> {
+        use proximadb_data_model::TimeUnit::Microsecond;
+
+        let no_operator = || {
+            undefined_operator(
+                &pg_type_name(&column.data_type),
+                operator,
+                &literal_type_name(literal),
+            )
+        };
+        let invalid_text = |text: &str| -> anyhow::Error {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::InvalidTextRepresentation,
+                format!(
+                    "invalid input syntax for type {}: \"{text}\"",
+                    pg_type_name(&column.data_type)
+                ),
+            )
+            .into()
+        };
+        // The operator is chosen by the two types, before any value is read.
+        if literal_type(literal).is_some_and(|ty| !types_compare(&ty, &column.data_type)) {
+            return Err(no_operator());
+        }
+        // Text its type or, untyped, the column's type reads.
+        let read_as = match literal {
+            SqlValueLiteral::Typed { data_type, text } => Some((data_type, text)),
+            SqlValueLiteral::String(text) => Some((&column.data_type, text)),
+            _ => None,
+        };
+        if let Some((data_type, text)) = read_as {
+            if let Some(value) = input_text::temporal_microseconds(data_type, text) {
+                let value = value?;
+                return Ok(match data_type {
+                    ProximaType::Date => ProximaValue::Date(i32::try_from(
+                        value.div_euclid(input_text::DAY_MICROSECONDS),
+                    )?),
+                    ProximaType::Time(_) => ProximaValue::Time(value, Microsecond),
+                    ProximaType::Timestamp(_) => ProximaValue::Timestamp(value, Microsecond),
+                    _ => ProximaValue::TimestampTz(value, Microsecond),
+                });
+            }
+            return match &column.data_type {
+                ProximaType::String => Ok(ProximaValue::String(text.clone())),
+                ProximaType::Boolean => pg_boolean_input(text)
+                    .map(ProximaValue::Boolean)
+                    .ok_or_else(|| invalid_text(text)),
+                ProximaType::Int8
+                | ProximaType::Int16
+                | ProximaType::Int32
+                | ProximaType::Int64 => {
+                    Self::integer_input(text, &column.data_type).map(ProximaValue::Int64)
                 }
-            }
-            _ => Self::compare_ordered_values(value.to_string(), literal.to_string(), operator),
-        }
-    }
-
-    fn normalize_bool_literal(value: &str) -> String {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "t" | "true" | "1" | "yes" | "on" => "t".to_string(),
-            "f" | "false" | "0" | "no" | "off" => "f".to_string(),
-            other => other.to_string(),
-        }
-    }
-
-    fn compare_ordered_values(
-        left: String,
-        right: String,
-        operator: RelationalSelectPredicateOperator,
-    ) -> bool {
-        match operator {
-            RelationalSelectPredicateOperator::Equal => left == right,
-            RelationalSelectPredicateOperator::NotEqual => left != right,
-            RelationalSelectPredicateOperator::LessThan => left < right,
-            RelationalSelectPredicateOperator::LessThanOrEqual => left <= right,
-            RelationalSelectPredicateOperator::GreaterThan => left > right,
-            RelationalSelectPredicateOperator::GreaterThanOrEqual => left >= right,
-        }
-    }
-
-    fn sql_like_matches(value: &str, pattern: &str) -> bool {
-        // Fast paths for common patterns. Only applied for pure-ASCII patterns
-        // where byte-indexed slicing is equivalent to char-indexed slicing; this
-        // preserves the char-based semantics of the DP path below for multi-byte
-        // patterns. `_` is not handled here because it requires per-position
-        // wildcard checking.
-        if pattern.is_ascii() && !pattern.contains('_') {
-            let bytes = pattern.as_bytes();
-            let pct_count = bytes.iter().filter(|&&b| b == b'%').count();
-            match pct_count {
-                0 => return value == pattern,
-                1 => {
-                    if bytes.first() == Some(&b'%') {
-                        return value.ends_with(&pattern[1..]);
-                    }
-                    if bytes.last() == Some(&b'%') {
-                        return value.starts_with(&pattern[..pattern.len() - 1]);
-                    }
-                    // Single `%` in the middle: fall through to DP.
+                ProximaType::Float32 | ProximaType::Float64 => {
+                    Self::literal_to_column_float(literal, &column.data_type)
                 }
-                2 if bytes.first() == Some(&b'%') && bytes.last() == Some(&b'%') => {
-                    return value.contains(&pattern[1..pattern.len() - 1]);
+                ProximaType::Decimal { .. } => {
+                    let number = pg_trim_space(text);
+                    DecimalRef::parse(number)
+                        .map(|_| ProximaValue::Decimal(number.to_string()))
+                        .ok_or_else(|| invalid_text(text))
                 }
-                _ => {}
-            }
+                ProximaType::Uuid => proximadb_data_model::parse_uuid_text(text)
+                    .map(ProximaValue::Uuid)
+                    .ok_or_else(|| invalid_text(text)),
+                ProximaType::Json
+                    if column.properties.get("json_encoding").map(String::as_str)
+                        != Some("jsonb") =>
+                {
+                    Err(undefined_operator("json", operator, "unknown"))
+                }
+                _ => Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::FeatureNotSupported,
+                    format!(
+                        "comparing column \"{}\" with a constant is not supported",
+                        column.name
+                    ),
+                )
+                .into()),
+            };
         }
-
-        Self::sql_like_matches_dp(value, pattern)
+        let float_column = matches!(
+            column.data_type,
+            ProximaType::Float32 | ProximaType::Float64
+        );
+        match literal {
+            SqlValueLiteral::Text(text) => Ok(ProximaValue::String(text.clone())),
+            SqlValueLiteral::Boolean(value) => Ok(ProximaValue::Boolean(*value)),
+            // A number against a float column is a double: one no double
+            // holds is refused (`f < 1e400` was true of every row).
+            SqlValueLiteral::Integer(_) | SqlValueLiteral::NumericText(_) if float_column => {
+                Self::literal_to_column_float(literal, &ProximaType::Float64)
+            }
+            // A float is compared as a double, whatever number the column is.
+            SqlValueLiteral::Float32(value) => Ok(ProximaValue::Float64(f64::from(*value))),
+            SqlValueLiteral::Float(value) => Ok(ProximaValue::Float64(*value)),
+            // Exact against an integer or a NUMERIC column. An integer against a
+            // NUMERIC one is a NUMERIC, as PostgreSQL promotes it: the column
+            // may store it as `3.00`, which no key or index probe for `3` finds.
+            SqlValueLiteral::Integer(value)
+                if matches!(column.data_type, ProximaType::Decimal { .. }) =>
+            {
+                Ok(ProximaValue::Decimal(value.to_string()))
+            }
+            SqlValueLiteral::Integer(value) => Ok(ProximaValue::Int64(*value)),
+            // A WHERE's number arrives as its token: `7` is an integer, so
+            // `id = 7` is a key lookup and no scan.
+            SqlValueLiteral::NumericText(text) => Ok(text
+                .parse()
+                .ok()
+                .filter(|_| !matches!(column.data_type, ProximaType::Decimal { .. }))
+                .map_or_else(|| ProximaValue::Decimal(text.clone()), ProximaValue::Int64)),
+            _ => Err(anyhow!("Unsupported value type in a comparison")),
+        }
     }
 
-    fn sql_like_matches_dp(value: &str, pattern: &str) -> bool {
-        let value: Vec<char> = value.chars().collect();
-        let pattern: Vec<char> = pattern.chars().collect();
-        let plen = pattern.len();
-        let vlen = value.len();
-
-        // Rolling-row DP: O(plen) extra memory instead of O(vlen * plen).
-        let mut prev = vec![false; plen + 1];
-        let mut cur = vec![false; plen + 1];
-        prev[0] = true;
-        for p in 1..=plen {
-            if pattern[p - 1] == '%' {
-                prev[p] = prev[p - 1];
-            }
+    /// [`Self::comparison_value`], or `None` for a NULL the operator takes.
+    fn comparison_operand(
+        column: &CatalogColumn,
+        operator: &str,
+        literal: &SqlValueLiteral,
+    ) -> Result<Option<ProximaValue>> {
+        match literal {
+            SqlValueLiteral::Null => Ok(None),
+            SqlValueLiteral::TypedNull(ty) if types_compare(ty, &column.data_type) => Ok(None),
+            _ => Self::comparison_value(column, operator, literal).map(Some),
         }
+    }
 
-        for v in 1..=vlen {
-            cur[0] = false;
-            for p in 1..=plen {
-                cur[p] = match pattern[p - 1] {
-                    '%' => cur[p - 1] || prev[p],
-                    '_' => prev[p - 1],
-                    ch => ch == value[v - 1] && prev[p - 1],
-                };
+    /// The values of an `IN` list. PostgreSQL gives a list of two or more one
+    /// type, the highest of its elements' and the column's, and reads each
+    /// element as that: in `r IN (0.1, 0.5)` on a REAL column `0.1` is the
+    /// real, where `r = 0.1` compares doubles. A list of types that do not
+    /// compare is an `=` each, one of which has no operator.
+    fn list_operands(
+        column: &CatalogColumn,
+        literals: &[SqlValueLiteral],
+    ) -> Result<Vec<Option<ProximaValue>>> {
+        let stated: Vec<ProximaType> = literals.iter().filter_map(literal_type).collect();
+        let highest = |rank: fn(&ProximaType) -> Option<u8>| {
+            let types = || stated.iter().chain([&column.data_type]);
+            types()
+                .all(|ty| rank(ty).is_some())
+                .then(|| types().max_by_key(|ty| rank(ty)).cloned())
+                .flatten()
+        };
+        let common = (literals.len() > 1)
+            .then(|| highest(number_rank).or_else(|| highest(instant_rank)))
+            .flatten();
+        let Some(common) = common else {
+            return literals
+                .iter()
+                .map(|literal| Self::comparison_operand(column, "=", literal))
+                .collect();
+        };
+        let list = CatalogColumn {
+            data_type: common,
+            ..column.clone()
+        };
+        literals
+            .iter()
+            .map(|literal| {
+                Ok(match (&list.data_type, literal) {
+                    (_, SqlValueLiteral::Null | SqlValueLiteral::TypedNull(_)) => None,
+                    (ProximaType::Float32, _) => {
+                        match Self::literal_to_column_float(literal, &list.data_type)? {
+                            ProximaValue::Float32(real) => {
+                                Some(ProximaValue::Float64(f64::from(real)))
+                            }
+                            value => Some(value),
+                        }
+                    }
+                    // Untyped text is read as the list's type, not the column's.
+                    (_, SqlValueLiteral::String(_)) => {
+                        Some(Self::comparison_value(&list, "=", literal)?)
+                    }
+                    (ProximaType::Float64, _) => {
+                        Some(Self::literal_to_column_float(literal, &list.data_type)?)
+                    }
+                    _ => Some(Self::comparison_value(column, "=", literal)?),
+                })
+            })
+            .collect()
+    }
+
+    /// Text read by an integer type's input function: 22P02 for text that is
+    /// not an integer, 22003 past the type's width.
+    fn integer_input(text: &str, data_type: &ProximaType) -> Result<i64> {
+        let (min, max) = match data_type {
+            ProximaType::Int8 | ProximaType::Int16 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+            ProximaType::Int32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            _ => (i64::MIN, i64::MAX),
+        };
+        let name = pg_type_name(data_type);
+        let (kind, message) = match pg_integer_input(text) {
+            IntegerInput::Value(value) if (min..=max).contains(&value) => return Ok(value),
+            IntegerInput::Value(_) | IntegerInput::OutOfRange => (
+                RelationalConstraintKind::NumericValueOutOfRange,
+                format!("value \"{text}\" is out of range for type {name}"),
+            ),
+            IntegerInput::Invalid => (
+                RelationalConstraintKind::InvalidTextRepresentation,
+                format!("invalid input syntax for type {name}: \"{text}\""),
+            ),
+        };
+        Err(RelationalConstraintViolation::new(kind, message).into())
+    }
+
+    /// The one value a column equal to `value` stores, for the kinds that have
+    /// one: `None` where equal values are stored in several forms (a NUMERIC's
+    /// scale, the unit of a time) or in none (`1.5` in an integer column). A
+    /// key or an index is probed only by it.
+    fn stored_form(value: &ProximaValue) -> Option<ProximaValue> {
+        match value {
+            ProximaValue::Int64(_) | ProximaValue::String(_) | ProximaValue::Boolean(_) => {
+                Some(value.clone())
             }
-            std::mem::swap(&mut prev, &mut cur);
+            ProximaValue::Uuid(bytes) => {
+                Some(ProximaValue::String(proximadb_data_model::uuid_text(bytes)))
+            }
+            _ => None,
         }
+    }
 
-        prev[plen]
+    /// The text a stored value is keyed by in a record's `oid`.
+    fn key_text(value: &ProximaValue) -> Option<String> {
+        proximadb_catalog::relational::encode_primary_key_tuple(std::slice::from_ref(value)).ok()
+    }
+
+    /// [`Self::stored_form`] of each value a WHERE's `=` or `IN` accepts, or
+    /// `None` when one has none. A literal the column cannot read probes
+    /// nothing here: the predicate tree refuses it.
+    fn probe_values(
+        column: &CatalogColumn,
+        literals: &[SqlValueLiteral],
+    ) -> Option<Vec<ProximaValue>> {
+        Self::list_operands(column, literals)
+            .ok()?
+            .iter()
+            .flatten()
+            .map(Self::stored_form)
+            .collect()
     }
 
     async fn resolve_table_write_source_metadata(
@@ -5690,8 +6367,7 @@ impl DmlService {
         // the next claim of the key, or by the startup sweep, once the durable
         // log provably lacks the row.
         let batch_result = match self
-            .record_store
-            .write_mutations(&table_schema, mutations, tenant_context)
+            .write_record_mutations(&table_schema, mutations, tenant_context)
             .await
         {
             Ok(batch_result) => batch_result,
@@ -5761,12 +6437,21 @@ impl DmlService {
         where_clause: Option<WhereClause>,
         tenant_context: Option<&TenantContext>,
     ) -> Result<DmlResult> {
-        let (catalog, table_id) = self
-            .resolve_existing_table(table_name, tenant_context)
+        let (catalog, table_id, table_schema) = self
+            .resolve_writable_table(table_name, tenant_context)
             .await?;
-
-        let table_schema = catalog.get_table(&table_id).await?;
-        Self::ensure_writable_layout(&table_schema)?;
+        // PostgreSQL validates the SET expressions at plan time, before the
+        // WHERE is known to match anything: a value outside the column's type
+        // is 22003 even when no row would change. NULL keeps its own
+        // nullability check below (per row); a column reference is value-ized
+        // per row as well.
+        for (column, value) in &assignments {
+            if matches!(value, SqlValueLiteral::Null | SqlValueLiteral::Column(_)) {
+                continue;
+            }
+            let value = self.effective_insert_literal(column, value, &table_schema)?;
+            self.literal_to_proxima_value_for_column(column, &value, &table_schema)?;
+        }
         let dml_lock_guard = self
             .acquire_table_dml_lock(&table_id, tenant_context, LockIntent::Write)
             .await?;
@@ -5885,8 +6570,7 @@ impl DmlService {
             .map(|record| TableRecordMutation::new(TableRecordMutationKind::Update, record))
             .collect::<Vec<_>>();
         let batch_result = self
-            .record_store
-            .write_mutations(&table_schema, mutations, tenant_context)
+            .write_record_mutations(&table_schema, mutations, tenant_context)
             .await?;
         if !batch_result.success {
             return Err(anyhow!(
@@ -5913,6 +6597,27 @@ impl DmlService {
         self.finish_dml_guards(dml_lock_guard.into_iter().chain(child_dml_locks))
             .await;
         Ok(result)
+    }
+
+    /// Resolve `table_name` in the caller's tenant scope, load its schema and
+    /// refuse a layout that cannot be written: the prologue UPDATE and DELETE
+    /// share.
+    async fn resolve_writable_table(
+        &self,
+        table_name: &str,
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<(
+        Arc<dyn proximadb_catalog::Catalog>,
+        TableIdentifier,
+        CatalogTableSchema,
+    )> {
+        let (catalog, table_id) = self
+            .resolve_existing_table(table_name, tenant_context)
+            .await?;
+
+        let table_schema = catalog.get_table(&table_id).await?;
+        Self::ensure_writable_layout(&table_schema)?;
+        Ok((catalog, table_id, table_schema))
     }
 
     /// Execute DELETE statement
@@ -6629,12 +7334,9 @@ impl DmlService {
         all_rows: bool,
         tenant_context: Option<&TenantContext>,
     ) -> Result<DmlResult> {
-        let (catalog, table_id) = self
-            .resolve_existing_table(table_name, tenant_context)
+        let (catalog, table_id, table_schema) = self
+            .resolve_writable_table(table_name, tenant_context)
             .await?;
-
-        let table_schema = catalog.get_table(&table_id).await?;
-        Self::ensure_writable_layout(&table_schema)?;
         let dml_lock_guard = self
             .acquire_table_dml_lock(&table_id, tenant_context, LockIntent::Write)
             .await?;
@@ -6758,8 +7460,7 @@ impl DmlService {
             .map(|record| TableRecordMutation::new(TableRecordMutationKind::Delete, record))
             .collect::<Vec<_>>();
         let batch_result = self
-            .record_store
-            .write_mutations(&table_schema, mutations, tenant_context)
+            .write_record_mutations(&table_schema, mutations, tenant_context)
             .await?;
         if !batch_result.success {
             return Err(anyhow!(
@@ -6953,7 +7654,7 @@ impl DmlService {
                 )
             })?;
             let existing_values = Self::existing_row_values(&existing, &table_schema)?;
-            let eval_row: proximadb_relational_types::RelationalRow = table_schema
+            let mut eval_row: proximadb_relational_types::RelationalRow = table_schema
                 .columns
                 .iter()
                 .map(|column| {
@@ -6969,6 +7670,9 @@ impl DmlService {
                         .unwrap_or(ProximaValue::Null)
                 }))
                 .collect();
+            for row in eval_row.chunks_mut(table_schema.columns.len().max(1)) {
+                proximadb_relational_types::read_uuid_cells(&update.schema, row);
+            }
             let funcs = proximadb_functions::builtins();
             if let Some(selection) = &update.selection {
                 let verdict = selection
@@ -6989,11 +7693,30 @@ impl DmlService {
             )?;
             let mut assigned = Vec::with_capacity(update.assignments.len());
             let mut assigned_timestamp_ns = None;
-            for (column_name, expr) in &update.assignments {
-                let value = expr.eval(&eval_row, funcs).map_err(|e| {
-                    Self::expr_error(&format!("ON CONFLICT DO UPDATE SET {column_name}"), e)
-                })?;
-                let value = self.coerce_assigned_value(column_name, value, &table_schema)?;
+            for (column_name, assignment) in &update.assignments {
+                let eval = |expr: &proximadb_relational_types::Expr| {
+                    expr.eval(&eval_row, funcs).map_err(|e| {
+                        Self::expr_error(&format!("ON CONFLICT DO UPDATE SET {column_name}"), e)
+                    })
+                };
+                let value = match assignment {
+                    BoundAssignment::Constant(value) => value.clone(),
+                    BoundAssignment::Scalar(expr) => {
+                        self.coerce_assigned_value(column_name, eval(expr)?, &table_schema)?
+                    }
+                    BoundAssignment::Decimal {
+                        expression,
+                        ordinals,
+                    } => {
+                        let result =
+                            Self::evaluate_decimal_assignment(expression, ordinals, &eval_row)?;
+                        self.literal_to_proxima_value_for_column(
+                            column_name,
+                            &result,
+                            &table_schema,
+                        )?
+                    }
+                };
                 if column_name == "timestamp" {
                     assigned_timestamp_ns = match &value {
                         ProximaValue::Timestamp(
@@ -7076,8 +7799,7 @@ impl DmlService {
         // the next claim of the key, or by the startup sweep, once the durable
         // log provably lacks the row.
         let batch_result = match self
-            .record_store
-            .write_mutations(&table_schema, mutations, tenant_context)
+            .write_record_mutations(&table_schema, mutations, tenant_context)
             .await
         {
             Ok(batch_result) => batch_result,
@@ -7156,7 +7878,9 @@ impl DmlService {
             ExprError::InvalidTextRepresentation { .. } => {
                 Some(RelationalConstraintKind::InvalidTextRepresentation)
             }
-            ExprError::ArithmeticOverflow => Some(RelationalConstraintKind::NumericValueOutOfRange),
+            ExprError::ArithmeticOverflow | ExprError::IntegerOverflow(_) => {
+                Some(RelationalConstraintKind::NumericValueOutOfRange)
+            }
             ExprError::TypeMismatch { .. } => Some(RelationalConstraintKind::DatatypeMismatch),
             ExprError::OperatorNotDefined { .. } | ExprError::UnaryOperatorNotDefined { .. } => {
                 Some(RelationalConstraintKind::UndefinedFunction)
@@ -7283,10 +8007,54 @@ impl DmlService {
             )
             .map_err(|e| {
                 let message = format!("ON CONFLICT DO UPDATE expression `{expr}`: {e}");
-                match e {
+                match &e {
                     proximadb_relational_frontend::FrontendError::ColumnNotFound(_) => {
                         RelationalConstraintViolation::new(
                             RelationalConstraintKind::UndefinedColumn,
+                            message,
+                        )
+                        .into()
+                    }
+                    // PostgreSQL: an unqualified name the target and the
+                    // proposed row both carry names two rows.
+                    proximadb_relational_frontend::FrontendError::AmbiguousColumn(name) => {
+                        RelationalConstraintViolation::new(
+                            RelationalConstraintKind::AmbiguousColumn,
+                            format!("column reference \"{name}\" is ambiguous"),
+                        )
+                        .into()
+                    }
+                    proximadb_relational_frontend::FrontendError::InvalidUuid(_) => {
+                        RelationalConstraintViolation::new(
+                            RelationalConstraintKind::InvalidTextRepresentation,
+                            e.to_string(),
+                        )
+                        .into()
+                    }
+                    proximadb_relational_frontend::FrontendError::InvalidLiteral(reason) => {
+                        RelationalConstraintViolation::new(
+                            RelationalConstraintKind::InvalidTextRepresentation,
+                            reason.as_str(),
+                        )
+                        .into()
+                    }
+                    proximadb_relational_frontend::FrontendError::Type(reason) => {
+                        RelationalConstraintViolation::new(
+                            RelationalConstraintKind::DatatypeMismatch,
+                            reason.as_str(),
+                        )
+                        .into()
+                    }
+                    proximadb_relational_frontend::FrontendError::UndefinedOperator(_) => {
+                        RelationalConstraintViolation::new(
+                            RelationalConstraintKind::UndefinedFunction,
+                            e.to_string(),
+                        )
+                        .into()
+                    }
+                    proximadb_relational_frontend::FrontendError::Unsupported(_) => {
+                        RelationalConstraintViolation::new(
+                            RelationalConstraintKind::FeatureNotSupported,
                             message,
                         )
                         .into()
@@ -7308,36 +8076,77 @@ impl DmlService {
                 )
                 .into());
             }
-            if bound.iter().any(|(seen, _)| seen == &column_name) {
-                return Err(RelationalConstraintViolation::new(
-                    RelationalConstraintKind::DuplicateColumn,
-                    format!("multiple assignments to same column \"{column_name}\""),
-                )
-                .into());
-            }
-            // `SET col = DEFAULT` — the column's declared default, typed as for INSERT.
+            // `SET col = DEFAULT` — the column's declared default — and a
+            // constant numeric expression (`SET fl = 2.5`, `-7`,
+            // `3000000000`, `2.5::int`, `5 / 2.0`) are assigned as INSERT
+            // assigns them: the NUMERIC token rounds half AWAY from zero into
+            // an integer column, a value past the type is 22003, a float cast
+            // rounds half to even. Lowered through the frontend instead, `2.5`
+            // is a double — half to even, 2 where PostgreSQL stores 3.
             let is_default = matches!(
                 expr,
                 sqlparser::ast::Expr::Identifier(ident)
                     if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("DEFAULT")
             );
-            let lowered = if is_default {
-                let literal = self.effective_insert_literal(
+            let column = Self::resolve_select_column(table_schema, &column_name)?;
+            let mismatch = |found: &str| -> anyhow::Error {
+                RelationalConstraintViolation::new(
+                    RelationalConstraintKind::DatatypeMismatch,
+                    format!(
+                        "column \"{column_name}\" is of type {} but expression is of type {found}",
+                        pg_type_name(&column.data_type)
+                    ),
+                )
+                .into()
+            };
+            // The type decides, not the row's value: a text expression that is
+            // NULL for this row is refused as well. Of the other types' columns
+            // only a written cast is known to be text: the engine names a CASE
+            // over a date and a quoted text by its first branch.
+            let scalar = types_compare(&column.data_type, &column.data_type);
+            let no_text = column.data_type == ProximaType::Uuid
+                || (scalar && column.data_type != ProximaType::String && is_written_cast(expr));
+            if no_text
+                && !is_default
+                && !is_untyped_literal(expr)
+                // The engine has no CHAR: the cast itself says it is a text.
+                && (is_written_text(expr)
+                    || lower(expr).is_ok_and(|value| value.result_type() == ProximaType::String))
+            {
+                return Err(mismatch("text"));
+            }
+            if column.data_type != ProximaType::String && yields_cut_text(expr) {
+                return Err(mismatch("text"));
+            }
+            let constant = if is_default {
+                Some(Ok(self.effective_insert_literal(
                     &column_name,
                     &SqlValueLiteral::Default,
                     table_schema,
-                )?;
-                let value =
-                    self.literal_to_proxima_value_for_column(&column_name, &literal, table_schema)?;
-                let ty = table_schema
-                    .columns
-                    .iter()
-                    .find(|column| column.name == column_name)
-                    .map(|column| column.data_type.clone())
-                    .ok_or_else(|| anyhow!("Column '{column_name}' does not exist"))?;
-                proximadb_relational_types::Expr::Literal { value, ty }
+                )?))
             } else {
-                lower(expr)?
+                Self::constant_dml_literal(expr)
+            };
+            let lowered = match constant {
+                // No number is a date or a time.
+                Some(Ok(literal))
+                    if !is_default
+                        && (instant_rank(&column.data_type).is_some()
+                            || matches!(column.data_type, ProximaType::Time(_)))
+                        && literal_type(&literal).is_some_and(|ty| number_rank(&ty).is_some()) =>
+                {
+                    return Err(mismatch(&literal_type_name(&literal)));
+                }
+                Some(Ok(literal)) => BoundAssignment::Constant(
+                    self.literal_to_proxima_value_for_column(&column_name, &literal, table_schema)?,
+                ),
+                // A typed error the fold produced (22012 division by zero,
+                // 22003 out of range, 22P02 bad text): PostgreSQL's own.
+                Some(Err(error)) => return Err(error),
+                None => {
+                    let folded = Self::fold_assignment_casts(expr)?;
+                    Self::bind_assignment_arithmetic(folded, &lower)?
+                }
             };
             bound.push((column_name, lowered));
         }
@@ -7345,7 +8154,179 @@ impl DmlService {
         Ok(BoundOnConflictUpdate {
             assignments: bound,
             selection,
+            schema: relational_schema,
         })
+    }
+
+    // Retain the cast's type, but replace a constant input with its already
+    // rounded integer. This works inside CASE and column-dependent expressions.
+    fn fold_assignment_casts(expr: &sqlparser::ast::Expr) -> Result<sqlparser::ast::Expr> {
+        use sqlparser::ast::{Expr, Value};
+        use std::ops::ControlFlow;
+        let mut folded = expr.clone();
+        let result = sqlparser::ast::visit_expressions_mut(&mut folded, |node| {
+            if matches!(node, Expr::Cast { .. }) {
+                match Self::constant_dml_literal(node) {
+                    Some(Err(e)) => return ControlFlow::Break(e),
+                    Some(Ok(SqlValueLiteral::Integer(n))) => {
+                        if let Expr::Cast { expr, .. } = node {
+                            **expr = Expr::Value(Value::Number(n.to_string(), false).into());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        match result {
+            ControlFlow::Break(error) => Err(error),
+            ControlFlow::Continue(()) => Ok(folded),
+        }
+    }
+
+    // Resolve references with the same frontend as scalar assignments. Only
+    // integer-column arithmetic with a fractional token needs deferred folding.
+    fn bind_assignment_arithmetic(
+        sql: sqlparser::ast::Expr,
+        lower: &impl Fn(&sqlparser::ast::Expr) -> Result<proximadb_relational_types::Expr>,
+    ) -> Result<BoundAssignment> {
+        use sqlparser::ast::{BinaryOperator as Op, Expr, Value};
+        use std::ops::ControlFlow;
+        let lowered = lower(&sql)?;
+        let mut ordinals = Vec::new();
+        let mut decimal = false;
+        let eligible = sqlparser::ast::visit_expressions(&sql, |node| {
+            match node {
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                    let Ok(proximadb_relational_types::Expr::Column(col)) = lower(node) else {
+                        return ControlFlow::Break(());
+                    };
+                    if !matches!(
+                        col.ty,
+                        ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64
+                    ) {
+                        return ControlFlow::Break(());
+                    }
+                    ordinals.push(col.ordinal);
+                }
+                Expr::Value(v) => {
+                    if let Value::Number(text, _) = &v.value {
+                        decimal |= text.contains(['.', 'e', 'E']);
+                    }
+                }
+                Expr::Nested(_)
+                | Expr::UnaryOp { .. }
+                | Expr::Cast { .. }
+                | Expr::BinaryOp {
+                    op: Op::Plus | Op::Minus | Op::Multiply | Op::Divide | Op::Modulo,
+                    ..
+                } => {}
+                _ => return ControlFlow::Break(()),
+            }
+            ControlFlow::Continue(())
+        });
+        if eligible.is_continue() && decimal && !ordinals.is_empty() {
+            Ok(BoundAssignment::Decimal {
+                expression: Box::new(sql),
+                ordinals,
+            })
+        } else {
+            Ok(BoundAssignment::Scalar(lowered))
+        }
+    }
+
+    // Substitute typed AST values, never SQL strings. Both visitors enumerate
+    // the same leaves in order. Fail closed if a bound column is unavailable.
+    fn evaluate_decimal_assignment(
+        sql: &sqlparser::ast::Expr,
+        ordinals: &[usize],
+        row: &[ProximaValue],
+    ) -> Result<SqlValueLiteral> {
+        use sqlparser::ast::{CastKind, DataType, Expr, Value};
+        use std::ops::ControlFlow;
+        let mut expression = sql.clone();
+        let mut positions = ordinals.iter();
+        let result = sqlparser::ast::visit_expressions_mut(&mut expression, |node| {
+            if matches!(node, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                let (value, data_type) = match positions.next().and_then(|i| row.get(*i)) {
+                    Some(ProximaValue::Null) => {
+                        *node = Expr::Value(Value::Null.into());
+                        return ControlFlow::Continue(());
+                    }
+                    Some(ProximaValue::Int16(v)) => (v.to_string(), DataType::SmallInt(None)),
+                    Some(ProximaValue::Int32(v)) => (v.to_string(), DataType::Integer(None)),
+                    Some(ProximaValue::Int64(v)) => (v.to_string(), DataType::BigInt(None)),
+                    _ => return ControlFlow::Break(()),
+                };
+                *node = Expr::Cast {
+                    kind: CastKind::Cast,
+                    data_type,
+                    format: None,
+                    expr: Box::new(Expr::Value(Value::Number(value, false).into())),
+                };
+            }
+            ControlFlow::Continue(())
+        });
+        if result.is_break() || positions.next().is_some() {
+            return Err(anyhow!("invalid integer binding in ON CONFLICT assignment"));
+        }
+        crate::query::sql_frontend::SqlFrontendParser::new()
+            .convert_expr_to_dml_literal(&expression)
+    }
+
+    /// A constant expression in a `DO UPDATE SET` expression — `2.5`, `-7`,
+    /// `+3000000000`, `2.5::int`, `CAST(2.5 AS int)`, `5 / 2.0` — folded with
+    /// INSERT's exact NUMERIC semantics by the DML parser. `Some(Ok(..))` for
+    /// a literal the fold produced, `Some(Err(..))` for a typed fold error
+    /// (22012 / 22003 / 22P02), `None` for anything else (column references,
+    /// function calls, unsupported arithmetic), which the frontend lowers.
+    fn constant_dml_literal(expr: &sqlparser::ast::Expr) -> Option<Result<SqlValueLiteral>> {
+        let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+        match parser.convert_expr_to_dml_literal(expr) {
+            Ok(
+                literal @ (SqlValueLiteral::Integer(_)
+                | SqlValueLiteral::NumericText(_)
+                | SqlValueLiteral::Float(_)
+                | SqlValueLiteral::Float32(_)
+                | SqlValueLiteral::Boolean(_)
+                | SqlValueLiteral::String(_)
+                | SqlValueLiteral::Text(_)
+                | SqlValueLiteral::Null
+                | SqlValueLiteral::Array(_)),
+            ) => Some(Ok(literal)),
+            // A column / function / DEFAULT / parameter is not constant
+            // here — but a `CASE` / `COALESCE` around a constant float cast
+            // still carries a cast the float input function reads (`$1` is
+            // `CAST('1e-400' AS DOUBLE PRECISION)` after Bind).
+            Ok(_) => Self::constant_float_cast_error(expr, &parser),
+            Err(error) if find_relational_constraint_violation(&error).is_some() => {
+                Some(Err(error))
+            }
+            Err(_) => Self::constant_float_cast_error(expr, &parser),
+        }
+    }
+
+    /// The float cast inside a `DO UPDATE SET` expression that is not
+    /// constant itself (`CASE …`, `COALESCE(…)`): every `CAST(… AS float)`
+    /// is read with the DML parser's float input function, so a token it
+    /// refuses (`1e-400` is 22003, `x` 22P02) is returned rather than
+    /// lowered to a stored 0 or Infinity by the relational frontend.
+    fn constant_float_cast_error(
+        expr: &sqlparser::ast::Expr,
+        parser: &crate::query::sql_frontend::SqlFrontendParser,
+    ) -> Option<Result<SqlValueLiteral>> {
+        let mut failure = None;
+        let _: std::ops::ControlFlow<()> = sqlparser::ast::visit_expressions(expr, |node| {
+            if matches!(node, sqlparser::ast::Expr::Cast { .. })
+                && let Err(error) = parser.convert_expr_to_dml_literal(node)
+                && find_relational_constraint_violation(&error).is_some()
+            {
+                failure = Some(error);
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        failure.map(Err)
     }
 
     /// TD-DML-3: coerce an evaluated `DO UPDATE` value to its column's type.
@@ -7376,8 +8357,14 @@ impl DmlService {
             | ProximaValue::Array(_)
             | ProximaValue::Map(_)
             | ProximaValue::Struct(_) => Ok(value),
+            // Stored as its text, whatever column takes it.
+            ProximaValue::Uuid(bytes)
+                if matches!(column.data_type, ProximaType::Uuid | ProximaType::String) =>
+            {
+                Ok(ProximaValue::String(proximadb_data_model::uuid_text(&bytes)))
+            }
             ProximaValue::String(text)
-                if !matches!(column.data_type, ProximaType::String | ProximaType::Uuid) =>
+                if !matches!(column.data_type, ProximaType::String) =>
             {
                 self.literal_to_proxima_value_for_column(
                     column_name,
@@ -7385,6 +8372,11 @@ impl DmlService {
                     table_schema,
                 )
                 .map_err(|e| {
+                    // Text read as its column's type keeps the SQLSTATE that
+                    // reading gave it (22003 for a number out of range).
+                    if find_relational_constraint_violation(&e).is_some() {
+                        return e;
+                    }
                     RelationalConstraintViolation::new(
                         RelationalConstraintKind::InvalidTextRepresentation,
                         format!(
@@ -7400,6 +8392,32 @@ impl DmlService {
             // text for the column type stays 22P02.
             other => proximadb_relational_types::cast_value(&other, &column.data_type).map_err(
                 |e| {
+                    // A value outside the column's type is 22003, as PostgreSQL
+                    // raises it ("integer out of range"), not a type mismatch.
+                    if matches!(
+                        e,
+                        proximadb_relational_types::ExprError::ArithmeticOverflow
+                            | proximadb_relational_types::ExprError::IntegerOverflow(_)
+                    ) {
+                        let message = match column.data_type {
+                            ProximaType::Int8 => "tinyint out of range".to_string(),
+                            ProximaType::Int16 => "smallint out of range".to_string(),
+                            ProximaType::Int32 => "integer out of range".to_string(),
+                            ProximaType::Int64 => "bigint out of range".to_string(),
+                            // PostgreSQL quotes the value for REAL:
+                            // `"1e300" is out of range for type real`.
+                            ProximaType::Float32 => format!(
+                                "\"{}\" is out of range for type real",
+                                Self::display_proxima_value(&other)
+                            ),
+                            _ => "value out of range".to_string(),
+                        };
+                        return RelationalConstraintViolation::new(
+                            RelationalConstraintKind::NumericValueOutOfRange,
+                            message,
+                        )
+                        .into();
+                    }
                     let message = format!(
                         "ON CONFLICT DO UPDATE: column '{column_name}' is of type {:?} but the expression is {other:?}: {e}",
                         column.data_type
@@ -7909,7 +8927,7 @@ impl DmlService {
 
             if col == "timestamp" {
                 created_at_ns = self
-                    .literal_to_timestamp(&effective_value)?
+                    .literal_to_timestamp(&effective_value, Self::column_type(col, table_schema))?
                     .map(|timestamp_ms| timestamp_ms.saturating_mul(1_000_000));
                 continue;
             }
@@ -7934,7 +8952,7 @@ impl DmlService {
         let typed_values = row_values.clone();
         let catalog_row =
             CatalogRow::validate(table_schema, row_values, &RelationalWriteProfile::oltp())?;
-        let record = catalog_row.to_mutation_record(
+        let mut record = catalog_row.to_mutation_record(
             table_schema,
             mutation_kind,
             RelationalRecordOptions {
@@ -7943,6 +8961,17 @@ impl DmlService {
                 ..RelationalRecordOptions::default()
             },
         )?;
+        if is_collection(table_schema) {
+            let row = std::mem::take(&mut record.props);
+            let values = row.into_iter().filter_map(|(name, node)| match node {
+                ProximaTreeNode::Value(value) => Some((name, value)),
+                ProximaTreeNode::Object(_) => None,
+            });
+            collection_columns::assign(&mut record.props, values, table_schema)?;
+            if !collection_columns::has_vector(&typed_values, table_schema) {
+                record.embeddings.clear();
+            }
+        }
         Ok((record, typed_values))
     }
 
@@ -8175,7 +9204,10 @@ impl DmlService {
                 table_schema,
             )?;
             if column_name == "timestamp"
-                && let Some(timestamp_ms) = self.literal_to_timestamp(&effective_value)?
+                && let Some(timestamp_ms) = self.literal_to_timestamp(
+                    &effective_value,
+                    Self::column_type(column_name, table_schema),
+                )?
             {
                 assigned_timestamp_ns = Some(timestamp_ms.saturating_mul(1_000_000));
             }
@@ -8220,14 +9252,12 @@ impl DmlService {
         // INSERT followed by an UPDATE within the same millisecond order the
         // UPDATE as OLDER under every ns-first comparator — the update was
         // invisible until another write.
-        let mut updated_at_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let updated_at_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         if let Some(timestamp_ns) = assigned_timestamp_ns {
             created_at_ns = Some(timestamp_ns);
-            updated_at_ns = timestamp_ns;
         }
-        for (column_name, value) in assigned {
-            row_values.insert(column_name, value);
-        }
+        row_values.extend(assigned.iter().cloned());
+        let has_vector = collection_columns::has_vector(&row_values, table_schema);
 
         let catalog_row =
             CatalogRow::validate(table_schema, row_values, &RelationalWriteProfile::oltp())?;
@@ -8269,9 +9299,36 @@ impl DmlService {
         // the tenant stamp and the row-level security envelope. Props are
         // rebuilt from the DECLARED columns only: an undeclared prop is a
         // dropped column's stale value (carrying it would let a later ADD
-        // COLUMN resurrect it), and write-path system metadata (pseudo-query
-        // props) is regenerated by the store on write.
+        // COLUMN resurrect it).
         if let ExistingRow::Envelope(previous) = existing {
+            // A collection's record is more than its declared columns (metadata
+            // the schema does not name, labels, refs): the new version is the
+            // previous record with the assigned values laid over it.
+            if is_collection(table_schema) {
+                let assigns_vector = assigned.iter().any(|(name, _)| {
+                    table_schema.columns.iter().any(|column| {
+                        column.name == *name
+                            && matches!(column.data_type, ProximaType::DenseVector { .. })
+                    })
+                });
+                let mut props = previous.props.clone();
+                collection_columns::assign(&mut props, assigned, table_schema)?;
+                return Ok(ProximaRecord {
+                    props,
+                    embeddings: match (assigns_vector, has_vector) {
+                        (true, true) => record.embeddings,
+                        (true, false) => Vec::new(),
+                        (false, _) => previous.embeddings.clone(),
+                    },
+                    record_version: record.record_version,
+                    created_at_ns: record.created_at_ns,
+                    updated_at_ns: record.updated_at_ns,
+                    method: record.method,
+                    tid: record.tid,
+                    sequence: record.sequence,
+                    ..previous.as_ref().clone()
+                });
+            }
             record.valid_from_ns = previous.valid_from_ns;
             record.valid_to_ns = previous.valid_to_ns;
             if record.tenant_id.is_empty() {
@@ -8285,13 +9342,25 @@ impl DmlService {
 
     /// TD-DML-3: the existing row's typed column values. From a full
     /// envelope they are the stored column props (every PK column and every
-    /// vector column exactly as written); from a `get_by_key` projection they
-    /// are reconstructed (lossy: one embedding, PK decoded from the key).
+    /// vector column exactly as written); a collection's record keeps its key and
+    /// vector outside its props, so there they are what SELECT reads. From a
+    /// `get_by_key` projection they are reconstructed (lossy: one embedding, PK
+    /// decoded from the key).
     fn existing_row_values(
         existing: &ExistingRow,
         table_schema: &CatalogTableSchema,
     ) -> Result<HashMap<String, ProximaValue>> {
         match existing {
+            ExistingRow::Envelope(record) if is_collection(table_schema) => {
+                let values = Self::project_one_record(record, table_schema, &table_schema.columns)?;
+                Ok(table_schema
+                    .columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .zip(values)
+                    .filter(|(_, value)| !matches!(value, ProximaValue::Null))
+                    .collect())
+            }
             ExistingRow::Envelope(record) => Ok(table_schema
                 .columns
                 .iter()
@@ -8607,6 +9676,7 @@ impl DmlService {
                         &table_schema.name,
                         &pk_values,
                     )?;
+                    legacy_replay::begin_write(&table_schema.name)?;
                     match cks
                         .put_if_absent(&id, &Oid(key.to_string()), Generation(0))
                         .await?
@@ -9364,8 +10434,7 @@ impl DmlService {
                         })
                         .collect::<Vec<_>>();
                     let result = self
-                        .record_store
-                        .write_mutations(&child_schema, mutations, tenant_context)
+                        .write_record_mutations(&child_schema, mutations, tenant_context)
                         .await?;
                     if !result.success {
                         return Err(anyhow!(
@@ -9440,8 +10509,7 @@ impl DmlService {
                         })
                         .collect::<Vec<_>>();
                     let result = self
-                        .record_store
-                        .write_mutations(&child_schema, mutations, tenant_context)
+                        .write_record_mutations(&child_schema, mutations, tenant_context)
                         .await?;
                     if !result.success {
                         return Err(anyhow!(
@@ -9611,7 +10679,75 @@ impl DmlService {
         Ok(())
     }
 
-    /// Extract IDs from WHERE clause using the catalog primary key.
+    async fn record_by_key(
+        &self,
+        table_schema: &CatalogTableSchema,
+        table_id_name: &str,
+        key: String,
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<Option<ProximaRecord>> {
+        let found = self
+            .record_store
+            .get_by_key(
+                table_schema,
+                TableRecordGetRequest {
+                    table_id: table_id_name.to_string(),
+                    key,
+                    include_vector: true,
+                    include_props: true,
+                },
+                tenant_context,
+                #[cfg(feature = "abac-policy")]
+                &ReadContext::system(SystemReadReason::Statistics, "dml [CLIENT-PLACEHOLDER]"),
+            )
+            .await?;
+        Ok(found.map(Self::rich_result_to_record))
+    }
+
+    /// The rows a `WHERE` that pins the primary key selects, fetched by key, or `None` when
+    /// they have to be scanned for.
+    ///
+    /// Only sound under a top-level conjunction: `extract_pk_candidate_ids` returns nothing
+    /// under a top-level OR, so `id = 5 OR status = 'x'` scans. Each candidate is re-checked
+    /// against the FULL tree before it counts as a match.
+    async fn records_found_by_key(
+        &self,
+        table_schema: &CatalogTableSchema,
+        table_id_name: &str,
+        limit: Option<usize>,
+        where_clause: &WhereClause,
+        tree: &RelationalPredicateTree,
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<Option<Vec<ProximaRecord>>> {
+        let candidates = self.extract_pk_candidate_ids(where_clause, table_schema)?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        // TD-RELIDEQ-1: with no declared key the "key" is the `id`/`record_id`
+        // fallback, which equals the record oid only for collections written
+        // through the record API. A keyless pgwire row has a generated oid, so a
+        // miss there proves nothing: fall through to the predicate scan.
+        let key_is_declared = Self::table_declares_primary_key(table_schema);
+        let mut fallback_key_missed = false;
+        let mut records = Vec::new();
+        for key in candidates {
+            if limit.is_some_and(|limit| records.len() >= limit) {
+                break;
+            }
+            let Some(record) = self
+                .record_by_key(table_schema, table_id_name, key, tenant_context)
+                .await?
+            else {
+                fallback_key_missed |= !key_is_declared;
+                continue;
+            };
+            if Self::eval_predicate_tree(&record, tree, table_schema) {
+                records.push(record);
+            }
+        }
+        Ok((!fallback_key_missed).then_some(records))
+    }
+
     /// Resolve the canonical OIDs of the rows an UPDATE/DELETE `WHERE` clause
     /// targets, honoring the FULL predicate (any catalog column), not just the
     /// primary key. Reuses the same predicate evaluator + scan push-down as
@@ -9625,60 +10761,30 @@ impl DmlService {
         tenant_context: Option<&TenantContext>,
     ) -> Result<Vec<String>> {
         let tree = self.where_clause_to_predicate_tree(where_clause, table_schema)?;
-        let primary_key = table_schema.primary_key.first().map(String::as_str);
 
-        // PK fast-path: when the WHERE pins primary-key `=`/`IN` candidates (only
-        // sound under a top-level conjunction — see `extract_pk_candidate_ids`),
-        // fetch them by key and keep only those that ALSO satisfy the full tree.
-        let pk_candidates = self.extract_pk_candidate_ids(where_clause, table_schema)?;
-        // TD-RELIDEQ-1: see `select_table_records_with_tree` — a miss on the
-        // `id`/`record_id` fallback key falls through to the predicate scan.
-        let key_is_declared = Self::table_declares_primary_key(table_schema);
-        let mut fallback_key_missed = false;
-        if !pk_candidates.is_empty() {
-            let mut ids = Vec::new();
-            for candidate in pk_candidates {
-                let Some(rich) = self
-                    .record_store
-                    .get_by_key(
-                        table_schema,
-                        TableRecordGetRequest {
-                            table_id: table_id_name.to_string(),
-                            key: candidate,
-                            include_vector: true,
-                            include_props: true,
-                        },
-                        tenant_context,
-                        #[cfg(feature = "abac-policy")]
-                        &ReadContext::system(
-                            SystemReadReason::Statistics,
-                            "dml [CLIENT-PLACEHOLDER]",
-                        ),
-                    )
-                    .await?
-                else {
-                    fallback_key_missed |= !key_is_declared;
-                    continue;
-                };
-                let record = Self::rich_result_to_record(rich);
-                if Self::eval_predicate_tree(&record, &tree, primary_key) {
-                    ids.push(record.oid);
-                }
-            }
-            if !fallback_key_missed {
-                return Ok(ids);
-            }
+        if let Some(records) = self
+            .records_found_by_key(
+                table_schema,
+                table_id_name,
+                None,
+                where_clause,
+                &tree,
+                tenant_context,
+            )
+            .await?
+        {
+            return Ok(records.into_iter().map(|record| record.oid).collect());
         }
 
         // No PK predicate: push the full predicate tree into the store scan.
-        let pred = |record: &ProximaRecord| Self::eval_predicate_tree(record, &tree, primary_key);
+        let pred = |record: &ProximaRecord| Self::eval_predicate_tree(record, &tree, table_schema);
         let predicate: Option<&proximadb_records::RecordScanPredicate<'_>> = Some(&pred);
         let records = self
             .record_store
             .scan_records_filtered(
                 table_schema,
                 TableRecordScanRequest {
-                    filter: predicate_tree_to_filter_expression(&tree),
+                    filter: predicate_tree_to_filter_expression(&tree, table_schema),
                     table_id: table_id_name.to_string(),
                     limit: None,
                     include_vector: true,
@@ -9719,52 +10825,35 @@ impl DmlService {
         if indexed.is_empty() {
             return Ok(None);
         }
-        let is_indexed = |column: &String| indexed.iter().any(|c| c == column);
+        // The text an index entry equal to the literal has: the index renders
+        // stored values the same way.
+        let probe_texts = |name: &str, literals: &[SqlValueLiteral]| {
+            let column = table_schema
+                .columns
+                .iter()
+                .find(|column| column.name == name && indexed.contains(&column.name))?;
+            Self::probe_values(column, literals)
+                .map(|values| values.iter().map(proxima_value_to_unique_text).collect())
+        };
         for condition in &where_clause.conditions {
-            match condition {
+            let (column, texts): (_, Option<Vec<String>>) = match condition {
                 Condition::Comparison {
                     column,
-                    operator,
+                    operator: ComparisonOperator::Equal,
                     value,
-                } if matches!(operator, ComparisonOperator::Equal)
-                    && is_indexed(column)
-                    && !Self::literal_is_null(value) =>
-                {
-                    return Ok(Some((
-                        column.clone(),
-                        vec![self.literal_to_secondary_text(value)?],
-                    )));
-                }
+                } => (column, probe_texts(column, std::slice::from_ref(value))),
                 Condition::In {
                     column,
                     values,
-                    negated,
-                } if !*negated && is_indexed(column) && !values.is_empty() => {
-                    let mut texts = Vec::with_capacity(values.len());
-                    for value in values {
-                        if Self::literal_is_null(value) {
-                            continue; // NULL never equals anything; skip the term
-                        }
-                        texts.push(self.literal_to_secondary_text(value)?);
-                    }
-                    if !texts.is_empty() {
-                        return Ok(Some((column.clone(), texts)));
-                    }
-                }
-                _ => {}
+                    negated: false,
+                } => (column, probe_texts(column, values)),
+                _ => continue,
+            };
+            if let Some(texts) = texts.filter(|texts| !texts.is_empty()) {
+                return Ok(Some((column.clone(), texts)));
             }
         }
         Ok(None)
-    }
-
-    /// Render a WHERE literal as secondary-index probe text, going through the
-    /// same `ProximaValue` → [`proxima_value_to_unique_text`] path the index uses
-    /// for stored values so probe text and indexed text are byte-identical. (TD-127.)
-    fn literal_to_secondary_text(&self, val: &SqlValueLiteral) -> Result<String> {
-        let value = self.literal_to_proxima_value(val)?;
-        Ok(crate::services::record_store::proxima_value_to_unique_text(
-            &value,
-        ))
     }
 
     /// Whether the table declares a primary key. Without one,
@@ -9810,30 +10899,38 @@ impl DmlService {
         let Some(primary_key_column) = Self::primary_key_column(table_schema) else {
             return Ok(Vec::new());
         };
+        let Some(key) = table_schema
+            .columns
+            .iter()
+            .find(|column| column.name == primary_key_column)
+        else {
+            return Ok(Vec::new());
+        };
+        let key_texts = |literals: &[SqlValueLiteral]| -> Vec<String> {
+            Self::probe_values(key, literals)
+                .and_then(|values| values.iter().map(Self::key_text).collect())
+                .unwrap_or_default()
+        };
         let mut ids = Vec::new();
         for condition in &where_clause.conditions {
             match condition {
                 Condition::Comparison {
                     column,
-                    operator,
+                    operator: ComparisonOperator::Equal,
                     value,
-                } if column == &primary_key_column
-                    && matches!(operator, ComparisonOperator::Equal) =>
-                {
-                    ids.push(self.literal_to_string(value)?);
+                } if column == &primary_key_column => {
+                    ids.extend(key_texts(std::slice::from_ref(value)));
                 }
                 Condition::In {
                     column,
                     values,
-                    negated,
-                } if column == &primary_key_column && !negated => {
-                    for v in values {
-                        ids.push(self.literal_to_string(v)?);
-                    }
-                }
+                    negated: false,
+                } if column == &primary_key_column => ids.extend(key_texts(values)),
                 _ => {}
             }
         }
+        ids.sort_unstable();
+        ids.dedup();
         Ok(ids)
     }
 
@@ -9867,112 +10964,152 @@ impl DmlService {
             .iter()
             .map(|condition| self.condition_to_predicate_tree(condition, table_schema))
             .collect::<Result<Vec<_>>>()?;
-        Ok(if children.len() == 1 {
-            children.pop().expect("len == 1")
-        } else {
-            match operator {
-                LogicalOperator::And => RelationalPredicateTree::And(children),
-                LogicalOperator::Or => RelationalPredicateTree::Or(children),
-            }
+        if children.len() == 1
+            && let Some(single) = children.pop()
+        {
+            return Ok(single);
+        }
+        Ok(match operator {
+            LogicalOperator::And => RelationalPredicateTree::And(children),
+            LogicalOperator::Or => RelationalPredicateTree::Or(children),
         })
     }
 
     /// Lower one `Condition` into a resolved predicate tree node. `BETWEEN`
     /// expands to `>= low AND <= high` (negated → `Not`); `Nested` recurses.
-    #[allow(clippy::expect_used)] // infallible: guarded by len/shape check above
     fn condition_to_predicate_tree(
         &self,
         condition: &Condition,
         table_schema: &CatalogTableSchema,
     ) -> Result<RelationalPredicateTree> {
-        // Resolve a single column-leaf condition into a tree `Leaf`.
-        let leaf = |column: &str,
-                    cond: RelationalSelectPredicateCondition|
+        let leaf = |column: &CatalogColumn, condition| {
+            RelationalPredicateTree::Leaf(Box::new(RelationalSelectPredicate {
+                column: column.clone(),
+                condition,
+            }))
+        };
+        // A comparison with NULL is NULL, which no row satisfies. The WHERE
+        // grammar here has no NOT above a comparison (NOT BETWEEN is expanded
+        // below), so "never true" is that answer: an empty OR.
+        let never = || RelationalPredicateTree::Or(Vec::new());
+        // Every constant is read, and its operator found, before a NULL settles
+        // the condition: `i IN ('x', NULL)` is 22P02, `t = NULL::date` 42883.
+        let comparison = |column: &CatalogColumn,
+                          operator: RelationalSelectPredicateOperator,
+                          literal: &SqlValueLiteral|
          -> Result<RelationalPredicateTree> {
-            let resolved = Self::resolve_select_predicates(
-                table_schema,
-                &[RelationalSelectPredicateInput {
-                    column_name: column.to_string(),
-                    condition: cond,
-                }],
-            )?;
-            Ok(RelationalPredicateTree::Leaf(
-                resolved
-                    .into_iter()
-                    .next()
-                    .expect("one input → one predicate"),
-            ))
+            Ok(
+                match Self::comparison_operand(column, operator.symbol(), literal)? {
+                    Some(literal) => leaf(
+                        column,
+                        RelationalSelectPredicateCondition::Comparison { operator, literal },
+                    ),
+                    None => never(),
+                },
+            )
         };
         match condition {
             Condition::Comparison {
                 column,
                 operator,
                 value,
-            } => leaf(
-                column,
-                RelationalSelectPredicateCondition::Comparison {
-                    operator: Self::map_comparison_operator(*operator),
-                    literal: self.literal_to_string(value)?,
-                },
+            } => comparison(
+                Self::resolve_select_column(table_schema, column)?,
+                Self::map_comparison_operator(*operator),
+                value,
             ),
             Condition::In {
                 column,
                 values,
                 negated,
             } => {
-                let literals = values
-                    .iter()
-                    .map(|value| self.literal_to_string(value))
-                    .collect::<Result<Vec<_>>>()?;
-                leaf(
+                let column = Self::resolve_select_column(table_schema, column)?;
+                let values = Self::list_operands(column, values)?;
+                // `x IN (…, NULL)` is true only through its other values, and
+                // `x NOT IN (…, NULL)` is never true.
+                let has_null = values.iter().any(Option::is_none);
+                let literals: Vec<_> = values.into_iter().flatten().collect();
+                if has_null && (*negated || literals.is_empty()) {
+                    return Ok(never());
+                }
+                Ok(leaf(
                     column,
                     RelationalSelectPredicateCondition::In {
                         literals,
                         negated: *negated,
                     },
-                )
+                ))
             }
             Condition::Like {
                 column,
                 pattern,
+                escape,
                 negated,
-            } => leaf(
-                column,
-                RelationalSelectPredicateCondition::Like {
-                    pattern: pattern.clone(),
-                    negated: *negated,
-                },
-            ),
-            Condition::IsNull { column, negated } => leaf(
-                column,
+            } => {
+                // `~~` is defined for text only: on a column of any other
+                // type there is no operator (42883), whatever the pattern —
+                // a NULL pattern included, as PostgreSQL resolves the
+                // operator before it folds. The legacy reader used to
+                // evaluate it (`i LIKE '1'` matched, and a compound
+                // `NOT LIKE NULL OR …` deleted every row).
+                let column_type = Self::resolve_select_column(table_schema, column)?;
+                let operator = if *negated { "!~~" } else { "~~" };
+                match pattern {
+                    // A NULL pattern makes LIKE and NOT LIKE unknown.
+                    SqlValueLiteral::Null | SqlValueLiteral::TypedNull(ProximaType::String)
+                        if matches!(column_type.data_type, ProximaType::String) =>
+                    {
+                        Ok(never())
+                    }
+                    SqlValueLiteral::String(text) | SqlValueLiteral::Text(text)
+                        if matches!(column_type.data_type, ProximaType::String) =>
+                    {
+                        Ok(leaf(
+                            column_type,
+                            RelationalSelectPredicateCondition::Like {
+                                pattern: LikeMatcher::with_escape(text, *escape)?,
+                                negated: *negated,
+                            },
+                        ))
+                    }
+                    // No operator for a column of another type, nor for a
+                    // pattern of another type (`text ~~ integer`).
+                    _ => Err(undefined_operator(
+                        &pg_type_name(&column_type.data_type),
+                        operator,
+                        &literal_type_name(pattern),
+                    )),
+                }
+            }
+            Condition::IsNull { column, negated } => Ok(leaf(
+                Self::resolve_select_column(table_schema, column)?,
                 RelationalSelectPredicateCondition::IsNull { negated: *negated },
-            ),
+            )),
             Condition::Between {
                 column,
                 low,
                 high,
                 negated,
             } => {
-                // col BETWEEN low AND high  ≡  col >= low AND col <= high
-                let ge = leaf(
-                    column,
-                    RelationalSelectPredicateCondition::Comparison {
-                        operator: RelationalSelectPredicateOperator::GreaterThanOrEqual,
-                        literal: self.literal_to_string(low)?,
-                    },
-                )?;
-                let le = leaf(
-                    column,
-                    RelationalSelectPredicateCondition::Comparison {
-                        operator: RelationalSelectPredicateOperator::LessThanOrEqual,
-                        literal: self.literal_to_string(high)?,
-                    },
-                )?;
-                let between = RelationalPredicateTree::And(vec![ge, le]);
+                use RelationalSelectPredicateOperator as Op;
+
+                let column = Self::resolve_select_column(table_schema, column)?;
+                // `low <= col AND col <= high`. NOT BETWEEN is its two sides
+                // (`col < low OR col > high`), NOT `Not(between)`: inverting the
+                // AND would make a NULL column value, false through both
+                // bounds, evaluate true, where `NOT BETWEEN` is NULL. A NULL
+                // bound leaves the first never true and the second its other
+                // side.
                 Ok(if *negated {
-                    RelationalPredicateTree::Not(Box::new(between))
+                    RelationalPredicateTree::Or(vec![
+                        comparison(column, Op::LessThan, low)?,
+                        comparison(column, Op::GreaterThan, high)?,
+                    ])
                 } else {
-                    between
+                    RelationalPredicateTree::And(vec![
+                        comparison(column, Op::GreaterThanOrEqual, low)?,
+                        comparison(column, Op::LessThanOrEqual, high)?,
+                    ])
                 })
             }
             Condition::Nested {
@@ -10065,8 +11202,9 @@ impl DmlService {
         if let Ok(value) = trimmed.parse::<i64>() {
             return Ok(SqlValueLiteral::Integer(value));
         }
-        if let Ok(value) = trimmed.parse::<f64>() {
-            return Ok(SqlValueLiteral::Float(value));
+        // A wider number keeps its exact text (see `convert_value_to_dml_literal`).
+        if is_number_like(trimmed) {
+            return Ok(SqlValueLiteral::NumericText(trimmed.to_string()));
         }
         if (trimmed.starts_with('{') || trimmed.starts_with('['))
             && let Ok(json) = serde_json::from_str(trimmed)
@@ -10102,9 +11240,18 @@ impl DmlService {
     /// Convert SqlValueLiteral to string
     fn literal_to_string(&self, val: &SqlValueLiteral) -> Result<String> {
         match val {
-            SqlValueLiteral::String(s) => Ok(s.clone()),
+            // A NUMERIC token assigned to TEXT is rendered by the numeric
+            // output function (`1e3` → `1000`, `5e-1` → `0.5`, `0e1` → `0`),
+            // never verbatim; a quoted string keeps its exact text.
+            SqlValueLiteral::NumericText(s) => {
+                Ok(Self::numeric_output_text(s).unwrap_or_else(|| s.clone()))
+            }
+            SqlValueLiteral::String(s) | SqlValueLiteral::Text(s) => Ok(s.clone()),
             SqlValueLiteral::Integer(i) => Ok(i.to_string()),
-            SqlValueLiteral::Float(f) => Ok(f.to_string()),
+            // A float value assigned to TEXT is rendered by its float output
+            // function (float8out / float4out: shortest round-trip digits).
+            SqlValueLiteral::Float(f) => Ok(float8_text(*f)),
+            SqlValueLiteral::Float32(f) => Ok(float4_text(*f)),
             SqlValueLiteral::Boolean(b) => Ok(b.to_string()),
             SqlValueLiteral::Null => Err(anyhow!("Cannot convert NULL to string")),
             _ => Err(anyhow!("Unsupported value type for string conversion")),
@@ -10131,6 +11278,7 @@ impl DmlService {
                 arr.iter()
                     .map(|v| match v {
                         SqlValueLiteral::Float(f) => ensure_finite(*f as f32),
+                        SqlValueLiteral::Float32(f) => ensure_finite(*f),
                         SqlValueLiteral::Integer(i) => ensure_finite(*i as f32),
                         _ => Err(anyhow!("Vector elements must be numeric")),
                     })
@@ -10159,46 +11307,55 @@ impl DmlService {
         }
     }
 
-    /// Convert SqlValueLiteral to timestamp
-    fn literal_to_timestamp(&self, val: &SqlValueLiteral) -> Result<Option<i64>> {
+    /// A literal as the milliseconds a timestamp column of `data_type` keeps
+    /// (a TIMESTAMP ignores a written zone; any other type is read as an
+    /// instant).
+    fn literal_to_timestamp(
+        &self,
+        val: &SqlValueLiteral,
+        data_type: &ProximaType,
+    ) -> Result<Option<i64>> {
+        const INSTANT: ProximaType =
+            ProximaType::TimestampTz(proximadb_data_model::TimeUnit::Millisecond);
         match val {
             SqlValueLiteral::Null => Ok(None),
             SqlValueLiteral::Integer(i) => Ok(Some(*i)),
-            SqlValueLiteral::String(s) => {
-                // Accept RFC3339 (with TZ) first, then standard SQL naive timestamp
-                // spellings (`YYYY-MM-DD HH:MM:SS[.fff]` or with a `T` separator,
-                // treated as UTC) and a bare date. `TIMESTAMP '2016-01-01 00:00:00'`
-                // literals (no TZ) are standard SQL and dense in time-series data.
-                use chrono::{DateTime, NaiveDate, NaiveDateTime};
-                let s = s.trim();
-                if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-                    return Ok(Some(dt.timestamp_millis()));
-                }
-                for fmt in [
-                    "%Y-%m-%d %H:%M:%S%.f",
-                    "%Y-%m-%d %H:%M:%S",
-                    "%Y-%m-%dT%H:%M:%S%.f",
-                    "%Y-%m-%dT%H:%M:%S",
-                ] {
-                    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
-                        return Ok(Some(ndt.and_utc().timestamp_millis()));
-                    }
-                }
-                if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-                    return Ok(Some(
-                        d.and_hms_opt(0, 0, 0)
-                            .ok_or_else(|| anyhow!("internal: bad midnight"))?
-                            .and_utc()
-                            .timestamp_millis(),
-                    ));
-                }
-                Err(anyhow!("Invalid timestamp format: {s}"))
+            SqlValueLiteral::String(text) => {
+                let data_type = match data_type {
+                    ProximaType::Timestamp(_) => data_type,
+                    _ => &INSTANT,
+                };
+                input_text::temporal_microseconds(data_type, text)
+                    .transpose()
+                    .map(|value| value.map(|micros| micros.div_euclid(1_000)))
             }
             SqlValueLiteral::Function { name, .. } if name.eq_ignore_ascii_case("NOW") => {
                 Ok(Some(chrono::Utc::now().timestamp_millis()))
             }
             _ => Err(anyhow!("Invalid timestamp value")),
         }
+    }
+
+    /// The type of a named column; text where the table has none of the name.
+    fn column_type<'a>(name: &str, table_schema: &'a CatalogTableSchema) -> &'a ProximaType {
+        table_schema
+            .columns
+            .iter()
+            .find(|column| column.name == name)
+            .map_or(&ProximaType::String, |column| &column.data_type)
+    }
+
+    /// A UUID's text in the one form it is stored and keyed by.
+    fn uuid_text(text: &str) -> Result<String> {
+        proximadb_data_model::parse_uuid_text(text)
+            .map(|bytes| proximadb_data_model::uuid_text(&bytes))
+            .ok_or_else(|| {
+                RelationalConstraintViolation::new(
+                    RelationalConstraintKind::InvalidTextRepresentation,
+                    format!("invalid input syntax for type uuid: \"{text}\""),
+                )
+                .into()
+            })
     }
 
     fn literal_to_proxima_value_for_column(
@@ -10215,57 +11372,83 @@ impl DmlService {
             return self.literal_to_proxima_value(val);
         };
 
+        // A boolean for a column of another type is PostgreSQL's 42804 on
+        // every write path; a string column alone takes it, as an assignment
+        // cast to text.
+        if matches!(val, SqlValueLiteral::Boolean(_))
+            && !matches!(column.data_type, ProximaType::Boolean | ProximaType::String)
+            && let Some(column_type) = pg_column_type_name(&column.data_type)
+        {
+            return Err(datatype_mismatch(column_name, column_type, "boolean"));
+        }
+        // So is a typed text for a column of any type but text.
+        if matches!(val, SqlValueLiteral::Text(_))
+            && !matches!(column.data_type, ProximaType::String)
+        {
+            let column_type = pg_type_name(&column.data_type);
+            return Err(datatype_mismatch(column_name, &column_type, "text"));
+        }
+
         match &column.data_type {
             ProximaType::Boolean => match val {
                 SqlValueLiteral::Boolean(value) => Ok(ProximaValue::Boolean(*value)),
                 SqlValueLiteral::Null if column.nullable => Ok(ProximaValue::Null),
+                // An untyped quoted text is read by boolean's input function
+                // (`'true'`, `'1'`, `' off '`), as PostgreSQL reads it.
+                SqlValueLiteral::String(text) => match pg_boolean_input(text) {
+                    Some(value) => Ok(ProximaValue::Boolean(value)),
+                    None => Err(RelationalConstraintViolation::new(
+                        RelationalConstraintKind::InvalidTextRepresentation,
+                        format!("invalid input syntax for type boolean: \"{text}\""),
+                    )
+                    .into()),
+                },
+                // A number for a boolean column is 42804, as PostgreSQL's is.
+                SqlValueLiteral::Integer(value) => Err(datatype_mismatch(
+                    column_name,
+                    "boolean",
+                    if i32::try_from(*value).is_ok() {
+                        "integer"
+                    } else {
+                        "bigint"
+                    },
+                )),
+                SqlValueLiteral::NumericText(_) => {
+                    Err(datatype_mismatch(column_name, "boolean", "numeric"))
+                }
+                SqlValueLiteral::Float(_) => Err(datatype_mismatch(
+                    column_name,
+                    "boolean",
+                    "double precision",
+                )),
+                SqlValueLiteral::Float32(_) => {
+                    Err(datatype_mismatch(column_name, "boolean", "real"))
+                }
                 _ => Err(anyhow!("Column '{}' expects boolean", column_name)),
             },
-            ProximaType::Int8 => {
+            ProximaType::Int8 | ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64 => {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
                     return Ok(ProximaValue::Null);
                 }
-                self.literal_to_i64(val)
-                    .map(|v| ProximaValue::Int8(v as i8))
+                Self::literal_to_column_integer(val, &column.data_type)
             }
-            ProximaType::Int16 => {
+            ProximaType::Float32 | ProximaType::Float64 => {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
                     return Ok(ProximaValue::Null);
                 }
-                self.literal_to_i64(val)
-                    .map(|v| ProximaValue::Int16(v as i16))
-            }
-            ProximaType::Int32 => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
-                self.literal_to_i64(val)
-                    .map(|v| ProximaValue::Int32(v as i32))
-            }
-            ProximaType::Int64 => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
-                self.literal_to_i64(val).map(ProximaValue::Int64)
-            }
-            ProximaType::Float32 => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
-                self.literal_to_f64(val)
-                    .map(|v| ProximaValue::Float32(v as f32))
-            }
-            ProximaType::Float64 => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
-                self.literal_to_f64(val).map(ProximaValue::Float64)
+                Self::literal_to_column_float(val, &column.data_type)
             }
             ProximaType::String | ProximaType::Uuid => {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
                     return Ok(ProximaValue::Null);
                 }
-                self.literal_to_string(val).map(ProximaValue::String)
+                let text = self.literal_to_string(val)?;
+                if matches!(column.data_type, ProximaType::Uuid) {
+                    Self::uuid_text(&text)
+                } else {
+                    Ok(text)
+                }
+                .map(ProximaValue::String)
             }
             ProximaType::Json => {
                 let json = match val {
@@ -10304,30 +11487,54 @@ impl DmlService {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
                     return Ok(ProximaValue::Null);
                 }
-                self.literal_to_i64(val).map(|value| {
-                    ProximaValue::Time(value, proximadb_data_model::TimeUnit::Millisecond)
-                })
+                let milliseconds = match val {
+                    SqlValueLiteral::String(text) => {
+                        input_text::temporal_microseconds(&column.data_type, text)
+                            .transpose()?
+                            .map(|micros| match micros.div_euclid(1_000) {
+                                // Arrow and Parquet hold a time below 24:00.
+                                86_400_000 => Err(RelationalConstraintViolation::new(
+                                    RelationalConstraintKind::FeatureNotSupported,
+                                    "storing the time 24:00:00 is not supported",
+                                )),
+                                milliseconds => Ok(milliseconds),
+                            })
+                            .transpose()?
+                    }
+                    _ => None,
+                };
+                milliseconds
+                    .map_or_else(|| self.literal_to_i64(val), Ok)
+                    .map(|value| {
+                        ProximaValue::Time(value, proximadb_data_model::TimeUnit::Millisecond)
+                    })
             }
-            ProximaType::Timestamp(_) => self.literal_to_timestamp(val).map(|value| {
-                value
-                    .map(|timestamp| {
-                        ProximaValue::Timestamp(
-                            timestamp,
-                            proximadb_data_model::TimeUnit::Millisecond,
-                        )
+            ProximaType::Timestamp(_) => {
+                self.literal_to_timestamp(val, &column.data_type)
+                    .map(|value| {
+                        value
+                            .map(|timestamp| {
+                                ProximaValue::Timestamp(
+                                    timestamp,
+                                    proximadb_data_model::TimeUnit::Millisecond,
+                                )
+                            })
+                            .unwrap_or(ProximaValue::Null)
                     })
-                    .unwrap_or(ProximaValue::Null)
-            }),
-            ProximaType::TimestampTz(_) => self.literal_to_timestamp(val).map(|value| {
-                value
-                    .map(|timestamp| {
-                        ProximaValue::TimestampTz(
-                            timestamp,
-                            proximadb_data_model::TimeUnit::Millisecond,
-                        )
+            }
+            ProximaType::TimestampTz(_) => {
+                self.literal_to_timestamp(val, &column.data_type)
+                    .map(|value| {
+                        value
+                            .map(|timestamp| {
+                                ProximaValue::TimestampTz(
+                                    timestamp,
+                                    proximadb_data_model::TimeUnit::Millisecond,
+                                )
+                            })
+                            .unwrap_or(ProximaValue::Null)
                     })
-                    .unwrap_or(ProximaValue::Null)
-            }),
+            }
             ProximaType::Decimal { precision, scale } => {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
                     return Ok(ProximaValue::Null);
@@ -10338,16 +11545,43 @@ impl DmlService {
                 // that is not a number or overflows the declared precision.
                 // Numeric literals reach here as f64 (exact to 15 significant
                 // digits; TD-SEAM-1 residual for wider decimals).
-                let text = self.literal_to_string(val)?;
+                let text = match val {
+                    SqlValueLiteral::Float(value) if value.is_finite() => {
+                        crate::core::pg_numeric::float8_digits(*value)
+                    }
+                    SqlValueLiteral::Float32(value) if value.is_finite() => {
+                        crate::core::pg_numeric::float4_digits(*value)
+                    }
+                    other => self.literal_to_string(other)?,
+                };
+                // A numeric token's form is read first, as PostgreSQL's
+                // numeric input reads it (`0e10000000000` is beyond the
+                // format, not 0). Quoted text is read as before.
+                if let SqlValueLiteral::NumericText(token) = val
+                    && Self::numeric_literal_overflows(token)
+                {
+                    return Err(Self::numeric_format_overflow());
+                }
                 proximadb_storage_common::proxima_arrow::canonical_decimal_text(
                     &text, *precision, *scale,
                 )
                 .map(ProximaValue::Decimal)
                 .ok_or_else(|| {
-                    anyhow!(
-                        "value '{text}' for column '{column_name}' is not a valid \
-                         DECIMAL({precision},{scale})"
-                    )
+                    let (kind, message) = if DecimalRef::parse(&text).is_some() {
+                        (
+                            RelationalConstraintKind::NumericValueOutOfRange,
+                            format!(
+                                "numeric field overflow: \"{text}\" does not fit \
+                                 NUMERIC({precision},{scale})"
+                            ),
+                        )
+                    } else {
+                        (
+                            RelationalConstraintKind::InvalidTextRepresentation,
+                            format!("invalid input syntax for type numeric: \"{text}\""),
+                        )
+                    };
+                    RelationalConstraintViolation::new(kind, message).into()
                 })
             }
             ProximaType::SparseVector { .. } => Err(anyhow!(
@@ -10368,11 +11602,15 @@ impl DmlService {
 
     fn literal_to_proxima_value(&self, val: &SqlValueLiteral) -> Result<ProximaValue> {
         match val {
-            SqlValueLiteral::Null => Ok(ProximaValue::Null),
+            SqlValueLiteral::Null | SqlValueLiteral::TypedNull(_) => Ok(ProximaValue::Null),
             SqlValueLiteral::Boolean(value) => Ok(ProximaValue::Boolean(*value)),
             SqlValueLiteral::Integer(value) => Ok(ProximaValue::Int64(*value)),
             SqlValueLiteral::Float(value) => Ok(ProximaValue::Float64(*value)),
-            SqlValueLiteral::String(value) => Ok(ProximaValue::String(value.clone())),
+            SqlValueLiteral::Float32(value) => Ok(ProximaValue::Float32(*value)),
+            SqlValueLiteral::NumericText(value) => Ok(ProximaValue::Decimal(value.clone())),
+            SqlValueLiteral::String(text)
+            | SqlValueLiteral::Text(text)
+            | SqlValueLiteral::Typed { text, .. } => Ok(ProximaValue::String(text.clone())),
             SqlValueLiteral::Binary(value) => Ok(ProximaValue::Binary(value.clone())),
             SqlValueLiteral::Json(value) => Ok(ProximaValue::Json(value.clone())),
             SqlValueLiteral::Array(values) => values
@@ -10400,9 +11638,455 @@ impl DmlService {
         }
     }
 
+    /// Shared lexical validation for arithmetic, integer assignment and text output.
+    pub(crate) fn decimal_token(text: &str) -> Option<(bool, &str, &str, i64)> {
+        let (negative, integer_part, fraction_part, exponent) = decimal_token_parts(text)?;
+        Some((
+            negative,
+            integer_part,
+            fraction_part,
+            exponent_i64(exponent)?,
+        ))
+    }
+
+    /// Whether a NUMERIC literal's written form is beyond PostgreSQL's numeric
+    /// format — 22003 `value overflows numeric format`, which PostgreSQL
+    /// raises at parse analysis before any column or cast reads the value:
+    /// an exponent of 2^30 or more in magnitude (`0e10000000000`, where
+    /// `0e1000000000` is `0`), a display scale past 16383 digits (`1.0e-16383`),
+    /// or a nonzero value with more than 131072 integer digits (`1e131072`,
+    /// where `0.1e131072` and `0.01e131073` are `1e131071`). Zero is zero
+    /// whatever a positive exponent within the format says.
+    pub(crate) fn numeric_literal_overflows(text: &str) -> bool {
+        let Some((_, integer_part, fraction_part, exponent)) = decimal_token_parts(text) else {
+            return false;
+        };
+        // An exponent too wide for an i64 is beyond the format, whatever its digits.
+        let Some(exponent) = exponent_i64(exponent) else {
+            return true;
+        };
+        if exponent.unsigned_abs() >= 1 << 30 {
+            return true;
+        }
+        let scale = i64::try_from(fraction_part.len()).ok();
+        if scale
+            .and_then(|digits| digits.checked_sub(exponent))
+            .is_some_and(|scale| scale > 16_383)
+        {
+            return true;
+        }
+        let digits = format!("{integer_part}{fraction_part}");
+        if digits.bytes().all(|byte| byte == b'0') {
+            return false;
+        }
+        // The value's integer digits: the decimal point's position in the
+        // digit string (the integer part's width, shifted by the exponent)
+        // less the digits before its first significant one.
+        let Some(point) = i64::try_from(integer_part.len())
+            .ok()
+            .and_then(|width| width.checked_add(exponent))
+        else {
+            return true;
+        };
+        let leading_zeros = i64::try_from(digits.bytes().take_while(|byte| *byte == b'0').count())
+            .unwrap_or(i64::MAX);
+        point - leading_zeros > 131_072
+    }
+
+    /// 22003 for a NUMERIC literal beyond the numeric format.
+    pub(crate) fn numeric_format_overflow() -> anyhow::Error {
+        RelationalConstraintViolation::new(
+            RelationalConstraintKind::NumericValueOutOfRange,
+            "value overflows numeric format",
+        )
+        .into()
+    }
+
+    /// Assign a literal to an integer column as PostgreSQL does: a value
+    /// outside the column's type is 22003 (never wrapped into range), a
+    /// fractional number rounds half away from zero (`2.5` → 3, as a NUMERIC
+    /// literal does), and text is read as `int4in` reads it — surrounding
+    /// whitespace ignored, anything else that is not an integer 22P02.
+    /// The exact parts of a NUMERIC literal token — `[sign] digits[.digits]
+    /// [e[sign]digits]` — with the fraction already rounded half away from
+    /// zero, as PostgreSQL's NUMERIC → integer assignment does. `None` when
+    /// the text is not that shape or the magnitude exceeds i128 (no integer
+    /// column this serves can hold it).
+    pub(crate) fn exact_decimal_parts(text: &str) -> Option<(i128, bool)> {
+        let (negative, integer_part, fraction_part, exponent) = Self::decimal_token(text)?;
+        // Shift the decimal point by the exponent: a positive exponent
+        // appends zeros, a negative one moves digits into the fraction.
+        let shift = i64::try_from(fraction_part.len())
+            .ok()?
+            .checked_sub(exponent)?;
+        let mut digits = format!("{integer_part}{fraction_part}");
+        // Zero is zero whatever its exponent says (`0e200`): no shift of it
+        // can leave i128, and it rounds to 0.
+        if digits.bytes().all(|byte| byte == b'0') {
+            return Some((0, negative));
+        }
+        let (integer_text, fraction_text) = if shift <= 0 {
+            if shift < -100 {
+                return None;
+            }
+            digits.push_str(&"0".repeat(usize::try_from(-shift).ok()?));
+            (digits.as_str(), "")
+        } else if let Some(at) = usize::try_from(shift).ok().and_then(|shift| {
+            if shift <= digits.len() {
+                Some(digits.len() - shift)
+            } else {
+                None
+            }
+        }) {
+            let (integer_text, fraction_text) = digits.split_at(at);
+            (integer_text, fraction_text)
+        } else {
+            // A zero comes between the point and the first digit (`5e-2`): the
+            // value is below 0.1.
+            return Some((0, negative));
+        };
+        let integer_text = if integer_text.is_empty() {
+            "0"
+        } else {
+            integer_text
+        };
+        let mut magnitude: i128 = integer_text.parse().ok()?;
+        if !fraction_text.is_empty() && fraction_text.as_bytes()[0] >= b'5' {
+            magnitude = magnitude.checked_add(1)?;
+        }
+        Some((magnitude, negative))
+    }
+
+    /// The numeric output function's text of an exact NUMERIC token
+    /// (`[sign] digits[.digits][e[sign]digits]`): the value in plain decimal
+    /// notation, no exponent (`1e3` → `1000`, `5e-1` → `0.5`, `0e1` → `0`,
+    /// `2.5e2` → `250`, `.0e5` → `0`), keeping the token's fractional scale
+    /// (`2.50` stays `2.50`). `None` when the token is not that shape or the
+    /// expansion is absurdly wide (a sign of a hostile exponent).
+    pub(crate) fn numeric_output_text(text: &str) -> Option<String> {
+        let (negative, integer_part, fraction_part, exponent) = Self::decimal_token(text)?;
+        let digits = format!("{integer_part}{fraction_part}");
+        // The output scale: the token's fraction digits less its exponent
+        // (`2.50` keeps two, `2.50e1` one, `1e3` none), never below zero.
+        let scale = i64::try_from(fraction_part.len())
+            .ok()?
+            .checked_sub(exponent)?;
+        // Zero is zero whatever its exponent says (`0e200`, `.0e5` are `0`),
+        // rendered at the output scale (`0.0` is `0.0`).
+        if digits.bytes().all(|byte| byte == b'0') {
+            if scale <= 0 {
+                return Some("0".to_string());
+            }
+            let scale = usize::try_from(scale).ok()?;
+            if scale > 10_000 {
+                return None;
+            }
+            return Some(format!("0.{}", "0".repeat(scale)));
+        }
+        // The decimal point's position in `digits`: `integer_part.len()` digits
+        // before it, shifted by the exponent.
+        let point = i64::try_from(integer_part.len()).ok()? + exponent;
+        // A hostile exponent (`1e999999999`) must not build a string of that
+        // length; the caller keeps the token verbatim instead.
+        if !(-10_000..=10_000).contains(&point) {
+            return None;
+        }
+        let mut out = String::with_capacity(digits.len() + 4);
+        if negative {
+            out.push('-');
+        }
+        if point <= 0 {
+            out.push_str("0.");
+            out.extend(std::iter::repeat_n('0', usize::try_from(-point).ok()?));
+            out.push_str(&digits);
+        } else {
+            let point = usize::try_from(point).ok()?;
+            // The integer part's leading zeros are not printed (`0.5e1` is 5).
+            let integer = if point >= digits.len() {
+                let mut integer = digits.clone();
+                integer.extend(std::iter::repeat_n('0', point - digits.len()));
+                integer
+            } else {
+                digits[..point].to_string()
+            };
+            let integer = integer.trim_start_matches('0');
+            out.push_str(if integer.is_empty() { "0" } else { integer });
+            if point < digits.len() {
+                out.push('.');
+                out.push_str(&digits[point..]);
+            }
+        }
+        Some(out)
+    }
+
+    fn literal_to_column_integer(val: &SqlValueLiteral, ty: &ProximaType) -> Result<ProximaValue> {
+        let (type_name, min, max) = match ty {
+            ProximaType::Int8 => ("tinyint", i64::from(i8::MIN), i64::from(i8::MAX)),
+            ProximaType::Int16 => ("smallint", i64::from(i16::MIN), i64::from(i16::MAX)),
+            ProximaType::Int32 => ("integer", i64::from(i32::MIN), i64::from(i32::MAX)),
+            ProximaType::Int64 => ("bigint", i64::MIN, i64::MAX),
+            other => return Err(anyhow!("{other:?} is not an integer type")),
+        };
+        let out_of_range = |message: String| -> anyhow::Error {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::NumericValueOutOfRange,
+                message,
+            )
+            .into()
+        };
+        let type_out_of_range = || out_of_range(format!("{type_name} out of range"));
+        let from_float = |number: f64| -> Result<i64> {
+            // A float4/float8 value assigned to an integer column rounds
+            // half to EVEN (PostgreSQL's float→int assignment is `rint`):
+            // 2.5 → 2, 3.5 → 4, 0.5 → 0. A NUMERIC literal never reaches
+            // this arm — it is the exact text below, which rounds half away
+            // from zero as NUMERIC does.
+            let rounded = number.round_ties_even();
+            if rounded.is_finite()
+                && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&rounded)
+            {
+                // In range, checked above: the cast is exact.
+                Ok(rounded as i64)
+            } else {
+                Err(type_out_of_range())
+            }
+        };
+        let value = match val {
+            SqlValueLiteral::Integer(value) => *value,
+            SqlValueLiteral::Float(value) => from_float(*value)?,
+            SqlValueLiteral::Float32(value) => from_float(f64::from(*value))?,
+            SqlValueLiteral::NumericText(text) => {
+                // The exact NUMERIC token (the parser keeps it as text
+                // precisely because an f64 parse wrapped -9223372036854775809
+                // into i64::MIN and lost the .5 of 4611686018427387904.5).
+                // PostgreSQL reads it as NUMERIC and rounds half away from
+                // zero; a magnitude beyond i128 cannot fit any integer type
+                // here and is refused.
+                let (magnitude, negative) =
+                    Self::exact_decimal_parts(text.trim()).ok_or_else(type_out_of_range)?;
+                let signed = if negative { -magnitude } else { magnitude };
+                let value = i64::try_from(signed).map_err(|_| type_out_of_range())?;
+                if value < min || value > max {
+                    return Err(type_out_of_range());
+                }
+                value
+            }
+            SqlValueLiteral::String(text) => {
+                let text_out_of_range = || {
+                    out_of_range(format!(
+                        "value \"{text}\" is out of range for type {type_name}"
+                    ))
+                };
+                let value = match pg_trim_space(text).parse::<i64>() {
+                    Ok(value) => value,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::num::IntErrorKind::PosOverflow
+                                | std::num::IntErrorKind::NegOverflow
+                        ) =>
+                    {
+                        return Err(text_out_of_range());
+                    }
+                    Err(_) => {
+                        return Err(RelationalConstraintViolation::new(
+                            RelationalConstraintKind::InvalidTextRepresentation,
+                            format!("invalid input syntax for type {type_name}: \"{text}\""),
+                        )
+                        .into());
+                    }
+                };
+                if value < min || value > max {
+                    return Err(text_out_of_range());
+                }
+                value
+            }
+            SqlValueLiteral::Null => return Err(anyhow!("Cannot convert NULL to integer")),
+            _ => return Err(anyhow!("Expected integer literal")),
+        };
+        Ok(match ty {
+            ProximaType::Int8 => {
+                ProximaValue::Int8(i8::try_from(value).map_err(|_| type_out_of_range())?)
+            }
+            ProximaType::Int16 => {
+                ProximaValue::Int16(i16::try_from(value).map_err(|_| type_out_of_range())?)
+            }
+            ProximaType::Int32 => {
+                ProximaValue::Int32(i32::try_from(value).map_err(|_| type_out_of_range())?)
+            }
+            _ => ProximaValue::Int64(value),
+        })
+    }
+
+    /// Whether a numeric token's mantissa is all zeros (`0e200`, `0.0e10`,
+    /// `-0e-400`): such a value is zero whatever its exponent says, so it is
+    /// never an underflow and no shift of it can leave i128.
+    fn mantissa_is_zero(text: &str) -> bool {
+        let mantissa = text.split(['e', 'E']).next().unwrap_or(text);
+        mantissa
+            .bytes()
+            .all(|byte| !byte.is_ascii_digit() || byte == b'0')
+    }
+
+    /// Assign a literal to a REAL / DOUBLE PRECISION column as PostgreSQL
+    /// does: text is read with surrounding whitespace ignored (22P02 when it
+    /// is not a number), and a finite value the type cannot hold — one that
+    /// would become infinity or, being non-zero, zero — is 22003, never stored
+    /// rounded to `inf` or `0`. A NUMERIC token is quoted in the message
+    /// (float4in / float8in); a float value — a `CAST(… AS float8)` — gets
+    /// float84's own `value out of range: overflow|underflow`.
+    fn literal_to_column_float(val: &SqlValueLiteral, ty: &ProximaType) -> Result<ProximaValue> {
+        let type_name = match ty {
+            ProximaType::Float32 => "real",
+            ProximaType::Float64 => "double precision",
+            other => return Err(anyhow!("{other:?} is not a floating-point type")),
+        };
+        let invalid = |text: &str| -> anyhow::Error {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::InvalidTextRepresentation,
+                format!("invalid input syntax for type {type_name}: \"{text}\""),
+            )
+            .into()
+        };
+        let parse = |text: &str| -> Result<f64> {
+            pg_trim_space(text)
+                .parse::<f64>()
+                .map_err(|_| invalid(text))
+        };
+        let out_of_range = |message: String| -> anyhow::Error {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::NumericValueOutOfRange,
+                message,
+            )
+            .into()
+        };
+        let quoted_out_of_range = || {
+            out_of_range(format!(
+                "\"{}\" is out of range for type {type_name}",
+                Self::literal_display(val)
+            ))
+        };
+        // A REAL literal is parsed as f32 straight from the text: an f64
+        // first parse double-rounds values within 1 ulp of the f32 overflow
+        // threshold (`3.4028235677973366e38`, which PostgreSQL stores as
+        // FLT_MAX, became infinity here).
+        if matches!(ty, ProximaType::Float32)
+            && let SqlValueLiteral::NumericText(text) = val
+        {
+            let real = text.trim().parse::<f32>().map_err(|_| invalid(text))?;
+            if (real.is_infinite() && !names_infinity(text))
+                || (real == 0.0 && !Self::mantissa_is_zero(text))
+            {
+                return Err(quoted_out_of_range());
+            }
+            // A NUMERIC has no negative zero: `-0.0 + 0.0` is `0.0`.
+            return Ok(ProximaValue::Float32(real + 0.0));
+        }
+        // A REAL-width float is already one.
+        if matches!(ty, ProximaType::Float32)
+            && let SqlValueLiteral::Float32(real) = val
+        {
+            return Ok(ProximaValue::Float32(*real));
+        }
+        let text = match val {
+            SqlValueLiteral::NumericText(text) | SqlValueLiteral::String(text) => Some(text),
+            _ => None,
+        };
+        let value = match val {
+            SqlValueLiteral::Float(value) => *value,
+            // PostgreSQL rounds int8 → float the same way.
+            SqlValueLiteral::Integer(value) => *value as f64,
+            SqlValueLiteral::Float32(value) => f64::from(*value),
+            SqlValueLiteral::NumericText(text) => parse(text)? + 0.0,
+            SqlValueLiteral::String(text) => parse(text)?,
+            SqlValueLiteral::Null => return Err(anyhow!("Cannot convert NULL to float")),
+            _ => return Err(anyhow!("Expected numeric literal")),
+        };
+        // `inf`/`infinity`/`nan` words (any case, optional sign) are the
+        // float input function's own spellings and name a value; a float
+        // value that carries one (an explicit cast) is kept in either width.
+        // A number (`1e309`, `'1e400'`) that parses to a
+        // non-finite value is 22003, and so is a non-zero value that
+        // underflows to zero (`1e-400`), as float8in / float4in raise it.
+        let spelled_non_finite = match val {
+            SqlValueLiteral::Float(_) | SqlValueLiteral::Float32(_) => true,
+            SqlValueLiteral::String(text) | SqlValueLiteral::NumericText(text) => {
+                value.is_nan() || names_infinity(text)
+            }
+            _ => false,
+        };
+        if !value.is_finite() && !spelled_non_finite {
+            return Err(quoted_out_of_range());
+        }
+        if value == 0.0 && text.is_some_and(|text| !Self::mantissa_is_zero(text)) {
+            return Err(quoted_out_of_range());
+        }
+        if matches!(ty, ProximaType::Float64) {
+            return Ok(ProximaValue::Float64(value));
+        }
+        // A double narrowing to REAL: overflow and underflow are 22003 with
+        // float84's message; a NUMERIC text (parsed as f64 above only when
+        // it is a String) is quoted instead.
+        let real = value as f32;
+        if (value.is_finite() && real.is_infinite()) || (value != 0.0 && real == 0.0) {
+            return Err(match val {
+                SqlValueLiteral::Float(_)
+                | SqlValueLiteral::Float32(_)
+                | SqlValueLiteral::Integer(_) => out_of_range(if real.is_infinite() {
+                    "value out of range: overflow".to_string()
+                } else {
+                    "value out of range: underflow".to_string()
+                }),
+                _ => quoted_out_of_range(),
+            });
+        }
+        Ok(ProximaValue::Float32(real))
+    }
+
+    /// The text of a `ProximaValue`, as an error message quotes it.
+    fn display_proxima_value(value: &ProximaValue) -> String {
+        match value {
+            ProximaValue::Int8(value) => value.to_string(),
+            ProximaValue::Int16(value) => value.to_string(),
+            ProximaValue::Int32(value) => value.to_string(),
+            ProximaValue::Int64(value) => value.to_string(),
+            ProximaValue::Float32(value) => value.to_string(),
+            ProximaValue::Float64(value) => value.to_string(),
+            ProximaValue::String(value) => value.clone(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// The text of a numeric literal, as an error message quotes it.
+    fn literal_display(val: &SqlValueLiteral) -> String {
+        match val {
+            SqlValueLiteral::Integer(value) => value.to_string(),
+            SqlValueLiteral::Float(value) => value.to_string(),
+            SqlValueLiteral::Float32(value) => value.to_string(),
+            SqlValueLiteral::NumericText(text) | SqlValueLiteral::String(text) => text.clone(),
+            other => format!("{other:?}"),
+        }
+    }
+
     fn literal_to_i64(&self, val: &SqlValueLiteral) -> Result<i64> {
         match val {
             SqlValueLiteral::Integer(value) => Ok(*value),
+            SqlValueLiteral::NumericText(text) => {
+                let (magnitude, negative) = Self::exact_decimal_parts(text).ok_or_else(|| {
+                    RelationalConstraintViolation::new(
+                        RelationalConstraintKind::NumericValueOutOfRange,
+                        "bigint out of range".to_string(),
+                    )
+                })?;
+                let signed = if negative { -magnitude } else { magnitude };
+                i64::try_from(signed).map_err(|_| {
+                    RelationalConstraintViolation::new(
+                        RelationalConstraintKind::NumericValueOutOfRange,
+                        "bigint out of range".to_string(),
+                    )
+                    .into()
+                })
+            }
             SqlValueLiteral::String(value) => value
                 .parse()
                 .map_err(|e| anyhow!("Invalid integer literal '{}': {}", value, e)),
@@ -10413,36 +12097,25 @@ impl DmlService {
 
     /// Coerce a DML literal to a DATE stored as days since the Unix epoch.
     /// Accepts an integer (already a day count) or an ISO-8601 `YYYY-MM-DD`
-    /// string (the form `DATE '1995-02-15'` literals lower to). Parsing to a
+    /// string (the form `DATE '1995-02-15'` literals lower to), whose time of
+    /// day, where it has one, is dropped. Parsing to a
     /// real day count — rather than stuffing the string in — keeps the column a
     /// true Date32 through materialization, so DataFusion compares it correctly
     /// against `DATE '...'` predicates.
     fn literal_to_date_days(&self, val: &SqlValueLiteral) -> Result<i32> {
         match val {
-            SqlValueLiteral::Integer(value) => Ok(*value as i32),
-            SqlValueLiteral::String(value) => {
-                let date = chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
-                    .map_err(|e| anyhow!("Invalid DATE literal '{}': {}", value, e))?;
-                let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-                    .ok_or_else(|| anyhow!("internal: bad epoch date"))?;
-                Ok(date.signed_duration_since(epoch).num_days() as i32)
-            }
+            SqlValueLiteral::Integer(value) => i32::try_from(*value).map_err(|_| {
+                RelationalConstraintViolation::new(
+                    RelationalConstraintKind::NumericValueOutOfRange,
+                    format!("date day count {value} out of range"),
+                )
+                .into()
+            }),
+            SqlValueLiteral::String(text) => input_text::date_days(text),
             SqlValueLiteral::Null => Err(anyhow!("Cannot convert NULL to date")),
             _ => Err(anyhow!(
                 "Expected date literal (integer days or 'YYYY-MM-DD')"
             )),
-        }
-    }
-
-    fn literal_to_f64(&self, val: &SqlValueLiteral) -> Result<f64> {
-        match val {
-            SqlValueLiteral::Float(value) => Ok(*value),
-            SqlValueLiteral::Integer(value) => Ok(*value as f64),
-            SqlValueLiteral::String(value) => value
-                .parse()
-                .map_err(|e| anyhow!("Invalid float literal '{}': {}", value, e)),
-            SqlValueLiteral::Null => Err(anyhow!("Cannot convert NULL to float")),
-            _ => Err(anyhow!("Expected numeric literal")),
         }
     }
 
@@ -10457,7 +12130,21 @@ impl DmlService {
             SqlValueLiteral::Float(f) => serde_json::Number::from_f64(*f)
                 .map(serde_json::Value::Number)
                 .ok_or_else(|| anyhow!("Invalid float value")),
-            SqlValueLiteral::String(s) => Ok(serde_json::Value::String(s.clone())),
+            SqlValueLiteral::Float32(f) => serde_json::Number::from_f64(f64::from(*f))
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| anyhow!("Invalid float value")),
+            SqlValueLiteral::String(s) | SqlValueLiteral::Text(s) => {
+                Ok(serde_json::Value::String(s.clone()))
+            }
+            // A NUMERIC token too wide for i64: parse exactly (an f64 parse
+            // would lose `4611686018427387904.5` to `…904`).
+            SqlValueLiteral::NumericText(text) => {
+                let number = text
+                    .trim()
+                    .parse::<serde_json::Number>()
+                    .map_err(|e| anyhow!("Invalid number '{text}' for JSON: {e}"))?;
+                Ok(serde_json::Value::Number(number))
+            }
             SqlValueLiteral::Json(j) => Ok(j.clone()),
             SqlValueLiteral::Array(arr) => {
                 let json_arr: Result<Vec<_>> =
@@ -10523,6 +12210,8 @@ impl crate::services::ddl::TableMaterializer for DmlTableMaterializer {
     }
 }
 
+pub(crate) mod input_text;
+pub mod like_pattern;
 mod materialize_append;
 mod materialize_dv_plan;
 mod materialize_stream;
@@ -10544,6 +12233,189 @@ pub(crate) fn kernel_distance_metric(
         Catalog::InnerProduct => Kernel::DotProduct,
         Catalog::L1 => Kernel::Manhattan,
     }
+}
+
+/// Whether `text` has the shape of a numeric literal (`12`, `-12.5`, `1e3`),
+/// for column DEFAULTs: a wider number keeps its exact text instead of going
+/// through an f64.
+fn is_number_like(text: &str) -> bool {
+    let rest = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let mantissa = match rest.find(['e', 'E']) {
+        Some(at) => {
+            let exponent = rest[at + 1..]
+                .strip_prefix(['+', '-'])
+                .unwrap_or(&rest[at + 1..]);
+            if exponent.is_empty() || !exponent.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+            &rest[..at]
+        }
+        None => rest,
+    };
+    let (integer_part, fraction_part) = match mantissa.split_once('.') {
+        Some((integer_part, fraction_part)) => (integer_part, fraction_part),
+        None => (mantissa, ""),
+    };
+    let any_digit = !integer_part.is_empty() || !fraction_part.is_empty();
+    any_digit
+        && integer_part.bytes().all(|byte| byte.is_ascii_digit())
+        && fraction_part.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Whether a text is one of the words the float input functions read as an
+/// infinity, in any case and with a sign.
+pub(crate) fn names_infinity(text: &str) -> bool {
+    let word = pg_trim_space(text).trim_start_matches(['+', '-']);
+    word.eq_ignore_ascii_case("inf") || word.eq_ignore_ascii_case("infinity")
+}
+
+/// `text` without the surrounding white space PostgreSQL's numeric input
+/// functions (`int4in`, `float8in`, …) skip: C `isspace`, so the vertical tab
+/// too, which `str::trim_ascii` keeps.
+pub(crate) fn pg_trim_space(text: &str) -> &str {
+    text.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C'))
+}
+
+/// How PostgreSQL's integer input functions (`int2in`, `int4in`, `int8in`;
+/// `numutils.c`) read a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntegerInput {
+    /// The value, within bigint.
+    Value(i64),
+    /// Well-formed but beyond bigint (`99999999999999999999`,
+    /// `0x1_0000_0000_0000_0000`): out of range for every integer type.
+    OutOfRange,
+    /// Not an integer's text.
+    Invalid,
+}
+
+/// Read `text` as PostgreSQL's integer input functions do: the surrounding
+/// white space [`pg_trim_space`] skips, an optional sign, then digits —
+/// decimal, or with a `0x` / `0o` / `0b` prefix (either case) hexadecimal,
+/// octal or binary — that a single `_` may separate wherever a digit, or the
+/// prefix, precedes it and a digit follows (`1_000`, `0x1_F`, `0x_7fff` are
+/// 1000, 31 and 32767; `1_`, `_1`, `1__000`, `0x`, `1e3`, `2.5` are not
+/// integers' text). A parameter's text, and a cast operand, read this way
+/// (`'1_000'::int4` is 1000).
+pub(crate) fn pg_integer_input(text: &str) -> IntegerInput {
+    let Some((negative, magnitude)) = pg_integer_parts(text) else {
+        return IntegerInput::Invalid;
+    };
+    let signed = magnitude
+        .and_then(|magnitude| i128::try_from(magnitude).ok())
+        .map(|magnitude| if negative { -magnitude } else { magnitude });
+    match signed.and_then(|value| i64::try_from(value).ok()) {
+        Some(value) => IntegerInput::Value(value),
+        None => IntegerInput::OutOfRange,
+    }
+}
+
+/// The sign and the magnitude of an integer's text, by the grammar of
+/// [`pg_integer_input`]; the magnitude is `None` beyond 128 bits. `None` for
+/// what is not an integer's text.
+fn pg_integer_parts(text: &str) -> Option<(bool, Option<u128>)> {
+    let trimmed = pg_trim_space(text);
+    let (negative, rest) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    let (base, digits): (u32, &[u8]) = match rest.as_bytes() {
+        [b'0', b'x' | b'X', rest @ ..] => (16, rest),
+        [b'0', b'o' | b'O', rest @ ..] => (8, rest),
+        [b'0', b'b' | b'B', rest @ ..] => (2, rest),
+        _ => (10, rest.as_bytes()),
+    };
+    let mut magnitude = Some(0_u128);
+    // An underscore may follow a digit, or the radix prefix, and a digit
+    // follows it.
+    let mut may_underscore = base != 10;
+    let mut ends_in_digit = false;
+    for &byte in digits {
+        if byte == b'_' && may_underscore {
+            may_underscore = false;
+            ends_in_digit = false;
+            continue;
+        }
+        let value = char::from(byte).to_digit(base)?;
+        magnitude = magnitude
+            .and_then(|magnitude| magnitude.checked_mul(u128::from(base)))
+            .and_then(|magnitude| magnitude.checked_add(u128::from(value)));
+        may_underscore = true;
+        ends_in_digit = true;
+    }
+    ends_in_digit.then_some((negative, magnitude))
+}
+
+/// The decimal spelling of a number's text as PostgreSQL's NUMERIC input
+/// function (`numeric_in`) reads it: a `_` between two digits is dropped
+/// (`1_000.5` is 1000.5) and a `0x`, `0o` or `0b` integer is written in decimal.
+/// `None` for what is no number, for a word (`NaN`, `inf`), and for a radix
+/// integer beyond 128 bits, which PostgreSQL reads.
+pub(crate) fn pg_numeric_input(text: &str) -> Option<String> {
+    let text = pg_trim_space(text);
+    if DmlService::decimal_token(text).is_some() {
+        return Some(text.to_string());
+    }
+    if let Some((negative, magnitude)) = pg_integer_parts(text) {
+        let sign = if negative { "-" } else { "" };
+        return magnitude.map(|magnitude| format!("{sign}{magnitude}"));
+    }
+    let bytes = text.as_bytes();
+    let digit = |at: Option<usize>| {
+        at.and_then(|at| bytes.get(at))
+            .is_some_and(u8::is_ascii_digit)
+    };
+    let separates = |(at, _): (usize, &str)| digit(at.checked_sub(1)) && digit(at.checked_add(1));
+    let plain = text
+        .match_indices('_')
+        .all(separates)
+        .then(|| text.replace('_', ""))?;
+    DmlService::decimal_token(&plain).is_some().then_some(plain)
+}
+
+/// Read `text` as PostgreSQL's boolean input function (`boolin`) does: the
+/// surrounding white space skipped, `true`, `yes`, `on` and `1` true and
+/// `false`, `no`, `off` and `0` false, in any case and by any prefix that
+/// names one of them (`o` does not); `None` for anything else
+/// (22P02). An untyped quoted text assigned to a boolean column and a cast to
+/// boolean both read this way.
+pub(crate) fn pg_boolean_input(text: &str) -> Option<bool> {
+    match pg_trim_space(text).to_ascii_lowercase().as_str() {
+        "t" | "tr" | "tru" | "true" | "y" | "ye" | "yes" | "on" | "1" => Some(true),
+        "f" | "fa" | "fal" | "fals" | "false" | "n" | "no" | "of" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether `value operator literal` holds for the order of the two.
+fn operator_accepts(
+    operator: RelationalSelectPredicateOperator,
+    ordering: std::cmp::Ordering,
+) -> bool {
+    match operator {
+        RelationalSelectPredicateOperator::Equal => ordering.is_eq(),
+        RelationalSelectPredicateOperator::NotEqual => ordering.is_ne(),
+        RelationalSelectPredicateOperator::LessThan => ordering.is_lt(),
+        RelationalSelectPredicateOperator::LessThanOrEqual => ordering.is_le(),
+        RelationalSelectPredicateOperator::GreaterThan => ordering.is_gt(),
+        RelationalSelectPredicateOperator::GreaterThanOrEqual => ordering.is_ge(),
+    }
+}
+
+/// The PostgreSQL name of a column's type as a `datatype_mismatch` message
+/// says it (`column "i" is of type integer but expression is of type boolean`);
+/// `None` for a type this does not name, whose own arm reports.
+fn pg_column_type_name(ty: &ProximaType) -> Option<&str> {
+    proximadb_relational_types::pg_type_name(ty)
+}
+
+/// PostgreSQL's 42804 for a literal of another type assigned to `column`.
+fn datatype_mismatch(column_name: &str, column_type: &str, expression: &str) -> anyhow::Error {
+    RelationalConstraintViolation::new(
+        RelationalConstraintKind::DatatypeMismatch,
+        format!("column \"{column_name}\" is of type {column_type} but expression is of type {expression}"),
+    )
+    .into()
 }
 
 #[cfg(test)]

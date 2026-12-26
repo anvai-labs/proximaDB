@@ -58,17 +58,14 @@ link:../11-usecases/USECASE_CATALOG.adoc[use-case catalog], not in this list (AD
 
 === Must have for v1.0
 
+Order and ratchets follow link:../12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] D1 and D2 (accepted 2026-12-23): the SQL-read rows come first, and the
+PG-OLTP level and the TPC counts are ratchets that only go up, not exit criteria, until the
+SQL-read corridor is Supported. The roadmap names its milestones as gates; "v1.0" in this
+heading is roadmap gate G4.
+
 [cols="1,3,2", options="header"]
 |===
 | Requirement | Acceptance | Tracked by
-
-| Correct ANSI SQL over pgwire
-| TPC-H (22) and TPC-DS ratchets over pgwire only go up; standard Postgres clients and drivers work; errors carry a specific SQLSTATE.
-| `tests/tpch_pgwire_e2e.rs`, `tests/tpcds_pgwire_e2e.rs`, ADR-018
-
-| Transactions with Postgres semantics
-| COMMIT is all-or-nothing, survives a crash and a volume reattach, and a fenced writer cannot acknowledge; compatibility declared in levels.
-| ADR-095, TD-PGOLTP-1..10, `scripts/smoke_oltp_reattach_minio.sh`
 
 | Vectors inside SQL
 | `vector_search` table function and the pgvector `<->` operator reach one canonical vector-search plan; filtered ANN holds recall within tolerance of the f32 baseline.
@@ -77,6 +74,14 @@ link:../11-usecases/USECASE_CATALOG.adoc[use-case catalog], not in this list (AD
 | One canonical record, read correctly everywhere
 | A delete is never resurrected and a read after a write sees the write, on every read surface (SQL, REST, gRPC, Flight, `documents()`).
 | Read-after-write invariant (dead records filtered at every read boundary), TD-MEMTABLE-MVCC-1, TD-PGWIRE-VECDEL-1
+
+| Correct ANSI SQL over pgwire
+| Standard Postgres clients and drivers work; errors carry a specific SQLSTATE. *Ratchet, not an exit criterion:* the TPC-H (22) and TPC-DS pass counts over pgwire only go up.
+| `tests/tpch_pgwire_e2e.rs`, `tests/tpcds_pgwire_e2e.rs`, ADR-018
+
+| Transactions with Postgres semantics
+| COMMIT is all-or-nothing, survives a crash and a volume reattach, and a fenced writer cannot acknowledge. *Ratchet, not an exit criterion:* the compatibility level, once declared, does not go down (PG-OLTP-1; no higher level is planned, ADR-105 §3.1).
+| ADR-095, TD-PGOLTP-1..10, `scripts/smoke_oltp_reattach_minio.sh`
 
 | Object-storage durability and recovery
 | Crash/restart, bounded-memory and economic suites pass on each object store before it is claimed.
@@ -113,8 +118,20 @@ link:../11-usecases/USECASE_CATALOG.adoc[use-case catalog], not in this list (AD
   link:../SUPPORTED_SURFACE.adoc[SUPPORTED_SURFACE.adoc]). ASOF joins, downsampling and immutable
   event logs, graduating as projections of the canonical record (ADR-096 D3).
 * **In-database inference** — embedding and reranking models served inside the engine.
-* **Distributed execution and elastic compute** — multi-node transport and failover (TD-077),
-  then elastic modes (TD-089).
+* **Arrow DataFrame with per-partition transforms** — status today: the Python DataFrame has
+  select, filter, sort, aggregate, join and SQL, and no per-partition operation. The target is
+  transforms over Arrow record batches, one partition at a time (after Spark's `mapInArrow` and
+  `foreachPartition`), run in parallel on one node first
+  (link:../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102],
+  Proposed; TD-LAKEIO-5). ProximaDB owns the
+  DataFrame frontend; the partition transforms run on the Anvai Frame, adopted through an adapter
+  (ADR-102 D2). Decided by the owner on 2026-12-24: Python first, with a Rust-facing
+  DataFrame API as a later goal; Arrow-batch transforms only, not arbitrary closures over rows
+  with lineage as in Spark's RDD.
+* **Distributed execution and elastic compute** — the same partitions fanned out to workers, then
+  stage exchange through object storage
+  (link:../12-design/adr/ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103],
+  Proposed); multi-node transport and failover (TD-077), then elastic modes (TD-089).
 * **External collections** — ProximaDB indexes over lake-resident Iceberg, Lance or Parquet data
   without copying it (TD-090, TD-091).
 * **Analytical reads and backfills** — a SQL user can join managed rows with a qualified
@@ -161,7 +178,8 @@ link:../06-internals/contributing.md[the contributing guide].
 
 == Compliance
 
-* **SOC 2** — access control, audit logging, and encryption at rest and in transit.
+* **SOC 2** — access control, audit logging, and encryption at rest and in transit. Encryption of stored data is
+  not available yet (TD-ENC-1).
 * **GDPR** — deletion that is honoured on every read surface (the read-after-write invariant) and per-tenant data
   placement.
 * Sector-specific requirements (MiFID II, SEC 17a-4) belong to the use cases that need them.

@@ -1,5 +1,5 @@
 // Engine Migration Utilities
-// Tools for migrating data between different storage engines (SST ↔ SWIFT ↔ NOVA)
+// Tools for migrating data between different storage engines (SST ↔ NOVA)
 
 pub mod migrator;
 // Deferred: Implement missing modules for full migration support
@@ -242,18 +242,18 @@ pub mod utils {
             // Same engine - no migration needed
             (a, b) if a == b => false,
 
-            // VIPER was removed (ADR-093): no migration path exists in
-            // either direction — guard it before the wildcard arms.
-            (ProtoStorageEngine::Viper, _) => false,
-            (_, ProtoStorageEngine::Viper) => false,
+            // VIPER (ADR-093), SWIFT (ADR-096 §3), and CEDAR (CanonicalDocumentStore)
+            // were removed/retired: no migration path exists in either direction —
+            // guard them before the wildcard arms.
+            (ProtoStorageEngine::Viper, _) | (_, ProtoStorageEngine::Viper) => false,
+            (ProtoStorageEngine::Swift, _) | (_, ProtoStorageEngine::Swift) => false,
+            (ProtoStorageEngine::Cedar, _) | (_, ProtoStorageEngine::Cedar) => false,
 
             (ProtoStorageEngine::Sst, _) => true,
-            (ProtoStorageEngine::Swift, _) => true,
             (ProtoStorageEngine::Nova, _) => true,
 
-            // From any engine to SST/SWIFT/NOVA
+            // From any engine to SST/NOVA
             (_, ProtoStorageEngine::Sst) => true,
-            (_, ProtoStorageEngine::Swift) => true,
             (_, ProtoStorageEngine::Nova) => true,
 
             // Unsupported engines
@@ -263,44 +263,27 @@ pub mod utils {
 
     /// Get recommended migration strategy for engine pair
     pub fn recommend_migration_strategy(
-        source: ProtoStorageEngine,
-        target: ProtoStorageEngine,
+        _source: ProtoStorageEngine,
+        _target: ProtoStorageEngine,
         data_size_gb: f64,
     ) -> MigrationStrategy {
-        match (source, target) {
-            // Row-based to row-based (SST ↔ SWIFT) - medium complexity
-            (ProtoStorageEngine::Sst, ProtoStorageEngine::Swift)
-            | (ProtoStorageEngine::Swift, ProtoStorageEngine::Sst) => {
-                MigrationStrategy::GradualWithDualWrite
-            }
-
-            // Cross-paradigm migrations (columnar ↔ row-based) - careful approach
-            _ => {
-                if data_size_gb < 50.0 {
-                    MigrationStrategy::CopyThenSwitch
-                } else {
-                    MigrationStrategy::BlueGreen
-                }
-            }
+        // No engine pair has a cheaper same-paradigm path; the data size decides.
+        if data_size_gb < 50.0 {
+            MigrationStrategy::CopyThenSwitch
+        } else {
+            MigrationStrategy::BlueGreen
         }
     }
 
     /// Estimate migration time
     pub fn estimate_migration_time(
-        source: ProtoStorageEngine,
-        target: ProtoStorageEngine,
+        _source: ProtoStorageEngine,
+        _target: ProtoStorageEngine,
         data_size_gb: f64,
         config: &MigrationPerformanceConfig,
     ) -> chrono::Duration {
-        // Base throughput estimates (GB/hour)
-        let throughput = match (source, target) {
-            // Same paradigm migrations
-            (ProtoStorageEngine::Sst, ProtoStorageEngine::Swift)
-            | (ProtoStorageEngine::Swift, ProtoStorageEngine::Sst) => 40.0,
-
-            // Cross-paradigm migrations
-            _ => 20.0,
-        };
+        // Base throughput estimate (GB/hour); the same for every engine pair.
+        let throughput = 20.0;
 
         // Adjust for parallelization
         let adjusted_throughput = throughput * (config.parallel_workers as f64).sqrt();
@@ -325,7 +308,7 @@ pub mod utils {
     pub fn engine_display_name(engine: ProtoStorageEngine) -> &'static str {
         match engine {
             ProtoStorageEngine::Sst => "SST (Hybrid Columnar OLTP)",
-            ProtoStorageEngine::Swift => "SWIFT (Instant Fast Traversal)",
+            ProtoStorageEngine::Swift => "SWIFT (removed, ADR-096 §3)",
             ProtoStorageEngine::Nova => "NOVA (Optimized Vector Analytics)",
             ProtoStorageEngine::Mmap => "MMAP (Memory-mapped)",
             ProtoStorageEngine::Hybrid => "Hybrid (Multi-engine)",
@@ -390,34 +373,25 @@ mod tests {
             ProtoStorageEngine::Sst,
             ProtoStorageEngine::Nova
         ));
-        assert!(is_migration_supported(
-            ProtoStorageEngine::Sst,
-            ProtoStorageEngine::Swift
-        ));
-        assert!(is_migration_supported(
-            ProtoStorageEngine::Swift,
-            ProtoStorageEngine::Nova
-        ));
 
         // Reverse directions
         assert!(is_migration_supported(
             ProtoStorageEngine::Nova,
             ProtoStorageEngine::Sst
         ));
-        assert!(is_migration_supported(
-            ProtoStorageEngine::Swift,
-            ProtoStorageEngine::Sst
-        ));
 
-        // VIPER was removed (ADR-093): no migration path in either direction
-        assert!(!is_migration_supported(
+        // VIPER (ADR-093), SWIFT (ADR-096 §3), and CEDAR (CanonicalDocumentStore)
+        // were removed/retired: no migration path in either direction.
+        for retired in [
             ProtoStorageEngine::Viper,
-            ProtoStorageEngine::Sst
-        ));
-        assert!(!is_migration_supported(
-            ProtoStorageEngine::Sst,
-            ProtoStorageEngine::Viper
-        ));
+            ProtoStorageEngine::Swift,
+            ProtoStorageEngine::Cedar,
+        ] {
+            assert!(!is_migration_supported(retired, ProtoStorageEngine::Sst));
+            assert!(!is_migration_supported(ProtoStorageEngine::Sst, retired));
+            assert!(!is_migration_supported(retired, ProtoStorageEngine::Nova));
+            assert!(!is_migration_supported(ProtoStorageEngine::Nova, retired));
+        }
     }
 
     #[test]
@@ -445,7 +419,7 @@ mod tests {
 
         let duration = estimate_migration_time(
             ProtoStorageEngine::Sst,
-            ProtoStorageEngine::Swift,
+            ProtoStorageEngine::Nova,
             100.0, // 100GB
             &config,
         );
@@ -476,7 +450,7 @@ mod tests {
     fn test_engine_display_names() {
         assert_eq!(
             engine_display_name(ProtoStorageEngine::Swift),
-            "SWIFT (Instant Fast Traversal)"
+            "SWIFT (removed, ADR-096 §3)"
         );
         assert_eq!(
             engine_display_name(ProtoStorageEngine::Nova),

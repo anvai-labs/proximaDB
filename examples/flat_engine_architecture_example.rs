@@ -34,18 +34,13 @@ fn demonstrate_direct_engine_access() -> Result<(), Box<dyn std::error::Error>> 
     println!("      use proximadb::storage::engines::sst::SstEngine;");
     println!("      use proximadb::storage::engines::nova::NovaEngine;");
     println!("      use proximadb::storage::engines::nova::NovaEngine;");
-    println!("      use proximadb::storage::engines::swift::SwiftEngine;");
     println!("      use proximadb::storage::engines::raptor::RaptorEngine;");
     println!("      use proximadb::storage::engines::helix::HelixEngine;");
     println!();
 
     // Specialized Engines (Phase 2)
     println!("   🔧 Specialized Engines (Phase 2):");
-    println!("      use proximadb::storage::engines::cedar::CedarEngine;");
-    println!("      use proximadb::storage::engines::chrono::ChronoEngine;");
     println!("      use proximadb::storage::engines::eventlog::EventLogEngine;");
-    println!("      use proximadb::storage::engines::sequoia::SequoiaEngine;");
-    println!("      use proximadb::storage::engines::titan::TitanEngine;");
     println!("      use proximadb::storage::engines::tst::TimeSeriesEngine;");
     println!();
 
@@ -97,14 +92,10 @@ async fn demonstrate_all_engines() -> Result<(), Box<dyn std::error::Error>> {
         ),
         ("NOVA", "Analytics, batch operations", "Analytics"),
         ("NOVA", "Mixed workloads", "Mixed"),
-        ("SWIFT", "High-throughput", "Experimental"),
         ("RAPTOR", "Matrix operations", "Analytics"),
         ("HELIX", "Spatial queries, range scans", "Spatial"),
         ("CEDAR", "JSON document CRUD", "Documents"),
-        ("CHRONO", "Metrics, logs, traces", "Observability"),
         ("EventLog", "Audit trails, event replay", "Audit"),
-        ("SEQUOIA", "Relational data", "Relational"),
-        ("TITAN", "Graph traversals", "Graph"),
         ("TST", "Time-series data", "Time-series"),
     ];
 

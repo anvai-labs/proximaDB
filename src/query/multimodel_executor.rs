@@ -16,7 +16,7 @@
 //!     ├── Document     → DocumentService.query_documents()
 //!     ├── Graph        → GraphService.query_nodes()
 //!     ├── Observability → ObservabilityService.query_logs/metrics()
-//!     └── Relational   → SequoiaEngine.query_rows()
+//!     └── Relational   → Relational execution pipeline (DataFusion / Volcano)
 //!     │
 //!     ▼
 //! MultiModalResult → format for protocol layer (PG wire, REST, Flight)

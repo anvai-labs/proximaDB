@@ -205,7 +205,7 @@ pub struct RowGroupMeta {
     pub bloom_filter: Option<Vec<u8>>,
     /// Centroid for vector search pruning (representative point)
     pub centroid: Option<Vec<f32>>,
-    /// Spatial range (HELIX Hilbert, SWIFT AdaCurve, RAPTOR Z-order)
+    /// Spatial range (HELIX Hilbert, RAPTOR Z-order)
     pub spatial_range: Option<SpatialRange>,
     /// Compression codec used for this rowgroup
     pub compression: Option<String>,
@@ -421,7 +421,7 @@ pub enum SpatialRange {
         max: u64,
         order: u8, // Hilbert curve order (determines precision)
     },
-    /// SWIFT: Adaptive curve code range (learned ordering)
+    /// Adaptive curve code range (learned ordering; no live engine writes it)
     AdaCurve {
         min: u64,
         max: u64,
@@ -1046,7 +1046,6 @@ impl EnhancedCachedHeader {
         match self.header.format_type.to_lowercase().as_str() {
             "helix" => SpatialRangeType::Hilbert,
             "raptor" => SpatialRangeType::ZOrder,
-            "swift" => SpatialRangeType::AdaCurve,
             "nova" => SpatialRangeType::ZoneMap,
             "sst" => SpatialRangeType::BlockRange,
             "viper" | "parquet" => SpatialRangeType::ParquetRowGroup,

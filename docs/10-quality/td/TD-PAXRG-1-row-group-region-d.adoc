@@ -58,3 +58,17 @@ warnings on both gate definitions (the slice-2 route-dispatch design record live
 `pax_rg_layout:on|off` (flush and compaction, via `resolve_pax_rg_layout`) —
 precedence tag > env > default (now ON). Region C rides the existing
 `pax_f32_tier:on` under rg_layout.
+
+=== When the `pax_rg_layout:` tag is retired
+
+The row-group layout has been the default since 2026-08-28. The tag outranks the env gate, so
+`off` selects the earlier layout for one collection, and `on` matters only on a server started
+with `PROXIMADB_PAX_WRITE_RG_LAYOUT=0`, where it turns the layout back on for that collection.
+Retire the tag, together with that kill-switch, when the RG-granular compaction rewrite listed
+under Open above is merged, or at GA if it is not merged by then. The reason for that trigger:
+the rewrite compacts by row group, so from then on a collection written in the earlier layout
+needs a second compaction path kept only for the override. Until then `off` is the way back to
+the earlier layout, and the tests of both settings stay. The kill-switch has no entry yet in the
+env-gate registry's "Exit criteria for cutover kill-switches" section; this paragraph is its
+criterion until one is added there.
+The owner ruled that the condition is recorded (ADR-105 §3.2 R3) and, on 2026-12-24, confirmed what this section says.

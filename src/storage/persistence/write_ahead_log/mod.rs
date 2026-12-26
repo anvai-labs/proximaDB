@@ -113,6 +113,7 @@ pub mod serialization; // New pure serialization layer // Slug codec for collect
 // Optimized WAL components (Phase 1 implementation) - now consolidated into WriteAheadLogManager
 pub mod simple_atomic_sync;
 pub mod wal_operations; // WAL operations for vector and graph
+mod write_time;
 
 // Embedding-precision rollout (PR 4 of EMBEDDING_PRECISION_LLD_2026_05_22).
 pub use proximadb_wal_segment_header::v2_segment_header;
@@ -415,6 +416,9 @@ pub struct WriteAheadLogManager {
     /// DIP-compliant path resolver (optional). When set, this is used for path
     /// resolution; otherwise paths are resolved through the global xCatalog.
     path_resolver: Option<Arc<dyn CollectionPathResolver>>,
+    /// Counter of `unflushed_snapshot` scans performed through this manager
+    /// (TD-DELTASCAN-1 observability & single-scan regression guard).
+    unflushed_snapshot_scans: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Adaptive WriteAheadLogManager Registry with Pool-based Collection Assignment
@@ -1027,7 +1031,10 @@ type GlobalCatalogValue = Arc<tokio::sync::RwLock<Option<Arc<crate::catalog::Cat
 
 static GLOBAL_CATALOG: ResettableOnceLock<GlobalCatalogValue> = ResettableOnceLock::new();
 
-fn get_global_catalog() -> GlobalCatalogValue {
+/// The process-wide catalog slot WAL/recovery (and the ADR-100 background owner
+/// lookup) resolve collections from. `pub(crate)` so a test anywhere in the
+/// crate can save and restore it around a lookup it drives.
+pub(crate) fn get_global_catalog() -> GlobalCatalogValue {
     GLOBAL_CATALOG
         .get()
         .get_or_init(|| Arc::new(tokio::sync::RwLock::new(None)))
@@ -1079,6 +1086,8 @@ pub(crate) async fn resolve_collection_meta_from_catalog(
 pub(crate) struct CatalogCollectionMeta {
     pub collection: crate::proto::proximadb_v1::Collection,
     pub properties: std::collections::HashMap<String, String>,
+    /// Deterministic 64-bit schema fingerprint from `CatalogTableSchema` (`0` = legacy/absent).
+    pub schema_fingerprint: u64,
 }
 
 /// List every collection known to the global catalog, each paired with its
@@ -1094,6 +1103,59 @@ pub(crate) async fn list_collections_from_catalog() -> Vec<CatalogCollectionMeta
         return Vec::new();
     };
     collections_from_catalog_walk(catalog.as_ref()).await
+}
+
+/// ADR-100 D3: the tenant that owns a collection's BACKGROUND work, for the
+/// provider-request meter. A background task that holds a collection id and no
+/// owner in scope (a queued compaction task, a staged commit) reads the owner
+/// here, instead of billing the operator line's `ownerless_collection`.
+///
+/// This is TD-COLLNAME-1's system scope by id (`CollectionScope::System`: an id
+/// resolves to its collection whoever owns it), through the by-id resolver
+/// recovery and the flush driver already use. It never resolves a name. The
+/// identity guard (`proximadb-runtime`) lists every call.
+///
+/// The owner is `effective_owner`, not `tenant_id_of`: a collection that
+/// records no owner belongs to the default tenant (the ownership rule), so its
+/// work is the operator line's `default_tenant` and stays distinguishable from
+/// a collection nobody owns. `None` only for a collection the catalog does not
+/// know, or one whose recorded owners conflict; work on it is
+/// `_operator/ownerless_collection`.
+pub(crate) async fn collection_owner_by_id(collection_id: &str) -> Option<String> {
+    let meta = resolve_collection_meta_by_id_from_catalog(collection_id).await?;
+    proximadb_tenant::effective_owner(&meta.collection)
+}
+
+/// Count a batch this WAL has accepted in `ingested_bytes_total`: the one
+/// emission for vector collections, whoever writes them (REST, gRPC, Flight,
+/// pgwire, the drainer, the embedded library). A second one upstream would
+/// count those writes twice. Tables whose rows go to the canonical record WAL
+/// are counted there (`DirectWalTableRecordStore`). The owner is looked up on
+/// a collection's first counted write, not per batch.
+async fn count_ingested_bytes(collection_id: &str, records: &[proximadb_records::ProximaRecord]) {
+    let Some(metrics) = crate::observability::precision_metrics::metrics() else {
+        return;
+    };
+    if records.iter().all(|record| record.embeddings.is_empty()) {
+        return;
+    }
+    let owner = if metrics.ingest_owner_needed(collection_id) {
+        resolve_collection_meta_by_id_from_catalog(collection_id)
+            .await
+            .and_then(|meta| {
+                let tenant = proximadb_tenant::effective_owner(&meta.collection)?;
+                Some((tenant, meta.collection.config?.name))
+            })
+    } else {
+        None
+    };
+    metrics.add_ingested_bytes(
+        collection_id,
+        owner
+            .as_ref()
+            .map(|(tenant, name)| (tenant.as_str(), name.as_str())),
+        records.iter().flat_map(|record| &record.embeddings),
+    );
 }
 
 /// Resolve ONE collection, by its WAL collection id, for a flush trigger.
@@ -1135,9 +1197,11 @@ async fn collection_meta_by_id(
             )
         && collection.id == collection_id
     {
+        let schema_fingerprint = schema.effective_fingerprint();
         return Some(CatalogCollectionMeta {
             collection,
             properties: schema.properties,
+            schema_fingerprint,
         });
     }
     collections_from_catalog_walk(catalog)
@@ -1174,12 +1238,14 @@ async fn collections_from_catalog_walk(
                 )
                 && seen_ids.insert(collection.id.clone())
             {
+                let schema_fingerprint = schema.effective_fingerprint();
                 collections.push(CatalogCollectionMeta {
                     collection,
                     // Policy properties ride alongside (TD-COMPACT-15): the
                     // proto cannot carry them and derived tags would leak
                     // into catalog read-modify-write saves.
                     properties: schema.properties, // moved: `schema` is owned per iteration
+                    schema_fingerprint,
                 });
             }
         }
@@ -1295,7 +1361,7 @@ fn spawn_inline_flush(collection_id: String) {
             &meta.collection,
             Some(meta.properties.clone()),
         ) {
-            Ok(plan) => plan,
+            Ok(plan) => plan.with_schema_fingerprint(meta.schema_fingerprint),
             Err(error) => {
                 tracing::warn!(
                     collection_id,
@@ -1529,6 +1595,7 @@ impl WriteAheadLogManager {
             strategy_type,
             recovery_manager_cache: Arc::new(tokio::sync::RwLock::new(None)),
             path_resolver,
+            unflushed_snapshot_scans: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -1887,9 +1954,12 @@ impl WriteAheadLogManager {
             + (record.props.len() * 50)
             + 256;
 
+        let mut records = vec![record];
+        write_time::stamp(&mut records);
+        let records = Arc::new(records);
         let batch = WALVectorBatch {
             batch_id,
-            vector_records: Arc::new(vec![record]),
+            vector_records: records.clone(),
             timestamp: std::time::SystemTime::now(),
             total_size_bytes,
             is_flushed: false,
@@ -1899,6 +1969,7 @@ impl WriteAheadLogManager {
         // Use shared WAL behavior for batch operations
         let wal_behavior = self.default_wal_behavior();
         let sequences = wal_behavior.add_vector_batch(&collection_id, batch).await?;
+        count_ingested_bytes(&collection_id, &records).await;
         let duration = start_time.elapsed();
 
         // Return the first (and only) sequence from the batch
@@ -1941,24 +2012,13 @@ impl WriteAheadLogManager {
         mut record: ProximaRecord,
     ) -> Result<u64> {
         record.record_version = record.record_version.saturating_add(1).max(1);
-        record.updated_at_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as i64)
-            .unwrap_or(record.updated_at_ns);
-
         self.insert_record(collection_id, record_id, record).await
     }
 
     /// Delete canonical record by identity (tombstone record).
     pub async fn delete_record(&self, collection_id: String, record_id: VectorId) -> Result<u64> {
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as i64)
-            .unwrap_or(0);
-
         let record = ProximaRecord {
             oid: record_id.clone(),
-            updated_at_ns: now_ns,
             valid_to_ns: Some(0),
             method: Some("delete".to_string()),
             ..ProximaRecord::default()
@@ -2021,15 +2081,6 @@ impl WriteAheadLogManager {
         Ok(0)
     }
 
-    /// Get all vectors for a collection (modern batch approach)
-    pub async fn get_collection_entries(
-        &self,
-        collection_id: &str,
-    ) -> Result<Vec<proximadb_records::ProximaRecord>> {
-        let wal_behavior = self.default_wal_behavior();
-        wal_behavior.get_collection_vectors(collection_id).await
-    }
-
     /// Get WAL statistics
     pub async fn stats(&self) -> Result<WALStats> {
         tracing::debug!(
@@ -2090,7 +2141,8 @@ impl WriteAheadLogManager {
             .with_context(|| {
                 format!("cannot flush collection {collection_id:?}: catalog metadata was not found")
             })?;
-        let plan = flush_plan_from_collection_meta(&meta.collection, Some(meta.properties))?;
+        let plan = flush_plan_from_collection_meta(&meta.collection, Some(meta.properties))?
+            .with_schema_fingerprint(meta.schema_fingerprint);
         #[cfg(feature = "axis")]
         let axis = crate::index::get_global_axis_manager();
         #[cfg(feature = "axis")]
@@ -2189,9 +2241,11 @@ impl WriteAheadLogManager {
     async fn write_vector_batch_native_arc_with_mode(
         &self,
         collection_id: &str,
-        native_vectors: Arc<Vec<proximadb_records::ProximaRecord>>,
+        mut native_vectors: Arc<Vec<proximadb_records::ProximaRecord>>,
         insert_only: bool,
     ) -> Result<Vec<u64>> {
+        // Copies the records only if the caller keeps a handle to them.
+        write_time::stamp(Arc::make_mut(&mut native_vectors).as_mut_slice());
         debug!(
             "WAL write: {} vectors to collection {}",
             native_vectors.len(),
@@ -2348,43 +2402,6 @@ impl WriteAheadLogManager {
                 }
             };
 
-            // Per-precision canonical_bytes accumulation. Mirrors the
-            // accumulator at bincode_serialization_strategy.rs:236-254;
-            // this codepath is the WriteAheadLogManager fallback sync,
-            // which the strategy-level path bypasses, so the metric
-            // needs its own increment here to stay accurate across
-            // both routes.
-            //
-            // Note (TD-080): for v2 record writes that go through
-            // `UnifiedHandlers::coerce_records_to_canonical_precision`,
-            // the canonical label-set is already emitted at the handler
-            // boundary using the user-facing collection name. This block
-            // continues to fire so non-handler writers (queue drainer,
-            // bulk loader) get coverage too, but it labels by the
-            // internal `collection_id` (typically a UUID). Operators
-            // dashboarding on `proximadb_embedding_precision_canonical_bytes`
-            // should prefer the handler-emitted series; the WAL-emitted
-            // series is a secondary signal during incident triage.
-            if let Some(pm) = crate::observability::precision_metrics::metrics() {
-                let mut per_precision: std::collections::HashMap<
-                    proximadb_records::EmbeddingScalarType,
-                    i64,
-                > = std::collections::HashMap::new();
-                for record in native_batch.vector_records.iter() {
-                    for cell in &record.embeddings {
-                        *per_precision.entry(cell.precision).or_insert(0) +=
-                            cell.values_byte_size() as i64;
-                    }
-                }
-                for (precision, delta) in per_precision {
-                    pm.add_canonical_bytes(
-                        collection_id,
-                        crate::observability::precision_metrics::precision_label(precision),
-                        delta,
-                    );
-                }
-            }
-
             // Determine if we should sync based on sync mode
             let should_sync = matches!(
                 self.config.performance.sync_mode,
@@ -2443,7 +2460,12 @@ impl WriteAheadLogManager {
                 .await
             {
                 Ok(file_info) => {
-                    durable_lsn = Some(file_info.global_lsn);
+                    // `global_lsn == 0` is the sentinel for "manifest service
+                    // unavailable / append failed" (disk_manager.rs); only adopt
+                    // it when the manifest actually allocated a positive LSN so
+                    // unmanifested writes fall back to `sequences` instead of
+                    // stamping DV bits with generation 0.
+                    durable_lsn = (file_info.global_lsn > 0).then_some(file_info.global_lsn);
                     trace!("WAL: write_batch_with_sync SUCCESS: {:?}", file_info);
                 }
                 Err(e) => {
@@ -2468,6 +2490,8 @@ impl WriteAheadLogManager {
             );
         }
 
+        count_ingested_bytes(collection_id, &native_batch.vector_records).await;
+
         // Return the durable per-batch `global_lsn` (broadcast one-per-record) when
         // the batch was synced + the manifest allocated one; otherwise the ephemeral
         // memtable sequences (MemoryOnly / append failure — no durability to key on).
@@ -2480,7 +2504,7 @@ impl WriteAheadLogManager {
     pub async fn insert_vectors(
         &self,
         collection_id: String,
-        records: Vec<proximadb_records::ProximaRecord>,
+        mut records: Vec<proximadb_records::ProximaRecord>,
     ) -> Result<Vec<u64>> {
         if records.is_empty() {
             return Ok(Vec::new());
@@ -2488,6 +2512,7 @@ impl WriteAheadLogManager {
 
         // ADR-069 S4: shed load at the critical watermark before appending.
         self.admit_write(&collection_id).await?;
+        write_time::stamp(&mut records);
 
         // Create batch
         use crate::storage::memtable::specialized::wal_behavior::WALVectorBatch;
@@ -2599,6 +2624,7 @@ impl WriteAheadLogManager {
             );
         }
 
+        count_ingested_bytes(&collection_id, &batch.vector_records).await;
         Ok(sequences)
     }
 
@@ -2626,6 +2652,13 @@ impl WriteAheadLogManager {
             .await
     }
 
+    /// Total number of `unflushed_snapshot` scans executed through this manager
+    /// (TD-DELTASCAN-1 observability & regression guard).
+    pub fn unflushed_snapshot_scan_count(&self) -> u64 {
+        self.unflushed_snapshot_scans
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// One consistent snapshot of a collection's unflushed batches (Arc-shared
     /// records — no record copies). A search must score AND reconcile from the
     /// SAME snapshot: two separate reads let a write land between them, so a
@@ -2634,6 +2667,8 @@ impl WriteAheadLogManager {
         &self,
         collection_id: &str,
     ) -> Result<Vec<crate::storage::memtable::specialized::wal_behavior::WALVectorBatch>> {
+        self.unflushed_snapshot_scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.default_wal_behavior()
             .get_unflushed_batches(collection_id)
             .await
@@ -2680,28 +2715,22 @@ impl WriteAheadLogManager {
         index
     }
 
-    /// The reconciliation state of one OID in a snapshot: its freshest
-    /// unflushed version is live (authoritative over every other source — the
-    /// get-by-id rule) or dead (a persisted copy may still win, but only if it
-    /// is strictly newer, which is how a stale retained tombstone loses to a
-    /// flushed re-insert).
+    /// What an OID's freshest unflushed version says about its persisted copies.
     pub fn unflushed_oid_state(
         snapshot: &[crate::storage::memtable::specialized::wal_behavior::WALVectorBatch],
         index: &std::collections::HashMap<&str, (usize, usize)>,
         oid: &str,
-        now_ns: i64,
     ) -> Option<crate::core::search::merge::WalOidState> {
+        use crate::core::search::merge::WalOidState;
         let &(bi, ri) = index.get(oid)?;
         let record = &snapshot[bi].vector_records[ri];
-        Some(
-            if proximadb_records::is_record_dead(record.valid_to_ns, now_ns) {
-                crate::core::search::merge::WalOidState::Dead {
-                    updated_at_ms: record.updated_at_ns / 1_000_000,
-                }
-            } else {
-                crate::core::search::merge::WalOidState::Live
-            },
-        )
+        Some(if record.has_vector() {
+            WalOidState::Newest
+        } else {
+            WalOidState::MayBeOlder {
+                updated_at_ms: record.updated_at_ns / 1_000_000,
+            }
+        })
     }
 
     /// TD-WLP-8 (ADR-061 D4): current resident **working-set bytes** for a
@@ -3035,28 +3064,6 @@ impl WriteAheadLogManager {
         wal_behavior
             .stream_unflushed_records(collection_id, after, limit, predicate, now_ns)
             .await
-    }
-
-    /// Read all vector batches for a collection (modern API)
-    pub async fn read_all_batches(
-        &self,
-        collection_id: &str,
-        limit: Option<usize>,
-    ) -> Result<Vec<crate::storage::memtable::specialized::wal_behavior::WALVectorBatch>> {
-        {
-            let wal_behavior = self.default_wal_behavior();
-            // Get unflushed batches for the collection
-            let batches = wal_behavior.get_unflushed_batches(collection_id).await?;
-
-            // Apply limit if specified
-            let limited_batches = if let Some(lim) = limit {
-                batches.into_iter().take(lim).collect()
-            } else {
-                batches
-            };
-
-            Ok(limited_batches)
-        }
     }
 
     /// Register storage engine with the WAL strategy
@@ -3625,6 +3632,46 @@ mod wal_manager_infra_tests {
             after, expected,
             "working-set bytes must reflect the unflushed batch total_size_bytes"
         );
+    }
+
+    /// Every way into the log dates the write itself: the last one wins, whatever time it carries.
+    #[tokio::test]
+    async fn the_last_write_wins_through_every_entry_point() {
+        let mut config = WALConfig::default();
+        config.performance.sync_mode = config::SyncMode::MemoryOnly;
+        let name = "write_time_entry_points".to_string();
+        let manager = WriteAheadLogManager::new_for_collection(config, name.clone())
+            .await
+            .expect("manager");
+        // Each write carries an older time than the one before it.
+        let row = |entry_point: &str, updated_at_ns: i64| ProximaRecord {
+            oid: "a".to_string(),
+            origin: Some(entry_point.to_string()),
+            updated_at_ns,
+            ..Default::default()
+        };
+        let id = "a".to_string();
+        let last_write = || async {
+            let found = manager.search_record(&name, &id).await.expect("read");
+            found.and_then(|record| record.origin)
+        };
+
+        let first = row("batch", i64::MAX);
+        manager
+            .write_vector_batch_native_arc(&name, Arc::new(vec![first]))
+            .await
+            .expect("batch");
+        assert_eq!(last_write().await.as_deref(), Some("batch"));
+        manager
+            .insert_vectors(name.clone(), vec![row("vectors", 2)])
+            .await
+            .expect("vectors");
+        assert_eq!(last_write().await.as_deref(), Some("vectors"));
+        manager
+            .insert_record(name.clone(), id.clone(), row("record", 1))
+            .await
+            .expect("record");
+        assert_eq!(last_write().await.as_deref(), Some("record"));
     }
 
     #[tokio::test]
@@ -4564,6 +4611,34 @@ mod freshest_unflushed_tests {
         );
     }
 
+    /// A version with a vector outranks the persisted copies whatever its time (a client can
+    /// send an old one), also when it has expired.
+    #[test]
+    fn a_version_with_a_vector_is_the_newest_copy() {
+        use crate::core::search::merge::WalOidState;
+        let mut without_vector = rec("bare", 7_000_000, 1, 3, 1.0);
+        without_vector.embeddings.clear();
+        let mut expired = rec("expired", 8_000_000, 1, 3, 1.0);
+        expired.valid_to_ns = Some(1);
+        let batches = vec![batch(
+            vec![
+                rec("live", 0, 1, 3, 1.0),
+                without_vector,
+                expired,
+                tombstone("dead", 9_000_000),
+            ],
+            1,
+        )];
+        let index = WriteAheadLogManager::freshest_unflushed_index(&batches);
+        let state = |oid| WriteAheadLogManager::unflushed_oid_state(&batches, &index, oid);
+        assert_eq!(state("live"), Some(WalOidState::Newest));
+        assert_eq!(state("expired"), Some(WalOidState::Newest));
+        for (oid, updated_at_ms) in [("bare", 7), ("dead", 9)] {
+            assert_eq!(state(oid), Some(WalOidState::MayBeOlder { updated_at_ms }));
+        }
+        assert_eq!(state("absent"), None);
+    }
+
     /// Mandate 16d with production shapes: a version-0 tombstone at the same
     /// instant as a version-2 live copy wins, in either batch order.
     #[test]
@@ -4577,13 +4652,11 @@ mod freshest_unflushed_tests {
                 batches.reverse();
             }
             let index = WriteAheadLogManager::freshest_unflushed_index(&batches);
-            let state = WriteAheadLogManager::unflushed_oid_state(&batches, &index, "x", 1_000);
-            assert!(
-                matches!(
-                    state,
-                    Some(crate::core::search::merge::WalOidState::Dead { .. })
-                ),
-                "order {order}: the same-instant delete must win, got {state:?}"
+            let &(bi, ri) = index.get("x").expect("indexed");
+            assert_eq!(
+                batches[bi].vector_records[ri].valid_to_ns,
+                Some(0),
+                "order {order}: the same-instant delete must win"
             );
             assert!(ids(&score(&batches, None, 10)).is_empty());
         }

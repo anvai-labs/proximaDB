@@ -24,6 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 tracing = "0.1"
 tokio = { version = "1.37", features = ["rt", "sync", "macros"] }
+proximadb-cross-modal-fusion = { path = "../../horizontal/proximadb-cross-modal-fusion" }
 proximadb-data-model = { path = "../../foundation/proximadb-data-model" }
 proximadb-records = { path = "../../foundation/proximadb-records" }
 proximadb-search-types = { path = "../../foundation/proximadb-search-types" }

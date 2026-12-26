@@ -75,6 +75,31 @@ pub struct FlushParameters {
 }
 
 impl FlushParameters {
+    /// Hint key carrying the catalog's deterministic 64-bit `schema_fingerprint`
+    /// across the storage-trait flush boundary (`0` = legacy/absent sentinel).
+    pub const SCHEMA_FINGERPRINT_HINT: &'static str = "schema_fingerprint";
+
+    /// Attach the catalog schema fingerprint to this flush request.
+    /// `0` is preserved as the legacy/absent sentinel and omitted from `hints`.
+    pub fn with_schema_fingerprint(mut self, fingerprint: u64) -> Self {
+        if fingerprint != 0 {
+            self.hints.insert(
+                Self::SCHEMA_FINGERPRINT_HINT.to_string(),
+                serde_json::Value::from(fingerprint),
+            );
+        }
+        self
+    }
+
+    /// Return the catalog schema fingerprint carried by this flush request,
+    /// falling back to `0` (legacy sentinel) when absent.
+    pub fn schema_fingerprint(&self) -> u64 {
+        self.hints
+            .get(Self::SCHEMA_FINGERPRINT_HINT)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    }
+
     /// Resolve the target collection id from the explicit parameter or cached config.
     pub fn get_collection_id(&self) -> Result<String> {
         self.collection_id

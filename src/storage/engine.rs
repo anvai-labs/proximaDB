@@ -405,7 +405,7 @@ impl StorageEngine {
                 &meta.collection,
                 Some(meta.properties.clone()),
             ) {
-                Ok(plan) => plan,
+                Ok(plan) => plan.with_schema_fingerprint(meta.schema_fingerprint),
                 Err(error) => {
                     tracing::warn!(
                         collection_id,
@@ -1025,108 +1025,6 @@ impl StorageEngine {
             total_collections
         );
         Ok(())
-    }
-
-    /// Extract unique collection IDs and their metadata from recovered WAL entries
-    /// This method is called by SharedServices during initialization to restore collection metadata
-    pub async fn recovered_collections_metadata(
-        &self,
-    ) -> crate::storage::Result<Vec<(String, crate::proto::proximadb_v1::Collection)>> {
-        tracing::info!("📊 Extracting collection metadata from recovered WAL entries");
-
-        let mut collections_metadata = Vec::new();
-        let mut seen_collections = std::collections::HashSet::new();
-
-        // Get all collections that have entries in the WAL
-        match self.write_ahead_log_manager.stats().await {
-            Ok(stats) => {
-                tracing::info!(
-                    "📊 WAL stats: {} total entries across {} collections",
-                    stats.total_entries,
-                    stats.collections_count
-                );
-
-                // Try to get collection entries to extract metadata
-                // Since WAL doesn't expose collection enumeration directly, we'll use a different approach
-
-                // For each potential collection, try to get its entries and derive metadata
-                // This is a temporary solution until WAL exposes collection enumeration
-                let potential_collection_names = vec![
-                    "test_persistence_collection_1",
-                    "test_persistence_collection_2",
-                    "embeddings",
-                    "documents",
-                    "vectors",
-                ];
-
-                for collection_id in potential_collection_names {
-                    match self
-                        .write_ahead_log_manager
-                        .get_collection_entries(collection_id)
-                        .await
-                    {
-                        Ok(entries) if !entries.is_empty() => {
-                            if seen_collections.insert(collection_id.to_string()) {
-                                tracing::info!(
-                                    "📦 Found collection {} with {} entries in WAL",
-                                    collection_id,
-                                    entries.len()
-                                );
-
-                                // Extract metadata from the first vector entry
-                                if let Some(record) = entries.first() {
-                                    let dimension = record
-                                        .embeddings
-                                        .first()
-                                        .map(|embedding| embedding.values.len())
-                                        .unwrap_or_default();
-                                    let collection =
-                                        crate::proto::proximadb_v1::Collection {
-                                            id: collection_id.to_string(),
-                                            config: Some(crate::proto::proximadb_v1::CollectionConfig {
-                                                name: collection_id.to_string(),
-                                                dimension: dimension as u32,
-                                                distance_metric: Some(
-                                                    crate::proto::proximadb_v1::DistanceMetric::Cosine
-                                                        as i32,
-                                                ),
-                                                ..Default::default()
-                                            }),
-                                            stats: Some(crate::proto::proximadb_v1::CollectionStats {
-                                                vector_count: entries.len() as i64,
-                                                data_size_bytes: (entries.len() * dimension * 4) as i64,
-                                                ..Default::default()
-                                            }),
-                                            // TD-COLLTIME-1: epoch milliseconds (see the proto field).
-                                            created_at: chrono::Utc::now().timestamp_millis(),
-                                            updated_at: chrono::Utc::now().timestamp_millis(),
-                                            ..Default::default()
-                                        };
-
-                                    collections_metadata
-                                        .push((collection_id.to_string(), collection));
-                                }
-                            }
-                        }
-                        Ok(_) => {
-                            // Collection exists but no entries
-                        }
-                        Err(_) => {
-                            // Collection doesn't exist in WAL, which is expected for most names
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!("⚠️ Failed to get WAL stats: {}", e);
-            }
-        }
-
-        tracing::info!(
-            "✅ Extracted metadata for {} collections from WAL",
-            collections_metadata.len()
-        );
-        Ok(collections_metadata)
     }
 
     // Get collection metadata

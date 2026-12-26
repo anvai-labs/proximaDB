@@ -44,7 +44,7 @@
 //! This normalization ensures consistent behavior across all storage engines
 //! and search algorithms without special casing.
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use proximadb_memory_pool::{PooledItem, VectorMemoryPool};
 use serde::{Deserialize, Serialize};
@@ -980,27 +980,50 @@ impl UnifiedDistanceCompute {
     /// Compute Euclidean (L2) distance using the best available SIMD instruction set.
     #[inline(always)]
     fn compute_euclidean_simd(&self, a: &[f32], b: &[f32]) -> f32 {
+        self.compute_euclidean_squared_simd(a, b).sqrt()
+    }
+
+    /// The squared L2 the Euclidean kernels accumulate before their final
+    /// `sqrt`: what a PQ lookup table stores per subspace, since only the sum
+    /// over subspaces may be rooted (TD-QTIER-7 part 2). Dispatches to the
+    /// same kernels `compute_euclidean_simd` uses, so the two cannot drift.
+    #[inline(always)]
+    fn compute_euclidean_squared_simd(&self, a: &[f32], b: &[f32]) -> f32 {
         match self.platform_capability {
             #[cfg(target_arch = "x86_64")]
             PlatformCapability::X86Avx2 | PlatformCapability::X86Avx512 =>
-            // SAFETY: euclidean_distance_avx2 requires AVX2/FMA support which is verified.
+            // SAFETY: euclidean_squared_avx2 requires AVX2/FMA support which is verified.
             // Platform capability check ensures CPU supports these instructions.
             // Vectors are guaranteed equal length by caller.
             // Performance: AVX2 provides 4-8x speedup for L2 distance computation.
-            unsafe { self.euclidean_distance_avx2(a, b) },
+            unsafe { self.euclidean_squared_avx2(a, b) },
             #[cfg(target_arch = "aarch64")]
             PlatformCapability::ArmNeon =>
             // SAFETY: NEON is baseline for AArch64 processors.
             // Vectors are guaranteed equal length.
             // Performance: NEON provides 2-4x speedup.
-            unsafe { self.euclidean_distance_neon(a, b) },
-            _ => self.euclidean_distance_scalar(a, b),
+            unsafe { self.euclidean_squared_neon(a, b) },
+            _ => euclidean_squared_scalar(a, b),
         }
+    }
+
+    /// Squared Euclidean distance `Σ (aᵢ − bᵢ)²`, the quantity the Euclidean
+    /// kernels sum before rooting. Lower than the rooted distance for callers
+    /// that add it up first — the PQ asymmetric table, which must sum the
+    /// squared distances over the subspaces and take one root at the end —
+    /// and the PQ encoder's nearest-centroid test, where the root does not
+    /// change the argmin. A width mismatch scores `+inf`, the value
+    /// [`Self::distance_with_metric`] gives a mismatched pair.
+    pub fn squared_euclidean(&self, a: &[f32], b: &[f32]) -> f32 {
+        if a.len() != b.len() {
+            return dimension_mismatch_score(a.len(), b.len(), &DistanceMetric::Euclidean);
+        }
+        self.compute_euclidean_squared_simd(a, b)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn euclidean_distance_avx2(&self, a: &[f32], b: &[f32]) -> f32 {
+    unsafe fn euclidean_squared_avx2(&self, a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: Called only after AVX2 capability verification.
         // Invariants:
         // - Vectors have equal length
@@ -1031,13 +1054,13 @@ impl UnifiedDistanceCompute {
                 result += diff * diff;
             }
 
-            result.sqrt()
+            result
         }
     }
 
     /// Compute Euclidean distance using ARM NEON 128-bit SIMD instructions.
     #[cfg(target_arch = "aarch64")]
-    unsafe fn euclidean_distance_neon(&self, a: &[f32], b: &[f32]) -> f32 {
+    unsafe fn euclidean_squared_neon(&self, a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: NEON is always available on AArch64.
         // Invariants:
         // - Vectors have equal length
@@ -1067,28 +1090,8 @@ impl UnifiedDistanceCompute {
                 result += diff * diff;
             }
 
-            result.sqrt()
+            result
         }
-    }
-
-    /// Compute Euclidean distance using a scalar fallback (no SIMD).
-    fn euclidean_distance_scalar(&self, a: &[f32], b: &[f32]) -> f32 {
-        // Ensure vectors have the same length
-        if a.len() != b.len() {
-            tracing::warn!(
-                "euclidean_distance_scalar: vector length mismatch (a={}, b={})",
-                a.len(),
-                b.len()
-            );
-            return f32::INFINITY;
-        }
-
-        let mut sum = 0.0;
-        for (a_val, b_val) in a.iter().zip(b.iter()) {
-            let diff = a_val - b_val;
-            sum += diff * diff;
-        }
-        sum.sqrt()
     }
 
     // ------------------------------------------------------------------------
@@ -1867,118 +1870,269 @@ impl UnifiedDistanceCompute {
             .collect()
     }
 
-    /// Calculate INT8 quantized distance (compatibility placeholder)
+    /// Distance between two INT8-quantized vectors. Each side is reconstructed
+    /// with its own affine parameters — `value = (code - zero_point) * scale`,
+    /// the convention every `Int8VectorData` producer encodes with — and the
+    /// pair is scored by the f32 kernels, so the result carries the same
+    /// raw-value meaning as [`Self::calculate_distance`].
+    ///
+    /// Until 2026-12 this was a compatibility placeholder that returned 0.0 for
+    /// every pair, which tied all INT8 candidates at one "distance".
     pub fn calculate_int8_distance(
         &self,
-        _vec_a: &[i8],
-        _vec_b: &[i8],
-        _scale_a: f32,
-        _scale_b: f32,
-        _zero_point_a: i8,
-        _zero_point_b: i8,
+        vec_a: &[i8],
+        vec_b: &[i8],
+        scale_a: f32,
+        scale_b: f32,
+        zero_point_a: i8,
+        zero_point_b: i8,
         metric: &DistanceMetric,
     ) -> SimilarityResult {
-        // Deferred: Implement actual INT8 distance calculation
-        // For now, return a default result
-        SimilarityResult::new(0.0, *metric)
+        if !int8_scale_is_usable(scale_a) || !int8_scale_is_usable(scale_b) {
+            return SimilarityResult::new(unusable_quantized_score(metric), *metric);
+        }
+        let a = self.dequantize_int8(vec_a, scale_a, zero_point_a);
+        let b = self.dequantize_int8(vec_b, scale_b, zero_point_b);
+        self.calculate_distance(&a, &b, metric)
     }
 
-    /// Calculate PQ distance with 2D codebook structure using asymmetric distance computation (ADC)
+    /// Asymmetric INT8 distance: the f32 query against one INT8-quantized
+    /// vector, reconstructed as `(code - zero_point) * scale`. Asymmetric on
+    /// purpose — quantizing the query as well adds the query's own
+    /// quantization error to every comparison.
+    ///
+    /// An unusable scale or a width mismatch scores worst-possible, exactly as
+    /// [`Self::calculate_distance`] does for a mismatch: never a finite
+    /// distance that looks plausible.
+    pub fn calculate_int8_distance_asymmetric(
+        &self,
+        query: &[f32],
+        codes: &[i8],
+        scale: f32,
+        zero_point: i8,
+        metric: &DistanceMetric,
+    ) -> SimilarityResult {
+        if !int8_scale_is_usable(scale) || query.len() != codes.len() {
+            return SimilarityResult::new(unusable_quantized_score(metric), *metric);
+        }
+        let reconstructed = self.dequantize_int8(codes, scale, zero_point);
+        self.calculate_distance(query, &reconstructed, metric)
+    }
+
+    /// Reconstruct INT8 codes into a pooled f32 buffer.
+    fn dequantize_int8(&self, codes: &[i8], scale: f32, zero_point: i8) -> PooledItem<Vec<f32>> {
+        let zero_point = f32::from(zero_point);
+        let mut decoded = self.acquire_f32_buffer(codes.len());
+        decoded.extend(
+            codes
+                .iter()
+                .map(|&code| (f32::from(code) - zero_point) * scale),
+        );
+        decoded
+    }
+
+    /// Asymmetric PQ distance: the f32 `query` against the vector that
+    /// `codes` reconstruct from `codebook`, from one lookup table per
+    /// subspace (TD-QTIER-7 part 2). The result is the metric distance between
+    /// the query and the reconstruction — what dequantize-then-exact computes —
+    /// not an approximation of it: the tables hold exactly the per-subspace
+    /// terms the metric sums.
+    ///
+    /// `codebook[m]` holds the centroids of subspace `m` back to back in code
+    /// order, each `query.len() / codebook.len()` wide, so the query must split
+    /// evenly over the subspaces. ([`Self::pq_distance_tables`] takes the
+    /// per-subspace view directly and also serves subspaces of different
+    /// widths.)
+    ///
+    /// Served metrics: Euclidean (squared L2 per table, one root at the end),
+    /// Manhattan (L1 per table), DotProduct (dot per table, so the raw value is
+    /// the plain dot product, higher is more similar, as in
+    /// [`Self::calculate_distance`]) and Cosine (a dot table and a centroid-norm
+    /// table). Every other metric the f32 kernel serves is refused: no
+    /// per-subspace table reproduces it.
+    ///
+    /// Fail-closed, like [`Self::calculate_int8_distance_asymmetric`]: an empty
+    /// input, a query that does not split evenly, a codebook row that is not a
+    /// whole number of centroids, a code outside its subspace's codebook or an
+    /// unsupported metric scores worst-possible — never a finite distance that
+    /// looks plausible. Until 2026-12 this returned 0.0 for an empty input and
+    /// otherwise added the rooted per-subspace Euclidean distances (per-subspace
+    /// cosine distances, negated dots), which is the distance of nothing.
     pub fn calculate_pq_distance(
         &self,
         query: &[f32],
         codes: &[u8],
-        codebook: &[Vec<f32>], // 2D structure: [num_subvectors][centroids_per_subvector * dim]
+        codebook: &[Vec<f32>], // [num_subvectors][centroids_per_subvector * subvector_dim]
         metric: &DistanceMetric,
     ) -> SimilarityResult {
-        if codebook.is_empty() || codes.is_empty() || query.is_empty() {
-            return SimilarityResult::new(0.0, *metric);
-        }
-
-        let num_subvectors = codebook.len();
-        let subvector_dim = query.len() / num_subvectors;
-
-        // Each codebook[i] contains all centroids for subvector i
-        // Assuming 256 centroids per subvector (8-bit codes)
-        let _centroids_per_subvector = 256;
-
-        let mut total_distance = 0.0;
-
-        // Compute asymmetric distance: query vs quantized vector
-        for subvector_idx in 0..num_subvectors.min(codes.len()) {
-            let code = codes[subvector_idx] as usize;
-
-            // Get the query subvector
-            let query_start = subvector_idx * subvector_dim;
-            let query_end = query_start + subvector_dim;
-            let query_subvector = &query[query_start..query_end.min(query.len())];
-
-            // Get the corresponding centroid from the codebook
-            let centroid_start = code * subvector_dim;
-            let centroid_end = centroid_start + subvector_dim;
-
-            if centroid_end <= codebook[subvector_idx].len() {
-                let centroid = &codebook[subvector_idx][centroid_start..centroid_end];
-
-                // Same backstop as `compute_distance_simd` (TD-SECSCAN-1 §5):
-                // the SIMD kernels below index both slices by `a.len()` inside
-                // `unsafe`, so equal length is a memory-safety precondition.
-                // Both slices are `subvector_dim` long by construction today;
-                // this keeps that a checked invariant rather than an
-                // unchecked assumption. It is not routed through
-                // `compute_distance_simd` because PQ scores its metrics
-                // differently (negated dot product, Manhattan inline, Euclidean
-                // fallback for every other metric), so delegating would change
-                // results. Cost: one predictable `usize` compare per
-                // subvector, next to the bounds-checked slicing above; the
-                // mismatch path is out of line and `#[cold]`.
-                //
-                // Worst-score convention: PQ accumulates a DISTANCE for every
-                // metric (dot product as `-dot`), so the worst value is
-                // `+inf` regardless of `metric`. `dimension_mismatch_score`
-                // returns `-inf` for dot product (the kernel's similarity
-                // convention), which here would be the BEST distance, so it is
-                // asked for the distance-convention value (Euclidean) and
-                // used for its one-time log. (The PQ result is then fed to
-                // `SimilarityResult::new` with the caller's metric, which for
-                // dot product reinterprets the accumulated `-dot` — a
-                // pre-existing PQ/INT8 sign inconsistency, TD-SECSCAN-1 §5.)
-                if query_subvector.len() != centroid.len() {
-                    return SimilarityResult::new(
-                        dimension_mismatch_score(
-                            query_subvector.len(),
-                            centroid.len(),
-                            &DistanceMetric::Euclidean,
-                        ),
-                        *metric,
-                    );
-                }
-
-                // Compute distance between query subvector and centroid
-                let subvector_distance = match metric {
-                    DistanceMetric::Euclidean => {
-                        self.compute_euclidean_simd(query_subvector, centroid)
-                    }
-                    DistanceMetric::Cosine => self.compute_cosine_simd(query_subvector, centroid),
-                    DistanceMetric::DotProduct => {
-                        -self.compute_dot_product_simd(query_subvector, centroid)
-                    }
-                    DistanceMetric::Manhattan => query_subvector
-                        .iter()
-                        .zip(centroid.iter())
-                        .map(|(a, b)| (a - b).abs())
-                        .sum(),
-                    _ => {
-                        // Fallback to euclidean for unsupported metrics
-                        self.compute_euclidean_simd(query_subvector, centroid)
-                    }
-                };
-
-                total_distance += subvector_distance;
+        let raw = self.flat_pq_distance(query, codes, codebook, metric);
+        match raw {
+            Ok(raw) => SimilarityResult::new(raw, *metric),
+            Err(cause) => {
+                tracing::debug!("PQ distance scored worst-possible: {cause:#}");
+                SimilarityResult::new(unusable_pq_score(metric), *metric)
             }
         }
+    }
 
-        SimilarityResult::new(total_distance, *metric)
+    /// The raw asymmetric distance behind [`Self::calculate_pq_distance`], with
+    /// the cause when the input cannot be scored.
+    fn flat_pq_distance(
+        &self,
+        query: &[f32],
+        codes: &[u8],
+        codebook: &[Vec<f32>],
+        metric: &DistanceMetric,
+    ) -> Result<f32> {
+        ensure!(
+            !codebook.is_empty() && !codes.is_empty() && !query.is_empty(),
+            "PQ distance needs a query, codes and a codebook ({} / {} / {} subspaces)",
+            query.len(),
+            codes.len(),
+            codebook.len()
+        );
+        ensure!(
+            query.len().is_multiple_of(codebook.len()),
+            "PQ query of width {} does not split evenly over {} subspaces",
+            query.len(),
+            codebook.len()
+        );
+        let subvector_dim = query.len() / codebook.len();
+        let subspaces: Vec<Vec<&[f32]>> = codebook
+            .iter()
+            .map(|row| {
+                ensure!(
+                    !row.is_empty() && row.len().is_multiple_of(subvector_dim),
+                    "PQ codebook row of {} values is not a whole number of {subvector_dim}-wide centroids",
+                    row.len()
+                );
+                Ok(row.chunks_exact(subvector_dim).collect())
+            })
+            .collect::<Result<_>>()?;
+        self.pq_distance_tables(query, &subspaces, metric)?
+            .distance(codes)
+    }
+
+    /// Build the per-subspace lookup tables of `query` against `codebook`
+    /// (see [`PqDistanceTables`]). `codebook[m]` lists the centroids of
+    /// subspace `m` in code order, every one as wide as that subspace; the
+    /// query is consumed in subspace order, and the widths must add up to
+    /// `query.len()`.
+    pub fn pq_distance_tables(
+        &self,
+        query: &[f32],
+        codebook: &[Vec<&[f32]>],
+        metric: &DistanceMetric,
+    ) -> Result<PqDistanceTables> {
+        let kind = pq_table_kind(codebook, metric)?;
+        let cosine = kind == PqMetric::Cosine;
+        let mut tables = Vec::with_capacity(codebook.len());
+        let mut centroid_norm_sq = cosine.then(|| Vec::with_capacity(codebook.len()));
+        let mut offset = 0usize;
+        for (subspace, centroids) in codebook.iter().enumerate() {
+            let width = checked_subspace(subspace, centroids)?.1;
+            let end = offset + width;
+            ensure!(
+                end <= query.len(),
+                "PQ query of width {} is shorter than its subspaces need",
+                query.len()
+            );
+            tables.push(self.pq_subspace_scores(&query[offset..end], centroids, kind));
+            if let Some(norms) = centroid_norm_sq.as_mut() {
+                norms.push(self.pq_centroid_norms_sq(centroids));
+            }
+            offset = end;
+        }
+        ensure!(
+            offset == query.len(),
+            "PQ query of width {} does not split evenly over the codebook's {} subspaces ({} coordinates)",
+            query.len(),
+            codebook.len(),
+            offset
+        );
+        // The query's squared norm is its dot product with itself, through the same kernel.
+        let query_norm_sq = if cosine {
+            self.distance_with_metric(query, query, &DistanceMetric::DotProduct)
+        } else {
+            0.0
+        };
+        Ok(PqDistanceTables {
+            kind,
+            metric: *metric,
+            tables,
+            centroid_norm_sq,
+            query_norm_sq,
+        })
+    }
+
+    /// Build the per-subspace code-pair tables of the symmetric PQ distance
+    /// (see [`PqSymmetricTables`]) for one codebook and metric.
+    pub fn pq_symmetric_tables(
+        &self,
+        codebook: &[Vec<&[f32]>],
+        metric: &DistanceMetric,
+    ) -> Result<PqSymmetricTables> {
+        let kind = pq_table_kind(codebook, metric)?;
+        let mut counts = Vec::with_capacity(codebook.len());
+        let mut tables = Vec::with_capacity(codebook.len());
+        let mut centroid_norm_sq =
+            (kind == PqMetric::Cosine).then(|| Vec::with_capacity(codebook.len()));
+        for (subspace, centroids) in codebook.iter().enumerate() {
+            let count = checked_subspace(subspace, centroids)?.0;
+            let mut flat = Vec::with_capacity(count * count);
+            // Each centroid in turn is the query: row `k` is its distance to every centroid.
+            for centroid in centroids {
+                flat.extend_from_slice(&self.pq_subspace_scores(centroid, centroids, kind));
+            }
+            tables.push(flat);
+            counts.push(count);
+            if let Some(all) = centroid_norm_sq.as_mut() {
+                all.push(self.pq_centroid_norms_sq(centroids));
+            }
+        }
+        Ok(PqSymmetricTables {
+            kind,
+            metric: *metric,
+            tables,
+            counts,
+            centroid_norm_sq,
+        })
+    }
+
+    /// One subspace's table: the metric term between `query_sub` (as wide as
+    /// every centroid) and each centroid. The entries come from the f32 kernels
+    /// themselves, so the summed result is the kernel's own distance to the
+    /// reconstruction. Widths are equal by the caller's check, which is the
+    /// precondition of the SIMD kernels.
+    fn pq_subspace_scores(
+        &self,
+        query_sub: &[f32],
+        centroids: &[&[f32]],
+        kind: PqMetric,
+    ) -> Vec<f32> {
+        centroids
+            .iter()
+            .map(|centroid| match kind {
+                PqMetric::Euclidean => self.squared_euclidean(query_sub, centroid),
+                PqMetric::Manhattan => {
+                    self.distance_with_metric(query_sub, centroid, &DistanceMetric::Manhattan)
+                }
+                PqMetric::DotProduct | PqMetric::Cosine => {
+                    self.distance_with_metric(query_sub, centroid, &DistanceMetric::DotProduct)
+                }
+            })
+            .collect()
+    }
+
+    /// Every centroid's squared norm — its dot product with itself, through
+    /// the dot kernel — for the cosine tables.
+    fn pq_centroid_norms_sq(&self, centroids: &[&[f32]]) -> Vec<f32> {
+        centroids
+            .iter()
+            .map(|centroid| {
+                self.distance_with_metric(centroid, centroid, &DistanceMetric::DotProduct)
+            })
+            .collect()
     }
 
     /// Get the system default metric
@@ -2024,6 +2178,137 @@ impl UnifiedDistanceCompute {
                 range: (0.0, f32::INFINITY),
                 is_symmetric: true,
             },
+        }
+    }
+}
+
+/// Per-subspace lookup tables for one f32 query against one PQ codebook,
+/// built by [`UnifiedDistanceCompute::pq_distance_tables`]. One table per
+/// subspace, one entry per code; scoring a vector is then `codes.len()` lookups
+/// and a short reduction, whatever the dimension.
+///
+/// What a table entry is depends on the metric (see [`PqMetric`]): the squared
+/// L2 from the query subvector to the centroid (Euclidean), the L1 (Manhattan)
+/// or the dot product with it (DotProduct, Cosine). Cosine also keeps every
+/// centroid's squared norm, since only the ratio of two sums is the cosine.
+#[derive(Debug, Clone)]
+pub struct PqDistanceTables {
+    kind: PqMetric,
+    metric: DistanceMetric,
+    tables: Vec<Vec<f32>>,
+    centroid_norm_sq: Option<Vec<Vec<f32>>>,
+    query_norm_sq: f32,
+}
+
+impl PqDistanceTables {
+    /// The metric this table scores.
+    pub fn metric(&self) -> DistanceMetric {
+        self.metric
+    }
+
+    /// The metric distance between the query these tables were built for and
+    /// the vector `codes` reconstruct: rooted L2, L1, the plain dot product or
+    /// `1 − cos`, the raw-value convention of
+    /// [`UnifiedDistanceCompute::calculate_distance`]. Fails when `codes` does
+    /// not name one code per subspace, each inside its subspace's codebook.
+    pub fn distance(&self, codes: &[u8]) -> Result<f32> {
+        ensure!(
+            codes.len() == self.tables.len(),
+            "PQ codes name {} subspaces, the codebook has {}",
+            codes.len(),
+            self.tables.len()
+        );
+        let norm_sq = self.centroid_norm_sq.as_deref();
+        let mut sum = 0.0f32;
+        let mut centroid_sq = 0.0f32;
+        for (subspace, &code) in codes.iter().enumerate() {
+            let table = &self.tables[subspace];
+            let entry = table.get(code as usize).with_context(|| {
+                format!(
+                    "PQ code {code} is outside subspace {subspace}'s {} centroids",
+                    table.len()
+                )
+            })?;
+            sum += entry;
+            if let Some(norms) = norm_sq {
+                centroid_sq += norms[subspace][code as usize];
+            }
+        }
+        match self.kind {
+            PqMetric::Euclidean => Ok(sum.sqrt()),
+            PqMetric::Manhattan | PqMetric::DotProduct => Ok(sum),
+            PqMetric::Cosine => {
+                // The f32 cosine kernels' convention for a zero norm: no angle, +inf.
+                if self.query_norm_sq == 0.0 || centroid_sq == 0.0 {
+                    return Ok(f32::INFINITY);
+                }
+                Ok(1.0 - sum / (self.query_norm_sq.sqrt() * centroid_sq.sqrt()))
+            }
+        }
+    }
+}
+
+/// Per-subspace code-pair tables for the symmetric PQ distance — two vectors
+/// reconstructed from the same codebook — built by
+/// [`UnifiedDistanceCompute::pq_symmetric_tables`] once per codebook and
+/// metric. Entry `k * count + k'` of subspace `m` is the metric term between
+/// centroids `k` and `k'`; a pair is then `codes.len()` lookups.
+#[derive(Debug, Clone)]
+pub struct PqSymmetricTables {
+    kind: PqMetric,
+    metric: DistanceMetric,
+    /// Per subspace, the `count × count` table, row-major in the first code.
+    tables: Vec<Vec<f32>>,
+    /// Centroids per subspace.
+    counts: Vec<usize>,
+    /// Cosine only: per subspace, per code, the centroid's squared norm.
+    centroid_norm_sq: Option<Vec<Vec<f32>>>,
+}
+
+impl PqSymmetricTables {
+    /// The metric this table scores.
+    pub fn metric(&self) -> DistanceMetric {
+        self.metric
+    }
+
+    /// The metric distance between the reconstructions of `codes_a` and
+    /// `codes_b`, in the raw-value convention of
+    /// [`UnifiedDistanceCompute::calculate_distance`]. Fails when the two do
+    /// not name one code per subspace, each inside its subspace's codebook.
+    pub fn distance(&self, codes_a: &[u8], codes_b: &[u8]) -> Result<f32> {
+        ensure!(
+            codes_a.len() == codes_b.len() && codes_a.len() == self.tables.len(),
+            "PQ codes name {}/{} subspaces, the codebook has {}",
+            codes_a.len(),
+            codes_b.len(),
+            self.tables.len()
+        );
+        let norm_sq = self.centroid_norm_sq.as_deref();
+        let mut sum = 0.0f32;
+        let mut norm_a = 0.0f32;
+        let mut norm_b = 0.0f32;
+        for (subspace, (&a, &b)) in codes_a.iter().zip(codes_b).enumerate() {
+            let (a, b) = (a as usize, b as usize);
+            let count = self.counts[subspace];
+            ensure!(
+                a < count && b < count,
+                "PQ codes {a}/{b} are outside subspace {subspace}'s {count} centroids"
+            );
+            sum += self.tables[subspace][a * count + b];
+            if let Some(norms) = norm_sq {
+                norm_a += norms[subspace][a];
+                norm_b += norms[subspace][b];
+            }
+        }
+        match self.kind {
+            PqMetric::Euclidean => Ok(sum.sqrt()),
+            PqMetric::Manhattan | PqMetric::DotProduct => Ok(sum),
+            PqMetric::Cosine => {
+                if norm_a == 0.0 || norm_b == 0.0 {
+                    return Ok(f32::INFINITY);
+                }
+                Ok(1.0 - sum / (norm_a.sqrt() * norm_b.sqrt()))
+            }
         }
     }
 }
@@ -2118,6 +2403,147 @@ fn dimension_mismatch_score(len_a: usize, len_b: usize, metric: &DistanceMetric)
     }
 }
 
+/// An INT8 scale that can reconstruct a vector: finite and strictly positive.
+fn int8_scale_is_usable(scale: f32) -> bool {
+    scale.is_finite() && scale > 0.0
+}
+
+/// Scalar squared L2, the portable fallback of the Euclidean kernels.
+fn euclidean_squared_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let mut sum = 0.0;
+    for (a_val, b_val) in a.iter().zip(b.iter()) {
+        let diff = a_val - b_val;
+        sum += diff * diff;
+    }
+    sum
+}
+
+/// The metrics a PQ lookup table scores exactly. A product-quantized vector is
+/// scored by summing one table entry per subspace, so a metric qualifies only
+/// if the f32 kernel's own definition of it is a function of per-subspace sums:
+/// squared L2 and L1 are sums, the dot product is a sum, and cosine is a ratio
+/// of two sums (the dot product and the reconstruction's squared norm). These
+/// four are the metrics the quantized paths serve; every other metric is
+/// refused rather than approximated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PqMetric {
+    Euclidean,
+    Manhattan,
+    DotProduct,
+    Cosine,
+}
+
+/// The [`PqMetric`] that scores `metric`, or the error naming the metric
+/// that cannot be served.
+pub fn pq_metric(metric: &DistanceMetric) -> Result<PqMetric> {
+    match metric {
+        DistanceMetric::Euclidean => Ok(PqMetric::Euclidean),
+        DistanceMetric::Manhattan => Ok(PqMetric::Manhattan),
+        DistanceMetric::DotProduct => Ok(PqMetric::DotProduct),
+        DistanceMetric::Cosine | DistanceMetric::Unspecified => Ok(PqMetric::Cosine),
+        other => bail!(
+            "{other:?} cannot be scored from PQ lookup tables (served: Euclidean, Manhattan, DotProduct, Cosine)"
+        ),
+    }
+}
+
+/// What both PQ table builders start from: the [`PqMetric`] `metric` maps
+/// to, once the codebook is known to have subspaces.
+fn pq_table_kind(codebook: &[Vec<&[f32]>], metric: &DistanceMetric) -> Result<PqMetric> {
+    let kind = pq_metric(metric)?;
+    ensure!(!codebook.is_empty(), "PQ codebook has no subspaces");
+    Ok(kind)
+}
+
+/// Scalar f64 reference distance with the raw-value convention of
+/// [`UnifiedDistanceCompute::calculate_distance`]: the rooted L2, the L1, the
+/// plain dot product, `1 − cos`. Written for the tests of the SIMD kernels and
+/// of the quantized paths built on them, which need an oracle that shares no
+/// code with what it checks; a metric it does not define is an error.
+pub fn scalar_distance_f64(left: &[f64], right: &[f64], metric: &DistanceMetric) -> Result<f64> {
+    if left.len() != right.len() {
+        bail!(
+            "oracle vectors differ in width ({} and {})",
+            left.len(),
+            right.len()
+        );
+    }
+    let dot: f64 = left.iter().zip(right).map(|(a, b)| a * b).sum();
+    match metric {
+        DistanceMetric::Euclidean => Ok(left
+            .iter()
+            .zip(right)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f64>()
+            .sqrt()),
+        DistanceMetric::Manhattan => Ok(left.iter().zip(right).map(|(a, b)| (a - b).abs()).sum()),
+        DistanceMetric::DotProduct => Ok(dot),
+        DistanceMetric::Cosine => {
+            let norm_left = left.iter().map(|value| value * value).sum::<f64>().sqrt();
+            let norm_right = right.iter().map(|value| value * value).sum::<f64>().sqrt();
+            if norm_left == 0.0 || norm_right == 0.0 {
+                return Ok(f64::INFINITY);
+            }
+            Ok(1.0 - dot / (norm_left * norm_right))
+        }
+        other => bail!("the scalar oracle does not define {other:?}"),
+    }
+}
+
+/// Validate one codebook subspace — at least one centroid, every centroid the
+/// same non-zero width — and return `(centroid count, width)`.
+fn checked_subspace(subspace: usize, centroids: &[&[f32]]) -> Result<(usize, usize)> {
+    let first = centroids
+        .first()
+        .with_context(|| format!("PQ subspace {subspace} has no centroids"))?;
+    let width = first.len();
+    ensure!(width > 0, "PQ subspace {subspace} has zero-width centroids");
+    ensure!(
+        centroids.iter().all(|centroid| centroid.len() == width),
+        "PQ subspace {subspace}: centroids differ in width"
+    );
+    Ok((centroids.len(), width))
+}
+
+/// Raw score for a PQ pair whose codebook, query width, codes or metric make
+/// it unscorable. Fail-closed: worst-possible under the metric, the same
+/// convention as [`dimension_mismatch_score`] and [`unusable_quantized_score`].
+/// Logged once per process.
+#[cold]
+#[inline(never)]
+fn unusable_pq_score(metric: &DistanceMetric) -> f32 {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, AtomicOrdering::Relaxed) {
+        tracing::error!(
+            "PQ distance called with an unusable codebook, query width, code range or metric; \
+             scoring the pair as worst-possible"
+        );
+    }
+    match metric {
+        DistanceMetric::DotProduct => f32::NEG_INFINITY,
+        _ => f32::INFINITY,
+    }
+}
+
+/// Raw score for a quantized pair whose parameters or width make it
+/// unscorable. Fail-closed: worst-possible under the metric, the same
+/// convention as [`dimension_mismatch_score`]. Logged once per process.
+#[cold]
+#[inline(never)]
+fn unusable_quantized_score(metric: &DistanceMetric) -> f32 {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, AtomicOrdering::Relaxed) {
+        tracing::error!(
+            "INT8 distance called with an unusable scale or a width mismatch; scoring the pair \
+             as worst-possible"
+        );
+    }
+    match metric {
+        DistanceMetric::DotProduct => f32::NEG_INFINITY,
+        _ => f32::INFINITY,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2153,9 +2579,13 @@ mod tests {
         assert_eq!(compute.distance_with_metric(&a, &a, &dot), 1.0);
     }
 
-    /// TD-SECSCAN-1 §5: the length backstop added to `calculate_pq_distance`
-    /// must not change PQ scoring on well-formed input. 4-dim query, 2
-    /// subvectors of dim 2, codes picking centroid 1 then centroid 0.
+    /// TD-SECSCAN-1 §5 and TD-QTIER-7 part 2: on well-formed input the PQ
+    /// distance is the metric distance between the query and the
+    /// reconstruction. 4-dim query, 2 subvectors of dim 2, codes picking
+    /// centroid 1 then centroid 0. The second case used to expect the sum of
+    /// the rooted per-subspace distances (`1 + √41`), which is the distance of
+    /// nothing; it is now the f32 kernel's own distance to the reconstruction
+    /// `(0, 0, 5, 5)`, `√42`.
     #[test]
     fn pq_distance_unchanged_by_length_backstop() {
         let metric = DistanceMetric::Euclidean;
@@ -2169,9 +2599,12 @@ mod tests {
         // Both subvectors match their centroid exactly.
         assert!(result.raw_value.abs() < 1e-6, "{}", result.raw_value);
         let result = compute.calculate_pq_distance(&query, &[0, 1], &codebook, &metric);
-        let expected = compute.distance_with_metric(&[1.0, 0.0], &[0.0, 0.0], &metric)
-            + compute.distance_with_metric(&[0.0, 1.0], &[5.0, 5.0], &metric);
-        assert!((result.raw_value - expected).abs() < 1e-5);
+        let expected = compute.distance_with_metric(&query, &[0.0, 0.0, 5.0, 5.0], &metric);
+        assert!(
+            (result.raw_value - expected).abs() < 1e-5,
+            "{} against the reconstruction's {expected}",
+            result.raw_value
+        );
     }
 
     #[test]
@@ -3350,5 +3783,426 @@ mod tests {
         let dist_neg_inf =
             euclidean_calc.calculate_distance(&normal, &with_neg_inf, &DistanceMetric::Euclidean);
         assert!(dist_neg_inf.raw_value.is_infinite());
+    }
+
+    // ------------------------------------------------------------------
+    // INT8 — the real metric distance, not a constant
+    // ------------------------------------------------------------------
+
+    /// Scalar f64 oracle over two already-reconstructed vectors, with the same
+    /// raw-value meaning as the f32 kernel (rooted L2, `1 - cos`, plain dot).
+    fn reconstructed_oracle(left: &[f64], right: &[f64], metric: &DistanceMetric) -> f64 {
+        scalar_distance_f64(left, right, metric).expect("a metric the oracle defines")
+    }
+
+    /// `code = round(value / scale) + zero_point`, the producer convention, so a
+    /// code reconstructs to `(code - zero_point) * scale`.
+    fn reconstruct(codes: &[i8], scale: f32, zero_point: i8) -> Vec<f64> {
+        codes
+            .iter()
+            .map(|&code| (f64::from(code) - f64::from(zero_point)) * f64::from(scale))
+            .collect()
+    }
+
+    /// Deterministic xor-shift noise; one generator for every INT8 fixture.
+    fn int8_noise(state: &mut u32) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state
+    }
+
+    /// The metrics the INT8 paths serve.
+    fn int8_metrics() -> [DistanceMetric; 3] {
+        [
+            DistanceMetric::Euclidean,
+            DistanceMetric::Cosine,
+            DistanceMetric::DotProduct,
+        ]
+    }
+
+    /// Worst-possible raw score under a metric: last place, never a tie.
+    fn worst_possible(metric: &DistanceMetric) -> f32 {
+        if *metric == DistanceMetric::DotProduct {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        }
+    }
+
+    fn int8_codes(seed: u32, len: usize) -> Vec<i8> {
+        let mut state = seed;
+        // Widen before the offset so the range [-100, 100] cannot overflow `i8`.
+        (0..len)
+            .map(|_| ((int8_noise(&mut state) % 201) as i32 - 100) as i8)
+            .collect()
+    }
+
+    /// `calculate_int8_distance` used to be a compatibility placeholder that
+    /// returned 0.0 for every pair. It must be the metric distance between the
+    /// two reconstructions, each with its own scale and zero point.
+    #[test]
+    fn int8_distance_matches_dequantize_then_exact_with_per_vector_scales() {
+        let codes_a = int8_codes(0x9e37_79b9, 384);
+        let codes_b = int8_codes(0x85eb_ca6b, 384);
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for metric in int8_metrics() {
+            let actual =
+                compute.calculate_int8_distance(&codes_a, &codes_b, 0.02, 0.01, 5, -3, &metric);
+            let expected = reconstructed_oracle(
+                &reconstruct(&codes_a, 0.02, 5),
+                &reconstruct(&codes_b, 0.01, -3),
+                &metric,
+            );
+            assert_eq!(actual.metric, metric);
+            assert!(
+                (f64::from(actual.raw_value) - expected).abs() <= 1e-4,
+                "{metric:?}: INT8 distance {} vs dequantize-then-exact {expected}",
+                actual.raw_value
+            );
+        }
+    }
+
+    /// An unscorable pair (non-positive or non-finite scale, width mismatch)
+    /// must score worst-possible — the convention the f32 kernel uses for a
+    /// mismatch — never a plausible-looking finite distance.
+    #[test]
+    fn unusable_int8_input_scores_worst_possible() {
+        let codes = int8_codes(0xc2b2_ae35, 16);
+        let short = int8_codes(0x27d4_eb2f, 15);
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for metric in int8_metrics() {
+            let worst = worst_possible(&metric);
+            for (scale_a, scale_b) in [(0.0, 0.01), (0.01, f32::NAN), (-0.5, 0.01)] {
+                let result = compute
+                    .calculate_int8_distance(&codes, &codes, scale_a, scale_b, 0, 0, &metric);
+                assert_eq!(
+                    result.raw_value, worst,
+                    "{metric:?}: scale {scale_a}/{scale_b} must not score a finite distance"
+                );
+            }
+            let mismatched =
+                compute.calculate_int8_distance(&codes, &short, 0.01, 0.01, 0, 0, &metric);
+            assert_eq!(mismatched.raw_value, worst, "{metric:?}: width mismatch");
+        }
+    }
+
+    /// Query components in [-0.5, 0.5).
+    fn int8_query(seed: u32, len: usize) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| (int8_noise(&mut state) % 1001) as f32 / 1000.0 - 0.5)
+            .collect()
+    }
+
+    /// The asymmetric entry point is the f32 kernel applied to the one
+    /// reconstruction — bit-identical to scoring the query against the same
+    /// values as f32 — and never quantizes the query.
+    #[test]
+    fn asymmetric_int8_distance_is_the_f32_distance_of_the_reconstruction() {
+        let codes = int8_codes(0x27d4_eb2f, 384);
+        let query = int8_query(0x9e37_79b9, 384);
+        // `(code - zero_point) * scale` with zero_point = -3, scale = 0.01.
+        let reconstructed: Vec<f32> = codes
+            .iter()
+            .map(|&code| (f32::from(code) + 3.0) * 0.01)
+            .collect();
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for metric in int8_metrics() {
+            let expected = compute.calculate_distance(&query, &reconstructed, &metric);
+            let actual =
+                compute.calculate_int8_distance_asymmetric(&query, &codes, 0.01, -3, &metric);
+            assert_eq!(
+                actual.raw_value.to_bits(),
+                expected.raw_value.to_bits(),
+                "{metric:?}: asymmetric INT8 distance must be the f32 distance of the reconstruction"
+            );
+        }
+    }
+
+    /// An unusable scale or a width mismatch scores worst-possible — a finite
+    /// distance that looks plausible would be a silent wrong answer.
+    #[test]
+    fn asymmetric_int8_distance_fails_closed_on_unusable_input() {
+        let codes = int8_codes(0x1656_672b, 16);
+        let query = int8_query(0x94d0_49bb, 16);
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for metric in int8_metrics() {
+            let worst = worst_possible(&metric);
+            for scale in [0.0, -0.01, f32::NAN, f32::INFINITY] {
+                let result =
+                    compute.calculate_int8_distance_asymmetric(&query, &codes, scale, 0, &metric);
+                assert_eq!(result.raw_value, worst, "{metric:?}: scale {scale}");
+            }
+            let mismatched =
+                compute.calculate_int8_distance_asymmetric(&query[..15], &codes, 0.01, 0, &metric);
+            assert_eq!(mismatched.raw_value, worst, "{metric:?}: width mismatch");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // PQ — the distance of the reconstruction, from lookup tables
+    // (TD-QTIER-7 part 2)
+    // ------------------------------------------------------------------
+
+    /// The metrics the PQ tables serve.
+    fn pq_metrics() -> [DistanceMetric; 4] {
+        [
+            DistanceMetric::Euclidean,
+            DistanceMetric::Manhattan,
+            DistanceMetric::DotProduct,
+            DistanceMetric::Cosine,
+        ]
+    }
+
+    /// A PQ codebook of `subspaces` subspaces, each `count` centroids of width
+    /// `width`, values in [-1, 1): the nested centroids (for the oracle) and
+    /// the flat `[subspace][count * width]` rows the public function takes.
+    fn pq_codebook(
+        subspaces: usize,
+        width: usize,
+        count: usize,
+        seed: u32,
+    ) -> (Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>) {
+        let mut state = seed;
+        let mut nested = Vec::with_capacity(subspaces);
+        let mut flat = Vec::with_capacity(subspaces);
+        for _ in 0..subspaces {
+            let mut centroids = Vec::with_capacity(count);
+            let mut row = Vec::with_capacity(count * width);
+            for _ in 0..count {
+                let centroid: Vec<f32> = (0..width)
+                    .map(|_| (int8_noise(&mut state) % 2001) as f32 / 1000.0 - 1.0)
+                    .collect();
+                row.extend_from_slice(&centroid);
+                centroids.push(centroid);
+            }
+            nested.push(centroids);
+            flat.push(row);
+        }
+        (nested, flat)
+    }
+
+    fn pq_codes(seed: u32, len: usize, count: usize) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| (int8_noise(&mut state) % count as u32) as u8)
+            .collect()
+    }
+
+    fn pq_reconstruct(codes: &[u8], codebook: &[Vec<Vec<f32>>]) -> Vec<f64> {
+        codes
+            .iter()
+            .enumerate()
+            .flat_map(|(m, &code)| {
+                codebook[m][code as usize]
+                    .iter()
+                    .map(|&x| f64::from(x))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn pq_views(codebook: &[Vec<Vec<f32>>]) -> Vec<Vec<&[f32]>> {
+        codebook
+            .iter()
+            .map(|subspace| subspace.iter().map(Vec::as_slice).collect())
+            .collect()
+    }
+
+    fn assert_pq_close(actual: f32, expected: f64, metric: &DistanceMetric, what: &str) {
+        let error = (f64::from(actual) - expected).abs();
+        assert!(
+            error <= 1e-4 || error <= 1e-4 * expected.abs(),
+            "{metric:?} {what}: {actual} against dequantize-then-exact {expected} (error {error})"
+        );
+    }
+
+    /// `squared_euclidean` is the quantity the Euclidean kernels sum before
+    /// rooting — the rooted distance squared to within rounding — and a
+    /// width mismatch is `+inf`, as the rooted distance is.
+    #[test]
+    fn squared_euclidean_is_the_rooted_distance_squared() {
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for (seed, len) in [(0x9e37_79b9_u32, 384_usize), (0x85eb_ca6b, 17)] {
+            let a = int8_query(seed, len);
+            let b = int8_query(seed ^ 0x5bd1_e995, len);
+            let rooted = compute.distance_with_metric(&a, &b, &DistanceMetric::Euclidean);
+            let squared = compute.squared_euclidean(&a, &b);
+            assert!(
+                (f64::from(squared) - f64::from(rooted).powi(2)).abs()
+                    <= 1e-5 * f64::from(squared).max(1.0),
+                "{squared} against rooted {rooted} squared"
+            );
+        }
+        assert_eq!(
+            compute.squared_euclidean(&[1.0, 2.0], &[1.0]),
+            f32::INFINITY
+        );
+        assert_eq!(compute.squared_euclidean(&[], &[]), 0.0);
+    }
+
+    /// The asymmetric distance is the metric distance between the f32 query
+    /// and the reconstruction, for every served metric, within 1e-4 of a
+    /// scalar f64 dequantize-then-exact oracle, and the explicit tables
+    /// (`pq_distance_tables`) agree with the flat entry point.
+    #[test]
+    fn pq_asymmetric_distance_matches_dequantize_then_exact() {
+        let (nested, flat) = pq_codebook(3, 5, 16, 0x27d4_eb2f);
+        let query = int8_query(0x1656_672b, 15);
+        let codes = pq_codes(0x94d0_49bb, 3, 16);
+        let reconstruction = pq_reconstruct(&codes, &nested);
+        let query_f64: Vec<f64> = query.iter().map(|&x| f64::from(x)).collect();
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for metric in pq_metrics() {
+            let result = compute.calculate_pq_distance(&query, &codes, &flat, &metric);
+            let expected = reconstructed_oracle(&query_f64, &reconstruction, &metric);
+            assert_pq_close(
+                result.raw_value,
+                expected,
+                &metric,
+                "asymmetric PQ distance",
+            );
+            assert_eq!(result.metric, metric);
+            let tables = compute
+                .pq_distance_tables(&query, &pq_views(&nested), &metric)
+                .expect("tables");
+            assert_pq_close(
+                tables.distance(&codes).expect("distance"),
+                expected,
+                &metric,
+                "explicit tables",
+            );
+            // ranking keeps lower-is-more-similar for the dot product too
+            let rank = if metric == DistanceMetric::DotProduct {
+                -result.raw_value
+            } else {
+                result.raw_value
+            };
+            assert_eq!(result.rank_value, rank, "{metric:?}");
+        }
+    }
+
+    /// The symmetric tables give the metric distance between two
+    /// reconstructions for every served metric.
+    #[test]
+    fn pq_symmetric_tables_match_dequantize_then_exact() {
+        let (nested, _) = pq_codebook(4, 4, 32, 0xc2b2_ae35);
+        let a = pq_codes(0x9e37_79b9, 4, 32);
+        let b = pq_codes(0x85eb_ca6b, 4, 32);
+        let (ra, rb) = (pq_reconstruct(&a, &nested), pq_reconstruct(&b, &nested));
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for metric in pq_metrics() {
+            let tables = compute
+                .pq_symmetric_tables(&pq_views(&nested), &metric)
+                .expect("tables");
+            assert_pq_close(
+                tables.distance(&a, &b).expect("distance"),
+                reconstructed_oracle(&ra, &rb, &metric),
+                &metric,
+                "symmetric PQ distance",
+            );
+            assert_pq_close(
+                tables.distance(&a, &a).expect("distance"),
+                reconstructed_oracle(&ra, &ra, &metric),
+                &metric,
+                "symmetric PQ self distance",
+            );
+        }
+    }
+
+    /// An unscorable input — empty, a query that does not split evenly, a row
+    /// that is not whole centroids, a code outside its codebook, a metric the
+    /// tables cannot serve — scores worst-possible, never a plausible number;
+    /// the table builders name the cause instead.
+    #[test]
+    fn pq_distance_fails_closed_on_unusable_input() {
+        let (nested, flat) = pq_codebook(2, 3, 8, 0x27d4_eb2f);
+        let query = [0.5f32; 6];
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for metric in pq_metrics() {
+            let worst = worst_possible(&metric);
+            let cases: [(&[f32], &[u8], &[Vec<f32>], &str); 6] = [
+                (&query, &[0, 1], &[], "no codebook"),
+                (&query, &[], &flat, "no codes"),
+                (&[], &[0, 1], &flat, "no query"),
+                (&query[..5], &[0, 1], &flat, "query does not split evenly"),
+                (&query, &[0, 8], &flat, "code outside its codebook"),
+                (&query, &[0], &flat, "code count"),
+            ];
+            for (q, c, book, what) in cases {
+                let result = compute.calculate_pq_distance(q, c, book, &metric);
+                assert_eq!(result.raw_value, worst, "{metric:?}: {what}");
+            }
+            let ragged = vec![flat[0].clone(), flat[1][..4].to_vec()];
+            let result = compute.calculate_pq_distance(&query, &[0, 1], &ragged, &metric);
+            assert_eq!(
+                result.raw_value, worst,
+                "{metric:?}: row not whole centroids"
+            );
+        }
+        let refused =
+            compute.calculate_pq_distance(&query, &[0, 1], &flat, &DistanceMetric::Jaccard);
+        assert_eq!(refused.raw_value, f32::INFINITY, "Jaccard is refused");
+        let dot = DistanceMetric::DotProduct;
+        assert_eq!(
+            compute
+                .calculate_pq_distance(&query, &[0, 8], &flat, &dot)
+                .rank_value,
+            f32::INFINITY,
+            "the dot product's worst score still ranks last"
+        );
+        // The builders report the cause.
+        let cause = compute
+            .pq_distance_tables(&query[..5], &pq_views(&nested), &DistanceMetric::Euclidean)
+            .unwrap_err();
+        assert!(
+            cause
+                .to_string()
+                .contains("shorter than its subspaces need"),
+            "{cause:#}"
+        );
+        let cause = compute
+            .pq_distance_tables(&[0.5; 7], &pq_views(&nested), &DistanceMetric::Euclidean)
+            .unwrap_err();
+        assert!(
+            cause.to_string().contains("does not split evenly"),
+            "{cause:#}"
+        );
+        let cause = compute
+            .pq_symmetric_tables(&pq_views(&nested), &DistanceMetric::Hamming)
+            .unwrap_err();
+        assert!(cause.to_string().contains("Hamming"), "{cause:#}");
+        let cause = compute
+            .pq_distance_tables(&query, &[], &DistanceMetric::Euclidean)
+            .unwrap_err();
+        assert!(cause.to_string().contains("no subspaces"), "{cause:#}");
+        let uneven = vec![vec![nested[0][0].as_slice(), &nested[0][1][..2]]];
+        let cause = compute
+            .pq_distance_tables(&query, &uneven, &DistanceMetric::Euclidean)
+            .unwrap_err();
+        assert!(cause.to_string().contains("differ in width"), "{cause:#}");
+    }
+
+    /// Subspaces of different widths are expressible in the explicit view: a
+    /// 5-wide query as subspaces of 3 and 2.
+    #[test]
+    fn pq_tables_accept_subspaces_of_different_widths() {
+        let nested = vec![
+            vec![vec![0.0, 0.0, 0.0], vec![1.0, 1.0, 1.0]],
+            vec![vec![0.0, 0.0], vec![2.0, 2.0]],
+        ];
+        let query = [0.0f32, 0.0, 0.0, 2.0, 2.0];
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        let tables = compute
+            .pq_distance_tables(&query, &pq_views(&nested), &DistanceMetric::Euclidean)
+            .expect("tables");
+        assert_eq!(tables.distance(&[0, 1]).expect("distance"), 0.0);
+        let expected = compute.distance_with_metric(
+            &query,
+            &[1.0, 1.0, 1.0, 0.0, 0.0],
+            &DistanceMetric::Euclidean,
+        );
+        assert!((tables.distance(&[1, 0]).expect("distance") - expected).abs() < 1e-5);
     }
 }

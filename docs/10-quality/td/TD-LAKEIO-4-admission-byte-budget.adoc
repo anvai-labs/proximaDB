@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: Apache-2.0
+= TD-LAKEIO-4: Admission and runtime ports over existing budgets
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | Open. Filed 2026-12-17.
+| Priority | P1
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D2, D8; owning contracts pgdatalake https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[06h], https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/21a-instance-ranges.md[21a], https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/02d-embedded-published-reader.md[02d] and https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/01k-execution-decision.md[01k], all at `bd61f878f1c`
+| Depends on | 06h Groups 3 and 4 (contracts crate, ports)
+| Stop condition | Stop if the port would duplicate an existing budget rather than compose with it.
+|===
+
+== Problem
+
+Byte budgets exist separately: ADR-086 `CompactionMemoryBudget`,
+`native_tiles` limits and permits, and the Anvai `ReaderAdmission`
+(streams, batches, bytes). None spans execution reservations, retained
+Arrow batches and caches, so idle caches cannot lend memory and caps
+multiply. `proximadb-memory-pool` pools objects and is not a budget.
+
+== Plan
+
+. Implement 06h F5 over the existing budgets: reserve, shrink, release;
+  non-blocking with `Unavailable` refusal. Ratios and borrowing follow
+  pgdatalake 21a policy.
+. Keep the Reader's owner-held reservation (pgdatalake 02d): a retained
+  buffer or slice keeps its charge until dropped. ProximaDB does not
+  `Buffer::claim` Reader buffers. ProximaDB funds the Reader's
+  `ReaderAdmission` from its own memory envelope (06h F5, pgdatalake
+  01k). Each reservation's resource class selects the ProximaDB budget
+  it charges. All buffers of a Reader batch share one reservation. A
+  DataFusion operator that keeps the batches it reserves, such as a sort
+  or a single-batch hash-join build, charges a Reader batch a second
+  time. At DataFusion `7e7ae72` the multi-batch hash-join build reserves
+  each input as it arrives, then the concatenated copy, and drops the
+  inputs: it counts once after a transient peak of about three times the
+  build input (06h F5). Otherwise the double charge stands as a
+  conservative over-count, and ProximaDB's Admission port implementation
+  reports an upper bound per statement: whenever any input-reserving
+  operator consumes Reader output, the sum of
+  `VisibleBatchStats::peak_retained_bytes` over every Reader plan of the
+  statement, and zero only otherwise. This is never below the 06h F5
+  figure. DataFusion's
+  `arrow_buffer_pool` feature stays off; enabling it never claims Reader
+  buffers, and a claim-based scheme needs a 06h change first.
+. Implement 06h F6: no runtime nesting; Anvai decode runs on ProximaDB's
+  runtime through Spawn.
+
+== Acceptance
+
+A refused reservation leaves zero tracked bytes. An evictable consumer
+asked to release frees its bytes before the requester is refused. A slice
+retained after the stream closes keeps its batch's charge until dropped.
+When an operator reserves a copy while the Reader batch is charged,
+copies it and drops every reference to the batch, the batch counts once
+in ProximaDB's envelope and that copy is never resident unreserved.
+Otherwise the Admission port reports a bound that, for a sort over `N`
+Reader batches, is at least their total capacity.
+Each resource class charges the budget it selects.
+
+== Recorded I/O selection (2026-12-22)
+
+The optional adapter accepts an existing ReaderIoRuntime independently
+of the execution worker reservation. Use the same owner for multiple
+recorded opens. Reader code selects the reactor. Grants, blocking pulls
+and decode stay on dedicated synchronous threads. The REST pointer
+lookup and the host's native resolver keep their original ownership.
+A current-thread reactor needs a driver. A service requiring independent
+progress must provide the multi-thread configuration and a live clock.
+
+Test both routes against the same pinned assignment with independent
+origins. Make the selected runtime observable from a reserved thread and
+reconcile every read with its meter, including refusals and cancellation.
+This leaves service startup and drain, aggregate CPU limits and the F5
+memory budget gates open. An existing arbitrary Tokio handle alone
+cannot satisfy the runtime contract.

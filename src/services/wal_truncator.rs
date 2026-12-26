@@ -105,53 +105,125 @@ pub enum TruncationRun {
     Truncated { floor: u64, report: WalTruncation },
 }
 
-/// Compose the floor from `sources` (in order) and truncate below it.
-pub async fn run_once(
+/// Snapshot-based WAL pin held by one published table layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableWalPin {
+    pub tenant_id: Option<String>,
+    pub table_name: String,
+    pub snapshot_lsn: u64,
+    pub required_floor: u64,
+    pub lag_entries: u64,
+}
+
+/// Floor reported by one [`WalFloorSource`] during a truncation run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalSourceFloor {
+    pub source: String,
+    pub floor: Option<u64>,
+}
+
+/// Diagnostic summary of every floor source consulted during a truncation run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalFloorAudit {
+    pub head: u64,
+    pub retained_from: u64,
+    pub effective_floor: u64,
+    pub pinning_source: Option<String>,
+    pub source_floors: Vec<WalSourceFloor>,
+}
+
+/// Compose the floor from `sources` (in order), truncate below it, and return
+/// both the outcome and a per-source diagnostic audit.
+pub async fn run_once_audited(
     wal: &FramedTableWalAppender,
     sources: &[Arc<dyn WalFloorSource>],
-) -> Result<TruncationRun> {
+) -> Result<(TruncationRun, WalFloorAudit)> {
     let head = wal.last_sequence();
+    let retained_from = wal.retained_from();
+    let make_audit = |effective_floor, pinning_source, source_floors| WalFloorAudit {
+        head,
+        retained_from,
+        effective_floor,
+        pinning_source,
+        source_floors,
+    };
     let mut floor = head.saturating_add(1);
+    let mut pinning_source: Option<String> = None;
+    let mut source_floors = Vec::with_capacity(sources.len());
     let (readers, appenders): (Vec<_>, Vec<_>) =
         sources.iter().partition(|source| !source.appends());
-    for (pass, sources) in [readers, appenders].into_iter().enumerate() {
+    for (pass, pass_sources) in [readers, appenders].into_iter().enumerate() {
         // Nothing to drop on the readers' answer alone: stop before any
         // appending source grows the WAL for nothing.
         if pass == 1 && floor <= wal.retained_from().max(1) {
-            return Ok(TruncationRun::NothingToDo { floor });
+            let audit = make_audit(floor, pinning_source, source_floors);
+            return Ok((TruncationRun::NothingToDo { floor }, audit));
         }
-        for source in sources {
+        for source in pass_sources {
             match source.floor(head).await {
-                Ok(Some(source_floor)) => floor = floor.min(source_floor),
-                Ok(None) => {}
-                Err(error) => {
-                    return Ok(TruncationRun::Refused {
+                Ok(Some(source_floor)) => {
+                    source_floors.push(WalSourceFloor {
                         source: source.name().to_string(),
-                        reason: format!("{error:#}"),
+                        floor: Some(source_floor),
                     });
+                    if source_floor < floor {
+                        floor = source_floor;
+                        pinning_source = Some(source.name().to_string());
+                    }
+                }
+                Ok(None) => {
+                    source_floors.push(WalSourceFloor {
+                        source: source.name().to_string(),
+                        floor: None,
+                    });
+                }
+                Err(error) => {
+                    let source_name = source.name().to_string();
+                    let audit = make_audit(floor, Some(source_name.clone()), source_floors);
+                    return Ok((
+                        TruncationRun::Refused {
+                            source: source_name,
+                            reason: format!("{error:#}"),
+                        },
+                        audit,
+                    ));
                 }
             }
         }
     }
     if floor <= wal.retained_from().max(1) {
-        return Ok(TruncationRun::NothingToDo { floor });
+        let audit = make_audit(floor, pinning_source, source_floors);
+        return Ok((TruncationRun::NothingToDo { floor }, audit));
     }
     let report = match wal.truncate_below(floor).await {
         Ok(report) => report,
         Err(error) => {
             if let Some(refused) = error.downcast_ref::<BranchFenceRefused>() {
-                return Ok(TruncationRun::Refused {
-                    source: "branch-fence".to_string(),
-                    reason: refused.0.clone(),
-                });
+                let audit = make_audit(floor, Some("branch-fence".to_string()), source_floors);
+                return Ok((
+                    TruncationRun::Refused {
+                        source: "branch-fence".to_string(),
+                        reason: refused.0.clone(),
+                    },
+                    audit,
+                ));
             }
             return Err(error);
         }
     };
+    let audit = make_audit(floor, pinning_source, source_floors);
     if report.segments == 0 {
-        return Ok(TruncationRun::NothingToDo { floor });
+        return Ok((TruncationRun::NothingToDo { floor }, audit));
     }
-    Ok(TruncationRun::Truncated { floor, report })
+    Ok((TruncationRun::Truncated { floor, report }, audit))
+}
+
+/// Compose the floor from `sources` (in order) and truncate below it.
+pub async fn run_once(
+    wal: &FramedTableWalAppender,
+    sources: &[Arc<dyn WalFloorSource>],
+) -> Result<TruncationRun> {
+    run_once_audited(wal, sources).await.map(|(run, _)| run)
 }
 
 /// Branch merge (TD-SEAM-12 hazard 2): images the main-line base of every
@@ -220,27 +292,92 @@ impl WalFloorSource for RecordTierFloor {
 
 /// Published OLAP snapshots (ADR-025): the delta merge reads every entry after
 /// a table's `snapshot_lsn`, so those must stay. Found by walking every
-/// registered catalog; a catalog that cannot be walked refuses (it may hold a
-/// snapshot the floor would otherwise pass).
+/// registered catalog; a catalog that cannot be walked or a layout carrying a
+/// malformed `snapshot_lsn` refuses (so WAL entries needed by that table's
+/// delta-merge are never silently dropped).
 pub struct PublishedSnapshotFloor(pub Arc<crate::catalog::CatalogManager>);
+
+impl PublishedSnapshotFloor {
+    /// Collect every table layout carrying a `snapshot_lsn` property, sorted
+    /// lowest-`required_floor`-first so the worst pinning table is always first.
+    ///
+    /// Fails closed if any catalog walk fails or any `snapshot_lsn` value fails
+    /// to parse as `u64`.
+    pub async fn snapshot_pins(&self, head: u64) -> Result<Vec<TableWalPin>> {
+        let tables = self
+            .0
+            .table_schemas_with_namespaces(|_| true)
+            .await
+            .context("walking the catalogs for published snapshot LSNs")?;
+        let mut pins = Vec::new();
+        for (namespace, schema) in tables {
+            let namespace_tenant = namespace.tenant_id.filter(|t| !t.is_empty());
+            let schema_tenant = schema
+                .properties
+                .get("tenant_id")
+                .filter(|t| !t.is_empty())
+                .cloned();
+            for layout in &schema.storage_layouts {
+                let Some(raw_lsn) = layout.properties.get("snapshot_lsn") else {
+                    continue;
+                };
+                let tenant_id = layout
+                    .properties
+                    .get("tenant_id")
+                    .filter(|t| !t.is_empty())
+                    .cloned()
+                    .or_else(|| schema_tenant.clone())
+                    .or_else(|| namespace_tenant.clone());
+                let snapshot_lsn = raw_lsn.parse::<u64>().map_err(|err| {
+                    let tenant_label = tenant_id.as_deref().unwrap_or("default");
+                    anyhow::anyhow!(
+                        "malformed snapshot_lsn {raw_lsn:?} on table '{tenant_label}.{}' layout '{}': {err}",
+                        schema.name,
+                        layout.name,
+                    )
+                })?;
+                pins.push(TableWalPin {
+                    tenant_id,
+                    table_name: schema.name.clone(),
+                    snapshot_lsn,
+                    required_floor: snapshot_lsn.saturating_add(1),
+                    lag_entries: head.saturating_sub(snapshot_lsn),
+                });
+            }
+        }
+        pins.sort_by(|a, b| {
+            a.required_floor
+                .cmp(&b.required_floor)
+                .then_with(|| a.tenant_id.cmp(&b.tenant_id))
+                .then_with(|| a.table_name.cmp(&b.table_name))
+                .then_with(|| a.snapshot_lsn.cmp(&b.snapshot_lsn))
+        });
+        Ok(pins)
+    }
+}
 
 #[async_trait]
 impl WalFloorSource for PublishedSnapshotFloor {
     fn name(&self) -> &str {
         "published-snapshots"
     }
-    async fn floor(&self, _head: u64) -> Result<Option<u64>> {
-        let schemas = self
-            .0
-            .table_schemas(|_| true)
-            .await
-            .context("walking the catalogs for published snapshot LSNs")?;
-        Ok(schemas
-            .iter()
-            .flat_map(|schema| &schema.storage_layouts)
-            .filter_map(|layout| layout.properties.get("snapshot_lsn")?.parse::<u64>().ok())
-            .map(|lsn| lsn.saturating_add(1))
-            .min())
+    async fn floor(&self, head: u64) -> Result<Option<u64>> {
+        let pins = self.snapshot_pins(head).await?;
+        let Some(worst) = pins.first() else {
+            return Ok(None);
+        };
+        if worst.lag_entries > configured_retain_entries() {
+            tracing::warn!(
+                tenant_id = worst.tenant_id.as_deref().unwrap_or("default"),
+                table_name = %worst.table_name,
+                snapshot_lsn = worst.snapshot_lsn,
+                required_floor = worst.required_floor,
+                lag_entries = worst.lag_entries,
+                head,
+                "stale published snapshot is pinning the canonical WAL beyond retain_entries"
+            );
+        }
+        Ok(Some(worst.required_floor))
     }
 }
 
@@ -290,17 +427,20 @@ pub fn spawn(
         ticker.tick().await; // the first tick is immediate; let the server settle
         loop {
             ticker.tick().await;
-            match run_once(&wal, &sources).await {
-                Ok(TruncationRun::Truncated { floor, report }) => tracing::info!(
+            match run_once_audited(&wal, &sources).await {
+                Ok((TruncationRun::Truncated { floor, report }, audit)) => tracing::info!(
                     floor,
                     segments = report.segments,
                     truncated_through = report.truncated_through,
+                    pinning_source = audit.pinning_source.as_deref().unwrap_or("none"),
                     "canonical WAL truncated"
                 ),
-                Ok(TruncationRun::NothingToDo { floor }) => {
-                    tracing::debug!(floor, "canonical WAL truncation: nothing below the floor")
-                }
-                Ok(TruncationRun::Refused { source, reason }) => {
+                Ok((TruncationRun::NothingToDo { floor }, audit)) => tracing::debug!(
+                    floor,
+                    pinning_source = audit.pinning_source.as_deref().unwrap_or("none"),
+                    "canonical WAL truncation: nothing below the floor"
+                ),
+                Ok((TruncationRun::Refused { source, reason }, _audit)) => {
                     tracing::info!(source, reason, "canonical WAL truncation refused this run")
                 }
                 Err(error) => tracing::warn!(

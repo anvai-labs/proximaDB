@@ -61,7 +61,12 @@ fn run() -> Result<(), String> {
 
     let text = std::fs::read_to_string(input)
         .map_err(|e| format!("failed to read OpenAPI spec at {input}: {e}"))?;
-    let spec: openapiv3::OpenAPI = serde_yaml::from_str(&text)
+    let mut document: serde_yaml::Value = serde_yaml::from_str(&text)
+        .map_err(|e| format!("failed to parse OpenAPI YAML at {input}: {e}"))?;
+    for dropped in keep_one_error_body_per_operation(&mut document) {
+        eprintln!("note: {dropped}");
+    }
+    let spec: openapiv3::OpenAPI = serde_yaml::from_value(document)
         .map_err(|e| format!("failed to parse OpenAPI YAML at {input}: {e}"))?;
 
     // Builder interface (matches the Go pilot's ergonomic generated surface):
@@ -101,6 +106,73 @@ fn run() -> Result<(), String> {
     let body = format!("{GENERATED_HEADER}\n{formatted}");
     std::fs::write(output, body).map_err(|e| format!("failed to write {output}: {e}"))?;
     Ok(())
+}
+
+/// progenitor gives an operation one error type and panics on a second
+/// (`response_types.len() <= 1`). For an operation that documents several error
+/// bodies, keep the one most statuses use and leave the other statuses out of
+/// the generator's input. The client answers a status it does not know with
+/// `Error::UnexpectedResponse`, which carries the status and the body, so
+/// nothing is lost to the caller but the type. Returns one line per operation
+/// changed.
+fn keep_one_error_body_per_operation(document: &mut serde_yaml::Value) -> Vec<String> {
+    let shared = document["components"]["responses"].clone();
+    let body = |response: &serde_yaml::Value| {
+        let resolved = response["$ref"]
+            .as_str()
+            .and_then(|r| r.strip_prefix("#/components/responses/"))
+            .map_or(response, |name| &shared[name]);
+        resolved["content"]["application/json"]["schema"].clone()
+    };
+    // An unquoted `200:` is a number in YAML.
+    let status_text = |status: &serde_yaml::Value| match status.as_u64() {
+        Some(code) => code.to_string(),
+        None => status.as_str().unwrap_or("?").to_string(),
+    };
+    let mut notes = Vec::new();
+    let Some(paths) = document["paths"].as_mapping_mut() else {
+        return notes;
+    };
+    for (path, item) in paths.iter_mut() {
+        let Some(item) = item.as_mapping_mut() else {
+            continue;
+        };
+        for (method, operation) in item.iter_mut() {
+            let Some(responses) = operation
+                .get_mut("responses")
+                .and_then(|r| r.as_mapping_mut())
+            else {
+                continue;
+            };
+            let errors: Vec<(serde_yaml::Value, serde_yaml::Value)> = responses
+                .iter()
+                .filter(|(status, _)| !status_text(status).starts_with('2'))
+                .map(|(status, response)| (status.clone(), body(response)))
+                .collect();
+            let uses =
+                |schema: &serde_yaml::Value| errors.iter().filter(|(_, b)| b == schema).count();
+            // The first of the most used, so the choice does not depend on a
+            // tie being broken differently from run to run.
+            let Some(kept) = errors
+                .iter()
+                .map(|(_, schema)| schema)
+                .rev()
+                .max_by_key(|schema| uses(schema))
+            else {
+                continue;
+            };
+            for (status, _) in errors.iter().filter(|(_, schema)| schema != kept) {
+                responses.remove(status);
+                notes.push(format!(
+                    "{} {}: {} has another error body and stays untyped",
+                    method.as_str().unwrap_or("?"),
+                    path.as_str().unwrap_or("?"),
+                    status_text(status),
+                ));
+            }
+        }
+    }
+    notes
 }
 
 /// Convert prettyplease `/** ... */` doc blocks to `///` line-doc comments and

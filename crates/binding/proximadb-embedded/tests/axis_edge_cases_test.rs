@@ -1,7 +1,7 @@
 //! AXIS Index Integration Edge Case Tests
 //!
 //! Tests edge cases and boundary conditions for AXIS index integration
-//! across the selectable storage engines: SST, HELIX, NOVA (plus SWIFT and
+//! across the selectable storage engines: SST, HELIX, NOVA (plus
 //! RAPTOR under `experimental-engines`). VIPER left the create matrix at
 //! ADR-093 S2.
 
@@ -16,7 +16,6 @@ fn test_engines() -> Vec<&'static str> {
     // it leaves the create-path conformance matrix here.
     let mut engines = vec!["sst", "helix", "nova"];
     if cfg!(feature = "experimental-engines") {
-        engines.push("swift");
         engines.push("raptor");
     }
     engines

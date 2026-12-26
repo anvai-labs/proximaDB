@@ -827,8 +827,19 @@ mod tests {
                 .await
                 .expect("upsert");
         }
+        let mut with_document = record("graph/g/node/document");
+        with_document.props = proximadb_records::ProximaTree::from([(
+            "document".to_string(),
+            proximadb_records::ProximaTreeNode::Value(proximadb_data_model::ProximaValue::Jsonb(
+                serde_json::json!({"a": [1, null]}),
+            )),
+        )]);
+        store
+            .upsert_record(with_document.clone())
+            .await
+            .expect("upsert");
         store.flush().await.expect("flush");
-        // All three share ONE segment.
+        // All of them share ONE segment.
         assert_eq!(
             store.seq.load(Ordering::Relaxed),
             1,
@@ -843,6 +854,11 @@ mod tests {
                 .expect("present");
             assert_eq!(got.oid, oid);
         }
+        let got = store
+            .get_record(&RecordKey::new(with_document.oid.clone()))
+            .await
+            .expect("get");
+        assert_eq!(got, Some(with_document));
     }
 
     #[tokio::test]

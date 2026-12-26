@@ -68,7 +68,9 @@ flowchart LR
   typed properties and embeddings. The relational row, the vector index, the document view and
   the graph are projections of that record
   (link:../12-design/adr/ADR-094-unified-storage-substrate-and-compute-seam.adoc[ADR-094]), not
-  copies kept in sync by pipelines.
+  copies kept in sync by pipelines. The object a user creates is a _table_; a _collection_ is a
+  table created through the vector API, and the catalog is read through _system tables_
+  (terms: link:../SUPPORTED_SURFACE.adoc[support contract]).
 * **The engine routes; the client does not choose.** One statement goes to the engine that fits
   it: DataFusion over Parquet for analytical scans
   (link:../12-design/adr/ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052]), the
@@ -149,7 +151,7 @@ link:PLATFORM_PLAN.adoc#embedded-cloud-lifecycle[platform plan].
 
 == Durable outcomes (targets, not current support claims)
 
-The roadmap sequences these by release; this list does not carry dates.
+The roadmap sequences these by named gate; this list does not carry dates.
 
 . **A developer points a Postgres client at ProximaDB** and gets correct SQL, transactions and
   vector search over object storage, with a single `docker run`.
@@ -161,8 +163,10 @@ The roadmap sequences these by release; this list does not carry dates.
   tenant, and the planner chooses routes from measured costs.
 . **The data improves itself.** Discovery passes publish better embeddings, indexes and
   metadata into serving without downtime.
-. **It scales out when a workload needs it** — distributed execution and elastic compute over the
-  same storage — once single-node correctness and evidence are established.
+. **It scales out when a workload needs it** — an Arrow DataFrame whose per-partition transforms
+  run in parallel on one node first and are then fanned out, with distributed execution and
+  elastic compute over the same storage — once single-node correctness and evidence are
+  established.
 
 == Use cases
 

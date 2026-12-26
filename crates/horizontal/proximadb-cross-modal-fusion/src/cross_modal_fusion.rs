@@ -262,10 +262,7 @@ impl Fuser {
                 ranked
                     .into_iter()
                     .enumerate()
-                    .map(|(i, (oid, _))| {
-                        let rank = (i + 1) as f32;
-                        (oid.clone(), 1.0 / (k as f32 + rank))
-                    })
+                    .map(|(i, (oid, _))| (oid.clone(), rrf_rank_score(k as f64, i) as f32))
                     .collect()
             }
             Operator::CalibratedLinear => match self.policy.calibration {
@@ -291,6 +288,60 @@ impl Fuser {
             },
         }
     }
+}
+
+/// Canonical Reciprocal Rank Fusion score for a 0-based position `rank` with smoothing constant `k`:
+/// `1.0 / (k + rank + 1.0)`.
+#[inline]
+pub fn rrf_rank_score(k: f64, rank: usize) -> f64 {
+    1.0 / (k + rank as f64 + 1.0)
+}
+
+/// One pre-ranked source list for [`fuse_ranked_rrf`]: an ordered list of canonical item IDs
+/// (index `0` is rank `1`) plus its blend weight.
+#[derive(Debug, Clone)]
+pub struct RankedSource<'a> {
+    pub weight: f64,
+    pub ranked_ids: Vec<&'a str>,
+}
+
+/// One fused item returned by [`fuse_ranked_rrf`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RrfFusedEntry {
+    pub id: String,
+    pub score: f64,
+    /// 1-based rank in each input source (aligned with `sources`), or `None` if absent.
+    pub source_ranks: Vec<Option<usize>>,
+}
+
+/// Canonical Reciprocal Rank Fusion over already-ranked ID lists.
+///
+/// For each source `s` with weight `w_s`, the first occurrence of an item at 0-based index `rank`
+/// contributes `w_s * rrf_rank_score(k, rank) = w_s / (k + rank + 1.0)`. Output is sorted
+/// deterministically by fused `score` descending, breaking exact ties by `id` ascending.
+pub fn fuse_ranked_rrf(sources: &[RankedSource<'_>], k: f64) -> Vec<RrfFusedEntry> {
+    let source_count = sources.len();
+    let mut acc: HashMap<&str, RrfFusedEntry> = HashMap::new();
+
+    for (src_idx, source) in sources.iter().enumerate() {
+        for (rank, &id) in source.ranked_ids.iter().enumerate() {
+            let entry = acc.entry(id).or_insert_with(|| RrfFusedEntry {
+                id: id.to_string(),
+                score: 0.0,
+                source_ranks: vec![None; source_count],
+            });
+            // Keep the best (earliest) rank per source list so duplicate IDs within a single
+            // source cannot inflate that source's RRF contribution.
+            if entry.source_ranks[src_idx].is_none() {
+                entry.score += source.weight * rrf_rank_score(k, rank);
+                entry.source_ranks[src_idx] = Some(rank + 1);
+            }
+        }
+    }
+
+    let mut items: Vec<RrfFusedEntry> = acc.into_values().collect();
+    items.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+    items
 }
 
 /// Apply a relational **prefilter** (D2 — the NaviX semimask): the set of `oid`s satisfying a relational
@@ -559,5 +610,49 @@ mod tests {
             dropped.is_empty(),
             "empty mask = matched nothing = drop all"
         );
+    }
+
+    #[test]
+    fn fuse_ranked_rrf_matches_canonical_formula_weights_and_deterministic_ties() {
+        let k = 60.0;
+        // "b" and "a" both have identical single-source rank-1 scores -> deterministic tie-break "a" before "b".
+        // "shared" appears at rank 2 in source 0 and rank 2 in source 1 -> highest combined score.
+        let s0 = RankedSource {
+            weight: 1.0,
+            ranked_ids: vec!["b", "shared"],
+        };
+        let s1 = RankedSource {
+            weight: 1.0,
+            ranked_ids: vec!["a", "shared"],
+        };
+        let fused = fuse_ranked_rrf(&[s0, s1], k);
+        assert_eq!(fused.len(), 3);
+        assert_eq!(fused[0].id, "shared");
+        assert!((fused[0].score - (1.0 / 62.0 + 1.0 / 62.0)).abs() < 1e-12);
+        assert_eq!(fused[0].source_ranks, vec![Some(2), Some(2)]);
+        // Exact tie between "a" and "b" (both 1/61): ascending ID wins deterministically.
+        assert_eq!(fused[1].id, "a");
+        assert_eq!(fused[2].id, "b");
+        assert!((fused[1].score - 1.0 / 61.0).abs() < 1e-12);
+        assert!((fused[2].score - 1.0 / 61.0).abs() < 1e-12);
+
+        // Weighted RRF + duplicate-ID-within-single-source guard.
+        let w0 = RankedSource {
+            weight: 0.7,
+            ranked_ids: vec!["x", "x", "y"],
+        };
+        let w1 = RankedSource {
+            weight: 0.3,
+            ranked_ids: vec!["y"],
+        };
+        let weighted = fuse_ranked_rrf(&[w0, w1], 10.0);
+        let x = weighted.iter().find(|e| e.id == "x").unwrap();
+        let y = weighted.iter().find(|e| e.id == "y").unwrap();
+        // "x" counted once at rank 1 (index 0) -> 0.7 / 11.0.
+        assert!((x.score - 0.7 / 11.0).abs() < 1e-12);
+        assert_eq!(x.source_ranks, vec![Some(1), None]);
+        // "y" at rank 3 in w0 (index 2 -> 0.7/13) + rank 1 in w1 (index 0 -> 0.3/11).
+        assert!((y.score - (0.7 / 13.0 + 0.3 / 11.0)).abs() < 1e-12);
+        assert_eq!(y.source_ranks, vec![Some(3), Some(1)]);
     }
 }

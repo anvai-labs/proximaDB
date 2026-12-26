@@ -1,6 +1,6 @@
 [package]
 name = "proximadb"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 autobenches = false
 authors = ["Vijaykumar Singh <vijay@anvaiops.com>"]
@@ -38,9 +38,7 @@ members = [
     "crates/foundation/proximadb-clustering-kernel",
     "crates/foundation/proximadb-memory-pool",
     "crates/foundation/proximadb-kernel",
-    "crates/foundation/proximadb-interner",
     "crates/foundation/proximadb-bloom",
-    "crates/foundation/proximadb-pipeline-operator",
     "crates/foundation/proximadb-proto",
     "crates/foundation/proximadb-quantization-types",
     "crates/foundation/proximadb-quantization-model",
@@ -69,24 +67,17 @@ members = [
     "crates/horizontal/proximadb-onnx-runtime",
     "crates/horizontal/proximadb-cross-modal-fusion",
     "crates/horizontal/proximadb-utility-scorer",
-    "crates/horizontal/proximadb-document-geo-index",
-    "crates/horizontal/proximadb-geo-spatial-index",
+    "crates/horizontal/proximadb-geo",
     "crates/horizontal/proximadb-connectors-types",
     "crates/horizontal/proximadb-type-validators",
     "crates/horizontal/proximadb-tcp-multiplexer",
     "crates/horizontal/proximadb-pushdown",
     "crates/horizontal/proximadb-mvcc-resolution",
     "crates/horizontal/proximadb-scan-cursor",
-    "crates/horizontal/proximadb-llm-config",
     "crates/horizontal/proximadb-subscription",
-    "crates/horizontal/proximadb-geo-types",
-    "crates/horizontal/proximadb-geohash",
-    "crates/horizontal/proximadb-implicit-id-generator",
     "crates/horizontal/proximadb-document-compression",
     "crates/horizontal/proximadb-arrow-block-index",
-    "crates/horizontal/proximadb-geo-queries",
     "crates/horizontal/proximadb-catapult",
-    "crates/horizontal/proximadb-axis-tunnel",
     "crates/horizontal/proximadb-filterable-metadata",
     "crates/horizontal/proximadb-usage-event",
     "crates/horizontal/proximadb-write-intent",
@@ -133,7 +124,6 @@ members = [
     "crates/storage/proximadb-record-buffer-pool",
     "crates/storage/proximadb-wal-segment-header",
     "crates/storage/proximadb-iceberg-engine",
-    "crates/storage/proximadb-storage-kv",
     "crates/storage/proximadb-storage-operations",
     "crates/storage/proximadb-storage-optimization",
     "crates/storage/proximadb-storage-filesystem-types",
@@ -143,7 +133,6 @@ members = [
     "crates/storage/proximadb-storage-transaction",
     "crates/query/proximadb-document-query",
     "crates/query/proximadb-graph-query",
-    "crates/query/proximadb-graph-subset",
     "crates/query/proximadb-multimodel-query",
     "crates/query/proximadb-multimodel-plan",
     "crates/query/proximadb-execution-contracts",
@@ -156,7 +145,6 @@ members = [
     "crates/query/proximadb-observability-query",
     "crates/query/proximadb-query",
     "crates/query/proximadb-query-capability",
-    "crates/query/proximadb-query-clauses",
     "crates/query/proximadb-query-fusion",
     "crates/query/proximadb-rl-reward",
     "crates/query/proximadb-batch-group-cache",
@@ -170,7 +158,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -237,7 +225,6 @@ proximadb-distance-kernel = { path = "crates/foundation/proximadb-distance-kerne
 proximadb-clustering-kernel = { path = "crates/foundation/proximadb-clustering-kernel" }
 proximadb-memory-pool = { path = "crates/foundation/proximadb-memory-pool" }
 proximadb-kernel = { path = "crates/foundation/proximadb-kernel" }
-proximadb-interner = { path = "crates/foundation/proximadb-interner" }
 proximadb-bloom = { path = "crates/foundation/proximadb-bloom" }
 proximadb-search-types = { path = "crates/foundation/proximadb-search-types" }
 proximadb-tenant = { path = "crates/foundation/proximadb-tenant" }
@@ -315,24 +302,17 @@ proximadb-automl = { path = "crates/horizontal/proximadb-automl" }
 proximadb-audit = { path = "crates/horizontal/proximadb-audit" }
 proximadb-cross-modal-fusion = { path = "crates/horizontal/proximadb-cross-modal-fusion" }
 proximadb-utility-scorer = { path = "crates/horizontal/proximadb-utility-scorer" }
-proximadb-document-geo-index = { path = "crates/horizontal/proximadb-document-geo-index" }
+proximadb-geo = { path = "crates/horizontal/proximadb-geo" }
 proximadb-connectors-types = { path = "crates/horizontal/proximadb-connectors-types" }
 proximadb-type-validators = { path = "crates/horizontal/proximadb-type-validators" }
 proximadb-tcp-multiplexer = { path = "crates/horizontal/proximadb-tcp-multiplexer" }
 proximadb-pushdown = { path = "crates/horizontal/proximadb-pushdown" }
 proximadb-mvcc-resolution = { path = "crates/horizontal/proximadb-mvcc-resolution" }
 proximadb-scan-cursor = { path = "crates/horizontal/proximadb-scan-cursor" }
-proximadb-llm-config = { path = "crates/horizontal/proximadb-llm-config" }
 proximadb-subscription = { path = "crates/horizontal/proximadb-subscription" }
-proximadb-geo-types = { path = "crates/horizontal/proximadb-geo-types" }
-proximadb-geohash = { path = "crates/horizontal/proximadb-geohash" }
-proximadb-geo-spatial-index = { path = "crates/horizontal/proximadb-geo-spatial-index" }
-proximadb-implicit-id-generator = { path = "crates/horizontal/proximadb-implicit-id-generator" }
 proximadb-document-compression = { path = "crates/horizontal/proximadb-document-compression" }
 proximadb-arrow-block-index = { path = "crates/horizontal/proximadb-arrow-block-index" }
-proximadb-geo-queries = { path = "crates/horizontal/proximadb-geo-queries" }
 proximadb-catapult = { path = "crates/horizontal/proximadb-catapult" }
-proximadb-axis-tunnel = { path = "crates/horizontal/proximadb-axis-tunnel" }
 proximadb-filterable-metadata = { path = "crates/horizontal/proximadb-filterable-metadata" }
 proximadb-usage-event = { path = "crates/horizontal/proximadb-usage-event" }
 proximadb-write-intent = { path = "crates/horizontal/proximadb-write-intent" }
@@ -459,24 +439,17 @@ proximadb-automl = { workspace = true }
 proximadb-audit = { workspace = true }
 proximadb-cross-modal-fusion = { workspace = true }
 proximadb-utility-scorer = { workspace = true }
-proximadb-document-geo-index = { workspace = true }
+proximadb-geo = { workspace = true }
 proximadb-connectors-types = { workspace = true }
 proximadb-type-validators = { workspace = true }
 proximadb-tcp-multiplexer = { workspace = true }
 proximadb-pushdown = { workspace = true }
 proximadb-mvcc-resolution = { workspace = true }
 proximadb-scan-cursor = { workspace = true }
-proximadb-llm-config = { workspace = true }
 proximadb-subscription = { workspace = true }
-proximadb-geo-types = { workspace = true }
-proximadb-geohash = { workspace = true }
-proximadb-geo-spatial-index = { workspace = true }
-proximadb-implicit-id-generator = { workspace = true }
 proximadb-document-compression = { workspace = true }
 proximadb-arrow-block-index = { workspace = true }
-proximadb-geo-queries = { workspace = true }
 proximadb-catapult = { workspace = true }
-proximadb-axis-tunnel = { workspace = true }
 proximadb-filterable-metadata = { workspace = true }
 proximadb-usage-event = { workspace = true }
 proximadb-write-intent = { workspace = true }
@@ -495,7 +468,6 @@ proximadb-object-store = { path = "crates/storage/proximadb-object-store" }
 proximadb-record-buffer-pool = { path = "crates/storage/proximadb-record-buffer-pool" }
 proximadb-wal-segment-header = { path = "crates/storage/proximadb-wal-segment-header" }
 proximadb-iceberg-engine = { path = "crates/storage/proximadb-iceberg-engine" }
-proximadb-storage-kv = { path = "crates/storage/proximadb-storage-kv" }
 proximadb-storage-operations = { path = "crates/storage/proximadb-storage-operations" }
 proximadb-storage-optimization = { path = "crates/storage/proximadb-storage-optimization" }
 proximadb-storage-filesystem-types = { path = "crates/storage/proximadb-storage-filesystem-types" }
@@ -526,14 +498,11 @@ proximadb-rank-onnx = { path = "crates/modalities/proximadb-rank-onnx" }
 proximadb-vector = { path = "crates/modalities/proximadb-vector" }
 proximadb-quantization-kernel = { path = "crates/modalities/proximadb-quantization-kernel" }
 proximadb-graph-query = { path = "crates/query/proximadb-graph-query" }
-proximadb-graph-subset = { path = "crates/query/proximadb-graph-subset" }
 proximadb-multimodel-query = { path = "crates/query/proximadb-multimodel-query" }
 proximadb-multimodel-plan = { path = "crates/query/proximadb-multimodel-plan" }
 proximadb-observability-query = { path = "crates/query/proximadb-observability-query" }
 proximadb-query = { path = "crates/query/proximadb-query" }
-proximadb-pipeline-operator = { path = "crates/foundation/proximadb-pipeline-operator" }
 proximadb-query-capability = { path = "crates/query/proximadb-query-capability" }
-proximadb-query-clauses = { path = "crates/query/proximadb-query-clauses" }
 proximadb-query-fusion = { path = "crates/query/proximadb-query-fusion" }
 proximadb-rl-reward = { path = "crates/query/proximadb-rl-reward" }
 proximadb-batch-group-cache = { path = "crates/query/proximadb-batch-group-cache" }
@@ -542,13 +511,14 @@ proximadb-query-filter = { path = "crates/query/proximadb-query-filter" }
 proximadb-uql = { path = "crates/query/proximadb-uql" }
 proximadb-vector-query = { path = "crates/query/proximadb-vector-query" }
 # Extracted from src/services/catalog_introspection.rs (re-export shim keeps callers stable).
-proximadb-catalog-introspection = { version = "0.7.0", path = "crates/binding/proximadb-catalog-introspection" }
+proximadb-catalog-introspection = { version = "0.8.0", path = "crates/binding/proximadb-catalog-introspection" }
 
 # SQL Parsing
 sqlparser.workspace = true
 
 # Async recursion support
 async-recursion = "1.0"
+async-stream = { version = "0.3", optional = true }
 
 # Checksums
 crc32fast = "1.4"  # Used for SST codebook checksum
@@ -574,7 +544,7 @@ hyper = "1.0"  # Unified with tonic 0.14 / axum 0.8
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto"] }  # Utilities for hyper 1.x (tonic compatibility)
 http-body-util = "0.1"  # Body utilities for http 1.x (tonic compatibility)
 tower = { version = "0.5", features = ["limit"] }
-tower-http = { version = "0.6", features = ["cors", "trace", "fs", "compression-full", "decompression-full", "timeout"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "fs", "compression-full", "decompression-full", "timeout", "limit"] }
 url = "2.4"
 reqwest.workspace = true
 lettre = "0.11"  # Email sending for alert notifications
@@ -624,7 +594,7 @@ datafusion-common = { version = "56.0.0", git = "https://github.com/apache/dataf
 # system DuckDB is required. Used by the perf-ledger harnesses for an
 # in-process, io-traced DuckDB baseline (ADR-059 D1/D2).
 # Keep DuckDB on the Arrow 60 line so its result batches use the shared Arrow types.
-duckdb = { version = "=1.20000.1", features = ["bundled", "parquet"], optional = true }
+duckdb = { version = "=1.20000.1", features = ["bundled", "parquet", "vtab-arrow"], optional = true }
 
 # Advanced compression for recovery-optimized WAL
 lz4_flex = "0.11"        # Faster LZ4 implementation
@@ -714,7 +684,6 @@ toml = "1.1"
 anyhow = "1.0"
 thiserror = "2.0"
 proximadb-kernel = { path = "crates/foundation/proximadb-kernel" }
-proximadb-interner = { path = "crates/foundation/proximadb-interner" }
 proximadb-bloom = { path = "crates/foundation/proximadb-bloom" }
 proximadb-search-types = { path = "crates/foundation/proximadb-search-types" }
 proximadb-tenant = { path = "crates/foundation/proximadb-tenant" }
@@ -760,10 +729,10 @@ moka = { version = "0.12", features = ["future"] }
 # Provides direct buffer access to numpy arrays without Python .tolist() conversion
 # Java bindings via JNI
 # Node.js bindings via NAPI-RS
-proximadb-raptor-common = { version = "0.7.0", path = "crates/storage/proximadb-raptor-common", optional = true }
-proximadb-raptor-engine = { version = "0.7.0", path = "crates/storage/proximadb-raptor-engine", optional = true }
-proximadb-engine-core = { version = "0.7.0", path = "crates/storage/proximadb-engine-core" }
-proximadb-mongodb-parser = { version = "0.7.0", path = "crates/binding/proximadb-mongodb-parser" }
+proximadb-raptor-common = { version = "0.8.0", path = "crates/storage/proximadb-raptor-common", optional = true }
+proximadb-raptor-engine = { version = "0.8.0", path = "crates/storage/proximadb-raptor-engine", optional = true }
+proximadb-engine-core = { version = "0.8.0", path = "crates/storage/proximadb-engine-core" }
+proximadb-mongodb-parser = { version = "0.8.0", path = "crates/binding/proximadb-mongodb-parser" }
 
 # Pinned Delta reads (Unix file confinement).
 [target.'cfg(unix)'.dependencies]
@@ -830,7 +799,7 @@ axis = []
 mlflow-ui = ["dep:include_dir", "dep:mime_guess"]
 # Optional surfaces; keep off by default to minimize binary size and public API surface
 tenant_access = []
-# Experimental storage engines (RAPTOR, SWIFT); disabled by default to prevent
+# Experimental storage engine (RAPTOR; SWIFT was removed by #2764); disabled by default to prevent
 # server panics from unimplemented code paths. Enable for development/testing only.
 # RAPTOR fundamentally uses AXIS clustering, so this implies `axis`.
 experimental-engines = ["dep:proximadb-raptor-common", "dep:proximadb-raptor-engine", "proximadb-raptor-engine/experimental-engines", "axis"]
@@ -862,6 +831,13 @@ simd-experimental = ["proximadb-codec/simd-experimental"]
 # the always-on BILLING observer) stay live regardless — billing is never gated
 # (ADR-027 non-entanglement; enforced by scripts/check_billing_never_gated.py).
 io-trace = ["proximadb-observability-engine/io-trace"]
+# ADR-100 (PR-2 review): TEST-ONLY. Turns the provider meter's strict-unscoped
+# gate read on outside `cfg(test)` (`proximadb-object-store/strict-metering`),
+# so a lane built with `--features strict-metering` and
+# `PROXIMADB_METER_STRICT_UNSCOPED=1` fails every provider request that has no
+# owner. Never in `default`, never in a release or server build: without the
+# feature the gate is compiled out (`strict_metering_is_a_test_only_feature`).
+strict-metering = ["proximadb-object-store/strict-metering"]
 # TurboQuant data-oblivious quantizer + in-kernel allowlist (ADR-021).
 # Gates the QuantizationLevel::TurboQuant variant in proximadb-vector + the
 # TurboQuantVectorData struct in src/compute/distance_computation/quantized.rs.
@@ -949,6 +925,8 @@ canonical-document-store = []
 
 # DataFusion SQL and compute plus pinned external readers.
 datafusion-integration = ["dep:datafusion", "dep:datafusion-common", "dep:delta_kernel", "dep:delta_kernel_default_engine", "dep:tokio-util"]
+# Opt-in qualification of native physical kernels on the shared SQL plan.
+native-sql-tiles = ["datafusion-integration", "dep:async-stream"]
 # ADR-059: in-process DuckDB OLAP engine (default OFF — adds the libduckdb C++
 # build). Enables the perf-ledger harnesses to run DuckDB in-process (io-traced,
 # same parquet/SQL) instead of the CLI subprocess. Needs the DataFusion

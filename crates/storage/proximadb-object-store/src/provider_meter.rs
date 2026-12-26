@@ -33,32 +33,39 @@ use object_store::client::{
 use proximadb_storage_filesystem_types::ObjectAccessTier;
 use url::Url;
 
-/// Test-only gate (ENV_GATE_REGISTRY.adoc, tier *test-only* — never read in
-/// production paths): when `1`/`true` in a TEST build of this crate, a provider
-/// request with no owning billing scope fails instead of landing on
-/// `_operator/unscoped`. [`strict_unscoped_from_env`] reads it only under
-/// `#[cfg(test)]`; a production build compiles the read out entirely, so a
-/// production store always records (never fails) an unscoped request. Tests
-/// that need strict behaviour on a store built outside a test target pass
+/// Test-only gate (ENV_GATE_REGISTRY.adoc, tier *test-only* — never read in a
+/// production build): when `1`/`true`/`on` in a test build, a provider request
+/// with no owning billing scope fails instead of landing on `_operator/unscoped`.
+///
+/// How a lane switches it on: the gate is read only under `cfg(test)` of THIS
+/// crate or under the crate's test-only feature `strict-metering`. A dependency
+/// is built without `cfg(test)`, so the root crate's own test builds (and any
+/// integration lane) must be built with `--features strict-metering` (the root
+/// crate's feature of the same name forwards to it) AND set the variable; the
+/// feature only compiles the read in, the variable turns it on. Without the
+/// feature a production build compiles the read out entirely, so a production
+/// store always records (never fails) an unscoped request. A test on a store
+/// built outside a test target can also pass
 /// `ProviderStoreOptions::with_strict(true)` explicitly.
 pub const STRICT_UNSCOPED_ENV: &str = "PROXIMADB_METER_STRICT_UNSCOPED";
 
-/// Whether the strict-unscoped test mode is on for this process. Test builds
-/// only: see [`STRICT_UNSCOPED_ENV`].
-#[cfg(test)]
+/// Whether the strict-unscoped test mode is on for this process: test builds
+/// and builds with the test-only `strict-metering` feature. See
+/// [`STRICT_UNSCOPED_ENV`].
+#[cfg(any(test, feature = "strict-metering"))]
 pub fn strict_unscoped_from_env() -> bool {
     std::env::var(STRICT_UNSCOPED_ENV)
         .map(|v| parse_strict_flag(&v))
         .unwrap_or(false)
 }
 
-/// Production builds never read the gate: see [`STRICT_UNSCOPED_ENV`].
-#[cfg(not(test))]
+/// A production build never reads the gate: see [`STRICT_UNSCOPED_ENV`].
+#[cfg(not(any(test, feature = "strict-metering")))]
 pub fn strict_unscoped_from_env() -> bool {
     false
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "strict-metering"))]
 fn parse_strict_flag(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
 }
@@ -137,7 +144,7 @@ pub enum ProviderStatusClass {
     Redirect,
     ClientError,
     ServerError,
-    /// The request never produced a response head.
+    /// The connector failed or was cancelled before receiving a response head.
     Transport,
 }
 
@@ -501,6 +508,22 @@ impl HttpConnector for MeteringHttpConnector {
     }
 }
 
+/// Wrap the GCS JSON client's existing connection pool. The JSON media path
+/// needs the raw generation and 206 span, which the high-level SDK discards.
+pub fn metered_gcs_media_client(client: reqwest::Client, endpoint: &str) -> Option<HttpClient> {
+    let url = Url::parse(endpoint).ok()?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    Some(HttpClient::new(MeteringHttpService {
+        inner: HttpClient::new(client),
+        provider: MeteredProvider::Gcs,
+        storage: Authority::from_url(&url)?,
+        sink: MeterSinkSource::Installed,
+        strict: strict_unscoped_from_env(),
+    }))
+}
+
 #[derive(Debug)]
 struct MeteringHttpService {
     inner: HttpClient,
@@ -510,11 +533,56 @@ struct MeteringHttpService {
     strict: bool,
 }
 
+/// Once dispatched, a transport attempt still counts if its caller drops
+/// the future before the response head (e.g. a sibling manifest failed).
+/// Use the owner captured at dispatch, even if the cancelling task differs.
+struct PendingHead<'a> {
+    sink: &'a dyn ProviderMeterSink,
+    attribution: &'a MeterAttribution,
+    entry: &'a ProviderRequestEntry,
+    received: bool,
+}
+
+impl Drop for PendingHead<'_> {
+    fn drop(&mut self) {
+        if !self.received {
+            self.sink.record(self.attribution, self.entry);
+        }
+    }
+}
+
+/// Preserve the evidence erased by object_store's unbounded GET decoder.
+/// The HTTP layer still reports the provider's actual status and byte count.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UnsolicitedS3Partial;
+
+impl MeteringHttpService {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let whole = self.provider == MeteredProvider::S3
+            && req.method() == "GET"
+            && !req.headers().contains_key("range");
+        let mut response = self.inner.execute(req).await?;
+        if whole
+            && (response.status().as_u16() == 206
+                || response.headers().contains_key("content-range"))
+        {
+            response.extensions_mut().insert(UnsolicitedS3Partial);
+        }
+        Ok(response)
+    }
+}
+
 #[async_trait]
 impl HttpService for MeteringHttpService {
     async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        crate::conditional::guarded(req, self.provider, |req| self.meter(req)).await
+    }
+}
+
+impl MeteringHttpService {
+    async fn meter(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         let Some(sink) = self.sink.resolve() else {
-            return self.inner.execute(req).await;
+            return self.send(req).await;
         };
         let uri = req.uri();
         let request_authority = Authority::new(
@@ -531,6 +599,19 @@ impl HttpService for MeteringHttpService {
             uri.query().unwrap_or(""),
             &has_header,
         );
+        // A guarded object GET must never fall through to the operator's
+        // credential line, even if the SDK changes its routing rules.
+        if kind != ProviderRequestKind::GetRange
+            && req
+                .extensions()
+                .get::<Arc<crate::conditional::RangeGuard>>()
+                .is_some()
+        {
+            return Err(HttpError::new(
+                HttpErrorKind::Unknown,
+                std::io::Error::other("conditional GET outside metered storage authority"),
+            ));
+        }
         let tier = headers
             .get(tier_header(self.provider))
             .and_then(|v| v.to_str().ok())
@@ -565,12 +646,16 @@ impl HttpService for MeteringHttpService {
             bytes_in: 0,
             tier,
         };
-        let response = match self.inner.execute(req).await {
-            Ok(response) => response,
-            Err(e) => {
-                sink.record(&attribution, &entry);
-                return Err(e);
-            }
+        let response = {
+            let mut pending = PendingHead {
+                sink: sink.as_ref(),
+                attribution: &attribution,
+                entry: &entry,
+                received: false,
+            };
+            let response = self.send(req).await?;
+            pending.received = true;
+            response
         };
         entry.status = ProviderStatusClass::from_status(response.status().as_u16());
         // A HEAD response's Content-Length describes the object, not bytes sent.

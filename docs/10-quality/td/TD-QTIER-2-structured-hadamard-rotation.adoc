@@ -1,0 +1,238 @@
+= TD-QTIER-2: RaBitQ rotation — a structured Walsh–Hadamard transform replaces the dense matrix, behind a fail-closed seed base
+:status: Implemented — merged as #2740; the end-to-end flush ledger entry is open
+:filed: 2026-12-18
+:priority: P2 (flush and compaction CPU, cold-start latency, and a format break that must be on record)
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Implemented (2026-12-18).** Codes whose seed base is not the current one are rejected when they are read, and since 2026-12-21 a search over them is refused instead of falling back. Open: the end-to-end flush measurement that turns the indicative encode numbers below into a `measured` ledger entry.
+| Component | `crates/horizontal/proximadb-codec/src/baseline/functions/` (`rotation.rs`, `rabitq.rs`); `crates/storage/proximadb-block-format/src/` (`coalesced_rabitq.rs`, `writer.rs`, `reader.rs`, `ranged.rs`, `lib.rs`); `crates/storage/proximadb-storage-common/src/` (`spill_regions.rs`, `ranged_segment.rs`); `src/storage/engines/sst/search/mod.rs`; `src/index/axis/indexes/dual_store_ivf.rs`.
+| Relates to | link:TD-FLUSH-5-flush-encode-single-threaded.adoc[TD-FLUSH-5] (names the O(dim²) rotation as the flush hotspot), link:../../12-design/adr/ADR-062-coalesced-rabitq-header-self-describing-footer-pax-layout.adoc[ADR-062] (the Region A layout this keeps), link:../../12-design/adr/ADR-065-clustered-tier-regions-single-segment.adoc[ADR-065], link:../../12-design/adr/ADR-070-axis-not-needed-for-codesign-collections.adoc[ADR-070] (scan the codes, build no index)
+|===
+
+== Problem
+
+Every RaBitQ code was written after multiplying the vector by a seeded dense
+`dim × dim` matrix. Building it costs `O(dim³)` per thread (it is regenerated
+from the seed and never persisted), applying it costs `O(dim²)` per vector, and
+the thread-local cache copied the whole matrix on every call. TD-FLUSH-5 named
+that apply as the hotspot of a 43.9 s flush. The cost grows with the square of
+the embedding width, and 384, 768 and 1536 are the common widths: the same
+encode that takes 8 µs per vector at 128-d takes 495 µs at 768-d and 2.2 ms at
+1536-d (numbers below).
+
+== Change
+
+* One `Rotation` type in the codec crate, chosen by the dimension once the seed
+  is accepted:
+  ** **Structured** — a two-layer randomized Walsh–Hadamard transform
+     `W₂ · D₂ · W₁ · D₁`. `W₁` is block-diagonal; `W₂` is the same transform over
+     a seeded coordinate permutation, so every output depends on every input;
+     `D₁`, `D₂` are seeded sign diagonals. `O(dim · log block)` per apply,
+     `O(dim)` of state. The block is the largest power-of-two divisor of the
+     dimension, so nothing is padded (padding to a power of two would add a
+     third to every code).
+  ** **Dense** — the previous matrix, unchanged, for dimensions whose largest
+     power-of-two divisor is below 64 (96-d, 100-d, …).
+* `build_rotation_cached` hands out a shared handle instead of copying a matrix.
+* The estimators, the query LUT, the region layout and the in-block stripe layout
+  are untouched: only which rotation the seed denotes changes.
+* The AXIS binary tier's padded single-layer Hadamard (sign vector, butterfly,
+  residual rotation) moved into the same module without change, so the tree has
+  one Hadamard implementation. That tier keeps its own transform because its
+  packed codes are persisted in the IVF cold tier without a rotation marker.
+
+== Seed base (fail-closed)
+
+A stored seed is `base ^ column_id`, and the base now says which rotation wrote
+the codes:
+
+[cols="1,1,2", options="header"]
+|===
+| Base | Value | Meaning
+
+| v1
+| `0x9E37_79B9_7F4A_7C15`
+| The dense rotation. Not applied by this build.
+
+| v2
+| `0x1E37_79B9_7F4A_7C15`: v1 with bit 63 flipped
+| The rotation selected by the dimension (above). Every writer uses it.
+|===
+
+Every writer derives its seed from the one current base: the coalesced region
+encoder, the in-block stripe encoder and the spill encoder. Every reader
+rejects anything else where the bytes are parsed:
+
+* Coalesced Region A — `CoalescedRaBitQHeader::parse` and
+  `RaBitQRegion::from_bytes` return an error ending in "re-ingest the collection
+  to rewrite its codes". The coarse probe falls back to the whole-region scan on
+  a header it cannot parse, and that scan returns the same error.
+* In-block stripe — `PaxBlockReader::rabitq_rank` and `BlockLayout::rabitq_rank`
+  now return a `Result` and fail with the same error; reconstructing such a code
+  is an error instead of a coarse stand-in.
+* Record rebuild — `FlatRow::from_block_reader`, which is how compaction reads the
+  rows it writes, decodes the base embedding stripe strictly
+  (`decode_f32_vec_stripe_strict`): a stripe that is present and cannot be decoded
+  fails the rebuild with the same error. Read through the lenient decode it came
+  back as "column absent" and the rebuild returned rows with no embeddings, which
+  compaction would have written.
+
+A v1 base and an unknown base are both rejected; a bare seed (no base) is
+rejected too, so the codec cannot be driven by a seed that was never written.
+
+The SST search hands that error to its caller
+(`src/storage/engines/sst/search/mod.rs`). The error is a property of the stored
+data, so the search path does not substitute for it: the PAX cascade handlers
+return it where they fall back to the generic scan on any other error, and the
+per-file boundary returns it where an approximate request drops a segment. The
+codec marks the message (`UnsupportedRotationSeed`, `is_reingest_required`), so
+the check is on the error and not on where it was raised, and the message carries
+the instruction itself, because the network surfaces print an error without its
+chain. A collection served by an in-memory AXIS index gets the same error when the
+index has to be rebuilt from a segment whose records cannot be: the index would
+otherwise answer with the rows the WAL replayed and nothing else.
+
+== Breaking change (accepted pre-GA, 2026-12-18; confirmed by the owner 2026-12-21)
+
+What breaks:: Every RaBitQ code written before this change, in either PAX layout
+(coalesced Region A and the legacy in-block stripe).
+
+Owner confirmation (2026-12-21):: Asked whether the pre-GA exception covers three
+things, the owner confirmed all three: every writer switches to the v2 base
+unconditionally, with no per-collection opt-in and no environment gate; a
+collection written by an earlier build has to be re-ingested; and a rollback
+across this change is unsupported. There is no dual reader for v1 codes.
+
+Symptom:: Reading such a segment fails closed, and a search that has to rank its
+codes, or to rebuild its records from them, is refused with the error above. The
+error names the segment, or the collection when an index is being rebuilt. The
+search does not drop the segment and answer with the other segments' rows, or
+with no row. Until 2026-12-21 it did, with only a warning in the log.
+* _Coalesced layout (the default)._ An approximate search by Euclidean, cosine or
+  dot distance is refused when the cascade parses the segment's codes. A search
+  that reads no code answers from the stored vectors: an exact request, a metric
+  the cascade does not rank with, or a segment the directory rules out.
+* _In-block layout (written by older builds or with the kill switch)._ The cascade
+  declines this layout and the generic scan rebuilds the records, which a legacy
+  stripe does not allow, so an approximate search by any metric is refused. An
+  exact request is refused as well, with the same error: the block's records cannot
+  be rebuilt, whether or not it keeps an exact tier.
++
+Regression tests in `src/storage/engines/sst/search/mod.rs`, all named
+`a_legacy_rotation_…`: each layout alone, one legacy segment among three (scanned
+in turn and concurrently, filtered or not), and the index rebuild under eight
+concurrent queries. A query that finds a rebuild running waits for it and shares its
+outcome; it used to search the index as it stood, which held only the replayed rows.
+
+Known limits:: Both predate this change, and in both an index that holds only
+replayed rows answers with those.
+* The index rebuild is skipped when every segment is in-block RaBitQ with no exact
+  tier.
+* The search service does not call the engine at all when live WAL and index hits
+  already fill its candidate pool, so neither the rebuild nor the refusal runs. Filed
+  as TD-SEARCH-5.
+
+Reconstructing those codes is an error. Rebuilding a block's records, which is how
+compaction reads its input, fails with the same error instead of returning rows
+whose embeddings were never read. No code is ever ranked with a rotation it was
+not written with, and no row is rewritten without its embeddings.
+
+What to do:: Re-ingest every collection written by an earlier build, or re-flush
+it from a source that still holds the vectors.
+
+Unsupported:: Mixed-version deploys and rollbacks across this change. A
+pre-change binary reads a v2 seed as a bare seed and ranks with its own dense
+matrix, which would return silently wrong neighbours; that is why the base lives
+in the stored seed and the move is a clean break rather than a dual reader.
+
+Fixtures:: None added. The tree carries no binary PAX fixtures; test corpora are
+written when the tests run. The two search-path tests make a legacy segment by
+rewriting the stored seeds of a segment this build has just flushed to the v1
+base, and stamping each in-block block's checksum again.
+
+== Evidence (2026-12-18, one Apple Silicon machine)
+
+Recall comes from the repository's own harnesses and the rotation's cost from an eval
+in the tree, both run on one machine. Neither is an end-to-end flush measurement;
+that stays open below, and neither number is in the evidence ledger.
+
+Through the production cascade — the SIFT PAX harnesses in
+`tests/sift_pax_recall_ratchet_test.rs`, run before and after on the same machine:
+
+[cols="3,1,1", options="header"]
+|===
+| Leg | Before (`develop`) | After
+
+| Cascade recall@10, N=100k, 1,000 queries (both block layouts)
+| 0.9896
+| 0.9896
+
+| Filtered cascade recall@10, N=10k, 8 partitions (both variants)
+| 0.9960
+| 0.9960
+
+| Coalesced scan-and-rerank eval, SIFT1M, 100 queries
+| 0.9890
+| 0.9890
+|===
+
+The 1M eval reads the same 93 range GETs per query and persists the same bytes
+(752.49 B per row); its flush moved from 7.7 s to 6.5 s in one run. That eval
+fails its own GET-budget assertion (93 against 60) on `develop` as well, for a
+reason unrelated to the rotation; the recall line is still printed.
+
+The rotation's cost per vector is an eval in the tree, `rotation_cost_eval` in
+`crates/horizontal/proximadb-codec/src/baseline/functions/rotation.rs`:
+
+----
+cargo test --release -p proximadb-codec --lib rotation_cost_eval -- --ignored --nocapture
+----
+
+It prints one `ROTATION_COST_JSON` line per dimension: the microseconds of one
+`encode` (rotate, then sign-quantize: the production call) and of one `apply` (the
+rotation alone) per vector, for the dense matrix and for the structured transform,
+best of three passes over 1,000 generated vectors, one thread. The dense matrix is
+the algorithm every dimension used before this change and is still the choice below
+`MIN_STRUCTURED_BLOCK`, so both sides are measured in one binary and one run:
+
+[cols="1,1,1,1,1", options="header"]
+|===
+| Dimension | Encode, dense | Encode, structured | Apply, dense | Apply, structured
+
+| 128 | 8.2 µs | 1.8 µs | 7.4 µs | 1.0 µs |
+| 384 | 98.5 µs | 5.3 µs | 96.0 µs | 3.0 µs |
+| 768 | 489.6 µs | 11.1 µs | 485.1 µs | 6.6 µs |
+| 1536 | 2.15 ms | 22.6 µs | 2.14 ms | 13.8 µs |
+|===
+
+This is a kernel cost, what the rotation costs a flush per vector. It says nothing
+about a query or an end-to-end flush. The vectors are generated, not a corpus.
+
+Codec-level shortlist recall with this rotation is measured in the tree by the
+probes of the quantization evidence matrix (the evidence change that follows this
+one, on the same harness). No standalone recall number is recorded here, and a
+three-layer variant of the transform was not adopted.
+
+The dense fallback is byte-identical to the previous encoder for a fixed seed:
+at 96-d, 100-d and 32-d the distance, the inverse factor and the sign bits are
+reproduced exactly (`dense_fallback_encodes_what_the_previous_encoder_wrote`).
+The seed itself changes with the base, so those dimensions are re-ingested like
+the others.
+
+== Open
+
+* End-to-end flush and compaction wall time through the ledger's `flush_e2e_verify`
+  protocol, as a `measured` entry. The 1M SIFT eval prints `flush_ms` and is the
+  nearest existing instrument.
+* The AXIS binary tier on the structured rotation needs a rotation marker in the
+  IVF cold tier (a state-version bump) before its codes can change.
+* A SIMD butterfly, selected through the hardware crates, only if a flush trace
+  still shows the rotation as a material share.
+* `rotate_query` subtracts the centroid by zipping, so a query longer than the
+  dimension is silently truncated while a shorter one is rejected by the rotation
+  (it predates this change). It should check the width as `Rotation::apply` does.
+* A query shorter than the dimension ranks nothing: the coalesced path returns an
+  empty list and the in-block path returns an error. Both predate this change and a
+  test pins the behaviour; one answer would be better.

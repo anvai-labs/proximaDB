@@ -114,7 +114,11 @@ pub fn document_filter_to_filter_expression(filter: &DocumentFilter) -> Option<F
             .collect();
         match condition_exprs.len() {
             0 => {}
-            1 => parts.push(condition_exprs.into_iter().next().unwrap()),
+            1 => {
+                if let Some(single) = condition_exprs.into_iter().next() {
+                    parts.push(single);
+                }
+            }
             _ => parts.push(FilterExpression::And(condition_exprs)),
         }
     }
@@ -145,7 +149,7 @@ pub fn document_filter_to_filter_expression(filter: &DocumentFilter) -> Option<F
 
     match parts.len() {
         0 => None,
-        1 => Some(parts.into_iter().next().unwrap()),
+        1 => parts.into_iter().next(),
         _ => Some(FilterExpression::And(parts)),
     }
 }

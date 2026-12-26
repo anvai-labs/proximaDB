@@ -173,7 +173,7 @@ public class ProximaDB implements Closeable, AutoCloseable {
 
         /**
          * Set the default storage engine.
-         * Options: "sst", "nova", "swift", "raptor", "helix"
+         * Options: "sst", "nova", "raptor", "helix"
          */
         public Builder defaultEngine(String engine) {
             this.defaultEngine = engine;

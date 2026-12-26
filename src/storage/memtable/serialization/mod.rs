@@ -1,11 +1,9 @@
 //! Serialization Strategies for Memtable Data
 //!
 //! Provides pluggable serialization formats for different use cases:
-//! - Avro: Schema evolution support
-//! - Bincode: High performance native Rust
+//! - Bincode: High performance native Rust (canonical WAL/memtable wire format, ADR-098 D4)
 //! - JSON: Human readable debugging
 
-pub mod avro;
 pub mod bincode;
 pub mod json;
 

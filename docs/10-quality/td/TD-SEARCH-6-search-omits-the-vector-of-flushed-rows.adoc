@@ -1,0 +1,28 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SEARCH-6: a REST search with `include_vector` returns no vector for a flushed row
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-24)
+| Priority | **P2** — the hits are right; a field the caller asked for is missing without an error.
+| Component | `src/network/rest/v2/records.rs`, `src/storage/engines/sst/search/deferred.rs`
+| Relates to | TD-SEARCH-5, TD-MVCCRES-2
+|===
+
+== Problem
+
+`POST /api/v2/collections/{name}/search` with `"include_vector": true`, on a table created over pgwire with
+`VECTOR(2)` and default settings: an unflushed row comes back with its vector, a flushed one with
+no vector, in the same answer. `id` and `props` are right for both. Observed on the branch of
+TD-MVCCRES-2 while writing its test; not run on `develop`.
+
+The cause is unverified. A lead by reading: with default settings the SST search defers reading the
+winning rows (`resolve_with_versions` in `sst/search/deferred.rs`), and then copies their id, props
+and version but not their vector. Whether the other engines do the same is not checked.
+
+== Fix
+
+Return the stored vector of every hit when the caller asks for it, and test it with one flushed and
+one unflushed row.

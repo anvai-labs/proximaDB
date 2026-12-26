@@ -1,0 +1,89 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SEARCH-5: the search service skips storage when a partial AXIS index fills the candidate pool
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Partial (2026-12-23): fixed for SST; HELIX and NOVA are open.** Reproduced first on develop `a531f789e`, over REST.
+| Priority | MEDIUM. An answer can miss flushed rows and nothing says so, but only on a server that turns the in-memory index on (`storage.optimization.enable_axis_indexes`, off by default) and for a collection that declares an index.
+| Component | `src/services/operations/vectors/legacy.rs` (Stage 3: the `total_indexed_results >= candidates` test before `engine.search_vectors_unified`)
+| Relates to | TD-112 (lazy AXIS rebuild), TD-SEARCH-4 (the coverage check), TD-QTIER-2 (the re-ingest refusal)
+| Found | 2026-12-22, adversarial review of the rotation change; verified by reading the code, not reproduced
+|===
+
+== Observation
+
+For a collection with AXIS indexes, Stage 3 calls the storage engine only when the live WAL hits
+and the AXIS hits together number fewer than the candidate pool. The test assumes that the index
+covers every flushed row. After a restart it does not: WAL replay seeds the index with the
+replayed rows, and the rest is rebuilt from the segments by `ensure_axis_index_from_sst`, which
+only the engine's own search calls.
+
+When the replayed rows alone fill the pool, the engine is not called. The rebuild does not start,
+the flushed rows are absent from the answer, and a segment that has to be re-ingested (TD-QTIER-2)
+is not reported. Every later query with a full pool repeats this.
+
+== The same assumption in the engine's own check
+
+`ensure_axis_index_from_sst` also takes a count for coverage. A flush clears the index after it
+publishes its segment (`clear_collection_vectors` in `flush_materializer.rs`). If at least as many
+new unflushed ids as the segments' rows arrive before the next query, the count is met by other
+ids and the flushed rows are missed until the segments change. Since 2026-12-22 a remembered
+rebuild (`AxisCoverage`) asks for the live ids it left, not the rows, so over segments with
+superseded rows fewer new ids are enough. This needs a query between the publish and the clear, to
+record the rebuild, and none between the clear and the inserts.
+
+Two smaller notes on `AxisCoverage`: an entry of a dropped collection is never removed (one small
+entry per collection for the life of the process), and an asynchronous index update that fails
+after it has counted an id would be remembered. No path selects the asynchronous mode today.
+
+== Acceptance criteria
+
+1. Stage 3 skips storage only when the index is known to cover the durable segments.
+2. A test restarts a collection whose replayed rows fill the candidate pool and finds a flushed
+   row that is nearer than all of them. It is observed failing before the fix.
+3. Coverage is decided by which segments the index was filled from, not by a count, and clearing
+   the index forgets it.
+4. The coverage check adds no read to a warm query (TD-SEARCH-4).
+
+== What was found and done (2026-12-23)
+
+The restart needs no WAL replay to show it: unflushed rows alone fill the candidate pool. With 21
+flushed rows, a restart and 400 newer rows that are all farther away, the nearest row was missing
+(`tests/sst_partial_index_search_e2e.rs`).
+
+* The service asks the storage engine on every query. How many hits the earlier stages found no
+  longer decides anything.
+* The index records the segments it was filled from, and forgets them when it is cleared
+  (`segment_coverage.rs`). SST answers from the index only when it covers every segment of the
+  query, and was not cleared while it answered; otherwise it reads the segments. This also closes a second case:
+  over segments too coarse to rebuild an index from, SST answered with the replayed rows only.
+* The row counts are gone, and with them the per-segment reads that counted.
+* A rebuild gives the index the newest copy of each row. It gave every copy in file-name order, so
+  an old copy in a compacted segment replaced a newer flushed one. A collection with an Arrow
+  segment, which the rebuild does not read, is never covered.
+
+Costs, on servers with the index on (none was measured):
+
+* One more in-memory index query per search.
+* The first search after every flush or compaction rebuilds the whole index from the segments, and
+  the other approximate searches of that collection wait for it. A server flush does not add its
+  rows to the index, because the flush plan does not carry the collection's index settings
+  (`flush_materializer.rs`). Carrying them, or indexing only the segments not yet covered, would
+  remove this.
+* A collection whose segments are too coarse to rebuild from is always read from its segments. Each
+  segment is read whole once per process to learn that.
+
+Also open: a row whose vector changes keeps its old neighbours in an HNSW graph that already holds
+it (`hnsw_index.rs`, `add`), so a search near its new position may not reach it. In the same way
+the graph keeps a row whose TTL has passed since it was indexed, and its hits carry no expiry
+(`hmgi/router.rs`), so such a row can be returned; and a row whose modality changes stays in its old
+partition too. All three were read in the code, not reproduced, and are older than this change.
+Rebuilding into an empty graph would close the first and the third; the expired row also needs its
+expiry on the hit. An index that covers every segment can also miss
+rows for a reason of its own: link:TD-HNSW-1-pruned-links-make-rows-unreachable.adoc[TD-HNSW-1].
+
+Open: HELIX and NOVA return the index's hits whenever there are any, and never rebuild it, so the
+same loss is possible there. Read in the code, not reproduced. They need the coverage check, and a
+rebuild for the index to be of use after a flush.

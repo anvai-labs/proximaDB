@@ -185,7 +185,7 @@ results = client.search_batch(
 # SST: the Supported engine (the Python SDK's default; use storage_engine=, not engine=)
 client.create_collection("events", dimension=384, storage_engine="sst")
 
-# HELIX (Beta): locality-ordered embeddings; measure recall against SST first
+# HELIX (Experimental): locality-ordered embeddings; measure recall against SST first
 client.create_collection("locations", dimension=384, storage_engine="helix")
 ```
 
@@ -303,12 +303,12 @@ for i, v in zip(ids, vectors):
 | Workload | Engine |
 |----------|--------|
 | Real-time ingest | SST |
-| Spatial / locality queries | HELIX (Beta) |
+| Spatial / locality queries | HELIX (Experimental) |
 | Analytical SQL | Relational table + `MATERIALIZE` (DataFusion), not a vector engine |
 | Mixed read/write | NOVA (Beta) |
 
-> **SWIFT and RAPTOR are experimental** (off by default behind the `experimental-engines`
-> cargo feature) and are not supported — don't target them for production. For small or
+> **RAPTOR is experimental** (off by default behind the `experimental-engines`
+> cargo feature) and is not supported — don't target it for production. SWIFT was removed (#2764). For small or
 > dynamic workloads use SST or NOVA. See
 > [Storage Engines](../05-concepts/storage-engines.adoc).
 

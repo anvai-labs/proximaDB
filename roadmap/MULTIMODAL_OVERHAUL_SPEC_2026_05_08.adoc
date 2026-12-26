@@ -1392,13 +1392,13 @@ wrapper cannot be ingested into another tenant's space.
   collections.
 * The catalog records DDL changes with actor + before-state + after-state.
 * SOC 2 / GDPR / SEC / MiFID II: existing TD items (TD-014 backup, TD-016 encryption at
-  rest) cover the bulk; the remaining gap is documented in PRD.adoc and tracked.
+  rest, which no server setting turns on yet: TD-ENC-1) cover the bulk; the remaining gap is documented in PRD.adoc and tracked.
 
 === 8.5 Encryption
 
 * **In transit**: mTLS for inter-node (TD-006 resolved); TLS 1.3 for client; per-collection
   cert-CN-mapped access.
-* **At rest**: AES-256-GCM (TD-016 resolved). The unified buffer pool decrypts on load,
+* **At rest** (target; no server setting turns it on today, TD-ENC-1): AES-256-GCM. The unified buffer pool decrypts on load,
   encrypts on flush; key rotation per file.
 * **Field-level** (P3): per-column AES-256-GCM with column-master-key wrapping.
 

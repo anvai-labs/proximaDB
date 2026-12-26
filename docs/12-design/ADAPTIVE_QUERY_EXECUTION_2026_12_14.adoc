@@ -1,0 +1,1253 @@
+// SPDX-License-Identifier: Apache-2.0
+= Adaptive query execution from object bytes to SQL results
+:date: 2026-12-14
+:status: Design review, revision 0.1
+:toc:
+:toclevels: 2
+
+*Proposed direction.* Build a SQL-first, programmable database for object
+storage. Give SQL and lazy DataFrames a single typed plan. Make work
+avoidable before decoding, cheap to pass between operators and safe to
+retry on replaceable compute. Choose among proven implementations at
+several scales, from a join strategy down to a range read. Start with
+read-only queries on one machine. Keep a working, general route for each
+supported operation.
+
+This is a discussion draft under
+link:../rfcs/0003-open-table-analytics.adoc[RFC-0003].
+It changes no defaults, wire protocol, product claim or storage format.
+The link:../current/LAKEHOUSE_PLAN.adoc#native-sql-tiles[SQL qualification plan]
+and link:../current/TRACKER.adoc[tracker] own delivery.
+
+== The problem worth solving
+
+A customer filters sales for a small group of accounts, computes a custom
+score and asks for the top results. The same SQL might touch one clustered
+row group, a thousand scattered groups, or nothing beyond an authorized
+manifest. Its first invocation may start on a new host. The next invocation
+may find the projected columns on disk. A single customer can own most
+rows. A fixed scan size, fan-out, join build or cache policy cannot exploit
+all these conditions.
+
+[cols="2,3,3",options="header"]
+|===
+| Pressure | What goes wrong at scale | Proposed response
+| Many objects and short statements
+| Opening metadata repeatedly can cost more requests than reading values.
+| Verify one inventory per distinct binding. Reuse authenticated immutable
+children across statements. Meter the catalog bind as well as the reader.
+| Equal row selectivity, different clustering
+| Eight hits in one group and one hit in each of eight groups have
+different I/O costs. A filter evaluated after decoding pays both costs.
+| Estimate surviving *physical spans*. Push safe necessary conditions
+into each source. Count actual skipped files, groups, pages and GETs.
+| Small scans mixed with batch jobs
+| Speculative reads, queueing or a shuffle can dominate time to first row.
+| Let demand and available credits govern read growth and parallelism.
+Keep both startup and total cost in the model.
+| Estimates, skew and wide payloads
+| A small row count can still produce a large string gather or a
+many-to-many join. A hot key can pin a single reducer.
+| Measure sizes and fan-out before materializing. Partially combine
+mergeable state. Bound both input and output. Spill or decline safely.
+| Custom logic
+| Per-row callbacks, broad projections and opaque functions can defeat
+pruning or parallelism. Replaying a side effect can change the result.
+| Expose typed expressions, then registered vector kernels and merge
+contracts. Schedule effects separately.
+| Elastic workers
+| Cold caches, local spill and lost attempts can turn a fast warm result
+into an expensive restart or duplicate output.
+| Keep durable truth outside the read worker. Prefer locality within a
+deadline and cost budget. Verify completeness before publishing.
+|===
+
+=== Existing evidence and its limits
+
+* A retained SF100 Garage diagnostic used 15 statements over one published
+`store_sales` snapshot, 1,099 data files and 1,099 child manifests. The
+native arm recorded 58,475 GETs, including 42,939 for metadata (73.4%).
+`bind.csv` separates 15 host walks (16,515) from 24 reader walks (26,424).
+One complete walk costs 1,101 requests. Keeping one walk per statement sets
+an *upper bound* of 26,424 avoidable calls before validation overhead. The
+actual savings could be zero. This was a dedicated harness, not full TPC-DS.
+Use the prior SF100 managed-cut archive dated 2026-12-14, `totals.csv`
+and `bind.csv`. Require fresh execution receipts before claiming a saving.
+* The shared reader's
+https://github.com/anvai-labs/pgdatalake/blob/3a4f80a17d2a3242c2bc0c8156b1c1cba935b84e/specs/lakehouse/modules/02e-read-window-policy.md[read-window study]
+reports 53.9% fewer GETs and 27.2% less aggregate time for budgeted reads
+versus auto on 98 matching digests. Twenty-one statements slowed down.
+Four divergent digests were excluded. One observation per cell and missing
+byte counts limit the inference.
+* The earlier
+link:CODESIGN_GEOMETRY_DEPENDENT_EXECUTION_2026_07_09.adoc[dictionary comparison]
+saw a 31-value group-by improve from 983 to 362 ms and an 18K-value one
+regress from 2,748 to 16,582 ms. Two workloads supply counterexamples to a
+universal choice. They do not identify a universal threshold.
+
+Two controls show why the router needs both request classes. The archived
+`queries.csv` native rows below are observations from different SQL shapes
+and physical implementations. They isolate no causal speedup.
+
+[cols="2,1,1,1,2",options="header"]
+|===
+| SF100 case | Output rows | Metadata GETs | Data GETs | First experiment
+| `empty` | 0 | 3,303 | 2 | Reuse one verified inventory across both opens.
+| `member` | 1 | 2,202 | 4 | Verify the cost of the second metadata walk.
+| `full` | 1 | 2,202 | 6,594 | Compare bulk range growth and local reduction.
+| `mixed` | 0 | 3,303 | 2,198 | Check why output cardinality fails to predict work.
+|===
+
+The separate local SF1 qualification at `596cdd3cd` recorded 879 scan
+occurrences in the 99-statement DS stream and 221 offered scan hints.
+The stream matched 99 fixed reference answers. Among the 103 PostgreSQL
+statements one result differed (`pg103.022`). Keep that regression visible.
+In the link:../../bench_results/native_sql_20261214/baseline/statements.csv[following value baseline]
+at `4cc46d836` the conditional sum preserved its input width and that
+case matched. At SF1 the two DS streams and H all matched their answer
+sets. At SF10 two of the 103 PostgreSQL reference statements timed out.
+Independent arithmetic on the pinned Iceberg rows agreed with the native
+results. Neither comparison restores a missing PostgreSQL execution.
+The baseline predates the separate PGWire name and OID gate.
+
+These local counts measure opportunity. Neither an offered hint nor a
+small final result measures object-store savings.
+
+[[plan-evidence]]
+== Native plan evidence and scheduling contract
+
+link:adr/ADR-101-native-plan-evidence.adoc[ADR-101] proposes the inspection
+and measurement boundary. link:../10-quality/td/TD-NPLAN-1-native-plan-evidence.adoc[TD-NPLAN-1]
+defines the dependency graph. This section specializes the preceding
+physical design for opt-in native published SQL.
+
+=== Baseline and counterexamples
+
+On develop `6cf0f1f11` the planner targets one partition and each
+`NativeScanTile` reports one. The scheduler pulls batches, drains UNION
+children in order and finishes a join build before probing. UNION ALL can
+advertise the sum of child partitions while still draining them serially. The local
+host's six Tokio workers, the Garage limit of four manifest validations
+and capacity for two outstanding batches are three independent controls.
+None measures simultaneous SQL compute. The final batch collector retains
+output before wire row conversion. Native reservations exclude reader
+leases, allocator overhead and transport. Delivered Arrow bytes may count
+shared buffers repeatedly.
+
+The link:../../bench_results/native_sql_20261214/README.md[qualification ledger]
+covers 99 DS queries, the same templates in 103 PostgreSQL statements,
+and 22 H queries at each scale. The separate reader #337 archive (program
+`f70f7a731d49291c6d93517685911a6f383b3bef999cac5f407ea7191902db9c`
+as identified by the run manifests) has matching plan and receipt digests
+for all four blocks. Preserve its timings separately. Across 448 native
+completions the primary reference matched 446 times. Only alternate SQL
+and independent arithmetic matched SF10 pg103.001 and pg103.085 after
+PostgreSQL hit its 30-minute limit. Three of four strict blocks passed.
+
+[cols="3,1,1",options="header"]
+|===
+| Observations per scale | SF1 | SF10
+| Distinct statements / distinct preflight texts | 224 / 222 | 224 / 222
+| Scan openings / hints | 1,897 / 462 | 1,897 / 462
+| Direct FilterExec parent but no hint | 355 | 355
+| Direct-address / integer hash join entries | 1,049 / 238 | 1,007 / 280
+| Statements with at least 100 million candidate pairs | 0 | 19
+| Statements reserving at least 1 GiB | 0 | 20
+| Of these, fewer than ten scans | 0 | 17
+|===
+
+For each paired statement the preflight text matched exactly across scales.
+38 pairs changed integer join implementation counts. In px99.001 five direct
+joins became four direct and one hash join. The current index may directly
+address supported integer keys when the span is at most three times build
+length and at most 16,777,216 slots. Test both boundaries with NULLs,
+duplicates and sparse ranges. Measure the actual decision per occurrence.
+A preview does not identify which join changed. Repeated texts also occur
+across distinct SQL digests, for example px99.043 and pg103.047.
+
+The ledger can reproduce scan, pair and reservation cohorts by grouping
+`qualification/statements.csv` on scale. In retained `plan-record.jsonl`,
+walk the indentation stack and count PublishedScan children of FilterExec
+with pruning=false. There are 817 direct filters per scale, 355 unhinted
+across 143 statements including 16 each in px99.088 and pg103.092.
+This is a list of candidates. Some are tiny dimensions, scalar subqueries
+or non-pushable disjunctions. Compare the distribution of physical spans,
+including any downstream fact-table reduction, before making a priority
+decision. Hints accepted by the planner can still fail field binding.
+
+[cols="1,2,3",options="header"]
+|===
+| SF10 case | Signal in reader #337 archive | First experiment
+| px99.014 | 45 scans and 254,512,130 delivered rows
+| Fingerprint equivalent deterministic producers. Compare saved bytes
+against retained state and slow-consumer waits. Match projections,
+predicates, snapshot, grant, delete set and occurrence semantics.
+| pg103.068 | 38 scans and two hints
+| Compare runtime filters with early dimension reduction. Log late and
+unsupported filters. Preserve every exact SQL check.
+| pg103.042 | 536,522,533 candidate pairs
+| Record fanout, heavy keys and output per join. Test composite keys,
+safe partial aggregation and build order under skew.
+| px99.078 | 6.12 GiB reserved with nine scans
+| Test smaller grants and concurrent queries. Measure live RSS, spill,
+retained result bytes, cancellation and reader leases. Avoid copying
+build state once per worker.
+|===
+
+55 of 224 statements at SF10 opened ten or more scans. They consumed
+43.1% of client seconds on #337 and 44.0% in the earlier committed ledger.
+A ten-scan trigger alone misses 17 of 20 high-reservation statements.
+The number of scans predicts neither the required memory nor the optimal
+worker count. These are descriptive cohorts, not admission thresholds.
+
+=== Storage controls
+
+The independent https://github.com/anvai-labs/proximaDB/pull/2669[#339 reader integration]
+at `45da462ac038` on top of #2668 (merged tree `65654f9ec788`) compared
+80 native results and 96 successful scan meters with the prior
+link:../../bench_results/native_sql_20261214/garage/validators/README.md[Garage study].
+The host used reader `18da9cc615708f03b0ebff03b632b75334990339`.
+Both wrong-generation controls failed on the first data range. This
+isolated study did not requalify the full SQL workloads.
+
+[cols="2,2,2,2",options="header"]
+|===
+| Same SQL per row | Fragmented, ranges on | Packed, ranges off | Packed, ranges on
+| SF1 full column | 28 GETs / 0.324 s | 127 / 1.291 s | 16 / 0.311 s
+| SF1 selective | 16 / 0.030 s | 7 / 0.078 s | 4 / 0.025 s
+| SF10 full column | 248 / 3.243 s | 1,221 / 12.371 s | 126 / 3.108 s
+| SF10 selective | 126 / 0.086 s | 7 / 0.081 s | 4 / 0.026 s
+|===
+
+Each cell followed a full scan and used inventory reuse. Switching inventory
+reuse alone left GET counts unchanged. Packing dropped SF10 metadata GETs
+from 125 to three. Warm ranges cut full-column data GETs from 1,218 to 123.
+All 123 data files still required validation. The different cold aggregate took
+13.241 s on the packed SF10 layout. These single local timings cannot isolate
+a speedup from upgrading the reader. Keep validation, metadata, payload,
+retries and overread separate. The filesystem has conditional S3, Azure and
+GCS range tests. Only the qualified S3 fixture proves this PGWire path.
+
+=== Profile schema and failure boundaries
+
+* A plan-only response has a format version, route, mode, ordered occurrence
+IDs and parent edges, partition count, operator family and bounded scan
+properties. Use an allowlist of operator labels. A structural
+digest covers this redacted, deterministic representation. Runtime counts
+never affect it. Repeated aliases remain distinct within one tree. Report
+a planned join family separately from its actual runtime index.
+* A private bound identity additionally covers canonical typed expressions,
+casts, parameter types and values, collation, timezone, NULL semantics,
+ordering, limits, schema versions, input identity, manifest and deletes,
+optimizer flags, statistics, engine, reader and policy revision. Keep
+tenant-scoped opaque references externally. Bind fresh grants even on a
+warm cache hit. Reject stale or mismatched enrollment before opening data.
+For parameterized PGWire inspection, retain the binding mode from Parse
+through Bind and compare it to the actual route at Execute. If name
+resolution would change typed parameters into ordinary substituted text
+or the reverse, require a new Parse (SQLSTATE `0A000`). Use the same
+inner query classifier for Describe and Execute, including set operations.
+Do not store normalized SQL or digest guesses in an unscoped log.
+* Every admitted or refused attempt needs a tenant, query, attempt, policy,
+planned and actual route, revisions, admission result and terminal status.
+Use an idempotency key and monotone producer sequence. Append runtime
+choices with input estimates, confidence, actuals and rejected alternatives.
+Link node, stage, split and retry IDs. Preserve one reconciled outcome
+through partial writes, duplicate events, cancellation, crash and restart.
+Distinguish engine completion, encoding and failed delivery. A successful
+socket write cannot prove client consumption.
+* Record queue, runnable, CPU, blocked and spill spans. Derive actual
+overlap and critical path from monotonic intervals. Aggregate parallel CPU
+time separately. Use estimated and actual input, output, fanout, peak
+reservations and blocked bytes per node. The current completion hook
+covers successful conversions only. Reuse the existing trace envelope
+and Iceberg sink for diagnostics. Their lossy ingress cannot authorize a
+charge. Reconcile durable attempts against the existing provider meter.
+* Capture filter offered, accepted, applied and proven exclusion at file,
+group and page granularity. Count coalesced requests once. Missing Bloom,
+dictionary or page index coverage must still give an exact result. Test
+16/17 conjuncts and 64/65 positive IN members around the current native
+Int32/Int64 hint limits. Include DATE bounds, exact decimal scales,
+binary string order, NULLs, truncation, unsupported casts and corrupt
+statistics. A skipped page inside an already issued range saves no GET.
+
+=== Native execution attempts (Gate B, first increment)
+
+The published execution path has two entry points. SELECT and ANALYZE
+share one execution. Plain EXPLAIN and Describe stop before it. An
+attached link:../../src/query/execution/native_published/attempt.rs[attempt log]
+creates a fresh UUID for each dispatch. Reusing the same SQL or restoring
+a grant never reuses this ID. Preserve the provider ledger independently.
+
+....
+native dispatch -> persist start -> bind -> plan -> execute -> convert
+                       |              |       |        |          |
+                       |              +-------+--------+----------+--> failed
+                       |                                          |
+                       |                                          +--> converted
+                       |                                                 |
+                       +-- unmatched on fenced restart -> incomplete     +--> live check
+                                                                              |
+                                                               receipt -> transport
+....
+
+An enabled sink must acknowledge the start before binding. It must acknowledge
+the terminal before a successful return. Fail closed on either write error
+(SQLSTATE `58030`). A failure stores its phase and an allowlisted category.
+Conversion stores rows, scans, delivered reader rows, peak native reservation
+and compute time. An attempt interrupted after conversion can still lose the
+client or the independent receipt. Never re-execute or issue a replacement
+charge on recovery. A dropped future can leave a durable start until the
+writer is fenced and the database is reopened.
+
+The local host uses one SQLite transaction per event, an exclusive owner
+and a unique pair of attempt ID and step. The event sequence establishes
+local order. The owner digest covers tenant, stable tenant ID, subject and
+authentication class. It is private and does not authenticate the reader.
+An identical replay is inert. Cross-owner and contradictory writes fail.
+The server links converted attempts to its separate private receipts by
+UUID. Neither the engine nor the shared reader depends on SQLite. The
+existing conditional key store exposes point operations. The transactional
+ledger holds numeric counters. Neither currently provides ordered attempt
+history with an atomic restart reconciliation scan. Keep the local adapter
+isolated until the hosted storage and cost gates in TD-NPLAN-1 are proven.
+
+=== Scan filter binding (Gate C)
+
+The planner can offer an inexact restriction and must preserve the exact
+SQL residual. A stream receives at most one offer, possibly a conjunction
+covering only some SQL predicates. Read the source's
+`ExecutionOperator::scan_filter_binding` once at opening. Reject a source
+claiming a restriction when none was offered. Count only successful stream
+openings. Failed attempts have separate outcomes. A plan-only response
+keeps the structural hint flag and cannot report actual bindings.
+
+[cols="2,3,3",options="header"]
+|===
+| Source observation | Receipt for an offered stream | What still needs evidence
+| Complete expression translated against transport fields and stable IDs
+| `filter_bindings.bound` | File, row group or page exclusions
+| Translation declined, any prior restriction cleared
+| `filter_bindings.declined` | Full coverage and exact residual
+| Host omitted the offer or source supplies no evidence
+| `filter_bindings.unreported` | Which layer stopped propagation
+|===
+
+The three counts sum to `hinted_scans` and never exceed `scans`.
+Repeated opens count separately. Keep the same aggregate in the native
+receipt and private conversion event. Do not derive it from plan text or
+from zero output. Qualification format 4 checks the partition on live
+capture and offline replay. Legacy sealed observations with no binding
+measurement remain unknown. This contract does not change the public
+plan shape digest, imply provider savings or allow a cached grant.
+
+The opt-in link:../../integrations/anvai-reader/qualification/native-sql/README.md#verify-physical-scan-coverage[qualification host]
+accepts two active journal attempts and bounds each to two source openings.
+Each execution supplies its own UUID to native dispatch. Assign a one-based
+ordinal when entering a scan. Use this pair for local evidence, independently
+of SQL digest, input alias, thread and completion order. Refuse an excess
+start before commit. Reject an invalid, duplicate or missing ordinal.
+A converted attempt can emit a private receipt only once, with matching
+UUID and scan count. Failure, cancellation or a dropped callback releases
+only its own transient slot. A blocking start that finishes after its
+caller leaves must release the slot too. Preserve the journal on restart.
+Never reconstruct physical observations or fabricate a terminal.
+
+[cols="2,3",options="header"]
+|===
+| Observation | Interpretation
+| Null opening | No consumed EOF. Do not estimate exclusions.
+| Completed, filter absent | Row group counts only. File coverage is unknown.
+| Completed, zero files selected | The filter selected no files. Keep the measured zero group counts.
+| Completed, files selected | Count groups examined and pruned within those files. Never extrapolate to skipped files.
+|===
+
+For the Garage qualification, register each opening with a
+host-local run number under the private attempt ID. Attach both to its
+own S3 request meter. Reconcile successful full drains against the same
+attempt and run irrespective of meter arrival order. A provider success
+cannot establish consumption. Never derive a page skip from a change in
+GETs. Page geometry, read windows and range retention can independently
+change those counts for the same file and row group coverage.
+
+The link:../../integrations/anvai-reader/qualification/native-sql/README.md#check-overlapping-identical-selects[overlap check]
+uses two clients with one principal and one immutable snapshot. Require
+both starts before either conversion. Verify each wire answer separately
+and reconcile the journal, receipts and independent request meters after
+shutdown. A shared cache reports host totals. Do not allocate those totals
+to clients by arrival time.
+
+For a link:../../integrations/anvai-reader/qualification/native-sql/README.md#compare-two-cold-range-readers[cold pair],
+let the pinned reader own in-flight ranges. Never share a grant, metadata
+resolution or an unvalidated handle. Preserve each opening's validation and
+meter. A matching range can join a bounded read after validation. Keep
+fallback reads visible even when the result matches. The
+link:../../integrations/anvai-reader/qualification/native-sql/README.md#interpret-range-waits-by-opening[private wait counters]
+belong to one opening and all its tasks. Never subtract global snapshots
+across concurrent queries or infer physical charges from logical waits.
+Retain independent reads as the default until producer loss and pressure
+are qualified.
+
+Before parallelizing a statement, assign opening IDs under each plan occurrence and
+task attempt. Join observations to those IDs, including retries. Attribute
+physical IO separately through ADR-100. Neither SQL success nor a low
+candidate count establishes provider savings.
+
+=== Admission, feedback and rollback
+
+Start with one worker for small reads. Derive the upper bound from
+disjoint work, CPU, tenant share, available IO credits and free bytes
+after shared build, reader, result and drain reserves divided by measured
+worker demand. If zero fits, queue, spill where supported or refuse.
+Use local bounded queues, byte backpressure and grant-scoped work
+stealing. Never rescan a whole table in each split. Verify exact coverage
+per occurrence and retry. Preserve ties, peers, outer unmatched rows,
+multiplicity, NULL-aware anti semantics and decimal overflow across
+gather, ordered merge, hash exchange and spill.
+
+The ordinary route cost model has persistent advisory estimates. The
+published handler returns before that selection. Its dynamic join index
+responds to this build, with no historical learning demonstrated. The
+eligible join reorder rule tracks up to 16 inputs with row estimates and
+a Boolean filter indicator. Record distinct counts, overlap, selectivity
+and skew, including skipped rewrites. Test at 15/16/17 inputs.
+
+Extend existing advisors behind deterministic feasibility gates. Record
+latency, CPU, bytes, requests and memory separately, with sample count,
+dispersion, host class, cache warmth and policy version. Use time decay
+and coarser estimates for sparse evidence. Exclude incomplete attempts
+from learning, but include timeouts and failures in policy evaluation.
+Keep price schedules outside the engine. Hold out whole template families
+across dialects and scales in a later time window. Require frozen shadow
+predictions, predefined non-inferiority bounds and isolated canaries.
+Disable and roll back independently on any new wrong answer, privilege
+failure, hidden fallback, missing evidence, or budget regression.
+
+[[layers]]
+== Separate the building blocks
+
+....
+DESCRIBE WORK
+ PGWire SQL / prepared portals       embedded SQL / lazy DataFrame
+                  \                         /
+          catalog schemas, bind types and session semantics
+             one typed relational plan plus function IDs
+                              |
+AUTHORIZE AND PLAN            v
+      authorize each use, pin inputs, identify visibility requirements
+      derive keys, order, exactness, dependencies and resource envelope
+      reject illegal routes, compare cost, reserve work, explain
+                              |
+PLAN SOURCE WORK              v
+  Iceberg -> manifests   PAX -> directory    future Delta -> log snapshot
+        |                      |                         |
+  AnvaiReader             PAX reader           qualified format adapter
+        +----------- verified split coverage ------------+
+                              |
+       prune -> plan spans -> authorized cache or origin -> decode
+                              |
+EXECUTE                       v
+   visibility and policy -> Arrow batches -> exact residual -> transform
+           -> join -> local partials -> required exchange -> merge
+                              |
+RETURN                        v
+       ordered or unordered result stream -> PGWire / Arrow / sink
+
+  Complete build facts can flow back to unopened probe work.
+  Measured reads, bytes, waits and outputs flow back to the cost model.
+....
+
+The arrows express dependencies. Metadata needed to establish a version can
+be opened at bind. Describe resolves types without a data scan. A fresh
+authority check precedes any protected metadata access. Physical operators
+can be fused as long as their observable effects and checks are preserved.
+
+[cols="2,3,3",options="header"]
+|===
+| Unit | Meaning | Example
+| Logical expression or relation
+| What values, multiplicities, types, ordering and errors SQL defines
+| Filter, inner join, grouped average, vector top-k
+| Physical region (tile)
+| A replaceable implementation of an explicitly typed part of that plan
+| Scan with filter and projection, or a local aggregate
+| Split
+| Immutable, disjoint source coverage within one scan occurrence
+| A pinned file and row-group interval, with applicable deletes
+| Morsel
+| Bounded work a CPU worker can claim and finish or yield
+| Decode and probe a portion of a split. One split may supply many morsels.
+| Arrow batch
+| A schema plus equal-length arrays, validity and owned or leased buffers
+| A filtered set of columns. A logical row is the same index across arrays.
+| Distribution partition
+| A promise about which rows belong together
+| All equal customer IDs reach one reducer. A file boundary cannot prove it.
+| Stage and task
+| A stage has input and output requirements. A task executes assigned work
+in it. An attempt is one try at that task.
+| Many tasks scan splits. A retry replaces a failed attempt of one task.
+| Kernel
+| A typed algorithm operating on buffers or encoded values
+| Compare signed keys, intersect sorted row IDs or update a decimal sum
+|===
+
+*Why separate them?* A large row group might use one coalesced object read,
+several decode tasks, many Arrow batches and hundreds of SIMD operations.
+A join might consume batches from unrelated files. An exchange can run in
+memory on a single node. Equating a batch with a split, a network task or a
+fixed tile size would tie the network, cache and CPU to the same granularity.
+
+=== What to reuse
+
+[cols="2,3,3",options="header"]
+|===
+| Design | Borrow | Boundary
+| https://spark.apache.org/docs/latest/sql-programming-guide.html[Spark DataFrames],
+https://spark.apache.org/docs/latest/rdd-programming-guide.html[RDDs] and
+https://spark.apache.org/docs/latest/api/java/org/apache/spark/sql/connector/read/Batch.html[DataSource V2]
+| Lazy composition, lineage for deterministic work, partition planning,
+reader factories and https://spark.apache.org/docs/latest/api/java/org/apache/spark/sql/connector/read/SupportsPushDownV2Filters.html[residual filter negotiation]
+| Use a typed relational API. A general object RDD API would add a second
+optimizer boundary and a separate closure, replay and serialization model.
+| https://trino.io/docs/current/develop/connectors.html[Trino connectors],
+https://trino.io/docs/current/admin/dynamic-filtering.html[dynamic filtering] and
+https://trino.io/docs/current/object-storage/file-system-cache.html[file cache]
+| Separate metadata, split discovery and page delivery. Let completed build
+information remove probe work. Measure locality.
+| Reuse our typed, pinned source and Arrow stream interfaces.
+| https://hadoop.apache.org/docs/current/api/org/apache/hadoop/mapreduce/InputFormat.html[Hadoop InputFormat],
+https://hive.apache.org/docs/latest/language/languagemanual-orc/[Hive ORC] and
+https://impala.apache.org/docs/build/html/topics/impala_runtime_filtering.html[Impala]
+| Format-aware splits, indexes, projection and runtime filters
+| Let the adapter choose byte ranges. Materialize individual rows only at
+a consumer that needs them.
+| https://datafusion.apache.org/library-user-guide/custom-table-providers.html[DataFusion],
+https://arrow.apache.org/docs/format/Columnar.html[Arrow] and
+https://www-cs.stanford.edu/~matei/papers/2022/sigmod_photon.pdf[Photon]
+| Reuse relational planning, physical property checks, vector kernels and
+a columnar interchange format. Compare sparse and dense execution.
+| Keep encoded buffers private until conversion helps a downstream consumer.
+Measure gathers, copies and decompression. Arrow alone cannot avoid them.
+|===
+
+[[contract]]
+== What makes a physical region replaceable?
+
+Use a typed contract for each candidate. The items below describe
+responsibilities on existing plan, source, task and trace types. They are
+not a proposal for a second logical planner or a universal class hierarchy.
+
+[cols="1,3,2",options="header"]
+|===
+| Part | Minimum information | Who owns it
+| Required result
+| Field IDs, expressions, output types and nullability, error behavior,
+duplicate semantics, ordering and ties, exact versus explicitly approximate
+result, required distribution, visibility, policy barriers, effects
+| Binder, optimizer and transaction host
+| Bound inputs
+| Input occurrence, authority, version, schema, layout, projection,
+delete coverage, immutable split inventory, ownership of any active overlay
+| Catalog and host. Only opaque authorized handles cross into execution.
+| Capabilities
+| Required input properties, delivered properties, supported type and
+operator combinations, pushdown proof by expression, replay and spill behavior
+| Static adapter and kernel descriptors plus the bound source
+| Observations
+| Statistics with provenance, age and confidence, compressed and decoded
+width, surviving span density, key counts and heavy hitters, request depth,
+warmth, worker placement, measured CPU and memory
+| Reader, operator and host telemetry
+| Grant and limits
+| Current authority, memory and scratch bytes, task slots, remote request
+and byte quotas, fairness class, deadline, cancellation and consumer demand
+| Per-use host context. Excluded from a cached plan.
+| Receipt
+| Selected route and algorithm, rejected choices and reasons, proof used,
+estimates versus actuals, attempts, resource attribution and terminal state
+| Existing route explanation and observed execution trace
+|===
+
+A candidate is legal only if its delivered semantics satisfy every
+requirement and the host can enforce the limits. A missing proof eliminates
+the shortcut. A stale row estimate or an optimistic cache prediction affects
+ranking only. A failed authorization, expired snapshot, incomplete delete
+inventory or corrupt required object terminates the attempt. It must never
+activate a less guarded reader. Capabilities and the cost estimates must be
+separately testable.
+
+....
+logical region + required properties
+   -> enumerate a small set of supported physical alternatives
+   -> reject incompatible semantics, policy, placement and resource needs
+   -> include enforcers (sort, repartition, decode, final recheck) in cost
+   -> choose a feasible alternative and reserve resources
+   -> execute with a versioned decision and cancellation checks
+   -> emit observations for later choices, even on failure
+....
+
+A locally cheap algorithm can lose globally. A dictionary grouping key
+may need remapping before an exchange. An early top-k can be invalidated by
+a later authorization filter. Cost the complete region with its input and
+output properties. Preserve interesting alternatives with different order
+or distribution when comparing costs. Bound search time and candidate
+count. For tiny reads the plain route should avoid enumeration overhead.
+
+=== How far the CUDA analogy goes
+
+https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html[CUTLASS]
+uses several tile sizes for different hardware levels. Its
+https://docs.nvidia.com/cutlass/latest/media/docs/cpp/heuristics.html[heuristics]
+narrow the candidate set for a known problem and processor. SQL has
+additional unknowns. Selectivity, key skew, output size, cancellation and
+worker availability can change during a query. Preserve the semantic
+contract across choices and vary the unit to suit each layer.
+
+[cols="2,2,3,2",options="header"]
+|===
+| Decision point | Shape known here | Candidate algorithms | Last safe switch
+| Statement bind
+| Tables, isolation, parameters, functions, deadline, capabilities
+| Indexed point lookup, published scan, visible overlay, reference or
+qualified native plan
+| Before opening work. A new statement can choose again.
+| Metadata and split planning
+| Pinned layout, partition specs, byte density, projected fields, known
+bounds and approximate cache residency
+| Prune, select spans, coalesce, admit optional indexes, split large files
+| Before dispatch of each unopened split. Preserve exact coverage.
+| Build completion
+| Actual key set, NULLs, fan-out, retained size, uniqueness evidence
+| Small shared hash table, partitioned hash, sort-merge on compatible
+order, dynamic probe filter
+| Before consuming affected probes and exposing matches
+| Batch
+| Live row density, encoding, widths, nulls, CPU features
+| Direct vector kernel, bitmap, ordered positions, dictionary evaluation,
+dense compaction
+| Between batches with the same output contract and state version
+| Stateful operator
+| Observed groups, skew, memory pressure, spill volume
+| Dense integral lookup, hash states, ordered streaming, external runs
+| Before output or through a tested state conversion with ownership transfer
+| Stage boundary
+| Completed partition sizes, ordering and availability
+| Local gather, repartition, ordered merge, bounded broadcast, later remote exchange
+| Before consumers depend on the partition map. Freeze that map per attempt.
+|===
+
+Start with local variation inside operators and at existing build barriers
+per link:adr/ADR-056-adaptive-execution-predicate-pushdown-first.adoc[ADR-056].
+No arbitrary replanning of running pipelines. An in-flight switch requires
+a defined state, an ownership transfer and a proof of no missing or repeated
+output. Otherwise finish with the chosen algorithm or fail cleanly.
+https://arxiv.org/abs/2511.16455[Plan-based adaptive query processing]
+found different sources of improvement across tested engines. Measure the
+decision overhead as well as the work it avoids.
+
+[[pruning]]
+== Move predicates towards the bytes
+
+The host binds exact SQL predicates after parameter typing. It computes
+the union of output fields, policy and visibility fields, residual inputs,
+join and order keys, delete keys and row identity needed for a deferred
+read. The source translates IDs to physical leaves. The optimizer can ask
+for evidence before it chooses a plan. Comparing candidates should add
+zero speculative origin requests.
+
+[cols="1,3,2",options="header"]
+|===
+| Answer per predicate | Proof | Host rule
+| Unsupported | The source provides full coverage. | Evaluate exactly above the source.
+| Candidate restriction | Every visible match survives. Extra rows may pass. | Retain the full exact residual.
+| Exact | Proven equivalence for this type, comparison, NULL and error
+semantics, schema version and visibility cut. | Only remove the proved
+expression. Keep separate policy, visibility and other residual checks.
+|===
+
+This mirrors https://docs.rs/datafusion/latest/datafusion/logical_expr/enum.TableProviderFilterPushDown.html[DataFusion's pushdown levels].
+AnvaiReader's current hints belong to the candidate class. The
+link:../../integrations/anvai-reader/PRUNING.md[adapter contract] covers
+a signed integer subset. Decoding dates or decimals alone does not prove
+safe predicate pushdown on them.
+
+. *Establish truth.* Verify source authority, immutable version, visibility
+and mandatory interpretation rules. An
+https://iceberg.apache.org/spec/[Iceberg] snapshot selects manifests, data
+and deletes under a particular schema and partition history. A PAX directory
+selects an authorized segment set and versioned regions. A future
+https://docs.delta.io/delta-kernel/[Delta Kernel] adapter must interpret
+the transaction log, checkpoints, active files, feature flags, column
+mapping and https://docs.delta.io/delta-deletion-vectors/[deletion vectors].
+A Delta table is not a directory of independent Parquet files.
+. *Use evidence already available.* Consider manifest partition summaries,
+file bounds, PAX directory facts, then footer or block statistics. Honor the
+type, comparison order and nullability. Unknown evidence keeps candidates.
+Only a safe negative proof skips work. Counts or extrema used as answers
+require exactness for the complete visible input after filters and deletes.
+. *Buy further evidence only where useful.* Equality and short IN predicates
+may warrant a compatible https://parquet.apache.org/docs/file-format/bloomfilter/[Bloom filter].
+Range predicates on clustered data may justify the
+https://parquet.apache.org/docs/file-format/pageindex/[column and offset indexes].
+An index read that adds a fresh serial request may cost more than decoding
+a warm column. A positive Bloom probe cannot establish membership.
+Missing optional data keeps the ordinary path. Handle integrity errors
+on required data as failures.
+. *Plan byte spans and decode.* Check authorized RAM and disk ranges before
+coalescing misses. Include a gap when the avoided request and dependency
+cost outweigh transfer, cache displacement, memory and cancellation waste.
+Preserve row positions through nested leaves, visibility and deletes.
+Read narrow keys first if a second pass for wider payloads will save work.
+. *Finish exactly.* Preserve the complete predicate and join wherever proof
+is inexact. A complete, authorized build can restrict a direct probe of an
+inner equality join. Require successful EOF from every assigned build
+partition. Decline partial, stale, cast-sensitive, NULL-aware or
+preserved-side hints unless separately proved. A late hint may affect only
+unopened or unconsumed work. Leave the join and its duplicate handling intact.
+
+For a filtered vector lookup, push relational constraints to the candidate
+set before ranking whenever the semantics permit it. Compare exact distances
+over a small eligible set with a certified exact pruning path over larger
+sets. Quantized shortlisting followed by full-precision reranking is still
+approximate if it can omit the true neighbors. An explicitly approximate
+request may use that route and report recall against a filtered exact oracle.
+Keep PAX as the vector authority and Parquet as the relational format per
+link:adr/ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097].
+Sharing a cost and visibility contract does not require identical layouts.
+
+=== A falsifiable example
+
+Take 64 rows in eight groups of eight and count each customer's sales with
+`amount > 0`. Give every group reliable bounds. When eight positive rows
+are together, seven groups can be skipped. Place one positive row in each
+group and the same eight matches require all eight groups without finer
+evidence. Freshly authorized local ranges change the origin cost in both
+cases. Group count and GET count are different because coalescing, footer
+reads, validation and cache hits change the mapping.
+
+For a teaching model, distribute surviving groups round-robin over four
+workers. Combine counts locally. One worker can finish locally. Illustrate
+a gather at up to eight partials and four hash destinations otherwise.
+The cutoff illustrates the difference between aggregation and redistribution.
+It is not a production constant. A hot key with mergeable counts can be
+combined early. A user function that needs every row for that key cannot
+use this reduction.
+
+[[execution]]
+== Local scheduling before remote exchange
+
+Use a bounded demand-driven stream between operators. Run a chain of
+nonblocking kernels on the same leased buffers until it yields, reaches a
+build or order barrier, or encounters a full output queue. Keep network I/O
+asynchronous where possible. Give blocking reader calls a bounded pool and
+CPU operators a separate quota. Never wait on a consumer while holding a
+permit that the consumer needs to run. Reserve a drain path for the
+downstream task. Bound both batches and retained bytes, including slices
+that keep a larger parent buffer alive.
+
+Maintain an inventory of disjoint splits per scan occurrence, including
+empty coverage. Assign small units dynamically, preserving locality first.
+Respect a fair share by tenant and workload. Charge open readers, pending
+ranges, decode scratch, output expansion, queued batches, hash tables,
+exchange buffers and spill separately against one host budget. Reserve
+headroom for the transactional path. The
+https://ir.cwi.nl/pub/22547[morsel scheduling paper] motivates testing this
+against static assignment. Use one lane for small scans if scheduling costs
+more than the work.
+
+[cols="2,3,3",options="header"]
+|===
+| Required result | Cheapest candidate to test | When it needs more
+| Filter, project, UNION ALL
+| Per-lane streaming with backpressure
+| A required global order, offset or final limit needs explicit coordination.
+| Join
+| Share a small immutable build within a host. Co-located compatible inputs
+can join independently.
+| Otherwise repartition both inputs by compatible typed keys, or exploit
+proved compatible sorted inputs. Charge broadcast copies on other hosts.
+| GROUP BY, DISTINCT, set operations
+| Reduce local states or counts. Merge sorted inputs with two cursors if
+order and equality agree.
+| Send equal keys to one destination or merge with one final consumer.
+Preserve NULL grouping and bag counts. For EXCEPT ALL use max(left − right, 0)
+and for INTERSECT ALL use min(left, right).
+| Window, per-group callback, ordered top-k
+| Reuse compatible partitioning and order. Reduce local top-k only if valid.
+| Repartition by key, sort with correct peer and null rules, merge ranges
+or gather. A single hot group can require external state or a refusal.
+|===
+
+An exchange is an operator that enforces placement or order. A shuffle
+redistributes data across partitions. A gather, broadcast or ordered merge
+may also satisfy a requirement. Prove key expressions, equality, hash
+version and seed, collation, NULL behavior, partition count and mapping
+compatible. For range distributions also prove the boundaries and tie
+policy. Reuse existing properties when they suffice. Use in-process
+channels first, then private, bounded spill. A distributed attempt would
+add versioned schemas, sequence numbers, checksums, completion per producer,
+winning-attempt fencing and cancellation. An empty producer must signal
+completion. A lost stream cannot masquerade as EOF.
+
+The https://arrow.apache.org/docs/format/CDataInterface.html[Arrow C Data]
+and https://arrow.apache.org/docs/format/CStreamInterface.html[C Stream]
+interfaces suit in-process boundaries with explicit release. Use IPC for
+owned serialization and evaluate https://arrow.apache.org/docs/format/Flight.html[Flight]
+as transport. It does not define stage recovery. Preserve the
+link:DATAFUSION_BALLISTA_DISTRIBUTED_EXECUTION_2026_06_05.adoc[Ballista evaluation]
+and link:adr/ADR-084-oss-commercial-placement-worm-and-distribution.adoc[ADR-084]
+boundary. Single-node parallelism belongs in OSS. Managed coordination
+remains separate.
+
+[[functions]]
+== Custom processing inside a plan
+
+Use one registry for SQL and the DataFrame API. Retain the current scalar
+contract as a reference. Add optional batch implementations with an explicit
+signature, implementation digest, supported execution locations and per-call
+limits. Do not allow arbitrary tenant libraries into a shared server process.
+The same SQL name and DataFrame expression must bind to the same version
+and type rules.
+
+[cols="2,3,3",options="header"]
+|===
+| Form | Physical contract | Constraints
+| SQL expression or transparent function
+| Expand to typed expressions where equivalent. Derive projections and
+necessary predicates.
+| Preserve NULL, decimal precision, evaluation order where observable,
+errors and volatility.
+| Registered scalar kernel
+| One output per input, batch-size invariant. Accept selected argument
+arrays and validity. Use built-in or reviewed Rust kernels first.
+| Purity alone does not prove monotonicity or safe pushdown.
+| Aggregate or window
+| Initialize, update, merge and finalize a versioned state. Declare state
+layout and memory growth. Declare partition, ordering, frame and peer needs.
+| Merge only with a proved law and compatible states. Fix reduction order
+or define numerical tolerance. A window need not be mergeable.
+| Table function or batch map
+| Declared output schema and 0..N cardinality. Preserve origin or partition
+properties only with proof. Bound row expansion.
+| A stateless map must be invariant under batch boundaries for transparent
+repartition and retry. A batch-sensitive transform needs frozen boundaries.
+| Group or partition transform
+| Declare complete grouping keys, stable order and state or spill behavior.
+| A general Python callback is an optimizer barrier. Send only authorized,
+projected arrays to an isolated worker with time and memory limits.
+| Procedure or external job
+| An explicit control context sequences statements, transactions, errors and
+effects. Separate read-only computations from writes and remote calls.
+| No automatic replay of visible effects. Long-running jobs use a run ID,
+idempotent publication and reconciled outcomes.
+|===
+
+=== Two front ends, one physical question
+
+These examples are proposed syntax. Assume `risk_band` is an authorized,
+total, deterministic, NULL-preserving scalar over a decimal amount. The
+customer filter is a small set of eligible IDs after policy evaluation.
+
+[source,sql]
+----
+SELECT c.region, risk_band(s.amount) AS band, AVG(s.amount) AS mean_amount
+FROM sales s JOIN customer c ON s.customer_id = c.id
+WHERE s.day_key BETWEEN 20261201 AND 20261207 AND c.active
+GROUP BY c.region, risk_band(s.amount)
+ORDER BY c.region, band
+----
+
+[source,python]
+----
+eligible = customer.filter(col("active")).select("id", "region")
+week = sales.filter(col("day_key").between(20261201, 20261207))
+report = (week.join(eligible, on=col("customer_id") == col("id"))
+          .with_column("band", call("risk_band", col("amount")))
+          .group_by("region", "band").agg(avg("amount").alias("mean_amount"))
+          .order_by("region", "band"))
+----
+
+....
+ eligible customer rows -> complete build (id, region) -> exact lookup
+                                  |                         ^
+                      safe key hint if useful               |
+                                  v                         |
+ sales -> date and key pruning -> visibility -> residual -> probe
+          -> risk_band -> partial (sum, count of non-NULL values)
+          -> gather small state or hash by (region, band)
+          -> merge -> divide once with declared type -> final sort
+....
+
+The join preserves repeated customer matches. A nullable amount contributes
+no count to AVG. Empty counts yield NULL. A filter on `risk_band` itself
+cannot be rewritten into amount intervals unless an audited rule proves a
+necessary condition for that kernel version, including boundaries and
+NULLs. See https://arxiv.org/abs/2009.08150[Extensible Data Skipping].
+A customer history function that needs chronological rows instead requires
+partitioning by customer and a declared order before the callback.
+
+https://spark.apache.org/docs/latest/sql-ref-syntax-ddl-create-sql-function.html[Spark SQL functions],
+https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.mapInArrow.html[mapInArrow],
+https://trino.io/docs/current/develop/table-functions.html[Trino table functions],
+https://trino.io/docs/current/udf/python.html[Trino Python],
+https://hive.apache.org/docs/latest/language/languagemanual-transform/[Hive TRANSFORM] and
+https://impala.apache.org/docs/build/html/topics/impala_udf.html[Impala UDFs]
+illustrate different extension boundaries. For the first lossless path
+prefer registered operators and an SDK that builds the same plan. Treat
+https://docs.oracle.com/en/database/oracle/oracle-database/26/lnpls/overview.html[Oracle PL/SQL],
+https://www.postgresql.org/docs/current/plpgsql.html[PostgreSQL PL/pgSQL]
+and Spark runtime compatibility as separate product commitments.
+A familiar method name or PGWire connection cannot guarantee any of them.
+Classify https://www.postgresql.org/docs/current/xfunc-volatility.html[volatility]
+and https://www.postgresql.org/docs/current/parallel-safety.html[parallel safety]
+independently. Definer rights and invoker rights also need explicit policy.
+
+[[reuse]]
+== Cache and cold-start discipline
+
+....
+ new statement -> authorize -> resolve current identity and freshness
+                                      |
+                         verified inventory reuse?
+                         /                      \
+                 eligible hit               validate or read
+                         \                      /
+                       immutable inventory for this statement
+                               |                 |
+                         scan occurrence A   scan occurrence B
+                               |                 |
+                     distinct filters, grants, cursors and meters
+                               \                 /
+                 authorized ranges -> RAM -> disk -> origin
+....
+
+* Start with a statement-scoped inventory. Share immutable metadata within
+an equivalent binding. Maintain independent projections, policy, deletes,
+cursors and completion for a self-join. A span of identical GET paths in
+a trace establishes an opportunity, not a reuse certificate.
+* For cross-statement reuse, validate an authority and isolation domain,
+storage namespace, table UUID, schema and spec history, snapshot, delete
+set, location and immutable child identity. An authenticated digest, trusted
+immutable version or authorized provider revalidation must cover each
+artifact. A mutable path, ordinary TTL, matching length or matching manifest
+list name is insufficient. A conditional request still counts as a request.
+* Separate cached raw bytes from derived inventories, predicate masks,
+result rows and plans. Derived state also binds operator version, semantic
+settings and policy dependencies. Cache no credentials or effective grant
+in a plan. A policy change invalidates access even when bytes remain.
+Permit shared bytes only in an approved isolation domain after independent
+access checks. Keep post-policy artifacts scoped to equivalent authorization.
+* Coalesce concurrent misses under one bounded owner per validated
+identity and span. A waiter can cancel independently. Charge one physical
+request once, record each consumer's demand and maintain per-tenant quota
+and accountability. Do not hold a global mutex over storage operations.
+* Use the existing host cache and PAX tiers behind common admission,
+budget and telemetry rules. Compare an exclusive move on promotion with
+retaining a disk copy for restart or repeated eviction. Count effective
+unique bytes and promotion writes. The OS page cache may hold an additional
+physical copy. An independent metadata reserve limits churn from large scans.
+* Cap space against actual mount headroom, tenant limits, shared scratch
+needs and a hard ceiling. Stop admission on full disk, quota, permission
+or integrity problems. Reclaim only unleased entries. A cache miss can
+return through the verified origin path. A failed required spill fails
+the attempt. Restart with empty caches must remain correct.
+
+=== Recorded source lifetime
+
+One native source represents one attempt. The scheduler can share a
+Reader capacity owner across sources while retaining separate authority,
+cache and cancellation scopes. Attach the owner before route selection.
+Bound active streams separately from retained batches. A paused pull
+holds a stream slot and a cloned Arrow column outlives that slot.
+
+....
+host work permit -> current grant and proof -> Reader stream slot
+                                               |
+                                     batches -> retained Arrow charge
+                                               |
+                              authorized EOF -> return stream slot
+                                               |
+                          successful host close -> consumer receives EOF
+                                               |
+                                     source coverage available
+....
+
+Expose physical counts only through the successful end reply. A worker
+that records them directly can race a dropped receiver or a failed host
+close. Preserve missing evidence for partial scans. Keep operator and
+query outcomes separate from this per-source measurement. See the
+link:../../integrations/anvai-reader/README.md#sharing-reader-capacity-and-observing-completion[adapter contract].
+
+Make direct authority checks and metadata reuse available before planning
+the recorded read. At the
+https://github.com/anvai-labs/pgdatalake/blob/8ec3954597fffdb7a4f3a876a90b3e92d0e5e635/src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs#L456-L544[current pin],
+`plan_recorded` precedes `set_recorded_cache`. Enlarging the Parquet
+cache cannot remove those planning calls. The separate
+https://github.com/anvai-labs/pgdatalake/blob/8ec3954597fffdb7a4f3a876a90b3e92d0e5e635/specs/lakehouse/modules/23a-published-inventory.md[inventory owner]
+retains unpruned tasks. Every new assignment still checks the current
+grant, resolves the pointer, verifies the list witness and validates each
+child. A cache hit reduces decoding work. Reducing the number of child
+requests requires a publication change under this validation contract.
+
+2026-12-16. Keep verified path reuse inside the shared AnvaiLakeIO
+reader. The embedded core owns manifest decoding, bounded retention
+of ordered paths with their proofs, and revalidation. When reuse is enabled,
+ProximaDB passes an inventory owner into each eligible S3 scan.
+ProximaDB owns the SQL projection,
+the exact residual filter, the live grant and per-attempt accounting.
+It must never retain a parallel path index or pass a cached authorization
+decision to a later scan. On an inventory hit the reader still checks the
+list digest and reopens each child under the new handle. If the paths
+cannot fit the inventory budget, the normal uncached scan remains valid.
+
+For cold inventory misses the qualification host can opt into a
+reader-owned window. Bound concurrent children and declared payload
+across clones of the same inventory. Preserve manifest order, the
+serial path for oversized children and independent warm validation.
+Do not introduce a second SQL-side queue. Compare stream-open time
+and statement time at fixed request counts and scan coverage before
+considering automatic selection.
+
+Take the qualification reader revision from the adapter's explicit Cargo
+dependency. Verify both locked builds against it and keep the reviewed
+SQL digests independent. The server workspace stays independent of
+this optional dependency.
+
+A manifest-list digest identifies the inventory. A data key can still
+be replaced before its first range request. For mutable S3 keys, require
+the trusted host to bind one strong validator per unique live URI at
+publication. Bind the complete map to the grant generation, enrolled
+route and exact snapshot before applying pruning. The reader conditions
+both cold ranges and warm probes on the recorded generation. A missing
+proof in this mode or a failed condition terminates the attempt. Pass
+the required policy on every open, independently of proof recovery.
+The host bounds input decoding. After a live grant check, the reader
+bounds file count and owned string capacity, then rechecks the grant
+before observation. These early refusals leave both cache owners intact.
+Later validation failures can invalidate stale inventory.
+
+2026-12-14. For persisted bytes, the
+link:../../integrations/anvai-reader/README.md#recovering-a-recorded-s3-validator-sidecar[adapter recovery path]
+bounds acquisition under independent enrollment before submitting work.
+The pinned Reader owns framing, digest verification and map validation.
+A trusted host keeps the winning reference outside the cache and fences
+stale assignments. Each retry still opens a fresh authorized handle.
+
+Never learn an expected generation from a cache miss. Retain the immutable
+contract for metadata and deletes. See the
+link:../../integrations/anvai-reader/README.md#binding-an-s3-publication-to-the-original-files[adapter contract].
+
+link:../../integrations/anvai-reader/qualification/native-sql/README.md#garage-qualification[Compare both effects]
+on the same files and keep the range budget independent. The
+https://github.com/anvai-labs/pgdatalake/blob/8ec3954597fffdb7a4f3a876a90b3e92d0e5e635/src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs[reader owner]
+can promote a disk hit while retaining cold coverage.
+link:adr/ADR-085-persistent-pax-warm-tier.adoc[PAX's persistent tier]
+has its own integrity and restart contract. Measure both before sharing
+implementations. Evaluate time-bucket frequency, halving and
+https://arxiv.org/abs/1512.00727[TinyLFU-style admission] using trace replay
+including repeated dashboards, scans, restarts and changing hot sets.
+
+[[cost]]
+== Optimize a stated objective
+
+Expose startup, total elapsed time and resource cost as separate quantities.
+For interactive queries choose the least costly eligible plan predicted
+to satisfy both first-row and completion targets. For batch choose the
+least costly plan that meets its deadline. Keep hard caps separate from
+soft targets. If no candidate fits a hard cap, reject before work or stop
+when an observed bound is reached. A best-effort latency objective may
+miss and must appear in the receipt.
+
+....
+time        = queue + activation + critical path of execution dependencies
+work        = request counts by kind, origin and egress bytes, CPU time,
+              memory-time, spill I/O, exchange traffic and maintenance
+rated cost  = sum of measured work times applicable deployment rates
+....
+
+Account for bandwidth and bounded concurrency. Summing times of parallel
+calls overstates elapsed time. Counting only requests misses serial waves.
+Same-region transfer with a zero egress rate still uses worker time,
+bandwidth and buffers. Keep billing, credits and margin outside the OSS
+router. Rate the same quantities under explicit deployment assumptions.
+Credit an optimization only after charging its validation, build, storage
+and maintenance. Use both cold and warm observations.
+
+Begin with deterministic eligibility and a small bounded set of candidates.
+Use coarse shape classes with an unknown bucket, provenance and a measured
+baseline. Include the engine revision, hardware and storage class, resource
+regime and cache state. Exclude user literals, paths and grant contents.
+Use shrinkage toward a conservative baseline on sparse observations. Age
+out stale samples. Retain failures, cancellations and timeouts as such.
+Log an alternative as a prediction until independently measured. Freeze a
+recommendation for a decision interval and allow rollback. The
+link:CLOUD_DATA_SYSTEMS_2026_12_14.adoc#learning[learning proposal]
+defines the promotion test.
+
+[[inventory]]
+== Where this fits the source tree
+
+Source review at `55bf06516` on the qualification branch. The native
+prototype is experimental. This inventory distinguishes a type or test
+from a proved production path.
+
+[cols="2,3,3",options="header"]
+|===
+| Existing seam | What is present | Proposed next use
+| link:../../crates/binding/proximadb-embedded/src/python_dataframe.rs[Python DataFrame],
+link:../../src/datafusion/registry_udf.rs[function adapter]
+| DataFusion expressions and lazy transforms, collection on output,
+row-wise scalar adaptation and aggregate states. `execute_distributed`
+delegates to `sql`.
+| Check plan equivalence across PGWire and SDK. Add streamed results
+and batch kernels. Prove placement with route receipts.
+| link:../../src/query/read_route.rs[Read route],
+link:../../src/query/compute_scheduler.rs[ComputeScheduler],
+link:../../src/query/route_cost_model.rs[route cost model]
+| Backend decisions, explanations, shape classes, measured cost cells
+and an opt-in override
+| Reuse eligibility and trace plumbing. Separate a backend choice from
+an algorithm choice inside one backend.
+| link:../../src/query/execution/pinned_source.rs[PinnedBatchSource],
+link:../../integrations/anvai-reader/src/lib.rs[AnvaiReaderScan]
+| Bound split scans on one seam and an authorized, single-open reader
+with retained buffers on the other
+| Bind one validated source inventory to separate scan attempts. Retain
+host checks. PostgreSQL managed cuts require their own visibility logic.
+| link:../../crates/query/proximadb-execution-contracts/src/lib.rs[ExecutionOperator],
+link:../../src/query/execution/morsel_scheduler.rs[MorselScheduler]
+| Fallible Arrow streams, optional source splitting, bounded fan-in and
+serial downstream processing
+| Test demand-driven claiming and byte credits before adding parallel
+downstream operators. Avoid two independent worker pools for the same plan.
+| link:../../src/datafusion/native_tiles/mod.rs[NativeQuery],
+link:../../src/datafusion/native_tiles/schedule.rs[prototype schedule]
+| Single-partition templates and a collected output. Typed expressions
+and operator checks already exist.
+| Keep the DataFusion plan at the adapter. Extract portable native kernels
+behind the existing contracts as qualified. Count mixed execution honestly.
+| link:../../src/query/distributed/coordinator.rs[Distributed coordinator]
+| The shuffle routine has simulated transport.
+| Require real data movement, bounded backpressure and recovery evidence
+before a scale-out claim.
+|===
+
+Preserve link:adr/ADR-039-olap-engine-boundary-swappable-physical-backend.adoc[ADR-039],
+link:adr/ADR-054-native-execution-engine-progressive-cutover.adoc[ADR-054]
+and link:adr/ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097].
+Use DataFusion `LogicalPlan` as the integrated logical representation.
+Keep engine-specific types in adapters. Native kernels can be wrapped by
+DataFusion physical operators. A DataFusion physical iterator executing
+any part of a claimed all-native run makes it mixed. Record source,
+planner, physical executor and kernel dependencies independently.
+
+=== Preserve the typed contract across tiles
+
+Resolve display types on the bound logical plan before optimizer rewrites
+erase aliases or coerce VARCHAR to the Arrow string representation. A
+supplied parameter type wins. Check the same projection at Describe and
+Execute, including subqueries, CASE and UNION arms. An ambiguous type or
+unrepresentable operation must decline before opening an expensive scan.
+
+Keep decimal arithmetic in a checked fixed-width vector. Carry a private
+per-row scale when later arithmetic, string formatting or a PGWire result
+observes it. A join or grouping expression may need this scale even when
+no projected column does. A private column must never become a DISTINCT
+key or change the embedded Arrow schema. Preserve scale in both text and
+binary NUMERIC. Check ties and decimal precision independently of any
+floating reference values. Canonicalize derived NaNs before comparison
+and hashing. Reserve space for variable-width group keys and accumulator
+values before handing them to a stateful operator.
+
+[[bigint-batch]]
+=== Reduce signed integers before widening
+
+A global `SUM(BIGINT)` can subtotal each Arrow batch before widening.
+Bind only the native checked sum of a direct signed 64-bit column with
+the planner's lossless scale-zero cast. For a batch of at most
+`usize::MAX` rows on a 64-bit host, even the largest possible magnitude
+is strictly below 2^127. Sum valid values in signed 128 bits and pass a
+single exact value to the existing Decimal256 accumulator. An empty or
+all-NULL batch contributes no value. Retain the checked final conversion
+and the existing partial-state ABI. Budget the subtotal before allocation.
+
+Check the physical aggregate after planning. Leave groups, windows,
+DISTINCT, state merges and any remaining filter, ordering key or
+computed argument on their original paths. The planner can remove
+`ORDER BY` from an order-insensitive sum. A projection can also expose
+an already computed value as a column. Both can qualify when the bound
+input meets the physical contract. Preserve per-opening authorization,
+cancellation, completeness and byte accounting. Compare
+identical SQL and snapshot hashes through PGWire. Separate the time inside
+reader pulls from the interval before the next demand. That interval also
+includes scheduling and cannot by itself establish aggregate CPU time.
+
+[[review]]
+== Experiments to decide the design
+
+Run the smallest falsification first. Freeze the fixture, SQL, policies,
+versions, build, concurrency, budget and cache initial state. Change one
+decision at a time. Label a run that changes multiple factors separately.
+
+[cols="1,3,3",options="header"]
+|===
+| Order | Compare | Reject on
+| 0. Logical parity
+| PGWire simple and extended, SDK and embedded. Test decimal SUM/AVG,
+integer division, duplicate sets, NULL-aware joins, windows and ordering.
+Run all link:../10-quality/SQL_BENCHMARK_COVERAGE.adoc[fixed query streams]
+at SF1 before SF10, once per measured configuration, up to 30 minutes per
+statement. Use independent answers and observed routes.
+| Any wrong typed result, unreported fallback, missing scan proof or silent
+retry. Report unsupported shapes, failures, timeouts and ties separately.
+| 1. Metadata
+| Current path, one immutable inventory per binding, then validated
+cross-statement reuse. Include self-joins, schema and manifest change,
+deletes, revoke during read and object replacement at the same path.
+| Missing access checks, stale output, fabricated hits or unaccounted API
+calls. Reconcile host, reader and origin counts by operation and attempt.
+| 2. Reader
+| Projected control against static and completed-build hints on clustered
+and random layouts. Compare first-pull and full-drain, optional indexes
+present and absent, cold and warm.
+| A false negative, unsafe residual removal, higher cost on the target
+profile or a claim based only on hints offered.
+| 3. Kernels
+| Gather versus dense vector operations, plain versus dictionary grouping,
+sorted merge versus hash, low versus high skew. Compare the general
+implementation, the best fixed choice and the selector including overhead.
+| Wrong typed result, memory overrun, unsafe state change, or no gain on
+held-out shapes. Compare the distribution of losses as well as the mean.
+| 4. Scheduling
+| Serial, static splits, dynamic local claiming and local exchange.
+Exercise tiny queries during a large spill, hot keys, slow consumers,
+cancellation, worker death, restart, full cache and full scratch.
+| Incomplete or duplicate coverage, leaked permits, partial success, misses
+of declared isolation limits or runaway spill.
+| 5. Programmability and mixed workloads
+| Run the link:CLOUD_DATA_SYSTEMS_2026_12_14.adoc#simulation[simulation case]
+alongside small transactions and fresh analytical reads. Compare projection
+lag, transaction tails, replay and worker replacement.
+| Stale results presented as current, duplicate paths, model drift, lost
+commits, unexplained numerical differences or missed workload budgets.
+|===
+
+A single-pass qualification detects errors and supplies descriptive timings.
+Performance confidence, tail estimates and tuning require a separately
+scoped repeated experiment. Keep the training and evaluation traces
+disjoint. Until these gates pass, retain the reference path and keep the
+experimental native route opt-in.
+
+=== Decisions for review
+
+. Adopt a shared logical plan, typed physical alternatives and the existing
+reader boundary. Begin with scan avoidance, then local adaptation.
+. Use replaceable workers for authorized reads. Keep transaction durability
+and the publication fence explicit. Separate resource pools can share a
+deployment. See link:CLOUD_DATA_SYSTEMS_2026_12_14.adoc#freshness[the consistency proposal].
+. Start custom processing with transparent SQL, reviewed batch kernels and
+mergeable state. Validate the demand for isolated Python and a procedural
+subset before promising a compatibility layer.
+. Require evidence that distributed exchange, remote cache or full adaptive
+replanning repays its overhead before making it part of the default path.

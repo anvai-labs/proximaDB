@@ -5,10 +5,10 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open** (filed 2026-10-17). Reproduced against the 0.4.1 image.
+| Status | **Open** (filed 2026-10-17). Rows are readable from SQL since 2026-12-22; the catalog listings below are not fixed.
 | Priority | **HIGH** — ADR-096 makes SQL the front door, but records written through REST or the SDK are invisible to it.
 | Component | pgwire relational front end and the collection catalog
-| Relates to | ADR-096, ADR-094 (one canonical record), TD-XMODAL-4 (vectors in SQL); roadmap v0.6
+| Relates to | ADR-096, ADR-094 (one canonical record), TD-XMODAL-4 (vectors in SQL); roadmap gate G2
 |===
 
 == Problem
@@ -24,8 +24,83 @@ In a table without a JSON or JSONB column (`(id INT PRIMARY KEY, embedding VECTO
 `tests/mem0_pgwire_filter_e2e.rs`) inserts and `<->` work. Plain relational tables created over
 pgwire work.
 
+**Nearest-neighbour search answers empty, with no error (observed 2026-12-22, `develop` `36ed08c7c`
+plus the TD-PGVEC-1 change).** A collection created and filled through REST v2 (three records, HTTP
+success) under the tenant the pgwire connection reads as: `SELECT id, embedding <-> '[1,0]' AS
+distance FROM <collection> ORDER BY embedding <-> '[1,0]' LIMIT 3` returned zero rows. By reading,
+not traced: the collection has a catalog entry, so `execute_pgvector_plan`
+(`relational_pipeline.rs`) scans the table record store (`DmlService::search_table_vectors_exact`)
+and does not ask the vector engine. Whether REST search returned the rows was not checked in that
+run. The fix has to choose the
+store the rows were written to; falling back when the first answer is empty would hide a real empty
+result. Whether this is a regression from 0.4.1, where TD-PGVEC-1 recorded right rows for the
+operator form, was not checked.
+
 == Fix
 
 Resolve collections as relational tables in the pgwire front end (the canonical record's
 relational projection, ADR-094), with an end-to-end test that writes over REST and reads the same
-rows over pgwire. Part of "Vectors and context inside SQL" (v0.6).
+rows over pgwire. Part of roadmap gate G2, "Context in SQL".
+
+== What changed (2026-12-22)
+
+Two causes, each seen in a failing end-to-end test before the fix:
+
+* A collection's catalog entry was not marked as vector data, so SQL read the relational store while
+  REST had written to the vector engine. `catalog_schema_from_collection` now marks it. An entry
+  written earlier is marked when the collection is next updated or renamed, over REST with
+  `PUT /api/v2/collections/{name}/schema`; until then SQL still finds it empty.
+* The table scan of the vector engine read only the write-ahead log. After a flush the rows were
+  gone from SQL, for REST collections and for tables created over pgwire with a VECTOR column and no
+  JSON column. The scan now reads the flushed segments too.
+
+Tests: `sql_reads_a_rest_collection_before_and_after_its_flush` and
+`sql_reads_its_own_vector_table_after_a_flush`.
+
+An insert into a VECTOR table without a JSON column takes vectors of the declared dimension: the
+second test inserts them. A row SQL inserts into a REST collection is read back over REST.
+
+`UPDATE` of a row REST wrote is the stored record with the named columns laid over it, so its vector
+and the metadata the schema does not name survive. A table's row stays its declared columns.
+
+Open, by reading (review of 2026-12-23): a row's embeddings do not say which column each belongs to.
+After a `VECTOR` column of a table is dropped or renamed, another `VECTOR` column the row leaves out
+can read its vector. The embedding would have to carry the column's id.
+
+Open, by reading (same review): `UPDATE` of a row written through the vector API into a SQL table
+rebuilds it from the declared columns, so its vector is lost when the row's props hold the key or the
+table has no primary key. Without the key the update is refused.
+
+Open, observed over pgwire on a REST collection:
+
+* `SHOW TABLES` returns one empty row, and `SELECT table_name FROM information_schema.tables`, with
+  or without a filter, returns none; `SELECT *` lists the collection.
+* A search or a scan reads the whole collection into memory, and so do an UPDATE or DELETE that does
+  not name the key, a UNIQUE check and `LIMIT n`. Sending the search to the vector engine is not done.
+
+== What changed (2026-12-24)
+
+`props`, `tenant_id`, `created_at_ns` and `updated_at_ns` of a collection were looked up among the
+metadata fields and read as NULL. Observed over pgwire: `WHERE props->>'lang' = 'en'` returned no
+rows, and `DELETE FROM <collection> WHERE props IS NULL` removed every row, metadata or not. SELECT,
+UPDATE and DELETE now read them through `src/services/dml/collection_columns.rs`: the tenant is the
+collection's owner, the rest comes from the record.
+SQL can write `props`; the server sets the other three, and an attempt to assign them is refused.
+The key and the vector are read from the record too: a metadata field named `oid` or `embedding`
+hid them, and `embedding IS NULL` was true of a row that has a vector. Test:
+`sql_reads_and_writes_the_metadata_of_a_rest_collection`. What is still refused is TD-SQLCOLL-2.
+
+A scan renders `props` as JSON for every row it reads, also when the statement does not name it. The
+cost is not measured.
+
+Tables in the vector store have no change feed (found by review, 2026-12-22):
+
+* A copy published by MATERIALIZE cannot be merged with later writes, so SQL does not read it
+  (`catalog_table_is_parquet_backed`). Aggregates over such a table run on the row engine, and what
+  only DataFusion serves, such as window functions, is refused unless `PROXIMADB_NATIVE_TABLE_PROVIDER`
+  is on.
+* `GET /api/v2/collections/{name}/changes` answers `unsupported_capability`. It answered an empty
+  list for a REST collection, whatever had been written.
+* `[oltp] atomic_commit` (opt-in): a transaction that writes to such a table is refused.
+* With the non-default `oltp-integrity` feature, a REST write takes no key claim, so a SQL INSERT of
+  a key REST wrote replaces the row instead of failing with 23505. Read from the code, not run.

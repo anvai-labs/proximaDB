@@ -81,6 +81,7 @@ pub use crate::storage::persistence::write_ahead_log::wal_operations::unified_wa
 pub mod hybrid;
 pub mod monitoring;
 pub mod query;
+mod request_scope_reads;
 pub mod service;
 pub mod service_algorithms;
 
@@ -94,6 +95,7 @@ pub use engines::{
 pub use hybrid::HybridQueryEngine;
 pub use monitoring::GraphMonitor;
 pub use query::{PatternMatcher, QueryPlanner};
+pub use request_scope_reads::RequestScopedGraphReads;
 pub use service::GraphOperationsService;
 // Backward compatibility alias
 pub use service::GraphOperationsService as GraphService;

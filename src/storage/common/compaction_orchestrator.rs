@@ -854,6 +854,30 @@ impl TieredFileRegistry {
             .await
     }
 
+    /// The names of every published segment in `data_directory`, also of those that
+    /// [`Self::discover_files`] leaves out because of their name (`L0_recovery_*`).
+    pub(crate) async fn published_segments(
+        &self,
+        filesystem: &FilesystemFactory,
+        data_directory: &str,
+    ) -> Result<Vec<String>> {
+        let entries = filesystem
+            .get_filesystem(data_directory)?
+            .list(data_directory)
+            .await?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| {
+                self.staging_detector
+                    .is_published_entry(data_directory, entry)
+                    && [".pax", ".sst", ".arrow"]
+                        .iter()
+                        .any(|extension| entry.name.ends_with(extension))
+            })
+            .map(|entry| entry.name)
+            .collect())
+    }
+
     /// Discover files through an already-resolved backend.
     ///
     /// A directory/prefix listing is the authoritative existence check. Flat

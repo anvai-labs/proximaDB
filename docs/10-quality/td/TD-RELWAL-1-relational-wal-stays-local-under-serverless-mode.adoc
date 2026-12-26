@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-12-10).** The gap is recorded in two places but owned by no fix: TD-METERDIR-1 step 13 ("Moving the relational WAL to the object store is not part of this step") and the boot warning. This TD owns the fix.
+| Status | **Open (filed 2026-12-10).** Stage 1 requires a mounted relational WAL. Stage 2 remains open under TD-WAL-2.
 | Priority | **HIGH.** Measured in the review of 2026-11-30 (TD-METERDIR-1 step 13 note): with a `file://` stand-in for the store, after the data volume was replaced, `SELECT count(*)` on a table of three rows returned 0.
 | Component | `src/network/shared_services.rs` (the canonical WAL appender path); `apps/proximadb-server/src/writer_epoch.rs` (`decide_wal_boot`); `src/services/canonical_wal.rs`
 | Authority | link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D3 (declared durability mode), ADR-063 D3/D4 (serverless WAL on the object store), ADR-095 (the canonical WAL is the transaction log of record under atomic commit)
@@ -38,8 +38,45 @@
   prices this; how batches per second scale with SQL load is not measured).
 . **Both, in order:** refuse now (option 1), then lift the refusal when option 2 lands.
 
-Recommendation for the owner: option 3, because the warning today lets a deployment run in a
-mode that loses commits, and option 2 is a multi-PR change tied to TD-WAL-2.
+Owner decision on 2026-12-16 in https://github.com/anvai-labs/proximaDB/pull/2683[#2683]
+selects option 3. Keep the vector WAL placement independent of this transition.
+
+== Stage 1 boot contract
+
+A declared `object_store_serverless` profile with object-store data uses
+the object store for vector WAL and requires a verified mount for the local
+SQL and document WAL. Resolve the relational WAL through its canonical
+filesystem ancestry before startup. Check the filesystem of both the active
+file and the directory that holds sealed segments and retention metadata.
+Refuse a known placement outside the configured volume or unresolved
+containment. If the server cannot verify a mount, the existing
+`PROXIMADB_WAL_MOUNT_CHECK_DISABLE` operator override permits startup
+with a durability warning.
+
+== Upgrade procedure
+
+. Schedule a single-writer maintenance window. Stop writes, back up the complete
+  data directory and stop the old writer before detaching or replacing compute.
+  Preserve the active WAL, sealed segments, format markers and control files.
+  An empty replacement cannot recover acknowledged SQL or document writes.
+. For `config/cloud-object-store.toml`, attach the dedicated volume at
+  `PROXIMADB_OLTP_DURABLE_VOLUME`. Preserve the data directory under its
+  `data/` subdirectory and point the container's `PROXIMADB_DATA_DIR` there.
+  Set a stable `PROXIMADB_OLTP_DEPLOYMENT_ID` and shared
+  `PROXIMADB_OLTP_CONTROL_URL` outside the volume. Leave the vector WAL on the
+  existing object-store prefix and unset `PROXIMADB_WAL_LOCAL_DIR`.
+. In Helm, retain the existing PVC, mount path and object-store URL. Enable
+  persistence and set `proximadb.durableVolume.deploymentId` and
+  `proximadb.durableVolume.controlUrl` for either mode. Keep the existing
+  authority and identity if already bound. Use one replica. The chart uses
+  `Recreate` to release the lease before the replacement starts.
+. Verify volume identity, writer epoch, and pre-upgrade SQL and document
+  records before reopening writes. On failure stop the new writer and check
+  the original volume and authority before retrying. Keep writes paused
+  until the original records are accounted for.
+
+Stage 2 qualifies tenant-prefixed object WAL and recovery under TD-WAL-2
+before lifting this gate.
 
 == Tests
 
@@ -48,4 +85,5 @@ mode that loses commits, and option 2 is a multi-PR change tied to TD-WAL-2.
 * The 2026-11-30 measurement as an e2e (server binary): insert three rows over pgwire, replace
   `data_dir`, restart, `SELECT count(*)` returns 3 once option 2 lands; until then the e2e
   asserts the refusal.
-* The new e2e target goes into a CI lane in the same PR (see TD-LANECOV-1).
+* The refusal and explicit override cases use the existing CI-wired
+  `wal_mode_volume_check_e2e` binary test.

@@ -301,34 +301,6 @@ pub use catalog::{
     // Catalog management
     CatalogManager,
     TableIdentifier,
-    // Internal schema registry
-    internal::{
-        // Object model
-        CatalogObject,
-        // Enforcement
-        ConstraintEnforcer,
-        ConstraintType,
-        ConstraintViolation,
-        DocumentProperties,
-        EnforcementResult,
-        ForeignKeyReference,
-        GraphProperties,
-        // Information schema
-        InformationSchema,
-        InformationSchemaView,
-        InternalSchemaRegistry,
-        // Model properties
-        ModelProperties,
-        ObjectSchema,
-        ObjectType,
-        ObservabilityProperties,
-        RdbmsProperties,
-        ReferentialAction,
-        SchemaEnforcementMode,
-        // Constraints
-        TableConstraint,
-        VectorProperties,
-    },
 };
 
 // ============================================================================

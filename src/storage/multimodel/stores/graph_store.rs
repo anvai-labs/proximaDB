@@ -142,14 +142,22 @@ impl GraphStore {
         &self.config
     }
 
-    async fn resolve_graph_id(&self) -> Result<String> {
-        if let Some(graph_id) = &self.default_graph {
+    /// The key of the graph a query that names none reads: the configured
+    /// default, else the first graph listed. For a `tenant` only that tenant's
+    /// own graphs qualify; `None` is internal execution.
+    async fn resolve_graph_id(&self, tenant: Option<&str>) -> Result<String> {
+        let visible = |key: &String| {
+            tenant.is_none_or(|tenant| {
+                proximadb_tenant::unscoped_resource_name(tenant, key).is_some()
+            })
+        };
+        if let Some(graph_id) = self.default_graph.as_ref().filter(|key| visible(key)) {
             return Ok(graph_id.clone());
         }
 
         if let Some(service) = &self.service {
             let graphs = service.list_graphs().await?;
-            if let Some(graph_id) = graphs.into_iter().next() {
+            if let Some(graph_id) = graphs.into_iter().find(visible) {
                 return Ok(graph_id);
             }
         }
@@ -159,52 +167,64 @@ impl GraphStore {
         ))
     }
 
+    /// The directly attached engine. It holds one graph that records no owner,
+    /// so a tenant's request is refused.
+    fn unowned_engine(&self, tenant: Option<&str>) -> Result<&Arc<dyn GraphEngine>> {
+        if tenant.is_some() {
+            return Err(ProximaDBError::Config(
+                "Graph engine is not available to a tenant request".to_string(),
+            ));
+        }
+        self.engine
+            .as_ref()
+            .ok_or_else(|| ProximaDBError::Config("Graph engine not configured".to_string()))
+    }
+
     /// Resolve a node through either the shared graph service or a directly attached engine.
-    pub async fn fetch_node(&self, id: &NodeId) -> Result<Option<Arc<Node>>> {
+    pub async fn fetch_node(&self, tenant: Option<&str>, id: &NodeId) -> Result<Option<Arc<Node>>> {
         if let Some(service) = &self.service {
-            let graph_id = self.resolve_graph_id().await?;
+            let graph_id = self.resolve_graph_id(tenant).await?;
             return service.get_node(&graph_id, id).await;
         }
 
-        let engine = self
-            .engine
-            .as_ref()
-            .ok_or_else(|| ProximaDBError::Config("Graph engine not configured".to_string()))?;
+        let engine = self.unowned_engine(tenant)?;
         engine.get_node(id)
     }
 
     /// Resolve neighbors through either the shared graph service or a directly attached engine.
-    pub async fn fetch_neighbors(&self, node_id: &NodeId) -> Result<Vec<Arc<Node>>> {
+    pub async fn fetch_neighbors(
+        &self,
+        tenant: Option<&str>,
+        node_id: &NodeId,
+    ) -> Result<Vec<Arc<Node>>> {
         if let Some(service) = &self.service {
-            let graph_id = self.resolve_graph_id().await?;
+            let graph_id = self.resolve_graph_id(tenant).await?;
             return service.get_neighbors(&graph_id, node_id).await;
         }
 
-        let engine = self
-            .engine
-            .as_ref()
-            .ok_or_else(|| ProximaDBError::Config("Graph engine not configured".to_string()))?;
+        let engine = self.unowned_engine(tenant)?;
         engine.get_neighbors(node_id, None)
     }
 
     /// Fetch nodes by label from the configured graph backend.
-    pub async fn fetch_nodes_by_label(&self, label: &str) -> Result<Vec<Arc<Node>>> {
+    pub async fn fetch_nodes_by_label(
+        &self,
+        tenant: Option<&str>,
+        label: &str,
+    ) -> Result<Vec<Arc<Node>>> {
         if let Some(service) = &self.service {
-            let graph_id = self.resolve_graph_id().await?;
+            let graph_id = self.resolve_graph_id(tenant).await?;
             return service.query_nodes_by_label(&graph_id, label).await;
         }
 
-        let engine = self
-            .engine
-            .as_ref()
-            .ok_or_else(|| ProximaDBError::Config("Graph engine not configured".to_string()))?;
+        let engine = self.unowned_engine(tenant)?;
         engine.get_nodes_by_label(label)
     }
 
     /// Fetch all nodes from the configured graph backend.
-    pub async fn fetch_all_nodes(&self) -> Result<Vec<Arc<Node>>> {
+    pub async fn fetch_all_nodes(&self, tenant: Option<&str>) -> Result<Vec<Arc<Node>>> {
         if let Some(service) = &self.service {
-            let graph_id = self.resolve_graph_id().await?;
+            let graph_id = self.resolve_graph_id(tenant).await?;
             return service
                 .query_nodes(
                     &graph_id,
@@ -220,10 +240,7 @@ impl GraphStore {
                 .await;
         }
 
-        let engine = self
-            .engine
-            .as_ref()
-            .ok_or_else(|| ProximaDBError::Config("Graph engine not configured".to_string()))?;
+        let engine = self.unowned_engine(tenant)?;
         engine.get_all_nodes()
     }
 

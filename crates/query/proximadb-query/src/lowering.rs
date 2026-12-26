@@ -407,7 +407,7 @@ pub fn build_rls_filter(ctx: &RlsContext) -> Option<FilterExpression> {
 
     match parts.len() {
         0 => None,
-        1 => Some(parts.into_iter().next().unwrap()),
+        1 => parts.into_iter().next(),
         _ => Some(FilterExpression::And(parts)),
     }
 }

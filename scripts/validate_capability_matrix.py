@@ -159,7 +159,8 @@ MATURITY_CONTRACT_RULES = [
             "**Document CRUD/query/aggregation** - 🟡 Beta",
             "**Security runtime** - 🟡 Beta",
             "**Distributed cluster execution** - ⚠️ Experimental",
-            "**SWIFT / RAPTOR** - ⚠️ Experimental",
+            "**RAPTOR** - ⚠️ Experimental",
+            "**SWIFT** - ❌ Removed",
             "**PULSAR / QUASAR** - ❌ Retired",
         ],
         "forbidden_substrings": [
@@ -172,6 +173,7 @@ MATURITY_CONTRACT_RULES = [
             "**Cluster Mode** - ⚠️ Beta",
             "**PULSAR** - ❌ Experimental",
             "**SWIFT** - ❌ Deprecated",
+            "**SWIFT / RAPTOR** - ⚠️ Experimental",
         ],
     },
     {

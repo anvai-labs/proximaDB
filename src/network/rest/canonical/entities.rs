@@ -57,20 +57,29 @@ fn collection_not_found(collection_id: &str) -> EntityRejection {
 }
 
 /// Resolve the backing collection within the request tenant before any
-/// entity operation touches it.
+/// entity operation touches it, and return the collection id the operation
+/// acts on.
+///
+/// TD-COLLNAME-1: the entity store keys its entities (`{collection}/entity/{id}`)
+/// and writes their embeddings by the collection it is given. Handing it the
+/// request's NAME shared one entity namespace between every tenant holding
+/// that name, and wrote the embeddings into whichever collection the internal
+/// lookup resolved for the name (the default tenant's). The store gets the
+/// resolved id instead. Without a collection port (unit tests) the identifier
+/// is used as given.
 async fn require_collection(
     state: &EntityApiState,
     tenant: &str,
     collection_id: &str,
-) -> Result<(), EntityRejection> {
+) -> Result<String, EntityRejection> {
     let Some(collections) = &state.collections else {
-        return Ok(());
+        return Ok(collection_id.to_string());
     };
     match collections
         .get_collection(collection_id, Some(tenant))
         .await
     {
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(collection)) => Ok(collection.id),
         Ok(None) => Err(collection_not_found(collection_id)),
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -152,7 +161,7 @@ pub async fn upsert_entity(
     Json(request): Json<UpsertEntityRequest>,
 ) -> impl IntoResponse {
     info!("REST: Upserting entity in collection: {}", collection_id);
-    require_collection(&state, &request_tenant(&tenant), &collection_id).await?;
+    let resolved = require_collection(&state, &request_tenant(&tenant), &collection_id).await?;
 
     // Validate collection_id
     if collection_id.is_empty() {
@@ -171,11 +180,7 @@ pub async fn upsert_entity(
     }
 
     // Store entity
-    match state
-        .store
-        .upsert_entity(&collection_id, request.entity)
-        .await
-    {
+    match state.store.upsert_entity(&resolved, request.entity).await {
         Ok(entity_id) => {
             info!("Successfully upserted entity: {}", entity_id);
             Ok(Json(UpsertEntityResponse {
@@ -204,7 +209,7 @@ pub async fn get_entity(
     State(state): State<EntityApiState>,
     tenant: Option<axum::Extension<crate::network::middleware::tenant::TenantContext>>,
 ) -> impl IntoResponse {
-    require_collection(&state, &request_tenant(&tenant), &collection_id).await?;
+    let resolved = require_collection(&state, &request_tenant(&tenant), &collection_id).await?;
     debug!(
         "REST: Getting entity {} from collection {}",
         entity_id, collection_id
@@ -227,12 +232,7 @@ pub async fn get_entity(
     // Retrieve entity
     match state
         .store
-        .get_entity(
-            &collection_id,
-            &entity_id,
-            include_embeddings,
-            include_relations,
-        )
+        .get_entity(&resolved, &entity_id, include_embeddings, include_relations)
         .await
     {
         Ok(Some(entity)) => {
@@ -272,7 +272,7 @@ pub async fn delete_entity(
     State(state): State<EntityApiState>,
     tenant: Option<axum::Extension<crate::network::middleware::tenant::TenantContext>>,
 ) -> impl IntoResponse {
-    require_collection(&state, &request_tenant(&tenant), &collection_id).await?;
+    let resolved = require_collection(&state, &request_tenant(&tenant), &collection_id).await?;
     info!(
         "REST: Deleting entity {} from collection {} (hard_delete: {})",
         entity_id,
@@ -296,7 +296,7 @@ pub async fn delete_entity(
     // Delete entity
     match state
         .store
-        .delete_entity(&collection_id, &entity_id, hard_delete)
+        .delete_entity(&resolved, &entity_id, hard_delete)
         .await
     {
         Ok(success) => {
@@ -344,6 +344,7 @@ pub async fn search_entities(
     // The backing collection is resolved within the request tenant (absent ⇒
     // the default tenant).
     let request_tenant = request_tenant(&tenant);
+    let resolved = require_collection(&state, &request_tenant, &collection_id).await?;
     let top_k = request.top_k.unwrap_or(10);
 
     info!(
@@ -428,7 +429,7 @@ pub async fn search_entities(
     match state
         .store
         .search_entities_for_tenant(
-            &collection_id,
+            &resolved,
             Some(&request_tenant),
             query_vector,
             metadata_filter,
@@ -461,6 +462,13 @@ pub async fn search_entities(
             }
             // Wrong-dimension / empty / non-finite query vector or over-cap
             // top_k: the client's argument (TD-SECSCAN-1 §5), not a server fault.
+            // The store was handed the object id (TD-COLLNAME-1), so the search
+            // labelled the error with that id; name the collection as the caller did.
+            let e = crate::services::operations::vectors::relabel_client_collection(
+                e,
+                &resolved,
+                &collection_id,
+            );
             if let Some(message) = crate::services::operations::vectors::client_argument_message(&e)
             {
                 return Err((
@@ -490,7 +498,7 @@ pub async fn list_entities(
     State(state): State<EntityApiState>,
     tenant: Option<axum::Extension<crate::network::middleware::tenant::TenantContext>>,
 ) -> impl IntoResponse {
-    require_collection(&state, &request_tenant(&tenant), &collection_id).await?;
+    let resolved = require_collection(&state, &request_tenant(&tenant), &collection_id).await?;
     let offset = params.offset.unwrap_or(0);
     let limit = params.limit.unwrap_or(100).min(1000); // Cap at 1000
 
@@ -511,11 +519,7 @@ pub async fn list_entities(
     }
 
     // List entities
-    match state
-        .store
-        .list_entities(&collection_id, offset, limit)
-        .await
-    {
+    match state.store.list_entities(&resolved, offset, limit).await {
         Ok(entities) => {
             debug!("Listed {} entities", entities.len());
             Ok(Json(entities))

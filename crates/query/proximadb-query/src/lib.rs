@@ -6,6 +6,7 @@ pub mod fusion;
 pub mod graph_adapter;
 pub mod graph_lowering;
 pub mod graph_runtime;
+pub mod graph_subset;
 pub mod joins;
 pub mod learned_fusion;
 pub mod lowering;

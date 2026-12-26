@@ -1,0 +1,1475 @@
+# ParameterDescription grid (operators, the function table, aggregates and statement shapes, generated; only the cases where PostgreSQL or the server answers OIDs): PostgreSQL 19.0's answer to a Parse with no declared
+# types, then Describe of the statement, on
+#   CREATE TABLE probe_types (id int4, big int8, fl float8, flag bool, name text, ts timestamp, u uuid)
+# Columns (tab-separated): PostgreSQL's answer (OIDs, '-' for none, E:<SQLSTATE> for a refusal),
+# status (match | limit), statement, reason (required for a limit).
+# Recorded (and replayable against a live server) with scripts/pgwire_drivers/parameter_corpus.py.
+# Replayed by param_inference::tests::the_corpus_answers_as_postgresql_19_does_or_is_a_known_limit.
+21,21	match	SELECT $1::int2 + $2	
+21,21	match	SELECT $2 + $1::int2	
+21,21	match	SELECT $1::int2 - $2	
+21,21	match	SELECT $2 - $1::int2	
+21,21	match	SELECT $1::int2 * $2	
+21,21	match	SELECT $2 * $1::int2	
+21,21	match	SELECT $1::int2 / $2	
+21,21	match	SELECT $2 / $1::int2	
+21,21	match	SELECT $1::int2 % $2	
+21,21	match	SELECT $2 % $1::int2	
+21,701	match	SELECT $1::int2 ^ $2	
+21,701	match	SELECT $2 ^ $1::int2	
+21,25	match	SELECT $1::int2 || $2	
+21,25	match	SELECT $2 || $1::int2	
+21,1005	match	SELECT $1::int2 = ANY($2)	
+21,1005	match	SELECT $1 = ANY($2::int2[])	
+23,23	match	SELECT $1::int4 + $2	
+23,23	match	SELECT $2 + $1::int4	
+23,23	match	SELECT $1::int4 - $2	
+23,23	match	SELECT $2 - $1::int4	
+23,23	match	SELECT $1::int4 * $2	
+23,23	match	SELECT $2 * $1::int4	
+23,23	match	SELECT $1::int4 / $2	
+23,23	match	SELECT $2 / $1::int4	
+23,23	match	SELECT $1::int4 % $2	
+23,23	match	SELECT $2 % $1::int4	
+23,701	match	SELECT $1::int4 ^ $2	
+23,701	match	SELECT $2 ^ $1::int4	
+23,25	match	SELECT $1::int4 || $2	
+23,25	match	SELECT $2 || $1::int4	
+23,1007	match	SELECT $1::int4 = ANY($2)	
+23,1007	match	SELECT $1 = ANY($2::int4[])	
+20,20	match	SELECT $1::int8 + $2	
+20,20	match	SELECT $2 + $1::int8	
+20,20	match	SELECT $1::int8 - $2	
+20,20	match	SELECT $2 - $1::int8	
+20,20	match	SELECT $1::int8 * $2	
+20,20	match	SELECT $2 * $1::int8	
+20,20	match	SELECT $1::int8 / $2	
+20,20	match	SELECT $2 / $1::int8	
+20,20	match	SELECT $1::int8 % $2	
+20,20	match	SELECT $2 % $1::int8	
+20,701	match	SELECT $1::int8 ^ $2	
+20,701	match	SELECT $2 ^ $1::int8	
+20,25	match	SELECT $1::int8 || $2	
+20,25	match	SELECT $2 || $1::int8	
+20,1016	match	SELECT $1::int8 = ANY($2)	
+20,1016	match	SELECT $1 = ANY($2::int8[])	
+1700,1700	match	SELECT $1::numeric + $2	
+1700,1700	match	SELECT $2 + $1::numeric	
+1700,1700	match	SELECT $1::numeric - $2	
+1700,1700	match	SELECT $2 - $1::numeric	
+1700,1700	match	SELECT $1::numeric * $2	
+1700,1700	match	SELECT $2 * $1::numeric	
+1700,1700	match	SELECT $1::numeric / $2	
+1700,1700	match	SELECT $2 / $1::numeric	
+1700,1700	match	SELECT $1::numeric % $2	
+1700,1700	match	SELECT $2 % $1::numeric	
+1700,1700	match	SELECT $1::numeric ^ $2	
+1700,1700	match	SELECT $2 ^ $1::numeric	
+1700,25	match	SELECT $1::numeric || $2	
+1700,25	match	SELECT $2 || $1::numeric	
+1700,1231	match	SELECT $1::numeric = ANY($2)	
+1700,1231	match	SELECT $1 = ANY($2::numeric[])	
+700,700	match	SELECT $1::float4 + $2	
+700,700	match	SELECT $2 + $1::float4	
+700,700	match	SELECT $1::float4 - $2	
+700,700	match	SELECT $2 - $1::float4	
+700,700	match	SELECT $1::float4 * $2	
+700,700	match	SELECT $2 * $1::float4	
+700,700	match	SELECT $1::float4 / $2	
+700,700	match	SELECT $2 / $1::float4	
+700,701	match	SELECT $1::float4 ^ $2	
+700,701	match	SELECT $2 ^ $1::float4	
+700,25	match	SELECT $1::float4 || $2	
+700,25	match	SELECT $2 || $1::float4	
+700,1021	match	SELECT $1::float4 = ANY($2)	
+700,1021	match	SELECT $1 = ANY($2::float4[])	
+701,701	match	SELECT $1::float8 + $2	
+701,701	match	SELECT $2 + $1::float8	
+701,701	match	SELECT $1::float8 - $2	
+701,701	match	SELECT $2 - $1::float8	
+701,701	match	SELECT $1::float8 * $2	
+701,701	match	SELECT $2 * $1::float8	
+701,701	match	SELECT $1::float8 / $2	
+701,701	match	SELECT $2 / $1::float8	
+701,701	match	SELECT $1::float8 ^ $2	
+701,701	match	SELECT $2 ^ $1::float8	
+701,25	match	SELECT $1::float8 || $2	
+701,25	match	SELECT $2 || $1::float8	
+701,1022	match	SELECT $1::float8 = ANY($2)	
+701,1022	match	SELECT $1 = ANY($2::float8[])	
+25,3802	limit	SELECT $2 - $1::text	the server refuses (42P18) what PostgreSQL types: this shape is not modeled
+25,25	match	SELECT $1::text || $2	
+25,25	match	SELECT $2 || $1::text	
+25,1009	match	SELECT $1::text = ANY($2)	
+25,1009	match	SELECT $1 = ANY($2::text[])	
+1184,25	match	SELECT $1 AT TIME ZONE $2::text	
+1043,3802	limit	SELECT $2 - $1::varchar	the server refuses (42P18) what PostgreSQL types: this shape is not modeled
+1043,25	match	SELECT $1::varchar || $2	
+1043,25	match	SELECT $2 || $1::varchar	
+1043,1009	match	SELECT $1::varchar = ANY($2)	
+25,1015	match	SELECT $1 = ANY($2::varchar[])	
+1082,1082	match	SELECT $1::date - $2	
+1082,1082	match	SELECT $2 - $1::date	
+1082,25	match	SELECT $1::date || $2	
+1082,25	match	SELECT $2 || $1::date	
+1082,1182	match	SELECT $1::date = ANY($2)	
+1082,1182	match	SELECT $1 = ANY($2::date[])	
+1083,1186	match	SELECT $1::time + $2	
+1083,1186	match	SELECT $2 + $1::time	
+1083,1083	match	SELECT $1::time - $2	
+1083,1083	match	SELECT $2 - $1::time	
+1083,701	match	SELECT $1::time * $2	
+1083,701	match	SELECT $2 * $1::time	
+1083,701	match	SELECT $1::time / $2	
+1083,25	match	SELECT $1::time || $2	
+1083,25	match	SELECT $2 || $1::time	
+1083,1183	match	SELECT $1::time = ANY($2)	
+1083,1183	match	SELECT $1 = ANY($2::time[])	
+1114,1186	match	SELECT $1::timestamp + $2	
+1114,1186	match	SELECT $2 + $1::timestamp	
+1114,1114	match	SELECT $1::timestamp - $2	
+1114,1114	match	SELECT $2 - $1::timestamp	
+1114,25	match	SELECT $1::timestamp || $2	
+1114,25	match	SELECT $2 || $1::timestamp	
+1114,1115	match	SELECT $1::timestamp = ANY($2)	
+1114,1115	match	SELECT $1 = ANY($2::timestamp[])	
+1184,1186	match	SELECT $1::timestamptz + $2	
+1184,1186	match	SELECT $2 + $1::timestamptz	
+1184,1184	match	SELECT $1::timestamptz - $2	
+1184,1184	match	SELECT $2 - $1::timestamptz	
+1184,25	match	SELECT $1::timestamptz || $2	
+1184,25	match	SELECT $2 || $1::timestamptz	
+1184,1185	match	SELECT $1::timestamptz = ANY($2)	
+1184,1185	match	SELECT $1 = ANY($2::timestamptz[])	
+1186,1186	match	SELECT $1::interval + $2	
+1186,1186	match	SELECT $2 + $1::interval	
+1186,1186	match	SELECT $1::interval - $2	
+1186,1186	match	SELECT $2 - $1::interval	
+1186,701	match	SELECT $1::interval * $2	
+1186,701	match	SELECT $2 * $1::interval	
+1186,701	match	SELECT $1::interval / $2	
+1186,25	match	SELECT $1::interval || $2	
+1186,25	match	SELECT $2 || $1::interval	
+1186,1187	match	SELECT $1::interval = ANY($2)	
+1186,1187	match	SELECT $1 = ANY($2::interval[])	
+16,25	match	SELECT $1::bool || $2	
+16,25	match	SELECT $2 || $1::bool	
+16,1000	match	SELECT $1::bool = ANY($2)	
+16,1000	match	SELECT $1 = ANY($2::bool[])	
+2950,25	match	SELECT $1::uuid || $2	
+2950,25	match	SELECT $2 || $1::uuid	
+2950,2951	match	SELECT $1::uuid = ANY($2)	
+2950,2951	match	SELECT $1 = ANY($2::uuid[])	
+3802,25	match	SELECT $1::jsonb - $2	
+3802,3802	match	SELECT $1::jsonb || $2	
+3802,3802	match	SELECT $2 || $1::jsonb	
+3802,25	match	SELECT $1::jsonb -> $2	
+3802,25	match	SELECT $1::jsonb ->> $2	
+3802,3807	match	SELECT $1::jsonb = ANY($2)	
+3802,3807	match	SELECT $1 = ANY($2::jsonb[])	
+17,17	match	SELECT $1::bytea || $2	
+17,17	match	SELECT $2 || $1::bytea	
+17,1001	match	SELECT $1::bytea = ANY($2)	
+17,1001	match	SELECT $1 = ANY($2::bytea[])	
+21,21	match	SELECT $2 = ($1::int2 + 1::int2)	
+21,23	match	SELECT $2 = ($1::int2 + 1::int4)	
+21,20	match	SELECT $2 = ($1::int2 + 1::int8)	
+21,1700	match	SELECT $2 = ($1::int2 + 1::numeric)	
+21,701	match	SELECT $2 = ($1::int2 + 1::float4)	
+21,701	match	SELECT $2 = ($1::int2 + 1::float8)	
+23,23	match	SELECT $2 = ($1::int4 + 1::int2)	
+23,23	match	SELECT $2 = ($1::int4 + 1::int4)	
+23,20	match	SELECT $2 = ($1::int4 + 1::int8)	
+23,1700	match	SELECT $2 = ($1::int4 + 1::numeric)	
+23,701	match	SELECT $2 = ($1::int4 + 1::float4)	
+23,701	match	SELECT $2 = ($1::int4 + 1::float8)	
+20,20	match	SELECT $2 = ($1::int8 + 1::int2)	
+20,20	match	SELECT $2 = ($1::int8 + 1::int4)	
+20,20	match	SELECT $2 = ($1::int8 + 1::int8)	
+20,1700	match	SELECT $2 = ($1::int8 + 1::numeric)	
+20,701	match	SELECT $2 = ($1::int8 + 1::float4)	
+20,701	match	SELECT $2 = ($1::int8 + 1::float8)	
+1700,1700	match	SELECT $2 = ($1::numeric + 1::int2)	
+1700,1700	match	SELECT $2 = ($1::numeric + 1::int4)	
+1700,1700	match	SELECT $2 = ($1::numeric + 1::int8)	
+1700,1700	match	SELECT $2 = ($1::numeric + 1::numeric)	
+1700,701	match	SELECT $2 = ($1::numeric + 1::float4)	
+1700,701	match	SELECT $2 = ($1::numeric + 1::float8)	
+700,701	match	SELECT $2 = ($1::float4 + 1::int2)	
+700,701	match	SELECT $2 = ($1::float4 + 1::int4)	
+700,701	match	SELECT $2 = ($1::float4 + 1::int8)	
+700,701	match	SELECT $2 = ($1::float4 + 1::numeric)	
+700,700	match	SELECT $2 = ($1::float4 + 1::float4)	
+700,701	match	SELECT $2 = ($1::float4 + 1::float8)	
+701,701	match	SELECT $2 = ($1::float8 + 1::int2)	
+701,701	match	SELECT $2 = ($1::float8 + 1::int4)	
+701,701	match	SELECT $2 = ($1::float8 + 1::int8)	
+701,701	match	SELECT $2 = ($1::float8 + 1::numeric)	
+701,701	match	SELECT $2 = ($1::float8 + 1::float4)	
+701,701	match	SELECT $2 = ($1::float8 + 1::float8)	
+1082,23	match	SELECT $2 = ($1::date - NULL::date)	
+1082,1186	match	SELECT $2 = ($1::date - NULL::timestamp)	
+1082,1186	match	SELECT $2 = ($1::date - NULL::timestamptz)	
+1082,1114	match	SELECT $2 = ($1::date + NULL::interval)	
+1082,1114	match	SELECT $2 = ($1::date - NULL::interval)	
+1082,1114	match	SELECT $2 = ($1::date + NULL::time)	
+1082,1114	match	SELECT $2 = ($1::date - NULL::time)	
+1082,1082	match	SELECT $2 = ($1::date + NULL::int4)	
+1082,1082	match	SELECT $2 = ($1::date - NULL::int4)	
+1114,1186	match	SELECT $2 = ($1::timestamp - NULL::date)	
+1114,1186	match	SELECT $2 = ($1::timestamp - NULL::timestamp)	
+1114,1186	match	SELECT $2 = ($1::timestamp - NULL::timestamptz)	
+1114,1114	match	SELECT $2 = ($1::timestamp + NULL::interval)	
+1114,1114	match	SELECT $2 = ($1::timestamp - NULL::interval)	
+1114,1114	match	SELECT $2 = ($1::timestamp + NULL::time)	
+1114,1114	match	SELECT $2 = ($1::timestamp - NULL::time)	
+1184,1186	match	SELECT $2 = ($1::timestamptz - NULL::date)	
+1184,1186	match	SELECT $2 = ($1::timestamptz - NULL::timestamp)	
+1184,1186	match	SELECT $2 = ($1::timestamptz - NULL::timestamptz)	
+1184,1184	match	SELECT $2 = ($1::timestamptz + NULL::interval)	
+1184,1184	match	SELECT $2 = ($1::timestamptz - NULL::interval)	
+1184,1184	match	SELECT $2 = ($1::timestamptz + NULL::time)	
+1184,1184	match	SELECT $2 = ($1::timestamptz - NULL::time)	
+1186,1114	match	SELECT $2 = ($1::interval + NULL::date)	
+1186,1114	match	SELECT $2 = ($1::interval + NULL::timestamp)	
+1186,1184	match	SELECT $2 = ($1::interval + NULL::timestamptz)	
+1186,1186	match	SELECT $2 = ($1::interval + NULL::interval)	
+1186,1186	match	SELECT $2 = ($1::interval - NULL::interval)	
+1186,1083	match	SELECT $2 = ($1::interval + NULL::time)	
+1186,1186	match	SELECT $2 = ($1::interval - NULL::time)	
+1083,1114	match	SELECT $2 = ($1::time + NULL::date)	
+1083,1114	match	SELECT $2 = ($1::time + NULL::timestamp)	
+1083,1184	match	SELECT $2 = ($1::time + NULL::timestamptz)	
+1083,1083	match	SELECT $2 = ($1::time + NULL::interval)	
+1083,1083	match	SELECT $2 = ($1::time - NULL::interval)	
+1083,1186	match	SELECT $2 = ($1::time - NULL::time)	
+25	match	SELECT ARRAY[$1]	
+23	match	SELECT ARRAY[$1, 1]	
+23	match	SELECT (ARRAY[1])[$1]	
+25,1009	match	SELECT $1 = ANY($2)	
+23	match	SELECT $1 = ALL(ARRAY[1,2])	
+E:42883	limit	SELECT abs()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT abs($1)	
+701	match	SELECT abs($1) = 1	
+23	match	SELECT abs(1) = $1	
+1700	match	SELECT abs(1.5) = $1	
+E:22P02	limit	SELECT abs('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT age()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+1184,1184	match	SELECT age($1, $2)	
+1184	match	SELECT age(NULL::date, $1)	
+1114	match	SELECT age(NULL::timestamp, $1)	
+1184	match	SELECT age(NULL::timestamptz, $1)	
+1184	match	SELECT age($1, NULL::date)	
+1114	match	SELECT age($1, NULL::timestamp)	
+1184	match	SELECT age($1, NULL::timestamptz)	
+E:22007	limit	SELECT age('a', $1)	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:22007	limit	SELECT age($1, 'a')	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT ascii()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT ascii($1)	
+25	match	SELECT ascii($1) = 1	
+23	match	SELECT ascii('x') = $1	
+E:42883	limit	SELECT atan2()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701,701	match	SELECT atan2($1, $2)	
+701	match	SELECT atan2(NULL::int4, $1)	
+701	match	SELECT atan2(NULL::int8, $1)	
+701	match	SELECT atan2(NULL::numeric, $1)	
+701	match	SELECT atan2(NULL::float8, $1)	
+701	match	SELECT atan2(NULL::float4, $1)	
+701	match	SELECT atan2(NULL::int2, $1)	
+701	match	SELECT atan2($1, NULL::int4)	
+701	match	SELECT atan2($1, NULL::int8)	
+701	match	SELECT atan2($1, NULL::numeric)	
+701	match	SELECT atan2($1, NULL::float8)	
+701	match	SELECT atan2($1, NULL::float4)	
+701	match	SELECT atan2($1, NULL::int2)	
+E:22P02	limit	SELECT atan2('a', $1)	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:22P02	limit	SELECT atan2($1, 'a')	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+701	match	SELECT atan2($1, 1)	
+701	match	SELECT atan2(1, $1)	
+701	match	SELECT atan2($1, 1.5)	
+E:42883	limit	SELECT bit_length()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT bit_length($1)	
+25	match	SELECT bit_length($1) = 1	
+23	match	SELECT bit_length('x') = $1	
+E:42883	limit	SELECT btrim()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT btrim($1)	
+E:42883	limit	SELECT btrim($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT btrim('x') = $1	
+25,25	match	SELECT btrim($1, $2)	
+25	match	SELECT btrim(NULL::text, $1)	
+25	match	SELECT btrim(NULL::varchar, $1)	
+17	match	SELECT btrim(NULL::bytea, $1)	
+25	match	SELECT btrim($1, NULL::text)	
+25	match	SELECT btrim($1, NULL::varchar)	
+17	match	SELECT btrim($1, NULL::bytea)	
+25	match	SELECT btrim('a', $1)	
+25	match	SELECT btrim($1, 'a')	
+E:42883	limit	SELECT cbrt()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT cbrt($1)	
+701	match	SELECT cbrt($1) = 1	
+701	match	SELECT cbrt(1) = $1	
+701	match	SELECT cbrt(1.5) = $1	
+E:22P02	limit	SELECT cbrt('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT ceil()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT ceil($1)	
+701	match	SELECT ceil($1) = 1	
+701	match	SELECT ceil(1) = $1	
+1700	match	SELECT ceil(1.5) = $1	
+E:22P02	limit	SELECT ceil('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT ceil($1, 1)	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+E:42883	limit	SELECT ceil($1, 1.5)	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+E:42883	limit	SELECT ceiling()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT ceiling($1)	
+701	match	SELECT ceiling($1) = 1	
+701	match	SELECT ceiling(1) = $1	
+1700	match	SELECT ceiling(1.5) = $1	
+E:22P02	limit	SELECT ceiling('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT char_length()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT char_length($1)	
+25	match	SELECT char_length($1) = 1	
+23	match	SELECT char_length('x') = $1	
+E:42883	limit	SELECT character_length()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT character_length($1)	
+25	match	SELECT character_length($1) = 1	
+23	match	SELECT character_length('x') = $1	
+E:42883	limit	SELECT chr()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+23	match	SELECT chr($1)	
+E:42883	limit	SELECT chr($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT chr(1) = $1	
+E:22P02	limit	SELECT chr('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT date_part()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT date_part($1, NULL::date)	
+25	match	SELECT date_part($1, NULL::timestamp)	
+25	match	SELECT date_part($1, NULL::timestamptz)	
+25	match	SELECT date_part($1, NULL::interval)	
+E:42883	limit	SELECT date_trunc()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT date_trunc($1, NULL::date)	
+25	match	SELECT date_trunc($1, NULL::timestamp)	
+25	match	SELECT date_trunc($1, NULL::timestamptz)	
+25	match	SELECT date_trunc($1, NULL::interval)	
+25,1184,25	match	SELECT date_trunc($1, $2, $3)	
+1184,25	match	SELECT date_trunc(NULL::text, $1, $2)	
+1184,25	match	SELECT date_trunc(NULL::varchar, $1, $2)	
+25,25	match	SELECT date_trunc($1, NULL::date, $2)	
+25,25	match	SELECT date_trunc($1, NULL::timestamp, $2)	
+25,25	match	SELECT date_trunc($1, NULL::timestamptz, $2)	
+25,1184	match	SELECT date_trunc($1, $2, NULL::text)	
+25,1184	match	SELECT date_trunc($1, $2, NULL::varchar)	
+E:42883	limit	SELECT degrees()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT degrees($1)	
+701	match	SELECT degrees($1) = 1	
+701	match	SELECT degrees(1) = $1	
+701	match	SELECT degrees(1.5) = $1	
+E:22P02	limit	SELECT degrees('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT div()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+1700,1700	match	SELECT div($1, $2)	
+1700	match	SELECT div(NULL::int4, $1)	
+1700	match	SELECT div(NULL::int8, $1)	
+1700	match	SELECT div(NULL::numeric, $1)	
+1700	match	SELECT div(NULL::int2, $1)	
+1700	match	SELECT div($1, NULL::int4)	
+1700	match	SELECT div($1, NULL::int8)	
+1700	match	SELECT div($1, NULL::numeric)	
+1700	match	SELECT div($1, NULL::int2)	
+E:22P02	limit	SELECT div('a', $1)	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:22P02	limit	SELECT div($1, 'a')	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+1700	match	SELECT div($1, 1)	
+1700	match	SELECT div(1, $1)	
+1700	match	SELECT div($1, 1.5)	
+E:42883	limit	SELECT exp()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT exp($1)	
+701	match	SELECT exp($1) = 1	
+701	match	SELECT exp(1) = $1	
+1700	match	SELECT exp(1.5) = $1	
+E:22P02	limit	SELECT exp('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42601	limit	SELECT extract()	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42601	limit	SELECT extract($1, NULL::date)	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42601	limit	SELECT extract($1, NULL::timestamp)	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42601	limit	SELECT extract($1, NULL::timestamptz)	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42601	limit	SELECT extract($1, NULL::interval)	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42883	limit	SELECT factorial()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+20	match	SELECT factorial($1)	
+20	match	SELECT factorial($1) = 1	
+1700	match	SELECT factorial(1) = $1	
+E:22P02	limit	SELECT factorial('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT floor()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT floor($1)	
+701	match	SELECT floor($1) = 1	
+701	match	SELECT floor(1) = $1	
+1700	match	SELECT floor(1.5) = $1	
+E:22P02	limit	SELECT floor('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT floor($1, 1)	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+E:42883	limit	SELECT floor($1, 1.5)	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+E:42883	limit	SELECT gcd()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+23	match	SELECT gcd(NULL::int4, $1)	
+20	match	SELECT gcd(NULL::int8, $1)	
+1700	match	SELECT gcd(NULL::numeric, $1)	
+E:42725	limit	SELECT gcd(NULL::int2, $1)	PostgreSQL refuses (42725); the server does not check this at Parse
+23	match	SELECT gcd($1, NULL::int4)	
+20	match	SELECT gcd($1, NULL::int8)	
+1700	match	SELECT gcd($1, NULL::numeric)	
+E:42725	limit	SELECT gcd($1, NULL::int2)	PostgreSQL refuses (42725); the server does not check this at Parse
+23	match	SELECT gcd($1, 1)	
+23	match	SELECT gcd(1, $1)	
+1700	match	SELECT gcd($1, 1.5)	
+E:42883	limit	SELECT initcap()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT initcap($1)	
+E:42883	limit	SELECT initcap($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT initcap('x') = $1	
+E:42883	limit	SELECT justify_days()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+1186	match	SELECT justify_days($1)	
+E:42883	limit	SELECT justify_days($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+E:22007	limit	SELECT justify_days('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT justify_hours()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+1186	match	SELECT justify_hours($1)	
+E:42883	limit	SELECT justify_hours($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+E:22007	limit	SELECT justify_hours('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT justify_interval()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+1186	match	SELECT justify_interval($1)	
+E:42883	limit	SELECT justify_interval($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+E:22007	limit	SELECT justify_interval('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT lcm()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+23	match	SELECT lcm(NULL::int4, $1)	
+20	match	SELECT lcm(NULL::int8, $1)	
+1700	match	SELECT lcm(NULL::numeric, $1)	
+E:42725	limit	SELECT lcm(NULL::int2, $1)	PostgreSQL refuses (42725); the server does not check this at Parse
+23	match	SELECT lcm($1, NULL::int4)	
+20	match	SELECT lcm($1, NULL::int8)	
+1700	match	SELECT lcm($1, NULL::numeric)	
+E:42725	limit	SELECT lcm($1, NULL::int2)	PostgreSQL refuses (42725); the server does not check this at Parse
+23	match	SELECT lcm($1, 1)	
+23	match	SELECT lcm(1, $1)	
+1700	match	SELECT lcm($1, 1.5)	
+E:42883	limit	SELECT left()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,23	match	SELECT left($1, $2)	
+23	match	SELECT left(NULL::text, $1)	
+23	match	SELECT left(NULL::varchar, $1)	
+25	match	SELECT left($1, NULL::int4)	
+25	match	SELECT left($1, NULL::int2)	
+23	match	SELECT left('a', $1)	
+E:22P02	limit	SELECT left($1, 'a')	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+25	match	SELECT left($1, 1)	
+E:42883	limit	SELECT length()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT length($1)	
+25	match	SELECT length($1) = 1	
+23	match	SELECT length('x') = $1	
+17,19	match	SELECT length($1, $2)	
+19	match	SELECT length(NULL::bytea, $1)	
+17	match	SELECT length($1, NULL::text)	
+17	match	SELECT length($1, NULL::varchar)	
+19	match	SELECT length('a', $1)	
+17	match	SELECT length($1, 'a')	
+E:42883	limit	SELECT ln()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT ln($1)	
+701	match	SELECT ln($1) = 1	
+701	match	SELECT ln(1) = $1	
+1700	match	SELECT ln(1.5) = $1	
+E:22P02	limit	SELECT ln('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT log()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT log($1)	
+701	match	SELECT log($1) = 1	
+701	match	SELECT log(1) = $1	
+1700	match	SELECT log(1.5) = $1	
+E:22P02	limit	SELECT log('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+1700,1700	match	SELECT log($1, $2)	
+1700	match	SELECT log(NULL::int4, $1)	
+1700	match	SELECT log(NULL::int8, $1)	
+1700	match	SELECT log(NULL::numeric, $1)	
+1700	match	SELECT log(NULL::int2, $1)	
+1700	match	SELECT log($1, NULL::int4)	
+1700	match	SELECT log($1, NULL::int8)	
+1700	match	SELECT log($1, NULL::numeric)	
+1700	match	SELECT log($1, NULL::int2)	
+E:22P02	limit	SELECT log('a', $1)	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:22P02	limit	SELECT log($1, 'a')	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+1700	match	SELECT log($1, 1)	
+1700	match	SELECT log(1, $1)	
+1700	match	SELECT log($1, 1.5)	
+E:42883	limit	SELECT lower()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT lower($1)	
+E:42883	limit	SELECT lower($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT lower('x') = $1	
+E:42883	limit	SELECT lpad()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,23	match	SELECT lpad($1, $2)	
+23	match	SELECT lpad(NULL::text, $1)	
+23	match	SELECT lpad(NULL::varchar, $1)	
+25	match	SELECT lpad($1, NULL::int4)	
+25	match	SELECT lpad($1, NULL::int2)	
+23	match	SELECT lpad('a', $1)	
+E:22P02	limit	SELECT lpad($1, 'a')	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+25	match	SELECT lpad($1, 1)	
+25,23,25	match	SELECT lpad($1, $2, $3)	
+23,25	match	SELECT lpad(NULL::text, $1, $2)	
+23,25	match	SELECT lpad(NULL::varchar, $1, $2)	
+25,25	match	SELECT lpad($1, NULL::int4, $2)	
+25,25	match	SELECT lpad($1, NULL::int2, $2)	
+25,23	match	SELECT lpad($1, $2, NULL::text)	
+25,23	match	SELECT lpad($1, $2, NULL::varchar)	
+E:42883	limit	SELECT ltrim()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT ltrim($1)	
+E:42883	limit	SELECT ltrim($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT ltrim('x') = $1	
+25,25	match	SELECT ltrim($1, $2)	
+25	match	SELECT ltrim(NULL::text, $1)	
+25	match	SELECT ltrim(NULL::varchar, $1)	
+17	match	SELECT ltrim(NULL::bytea, $1)	
+25	match	SELECT ltrim($1, NULL::text)	
+25	match	SELECT ltrim($1, NULL::varchar)	
+17	match	SELECT ltrim($1, NULL::bytea)	
+25	match	SELECT ltrim('a', $1)	
+25	match	SELECT ltrim($1, 'a')	
+E:42883	limit	SELECT md5()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT md5($1)	
+E:42883	limit	SELECT md5($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT md5('x') = $1	
+E:42883	limit	SELECT mod()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+E:42725	limit	SELECT mod($1, $2)	PostgreSQL refuses (42725); the server does not check this at Parse
+23	match	SELECT mod(NULL::int4, $1)	
+20	match	SELECT mod(NULL::int8, $1)	
+1700	match	SELECT mod(NULL::numeric, $1)	
+E:42883	limit	SELECT mod(NULL::float8, $1)	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+E:42883	limit	SELECT mod(NULL::float4, $1)	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+21	match	SELECT mod(NULL::int2, $1)	
+23	match	SELECT mod($1, NULL::int4)	
+20	match	SELECT mod($1, NULL::int8)	
+1700	match	SELECT mod($1, NULL::numeric)	
+E:42883	limit	SELECT mod($1, NULL::float8)	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+E:42883	limit	SELECT mod($1, NULL::float4)	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+21	match	SELECT mod($1, NULL::int2)	
+E:42725	limit	SELECT mod('a', $1)	PostgreSQL refuses (42725); the server does not check this at Parse
+E:42725	limit	SELECT mod($1, 'a')	PostgreSQL refuses (42725); the server does not check this at Parse
+23	match	SELECT mod($1, 1)	
+23	match	SELECT mod(1, $1)	
+1700	match	SELECT mod($1, 1.5)	
+E:42883	limit	SELECT octet_length()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT octet_length($1)	
+25	match	SELECT octet_length($1) = 1	
+23	match	SELECT octet_length('x') = $1	
+E:42883	limit	SELECT overlay()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,25,23	match	SELECT overlay($1, $2, $3)	
+25,23	match	SELECT overlay(NULL::text, $1, $2)	
+25,23	match	SELECT overlay(NULL::varchar, $1, $2)	
+17,23	match	SELECT overlay(NULL::bytea, $1, $2)	
+25,23	match	SELECT overlay($1, NULL::text, $2)	
+25,23	match	SELECT overlay($1, NULL::varchar, $2)	
+17,23	match	SELECT overlay($1, NULL::bytea, $2)	
+25,25	match	SELECT overlay($1, $2, NULL::int4)	
+25,25	match	SELECT overlay($1, $2, NULL::int2)	
+25,25,23,23	match	SELECT overlay($1, $2, $3, $4)	
+25,23,23	match	SELECT overlay(NULL::text, $1, $2, $3)	
+25,23,23	match	SELECT overlay(NULL::varchar, $1, $2, $3)	
+17,23,23	match	SELECT overlay(NULL::bytea, $1, $2, $3)	
+25,23,23	match	SELECT overlay($1, NULL::text, $2, $3)	
+25,23,23	match	SELECT overlay($1, NULL::varchar, $2, $3)	
+17,23,23	match	SELECT overlay($1, NULL::bytea, $2, $3)	
+25,25,23	match	SELECT overlay($1, $2, NULL::int4, $3)	
+25,25,23	match	SELECT overlay($1, $2, NULL::int2, $3)	
+25,25,23	match	SELECT overlay($1, $2, $3, NULL::int4)	
+25,25,23	match	SELECT overlay($1, $2, $3, NULL::int2)	
+E:42601	limit	SELECT position()	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42601	limit	SELECT position($1, $2)	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42601	limit	SELECT position(NULL::text, $1)	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42601	limit	SELECT position(NULL::varchar, $1)	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42601	limit	SELECT position(NULL::bytea, $1)	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42601	limit	SELECT position($1, NULL::text)	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42601	limit	SELECT position($1, NULL::varchar)	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42601	limit	SELECT position($1, NULL::bytea)	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42601	limit	SELECT position('a', $1)	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42601	limit	SELECT position($1, 'a')	PostgreSQL's grammar refuses the statement; the server's parser reads it
+E:42883	limit	SELECT power()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701,701	match	SELECT power($1, $2)	
+701	match	SELECT power(NULL::int4, $1)	
+701	match	SELECT power(NULL::int8, $1)	
+1700	match	SELECT power(NULL::numeric, $1)	
+701	match	SELECT power(NULL::float8, $1)	
+701	match	SELECT power(NULL::float4, $1)	
+701	match	SELECT power(NULL::int2, $1)	
+701	match	SELECT power($1, NULL::int4)	
+701	match	SELECT power($1, NULL::int8)	
+1700	match	SELECT power($1, NULL::numeric)	
+701	match	SELECT power($1, NULL::float8)	
+701	match	SELECT power($1, NULL::float4)	
+701	match	SELECT power($1, NULL::int2)	
+E:22P02	limit	SELECT power('a', $1)	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:22P02	limit	SELECT power($1, 'a')	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+701	match	SELECT power($1, 1)	
+701	match	SELECT power(1, $1)	
+1700	match	SELECT power($1, 1.5)	
+E:42883	limit	SELECT quote_ident()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT quote_ident($1)	
+E:42883	limit	SELECT quote_ident($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT quote_ident('x') = $1	
+E:42883	limit	SELECT quote_literal()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT quote_literal($1)	
+E:42883	limit	SELECT quote_literal($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT quote_literal(1) = $1	
+25	match	SELECT quote_literal(1.5) = $1	
+25	match	SELECT quote_literal('x') = $1	
+E:42883	limit	SELECT quote_nullable()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT quote_nullable($1)	
+E:42883	limit	SELECT quote_nullable($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT quote_nullable(1) = $1	
+25	match	SELECT quote_nullable(1.5) = $1	
+25	match	SELECT quote_nullable('x') = $1	
+E:42883	limit	SELECT radians()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT radians($1)	
+701	match	SELECT radians($1) = 1	
+701	match	SELECT radians(1) = $1	
+701	match	SELECT radians(1.5) = $1	
+E:22P02	limit	SELECT radians('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT repeat()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,23	match	SELECT repeat($1, $2)	
+23	match	SELECT repeat(NULL::text, $1)	
+23	match	SELECT repeat(NULL::varchar, $1)	
+25	match	SELECT repeat($1, NULL::int4)	
+25	match	SELECT repeat($1, NULL::int2)	
+23	match	SELECT repeat('a', $1)	
+E:22P02	limit	SELECT repeat($1, 'a')	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+25	match	SELECT repeat($1, 1)	
+E:42883	limit	SELECT replace()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,25,25	match	SELECT replace($1, $2, $3)	
+25,25	match	SELECT replace(NULL::text, $1, $2)	
+25,25	match	SELECT replace(NULL::varchar, $1, $2)	
+25,25	match	SELECT replace($1, NULL::text, $2)	
+25,25	match	SELECT replace($1, NULL::varchar, $2)	
+25,25	match	SELECT replace($1, $2, NULL::text)	
+25,25	match	SELECT replace($1, $2, NULL::varchar)	
+E:42883	limit	SELECT reverse()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT reverse($1)	
+E:42883	limit	SELECT reverse($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT reverse('x') = $1	
+E:42883	limit	SELECT right()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,23	match	SELECT right($1, $2)	
+23	match	SELECT right(NULL::text, $1)	
+23	match	SELECT right(NULL::varchar, $1)	
+25	match	SELECT right($1, NULL::int4)	
+25	match	SELECT right($1, NULL::int2)	
+23	match	SELECT right('a', $1)	
+E:22P02	limit	SELECT right($1, 'a')	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+25	match	SELECT right($1, 1)	
+E:42883	limit	SELECT round()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT round($1)	
+701	match	SELECT round($1) = 1	
+701	match	SELECT round(1) = $1	
+1700	match	SELECT round(1.5) = $1	
+E:22P02	limit	SELECT round('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+1700,23	match	SELECT round($1, $2)	
+23	match	SELECT round(NULL::int4, $1)	
+23	match	SELECT round(NULL::int8, $1)	
+23	match	SELECT round(NULL::numeric, $1)	
+23	match	SELECT round(NULL::int2, $1)	
+1700	match	SELECT round($1, NULL::int4)	
+1700	match	SELECT round($1, NULL::int2)	
+E:22P02	limit	SELECT round('a', $1)	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:22P02	limit	SELECT round($1, 'a')	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+1700	match	SELECT round($1, 1)	
+23	match	SELECT round(1, $1)	
+E:42883	limit	SELECT rpad()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,23	match	SELECT rpad($1, $2)	
+23	match	SELECT rpad(NULL::text, $1)	
+23	match	SELECT rpad(NULL::varchar, $1)	
+25	match	SELECT rpad($1, NULL::int4)	
+25	match	SELECT rpad($1, NULL::int2)	
+23	match	SELECT rpad('a', $1)	
+E:22P02	limit	SELECT rpad($1, 'a')	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+25	match	SELECT rpad($1, 1)	
+25,23,25	match	SELECT rpad($1, $2, $3)	
+23,25	match	SELECT rpad(NULL::text, $1, $2)	
+23,25	match	SELECT rpad(NULL::varchar, $1, $2)	
+25,25	match	SELECT rpad($1, NULL::int4, $2)	
+25,25	match	SELECT rpad($1, NULL::int2, $2)	
+25,23	match	SELECT rpad($1, $2, NULL::text)	
+25,23	match	SELECT rpad($1, $2, NULL::varchar)	
+E:42883	limit	SELECT rtrim()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT rtrim($1)	
+E:42883	limit	SELECT rtrim($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT rtrim('x') = $1	
+25,25	match	SELECT rtrim($1, $2)	
+25	match	SELECT rtrim(NULL::text, $1)	
+25	match	SELECT rtrim(NULL::varchar, $1)	
+17	match	SELECT rtrim(NULL::bytea, $1)	
+25	match	SELECT rtrim($1, NULL::text)	
+25	match	SELECT rtrim($1, NULL::varchar)	
+17	match	SELECT rtrim($1, NULL::bytea)	
+25	match	SELECT rtrim('a', $1)	
+25	match	SELECT rtrim($1, 'a')	
+E:42883	limit	SELECT scale()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+1700	match	SELECT scale($1)	
+1700	match	SELECT scale($1) = 1	
+23	match	SELECT scale(1) = $1	
+23	match	SELECT scale(1.5) = $1	
+E:22P02	limit	SELECT scale('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT sign()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT sign($1)	
+701	match	SELECT sign($1) = 1	
+701	match	SELECT sign(1) = $1	
+1700	match	SELECT sign(1.5) = $1	
+E:22P02	limit	SELECT sign('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT split_part()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,25,23	match	SELECT split_part($1, $2, $3)	
+25,23	match	SELECT split_part(NULL::text, $1, $2)	
+25,23	match	SELECT split_part(NULL::varchar, $1, $2)	
+25,23	match	SELECT split_part($1, NULL::text, $2)	
+25,23	match	SELECT split_part($1, NULL::varchar, $2)	
+25,25	match	SELECT split_part($1, $2, NULL::int4)	
+25,25	match	SELECT split_part($1, $2, NULL::int2)	
+E:42883	limit	SELECT sqrt()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT sqrt($1)	
+701	match	SELECT sqrt($1) = 1	
+701	match	SELECT sqrt(1) = $1	
+1700	match	SELECT sqrt(1.5) = $1	
+E:22P02	limit	SELECT sqrt('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:42883	limit	SELECT starts_with()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,25	match	SELECT starts_with($1, $2)	
+25	match	SELECT starts_with(NULL::text, $1)	
+25	match	SELECT starts_with(NULL::varchar, $1)	
+25	match	SELECT starts_with($1, NULL::text)	
+25	match	SELECT starts_with($1, NULL::varchar)	
+25	match	SELECT starts_with('a', $1)	
+25	match	SELECT starts_with($1, 'a')	
+E:42883	limit	SELECT strpos()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,25	match	SELECT strpos($1, $2)	
+25	match	SELECT strpos(NULL::text, $1)	
+25	match	SELECT strpos(NULL::varchar, $1)	
+25	match	SELECT strpos($1, NULL::text)	
+25	match	SELECT strpos($1, NULL::varchar)	
+25	match	SELECT strpos('a', $1)	
+25	match	SELECT strpos($1, 'a')	
+E:42883	limit	SELECT substr()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,23	match	SELECT substr($1, $2)	
+23	match	SELECT substr(NULL::text, $1)	
+23	match	SELECT substr(NULL::varchar, $1)	
+23	match	SELECT substr(NULL::bytea, $1)	
+25	match	SELECT substr($1, NULL::int4)	
+25	match	SELECT substr($1, NULL::int2)	
+23	match	SELECT substr('a', $1)	
+E:22P02	limit	SELECT substr($1, 'a')	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+25	match	SELECT substr($1, 1)	
+25,23,23	match	SELECT substr($1, $2, $3)	
+23,23	match	SELECT substr(NULL::text, $1, $2)	
+23,23	match	SELECT substr(NULL::varchar, $1, $2)	
+23,23	match	SELECT substr(NULL::bytea, $1, $2)	
+25,23	match	SELECT substr($1, NULL::int4, $2)	
+25,23	match	SELECT substr($1, NULL::int2, $2)	
+25,23	match	SELECT substr($1, $2, NULL::int4)	
+25,23	match	SELECT substr($1, $2, NULL::int2)	
+E:42883	limit	SELECT substring()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,25	match	SELECT substring($1, $2)	
+25	match	SELECT substring(NULL::text, $1)	
+25	match	SELECT substring(NULL::varchar, $1)	
+23	match	SELECT substring(NULL::bytea, $1)	
+25	match	SELECT substring($1, NULL::int4)	
+25	match	SELECT substring($1, NULL::text)	
+25	match	SELECT substring($1, NULL::varchar)	
+25	match	SELECT substring($1, NULL::int2)	
+25	match	SELECT substring('a', $1)	
+25	match	SELECT substring($1, 'a')	
+25	match	SELECT substring($1, 1)	
+25,25,25	match	SELECT substring($1, $2, $3)	
+25,25	match	SELECT substring(NULL::text, $1, $2)	
+25,25	match	SELECT substring(NULL::varchar, $1, $2)	
+23,23	match	SELECT substring(NULL::bytea, $1, $2)	
+25,23	match	SELECT substring($1, NULL::int4, $2)	
+25,25	match	SELECT substring($1, NULL::text, $2)	
+25,25	match	SELECT substring($1, NULL::varchar, $2)	
+25,23	match	SELECT substring($1, NULL::int2, $2)	
+25,23	match	SELECT substring($1, $2, NULL::int4)	
+25,25	match	SELECT substring($1, $2, NULL::text)	
+25,25	match	SELECT substring($1, $2, NULL::varchar)	
+25,23	match	SELECT substring($1, $2, NULL::int2)	
+E:42883	limit	SELECT to_char()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT to_char(NULL::int4, $1)	
+25	match	SELECT to_char(NULL::int8, $1)	
+25	match	SELECT to_char(NULL::numeric, $1)	
+25	match	SELECT to_char(NULL::float8, $1)	
+25	match	SELECT to_char(NULL::float4, $1)	
+25	match	SELECT to_char(NULL::date, $1)	
+25	match	SELECT to_char(NULL::timestamp, $1)	
+25	match	SELECT to_char(NULL::timestamptz, $1)	
+25	match	SELECT to_char(NULL::interval, $1)	
+25	match	SELECT to_char(NULL::int2, $1)	
+25	match	SELECT to_char(1, $1)	
+E:42883	limit	SELECT to_date()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,25	match	SELECT to_date($1, $2)	
+25	match	SELECT to_date(NULL::text, $1)	
+25	match	SELECT to_date(NULL::varchar, $1)	
+25	match	SELECT to_date($1, NULL::text)	
+25	match	SELECT to_date($1, NULL::varchar)	
+25	match	SELECT to_date('a', $1)	
+25	match	SELECT to_date($1, 'a')	
+E:42883	limit	SELECT to_number()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,25	match	SELECT to_number($1, $2)	
+25	match	SELECT to_number(NULL::text, $1)	
+25	match	SELECT to_number(NULL::varchar, $1)	
+25	match	SELECT to_number($1, NULL::text)	
+25	match	SELECT to_number($1, NULL::varchar)	
+25	match	SELECT to_number('a', $1)	
+25	match	SELECT to_number($1, 'a')	
+E:42883	limit	SELECT to_timestamp()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT to_timestamp($1)	
+E:42883	limit	SELECT to_timestamp($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+1184	match	SELECT to_timestamp(1) = $1	
+1184	match	SELECT to_timestamp(1.5) = $1	
+E:22P02	limit	SELECT to_timestamp('x') = $1	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+25,25	match	SELECT to_timestamp($1, $2)	
+25	match	SELECT to_timestamp(NULL::text, $1)	
+25	match	SELECT to_timestamp(NULL::varchar, $1)	
+25	match	SELECT to_timestamp($1, NULL::text)	
+25	match	SELECT to_timestamp($1, NULL::varchar)	
+25	match	SELECT to_timestamp('a', $1)	
+25	match	SELECT to_timestamp($1, 'a')	
+E:42883	limit	SELECT translate()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,25,25	match	SELECT translate($1, $2, $3)	
+25,25	match	SELECT translate(NULL::text, $1, $2)	
+25,25	match	SELECT translate(NULL::varchar, $1, $2)	
+E:42883	limit	SELECT translate(NULL::bytea, $1, $2)	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,25	match	SELECT translate($1, NULL::text, $2)	
+25,25	match	SELECT translate($1, NULL::varchar, $2)	
+E:42883	limit	SELECT translate($1, NULL::bytea, $2)	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,25	match	SELECT translate($1, $2, NULL::text)	
+25,25	match	SELECT translate($1, $2, NULL::varchar)	
+E:42883	limit	SELECT translate($1, $2, NULL::bytea)	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+E:42601	limit	SELECT trim()	PostgreSQL's grammar refuses the statement; the server's parser reads it
+25	match	SELECT trim($1)	
+E:42883	limit	SELECT trim($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT trim('x') = $1	
+25,25	match	SELECT trim($1, $2)	
+25	match	SELECT trim(NULL::text, $1)	
+25	match	SELECT trim(NULL::varchar, $1)	
+17	match	SELECT trim(NULL::bytea, $1)	
+25	match	SELECT trim($1, NULL::text)	
+25	match	SELECT trim($1, NULL::varchar)	
+17	match	SELECT trim($1, NULL::bytea)	
+25	match	SELECT trim('a', $1)	
+25	match	SELECT trim($1, 'a')	
+E:42883	limit	SELECT trunc()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT trunc(1) = $1	
+1700	match	SELECT trunc(1.5) = $1	
+1700,23	match	SELECT trunc($1, $2)	
+23	match	SELECT trunc(NULL::int4, $1)	
+23	match	SELECT trunc(NULL::int8, $1)	
+23	match	SELECT trunc(NULL::numeric, $1)	
+23	match	SELECT trunc(NULL::int2, $1)	
+1700	match	SELECT trunc($1, NULL::int4)	
+1700	match	SELECT trunc($1, NULL::int2)	
+E:22P02	limit	SELECT trunc('a', $1)	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+E:22P02	limit	SELECT trunc($1, 'a')	PostgreSQL refuses a literal's input syntax at Parse; the server does not read literals at Parse
+1700	match	SELECT trunc($1, 1)	
+23	match	SELECT trunc(1, $1)	
+E:42883	limit	SELECT upper()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT upper($1)	
+E:42883	limit	SELECT upper($1) = 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25	match	SELECT upper('x') = $1	
+E:42883	limit	SELECT width_bucket()	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+25,1009	limit	SELECT width_bucket($1, $2)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1007	limit	SELECT width_bucket(NULL::int4, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1016	limit	SELECT width_bucket(NULL::int8, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1231	limit	SELECT width_bucket(NULL::numeric, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1022	limit	SELECT width_bucket(NULL::float8, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1021	limit	SELECT width_bucket(NULL::float4, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1009	limit	SELECT width_bucket(NULL::text, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1015	limit	SELECT width_bucket(NULL::varchar, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1182	limit	SELECT width_bucket(NULL::date, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1115	limit	SELECT width_bucket(NULL::timestamp, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1185	limit	SELECT width_bucket(NULL::timestamptz, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1187	limit	SELECT width_bucket(NULL::interval, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1000	limit	SELECT width_bucket(NULL::bool, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1001	limit	SELECT width_bucket(NULL::bytea, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1005	limit	SELECT width_bucket(NULL::int2, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1009	limit	SELECT width_bucket('a', $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+1007	limit	SELECT width_bucket(1, $1)	the server refuses (42P18) what PostgreSQL types: the polymorphic anycompatible signature of width_bucket is not modeled
+701,701,701,23	match	SELECT width_bucket($1, $2, $3, $4)	
+701,701,23	match	SELECT width_bucket(NULL::int4, $1, $2, $3)	
+701,701,23	match	SELECT width_bucket(NULL::int8, $1, $2, $3)	
+1700,1700,23	match	SELECT width_bucket(NULL::numeric, $1, $2, $3)	
+701,701,23	match	SELECT width_bucket(NULL::float8, $1, $2, $3)	
+701,701,23	match	SELECT width_bucket(NULL::float4, $1, $2, $3)	
+701,701,23	match	SELECT width_bucket(NULL::int2, $1, $2, $3)	
+701,701,23	match	SELECT width_bucket($1, NULL::int4, $2, $3)	
+701,701,23	match	SELECT width_bucket($1, NULL::int8, $2, $3)	
+1700,1700,23	match	SELECT width_bucket($1, NULL::numeric, $2, $3)	
+701,701,23	match	SELECT width_bucket($1, NULL::float8, $2, $3)	
+701,701,23	match	SELECT width_bucket($1, NULL::float4, $2, $3)	
+701,701,23	match	SELECT width_bucket($1, NULL::int2, $2, $3)	
+701,701,23	match	SELECT width_bucket($1, $2, NULL::int4, $3)	
+701,701,23	match	SELECT width_bucket($1, $2, NULL::int8, $3)	
+1700,1700,23	match	SELECT width_bucket($1, $2, NULL::numeric, $3)	
+701,701,23	match	SELECT width_bucket($1, $2, NULL::float8, $3)	
+701,701,23	match	SELECT width_bucket($1, $2, NULL::float4, $3)	
+701,701,23	match	SELECT width_bucket($1, $2, NULL::int2, $3)	
+701,701,701	match	SELECT width_bucket($1, $2, $3, NULL::int4)	
+701,701,701	match	SELECT width_bucket($1, $2, $3, NULL::int2)	
+20	match	SELECT count(id) = $1 FROM probe_types	
+20	match	SELECT count(id) FROM probe_types HAVING count(id) > $1	
+20	match	SELECT count(big) = $1 FROM probe_types	
+20	match	SELECT count(big) FROM probe_types HAVING count(big) > $1	
+20	match	SELECT count(fl) = $1 FROM probe_types	
+20	match	SELECT count(fl) FROM probe_types HAVING count(fl) > $1	
+20	match	SELECT count(flag) = $1 FROM probe_types	
+20	match	SELECT count(flag) FROM probe_types HAVING count(flag) > $1	
+20	match	SELECT count(name) = $1 FROM probe_types	
+20	match	SELECT count(name) FROM probe_types HAVING count(name) > $1	
+20	match	SELECT count(ts) = $1 FROM probe_types	
+20	match	SELECT count(ts) FROM probe_types HAVING count(ts) > $1	
+20	match	SELECT count(u) = $1 FROM probe_types	
+20	match	SELECT count(u) FROM probe_types HAVING count(u) > $1	
+25	match	SELECT count(DISTINCT $1) FROM probe_types	
+25	match	SELECT string_agg(name, $1) FROM probe_types	
+20	match	SELECT sum(id) = $1 FROM probe_types	
+20	match	SELECT sum(id) FROM probe_types HAVING sum(id) > $1	
+1700	match	SELECT sum(big) = $1 FROM probe_types	
+1700	match	SELECT sum(big) FROM probe_types HAVING sum(big) > $1	
+701	match	SELECT sum(fl) = $1 FROM probe_types	
+701	match	SELECT sum(fl) FROM probe_types HAVING sum(fl) > $1	
+1700	match	SELECT avg(id) = $1 FROM probe_types	
+1700	match	SELECT avg(id) FROM probe_types HAVING avg(id) > $1	
+1700	match	SELECT avg(big) = $1 FROM probe_types	
+1700	match	SELECT avg(big) FROM probe_types HAVING avg(big) > $1	
+701	match	SELECT avg(fl) = $1 FROM probe_types	
+701	match	SELECT avg(fl) FROM probe_types HAVING avg(fl) > $1	
+25	match	SELECT max($1) FROM probe_types	
+23	match	SELECT max(id) = $1 FROM probe_types	
+23	match	SELECT max(id) FROM probe_types HAVING max(id) > $1	
+20	match	SELECT max(big) = $1 FROM probe_types	
+20	match	SELECT max(big) FROM probe_types HAVING max(big) > $1	
+701	match	SELECT max(fl) = $1 FROM probe_types	
+701	match	SELECT max(fl) FROM probe_types HAVING max(fl) > $1	
+25	match	SELECT max(name) = $1 FROM probe_types	
+25	match	SELECT max(name) FROM probe_types HAVING max(name) > $1	
+1114	match	SELECT max(ts) = $1 FROM probe_types	
+1114	match	SELECT max(ts) FROM probe_types HAVING max(ts) > $1	
+25	match	SELECT max(DISTINCT $1) FROM probe_types	
+25	match	SELECT max($1) OVER () FROM probe_types	
+25	match	SELECT min($1) FROM probe_types	
+23	match	SELECT min(id) = $1 FROM probe_types	
+23	match	SELECT min(id) FROM probe_types HAVING min(id) > $1	
+20	match	SELECT min(big) = $1 FROM probe_types	
+20	match	SELECT min(big) FROM probe_types HAVING min(big) > $1	
+701	match	SELECT min(fl) = $1 FROM probe_types	
+701	match	SELECT min(fl) FROM probe_types HAVING min(fl) > $1	
+25	match	SELECT min(name) = $1 FROM probe_types	
+25	match	SELECT min(name) FROM probe_types HAVING min(name) > $1	
+1114	match	SELECT min(ts) = $1 FROM probe_types	
+1114	match	SELECT min(ts) FROM probe_types HAVING min(ts) > $1	
+25	match	SELECT min(DISTINCT $1) FROM probe_types	
+25	match	SELECT min($1) OVER () FROM probe_types	
+16	match	SELECT bool_and($1) FROM probe_types	
+16	match	SELECT bool_and(flag) = $1 FROM probe_types	
+16	match	SELECT bool_and(flag) FROM probe_types HAVING bool_and(flag) > $1	
+16	match	SELECT bool_and(DISTINCT $1) FROM probe_types	
+16	match	SELECT bool_and($1) OVER () FROM probe_types	
+16	match	SELECT bool_or($1) FROM probe_types	
+16	match	SELECT bool_or(flag) = $1 FROM probe_types	
+16	match	SELECT bool_or(flag) FROM probe_types HAVING bool_or(flag) > $1	
+16	match	SELECT bool_or(DISTINCT $1) FROM probe_types	
+16	match	SELECT bool_or($1) OVER () FROM probe_types	
+16	match	SELECT every($1) FROM probe_types	
+16	match	SELECT every(flag) = $1 FROM probe_types	
+16	match	SELECT every(flag) FROM probe_types HAVING every(flag) > $1	
+16	match	SELECT every(DISTINCT $1) FROM probe_types	
+16	match	SELECT every($1) OVER () FROM probe_types	
+1007	match	SELECT array_agg(id) = $1 FROM probe_types	
+1007	match	SELECT array_agg(id) FROM probe_types HAVING array_agg(id) > $1	
+1016	match	SELECT array_agg(big) = $1 FROM probe_types	
+1016	match	SELECT array_agg(big) FROM probe_types HAVING array_agg(big) > $1	
+1022	match	SELECT array_agg(fl) = $1 FROM probe_types	
+1022	match	SELECT array_agg(fl) FROM probe_types HAVING array_agg(fl) > $1	
+1000	match	SELECT array_agg(flag) = $1 FROM probe_types	
+1000	match	SELECT array_agg(flag) FROM probe_types HAVING array_agg(flag) > $1	
+1009	match	SELECT array_agg(name) = $1 FROM probe_types	
+1009	match	SELECT array_agg(name) FROM probe_types HAVING array_agg(name) > $1	
+1115	match	SELECT array_agg(ts) = $1 FROM probe_types	
+1115	match	SELECT array_agg(ts) FROM probe_types HAVING array_agg(ts) > $1	
+2951	match	SELECT array_agg(u) = $1 FROM probe_types	
+2951	match	SELECT array_agg(u) FROM probe_types HAVING array_agg(u) > $1	
+701	match	SELECT stddev($1) FROM probe_types	
+1700	match	SELECT stddev(id) = $1 FROM probe_types	
+1700	match	SELECT stddev(id) FROM probe_types HAVING stddev(id) > $1	
+1700	match	SELECT stddev(big) = $1 FROM probe_types	
+1700	match	SELECT stddev(big) FROM probe_types HAVING stddev(big) > $1	
+701	match	SELECT stddev(fl) = $1 FROM probe_types	
+701	match	SELECT stddev(fl) FROM probe_types HAVING stddev(fl) > $1	
+701	match	SELECT stddev(DISTINCT $1) FROM probe_types	
+701	match	SELECT stddev($1) OVER () FROM probe_types	
+701	match	SELECT stddev_pop($1) FROM probe_types	
+1700	match	SELECT stddev_pop(id) = $1 FROM probe_types	
+1700	match	SELECT stddev_pop(id) FROM probe_types HAVING stddev_pop(id) > $1	
+1700	match	SELECT stddev_pop(big) = $1 FROM probe_types	
+1700	match	SELECT stddev_pop(big) FROM probe_types HAVING stddev_pop(big) > $1	
+701	match	SELECT stddev_pop(fl) = $1 FROM probe_types	
+701	match	SELECT stddev_pop(fl) FROM probe_types HAVING stddev_pop(fl) > $1	
+701	match	SELECT stddev_pop(DISTINCT $1) FROM probe_types	
+701	match	SELECT stddev_pop($1) OVER () FROM probe_types	
+701	match	SELECT stddev_samp($1) FROM probe_types	
+1700	match	SELECT stddev_samp(id) = $1 FROM probe_types	
+1700	match	SELECT stddev_samp(id) FROM probe_types HAVING stddev_samp(id) > $1	
+1700	match	SELECT stddev_samp(big) = $1 FROM probe_types	
+1700	match	SELECT stddev_samp(big) FROM probe_types HAVING stddev_samp(big) > $1	
+701	match	SELECT stddev_samp(fl) = $1 FROM probe_types	
+701	match	SELECT stddev_samp(fl) FROM probe_types HAVING stddev_samp(fl) > $1	
+701	match	SELECT stddev_samp(DISTINCT $1) FROM probe_types	
+701	match	SELECT stddev_samp($1) OVER () FROM probe_types	
+701	match	SELECT variance($1) FROM probe_types	
+1700	match	SELECT variance(id) = $1 FROM probe_types	
+1700	match	SELECT variance(id) FROM probe_types HAVING variance(id) > $1	
+1700	match	SELECT variance(big) = $1 FROM probe_types	
+1700	match	SELECT variance(big) FROM probe_types HAVING variance(big) > $1	
+701	match	SELECT variance(fl) = $1 FROM probe_types	
+701	match	SELECT variance(fl) FROM probe_types HAVING variance(fl) > $1	
+701	match	SELECT variance(DISTINCT $1) FROM probe_types	
+701	match	SELECT variance($1) OVER () FROM probe_types	
+701	match	SELECT var_pop($1) FROM probe_types	
+1700	match	SELECT var_pop(id) = $1 FROM probe_types	
+1700	match	SELECT var_pop(id) FROM probe_types HAVING var_pop(id) > $1	
+1700	match	SELECT var_pop(big) = $1 FROM probe_types	
+1700	match	SELECT var_pop(big) FROM probe_types HAVING var_pop(big) > $1	
+701	match	SELECT var_pop(fl) = $1 FROM probe_types	
+701	match	SELECT var_pop(fl) FROM probe_types HAVING var_pop(fl) > $1	
+701	match	SELECT var_pop(DISTINCT $1) FROM probe_types	
+701	match	SELECT var_pop($1) OVER () FROM probe_types	
+701	match	SELECT var_samp($1) FROM probe_types	
+1700	match	SELECT var_samp(id) = $1 FROM probe_types	
+1700	match	SELECT var_samp(id) FROM probe_types HAVING var_samp(id) > $1	
+1700	match	SELECT var_samp(big) = $1 FROM probe_types	
+1700	match	SELECT var_samp(big) FROM probe_types HAVING var_samp(big) > $1	
+701	match	SELECT var_samp(fl) = $1 FROM probe_types	
+701	match	SELECT var_samp(fl) FROM probe_types HAVING var_samp(fl) > $1	
+701	match	SELECT var_samp(DISTINCT $1) FROM probe_types	
+701	match	SELECT var_samp($1) OVER () FROM probe_types	
+23	match	SELECT id FROM probe_types UNION SELECT $1	
+23	match	SELECT $1 UNION SELECT id FROM probe_types	
+E:42804	limit	SELECT $1 UNION ALL SELECT $2 UNION ALL SELECT id FROM probe_types	PostgreSQL refuses the deduced type in that context (datatype mismatch); the server does not check it at Parse
+23,23	match	SELECT id FROM probe_types INTERSECT SELECT $1 EXCEPT SELECT $2	
+23	match	SELECT 1 FROM probe_types WHERE $1 IN (SELECT id FROM probe_types)	
+23	match	SELECT 1 FROM probe_types WHERE id = (SELECT id FROM probe_types LIMIT 1) AND $1 = (SELECT id FROM probe_types LIMIT 1)	
+23	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.id = a.id AND a.id = $1)	
+23,23	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.id = $1 AND id = $2)	
+23	match	WITH x AS (SELECT id FROM probe_types) SELECT 1 FROM x WHERE id = $1	
+23	match	WITH x (v) AS (SELECT id FROM probe_types) SELECT 1 FROM x WHERE v = $1	
+23	match	SELECT 1 FROM (SELECT id FROM probe_types) d WHERE d.id = $1	
+23	match	SELECT 1 FROM (SELECT id AS v FROM probe_types) d WHERE v = $1	
+23	match	SELECT 1 FROM (SELECT id FROM probe_types) d (v) WHERE v = $1	
+23	match	SELECT 1 FROM (SELECT * FROM probe_types) d WHERE id = $1	
+23	match	SELECT 1 FROM probe_types a JOIN probe_types b ON a.id = $1	
+23	match	SELECT 1 FROM probe_types a LEFT JOIN probe_types b ON a.id = b.id AND b.id = $1	
+23	match	SELECT 1 FROM probe_types a, probe_types b WHERE b.id = $1	
+1007	match	SELECT id FROM probe_types WHERE id = ANY($1)	
+1007	match	SELECT id FROM probe_types WHERE id <> ALL($1)	
+23,23	match	SELECT id FROM probe_types WHERE id IN ($1, $2)	
+23	match	SELECT id FROM probe_types WHERE id NOT IN ($1)	
+23,23	match	SELECT id FROM probe_types WHERE id BETWEEN $1 AND $2	
+23	match	SELECT id FROM probe_types WHERE id IS DISTINCT FROM $1	
+23	match	SELECT CASE WHEN flag THEN id ELSE $1 END FROM probe_types	
+23	match	SELECT COALESCE(id, $1) FROM probe_types	
+23	match	SELECT NULLIF(id, $1) FROM probe_types	
+23	match	SELECT GREATEST(id, $1) FROM probe_types	
+23,23	match	UPDATE probe_types SET id = $1 WHERE id = $2	
+23,23	match	UPDATE probe_types SET id = $1 WHERE id = $2 RETURNING id	
+23	match	INSERT INTO probe_types (id) VALUES ($1)	
+23	match	INSERT INTO probe_types (id) SELECT $1	
+23	match	INSERT INTO probe_types (id) VALUES ($1) RETURNING id	
+23	match	DELETE FROM probe_types WHERE id = $1 RETURNING id	
+23	match	SELECT id FROM probe_types ORDER BY id = $1	
+25	match	SELECT row_number() OVER (PARTITION BY id ORDER BY $1) FROM probe_types	
+23	match	SELECT id FROM probe_types GROUP BY id HAVING id = $1	
+23,23	match	SELECT (id, id) = ($1, $2) FROM probe_types	
+23,23	match	SELECT id FROM probe_types WHERE (id, id) IN (($1, $2))	
+23	match	SELECT ARRAY[id, $1] FROM probe_types	
+1007	limit	SELECT ARRAY[id] || $1 FROM probe_types	the server refuses (42P18) what PostgreSQL types: array concatenation is not modeled
+25	match	SELECT id || $1 FROM probe_types	
+25	match	SELECT $1 || id FROM probe_types	
+23	match	SELECT id + $1 FROM probe_types	
+23	match	SELECT id - $1 FROM probe_types	
+23	match	SELECT $1 * id FROM probe_types	
+E:42883	limit	SELECT id LIKE $1 FROM probe_types	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+23	match	SELECT 1 FROM probe_types WHERE id = $1 AND $1 IS NOT NULL	
+20	match	SELECT big FROM probe_types UNION SELECT $1	
+20	match	SELECT $1 UNION SELECT big FROM probe_types	
+E:42804	limit	SELECT $1 UNION ALL SELECT $2 UNION ALL SELECT big FROM probe_types	PostgreSQL refuses the deduced type in that context (datatype mismatch); the server does not check it at Parse
+20,20	match	SELECT big FROM probe_types INTERSECT SELECT $1 EXCEPT SELECT $2	
+20	match	SELECT 1 FROM probe_types WHERE $1 IN (SELECT big FROM probe_types)	
+20	match	SELECT 1 FROM probe_types WHERE big = (SELECT big FROM probe_types LIMIT 1) AND $1 = (SELECT big FROM probe_types LIMIT 1)	
+20	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.big = a.big AND a.big = $1)	
+23,20	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.id = $1 AND big = $2)	
+20	match	WITH x AS (SELECT big FROM probe_types) SELECT 1 FROM x WHERE big = $1	
+20	match	WITH x (v) AS (SELECT big FROM probe_types) SELECT 1 FROM x WHERE v = $1	
+20	match	SELECT 1 FROM (SELECT big FROM probe_types) d WHERE d.big = $1	
+20	match	SELECT 1 FROM (SELECT big AS v FROM probe_types) d WHERE v = $1	
+20	match	SELECT 1 FROM (SELECT big FROM probe_types) d (v) WHERE v = $1	
+20	match	SELECT 1 FROM (SELECT * FROM probe_types) d WHERE big = $1	
+20	match	SELECT 1 FROM probe_types a JOIN probe_types b ON a.big = $1	
+20	match	SELECT 1 FROM probe_types a LEFT JOIN probe_types b ON a.id = b.id AND b.big = $1	
+20	match	SELECT 1 FROM probe_types a, probe_types b WHERE b.big = $1	
+1016	match	SELECT big FROM probe_types WHERE big = ANY($1)	
+1016	match	SELECT big FROM probe_types WHERE big <> ALL($1)	
+20,20	match	SELECT big FROM probe_types WHERE big IN ($1, $2)	
+20	match	SELECT big FROM probe_types WHERE big NOT IN ($1)	
+20,20	match	SELECT big FROM probe_types WHERE big BETWEEN $1 AND $2	
+20	match	SELECT big FROM probe_types WHERE big IS DISTINCT FROM $1	
+20	match	SELECT CASE WHEN flag THEN big ELSE $1 END FROM probe_types	
+20	match	SELECT COALESCE(big, $1) FROM probe_types	
+20	match	SELECT NULLIF(big, $1) FROM probe_types	
+20	match	SELECT GREATEST(big, $1) FROM probe_types	
+20,23	match	UPDATE probe_types SET big = $1 WHERE id = $2	
+20,20	match	UPDATE probe_types SET big = $1 WHERE big = $2 RETURNING big	
+20	match	INSERT INTO probe_types (big) VALUES ($1)	
+20	match	INSERT INTO probe_types (big) SELECT $1	
+20	match	INSERT INTO probe_types (big) VALUES ($1) RETURNING big	
+20	match	DELETE FROM probe_types WHERE big = $1 RETURNING big	
+20	match	SELECT big FROM probe_types ORDER BY big = $1	
+25	match	SELECT row_number() OVER (PARTITION BY big ORDER BY $1) FROM probe_types	
+20	match	SELECT big FROM probe_types GROUP BY big HAVING big = $1	
+20,23	match	SELECT (big, id) = ($1, $2) FROM probe_types	
+20,23	match	SELECT big FROM probe_types WHERE (big, id) IN (($1, $2))	
+20	match	SELECT ARRAY[big, $1] FROM probe_types	
+1016	limit	SELECT ARRAY[big] || $1 FROM probe_types	the server refuses (42P18) what PostgreSQL types: array concatenation is not modeled
+25	match	SELECT big || $1 FROM probe_types	
+25	match	SELECT $1 || big FROM probe_types	
+20	match	SELECT big + $1 FROM probe_types	
+20	match	SELECT big - $1 FROM probe_types	
+20	match	SELECT $1 * big FROM probe_types	
+E:42883	limit	SELECT big LIKE $1 FROM probe_types	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+20	match	SELECT 1 FROM probe_types WHERE big = $1 AND $1 IS NOT NULL	
+701	match	SELECT fl FROM probe_types UNION SELECT $1	
+701	match	SELECT $1 UNION SELECT fl FROM probe_types	
+E:42804	limit	SELECT $1 UNION ALL SELECT $2 UNION ALL SELECT fl FROM probe_types	PostgreSQL refuses the deduced type in that context (datatype mismatch); the server does not check it at Parse
+701,701	match	SELECT fl FROM probe_types INTERSECT SELECT $1 EXCEPT SELECT $2	
+701	match	SELECT 1 FROM probe_types WHERE $1 IN (SELECT fl FROM probe_types)	
+701	match	SELECT 1 FROM probe_types WHERE fl = (SELECT fl FROM probe_types LIMIT 1) AND $1 = (SELECT fl FROM probe_types LIMIT 1)	
+701	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.fl = a.fl AND a.fl = $1)	
+23,701	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.id = $1 AND fl = $2)	
+701	match	WITH x AS (SELECT fl FROM probe_types) SELECT 1 FROM x WHERE fl = $1	
+701	match	WITH x (v) AS (SELECT fl FROM probe_types) SELECT 1 FROM x WHERE v = $1	
+701	match	SELECT 1 FROM (SELECT fl FROM probe_types) d WHERE d.fl = $1	
+701	match	SELECT 1 FROM (SELECT fl AS v FROM probe_types) d WHERE v = $1	
+701	match	SELECT 1 FROM (SELECT fl FROM probe_types) d (v) WHERE v = $1	
+701	match	SELECT 1 FROM (SELECT * FROM probe_types) d WHERE fl = $1	
+701	match	SELECT 1 FROM probe_types a JOIN probe_types b ON a.fl = $1	
+701	match	SELECT 1 FROM probe_types a LEFT JOIN probe_types b ON a.id = b.id AND b.fl = $1	
+701	match	SELECT 1 FROM probe_types a, probe_types b WHERE b.fl = $1	
+1022	match	SELECT fl FROM probe_types WHERE fl = ANY($1)	
+1022	match	SELECT fl FROM probe_types WHERE fl <> ALL($1)	
+701,701	match	SELECT fl FROM probe_types WHERE fl IN ($1, $2)	
+701	match	SELECT fl FROM probe_types WHERE fl NOT IN ($1)	
+701,701	match	SELECT fl FROM probe_types WHERE fl BETWEEN $1 AND $2	
+701	match	SELECT fl FROM probe_types WHERE fl IS DISTINCT FROM $1	
+701	match	SELECT CASE WHEN flag THEN fl ELSE $1 END FROM probe_types	
+701	match	SELECT COALESCE(fl, $1) FROM probe_types	
+701	match	SELECT NULLIF(fl, $1) FROM probe_types	
+701	match	SELECT GREATEST(fl, $1) FROM probe_types	
+701,23	match	UPDATE probe_types SET fl = $1 WHERE id = $2	
+701,701	match	UPDATE probe_types SET fl = $1 WHERE fl = $2 RETURNING fl	
+701	match	INSERT INTO probe_types (fl) VALUES ($1)	
+701	match	INSERT INTO probe_types (fl) SELECT $1	
+701	match	INSERT INTO probe_types (fl) VALUES ($1) RETURNING fl	
+701	match	DELETE FROM probe_types WHERE fl = $1 RETURNING fl	
+701	match	SELECT fl FROM probe_types ORDER BY fl = $1	
+25	match	SELECT row_number() OVER (PARTITION BY fl ORDER BY $1) FROM probe_types	
+701	match	SELECT fl FROM probe_types GROUP BY fl HAVING fl = $1	
+701,23	match	SELECT (fl, id) = ($1, $2) FROM probe_types	
+701,23	match	SELECT fl FROM probe_types WHERE (fl, id) IN (($1, $2))	
+701	match	SELECT ARRAY[fl, $1] FROM probe_types	
+1022	limit	SELECT ARRAY[fl] || $1 FROM probe_types	the server refuses (42P18) what PostgreSQL types: array concatenation is not modeled
+25	match	SELECT fl || $1 FROM probe_types	
+25	match	SELECT $1 || fl FROM probe_types	
+701	match	SELECT fl + $1 FROM probe_types	
+701	match	SELECT fl - $1 FROM probe_types	
+701	match	SELECT $1 * fl FROM probe_types	
+E:42883	limit	SELECT fl LIKE $1 FROM probe_types	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+701	match	SELECT 1 FROM probe_types WHERE fl = $1 AND $1 IS NOT NULL	
+16	match	SELECT flag FROM probe_types UNION SELECT $1	
+16	match	SELECT $1 UNION SELECT flag FROM probe_types	
+E:42804	limit	SELECT $1 UNION ALL SELECT $2 UNION ALL SELECT flag FROM probe_types	PostgreSQL refuses the deduced type in that context (datatype mismatch); the server does not check it at Parse
+16,16	match	SELECT flag FROM probe_types INTERSECT SELECT $1 EXCEPT SELECT $2	
+16	match	SELECT 1 FROM probe_types WHERE $1 IN (SELECT flag FROM probe_types)	
+16	match	SELECT 1 FROM probe_types WHERE flag = (SELECT flag FROM probe_types LIMIT 1) AND $1 = (SELECT flag FROM probe_types LIMIT 1)	
+16	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.flag = a.flag AND a.flag = $1)	
+23,16	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.id = $1 AND flag = $2)	
+16	match	WITH x AS (SELECT flag FROM probe_types) SELECT 1 FROM x WHERE flag = $1	
+16	match	WITH x (v) AS (SELECT flag FROM probe_types) SELECT 1 FROM x WHERE v = $1	
+16	match	SELECT 1 FROM (SELECT flag FROM probe_types) d WHERE d.flag = $1	
+16	match	SELECT 1 FROM (SELECT flag AS v FROM probe_types) d WHERE v = $1	
+16	match	SELECT 1 FROM (SELECT flag FROM probe_types) d (v) WHERE v = $1	
+16	match	SELECT 1 FROM (SELECT * FROM probe_types) d WHERE flag = $1	
+16	match	SELECT 1 FROM probe_types a JOIN probe_types b ON a.flag = $1	
+16	match	SELECT 1 FROM probe_types a LEFT JOIN probe_types b ON a.id = b.id AND b.flag = $1	
+16	match	SELECT 1 FROM probe_types a, probe_types b WHERE b.flag = $1	
+1000	match	SELECT flag FROM probe_types WHERE flag = ANY($1)	
+1000	match	SELECT flag FROM probe_types WHERE flag <> ALL($1)	
+16,16	match	SELECT flag FROM probe_types WHERE flag IN ($1, $2)	
+16	match	SELECT flag FROM probe_types WHERE flag NOT IN ($1)	
+16,16	match	SELECT flag FROM probe_types WHERE flag BETWEEN $1 AND $2	
+16	match	SELECT flag FROM probe_types WHERE flag IS DISTINCT FROM $1	
+16	match	SELECT CASE WHEN flag THEN flag ELSE $1 END FROM probe_types	
+16	match	SELECT COALESCE(flag, $1) FROM probe_types	
+16	match	SELECT NULLIF(flag, $1) FROM probe_types	
+16	match	SELECT GREATEST(flag, $1) FROM probe_types	
+16,23	match	UPDATE probe_types SET flag = $1 WHERE id = $2	
+16,16	match	UPDATE probe_types SET flag = $1 WHERE flag = $2 RETURNING flag	
+16	match	INSERT INTO probe_types (flag) VALUES ($1)	
+16	match	INSERT INTO probe_types (flag) SELECT $1	
+16	match	INSERT INTO probe_types (flag) VALUES ($1) RETURNING flag	
+16	match	DELETE FROM probe_types WHERE flag = $1 RETURNING flag	
+16	match	SELECT flag FROM probe_types ORDER BY flag = $1	
+25	match	SELECT row_number() OVER (PARTITION BY flag ORDER BY $1) FROM probe_types	
+16	match	SELECT flag FROM probe_types GROUP BY flag HAVING flag = $1	
+16,23	match	SELECT (flag, id) = ($1, $2) FROM probe_types	
+16,23	match	SELECT flag FROM probe_types WHERE (flag, id) IN (($1, $2))	
+16	match	SELECT ARRAY[flag, $1] FROM probe_types	
+1000	limit	SELECT ARRAY[flag] || $1 FROM probe_types	the server refuses (42P18) what PostgreSQL types: array concatenation is not modeled
+25	match	SELECT flag || $1 FROM probe_types	
+25	match	SELECT $1 || flag FROM probe_types	
+E:42883	limit	SELECT flag LIKE $1 FROM probe_types	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+16	match	SELECT 1 FROM probe_types WHERE flag = $1 AND $1 IS NOT NULL	
+25	match	SELECT name FROM probe_types UNION SELECT $1	
+25	match	SELECT $1 UNION SELECT name FROM probe_types	
+25,25	match	SELECT $1 UNION ALL SELECT $2 UNION ALL SELECT name FROM probe_types	
+25,25	match	SELECT name FROM probe_types INTERSECT SELECT $1 EXCEPT SELECT $2	
+25	match	SELECT 1 FROM probe_types WHERE $1 IN (SELECT name FROM probe_types)	
+25	match	SELECT 1 FROM probe_types WHERE name = (SELECT name FROM probe_types LIMIT 1) AND $1 = (SELECT name FROM probe_types LIMIT 1)	
+25	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.name = a.name AND a.name = $1)	
+23,25	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.id = $1 AND name = $2)	
+25	match	WITH x AS (SELECT name FROM probe_types) SELECT 1 FROM x WHERE name = $1	
+25	match	WITH x (v) AS (SELECT name FROM probe_types) SELECT 1 FROM x WHERE v = $1	
+25	match	SELECT 1 FROM (SELECT name FROM probe_types) d WHERE d.name = $1	
+25	match	SELECT 1 FROM (SELECT name AS v FROM probe_types) d WHERE v = $1	
+25	match	SELECT 1 FROM (SELECT name FROM probe_types) d (v) WHERE v = $1	
+25	match	SELECT 1 FROM (SELECT * FROM probe_types) d WHERE name = $1	
+25	match	SELECT 1 FROM probe_types a JOIN probe_types b ON a.name = $1	
+25	match	SELECT 1 FROM probe_types a LEFT JOIN probe_types b ON a.id = b.id AND b.name = $1	
+25	match	SELECT 1 FROM probe_types a, probe_types b WHERE b.name = $1	
+1009	match	SELECT name FROM probe_types WHERE name = ANY($1)	
+1009	match	SELECT name FROM probe_types WHERE name <> ALL($1)	
+25,25	match	SELECT name FROM probe_types WHERE name IN ($1, $2)	
+25	match	SELECT name FROM probe_types WHERE name NOT IN ($1)	
+25,25	match	SELECT name FROM probe_types WHERE name BETWEEN $1 AND $2	
+25	match	SELECT name FROM probe_types WHERE name IS DISTINCT FROM $1	
+25	match	SELECT CASE WHEN flag THEN name ELSE $1 END FROM probe_types	
+25	match	SELECT COALESCE(name, $1) FROM probe_types	
+25	match	SELECT NULLIF(name, $1) FROM probe_types	
+25	match	SELECT GREATEST(name, $1) FROM probe_types	
+25,23	match	UPDATE probe_types SET name = $1 WHERE id = $2	
+25,25	match	UPDATE probe_types SET name = $1 WHERE name = $2 RETURNING name	
+25	match	INSERT INTO probe_types (name) VALUES ($1)	
+25	match	INSERT INTO probe_types (name) SELECT $1	
+25	match	INSERT INTO probe_types (name) VALUES ($1) RETURNING name	
+25	match	DELETE FROM probe_types WHERE name = $1 RETURNING name	
+25	match	SELECT name FROM probe_types ORDER BY name = $1	
+25	match	SELECT row_number() OVER (PARTITION BY name ORDER BY $1) FROM probe_types	
+25	match	SELECT name FROM probe_types GROUP BY name HAVING name = $1	
+25,23	match	SELECT (name, id) = ($1, $2) FROM probe_types	
+25,23	match	SELECT name FROM probe_types WHERE (name, id) IN (($1, $2))	
+25	match	SELECT ARRAY[name, $1] FROM probe_types	
+1009	limit	SELECT ARRAY[name] || $1 FROM probe_types	the server refuses (42P18) what PostgreSQL types: array concatenation is not modeled
+25	match	SELECT name || $1 FROM probe_types	
+25	match	SELECT $1 || name FROM probe_types	
+25	match	SELECT name LIKE $1 FROM probe_types	
+25	match	SELECT 1 FROM probe_types WHERE name = $1 AND $1 IS NOT NULL	
+1114	match	SELECT ts FROM probe_types UNION SELECT $1	
+1114	match	SELECT $1 UNION SELECT ts FROM probe_types	
+E:42804	limit	SELECT $1 UNION ALL SELECT $2 UNION ALL SELECT ts FROM probe_types	PostgreSQL refuses the deduced type in that context (datatype mismatch); the server does not check it at Parse
+1114,1114	match	SELECT ts FROM probe_types INTERSECT SELECT $1 EXCEPT SELECT $2	
+1114	match	SELECT 1 FROM probe_types WHERE $1 IN (SELECT ts FROM probe_types)	
+1114	match	SELECT 1 FROM probe_types WHERE ts = (SELECT ts FROM probe_types LIMIT 1) AND $1 = (SELECT ts FROM probe_types LIMIT 1)	
+1114	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.ts = a.ts AND a.ts = $1)	
+23,1114	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.id = $1 AND ts = $2)	
+1114	match	WITH x AS (SELECT ts FROM probe_types) SELECT 1 FROM x WHERE ts = $1	
+1114	match	WITH x (v) AS (SELECT ts FROM probe_types) SELECT 1 FROM x WHERE v = $1	
+1114	match	SELECT 1 FROM (SELECT ts FROM probe_types) d WHERE d.ts = $1	
+1114	match	SELECT 1 FROM (SELECT ts AS v FROM probe_types) d WHERE v = $1	
+1114	match	SELECT 1 FROM (SELECT ts FROM probe_types) d (v) WHERE v = $1	
+1114	match	SELECT 1 FROM (SELECT * FROM probe_types) d WHERE ts = $1	
+1114	match	SELECT 1 FROM probe_types a JOIN probe_types b ON a.ts = $1	
+1114	match	SELECT 1 FROM probe_types a LEFT JOIN probe_types b ON a.id = b.id AND b.ts = $1	
+1114	match	SELECT 1 FROM probe_types a, probe_types b WHERE b.ts = $1	
+1115	match	SELECT ts FROM probe_types WHERE ts = ANY($1)	
+1115	match	SELECT ts FROM probe_types WHERE ts <> ALL($1)	
+1114,1114	match	SELECT ts FROM probe_types WHERE ts IN ($1, $2)	
+1114	match	SELECT ts FROM probe_types WHERE ts NOT IN ($1)	
+1114,1114	match	SELECT ts FROM probe_types WHERE ts BETWEEN $1 AND $2	
+1114	match	SELECT ts FROM probe_types WHERE ts IS DISTINCT FROM $1	
+1114	match	SELECT CASE WHEN flag THEN ts ELSE $1 END FROM probe_types	
+1114	match	SELECT COALESCE(ts, $1) FROM probe_types	
+1114	match	SELECT NULLIF(ts, $1) FROM probe_types	
+1114	match	SELECT GREATEST(ts, $1) FROM probe_types	
+1114,23	match	UPDATE probe_types SET ts = $1 WHERE id = $2	
+1114,1114	match	UPDATE probe_types SET ts = $1 WHERE ts = $2 RETURNING ts	
+1114	match	INSERT INTO probe_types (ts) VALUES ($1)	
+1114	match	INSERT INTO probe_types (ts) SELECT $1	
+1114	match	INSERT INTO probe_types (ts) VALUES ($1) RETURNING ts	
+1114	match	DELETE FROM probe_types WHERE ts = $1 RETURNING ts	
+1114	match	SELECT ts FROM probe_types ORDER BY ts = $1	
+25	match	SELECT row_number() OVER (PARTITION BY ts ORDER BY $1) FROM probe_types	
+1114	match	SELECT ts FROM probe_types GROUP BY ts HAVING ts = $1	
+1114,23	match	SELECT (ts, id) = ($1, $2) FROM probe_types	
+1114,23	match	SELECT ts FROM probe_types WHERE (ts, id) IN (($1, $2))	
+1114	match	SELECT ARRAY[ts, $1] FROM probe_types	
+1115	limit	SELECT ARRAY[ts] || $1 FROM probe_types	the server refuses (42P18) what PostgreSQL types: array concatenation is not modeled
+25	match	SELECT ts || $1 FROM probe_types	
+25	match	SELECT $1 || ts FROM probe_types	
+1186	match	SELECT ts + $1 FROM probe_types	
+1114	match	SELECT ts - $1 FROM probe_types	
+E:42883	limit	SELECT ts LIKE $1 FROM probe_types	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+1114	match	SELECT 1 FROM probe_types WHERE ts = $1 AND $1 IS NOT NULL	
+2950	match	SELECT u FROM probe_types UNION SELECT $1	
+2950	match	SELECT $1 UNION SELECT u FROM probe_types	
+E:42804	limit	SELECT $1 UNION ALL SELECT $2 UNION ALL SELECT u FROM probe_types	PostgreSQL refuses the deduced type in that context (datatype mismatch); the server does not check it at Parse
+2950,2950	match	SELECT u FROM probe_types INTERSECT SELECT $1 EXCEPT SELECT $2	
+2950	match	SELECT 1 FROM probe_types WHERE $1 IN (SELECT u FROM probe_types)	
+2950	match	SELECT 1 FROM probe_types WHERE u = (SELECT u FROM probe_types LIMIT 1) AND $1 = (SELECT u FROM probe_types LIMIT 1)	
+2950	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.u = a.u AND a.u = $1)	
+23,2950	match	SELECT 1 FROM probe_types a WHERE EXISTS (SELECT 1 FROM probe_types b WHERE b.id = $1 AND u = $2)	
+2950	match	WITH x AS (SELECT u FROM probe_types) SELECT 1 FROM x WHERE u = $1	
+2950	match	WITH x (v) AS (SELECT u FROM probe_types) SELECT 1 FROM x WHERE v = $1	
+2950	match	SELECT 1 FROM (SELECT u FROM probe_types) d WHERE d.u = $1	
+2950	match	SELECT 1 FROM (SELECT u AS v FROM probe_types) d WHERE v = $1	
+2950	match	SELECT 1 FROM (SELECT u FROM probe_types) d (v) WHERE v = $1	
+2950	match	SELECT 1 FROM (SELECT * FROM probe_types) d WHERE u = $1	
+2950	match	SELECT 1 FROM probe_types a JOIN probe_types b ON a.u = $1	
+2950	match	SELECT 1 FROM probe_types a LEFT JOIN probe_types b ON a.id = b.id AND b.u = $1	
+2950	match	SELECT 1 FROM probe_types a, probe_types b WHERE b.u = $1	
+2951	match	SELECT u FROM probe_types WHERE u = ANY($1)	
+2951	match	SELECT u FROM probe_types WHERE u <> ALL($1)	
+2950,2950	match	SELECT u FROM probe_types WHERE u IN ($1, $2)	
+2950	match	SELECT u FROM probe_types WHERE u NOT IN ($1)	
+2950,2950	match	SELECT u FROM probe_types WHERE u BETWEEN $1 AND $2	
+2950	match	SELECT u FROM probe_types WHERE u IS DISTINCT FROM $1	
+2950	match	SELECT CASE WHEN flag THEN u ELSE $1 END FROM probe_types	
+2950	match	SELECT COALESCE(u, $1) FROM probe_types	
+2950	match	SELECT NULLIF(u, $1) FROM probe_types	
+2950	match	SELECT GREATEST(u, $1) FROM probe_types	
+2950,23	match	UPDATE probe_types SET u = $1 WHERE id = $2	
+2950,2950	match	UPDATE probe_types SET u = $1 WHERE u = $2 RETURNING u	
+2950	match	INSERT INTO probe_types (u) VALUES ($1)	
+2950	match	INSERT INTO probe_types (u) SELECT $1	
+2950	match	INSERT INTO probe_types (u) VALUES ($1) RETURNING u	
+2950	match	DELETE FROM probe_types WHERE u = $1 RETURNING u	
+2950	match	SELECT u FROM probe_types ORDER BY u = $1	
+25	match	SELECT row_number() OVER (PARTITION BY u ORDER BY $1) FROM probe_types	
+2950	match	SELECT u FROM probe_types GROUP BY u HAVING u = $1	
+2950,23	match	SELECT (u, id) = ($1, $2) FROM probe_types	
+2950,23	match	SELECT u FROM probe_types WHERE (u, id) IN (($1, $2))	
+2950	match	SELECT ARRAY[u, $1] FROM probe_types	
+2951	limit	SELECT ARRAY[u] || $1 FROM probe_types	the server refuses (42P18) what PostgreSQL types: array concatenation is not modeled
+25	match	SELECT u || $1 FROM probe_types	
+25	match	SELECT $1 || u FROM probe_types	
+E:42883	limit	SELECT u LIKE $1 FROM probe_types	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+2950	match	SELECT 1 FROM probe_types WHERE u = $1 AND $1 IS NOT NULL	
+25,20,20	match	SELECT $1 FROM probe_types LIMIT $2 OFFSET $3	
+20	match	SELECT 1 FETCH FIRST $1 ROWS ONLY	
+23	match	SELECT sum(id) OVER (ORDER BY id RANGE BETWEEN $1 PRECEDING AND CURRENT ROW) FROM probe_types	
+1186	match	SELECT sum(id) OVER (ORDER BY ts RANGE BETWEEN $1 PRECEDING AND CURRENT ROW) FROM probe_types	
+20	match	SELECT sum(id) OVER (ORDER BY id GROUPS BETWEEN $1 PRECEDING AND CURRENT ROW) FROM probe_types	
+25	match	SELECT sum(id) OVER w FROM probe_types WINDOW w AS (PARTITION BY $1)	
+23	match	SELECT count(*) FILTER (WHERE id = $1) FROM probe_types	
+701	limit	SELECT percentile_cont($1) WITHIN GROUP (ORDER BY fl) FROM probe_types	the server refuses (42P18) what PostgreSQL types: ordered-set aggregates are not modeled
+23	limit	SELECT generate_series(1, $1)	the server refuses (42P18) what PostgreSQL types: a set-returning function's signature is not modeled
+23	limit	SELECT * FROM generate_series(1, $1)	the server refuses (42P18) what PostgreSQL types: a set-returning function's signature is not modeled
+23	limit	SELECT x FROM generate_series(1, 3) g(x) WHERE x = $1	the server refuses (42P18) what PostgreSQL types: a set-returning function's signature is not modeled
+2206	limit	SELECT $1::regtype	the server refuses (42P18) what PostgreSQL types: the cast names a type the server cannot report (regtype)
+19	match	SELECT 'a'::name = $1	
+19	match	SELECT $1::name	
+1007	match	SELECT $1::int4[]	
+1009	match	SELECT $1::text[]	
+700	match	SELECT $1::float(24)	
+701	match	SELECT $1::float(25)	
+3802,3802	match	SELECT $1::jsonb -> 'a' = $2	
+114,25	match	SELECT $1::json ->> $2	
+3802,1009	match	SELECT $1::jsonb #> $2	
+3802,1009	match	SELECT $1::jsonb #>> $2	
+3802,3802	match	SELECT $1::jsonb @> $2	
+3802,25	match	SELECT $1::jsonb ? $2	
+25	match	SELECT pg_catalog.lower($1)	
+1184	match	SELECT ts AT TIME ZONE 'UTC' = $1 FROM probe_types	
+1184	match	SELECT $1 AT TIME ZONE 'UTC'	
+25	match	SELECT now() AT TIME ZONE $1	
+23	match	SELECT ~1 = $1	
+23	match	SELECT -$1::int4	
+701	match	SELECT +$1	
+701	match	SELECT @ $1	
+701	match	SELECT |/ $1	
+16	match	SELECT 1 WHERE NOT $1	
+25	match	SELECT CASE $1 WHEN 'a' THEN 1 END	
+23,25	match	SELECT CASE id WHEN $1 THEN $2 ELSE 'x' END FROM probe_types	
+23,23	match	VALUES ($1, 1), (2, $2)	
+23	match	SELECT * FROM (VALUES ($1), (1)) v(x)	
+23,23	match	SELECT x FROM (VALUES (1), ($1)) v(x) WHERE x = $2	
+20	match	SELECT id FROM probe_types WHERE id = (SELECT max(id) FROM probe_types WHERE big = $1)	
+25	match	SELECT id FROM probe_types WHERE id > ALL (SELECT id FROM probe_types WHERE name = $1)	
+23	match	EXPLAIN SELECT id FROM probe_types WHERE id = $1	
+23,25	match	SELECT id FROM probe_types WHERE ROW(id, name) = ROW($1, $2)	
+23,25	match	SELECT id FROM probe_types WHERE (id, name) < ($1, $2)	
+E:42804	limit	UPDATE probe_types SET (id, name) = (SELECT $1, $2)	PostgreSQL refuses the deduced type in that context (datatype mismatch); the server does not check it at Parse
+23,23	match	UPDATE probe_types SET (id, big) = ($1, $2 + 1)	
+20,25	match	UPDATE probe_types p SET big = q.big + $1 FROM probe_types q WHERE p.id = q.id AND q.name = $2	
+20	match	DELETE FROM probe_types p USING probe_types q WHERE p.id = q.id AND q.big = $1	
+23,25,25	match	INSERT INTO probe_types (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name || $3	
+23,20,20	match	INSERT INTO probe_types (id, big) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET big = EXCLUDED.big + $3	
+23,20,701,16,25,1114,2950	match	INSERT INTO probe_types VALUES ($1, $2, $3, $4, $5, $6, $7)	
+23,25	match	INSERT INTO probe_types (id) SELECT id + $1 FROM probe_types WHERE name = $2	
+23	match	WITH n AS (SELECT $1::int4 AS v) INSERT INTO probe_types (id) SELECT v FROM n	
+23,23	limit	WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + $1 FROM r WHERE n < $2) SELECT n FROM r	the server refuses (42P18) what PostgreSQL types: a recursive CTE's columns are not modeled
+23	limit	SELECT id FROM probe_types t1 JOIN LATERAL (SELECT big FROM probe_types t2 WHERE t2.id = t1.id + $1) s ON true	the server refuses (42P18) what PostgreSQL types: a LATERAL subquery's outer references are not modeled
+25	match	SELECT 1 FROM probe_types WHERE name SIMILAR TO $1	
+25	match	SELECT 1 FROM probe_types WHERE name ~ $1	
+25,25	match	SELECT 1 FROM probe_types WHERE name ILIKE $1 ESCAPE $2	
+25	match	SELECT substring(name, $1) FROM probe_types	
+25	match	SELECT substring(name FROM $1) FROM probe_types	
+25,25	match	SELECT substring(name FROM $1 FOR $2) FROM probe_types	
+23	limit	SELECT substring(name FOR $1) FROM probe_types	the server refuses (42P18) what PostgreSQL types: substring(x FOR n) without FROM is not modeled
+25	match	SELECT trim(both $1 from name) FROM probe_types	
+25	match	SELECT position($1 in name) FROM probe_types	
+25,23,23	match	SELECT overlay(name placing $1 from $2 for $3) FROM probe_types	
+701	match	SELECT ceil(fl) = $1 FROM probe_types	
+701	match	SELECT floor(id) = $1 FROM probe_types	
+1700	match	SELECT extract(year from ts) = $1 FROM probe_types	
+701	match	SELECT date_part('year', ts) = $1 FROM probe_types	
+790	match	SELECT $1::money	
+869	match	SELECT $1::inet	
+650	match	SELECT $1::cidr	
+829	match	SELECT $1::macaddr	
+774	match	SELECT $1::macaddr8	
+790,790	match	SELECT $1::money + $2	
+790,790	match	SELECT $1::money = $2	
+790,790	match	SELECT COALESCE($1::money, $2)	
+E:42846	limit	SELECT CASE WHEN true THEN $1::money ELSE 1 END	PostgreSQL refuses (42846); the server does not check this at Parse
+790,790	match	SELECT CASE WHEN true THEN $1::money ELSE $2 END	
+790,701	match	SELECT $1::money * $2	
+E:42883	limit	SELECT $1::money + 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+869,869	match	SELECT $1::inet = $2	
+869,869	limit	SELECT $1::inet << $2	the server refuses (42P18) what PostgreSQL types: the cast names a type the server cannot report (inet)
+650,869	match	SELECT $1::cidr = $2::inet	
+650,869	match	SELECT COALESCE($1::cidr, $2::inet)	
+869,650	match	SELECT COALESCE($1::inet, $2::cidr)	
+650,650	match	SELECT COALESCE($1::cidr, $2)	
+829,829	match	SELECT $1::macaddr = $2	
+869,869	limit	SELECT $1::inet - $2	the server refuses (42P18) what PostgreSQL types: the cast names a type the server cannot report (inet)
+869,20	limit	SELECT $1::inet + $2	the server refuses (42P18) what PostgreSQL types: the cast names a type the server cannot report (inet)
+E:42883	limit	SELECT abs($1::money)	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+E:42883	limit	SELECT $1::money > 1	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+869,869	limit	SELECT $1 = ANY(ARRAY[$2::inet])	the server refuses (42P18) what PostgreSQL types: the cast names a type the server cannot report (inet)
+869,650,869	limit	SELECT $1 IN ($2::cidr, $3::inet)	the server refuses (42P18) what PostgreSQL types: the cast names a type the server cannot report (inet)
+869	limit	SELECT host($1)	the server refuses (42P18) what PostgreSQL types: this shape is not modeled
+650,869,869	limit	SELECT $1::cidr IN ($2, $3::inet)	the server refuses (42P18) what PostgreSQL types: the cast names a type the server cannot report (inet)
+790,790	match	SELECT $1::money / $2	
+790,790	match	SELECT ARRAY[$1::money, $2]	
+791	limit	SELECT $1::money[]	the server refuses (42P18) what PostgreSQL types: the cast names a type the server cannot report (money)
+1041	limit	SELECT $1::inet[]	the server refuses (42P18) what PostgreSQL types: the cast names a type the server cannot report (inet)
+790,701	match	SELECT $2 * $1::money	
+790,790	match	SELECT $2 / $1::money	
+790,790	match	SELECT $2 - $1::money	
+790	match	SELECT $1::money * 2	
+790,790	match	SELECT $1::money - $2	
+E:42883	limit	SELECT 1 + $1::money	PostgreSQL finds no operator or function for the deduced types; the server does not check operator or function existence at Parse
+790,790	limit	SELECT $1::money * 2.5 + $2	the server refuses (42P18) what PostgreSQL types: the cast names a type the server cannot report (money)
+790,790	limit	SELECT sum($1::money) = $2	the server refuses (42P18) what PostgreSQL types: the cast names a type the server cannot report (money)
+790,790	limit	SELECT max($1::money) = $2	the server refuses (42P18) what PostgreSQL types: the cast names a type the server cannot report (money)
+790,790	match	SELECT greatest($1::money, $2)	
+790,790,790	match	SELECT $1::money BETWEEN $2 AND $3	
+23	limit	SELECT generate_series(1, $1), $1 = 1.5	the server refuses (42P18) what PostgreSQL types: the parameter is first seen in a context the server does not model (which decides its type in PostgreSQL); a later context must not type it
+23	limit	SELECT x FROM generate_series(1, $1) g(x) WHERE $1 = 2.5	the server refuses (42P18) what PostgreSQL types: the parameter is first seen in a context the server does not model (which decides its type in PostgreSQL); a later context must not type it
+23	limit	SELECT width_bucket($1, ARRAY[1, 2]), $1 = 1.5	the server refuses (42P18) what PostgreSQL types: the parameter is first seen in a context the server does not model (which decides its type in PostgreSQL); a later context must not type it
+869,869	limit	SELECT $1::inet << $2, $2 = '10.0.0.0/8'::cidr	the server refuses (42P18) what PostgreSQL types: the parameter is first seen in a context the server does not model (which decides its type in PostgreSQL); a later context must not type it
+701	limit	SELECT percentile_cont($1) WITHIN GROUP (ORDER BY fl), $1 = 1 FROM probe_types	the server refuses (42P18) what PostgreSQL types: the parameter is first seen in a context the server does not model (which decides its type in PostgreSQL); a later context must not type it
+23	limit	SELECT substring(name FOR $1), $1 = 1.5 FROM probe_types	the server refuses (42P18) what PostgreSQL types: the parameter is first seen in a context the server does not model (which decides its type in PostgreSQL); a later context must not type it
+23	limit	SELECT generate_series(1, $1), $1	the server refuses (42P18) what PostgreSQL types: a set-returning function's signature is not modeled

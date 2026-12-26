@@ -289,17 +289,6 @@ class EngineSelector:
             "recall": 0.99,
             "best_for": ["analytics", "batch", "columnar"],
         },
-        "swift": {
-            "latency_base": 5,
-            "latency_scale": 0.01,  # scales poorly with size
-            "throughput_base": 150000,
-            "memory_base": 120,
-            "read_score": 0.95,
-            "write_score": 0.7,
-            "recall": 1.0,
-            "best_for": ["small_datasets", "exact_search", "prototyping"],
-            "max_vectors": 10000,
-        },
         "nova": {
             "latency_base": 30,
             "latency_scale": 0.003,
@@ -350,9 +339,9 @@ class EngineSelector:
 
         for engine, profile in self.ENGINE_PROFILES.items():
             # TD-SDKENG-1: never RECOMMEND an engine the server rejects or
-            # gates — VIPER was removed (ADR-093), SWIFT/RAPTOR are
-            # experimental. Profiles stay for scoring history.
-            if engine in ("viper", "swift", "raptor"):
+            # gates — VIPER (ADR-093) was removed, RAPTOR is experimental.
+            # Their profiles stay for scoring history; SWIFT (#2764) has none.
+            if engine in ("viper", "raptor"):
                 continue
 
             score = self._calculate_score(engine, profile, characteristics, goal)
@@ -495,10 +484,6 @@ class EngineSelector:
             if characteristics.query_complexity > 0.5:
                 reasons.append("Complex queries benefit from columnar storage")
 
-        elif engine == "swift":
-            reasons.append("SWIFT provides exact search for small datasets")
-            reasons.append("In-memory storage enables ultra-low latency")
-
         elif engine == "nova":
             reasons.append("NOVA balances read and write performance")
             reasons.append("Progressive search adapts to query patterns")
@@ -539,7 +524,7 @@ class EngineSelector:
 
     def _engine_selectable(self, engine: str) -> bool:
         # TD-SDKENG-1: never hand back an engine the server would reject —
-        # VIPER was removed (ADR-093), SWIFT/RAPTOR experimental, and
+        # VIPER (ADR-093) and SWIFT (#2764) were removed, RAPTOR is experimental, and
         # MMAP/HYBRID are absent from the v2 REST engine options
         # (round-3 review).
         return engine in ("sst", "nova", "helix")
@@ -554,7 +539,7 @@ class EngineSelector:
         if not profile:
             return None
         # TD-SDKENG-1: no recommendation for engines the server rejects or
-        # gates (VIPER removed, SWIFT/RAPTOR experimental).
+        # gates (VIPER and SWIFT removed, RAPTOR experimental).
         if not self._engine_selectable(engine):
             return None
 

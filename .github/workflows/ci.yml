@@ -147,7 +147,10 @@ jobs:
       #   * develop -> qa = MEDIUM: the above plus the qa-gate conformance
       #     suites (TPC-H/TPC-DS over pgwire, ANN recall ratchets incl. the
       #     SIFT PAX N=10k ratchet in this file), and the specialised suites
-      #     above run UNCONDITIONALLY (`medium_tier` bypasses their path filter).
+      #     above run UNCONDITIONALLY (`medium_tier` bypasses their path filter),
+      #     EXCEPT MLflow conformance: MLflow is a frozen surface (ADR-105 D3),
+      #     so it and the other frozen-surface tests are unconditional only at
+      #     qa -> main (`extensive`); see rust-integration-test-frozen.
       #   * qa -> main = FULL (`extensive`): MEDIUM + docker-build,
       #     python multi-version, cross integration-test, benchmarks, CodeQL.
       #     The heaviest, pre-promotion gate. (Rust coverage moved to qa-gate's
@@ -160,11 +163,13 @@ jobs:
       test_tier: ${{ github.base_ref == 'develop' || github.base_ref == 'qa' || github.base_ref == 'main' || github.ref == 'refs/heads/qa' || github.ref == 'refs/heads/main' }}
       medium_tier: ${{ github.base_ref == 'qa' || github.base_ref == 'main' || github.ref == 'refs/heads/qa' || github.ref == 'refs/heads/main' }}
       extensive: ${{ github.base_ref == 'main' || github.ref == 'refs/heads/main' }}
-      rust: ${{ steps.filter.outputs.rust }}
-      # Comprehensive code-path superset gating the always-required rust-compile
-      # hard gate (skips ONLY on docs/non-code-only diffs). See the `compile:`
-      # filter definition below and the rust-compile job comment.
-      compile: ${{ steps.filter.outputs.compile }}
+      rust: ${{ steps.filter.outputs.rust_build_changes == 'true' || steps.filter.outputs.ci_workflow == 'true' }}
+      # Keep Rust Build on every Rust input or edit to its own CI definition.
+      # Missing self-definition evidence still runs the build on workflow edits.
+      rust_build_changes: ${{ steps.filter.outputs.rust_build_changes == 'true' || steps.selfdef.outputs.rust_build_changes == 'true' || (steps.filter.outputs.ci_workflow == 'true' && steps.selfdef.outputs.rust_build_changes != 'false') }}
+      # Compile workspace changes and edits to the compile job itself.
+      # A missing paths-filter output also triggers the required compile.
+      compile: ${{ steps.filter.outputs.compile != 'false' || steps.selfdef.outputs.compile == 'true' || (steps.filter.outputs.ci_workflow == 'true' && steps.selfdef.outputs.compile != 'false') }}
       python: ${{ steps.filter.outputs.python }}
       sdk_docs: ${{ steps.filter.outputs.sdk_docs }}
       ui: ${{ steps.filter.outputs.ui }}
@@ -201,12 +206,15 @@ jobs:
       object_store_cloud_changes: ${{ steps.filter.outputs.object_store_cloud_changes }}
       object_store_restart_changes: ${{ steps.filter.outputs.object_store_restart_changes == 'true' || steps.selfdef.outputs.object_store_restart_changes == 'true' }}
       # Specialised heavy suites path-scoped on feat->develop (unconditional at
-      # develop->qa via `medium_tier`). Each is true when its path filter
+      # develop->qa via `medium_tier`; the two frozen-surface ones,
+      # `mlflow_changes` and `frozen_surface_changes`, only at qa->main via
+      # `extensive`). Each is true when its path filter
       # matches OR the PR edits that suite's own CI definition (`selfdef` step:
       # its job block, its filter, this job outside the filter bodies, the
       # workflow header) —
       # the precise form of "a gate must see a change to itself". TD-CITIER-1.
       mlflow_changes: ${{ steps.filter.outputs.mlflow_changes == 'true' || steps.selfdef.outputs.mlflow_changes == 'true' }}
+      frozen_surface_changes: ${{ steps.filter.outputs.frozen_surface_changes == 'true' || steps.selfdef.outputs.frozen_surface_changes == 'true' }}
       openapi_code_changes: ${{ steps.filter.outputs.openapi_code_changes == 'true' || steps.selfdef.outputs.openapi_code_changes == 'true' }}
       enterprise_catalogs_changes: ${{ steps.filter.outputs.enterprise_catalogs_changes == 'true' || steps.selfdef.outputs.enterprise_catalogs_changes == 'true' }}
       # SDK change detection
@@ -272,7 +280,7 @@ jobs:
         id: filter
         with:
           filters: |
-            rust:
+            rust_build_changes:
               # TD-PROTO-2 review: the v1-mirror drift guard (a #[cfg(test)]
               # in proximadb-proto) runs ONLY in the rust lane — a proto-only
               # change that forgets the hand-maintained v1 mirror must re-run
@@ -285,6 +293,9 @@ jobs:
               # etc. and was caught only by the always-required rust-compile gate.
               - 'crates/**'
               - 'apps/**'
+              # The Rust SDK is a workspace member outside crates/ and apps/.
+              - 'clients/rust/{Cargo.toml,build.rs}'
+              - 'clients/rust/{src,tests,benches,examples}/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'build.rs'
@@ -293,6 +304,10 @@ jobs:
               # TD-METERDIR-1 step 13: the server's end-to-end tests load these
               # two presets as shipped, so a change to either must reach them.
               - 'config/cloud-object-store*.toml'
+              - 'config/tier-config.json'
+              # The Rust tests embed these fixtures at compile time.
+              - 'docs/12-design/contracts/statistics-envelope.v1.example.json'
+              - 'clients/python/tests/fixtures/embedding_model_xcatalog_asset.json'
               # Toolchain pin + cargo config (rustflags) change lint/test outcomes
               # workspace-wide, so a bump must re-run the Rust suite.
               - 'rust-toolchain*'
@@ -305,13 +320,11 @@ jobs:
               # rust-cache constants every Rust job leans on — an edit to it is
               # an edit to every lane's setup.
               - '.github/actions/**'
-              # This file DEFINES the Rust jobs (clippy args, feature matrix
-              # combos, test shapes), so a change to it changes their outcome —
-              # but it was not listed, which meant **CI could not validate a
-              # change to its own Rust gating**. The PR that added `--tests` to
-              # the feature matrix skipped that very matrix and reported green:
-              # skipped is not passed. A gate that cannot see the change to
-              # itself is the same defect class it exists to catch.
+              - 'scripts/ci_job_definition_changed.py'
+              - 'tests/scripts/test_ci_job_definition_changed.py'
+            ci_workflow:
+              # Most Rust jobs still run for every edit to their shared workflow.
+              # Rust Build uses its specific definition check above.
               - '.github/workflows/ci.yml'
             # `compile` gates the rust-compile hard gate. It is a deliberate
             # SUPERSET of every path that can affect `cargo check --workspace`:
@@ -325,6 +338,9 @@ jobs:
               - 'src/**'
               - 'crates/**'
               - 'apps/**'
+              # The Rust SDK is a workspace member outside crates/ and apps/.
+              - 'clients/rust/{Cargo.toml,build.rs}'
+              - 'clients/rust/{src,tests,benches,examples}/**'
               - 'tests/**'
               - 'benches/**'
               # TD-CI-4: the line a5d4833e6 deleted lived HERE (the compile
@@ -339,6 +355,12 @@ jobs:
               - '.config/nextest.toml'
               - '.github/actions/**'
               - 'proto/**'
+              - 'scripts/ci_job_definition_changed.py'
+              - 'config/config.toml'
+              - 'config/tier-config.json'
+              # The Rust tests embed these fixtures at compile time.
+              - 'docs/12-design/contracts/statistics-envelope.v1.example.json'
+              - 'clients/python/tests/fixtures/embedding_model_xcatalog_asset.json'
             python:
               - 'clients/python/**'
               - 'clients/python-embedded/**'
@@ -423,9 +445,14 @@ jobs:
               - 'scripts/check_doc_references.py'
               - 'scripts/check_td_adr_unique.py'
               - 'scripts/check_design_status_index.py'
+              - 'scripts/check_partial_td_ceiling.py'
+              - 'scripts/check_env_gate_exit_rules.py'
               - 'scripts/__init__.py'
               - 'tests/scripts/test_check_doc_references.py'
               - 'tests/scripts/test_check_td_adr_unique.py'
+              - 'tests/scripts/test_check_partial_td_ceiling.py'
+              - 'tests/scripts/test_check_env_gate_exit_rules.py'
+              - 'docs/10-quality/PARTIAL_TD_CEILING.json'
               - 'docs/_internal/roadmap/DOC_REFERENCES_BASELINE.json'
             proto:
               - 'proto/**'
@@ -452,6 +479,7 @@ jobs:
             dup_ratchet:
               - 'scripts/dup_ratchet.py'
               - 'docs/10-quality/DUP_RATCHET_BASELINE.json'
+              - 'docs/10-quality/DUP_CLONE_BASELINE.json'
               - 'Makefile'
               - 'docs/**'
               - '*.md'
@@ -525,6 +553,11 @@ jobs:
               # TD-RECALL-2/#1406: track what can break the outcome, not who
               # owns the file.
               - 'tests/sift_pax_recall_ratchet_test.rs'
+              # TD-QTIER-1: the ANN quality eval, and the shared harness every
+              # recall measurement now runs through — a harness edit changes
+              # what the ratchets measure.
+              - 'tests/ann_quality_eval.rs'
+              - 'src/bench/io_cost.rs'
               # TD-RDSTRAT-14 / #2419 review round 23: this lane now runs
               # recall_tune_auth_e2e.rs, whose assertions are about the REST
               # v2 collections surface (create refuses unpersisted
@@ -556,6 +589,7 @@ jobs:
               - 'src/network/postgres/relational_pipeline.rs'
               - 'src/core/utils/mod.rs'
               - 'src/datafusion/logical_lowering.rs'
+              - 'src/datafusion/logical_lowering/**'
               - 'src/datafusion/engine_adapters/*iceberg*.rs'
               - 'src/datafusion/engine_adapters/pinned_*.rs'
               - 'src/datafusion/engine_adapters/confined_delta_engine.rs'
@@ -618,6 +652,8 @@ jobs:
             # same client stack), and this job re-proves restart recovery
             # UNCONDITIONALLY at develop->qa.
             object_store_restart_changes:
+              - 'tests/object_store_library_contracts.rs'
+              - 'src/graph/cold_payload_store.rs'
               - 'src/storage/persistence/**'
               # The relational spill on object storage (TD-SEAM-3).
               - 'src/services/spill_placement.rs'
@@ -637,7 +673,6 @@ jobs:
               - 'src/network/rest/**'
               - 'crates/foundation/proximadb-records/**'
               - 'crates/storage/proximadb-storage-common/**'
-              - 'crates/storage/proximadb-storage-kv/**'
               - 'crates/storage/proximadb-storage-ports/**'
               - 'crates/storage/proximadb-storage-traits/**'
               - 'crates/storage/proximadb-storage-tenant/**'
@@ -662,47 +697,35 @@ jobs:
               - 'rust-toolchain*'
               - '.cargo/**'
               - '.config/nextest.toml'
-            # MLflow real-client conformance (mlflow-conformance). Path-scoped on
-            # feat->develop, unconditional at develop->qa (TD-CITIER-1). Derived
-            # from what the job builds and drives: the MLflow REST surface + the
-            # router/middleware it is mounted behind, the run store / model
-            # registry (catalog crate, src/services/mlflow_*, document storage it
-            # persists through), the server binary + its mlflow-ui feature and
-            # vendored UI, the config the job boots, the proto types the DTOs
-            # use, and the Python harness + ratchet floors. Its own CI
-            # definition is covered by the `selfdef` step, not a ci.yml glob.
+            # MLflow real-client conformance (mlflow-conformance). The MLflow wire
+            # and UI are a frozen surface (ADR-105 D3): the job runs at qa->main,
+            # and on a pull request only when the surface's OWN paths change, so
+            # a fix to it (ruling R6) is tested where it is made. The router,
+            # middleware, catalog and storage it is mounted on are no longer
+            # listed: a change there is tested against MLflow at qa->main. Its
+            # own CI definition is covered by the `selfdef` step.
             mlflow_changes:
               - 'src/network/rest/mlflow/**'
-              - 'src/network/rest/mod.rs'
-              - 'src/network/rest/server.rs'
-              - 'src/network/middleware/**'
-              - 'src/network/multi_server.rs'
-              - 'src/network/multiplex/**'
-              - 'src/network/shared_services.rs'
               - 'src/services/mlflow_*'
-              - 'src/services/mod.rs'
-              - 'src/storage/document/**'
-              # Review of #2043: the run store persists through the WAL/
-              # filesystem layer and the records/tenant types; the DTOs use
-              # generated proto types (src/proto + build.rs + proto/**).
-              - 'src/storage/persistence/**'
-              - 'crates/foundation/proximadb-records/**'
-              - 'crates/foundation/proximadb-tenant/**'
-              - 'src/catalog/**'
-              - 'src/database.rs'
-              - 'crates/control/proximadb-catalog/**'
-              - 'apps/proximadb-server/**'
-              - 'config/config.toml'
-              - 'proto/**'
-              - 'src/proto/**'
-              - 'build.rs'
+              - 'crates/control/proximadb-catalog/src/run_store.rs'
               - 'third_party/mlflow-ui/**'
               - 'scripts/vendor_mlflow_ui.sh'
               - 'clients/python/tests/*mlflow*'
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'rust-toolchain*'
-              - '.cargo/**'
+            # Frozen surfaces whose Rust integration targets run in
+            # rust-integration-test-frozen (scripts/frozen_surface_tests.txt):
+            # the surface's own code and those targets. Same rule as above.
+            frozen_surface_changes:
+              - 'src/cluster/**'
+              - 'crates/platform/proximadb-runtime/src/cluster/**'
+              - 'src/query/rl_planner/**'
+              - 'crates/query/proximadb-rl-reward/**'
+              - 'src/services/mlflow_run_store.rs'
+              - 'crates/control/proximadb-catalog/src/run_store.rs'
+              - 'tests/cluster_integration_test.rs'
+              - 'tests/distributed_search_test.rs'
+              - 'tests/mlflow_run_store_test.rs'
+              - 'tests/rl_planner_integration_test.rs'
+              - 'scripts/frozen_surface_tests.txt'
             # OpenAPI spec-from-code drift gate (openapi-spec-drift). The spec is
             # emitted by utoipa from annotated handlers/DTOs; `git grep -l
             # 'utoipa|ToSchema|IntoParams'` finds them ONLY under
@@ -819,6 +842,12 @@ jobs:
               - 'src/query/**'
               - 'src/network/**'
               - 'src/services/dml/**'
+              - 'src/cluster/partition_lease.rs'
+              - 'src/services/atomic_txn.rs'
+              - 'src/services/canonical_wal.rs'
+              - 'src/services/oltp_gate.rs'
+              - 'src/services/record_store.rs'
+              - 'src/services/txn_staging.rs'
               - 'src/core/**'
               - 'tests/*pgwire*'
               - 'tests/rel_*'
@@ -828,6 +857,9 @@ jobs:
               - 'tests/events_tsbs*'
               - 'tests/sql_value_roundtrip.rs'
               - 'tests/native_tpch_q18_q20_e2e.rs'
+              - 'tests/common/pg_server.rs'
+              - '.config/nextest.toml'
+              - '.github/actions/rust-setup/action.yml'
               - '.github/workflows/ci.yml'
             # SDK filters
             go_sdk:
@@ -847,37 +879,43 @@ jobs:
               - 'src/connectors/**'
               - 'tests/connectors_openapi_contract.rs'
               - 'tests/connectors_flight_contract.rs'
-              - 'tests/openapi_helpers.rs'
+              - 'tests/common/openapi_helpers.rs'
             spark_jni:
               - 'crates/binding/proximadb-spark-jni/**'
               - 'clients/jvm/spark-connector/**'
               - 'src/connectors/spark.rs'
 
-      # TD-CITIER-1: the four path-scoped heavy suites must still run when a PR
+      # TD-CITIER-1: path-scoped suites must still run when a PR
       # edits THEIR OWN CI definition. Listing all of ci.yml in their filters
       # would fire a 20-66 min job on the 34% of PRs that touch ci.yml for any
       # reason; this compares just the text that defines each job against the
       # base: its job block, the workflow header, this whole `changes` job
       # except the `filters: |` bodies (so the outputs, THIS step's --job list
-      # and paths-filter options count), and the filter blocks its `if:` reads. Fails OPEN (prints true) if the base is unreadable. PR-only: on
-      # push these jobs are gated off (test_tier) or forced on (medium_tier).
+      # and paths-filter options count), and the filter blocks its `if:` reads.
+      # On develop pushes this also warms the new compile cache when its job
+      # changes. An unreadable base selects the jobs conservatively.
       - name: Detect edits to the path-scoped suites' own CI definitions
         id: selfdef
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/develop')
         env:
-          BASE_REF: ${{ github.base_ref }}
+          PUSH_BASE: ${{ github.event.before }}
         run: |
-          git fetch --no-tags origin "$BASE_REF" >/dev/null 2>&1 || true
-          base="$(git merge-base "origin/$BASE_REF" HEAD 2>/dev/null || echo "origin/$BASE_REF")"
+          base="$PUSH_BASE"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base='HEAD^1'
+          fi
           # A crash must fail OPEN (run the suites), never silently skip them.
           if ! verdicts="$(python3 scripts/ci_job_definition_changed.py --base "$base" \
               --job object-store-restart-recovery=object_store_restart_changes \
               --job mlflow-conformance=mlflow_changes \
+              --job rust-integration-test-frozen=frozen_surface_changes \
               --job openapi-spec-drift=openapi_code_changes \
               --job feature-matrix-enterprise-catalogs=enterprise_catalogs_changes \
-              --job rust-integration-test-query=query_changes)"; then
+              --job rust-integration-test-query=query_changes \
+              --job rust-build=rust_build_changes \
+              --job rust-compile=compile)"; then
             echo "::warning::ci_job_definition_changed.py failed; running every path-scoped suite"
-            verdicts="$(printf '%s=true\n' object_store_restart_changes mlflow_changes openapi_code_changes enterprise_catalogs_changes)"
+            verdicts="$(printf '%s=true\n' object_store_restart_changes mlflow_changes frozen_surface_changes openapi_code_changes enterprise_catalogs_changes query_changes rust_build_changes compile)"
           fi
           echo "$verdicts" | tee -a "$GITHUB_OUTPUT"
 
@@ -931,6 +969,19 @@ jobs:
           name: ci-tree-proof-${{ steps.reuse.outputs.tree }}
           path: ${{ runner.temp }}/ci-tree-proof/proof.json
           retention-days: 14
+      # The trusted branch-route guard (branch-route-guard.yml) is the only
+      # `pull_request_target` workflow and runs outside this file. GitHub
+      # refuses that event by default in public repositories, so while no
+      # repository Actions policy allows it the guard never creates a job: every
+      # run is recorded as `startup_failure` and nothing else goes red (604
+      # runs, 2026-12-02..2026-12-19). This job already holds `actions: read`
+      # and its failure already fails `CI Success`, so the check costs no job
+      # and no permission. Fail-closed by design; the policy it points at is
+      # recorded in PROMOTION_PROCEDURE.adoc ("Where this lives").
+      - name: Branch-route guard is alive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_guard_workflow_health.py
 
   # NOTE (2026-07-13): the former `gpu-feature-check` (macOS) job was REMOVED.
   # It was pinned to `runs-on: macos-13` — the last free x86_64 macOS image,
@@ -969,12 +1020,25 @@ jobs:
       # docs-validation job would not see them.
       - name: Check env gates are registered
         run: python3 scripts/check_env_gates.py
+      # A Rust change that adds a gate adds its registry row in the same PR;
+      # the row must say how the gate ends.
+      - name: Check the env-gate exit rule
+        run: python3 scripts/check_env_gate_exit_rules.py
       # TD-METERDIR-1 step 14: every call site that creates a collection or a
       # catalog row is classified in scripts/check_ownerless_create_guard.py.
       # Runs here for the same reason as the env-gate check above: CI never
       # invokes `make work-commit-check`, where it also lives. Stdlib-only, ~1s.
       - name: Check creation paths are classified
         run: python3 scripts/check_ownerless_create_guard.py
+      # TD-COLLNAME-1 PR-2: a collection name is resolved within a tenant, never
+      # system-wide. Every production call of a system-scope lookup is listed
+      # with an exact count in scripts/check_collection_name_resolution.py, and
+      # the guard's own detector is proven against known spellings first. Runs
+      # here for the same reason as the two guards above. Stdlib-only, ~1s.
+      - name: Check collection names resolve within a tenant
+        run: |
+          python3 scripts/check_collection_name_resolution.py --self-test
+          python3 scripts/check_collection_name_resolution.py
       # ADR-100 D1: no cloud object-store client is built outside the metered
       # factory (crates/storage/proximadb-object-store/src/provider_store.rs).
       - name: Check cloud stores are built by the metered factory
@@ -985,6 +1049,16 @@ jobs:
       # ~40s: npx fetch + 4s scan.
       - name: Duplication ratchet
         run: make dup-ratchet-check
+      # Per-clone duplication gate: every EXACT clone must be covered by
+      # docs/10-quality/DUP_CLONE_BASELINE.json (fingerprint -> occurrence
+      # count), so a new copy-paste fails even while the aggregate line cap
+      # still has headroom. Exact clones only — the AST-similar pairs jscpd
+      # emits are not stable between runs. Refresh via `make dup-clone-baseline`
+      # only with a justification in the same PR; the refresh is additive, so
+      # it never drops fingerprints that live on other open branches.
+      # ~13 s: npx is already warm from the step above.
+      - name: Duplication new-clone ratchet
+        run: make dup-new-clones-check
       # Capability-facade ratchet (TD-FACADE-1): counts functions whose own
       # comments say they are not the implementation their name promises
       # ("Placeholder", "in a real implementation", "For now, fall back"...).
@@ -1018,6 +1092,8 @@ jobs:
         run: python3 -m unittest discover -s tests/scripts -p 'test_cloud_emulator_harness.py'
       - name: Test trusted branch-route workflow contract
         run: python3 -m unittest discover -s tests/scripts -p 'test_branch_promotion_policy.py'
+      - name: Test branch-route guard health tripwire
+        run: python3 -m unittest discover -s tests/scripts -p 'test_guard_workflow_health.py'
       - name: Test duplication ratchet contract
         run: python3 -m unittest discover -s tests/scripts -p 'test_dup_ratchet.py'
       - uses: actions/setup-python@v7
@@ -1032,12 +1108,18 @@ jobs:
           python3 -m unittest discover -s tests/scripts -p 'test_qa_gate_summary.py'
       - name: Test promotion tree-reuse gate (TD-CITIER-2)
         run: python3 -m unittest discover -s tests/scripts -p 'test_ci_tree_reuse.py'
+      - name: Test path-scoped CI job definitions (TD-CITIER-1)
+        run: python3 -m unittest discover -s tests/scripts -p 'test_ci_job_definition_changed.py'
       - name: CI lane coverage guard tests
         run: python3 -m unittest discover -s tests/scripts -p 'test_ci_lane_coverage.py'
       - name: CI lane coverage (the guard itself — a PR that adds an unwired
           tests/*.rs must fail HERE, not only on a maintainer's laptop; the
           env-gate check moved into CI for exactly this reason)
         run: python3 scripts/check_ci_lane_coverage.py
+      - name: Frozen-surface test lanes guard tests
+        run: python3 -m unittest discover -s tests/scripts -p 'test_check_frozen_test_lanes.py'
+      - name: Frozen-surface tests run at qa->main only (ADR-105 D3, TD-SHAPE-1 S2)
+        run: python3 scripts/check_frozen_test_lanes.py
       - name: Test panic-policy scanner scopes (legacy vs workspace)
         run: python3 -m unittest discover -s tests/scripts -p 'test_count_panic_patterns.py'
       - name: Test Flake Rerun infra-kill matcher (fixture job logs)
@@ -2195,8 +2277,8 @@ jobs:
   # (Trino) has its ticket + descriptor shapes contract-guarded even
   # though the live FlightClient mount is still TD-097 work.
   #
-  # Triggered when the OpenAPI spec OR any connector source / test
-  # changes. Two cells — REST + Flight — so a Flight-only proto bump
+  # Triggered at qa->main, and when any connector source / test
+  # changes (not by a spec change alone since 2026-12-24). Two cells — REST + Flight — so a Flight-only proto bump
   # doesn't spuriously fail the REST gate and vice versa.
   # ===========================================================================
   connectors-contract-gates:
@@ -2204,8 +2286,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60  # max 28 min over 14 runs, 2026-10-09..11, 2 legs (rest/flight)
     needs: changes
+    # The connectors are a frozen surface (ADR-105 D3; owner ruling
+    # 2026-12-24): the gate runs at qa->main, and on a pull request only when
+    # the connectors or these tests change. A spec change no longer triggers
+    # it; a spec/connector mismatch is found at qa->main.
     if: |
-      needs.changes.outputs.openapi_spec == 'true' ||
+      needs.changes.outputs.extensive == 'true' ||
       needs.changes.outputs.src_connectors == 'true'
     strategy:
       fail-fast: false
@@ -2249,7 +2335,8 @@ jobs:
     name: Spark Connector JNI Smoke (TD-097)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    # NOT measured: path-gated on spark_jni, so it is absent from the sample.
+    # NOT measured: path-gated on spark_jni (and, since 2026-12-25, run at
+    # qa->main), so it is absent from the sample.
     # `clients/jvm/spark-connector/run-smoke.sh:14` builds
     # `--manifest-path $REPO_ROOT/Cargo.toml -p proximadb-spark-jni`: ONE package,
     # but `crates/binding/proximadb-spark-jni` carries a non-optional
@@ -2257,7 +2344,8 @@ jobs:
     # it (`workspaces: ". -> target"` below), where comparable builds measure
     # 28-37 min. At 30 this would have cancelled the TD-097 JNI link proof.
     needs: changes
-    if: needs.changes.outputs.spark_jni == 'true'
+    # Frozen surface (ADR-105 D3): runs at qa->main, and when its own crate changes.
+    if: needs.changes.outputs.extensive == 'true' || needs.changes.outputs.spark_jni == 'true'
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.0
@@ -2399,6 +2487,13 @@ jobs:
         run: python3 scripts/check_design_status_index.py
       - name: Check resolved TD status/body consistency
         run: python3 scripts/check_td_status_consistency.py
+      - name: Check the Partial-TD ceiling (ADR-105 R5)
+        run: python3 scripts/check_partial_td_ceiling.py
+      # The registry is a document, so its exit rule is checked where document
+      # changes are checked: opt-in and eval rows name an owner, opt-in rows a
+      # roadmap gate (ADR-105 section 3.2, TD-SHAPE-1 S12).
+      - name: Check the env-gate exit rule
+        run: python3 scripts/check_env_gate_exit_rules.py
       # A TD that names a test which no longer exists sends the next engineer
       # looking for evidence that is not there. On #1957 one TD cited a renamed
       # test three times across six review rounds, each caught only by someone
@@ -2423,6 +2518,10 @@ jobs:
         run: python3 -m unittest discover -s tests/scripts -p 'test_check_doc_references.py'
       - name: TD/ADR uniqueness guard unit tests
         run: python3 -m unittest discover -s tests/scripts -p 'test_check_td_adr_unique.py'
+      - name: Partial-TD ceiling guard unit tests
+        run: python3 -m unittest discover -s tests/scripts -p 'test_check_partial_td_ceiling.py'
+      - name: Env-gate exit rule guard unit tests
+        run: python3 -m unittest discover -s tests/scripts -p 'test_check_env_gate_exit_rules.py'
       # Advisory: status-of-record docs whose status-as-of tag is older than the
       # window. Time-driven, so it must never redden develop by itself; it
       # surfaces drift on every PR instead of only on a local make run.
@@ -2481,11 +2580,14 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
           add-job-id-key: false
       - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
+        id: compiler-cache
         with:
           path: /home/runner/.cache/sccache
-          key: sccache-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: sccache-${{ runner.os }}-
+          key: sccache-workspace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain*', '.cargo/**', '.github/actions/rust-setup/action.yml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            sccache-workspace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain*', '.cargo/**', '.github/actions/rust-setup/action.yml') }}-
+            sccache-${{ runner.os }}-
 
       - name: Install Dependencies
         run: |
@@ -2500,9 +2602,19 @@ jobs:
         run: cargo check --workspace --lib --bins --tests
 
       - name: sccache stats
+        if: always()
         env:
           SCCACHE_DIR: /home/runner/.cache/sccache
         run: sccache --show-stats || true
+
+      # A develop cache is readable from later PRs. Both compile lanes restore
+      # this shape, but only this job publishes it after a successful build.
+      - uses: actions/cache/save@v6
+        if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && steps.compiler-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: /home/runner/.cache/sccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
   # Benches compile — split from the rust-compile matrix to gate on medium_tier
   # (develop→qa+). Benches aren't shipped or run on feat→develop; catching their
@@ -2525,11 +2637,14 @@ jobs:
           save-if: false
           add-job-id-key: false
       - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
+        id: compiler-cache
         with:
           path: /home/runner/.cache/sccache
-          key: sccache-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: sccache-${{ runner.os }}-
+          key: sccache-workspace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain*', '.cargo/**', '.github/actions/rust-setup/action.yml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            sccache-workspace-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain*', '.cargo/**', '.github/actions/rust-setup/action.yml') }}-
+            sccache-${{ runner.os }}-
       - name: Install Dependencies
         run: |
           sudo apt-get update
@@ -2566,7 +2681,12 @@ jobs:
     timeout-minutes: 75
     # max 37 min over 14 runs, 2026-10-09..11, 2 legs (dev/release)
     needs: [changes]
-    if: (needs.changes.outputs.rust == 'true' && !inputs.skip_tests) && !contains(needs.changes.outputs.reused, ',rust-build,')
+    # FULL-tier Integration Tests require both builds. Keep the broader Rust
+    # filter there so a workflow-only change can still exercise that gate.
+    if: >-
+      (needs.changes.outputs.rust_build_changes == 'true' ||
+       (needs.changes.outputs.extensive == 'true' && needs.changes.outputs.rust == 'true')) &&
+      !inputs.skip_tests && !contains(needs.changes.outputs.reused, ',rust-build,')
     steps:
       - name: Job timing (start)
         run: echo "JOB_START_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
@@ -2594,6 +2714,11 @@ jobs:
           save-if: false
           add-job-id-key: false
           apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+      - name: Bound parallel Rust compilation
+        # Apply the limit after rust-cache has restored the shared dev-test key.
+        # These jobs link the server and multiple integration test binaries.
+        run: echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+
       - name: Build All Binaries
         # TD-079 retired the root-crate lint debt 2026-05-28 — no
         # `-A warnings` override needed. Cargo build doesn't fail on
@@ -2608,28 +2733,16 @@ jobs:
       - name: Verify offline catalog migration using the packaged CLI
         run: cargo test --locked -p proximadb-migrate --test rekey_cli
 
-      - name: Verify critical drainer lifecycle (real server)
+      - name: Verify drainer lifecycle, backup/restore and WAL volume (real server)
         env:
           RUST_MIN_STACK: "8388608"
-        # Subprocess isolation is owned by this suite. Reuse the dev server
-        # build; serialize its process fixtures on memory-constrained runners.
-        run: cargo test -p proximadb-server --test drainer_lifecycle_integration_test -- --test-threads=1
-
-      - name: Verify cold backup/restore round trip (real server)
-        env:
-          RUST_MIN_STACK: "8388608"
-        # Backup refuses under a live server (ownership lease), then a stopped
-        # server's roots round-trip byte-identical through wipe + restore.
-        run: cargo test -p proximadb-server --test cold_backup_restore -- --test-threads=1
-
-      - name: Verify the WAL-mode volume check (real server)
-        env:
-          RUST_MIN_STACK: "8388608"
-        # TD-METERDIR-1 step 13: with collection data on an object store and a
-        # declared local_volume WAL mode, the server refuses to start without a
-        # volume that holds the WAL root; the named override boots with a
-        # warning.
-        run: cargo test -p proximadb-server --test wal_mode_volume_check_e2e -- --test-threads=1
+        # All three suites spawn the real server. Keep the fixtures serial and
+        # select them together so Cargo resolves their common build once.
+        run: |
+          cargo test --locked -p proximadb-server \
+            --test drainer_lifecycle_integration_test \
+            --test cold_backup_restore \
+            --test wal_mode_volume_check_e2e -- --test-threads=1
 
       - name: Verify acknowledged PerBatch writes survive server SIGKILL
         env:
@@ -2965,10 +3078,9 @@ jobs:
   object-store-restart-recovery:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    # TD-CI-8: the server integration target and root lib-test both build with
-    # Azure, but the lib-test compiles the root again with cfg(test). Separate
-    # them onto fresh runners. Each runner also reports independent compile,
-    # fixture setup, and test execution steps.
+    # Build the server restart and public library contracts as focused
+    # integration targets. Each runner reports independent compilation,
+    # emulator setup, and execution steps.
     strategy:
       fail-fast: false
       matrix:
@@ -3127,7 +3239,7 @@ jobs:
           # (TD-RDSTRAT-14 / #2419: create refuses unpersisted properties, the
           # PATCH route is gone). It was in NO lane, so those assertions never
           # gated — a re-added route or a relaxed guard would have shipped.
-          for test_file in tests/*sst*.rs tests/*storage*.rs tests/*wal*.rs tests/td112_postflush_recall_e2e.rs tests/v2_post_flush_search_e2e.rs tests/recall_tune_auth_e2e.rs tests/mlflow_run_store_test.rs tests/iceberg_interop_e2e.rs; do
+          for test_file in tests/*sst*.rs tests/*storage*.rs tests/*wal*.rs tests/td112_postflush_recall_e2e.rs tests/v2_post_flush_search_e2e.rs tests/recall_tune_auth_e2e.rs tests/iceberg_interop_e2e.rs; do
             if [ -f "$test_file" ]; then
               test_name=$(basename "$test_file" .rs)
               echo "Running $test_name..."
@@ -3149,6 +3261,14 @@ jobs:
         env:
           RUST_MIN_STACK: "8388608"
         run: cargo test -p proximadb-embedded --test embedded_tenant_context -- --test-threads=1
+      # The embedded binding's own unit tests (src/tests.rs, incl. the
+      # TD-COLLNAME-1 configured-tenant tests) ran in no lane: the unit lane
+      # runs the root package only. This lane's filter already covers
+      # crates/binding/proximadb-embedded/**.
+      - name: Verify embedded library unit tests
+        env:
+          RUST_MIN_STACK: "8388608"
+        run: cargo test -p proximadb-embedded --lib -- --test-threads=1
       - name: Verify external file tables on 2 MiB worker stacks
         env:
           RUST_MIN_STACK: "2097152"
@@ -3175,13 +3295,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     needs: changes
-    # TD-CITIER-1: was any rust OR python change (~17-29 min on nearly every
-    # PR). Now path-scoped on feat->develop to what the job builds and drives
-    # (`mlflow_changes`), and UNCONDITIONAL at develop->qa / qa->main.
+    # Frozen surface (ADR-105 D3; owner ruling 2026-12-24): UNCONDITIONAL at
+    # qa->main only; on any other pull request it runs when the MLflow
+    # surface's own paths change (`mlflow_changes`). It no longer runs at
+    # develop->qa.
     if: |
       !inputs.skip_tests &&
       needs.changes.outputs.test_tier == 'true' &&
-      (needs.changes.outputs.medium_tier == 'true' ||
+      (needs.changes.outputs.extensive == 'true' ||
        needs.changes.outputs.mlflow_changes == 'true') &&
       !contains(needs.changes.outputs.reused, ',mlflow-conformance,')
     env:
@@ -3421,6 +3542,7 @@ jobs:
           save-if: false
           add-job-id-key: false
           apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+          install-nextest: 'true'
       - name: Run pgwire accuracy e2e
         env:
           # TD-STACK-1: keep the 16 MiB budget for targets whose stack
@@ -3451,6 +3573,7 @@ jobs:
             mem0_pgwire_filter_e2e \
             pgwire_crossmodal_join_e2e \
             pgwire_extended_param_e2e \
+            pgwire_parameter_inference_e2e \
             pgwire_insert_props_e2e \
             pgwire_psql_introspection_e2e \
             pgwire_cancel_e2e \
@@ -3485,7 +3608,18 @@ jobs:
               cargo test --test "$test_name" -- --test-threads=1 --skip pgwire_cascade_recurses
             else
               case "$test_name" in
-                document_json_pgwire_e2e|events_tsbs_pgwire_e2e|pgwire_extended_relational_e2e|pgwire_insert_props_e2e|native_tpch_q18_q20_e2e|udtf_only_datafusion_e2e|pgwire_crossmodal_join_e2e)
+                pgwire_atomic_commit_e2e)
+                  # Fresh catalogs allocate independently while the vector
+                  # WAL memtable is process-global. Isolate each server test.
+                  cargo nextest run --test "$test_name" --profile integration --retries 0
+                  continue
+                  ;;
+                pgwire_crossmodal_join_e2e)
+                  # Same reason: its servers give their collections the same ids.
+                  RUST_MIN_STACK=2097152 cargo nextest run --test "$test_name" --profile integration --retries 0
+                  continue
+                  ;;
+                document_json_pgwire_e2e|events_tsbs_pgwire_e2e|pgwire_extended_relational_e2e|pgwire_insert_props_e2e|native_tpch_q18_q20_e2e|udtf_only_datafusion_e2e)
                   RUST_MIN_STACK=2097152 cargo test --test "$test_name" -- --test-threads=1
                   continue
                   ;;
@@ -3557,14 +3691,15 @@ jobs:
           save-if: false
           add-job-id-key: false
           apt-packages: 'libssl-dev pkg-config protobuf-compiler'
-      - name: Run Cluster Integration Tests
+      - name: Run clustering and distributed-query integration tests
         run: |
-          for test_file in tests/*cluster*.rs tests/*distributed*.rs; do
-            if [ -f "$test_file" ]; then
-              test_name=$(basename "$test_file" .rs)
-              echo "Running $test_name..."
-              cargo test --test "$test_name" -- --test-threads=1
-            fi
+          # Named, not globbed: tests/*cluster*.rs and tests/*distributed*.rs
+          # also match cluster_integration_test and distributed_search_test,
+          # which test the frozen src/cluster and run in
+          # rust-integration-test-frozen (scripts/check_frozen_test_lanes.py).
+          for test_name in spatial_clustering_benchmark spatial_clustering_test sst_compaction_reclustering_test distributed_query_integration_test; do
+            echo "Running $test_name..."
+            cargo test --test "$test_name" -- --test-threads=1
           done
       - name: Run API Surface Integration Tests
         # Each suite previously ran independently. Collect both results when
@@ -3572,12 +3707,61 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           # Explicitly named only — verify each passes before adding (these were
-          # not previously in any CI glob). Add the cdc_* / external_collection_bm25
-          # tests as follow-ups once verified (cdc_* require the cdc-kafka feature).
+          # not previously in any CI glob). The cdc_* targets (they require the
+          # cdc-kafka feature) run in rust-integration-test-baseline;
+          # external_collection_bm25 in rust-integration-test-burndown.
           for test_name in tst_integration_test external_collection_index_in_place_test; do
             echo "Running $test_name..."
             cargo test --test "$test_name" -- --test-threads=1
           done
+
+  # Tests of frozen surfaces (ADR-105 D3; docs/SUPPORTED_SURFACE.adoc "Frozen
+  # surfaces"). The owner ruled on 2026-12-24 (ADR-105 §3.2) that they run in
+  # the qa->main lane only: the code ships, so it is tested before a release,
+  # and it takes no runner time on a feature change. One exception follows
+  # from ruling R6 (a fix to a frozen surface is allowed when a failing test
+  # shows the defect): a pull request that changes a frozen surface's own
+  # paths runs them too (`frozen_surface_changes`). The list is
+  # scripts/frozen_surface_tests.txt; scripts/check_frozen_test_lanes.py
+  # fails if one of them runs in another job or this `if:` changes.
+  # Never reused from an earlier run (it is in no ci_tree_reuse group): at
+  # qa->main it always executes.
+  rust-integration-test-frozen:
+    name: Rust Integration Tests (frozen surfaces)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    needs: [changes]
+    if: |
+      !inputs.skip_tests &&
+      needs.changes.outputs.test_tier == 'true' &&
+      needs.changes.outputs.rust == 'true' &&
+      (needs.changes.outputs.extensive == 'true' ||
+       needs.changes.outputs.frozen_surface_changes == 'true')
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust-setup
+        with:
+          shared-key: "dev-test"
+          save-if: false
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+          install-nextest: 'true'
+      - name: Run frozen-surface integration tests
+        run: |
+          for test_name in cluster_integration_test distributed_search_test; do
+            echo "Running $test_name..."
+            cargo test --test "$test_name" -- --test-threads=1
+          done
+      - name: Run the RL planner test
+        # One process per test, as in the burn-down lane it ran in before: the
+        # planner is a process-global OnceCell, and six of the nine tests
+        # initialise it with their own configuration.
+        run: cargo nextest run -p proximadb --profile integration --retries 0 --test rl_planner_integration_test
+      - name: Run the MLflow run-store test
+        # Same stack setting as the storage lane it ran in before.
+        env:
+          RUST_MIN_STACK: "8388608"
+        run: cargo test --test mlflow_run_store_test -- --test-threads=1
 
   # Lane-coverage burn-down (ranked cleanup item 7). These integration
   # targets were compiled by CI but executed by NO lane (the release-review F2
@@ -3673,6 +3857,7 @@ jobs:
               --test axis_edge_cases_test \
               --test backup_restore_test \
               --test catalog_integration_test \
+              --test collection_name_tenant_isolation_e2e \
               --test corpus_version_restart_safety_test \
               --test counting_filesystem \
               --test cpg_fragment_pax_contract \
@@ -3720,7 +3905,6 @@ jobs:
               --test rest_api_handlers_test \
               --test rest_api_load_test \
               --test rest_api_v1_test \
-              --test rl_planner_integration_test \
               --test route_cost_offline_eval \
               --test route_cost_override_pgwire_eval \
               --test route_geometry_calibration_e2e \
@@ -3752,6 +3936,18 @@ jobs:
         # locally 2/2 before being added.
         run: cargo nextest run -p proximadb-catalog --retries 0
 
+      - name: Run the relational query crates' tests
+        env:
+          CARGO_BUILD_JOBS: "2"
+        # The order of values (`order_of`, its golden values from outside the
+        # crate) and the relational engine's types, functions, lowering and
+        # executor. They ran in no gating lane before 2026-12-24.
+        run: >-
+          cargo nextest run --retries 0
+          -p proximadb-data-model -p proximadb-functions
+          -p proximadb-relational-types -p proximadb-relational-frontend
+          -p proximadb-relational-executor
+
       - name: Run proximadb-runtime crate tests
         env:
           CARGO_BUILD_JOBS: "2"
@@ -3781,6 +3977,132 @@ jobs:
           PROXIMADB_METER_STRICT_UNSCOPED: "1"
         run: cargo nextest run -p proximadb-object-store --retries 0
 
+      - name: Strict provider meter reaches a dependent crate (ADR-100)
+        env:
+          CARGO_BUILD_JOBS: "2"
+          # ADR-100 D3: strict mode for a LANE. A dependency is built without
+          # cfg(test), so the object-store crate compiles its gate read out for
+          # every root-crate test and every server; only its test-only feature
+          # `strict-metering` (forwarded by the root feature of the same name)
+          # lets the variable reach it. This step builds one root integration
+          # test with the feature and the variable, on a store built as the leaf
+          # builders build one. The flush and materialize on the fake provider
+          # that strict mode protects run in the unit lane (they pass
+          # `with_strict(true)` themselves, so no feature is needed there).
+          PROXIMADB_METER_STRICT_UNSCOPED: "1"
+        run: cargo nextest run -p proximadb --features strict-metering --test meter_strict_lane --retries 0
+
+      - name: Job timing (report)
+        if: always()
+        run: |
+          if [ -n "${JOB_START_EPOCH:-}" ]; then
+            echo "⏱️ job=$GITHUB_JOB wall=$(( $(date -u +%s) - JOB_START_EPOCH ))s (excludes queue time)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # TD-LANECOV-1: the integration targets NO lane executed (scripts/
+  # ci_lane_baseline.txt). Each was run locally and green before being listed:
+  # root default-feature targets (~230 tests, ~7 min of test time), the
+  # embedded crate's six (49 tests), and the three CDC targets (75 tests,
+  # 3 s, no broker). Two cargo invocations on purpose — the CDC targets
+  # require the non-default `cdc-kafka` feature, and the rest must keep
+  # running under the DEFAULT features because no other lane runs them.
+  # `-p proximadb -p proximadb-embedded` in one invocation builds the root
+  # crate once (the embedded crate's default features are a subset of the
+  # root's). The excluded tests and the targets still not wired, each with
+  # its reason, are in docs/10-quality/td/
+  # TD-LANECOV-1-never-run-integration-targets-that-fail.adoc. Do not add a
+  # target without running it green first.
+  rust-integration-test-baseline:
+    name: Rust Integration Tests (baseline)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    # Same shape and rationale as rust-integration-test-burndown: no
+    # `rust-build` edge (nothing here downloads its artifact; the lane
+    # compiles its own tests from the shared dev-test rust-cache shape).
+    needs: [changes]
+    if: |
+      !inputs.skip_tests &&
+      needs.changes.outputs.test_tier == 'true' &&
+      needs.changes.outputs.rust == 'true' &&
+      !contains(needs.changes.outputs.reused, ',rust-integration-test-baseline,')
+    steps:
+      - name: Job timing (start)
+        run: echo "JOB_START_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
+
+      - name: Reclaim disk space
+        run: |
+          echo "Disk before reclaim:"; df -h /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          echo "Disk after reclaim:"; df -h /
+      - name: Add swap headroom
+        run: |
+          sudo fallocate -l 12G /mnt/swapfile-ci
+          sudo chmod 600 /mnt/swapfile-ci
+          sudo mkswap /mnt/swapfile-ci
+          sudo swapon /mnt/swapfile-ci
+          free -h
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust-setup
+        with:
+          shared-key: "dev-test"
+          save-if: false
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+          install-nextest: 'true'
+      - name: Run the never-run integration targets (default features)
+        env:
+          # Several targets boot a full server in a dev-profile build; same
+          # stack remedy as the storage and query lanes.
+          RUST_MIN_STACK: "8388608"
+          # Cap concurrent compile/link units: up to 5 root-crate test
+          # binaries linking at once exceeds the runner's 16 GB even with
+          # swap (same step-level cap as the burn-down lane).
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          cargo nextest run -p proximadb -p proximadb-embedded --profile integration --retries 0 \
+              --test all_engines_50k_benchmark \
+              --test api_v2_integration_test \
+              --test arrow_native_api_test \
+              --test client_argument_label_e2e \
+              --test documents_convergence_bake \
+              --test embedded_flush_recovery \
+              --test embedded_port_free \
+              --test financial_option_pricing_test \
+              --test flight_bulk_search_e2e \
+              --test flight_v2_search_e2e \
+              --test fp16_canonical_bytes_metric_e2e \
+              --test fp16_flight_e2e \
+              --test fp16_network_e2e \
+              --test fp16_rust_sdk_e2e \
+              --test fp16_v2_insert_search_e2e \
+              --test grpc_created_collection_e2e \
+              --test helix_performance_comparison_test \
+              --test helix_prune_debug_test \
+              --test ident_case_fold_e2e \
+              --test multimodal_integration_test \
+              --test pgwire_newest_version_wins_e2e \
+              --test pgwire_upsert_constraints_e2e \
+              --test release_smoke_v2 \
+              --test rest_pax_vector_quant_e2e \
+              --test search_top_k_cap_e2e \
+              --test streaming_integration_test \
+              --test v2_records_metadata_alias_roundtrip_test \
+              --test v2_scan_cursor_pagination_test
+      - name: Run the CDC targets (cdc-kafka)
+        env:
+          RUST_MIN_STACK: "8388608"
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          cargo nextest run -p proximadb --features cdc-kafka --profile integration --retries 0 \
+              --test cdc_e2e_test \
+              --test cdc_integration_test \
+              --test cdc_rest_changefeed_e2e
       - name: Job timing (report)
         if: always()
         run: |
@@ -3857,6 +4179,7 @@ jobs:
           key: hf-all-MiniLM-L6-v2-${{ runner.os }}
       - name: Pre-fetch embedding model (best-effort)
         continue-on-error: true
+        timeout-minutes: 2
         env:
           HF_HUB_DOWNLOAD_TIMEOUT: "30"
         run: |
@@ -3865,7 +4188,10 @@ jobs:
         working-directory: clients/python
         env:
           PROXIMADB_EMBEDDED: "0"
-          HF_HUB_DOWNLOAD_TIMEOUT: "30"
+          # Per-file pytest processes may use cached model files. Keep network
+          # retries and autouse model loading out of unrelated unit tests.
+          HF_HUB_OFFLINE: "1"
+          PROXIMADB_TEST_EMBED_WARMUP: "0"
         run: |
           # Per-file process isolation for the SDK unit suite.
           #
@@ -4434,7 +4760,7 @@ jobs:
           CARGO_BUILD_JOBS: "4"
         # Cache-regime admission is fail-closed: without `io-trace`, cache
         # probes intentionally no-op and the paired cohort remains `unknown`.
-        run: cargo test --release --features io-trace --test sift_pax_recall_ratchet_test --no-run
+        run: cargo test --release --features io-trace --test sift_pax_recall_ratchet_test --test ann_quality_eval --no-run
       - name: Run SIFT PAX recall ratchet (N=10000, floor=0.85)
         env:
           PROXIMADB_SIFT_DATASET_DIR: /home/runner/sift1m
@@ -4443,6 +4769,16 @@ jobs:
           PROXIMADB_SIFT_RECALL_FLOOR: "0.85"
           PROXIMADB_RECALL_DATASET_REQUIRED: "1"
         run: cargo test --release --features io-trace --test sift_pax_recall_ratchet_test -- --nocapture
+      # TD-QTIER-1: the ANN quality eval (output + trajectory rubric, mandate
+      # #13) over the default cascade, on the same corpus and scale as the
+      # ratchet above, through the same harness.
+      - name: Run ANN quality eval (N=10000)
+        env:
+          PROXIMADB_SIFT_DATASET_DIR: /home/runner/sift1m
+          PROXIMADB_SIFT_N: "10000"
+          PROXIMADB_SIFT_QUERIES: "100"
+          PROXIMADB_RECALL_DATASET_REQUIRED: "1"
+        run: cargo test --release --features io-trace --test ann_quality_eval -- --nocapture --test-threads=1
 
   # ============================================================================
   # SIFT OBJECT-STORE REQUEST COUNTS over Azurite (develop→qa tier, TD-PAXMETA-1)
@@ -4628,7 +4964,9 @@ jobs:
       - rust-integration-test-pgwire-accuracy
       - rust-integration-test-graph
       - rust-integration-test-cluster-api
+      - rust-integration-test-frozen
       - rust-integration-test-burndown
+      - rust-integration-test-baseline
       - object-store-emulator-tests
       - object-store-restart-recovery
       - python-lint
@@ -4682,20 +5020,12 @@ jobs:
           echo "::error::Promotion PR is stale — refresh from the source branch before merging (else commits are dropped). See the 'Promotion Freshness' job for the missing commits."
           exit 1
 
-      # HARD GATE — workspace lib+bins+tests compile (rust-compile) must pass
-      # whenever it runs. `rust-compile` is gated on the comprehensive `compile`
-      # path filter (a SUPERSET of all code paths), so it is `skipped` ONLY for a
-      # docs/non-code-only diff — safe to let through (nothing to compile).
-      # Therefore block on `failure`/`cancelled` and treat `skipped` (and
-      # `success`) as pass. A matrix job's `result` is 'success' only when BOTH
-      # legs (lib, test) succeed, and 'failure' if either fails. Enforcement uses
-      # GitHub's `needs.<job>.result` expression — NOT a shell-grep of
-      # `toJSON(needs.*.result)`: the historical grep embedded a multi-line JSON
-      # array with unescaped `"` into `results="..."`, which broke bash quoting so
-      # it NEVER matched — `CI Success` silently passed through every failure (it
-      # let the non-compiling develop of #226 merge). Do NOT restore that grep.
+      # A workspace change must produce an actual successful compile. If the
+      # classifier selects no compile, the skipped job is expected.
       - name: Require Rust compile
-        if: ${{ needs.rust-compile.result == 'failure' || needs.rust-compile.result == 'cancelled' }}
+        if: >-
+          (needs.changes.outputs.compile == 'true' && needs.rust-compile.result != 'success') ||
+          (needs.changes.outputs.compile != 'true' && needs.changes.outputs.compile != 'false')
         run: |
           echo "::error::Rust Compile (workspace lib + bins + tests) did not pass — blocking merge."
           {

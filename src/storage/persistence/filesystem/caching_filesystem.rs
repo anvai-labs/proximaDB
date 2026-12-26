@@ -20,7 +20,6 @@ use tracing::debug;
 use crate::storage::persistence::filesystem::{
     DirEntry, FileMetadata, FileOptions, FileSystem, FilesystemFile, FsResult,
 };
-use proximadb_kernel::error::ProximaDBError;
 
 use super::access_tracker::AccessPatternTracker;
 use super::cache_config::{UnifiedCacheConfig, WorkloadType};
@@ -170,11 +169,6 @@ impl UnifiedCachingFilesystem {
     ) -> Self {
         let config = UnifiedCacheConfig::from_workload(workload);
         Self::with_config(underlying_fs, config, collection_id, engine_type)
-    }
-
-    /// Builder pattern for configuration
-    pub fn builder() -> UnifiedFilesystemBuilder {
-        UnifiedFilesystemBuilder::new()
     }
 
     /// Create a new unified caching filesystem with local backend for testing
@@ -490,26 +484,40 @@ impl FileSystem for UnifiedCachingFilesystem {
             let collection_id = self.collection_id.clone();
             let engine_type = self.engine_type.clone();
             let entries_clone = entries.clone();
+            // ADR-100 D3: the task-local trace does not cross `tokio::spawn`.
+            // Without the listing's trace rebound here, every HEAD this
+            // prefetch issues reached storage with no owner — unscoped, and
+            // refused under strict mode — on each listing of a cloud directory.
+            let trace = crate::observability::io_trace::current_handle();
 
             tokio::spawn(async move {
-                for entry in &entries_clone {
-                    if !entry.metadata.is_directory {
-                        let cache_key = format!("{}:{}:{}", entry.url, collection_id, engine_type);
-                        if metadata_cache.get(&cache_key).await.is_none()
-                            && let Ok(metadata) = underlying_fs.metadata(&entry.url).await
-                        {
-                            let cached = CachedMetadata {
-                                metadata,
-                                parquet_footer: None,
-                                bloom_filter: None,
-                                cached_at: Instant::now(),
-                                access_count: 0,
-                                size_bytes: 0,
-                                ttl: Duration::from_secs(300),
-                            };
-                            metadata_cache.put(cache_key, cached).await;
+                let prefetch = async move {
+                    for entry in &entries_clone {
+                        if !entry.metadata.is_directory {
+                            let cache_key =
+                                format!("{}:{}:{}", entry.url, collection_id, engine_type);
+                            if metadata_cache.get(&cache_key).await.is_none()
+                                && let Ok(metadata) = underlying_fs.metadata(&entry.url).await
+                            {
+                                let cached = CachedMetadata {
+                                    metadata,
+                                    parquet_footer: None,
+                                    bloom_filter: None,
+                                    cached_at: Instant::now(),
+                                    access_count: 0,
+                                    size_bytes: 0,
+                                    ttl: Duration::from_secs(300),
+                                };
+                                metadata_cache.put(cache_key, cached).await;
+                            }
                         }
                     }
+                };
+                match trace {
+                    Some(trace) => {
+                        crate::observability::io_trace::scope_with_handle(trace, prefetch).await
+                    }
+                    None => prefetch.await,
                 }
             });
         }
@@ -534,8 +542,25 @@ impl FileSystem for UnifiedCachingFilesystem {
     }
 
     async fn copy(&self, from: &str, to: &str) -> FsResult<()> {
+        self.copy_with_options(from, to, None).await
+    }
+
+    async fn copy_with_options(
+        &self,
+        from: &str,
+        to: &str,
+        options: Option<FileOptions>,
+    ) -> FsResult<()> {
         // Copy in underlying filesystem
-        self.underlying_fs.copy(from, to).await?;
+        let copied = self
+            .underlying_fs
+            .copy_with_options(from, to, options)
+            .await;
+
+        // Also after an error: the destination may have been replaced.
+        self.metadata_cache.invalidate(&self.cache_key(to)).await;
+        self.disk_cache.invalidate(to).await;
+        copied?;
 
         // If source is cached, we can cache the destination too
         if let Some(data) = self.disk_cache.get_data(from).await {
@@ -597,6 +622,23 @@ impl FileSystem for UnifiedCachingFilesystem {
 
     async fn open_file(&self, path: &str, create: bool) -> FsResult<Box<dyn FilesystemFile>> {
         self.underlying_fs.open_file(path, create).await
+    }
+
+    fn plan_read_ranges(
+        &self,
+        ranges: &[std::ops::Range<u64>],
+    ) -> FsResult<super::read_ranges_plan::RangePlan> {
+        self.underlying_fs.plan_read_ranges(ranges)
+    }
+
+    fn range_coalesce_policy(&self) -> Option<super::RangeCoalescePolicy> {
+        self.underlying_fs.range_coalesce_policy()
+    }
+
+    /// Path-only entries cannot satisfy a validator. Access training would
+    /// also launch unconditioned prefetches outside the pinned read budget.
+    async fn read_pinned_range(&self, request: super::PinnedRange<'_>) -> FsResult<bytes::Bytes> {
+        self.underlying_fs.read_pinned_range(request).await
     }
 
     /// Override default read_range to delegate to underlying filesystem properly
@@ -686,72 +728,6 @@ impl UnifiedCachingFilesystem {
     }
 }
 
-/// Builder for UnifiedCachingFilesystem
-pub struct UnifiedFilesystemBuilder {
-    underlying_fs: Option<Arc<dyn FileSystem>>,
-    config: Option<UnifiedCacheConfig>,
-    collection_id: Option<String>,
-    engine_type: Option<String>,
-}
-
-impl UnifiedFilesystemBuilder {
-    pub fn new() -> Self {
-        Self {
-            underlying_fs: None,
-            config: None,
-            collection_id: None,
-            engine_type: None,
-        }
-    }
-
-    pub fn with_filesystem(mut self, fs: Arc<dyn FileSystem>) -> Self {
-        self.underlying_fs = Some(fs);
-        self
-    }
-
-    pub fn with_config(mut self, config: UnifiedCacheConfig) -> Self {
-        self.config = Some(config);
-        self
-    }
-
-    pub fn with_workload(mut self, workload: WorkloadType) -> Self {
-        self.config = Some(UnifiedCacheConfig::from_workload(workload));
-        self
-    }
-
-    pub fn with_collection(mut self, collection_id: String) -> Self {
-        self.collection_id = Some(collection_id);
-        self
-    }
-
-    pub fn with_engine(mut self, engine_type: String) -> Self {
-        self.engine_type = Some(engine_type);
-        self
-    }
-
-    pub fn build(self) -> Result<UnifiedCachingFilesystem, ProximaDBError> {
-        let underlying_fs = self
-            .underlying_fs
-            .ok_or_else(|| ProximaDBError::InvalidInput("Filesystem required".into()))?;
-        let collection_id = self.collection_id.unwrap_or_else(|| "default".to_string());
-        let engine_type = self.engine_type.unwrap_or_else(|| "unknown".to_string());
-        let config = self.config.unwrap_or_default();
-
-        Ok(UnifiedCachingFilesystem::with_config(
-            underlying_fs,
-            config,
-            collection_id,
-            engine_type,
-        ))
-    }
-}
-
-impl Default for UnifiedFilesystemBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,6 +756,61 @@ mod tests {
         )
     }
 
+    /// ADR-100 D3 (PR-2 review F7; the event-log test exposed it): the metadata
+    /// prefetch that `list` detaches keeps the listing's owner. Before, its
+    /// HEADs ran on a task with no trace and reached storage unscoped — on
+    /// every listing of a directory through this layer.
+    #[tokio::test]
+    async fn a_listing_prefetches_metadata_under_the_listing_owner() {
+        use crate::observability::io_trace::with_collection_scope;
+        use crate::storage::persistence::filesystem::test_object_store::OwnerRecordingFileSystem;
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(temp_dir.path().join("L0_a.pax"), [0u8; 16]).expect("seed");
+        let local = LocalFileSystem::new(LocalConfig {
+            root_dir: Some(temp_dir.path().to_path_buf()),
+            ..LocalConfig::default()
+        })
+        .await
+        .expect("local filesystem");
+        let recorder = OwnerRecordingFileSystem::new(Arc::new(local));
+        let mut config = UnifiedCacheConfig::default();
+        assert!(
+            config.io.enable_prefetching,
+            "this test needs the prefetch on"
+        );
+        config.disk.path = temp_dir.path().join("cache");
+        let fs = UnifiedCachingFilesystem::with_config(
+            recorder.clone() as Arc<dyn FileSystem>,
+            config,
+            "prefetch_owner".to_string(),
+            "sst".to_string(),
+        );
+        let dir = format!("file://{}", temp_dir.path().display());
+
+        with_collection_scope(Some("listing-owner"), "bg:flush", fs.list(&dir))
+            .await
+            .expect("list");
+
+        // The prefetch is detached: wait for its HEAD.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !recorder
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("metadata "))
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the listing's prefetch issued a HEAD");
+        let calls = recorder.take_calls();
+        assert!(
+            calls.iter().all(|call| call.ends_with("listing-owner")),
+            "the listing and the HEADs it prefetches keep the owner: {calls:#?}"
+        );
+    }
+
     #[tokio::test]
     async fn cached_cloud_body_and_ranges_never_route_local_paths_to_origin() {
         use proximadb_storage_filesystem_types::testing::SyncRecorder;
@@ -805,6 +836,17 @@ mod tests {
         );
         assert_eq!(fs.disk_cache.stats().bytes_saved, 13);
         assert_eq!(fs.get_metrics().await.disk_cache_size, 10);
+        let prior = fs.metrics.get_report().await.total_accesses;
+        let pin =
+            crate::storage::persistence::filesystem::PinnedObject::etag(key, 10, "\"current\"")
+                .unwrap();
+        assert!(pin.read(&fs, 2..5).await.is_err());
+        assert_eq!(fs.disk_cache.stats().bytes_saved, 13);
+        assert_eq!(
+            fs.metrics.get_report().await.total_accesses,
+            prior,
+            "conditional reads must not train unguarded prefetch"
+        );
         fs.disk_cache.invalidate(key).await;
         assert!(
             fs.read(key).await.is_err(),
@@ -931,6 +973,18 @@ mod cas_forwarding_tests {
         );
 
         assert!(cached.supports_conditional_replace());
+
+        // A copy drops what is cached of its destination.
+        cached.write("new", b"new", None).await.expect("write");
+        cached.write("live", b"old", None).await.expect("write");
+        for _ in 0..6 {
+            assert_eq!(cached.read("live").await.expect("read"), b"old");
+        }
+        assert!(cached.disk_cache.get("live").await.is_some());
+        cached.disk_cache.invalidate("new").await;
+        cached.copy("new", "live").await.expect("copy");
+        assert_eq!(cached.read("live").await.expect("read"), b"new");
+
         assert!(
             cached
                 .compare_exchange("lease.meta", None, b"first", &[])

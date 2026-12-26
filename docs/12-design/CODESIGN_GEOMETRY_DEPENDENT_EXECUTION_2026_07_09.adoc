@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (proposal, verified 2026-10-15).** Design-only (#809); the sequenced slices below are not started as a program. Execution tracking lives in link:../10-quality/td/TD-OLAP-4-tpcds-performance-evidence-ledger.adoc[TD-OLAP-4] (Open). Any "native-operator" tier must respect link:adr/ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052] (DataFusion kernels are the OLAP executor; no native HashAgg/HashJoin/Sort).
+| Status | *Research proposal (#809).* The link:ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc[December review] extends the geometry model to the reader, operator and stage. See link:../10-quality/td/TD-OLAP-4-tpcds-performance-evidence-ledger.adoc[TD-OLAP-4] for evidence gates. link:adr/ADR-054-native-execution-engine-progressive-cutover.adoc[ADR-054] permits experimental native operators behind the physical boundary.
 | Relates to | link:adr/ADR-050-statistics-fed-datafusion-route-selection.adoc[ADR-050], link:adr/ADR-056-adaptive-execution-predicate-pushdown-first.adoc[ADR-056], link:../history/planning/NATIVE_OLAP_ENGINE_BLUEPRINT_2026_06_22.adoc[NATIVE_OLAP_ENGINE_BLUEPRINT] (overlap: native-vs-DataFusion engine dimension; canonical = ADR-052)
 |===
 
@@ -15,6 +15,12 @@ kernel to the matrix/arch geometry and llama.cpp dispatches a quant kernel per
 tensor shape/dtype/backend — calibrated by the per-query io-trace. Grounded in the
 full 100M ClickBench measurement (scale factor 1.0), which produced a decisive
 counter-example to "one strategy fits all" (naive dictionary preservation).
+
+Read the July inventory, proposed shadow executions and automatic routing
+below as historical experiments. The December review keeps routing opt-in,
+compares candidates on dedicated fixtures, and requires explicit promotion
+evidence. The link:ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc#inventory[current
+source inventory] distinguishes supported and experimental paths.
 
 == The first principle (why "always X" is always wrong)
 
@@ -54,27 +60,24 @@ dict" is using one CUDA tile size for every matrix.
 
 == The dispatch dimensions (cheap descriptors from footer + plan + io-trace)
 
-0. **Engine** — {native vectorized (ADR-054), DataFusion (ADR-052), Volcano (OLTP)}.
-   The *backend*, chosen per operation-shape.
-1. **Operation** — from the plan: scan / filter / substring / GROUP BY / DISTINCT /
-   MIN·MAX / COUNT / SUM·AVG / join. The kernel *family*.
-2. **Cardinality** — per-row-group footer `distinct_count`, else dict-page size, else
-   the ADR-037 HLL sketch. The dominant GROUP-BY/DISTINCT geometry param.
-3. **Datatype + encoding** — numeric / string / **dict-string** / vector-quantized.
-   The "dtype" that selects the code path.
-4. **Selectivity ratio** — predicate selectivity (zone-map + bloom) → PREWHERE
-   ordering, defer-fat-columns. The "sparsity."
-5. **Row-group tile geometry** — rows, byte size, and measured **compute-intensity
-   (ms/MB)** — the roofline position (q23 = 1.2 ms/MB byte-bound; q33 = 4.6 ms/MB
-   compute-bound). Decides tile/morsel sizing and compute-vs-IO-bound handling.
+* *0. Backend.* Eligible physical executor and execution mode.
+* *1. Operation.* Scan, filter, substring, grouping, distinct, aggregate or join.
+* *2. Cardinality.* Use known statistics or sketches for sizing. Dictionary
+  size alone cannot establish the number of distinct visible values.
+* *3. Datatype and encoding.* Include numeric, plain string, dictionary and
+  quantized vector representations.
+* *4. Selectivity.* Estimate surviving rows and physical spans separately.
+  Consider filtering before reading wide columns.
+* *5. Row-group geometry.* Include rows, bytes and measured compute per MB.
+  Compare a range of work sizes for bandwidth- and CPU-bound shapes.
 
 == The dispatch tiers (cheapest first — "the fastest op is the one you never run")
 
-1. **Metadata elision** (answer from the footer, zero execution): COUNT(*) from
-   `num_rows`; MIN/MAX numeric from exact bounds (shipped, #727); **MIN/MAX string
-   from the per-row-group dictionary min-code**; **COUNT(DISTINCT) unfiltered from
-   the ADR-037 HLL sketch**. Top of the dispatch — if the geometry says the footer
-   can answer, skip the engine entirely.
+1. *Metadata answers.* Use trusted exact counts or extrema only for a query
+   whose full visible input they describe. Account for predicates, deletes,
+   policy, NULLs and type ordering. A sketch may inform estimates or a requested
+   https://datafusion.apache.org/user-guide/sql/aggregate_functions.html#approx-distinct[approximate count].
+   Exact `COUNT(DISTINCT)` requires exact distinct state.
 2. **Encoded-codes kernel** (compute on the compressed form): dict-codes GROUP BY
    for tiny-card columns; substring/LIKE evaluated over the *dictionary values*
    (few) then mapped to codes; SQ8/RaBitQ for vectors. The "compressed compute."
@@ -174,12 +177,20 @@ choose the **engine per operation-shape from measured evidence**, not a static g
 
 == Per-row-group (tile) dispatch — the geometry-dependent core
 
-Dictionaries, zone-maps, and blooms are **per-row-group**, so the dispatch is
-naturally **per tile**: each row-group carries its own footer descriptors, so one
-group may elide (min-code answers), another decode-and-vectorize (medium card),
-another be pruned entirely (zone-map/bloom). This is the direct analog of tiling a
-GPU kernel to per-tile geometry — the row-group is the tile, its footer is the tile
-descriptor, and the decision is local and cheap.
+Choose the scan strategy per row group using available column-chunk evidence.
+One group may be excluded by bounds, another may need full decoding. A reader
+can span groups in one request or produce multiple batches from one group.
+CPU kernels and exchanges can select a different unit of work.
+
+Dictionary codes are local to a dictionary. The Parquet
+https://raw.githubusercontent.com/apache/parquet-format/apache-parquet-format-2.14.0/src/main/thrift/parquet.thrift[sorted flag]
+is optional, and a column chunk can mix
+https://parquet.apache.org/docs/file-format/data-pages/encodings/[dictionary and plain pages].
+For example, codes 0 and 1 for `z` and `a` produce the wrong string MIN
+if compared numerically. Even a sorted dictionary can include values that
+were filtered out or deleted. Compare the live decoded values under SQL
+ordering unless an equivalent optimization is proved. Remap codes before
+combining groups with different dictionaries.
 
 == Calibration — the io-trace is the autotuner (profiling-guided execution)
 
@@ -193,13 +204,11 @@ quantity, matching the co-design mandate (trace before you tune).
 
 == How this resolves the open findings
 
-* **Dictionary paradox → solved by plan-aware + per-row-group dispatch.** Preserve
-  dict codes only for (scan/LIKE/MIN) or (GROUP BY on tiny-card, from footer
-  `distinct_count`); decode before a medium+card hash aggregate. The naive net-72%
-  regression becomes a per-shape win with no regression.
-* **Metadata elision generalized.** Tier 1 extends #727's numeric MIN/MAX to string
-  MIN via dictionary min-code and COUNT(DISTINCT) via HLL — the highest-ROI kernel
-  (zero execution), selected purely from geometry.
+* *Dictionary dispatch.* Compare preserving codes and decoding before grouping
+  on held-out cardinalities. Include missing statistics, mixed pages, skew,
+  dictionary remapping cost and any regressions.
+* *Metadata answers.* Extend #727 only where the exactness proof applies.
+  HyperLogLog estimates do not satisfy an exact aggregate.
 * **Real competitive standing (banked).** At 100M scale-factor-1.0, plain
   DataFusion (dict-off) is already **1.23× DuckDB total / 1.17× median**; the
   residual is the kernel gap the tiers above close incrementally, engine-routed.
@@ -209,8 +218,8 @@ quantity, matching the co-design mandate (trace before you tune).
 - **Descriptors:** already in the footer (`statistics_from_splits`,
   `column_bounds_from_parquet`) + ADR-037 HLL registry + the plan (GROUP-BY/agg
   columns). Add a per-(column, row-group, operation) `ExecKernel` choice.
-- **Elision tier:** the `AggregateStatistics` seam (schema_inference.rs) — extend to
-  string MIN (dict min-code) + COUNT(DISTINCT) (HLL).
+- *Metadata tier.* Require a per-aggregate proof at `AggregateStatistics`.
+  Test approximate modes separately.
 - **Engine routing:** `ComputeScheduler::route_select` + `route_cost_model.rs`
   (ADR-050) — add per-engine, per-shape samples from the ADR-056 shadow path.
 - **Encoded-codes kernel:** the parquet reader (`object_store_parquet_reader.rs`)
@@ -223,8 +232,9 @@ quantity, matching the co-design mandate (trace before you tune).
   native-vectorized, surface engine/route + per-engine compute in the ledgers,
   shadow-execute supported shapes, feed samples to the route cost model. Nothing
   else in Dimension 0 is learnable without it.
-. **Elision tier** (highest ROI, zero risk): string MIN via dict min-code; COUNT(DISTINCT)
-  via HLL. Generalizes #727. Engine-agnostic — ships in parallel with Slice 0.
+. *Metadata tier.* Test unsorted dictionaries, unused values, plain-page
+  fallback, all-NULL groups, policy exclusions, deletes, and exact versus
+  explicitly approximate requests before extending #727.
 . **Plan-aware dict** (fixes the paradox): preserve dict codes only for non-aggregate
   or tiny-card-aggregate columns, from footer `distinct_count`.
 . **Engine-routing dimension**: with Slice-0 samples in hand, wire the route cost

@@ -24,11 +24,18 @@ const TOP_K: usize = 10;
 const NUM_QUERIES: usize = 10;
 const BATCH_SIZE: usize = 10_000;
 
+/// The engines every build has, and the bar for "all engines": each of them,
+/// by name. The bar used to be a literal 4, written when VIPER was the fourth,
+/// and stayed there after ADR-093 deprecated VIPER — so the quick smoke test
+/// could not pass in a default build (3 engines) and failed on every run
+/// (TD-LANECOV-1). The experimental engines join the list when compiled in;
+/// they are reported, not gated, so they can neither raise nor lower the bar.
+const PRODUCTION_ENGINES: [&str; 3] = ["sst", "helix", "nova"];
+
 fn benchmark_engines() -> Vec<&'static str> {
-    let mut engines = vec!["sst", "helix", "nova"]; // VIPER deprecated (ADR-093)
+    let mut engines = PRODUCTION_ENGINES.to_vec(); // VIPER deprecated (ADR-093)
     if cfg!(feature = "experimental-engines") {
         engines.push("raptor");
-        engines.push("swift");
     }
     engines
 }
@@ -435,13 +442,19 @@ fn test_all_engines_50k_benchmark() {
 
     println!("\n{}", "=".repeat(80));
 
-    // Assert that at least some engines succeeded
-    let successful_count = results.iter().filter(|r| r.error.is_none()).count();
-    assert!(
-        successful_count >= 4,
-        "Expected at least 4 engines to succeed, got {}",
-        successful_count
-    );
+    // Every production engine must succeed, by name.
+    let failures: Vec<(&str, &str)> = results
+        .iter()
+        .filter_map(|r| r.error.as_deref().map(|e| (r.engine.as_str(), e)))
+        .collect();
+    for engine in PRODUCTION_ENGINES {
+        assert!(
+            results
+                .iter()
+                .any(|r| r.engine == engine && r.error.is_none()),
+            "the production engine {engine} must succeed; failures: {failures:?}"
+        );
+    }
 
     // Assert reasonable recall for successful engines
     for r in results.iter().filter(|r| r.error.is_none()) {
@@ -468,7 +481,7 @@ fn test_all_engines_quick_smoke_test() {
 
     let vectors = generate_vectors(QUICK_VECTOR_COUNT, DIMENSION, 42);
     let query = generate_vectors(1, DIMENSION, 123)[0].clone();
-    let mut successful_engines = 0usize;
+    let mut passed: Vec<&str> = Vec::new();
 
     for engine in engines {
         println!("\n  Testing {}...", engine.to_uppercase());
@@ -513,7 +526,7 @@ fn test_all_engines_quick_smoke_test() {
         };
 
         assert!(!results.is_empty(), "{} returned no results", engine);
-        successful_engines += 1;
+        passed.push(engine);
         println!(
             "    {} returned {} results",
             engine.to_uppercase(),
@@ -521,11 +534,13 @@ fn test_all_engines_quick_smoke_test() {
         );
     }
 
-    assert!(
-        successful_engines >= 4,
-        "Expected at least 4 engines to pass smoke test, got {}",
-        successful_engines
-    );
+    // Each production engine passed; nothing else counts for it.
+    for engine in PRODUCTION_ENGINES {
+        assert!(
+            passed.contains(&engine),
+            "the production engine {engine} must pass the smoke test; passed: {passed:?}"
+        );
+    }
 
     println!("\n{:-^60}", " ALL ENGINES PASSED ");
 }

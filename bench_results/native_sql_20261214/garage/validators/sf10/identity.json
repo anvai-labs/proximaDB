@@ -1,0 +1,29 @@
+{
+  "program": "f70f7a731d49291c6d93517685911a6f383b3bef999cac5f407ea7191902db9c",
+  "tickets": "74562b402eca5279a0163cd8ebf901e5b7e3d517a420d33c904ed6b41f57e500",
+  "scale": 10,
+  "smoke": false,
+  "fixture_sha256": "afef700655123cff69b84f8792c3437839517171586b0590fbf79fb5f0439e60",
+  "table_uuid": "6402abe9-1d73-4cb6-9ab0-011942996cbe",
+  "layouts": [
+    {
+      "pin": 1,
+      "width": 1,
+      "manifests": 123,
+      "list_sha256": "f14d3ba5d2ee112fe4a2756c47dece7b1dbb736e6230aa595c1cb4c013e88161",
+      "list_bytes": 11481,
+      "child_bytes": 774283
+    },
+    {
+      "pin": 5,
+      "width": 123,
+      "manifests": 1,
+      "list_sha256": "0be08a8a02dc6b6918a7fd7f756351a08a3002ffc93cfbb5b345473a57887893",
+      "list_bytes": 1719,
+      "child_bytes": 94622
+    }
+  ],
+  "files": 123,
+  "data_validators": 123,
+  "rows": 28800991
+}

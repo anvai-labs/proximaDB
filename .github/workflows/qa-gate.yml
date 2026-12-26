@@ -278,7 +278,7 @@ jobs:
         # --features io-trace: the paired-evidence cohort gate is fail-closed
         # without it (cache probes no-op ⇒ outcome=unknown ⇒ zero admissible
         # pairs). Mirrors the ci.yml sift-recall-ratchet contract.
-        run: cargo test --release --features io-trace --test sift_pax_recall_ratchet_test --no-run
+        run: cargo test --release --features io-trace --test sift_pax_recall_ratchet_test --test ann_quality_eval --no-run
       - name: Run SIFT PAX recall ratchet (N=${{ inputs.sift_n || '100000' }})
         env:
           PROXIMADB_SIFT_DATASET_DIR: /home/runner/sift1m
@@ -303,6 +303,19 @@ jobs:
         # wrapper that exports it would reintroduce parallelism -- and the three
         # arms in this file do share process-global PAX gates with no mutex.
         run: cargo test --release --features io-trace --test sift_pax_recall_ratchet_test -- --test-threads=1 --nocapture
+      # TD-QTIER-1: the ANN quality eval beside the recall ratchet. Output rubric
+      # (recall floors, every hit satisfies the filter) and trajectory rubric
+      # (route, GETs and bytes per query inside budget, recall does not fall as
+      # the shortlist grows). It runs at its own fixed scale, 10k rows and 100
+      # queries, so its byte budgets mean the same thing on every promotion
+      # whatever `sift_n` the ratchet above was given.
+      - name: Run ANN quality eval (N=10000)
+        env:
+          PROXIMADB_SIFT_DATASET_DIR: /home/runner/sift1m
+          PROXIMADB_SIFT_N: "10000"
+          PROXIMADB_SIFT_QUERIES: "100"
+          PROXIMADB_RECALL_DATASET_REQUIRED: "1"
+        run: cargo test --release --features io-trace --test ann_quality_eval -- --test-threads=1 --nocapture
 
   # Validate the object-store access-tier cost lever (TD-168/TD-173) against REAL
   # cloud APIs via emulators — Azurite (Azure), LocalStack (S3), fake-gcs (GCP) — the
@@ -502,14 +515,9 @@ jobs:
   cloud-emulator-object-store:
     name: Cloud object-store emulators (Azurite/LocalStack/fake-gcs)
     runs-on: ubuntu-latest
-    # The --all scope compiles the full main crate under CARGO_BUILD_JOBS=2 (see
-    # scripts/run_cloud_emulator_tests.sh) — a middle ground that stays off the 16GB
-    # runner's OOM cliff while halving the old jobs=1 ~35-40m serialized compile that
-    # grew past this budget and got cancelled mid-build (#882). sccache (below)
-    # covers the COLD compile that rust-cache misses when Cargo.lock churns (e.g. a
-    # promotion merge) — that cold ~35-40m compile + emulator round-trips pushed this
-    # job past the old 60m cap on #980. 90m leaves headroom for the first (cold) run
-    # while sccache warms; subsequent runs compile far less.
+    # The default --all scope builds the cold-graph integration target and
+    # the mixed-tier recovery server target. Keep resource headroom for the
+    # server build and the three real emulator round-trips.
     timeout-minutes: 120  # was 90 against a 66.1-min green span (1.36x, under the 1.5x policy)
     env:
       RUSTC_WRAPPER: sccache
@@ -537,6 +545,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: "v1-qa-cloud-emulator"
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
       # sccache complements rust-cache: content-addressed per-rustc-invocation, so
       # it hits even when the target/ artifact cache misses (Cargo.lock churn).
       - uses: mozilla-actions/sccache-action@v0.0.11

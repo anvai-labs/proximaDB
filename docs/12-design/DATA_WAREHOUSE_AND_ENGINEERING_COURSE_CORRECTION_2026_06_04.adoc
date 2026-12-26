@@ -182,7 +182,9 @@ surface the Convergence Gate says to justify with data, not speculation. **There
 ship DataFusion-only first; add the `PolarsLocal` arm (P2) ONLY when profiling shows
 DataFusion's small/single-partition OLAP overhead is a *measured* problem.** The
 `ComputeBackend::PolarsLocal` slot stays reserved so the arm can drop in later behind
-a benchmark, without reshaping the seam.
+a benchmark, without reshaping the seam. _Since 2026-12-24 (ADR-105 D8): the slot is removed.
+No Polars dependency existed and nothing selected it; the later mentions of `PolarsLocal` in this
+document describe a plan that was not carried out._
 ====
 
 ### 5.2. Routing Evolution: From Policy to Reinforcement Learning

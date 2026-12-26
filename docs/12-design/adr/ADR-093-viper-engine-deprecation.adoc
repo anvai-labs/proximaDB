@@ -148,7 +148,7 @@ verified empty persisted-VIPER inventory after migration):**
 == Consequences
 
 * The vector portfolio converges on the funded story: SST (Supported,
-  default) + NOVA (columnar-analytics Beta) + HELIX (spatial Beta), with
+  default) + NOVA (columnar-analytics Beta) + HELIX (spatial Beta; Experimental since 2026-12-24, ADR-105 §3.2), with
   AXIS+PAX as the shared read path per ADR-026.
 * Benchmark promotion sweeps stop paying the VIPER tax in stage 1.
   Conformance and compatibility coverage remains until the implementation is

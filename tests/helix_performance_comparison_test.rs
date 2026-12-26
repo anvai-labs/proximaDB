@@ -4,6 +4,8 @@
 //! across various workloads and metrics.
 
 // Import test utilities
+#[path = "common/sst_compaction_fixture.rs"]
+mod fixture;
 #[path = "common/vector_generator.rs"]
 mod vector_generator;
 
@@ -76,7 +78,7 @@ mod performance_comparison_tests {
     }
 
     impl PerformanceMetrics {
-        fn calculate_percentiles(times: &mut Vec<Duration>) -> (Duration, Duration, Duration) {
+        fn calculate_percentiles(times: &mut [Duration]) -> (Duration, Duration, Duration) {
             times.sort();
             let p50 = times[times.len() / 2];
             let p95 = times[times.len() * 95 / 100];
@@ -122,21 +124,28 @@ mod performance_comparison_tests {
         }
     }
 
-    /// Benchmark a storage engine
+    /// Benchmark a storage engine under the collection NAME `collection_name`
     async fn benchmark_engine(
         engine: Arc<dyn UnifiedStorageEngine>,
         vectors: &[ProximaRecord],
         query_vectors: &[Vec<f32>],
-        collection_id: &str,
+        collection_name: &str,
         base_path: &str,
     ) -> PerformanceMetrics {
         let engine_name = engine.engine_name().to_string();
+        // The collection's object id is a decimal catalog id (the compaction
+        // boundary rejects anything else, `CompactionParameters::
+        // get_collection_object_id`); minted here because this target drives
+        // the engines bare, without the catalog that mints one in production.
+        // The name is the caller's.
+        let collection_id = super::fixture::next_object_id();
+        let collection_id = collection_id.as_str();
 
         // Create collection config with storage assignment
         let collection_config = proximadb::proto::proximadb_v1::Collection {
             id: collection_id.to_string(),
             config: Some(proximadb::proto::proximadb_v1::CollectionConfig {
-                name: collection_id.to_string(),
+                name: collection_name.to_string(),
                 dimension: VECTOR_DIMS as u32,
                 distance_metric: Some(DistanceMetric::Euclidean as i32),
                 storage_engine: Some(proximadb::proto::proximadb_v1::StorageEngine::Helix as i32),
@@ -198,6 +207,7 @@ mod performance_comparison_tests {
 
         // Measure query performance
         let mut query_times = Vec::new();
+        let mut answered = 0usize;
         for (idx, query) in query_vectors.iter().enumerate() {
             let query_start = Instant::now();
             let search_params = Arc::new(proximadb::core::search::SearchParams {
@@ -224,7 +234,7 @@ mod performance_comparison_tests {
                     storage_class: None,
                     policy_generation: None,
                     default_access_tier: None,
-                    name: collection_id.to_string(),
+                    name: collection_name.to_string(),
                     embedding_config: None,
                     dimension: VECTOR_DIMS as u32,
                     distance_metric: Some(DistanceMetric::Euclidean as i32),
@@ -264,7 +274,6 @@ mod performance_comparison_tests {
                 "sst" => proximadb::storage::traits::StorageEngineStrategy::Sst,
                 "raptor" => proximadb::storage::traits::StorageEngineStrategy::Raptor,
                 "nova" => proximadb::storage::traits::StorageEngineStrategy::Nova,
-                "swift" => proximadb::storage::traits::StorageEngineStrategy::Swift,
                 _ => proximadb::storage::traits::StorageEngineStrategy::Sst,
             };
 
@@ -296,24 +305,23 @@ mod performance_comparison_tests {
             let results = engine.search_vectors_unified(&ctx).await.unwrap();
 
             // Track empty results
-            if results.is_empty() {
-                if idx == 0 {
-                    eprintln!(
-                        "[WARN] Engine {} returned 0 results on first query - may be cache warmup",
-                        engine_name
-                    );
-                    eprintln!("  storage_assignment.base_location: {}", base_path);
-                    eprintln!(
-                        "  Expected files at: {}/{}/data/*.{}",
-                        base_path,
-                        collection_id,
-                        engine_name.to_lowercase()
-                    );
-                }
+            if results.is_empty() && idx == 0 {
+                eprintln!(
+                    "[WARN] Engine {} returned 0 results on first query - may be cache warmup",
+                    engine_name
+                );
+                eprintln!("  storage_assignment.base_location: {}", base_path);
+                eprintln!(
+                    "  Expected files at: {}/{}/data/*.{}",
+                    base_path,
+                    collection_id,
+                    engine_name.to_lowercase()
+                );
             }
 
             // Verify results when non-empty
             if !results.is_empty() {
+                answered += 1;
                 assert!(
                     results.len() <= K_NEIGHBORS,
                     "Should return at most K neighbors"
@@ -321,6 +329,14 @@ mod performance_comparison_tests {
             }
             query_times.push(query_start.elapsed());
         }
+        // The timings below only mean something for an engine that searches:
+        // one that answers nothing does it quickly and passes both guards.
+        assert_eq!(
+            answered,
+            query_vectors.len(),
+            "{engine_name}: every query over {} vectors must return a result",
+            vectors.len()
+        );
 
         // Calculate percentiles
         let avg_query_time = query_times.iter().sum::<Duration>() / query_times.len() as u32;
@@ -670,7 +686,7 @@ mod performance_comparison_tests {
         engine.do_compact(&compact_params).await.unwrap();
 
         // Query from different clusters and measure performance
-        let cluster_queries = vec![
+        let cluster_queries = [
             vectors[50]
                 .embeddings
                 .first()

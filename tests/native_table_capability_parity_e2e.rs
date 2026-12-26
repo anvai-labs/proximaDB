@@ -155,8 +155,19 @@ async fn body() {
         nested_db.message()
     );
 
+    // DISTINCT ON over a native table with the gate OFF also declines cleanly with
+    // SQLSTATE 0A000 (never silently dropping the modifier or returning wrong rows).
+    let distinct_on_err = client
+        .simple_query("select distinct on (id) id, val from usub2_t order by id, val desc")
+        .await
+        .expect_err("DISTINCT ON on a native table must decline with the gate OFF");
+    let distinct_on_db = distinct_on_err
+        .as_db_error()
+        .unwrap_or_else(|| panic!("expected a server error, got {distinct_on_err}"));
+    assert_eq!(distinct_on_db.code().code(), "0A000");
+
     drop(client);
-    drop(server);
+    server.shutdown().await;
 
     // --- Phase 2: gate ON -------------------------------------------------------
     // SAFETY: see phase 1.
@@ -179,7 +190,7 @@ async fn body() {
         .await
         .expect("insert 2");
 
-    // NOTE: no `ALTER TABLE … MATERIALIZE` anywhere in this test. That is the point.
+    // NOTE: usub2_t is never materialized. That is the point.
     for (label, sql) in CAPABILITY_SHAPES {
         let rows = client.simple_query(sql).await.unwrap_or_else(|e| {
             panic!(
@@ -263,6 +274,195 @@ async fn body() {
     assert_eq!(rows[1].get(1), Some("1"));
     assert_eq!(rows[1].get(2), None, "sample stddev of one value is NULL");
 
-    // SAFETY: restore the default so the process leaves no gate set.
+    // TD-USUB-2 Evidence Gate: full 6-shape value-parity matrix comparing
+    // unmaterialized native tables against identically populated materialized
+    // tables, plus an OLTP point-lookup non-regression check with the gate ON.
+    verify_six_shape_native_vs_materialized_parity(&client).await;
+
+    drop(client);
+    server.shutdown().await;
+
+    // SAFETY: restore the default after the Phase 2 server has shut down so the
+    // single-test process leaves no gate set.
     unsafe { std::env::remove_var("PROXIMADB_NATIVE_TABLE_PROVIDER") };
+}
+
+/// TD-USUB-2 Evidence Gate: assert exact row-by-row value parity between a
+/// never-materialized native table pair and an identically seeded materialized
+/// (`ALTER TABLE … MATERIALIZE`) control pair across all 6 required SQL shapes
+/// (CTE, window function, INNER + LEFT JOIN, correlated subquery, EXISTS,
+/// DISTINCT ON), plus an OLTP point-lookup non-regression check.
+async fn verify_six_shape_native_vs_materialized_parity(client: &tokio_postgres::Client) {
+    for (items, dims) in [
+        ("usub2_nat_items", "usub2_nat_dims"),
+        ("usub2_mat_items", "usub2_mat_dims"),
+    ] {
+        client
+            .batch_execute(&format!(
+                "CREATE TABLE {items} (id BIGINT, grp BIGINT, val BIGINT);
+                 CREATE TABLE {dims} (grp BIGINT, label TEXT, active BIGINT);
+                 INSERT INTO {dims} (grp, label, active) VALUES
+                   (1, 'alpha', 1),
+                   (2, 'beta', 0),
+                   (3, 'gamma', 1);
+                 INSERT INTO {items} (id, grp, val) VALUES
+                   (1, 1, 5),
+                   (2, 1, 20),
+                   (3, 1, 35),
+                   (4, 2, 12),
+                   (5, 2, 40),
+                   (6, 3, 20),
+                   (7, 99, 15);"
+            ))
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "seed parity fixture ({items}, {dims}): {}",
+                    pg_server::db_err(&e)
+                )
+            });
+    }
+
+    // Materialize ONLY the control pair; usub2_nat_* remain purely native.
+    client
+        .batch_execute(
+            "ALTER TABLE usub2_mat_items MATERIALIZE; ALTER TABLE usub2_mat_dims MATERIALIZE;",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("materialize control pair: {}", pg_server::db_err(&e)));
+
+    let inner_join_expected = pg_server::owned_rows(&[
+        &["1", "alpha", "5"],
+        &["2", "alpha", "20"],
+        &["3", "alpha", "35"],
+        &["4", "beta", "12"],
+        &["5", "beta", "40"],
+        &["6", "gamma", "20"],
+    ]);
+    let mut left_join_expected = inner_join_expected.clone();
+    left_join_expected.push(vec!["7".into(), String::new(), "15".into()]);
+
+    type ParityCase = (&'static str, fn(&str, &str) -> String, Vec<Vec<String>>);
+    let cases: [ParityCase; 7] = [
+        (
+            "cte",
+            |items, _| {
+                format!(
+                    "WITH hot AS (SELECT id, grp, val FROM {items} WHERE val > 10) \
+                     SELECT id, grp, val FROM hot ORDER BY id"
+                )
+            },
+            pg_server::owned_rows(&[
+                &["2", "1", "20"],
+                &["3", "1", "35"],
+                &["4", "2", "12"],
+                &["5", "2", "40"],
+                &["6", "3", "20"],
+                &["7", "99", "15"],
+            ]),
+        ),
+        (
+            "window",
+            |items, _| {
+                format!(
+                    "SELECT id, val, val - lag(val) OVER (ORDER BY id) AS delta, \
+                     rank() OVER (ORDER BY val DESC, id ASC) AS rnk \
+                     FROM {items} ORDER BY id"
+                )
+            },
+            pg_server::owned_rows(&[
+                &["1", "5", "", "7"],
+                &["2", "20", "15", "3"],
+                &["3", "35", "15", "2"],
+                &["4", "12", "-23", "6"],
+                &["5", "40", "28", "1"],
+                &["6", "20", "-20", "4"],
+                &["7", "15", "-5", "5"],
+            ]),
+        ),
+        (
+            "inner_join",
+            |items, dims| {
+                format!(
+                    "SELECT i.id, d.label, i.val \
+                     FROM {items} i INNER JOIN {dims} d ON i.grp = d.grp ORDER BY i.id"
+                )
+            },
+            inner_join_expected,
+        ),
+        (
+            "left_join",
+            |items, dims| {
+                format!(
+                    "SELECT i.id, d.label, i.val \
+                     FROM {items} i LEFT JOIN {dims} d ON i.grp = d.grp ORDER BY i.id"
+                )
+            },
+            left_join_expected,
+        ),
+        (
+            "correlated_subquery",
+            |items, _| {
+                format!(
+                    "SELECT i.id, i.val FROM {items} i \
+                     WHERE i.val > (SELECT avg(i2.val) FROM {items} i2 WHERE i2.grp = i.grp) \
+                     ORDER BY i.id"
+                )
+            },
+            pg_server::owned_rows(&[&["3", "35"], &["5", "40"]]),
+        ),
+        (
+            "exists",
+            |items, dims| {
+                format!(
+                    "SELECT i.id, i.val FROM {items} i \
+                     WHERE EXISTS (SELECT 1 FROM {dims} d WHERE d.grp = i.grp AND d.active = 1) \
+                     ORDER BY i.id"
+                )
+            },
+            pg_server::owned_rows(&[&["1", "5"], &["2", "20"], &["3", "35"], &["6", "20"]]),
+        ),
+        (
+            "distinct_on",
+            |items, _| {
+                format!(
+                    "SELECT DISTINCT ON (grp) grp, id, val \
+                     FROM {items} ORDER BY grp, val DESC, id ASC"
+                )
+            },
+            pg_server::owned_rows(&[
+                &["1", "3", "35"],
+                &["2", "5", "40"],
+                &["3", "6", "20"],
+                &["99", "7", "15"],
+            ]),
+        ),
+    ];
+
+    for (label, build_sql, expected) in cases {
+        let nat_sql = build_sql("usub2_nat_items", "usub2_nat_dims");
+        let mat_sql = build_sql("usub2_mat_items", "usub2_mat_dims");
+        let nat_rows = pg_server::rows(client, &nat_sql).await;
+        let mat_rows = pg_server::rows(client, &mat_sql).await;
+        assert!(
+            !nat_rows.is_empty(),
+            "`{label}` must return non-empty results on native tables"
+        );
+        assert_eq!(
+            nat_rows, mat_rows,
+            "`{label}` native vs materialized value parity mismatch"
+        );
+        assert_eq!(
+            nat_rows, expected,
+            "`{label}` returned unexpected values on both native and materialized tables"
+        );
+    }
+
+    // OLTP point-lookup non-regression check with PROXIMADB_NATIVE_TABLE_PROVIDER=1.
+    let point = pg_server::rows(client, "SELECT id, val FROM usub2_nat_items WHERE id = 2").await;
+    assert_eq!(
+        point,
+        vec![vec!["2".to_string(), "20".to_string()]],
+        "plain OLTP point-lookup on a native table must stay exact with the gate ON"
+    );
 }

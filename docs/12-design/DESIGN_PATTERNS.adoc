@@ -4,6 +4,8 @@
 :icons: font
 :sectnums:
 
+NOTE: The B-Tree section and the engine-factory diagram describe the SWIFT engine, which was removed on 2026-12-22 (#2764). They stay as pattern descriptions and do not describe the current engine set; that is in link:../SUPPORTED_SURFACE.adoc[the support contract].
+
 == Overview
 
 This document catalogs the design patterns used in ProximaDB, patterns planned for adoption, and anti-patterns to avoid. It serves as a reference for contributors and architects extending the system.

@@ -1944,17 +1944,15 @@ impl DocumentService {
         }
 
         // Verify collection exists
-        let _collection_meta = match self
-            .get_collection(collection)
-            .await?
-            .ok_or_else(|| anyhow!("Collection '{}' not found", collection))
-        {
-            Ok(meta) => meta,
-            Err(e) => {
-                self.record_query_metrics(start, true).await;
-                return Err(e);
-            }
-        };
+        if self.get_collection(collection).await?.is_none() {
+            self.record_query_metrics(start, true).await;
+            // Typed, so a request boundary can answer 404; named as the caller
+            // knows it, without the tenant this layer's key carries.
+            let (_, requested) = unscope_document_collection(collection);
+            return Err(
+                proximadb_search_types::client_argument::CollectionNotFound::new(requested).into(),
+            );
+        }
 
         // Execute query
         #[cfg(feature = "canonical-document-store")]

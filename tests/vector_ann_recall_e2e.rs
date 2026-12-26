@@ -13,14 +13,15 @@
 //!   cargo test --test vector_ann_recall_e2e -- --nocapture
 
 use std::collections::HashSet;
-use std::net::TcpListener;
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::time::sleep;
+
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::TestPgServer;
 
 /// Mean recall@k floor (ratchet). Measured mean is 1.000 at this scale (small N
 /// is exact/brute-force-served); 0.90 leaves headroom for cross-platform float
@@ -31,78 +32,6 @@ const DIM: usize = 32;
 const N: usize = 300;
 const TOP_K: usize = 10;
 const N_QUERIES: usize = 20;
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let p = l.local_addr().expect("addr").port();
-    drop(l);
-    p
-}
-
-struct VecServer {
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp: TempDir,
-}
-
-impl VecServer {
-    async fn start() -> anyhow::Result<Self> {
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let flight_port = free_port();
-        let pg_port = free_port();
-        let tmp = TempDir::new()?;
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.arrow_flight_port = flight_port;
-        config.api.pg_port = Some(pg_port);
-        config.api.unified_mode = false;
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp.path().display());
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()?;
-        let health = format!("http://127.0.0.1:{rest_port}/health");
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http.get(&health).send().await {
-                Ok(r) if r.status().is_success() => break,
-                _ if std::time::Instant::now() > deadline => anyhow::bail!("REST not ready"),
-                _ => sleep(Duration::from_millis(100)).await,
-            }
-        }
-        Ok(Self {
-            rest_port,
-            db: Some(db),
-            _tmp: tmp,
-        })
-    }
-    fn base(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-}
-
-impl Drop for VecServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
-
 /// Deterministic pseudo-random vector (splitmix64-seeded) — distinct directions
 /// so brute-force top-k is a real ranking, stable across runs without a PRNG dep.
 fn gen_vec(seed: u64, dim: usize) -> Vec<f32> {
@@ -170,13 +99,13 @@ fn ids_from_search_body(body: &Value) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vector_ann_recall_at_k() {
-    let server = VecServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
         .build()
         .unwrap();
-    let base = server.base();
+    let base = server.rest_url();
 
     let coll = format!(
         "ann_recall_{}",
@@ -328,13 +257,13 @@ async fn recall_and_leaks(
 /// LIVE set holds across vector flushes without accidentally retiring tombstone batches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vector_ann_recall_under_deletes_and_compaction() {
-    let server = VecServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
         .build()
         .unwrap();
-    let base = server.base();
+    let base = server.rest_url();
     let coll = format!(
         "ann_del_recall_{}",
         std::time::SystemTime::now()
@@ -401,9 +330,7 @@ async fn vector_ann_recall_under_deletes_and_compaction() {
     // Phase B — publish vector-only batches. Tombstone-only batches remain in WAL
     // because the default immutable PAX format cannot represent them safely.
     server
-        .db
-        .as_ref()
-        .expect("db handle")
+        .db()
         .force_flush_collection(&coll)
         .await
         .expect("force flush");
@@ -457,9 +384,7 @@ async fn vector_ann_recall_under_deletes_and_compaction() {
     }
     sleep(Duration::from_millis(750)).await;
     server
-        .db
-        .as_ref()
-        .expect("db handle")
+        .db()
         .force_flush_collection(&coll)
         .await
         .expect("force flush 2");

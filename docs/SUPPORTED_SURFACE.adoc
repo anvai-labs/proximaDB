@@ -2,7 +2,7 @@
 :toc: left
 :toclevels: 2
 :icons: font
-:last-updated: 2026-11-03
+:last-updated: 2026-12-24
 // status-as-of: 2026-11-01
 // The status-as-of tag above is checked by scripts/check_status_as_of.py (wired into
 // `make work-commit-check`): re-verify the support tiers against HEAD, then bump it.
@@ -48,6 +48,38 @@ marking themselves historical, aspirational, or implementation-only:
 
 The Technical Debt Register tracks _implementation state_, which can run ahead of support
 level; this contract wins on any disagreement about what is customer-facing.
+
+== Terms
+
+Decided by the owner on 2026-12-24 (ADR-105 §3.2). New pages use these words; existing pages change
+when they are next edited, and no wire name changes with this section.
+
+[cols="1,3", options="header"]
+|===
+| Term | Meaning
+
+| *Table*
+| The one object a user creates and queries. It has columns and rows, and usually a primary key, in
+  a namespace owned by a tenant.
+
+| *Collection*
+| A table created through the vector API (REST v2, gRPC, the SDKs): it has a vector column and is
+  searched by vector. "Collection" stays the name on those surfaces (`/api/v2/collections`, the
+  `Collection` messages). It is a kind of table, not a second kind of object (one table namespace across pgwire and
+  REST was decided on 2026-12-16, TD-CONN-1). Reading such a
+  table from SQL is incomplete today: TD-SQLCOLL-1 lists what works and what does not.
+
+| *System tables*
+| The tables the database owns, which describe or govern it. This replaces "metadata tables" as
+  the name. Today they are the catalog relations a SQL client reads through `pg_catalog` and
+  `information_schema`: the PostgreSQL reference covers the `pg_catalog` views psql needs, and
+  `SHOW TABLES` and `information_schema.tables` do not yet list every table correctly
+  (TD-SQLCOLL-1, the TD of roadmap gate G2's row "Collections are SQL tables"). ADR-018 expects
+  tenant tier, DR policy, RBAC, audit and billing records to be hosted as tables of this kind.
+|===
+
+The wire names of the vector API are not renamed. Whether they ever are is decided at roadmap gate
+G4, from usage (TD-SHAPE-1 S14).
 
 == MVP Trust Corridor
 
@@ -160,7 +192,7 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
 | *REST `POST /api/v2/query`* (unified query port)
 | *UQL* (unified multi-modal), *Federated* SQL extensions, *AQL*
 | ProximaDB-native cross-modal queries (vector + graph + relational) that SQL cannot express.
-| UQL/Federated Beta; AQL Planned
+| UQL/Federated Beta; AQL Planned. Frozen (ADR-105 D8; <<frozen-surfaces>>): UQL and the federated SQL extensions take no new features, and AQL is not started.
 
 | *gRPC `proximadb.v2.ProximaGraphService`*
 | Node/edge/query/traversal/shortest-path/stats + analytic
@@ -173,7 +205,7 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
 | Declarative graph query — supported openCypher subset (single-node patterns
   and linear traversal chains with equality property constraints) on v2 (TD-124).
 | Now on v2 `ProximaGraphService`. GREMLIN reserved/unbacked.
-| Beta (subset)
+| Beta (subset). The subset does not grow before roadmap gate G2 decides it, under the row "Documents and graph as projections" (ADR-105 D8).
 
 | *Legacy graph `ExecuteHybridQuery` / `CreateGraphWithEngine` / `GetPulsarStats` names*
 | Cross-modality hybrid query; engine-typed graph create; PULSAR stats
@@ -194,16 +226,21 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
 | *MLflow wire* (`/api/2.0/mlflow[-artifacts]/*`, `/api/3.0/mlflow/traces/*`)
 | OSS-bundled, opt-in
 | MLflow 2.x tracking/registry/artifacts plus the implemented MLflow 3.16 client paths for 3.x traces and logged models, as a compatibility wire over the tenant-scoped RunStore (registry lowers to xCatalog read-only; spans ride the artifacts proxy). Deferred 3.x endpoints are listed in TD-MLOPS-2. Real-client conformance is ratcheted per client generation (TD-MLOPS-1/2).
-| Unset `PROXIMADB_MLFLOW_COMPAT_ENABLE` ⇒ absent (platform 404). MLflow's REST is the external contract, NOT our OpenAPI.
+| Unset `PROXIMADB_MLFLOW_COMPAT_ENABLE` ⇒ absent (platform 404). MLflow's REST is the external contract, NOT our OpenAPI. Frozen (ADR-105 D3; <<frozen-surfaces>>).
 
 | *MLflow UI* (`/mlflow-ui`)
 | OSS-bundled, opt-in
 | Vendored stock MLflow 3.16.0 UI (Apache-2.0), same gate + non-default `mlflow-ui` cargo feature; statics and ajax-api aliases mount together before auth layers (mount-is-the-contract).
-| Solo-user posture today; a future OIDC middleware gates UI and API together (TD-MLOPS-3, TD-SSO-2 pointer).
+| Solo-user posture today; a future OIDC middleware gates UI and API together (TD-MLOPS-3, TD-SSO-2 pointer). Frozen (ADR-105 D3; <<frozen-surfaces>>).
 |===
 
 [NOTE]
 ====
+* SQL is the query language that gains features now (ADR-105 D8). UQL and the federated SQL
+  extensions take no new features, AQL is not started, and the openCypher subset and PromQL keep
+  their current subsets. Whether openCypher grows is decided at roadmap gate G2 (the row
+  "Documents and graph as projections"); whether PromQL grows is decided after G4, where the
+  roadmap places observability.
 * pgwire is *SQL-only* and cannot serve UQL/AQL/Cypher; those non-SQL languages require the
   unified query port (`/api/v2/query`) or the graph service — they are not replaceable by pgwire.
 * SQL is served by *three adapters over one execution authority* (TD-121/TD-135).
@@ -225,8 +262,9 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
   DataFusion/Volcano); DDL (CREATE/ALTER/DROP) and DML (INSERT/UPDATE/DELETE) route through the
   *same* tenant-scoped `DdlService`/`DmlService` seams — all scoped to the `x-tenant-id` tenant
   (TD-064). *Out of scope on gRPC:* multi-statement transactions — the RPC is single-statement.
-  It is *not* deprecated. For large
-  columnar result sets prefer Arrow Flight.
+  It is *not* deprecated. Arrow Flight supports specific columnar operations.
+  The link:../integrations/anvai-reader/qualification/native-sql/DELIVERY.md[named native read experiment]
+  is local qualification only. There is no deployed Flight SQL endpoint for arbitrary SQL.
 * A `SELECT` without a `FROM` (`SELECT 1`, `SELECT 1 + 1 AS two`, `SELECT now()`, `(SELECT 1)
   UNION SELECT 2`) is *evaluated*, never echoed back as text, on every SQL surface — pgwire, REST
   `POST /api/v2/sql`, gRPC `ExecuteQuery` and the unified query port MCP uses. The relational
@@ -338,6 +376,89 @@ for evidence/provenance, and event/history records for temporal state. The v1
 | Do not market as implemented.
 |===
 
+[[frozen-surfaces]]
+== Frozen surfaces
+
+The owner accepted this list on 2026-12-23 (ADR-105 D3). _Frozen_ means the code is compiled and
+kept, takes no new features, and is to run outside the default test lanes. It is not deletion: a
+frozen surface is removed only with product sign-off. A fix for wrong results, lost rows or a
+broken transaction invariant is not blocked by the freeze or by the stop rule (ADR-105 §3.2 R6). A frozen
+surface keeps the tier it has in the tables of this document; the word _Frozen_ is added to its
+row where it has one. This section is the one place the list is kept. The code column names the
+main paths of each surface and is not exhaustive.
+
+[cols="2,3,3", options="header"]
+|===
+| Surface | Main code paths | Row in this document
+
+| `src/cluster` and the `cluster` feature (frozen since ADR-084 D2, which makes multi-node distribution a commercial and operations capability)
+| `src/cluster`, `crates/platform/proximadb-runtime/src/cluster`. D3 does not name `src/query/distributed`, and it is not listed here.
+| "Distributed cluster execution" (Experimental), in the matrix and in the Experimental list
+
+| Observability engine
+| `crates/modalities/proximadb-observability-engine` (the crate D3 names), with `src/observability`, `crates/modalities/proximadb-observability` and `crates/query/proximadb-observability-query`. The engine crate also holds the query-scoped I/O trace, metering and route-explain modules, which the co-design rules require every new reader and writer to extend; the owner ruled on 2026-12-24 that the freeze does not cover them (ADR-105 §3.2). Moving them out of this crate is TD-OBSXTRACT-1.
+| "Observability ingestion and query" (Beta)
+
+| Legacy federated path (TD-FEDPATH-1)
+| `src/query/federated`
+| "Federated SQL over function-backed sources" (Beta)
+
+| RL planner
+| `src/query/rl_planner`, `crates/query/proximadb-rl-reward`
+| none
+
+| Ledger modality
+| `crates/modalities/proximadb-ledger`, `src/network/grpc/v2/ledger_service.rs`
+| none
+
+| MLflow wire and UI
+| `src/network/rest/mlflow`, `src/services/mlflow_run_store.rs`, `third_party/mlflow-ui`
+| "MLflow wire", "MLflow UI" (OSS-bundled, opt-in)
+
+| Spark, Trino, Hadoop and DuckDB connectors
+| `src/connectors`, `crates/binding/proximadb-spark-jni`, `crates/binding/proximadb-embedded/src/spark.rs`, `clients/jvm/spark-connector`
+| the three connector items under "Experimental in the current release"
+
+| Embedded bindings other than Python
+| `clients/go-embedded`, `clients/java-embedded`, `clients/nodejs-embedded`, and their Rust side in `crates/binding/proximadb-embedded/src` (`java.rs`, `nodejs.rs`, `c_ffi.rs`); `python.rs` in that crate is not frozen
+| none
+
+| Query languages other than SQL (ADR-105 D8)
+| `crates/query/proximadb-uql`, `src/query/unified/uql.rs`, `src/query/aql`. UQL and the federated SQL extensions take no new features and AQL is not taken further; the openCypher subset and PromQL keep their current subsets
+| "UQL, Federated SQL extensions, AQL" under Query Surfaces
+
+| Distribution design (ADR-102 D5, ADR-103), until the scorecard's three-workload trigger
+| design documents; no code path of its own
+| none
+|===
+
+The DuckDB _connector_ is frozen; DuckDB as a local compute route (ADR-059) is a different thing
+and is not on this list. The owner ruled on 2026-12-24 (ADR-105 §3.2) where the tests go: the
+tests of frozen surfaces run in the qa→main lane only, because the code still ships and is tested
+before a release, and they leave the feat→develop and develop→qa lanes.
+
+Moved so far (2026-12-25):
+
+* the four Rust integration targets in `scripts/frozen_surface_tests.txt` (two for `src/cluster`,
+  one for the MLflow run store, one for the RL planner) run in the CI job
+  `rust-integration-test-frozen`;
+* the connectors contract gates, the Spark JNI smoke test and the MLflow conformance suite run at
+  qa→main.
+
+Each of these also runs on a pull request that changes the surface's own code or tests, or the
+job's own CI definition. That is the author's reading, not ruled: R6 lets a fix into a frozen surface when a failing test shows the
+defect, and that test has to run on the fix's pull request. The consequence of the ruling itself:
+a change elsewhere that breaks a frozen surface (for example an OpenAPI change the connectors do
+not follow) is found at qa→main, not on the pull request that made it.
+`scripts/check_frozen_test_lanes.py` fails when a listed target runs in another job or one of the
+four job conditions changes.
+
+Not moved yet: the unit tests inside the frozen crates and modules, the Python and JVM suites of
+frozen surfaces, the MLflow leg of the qa-gate emulator tests, and the tests of the ledger,
+observability, UQL/AQL and non-Python embedded-binding surfaces, which have not been listed
+(TD-SHAPE-1 S2).
+
+
 == Current Matrix
 
 |===
@@ -356,11 +477,11 @@ for evidence/provenance, and event/history records for temporal state. The v1
 | Federated SQL over function-backed sources
 | Beta
 | `VECTOR_SEARCH(...)`, `GRAPH_QUERY(...)`, `DOCUMENT_QUERY(...)`, `LOGS(...)`, and `METRICS(...)` run through the federated engine with cache support. Phase 2.5: pipeline-based execution, morsel-driven parallelism, Arrow-native cross-model format for LATERAL joins, batch SIMD distance.
-| Strongest on function-backed sources; generic relational scans and remote distributed execution are still incomplete.
+| Strongest on function-backed sources; generic relational scans and remote distributed execution are still incomplete. Frozen (ADR-105 D3; <<frozen-surfaces>>).
 
 | Operator compaction (`COMPACT TABLE ... [FULL]`, `POST /api/v2/collections/{id}/compact`, Flight `"compact_collection"` with `"full": true`)
 | Beta
-| Cross-level collapse toward `[storage.compaction_config] full_target_segments` (TD-COMPACT-14). Operator class like suspend/resume: tenant-scoped, `SystemAdmin | ConfigureSystem | MaintainCollections` when an authenticated context is present; the REST endpoint is not part of the published OpenAPI spec.
+| Cross-level collapse toward `[storage.compaction_config] full_target_segments` (TD-COMPACT-14). Operator class like suspend/resume: tenant-scoped, `SystemAdmin \| ConfigureSystem \| MaintainCollections` when an authenticated context is present; the REST endpoint is not part of the published OpenAPI spec.
 | Plain `COMPACT` runs one explicit policy pass (never disarmed by `compaction:off`); FULL is synchronous with a `full_timeout_ms` request budget.
 
 | Document CRUD, query, and aggregation
@@ -376,7 +497,7 @@ for evidence/provenance, and event/history records for temporal state. The v1
 | Observability ingestion and query
 | Beta
 | Logs, metrics, and traces ingestion exist alongside full-text log search, PromQL execution, CHRONO integration, and canonical observability record mapping.
-| Canonical observability replay into shared record storage is not yet the default. Alerting, operator workflow depth, and some gRPC query mappings remain incomplete.
+| Canonical observability replay into shared record storage is not yet the default. Alerting, operator workflow depth, and some gRPC query mappings remain incomplete. Frozen (ADR-105 D3; <<frozen-surfaces>>).
 
 | Security runtime
 | Beta
@@ -396,7 +517,7 @@ for evidence/provenance, and event/history records for temporal state. The v1
 | Distributed cluster execution
 | Experimental
 | Raft internals, shard planning, and routing foundations exist.
-| RPC transport and remote execution still contain placeholder or partial implementations.
+| RPC transport and remote execution still contain placeholder or partial implementations. Frozen (ADR-105 D3; <<frozen-surfaces>>).
 
 | Time-series and event foundations
 | Beta
@@ -430,8 +551,8 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 
 | SST
 | Supported
-| Supported engine (`StorageEngineStrategy::Sst`, factory `create_sst`); REST/gRPC creates that omit the engine are auto-routed to SST since v0.5.0 (TD-ENGSEL-1, P5a — pinned by `rest_v2_create_without_engine_defaults_to_sst`, itself on the ci_lane burn-down baseline until wired into a lane); before that they went to the Beta HELIX engine. Hybrid columnar OLTP/LSM over PAX blocks; serves the Supported vector surface.
-| The safe default for adoption and examples.
+| Supported engine (`StorageEngineStrategy::Sst`, factory `create_sst`); REST/gRPC creates that omit the engine are auto-routed to SST since v0.5.0 (TD-ENGSEL-1, P5a — pinned by `rest_v2_create_without_engine_defaults_to_sst`, itself on the ci_lane burn-down baseline until wired into a lane); before that they went to the Beta HELIX engine. Hybrid columnar OLTP/LSM over PAX blocks; serves the Supported vector surface. Vector search is the quantized cascade and it is on by default: RaBitQ 1-bit codes are written at flush with no index build or training, scanned in one ranged GET, reranked on a co-located SQ8 tier, and filtered before any vector is read (ADR-062, ADR-065, ADR-089). An exact-f32 tier is stored by default for exact point reads; the cascade does not read it. Per-collection codec override: `pax_vector_quant`.
+| The safe default for adoption and examples. Measured recall@10 on SIFT1M with 9 L0 segments (2026-12-18): 0.987, ledger entry `quant_matrix_default_cascade_sift1000000` in `BENCHMARK_EVIDENCE.toml`; on 384-d text embeddings (MiniLM, cosine, 299,900 rows, 2026-12-23) 0.981 with 9 L0 segments and 0.899 once compacted into one on local disk (the cells written for a cloud store differ and are not measured), ledger entries `quant_matrix_hn_minilm_384d_cosine_after_qtier9` and `quant_matrix_cosine_stage1_hn_minilm_384d` (TD-QTIER-10); with 1,000 queries the compacted figure is 0.870 to 0.872 with that default and 0.917 to 0.921 since the cell-ranking width became 64 on 2026-12-24 (`quant_cell_ranking_width_64_default`); the ratchet harness read 0.992 on 2026-06-30 on the layout of that build (`pax_rabitq_sq8_sift1m_recall_at_10`).
 
 | VIPER
 | Removed
@@ -439,14 +560,14 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 | Do not reference in new code or docs except as removed. Columnar analytics: NOVA; warehouse analytics: the DataFusion/Parquet path.
 
 | HELIX
-| Beta
+| Experimental
 | `Helix` variant, factory-reachable, ungated. Spatial-locality vector storage (Hilbert-curve clustering, zone maps).
-| Same Beta cap as NOVA; see also TD-HELIX-1.
+| Demoted from Beta by the owner on 2026-12-24 (ADR-105 §3.2; D3 asked that HELIX be fixed or demoted). The 2% recall defect of TD-HELIX-3 is recorded as fixed on 2026-12-22. Open, and the reason for the demotion: in the default mode above 100,000 records or 64 MiB of vectors a superseded copy can be returned and a pruned search has low recall on data without clusters (two of the three items under "Still open" in TD-HELIX-3; the third is not about result quality); TD-HELIX-1; TD-HELIX-2. HELIX returns to Beta when the superseded-copy case and TD-HELIX-2 are fixed, each shown by a test that failed before the fix. The factory still builds it. No recall figure is claimed.
 
 | NOVA
 | Beta
 | `Nova` variant, factory-reachable, ungated. Columnar analytics engine with hierarchical statistics and integrated quantization.
-| Same Beta cap as HELIX/NOVA.
+| Beta: implemented, with known gaps; no recall figure is claimed.
 
 | TST (TimeSeries)
 | Beta
@@ -454,19 +575,19 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 | Tier follows the "Time-series and event foundations" row above.
 
 | CEDAR
-| Beta
-| `Cedar` variant, factory-reachable. Document-oriented **compatibility projection** (Columnar Extensible Document Archive) over canonical `ProximaRecord` durable truth.
-| Not a separate durable authority; tier follows the Document row above.
+| Removed
+| `Cedar` proto variant retained for wire compatibility; factory rejects it. Retired in favor of `CanonicalDocumentStore`.
+| Do not reference in new code or docs except as retired.
 
 | SWIFT
-| Experimental
-| `Swift` variant; factory gated behind the `experimental-engines` feature. Hierarchical superblock architecture.
-| Marked incomplete in its own header (30+ deferred items); slated for removal in v1.0 unless completed. Do not market.
+| Removed
+| `Swift` proto variant retained for wire compatibility; factory rejects it (ADR-096 §3).
+| Do not reference in new code or docs except as retired.
 
 | RAPTOR
 | Experimental
 | `Raptor` variant; factory gated behind `experimental-engines`. Row-aligned tiered tensor storage research.
-| Same removal caveat as SWIFT. Do not market.
+| Experimental research engine; do not market.
 
 | EVENTLOG
 | Beta (infrastructure)
@@ -474,13 +595,13 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 | Infrastructure, not a selectable collection engine.
 
 | SEQUOIA
-| Internal
-| No enum variant; direct instantiation only (not factory-reachable). Relational row-store storing typed rows against catalog schema (Phase 1).
-| In development; becomes selectable only when it earns a variant + factory route + tier row.
+| Removed
+| No enum variant; dead in-memory relational stub directory removed (TD-ENGINE-1). Relational SQL executes via DataFusion / Volcano over canonical storage.
+| Do not reference in new code or docs except as removed.
 
 | UNIVERSAL
 | — (not an engine)
-| No variant. Shared distance-compute subsystem (PQ/INT8 kernels, progressive refinement) used by the engines.
+| No variant. Shared distance-compute subsystem (INT8 kernels, PQ kernels, progressive refinement) used by the engines. INT8 answers a real distance since TD-QTIER-7; PQ codes are the nearest centroid of a trained codebook and score through one lookup-table kernel, but the collection settings that name PQ are accepted without reaching this codec, and a codebook does not survive a restart (TD-QTIER-7).
 | Listed to keep the inventory exhaustive; never present as an engine.
 
 | CHRONO
@@ -568,7 +689,8 @@ If a release note or SDK doc implies any of the above works, file a doc fix befo
 These surfaces have code foundations but are not part of the current product story. Release collateral
 must not list them under "supported", "production", or "ready":
 
-* Distributed cluster execution (Raft transport / remote execution placeholders).
+* HELIX storage engine — demoted from Beta on 2026-12-24 (ADR-105 §3.2); see its row in the storage engine matrix for what is open and the condition for its return.
+* Distributed cluster execution (Raft transport / remote execution placeholders). Frozen (ADR-105 D3; <<frozen-surfaces>>).
 * PULSAR and QUASAR graph engines (retired; use ORION).
 * Full SQL parity (ADR-018 Phase 2/3 — Postgres parity).
 * PostgreSQL-style OLTP/HTAP parity: full MVCC transactions, FK/PK/unique/check enforcement,
@@ -587,15 +709,26 @@ must not list them under "supported", "production", or "ready":
   at its first such republication; `PROXIMADB_MATERIALIZE_INCREMENTAL_DV=0` restores full rewrites. Rolling
   back to an older release after that is unsafe (older binaries ignore the vectors): disarm and
   re-MATERIALIZE first.
-* Columnar vector quantization (RaBitQ / SQ8) in PAX vector segments — _flag-gated, default OFF_.
-  Enabled with `PROXIMADB_PAX_VECTOR_SEGMENTS=1` plus `PROXIMADB_PAX_VECTOR_QUANT=rabitq|sq8|auto`
-  (deployment-level env selector; per-collection proto config is the productionization follow-up).
-  Reads are mixed-format-safe — existing ProximaBlocks segments still read back when the flag is on.
-  Codecs/kernels are tested; no per-collection policy or recall SLA is claimed.
+* Vector quantization beyond the default ladder — _experimental_.
+  RaBitQ tier-1, the SQ8 rerank tier, the exact-f32 storage tier and the filter-aware cascade are
+  Supported and on by default (see the SST row of the Storage Engine Matrix).
+  SST collections can opt into exact final polish of the deferred Euclidean or cosine ANN shortlist with
+  `pax_rerank_polish:<c>`. Writing Region E filter columns remains opt-in with
+  `PROXIMADB_PAX_WRITE_FILTER_REGION=1`. Experimental:
+  **TurboQuant** — Cargo feature `experimental-turboquant`; an in-memory AXIS adapter with a `.tq`
+  sidecar, not a PAX segment codec (ADR-021, Proposed). **Product quantization** — complete in
+  memory and not selectable in a collection: codes are assigned by nearest centroid against a
+  trained codebook and scored by lookup tables that give the distance of the reconstruction, for
+  Euclidean, Manhattan, dot product and cosine; there is no PAX PQ region. Measured on its own on
+  SIFT (PQ8, 8 subquantizers, 8 bytes per vector, 100,000 rows, 100 queries): recall@10 0.440
+  against the exact top-10 — far below the default cascade's 0.987 — so it is a shortlist tier to
+  investigate, not a replacement (ledger entry `quant_pq8_recall_sift100000`; TD-QTIER-7 part 2).
+  **AXIS HNSW/IVF** — in-memory indexes, opt-in
+  through `index_configs` (ADR-070). No recall SLA is claimed for any experimental path.
 * Arrow Flight / gRPC service multiplexing as a customer-facing transport.
-* Trino / Spark compute adapters — _scaffolded_ (Spark JNI bridge per TD-097; Trino Flight per TD-098). Structural contract gates land in 2026-05-30 connector sprint (`tests/connectors_flight_contract.rs`); end-to-end wire impl deferred.
-* Hadoop InputFormat / OutputFormat — _write-side wire-true_ (`ProximaRecordWriter::flush_now` posts spec-true `/api/v2/.../records/batch`); read-side unblocked: the records-scan endpoint pages by cursor (TD-099; the cursor-identity 400 fixed 2026-08).
-* DuckDB connector — _Rust-side wire-true for bind / search / insert_ (`src/connectors/duckdb.rs`); DuckDB extension binary compilation + scan-via-Flight are separate follow-ups.
+* Trino / Spark compute adapters — _scaffolded_ (Spark JNI bridge per TD-097; Trino Flight per TD-098). Structural contract gates land in 2026-05-30 connector sprint (`tests/connectors_flight_contract.rs`); end-to-end wire impl deferred. Frozen (ADR-105 D3; <<frozen-surfaces>>).
+* Hadoop InputFormat / OutputFormat — _write-side wire-true_ (`ProximaRecordWriter::flush_now` posts spec-true `/api/v2/.../records/batch`); read-side unblocked: the records-scan endpoint pages by cursor (TD-099; the cursor-identity 400 fixed 2026-08). Frozen (ADR-105 D3; <<frozen-surfaces>>).
+* DuckDB connector — _Rust-side wire-true for bind / search / insert_ (`src/connectors/duckdb.rs`); DuckDB extension binary compilation + scan-via-Flight are separate follow-ups. Frozen (ADR-105 D3; <<frozen-surfaces>>).
 * All "Not Supported in the current release" items above.
 
 == Positioning Guidance
@@ -605,8 +738,8 @@ within that direction:
 
 * MVP wedge: object-storage-native context serving for typed JSON properties and vector retrieval.
 * The SQL front door (pgwire) is the direction and is Beta today; it is not claimed as Supported until
-  it enters the MVP corridor (roadmap v1.0).
-* One canonical REST v2 record path with SST as the Supported single-node engine (set it explicitly until TD-ENGSEL-1 lands).
+  it enters the MVP corridor (read-only SQL first, ADR-105 D2; writes and transactions at roadmap gate G4).
+* One canonical REST v2 record path with SST as the Supported single-node engine (the default for a create that omits the engine since v0.5.0, TD-ENGSEL-1).
 * Best fit today for metadata-aware semantic retrieval without a separate vector/payload join.
 * Not yet a like-for-like replacement for best-in-class distributed vector, graph, document, or observability platforms.
 

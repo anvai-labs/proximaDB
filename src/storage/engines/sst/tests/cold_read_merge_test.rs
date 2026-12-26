@@ -29,54 +29,11 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::core::search::{SearchMode, SearchParams};
-    use crate::proto::proximadb_v1::{
-        Collection, CollectionConfig, StorageAssignment, StorageEngine, VectorRecord,
-    };
-    use crate::storage::engines::sst::{SstConfig, core::SstEngine};
-    use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
+    use crate::proto::proximadb_v1::VectorRecord;
+
+    use super::super::cold_support::{collection, make_engine, record};
     use crate::storage::traits::{FlushParameters, StorageQueryContext, UnifiedStorageFormat};
     use proximadb_distance_kernel::DistanceMetric;
-    use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
-
-    fn collection(id: &str, temp_dir: &TempDir) -> Collection {
-        Collection {
-            id: id.to_string(),
-            config: Some(CollectionConfig {
-                name: id.to_string(),
-                dimension: 4,
-                storage_engine: Some(StorageEngine::Sst as i32),
-                ..Default::default()
-            }),
-            storage_assignment: Some(StorageAssignment {
-                base_location: temp_dir.path().to_str().unwrap().to_string(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }
-    }
-
-    fn record(oid: &str, i: usize) -> VectorRecord {
-        VectorRecord {
-            id: oid.to_string(),
-            vector: vec![i as f32, 0.0, 0.0, 0.0],
-            metadata: HashMap::new(),
-            version: Some(1),
-            timestamp: Some(i as i64),
-            updated_at: None,
-            expires_at: None,
-            source: None,
-        }
-    }
-
-    async fn make_engine(base_path: &str) -> SstEngine {
-        let mut fs_config = FilesystemConfig::default();
-        fs_config.default_fs = Some(format!("file://{base_path}"));
-        let filesystem = Arc::new(FilesystemFactory::create(fs_config).await.unwrap());
-        let distance_compute = Arc::new(UnifiedDistanceCompute::default());
-        SstEngine::new_with_config(SstConfig::default(), filesystem, distance_compute)
-            .await
-            .unwrap()
-    }
 
     /// The collection's data directory as the scan sees it (mirrors
     /// `StorageQueryContext::collection_storage_path`), so file discovery matches.

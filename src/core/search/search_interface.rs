@@ -276,12 +276,25 @@ impl IntegratedSearchOptimizer {
         collection_id: &str,
         _params: &SearchParams,
     ) -> Result<SearchPlan> {
-        // Get collection from port
-        let collection = self
-            .collection_port
-            .get_collection_internal(collection_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Collection not found: {}", collection_id))?;
+        // Resolve the collection within the request tenant (TD-COLLNAME-1
+        // PR-2): a request names its collection inside its tenant's scope, so
+        // another tenant's same-named collection is never picked, and a name
+        // two tenants hold is not an ambiguity error for either. `None` is
+        // explicit internal execution; no scope at all is not found.
+        let request_tenant = crate::query::request_scope::resolution_tenant(collection_id)?;
+        let collection = match request_tenant.as_deref() {
+            Some(tenant) => {
+                self.collection_port
+                    .get_collection(collection_id, Some(tenant))
+                    .await?
+            }
+            None => {
+                self.collection_port
+                    .get_collection_internal(collection_id)
+                    .await?
+            }
+        }
+        .ok_or_else(|| anyhow::anyhow!("Collection not found: {}", collection_id))?;
 
         // Build filterable columns from collection config
         let filterable_columns: Vec<SearchFilterableColumn> =
@@ -414,6 +427,75 @@ impl IntegratedSearchOptimizer {
             supports_range_requests: true,
             file_paths: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::request_scope::{with_internal_scope, with_request_tenant};
+
+    /// TD-COLLNAME-1 PR-2: the search context is built from the collection the
+    /// request tenant resolved, never from a system-wide name lookup. Three
+    /// tenants hold `x`: a search in each tenant's scope builds its context
+    /// from that tenant's `x` (no engine is registered, so each search returns
+    /// no rows — the lookup is what runs), neither is refused as an ambiguous
+    /// name, an internal search takes the default tenant's `x`, and with no
+    /// scope at all the collection is not found.
+    #[tokio::test]
+    async fn two_tenants_hold_one_name_and_each_search_context_is_its_own() {
+        use crate::services::collection::same_name_fixture_tests as same_name_fixture;
+
+        let fixture = same_name_fixture::held_by_three_tenants("x", |_: &str| {
+            crate::proto::proximadb_v1::CollectionConfig {
+                dimension: 3,
+                ..Default::default()
+            }
+        })
+        .await
+        .expect("three tenants hold x");
+        let service = &fixture.service;
+
+        let distance_compute = Arc::new(UnifiedDistanceCompute::new(DistanceMetric::Cosine));
+        let codebook_store = Arc::new(
+            crate::compute::quantization::quantization_engine::InMemoryCodebookStore::new(),
+        );
+        let quantization_engine = Arc::new(UnifiedQuantizationEngine::new(
+            distance_compute.clone(),
+            codebook_store,
+        ));
+        let optimizer = IntegratedSearchOptimizer::new(
+            distance_compute,
+            quantization_engine,
+            service.clone() as Arc<dyn CollectionPort>,
+        );
+        let params = SearchParams {
+            query_vectors: Some(vec![vec![1.0, 0.0, 0.0]]),
+            top_k: Some(5),
+            ..Default::default()
+        };
+
+        for tenant in ["acme", "globex"] {
+            let result = with_request_tenant(tenant, optimizer.search("x", params.clone()))
+                .await
+                .unwrap_or_else(|error| panic!("{tenant} searches x: {error}"));
+            assert_eq!(result.total_count, 0, "no engine is registered");
+        }
+        // Internal execution takes the default tenant's x.
+        with_internal_scope("test", optimizer.search("x", params.clone()))
+            .await
+            .expect("an internal search resolves the default tenant's x");
+        // With no scope at all the collection is not found (fail closed).
+        assert!(
+            optimizer.search("x", params.clone()).await.is_err(),
+            "no scope must not resolve a collection"
+        );
+        // A collection nobody holds is not found in a request either.
+        assert!(
+            with_request_tenant("acme", optimizer.search("zz", params.clone()))
+                .await
+                .is_err()
+        );
     }
 }
 

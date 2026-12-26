@@ -41,6 +41,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -116,7 +117,17 @@ REQUEST_PRICES = {
 }
 
 # The SST `CacheTier` labels (src/storage/engines/sst/metrics.rs TIER_LABELS).
-PAX_TIER_LABELS = ("IdxA", "Ctl", "Meta", "ProbeA", "Surv", "OID", "FiltD", "Rehyd")
+PAX_TIER_LABELS = (
+    "IdxA",
+    "Ctl",
+    "Meta",
+    "ProbeA",
+    "Surv",
+    "OID",
+    "FiltD",
+    "Rehyd",
+    "Polsh",
+)
 # Tiers that read Region D (scalar/metadata blocks): the top-k OID resolve,
 # the filtered Stage F pass and the top-k rehydration.
 REGION_D_TIERS = ("OID", "FiltD", "Rehyd")
@@ -750,10 +761,25 @@ def parse_pax(path: Path, root: Path) -> dict:
     }
 
 
+class UnsettledLayout(RuntimeError):
+    """The store holds a segment that is not published yet."""
+
+
+def published_segments(names: Iterable[str]) -> list[str]:
+    """The PAX segments among `names`. A segment below `__compact/` or
+    `__flush/` is an unpublished copy that no search reads, so the layout is not
+    settled while one exists: the caller waits."""
+    segments = [name for name in names if name.endswith(".pax")]
+    for name in segments:
+        if re.search(r"(^|/)__(compact|flush)/", name):
+            raise UnsettledLayout(f"unpublished segment present: {name}")
+    return segments
+
+
 def pax_geometry(root: Path) -> dict:
-    segments = [
-        parse_pax(path, root) for path in sorted(root.rglob("*.pax")) if path.is_file()
-    ]
+    files = sorted(path for path in root.rglob("*.pax") if path.is_file())
+    published_segments(str(path.relative_to(root)) for path in files)
+    segments = [parse_pax(path, root) for path in files]
     return {
         "segment_count": len(segments),
         "row_count": sum(item["rows"] for item in segments),
@@ -829,6 +855,24 @@ def materialize_footer_geometry(fetch_range, inventory: dict) -> dict:
         "bytes": sum(item["bytes"] for item in segments),
         "segments": segments,
     }
+
+
+def live_pax_objects(objects: list[dict]) -> list[dict]:
+    """The published PAX segments in a listing."""
+    live = set(published_segments(str(item.get("name", "")) for item in objects))
+    return [item for item in objects if item.get("name") in live]
+
+
+def settled_inventory(geometry, timeout_seconds: int = 300) -> dict:
+    """The inventory, once the store holds no unpublished segment."""
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        try:
+            return geometry.inventory()
+        except UnsettledLayout:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
 
 
 class AzureCliPaxGeometry:
@@ -956,10 +1000,8 @@ class AzureCliPaxGeometry:
 
     def inventory(self) -> dict:
         segments = []
-        for blob in self._list_blobs():
-            name = str(blob.get("name", ""))
-            if not name.endswith(".pax"):
-                continue
+        for blob in live_pax_objects(self._list_blobs()):
+            name = str(blob["name"])
             properties = blob.get("properties") or {}
             size = properties.get("contentLength", blob.get("contentLength"))
             if size is None:
@@ -1146,8 +1188,7 @@ class S3PaxGeometry:
                 "bytes": item["size"],
                 "etag": item["etag"],
             }
-            for item in self._list_objects()
-            if item["name"].endswith(".pax")
+            for item in live_pax_objects(self._list_objects())
         ]
         segments.sort(key=lambda item: item["path"])
         return {
@@ -1326,7 +1367,7 @@ def wait_for_materialization(
             stable_since = None
             prior = None
             if now - last_report >= 15:
-                print(f"settle: waiting for valid PAX tail: {error}", flush=True)
+                print(f"settle: waiting for a settled layout: {error}", flush=True)
                 last_report = now
             time.sleep(3)
             continue
@@ -2757,8 +2798,17 @@ def wait_for_pax_epoch(
     before_signature = geometry.stable_signature(before_inventory)
     prior_signature = None
     stable_observations = 0
+    unsettled = None
     while time.monotonic() < deadline:
-        inventory = geometry.inventory()
+        try:
+            inventory = geometry.inventory()
+        except UnsettledLayout as error:
+            unsettled = str(error)
+            prior_signature = None
+            stable_observations = 0
+            time.sleep(0.5)
+            continue
+        unsettled = None
         signature = geometry.stable_signature(inventory)
         if signature != before_signature:
             stable_observations = (
@@ -2778,7 +2828,7 @@ def wait_for_pax_epoch(
         time.sleep(0.5)
     raise RuntimeError(
         "storage action did not publish a stable PAX epoch within "
-        f"{timeout_seconds}s: collection={collection_id}"
+        f"{timeout_seconds}s: collection={collection_id}, unsettled={unsettled!r}"
     )
 
 
@@ -2930,7 +2980,7 @@ def ingest(
                 raise RuntimeError(
                     "explicit flush epochs require Azure PAX inventory evidence"
                 )
-            inventory_before = explicit_geometry.inventory()
+            inventory_before = settled_inventory(explicit_geometry)
             wal_before = labelled_metric(
                 scrape_text(server),
                 "proximadb_wal_size_bytes",

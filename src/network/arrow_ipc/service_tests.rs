@@ -898,3 +898,176 @@ fn flight_gate_scopes_per_tenant_collection_pair() {
     assert!(check_flight_primary_pod_gate(&g, "tenant-b", "coll-1").is_ok());
     assert!(check_flight_primary_pod_gate(&g, "tenant-a", "coll-1").is_err());
 }
+
+// ── Arrow Flight handshake() fail-closed auth ────────────────────────────
+
+async fn spawn_handshake_test_server(
+    coordinator: Option<Arc<SecurityCoordinator>>,
+) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<()>,
+    tempfile::TempDir,
+) {
+    use crate::core::{Config, config::StorageLocation};
+    use crate::network::multi_server::{ServiceProfile, SharedServices};
+    use arrow_flight::flight_service_server::FlightServiceServer;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root_uri = format!("file://{}", tmp.path().display());
+    let mut cfg = Config::default();
+    cfg.server.data_dir = tmp.path().to_path_buf();
+    cfg.storage.metadata_url = format!("{root_uri}/meta");
+    cfg.storage.wal_config.write_buffer_directory = format!("{root_uri}/wal");
+    cfg.storage.storage_locations = vec![StorageLocation {
+        url: root_uri,
+        ..StorageLocation::default()
+    }];
+
+    let (svc_bundle, _) = SharedServices::new(
+        None,
+        &cfg.storage,
+        None,
+        Some(&cfg),
+        ServiceProfile::Embedded,
+    )
+    .await
+    .expect("shared services");
+
+    let record_ops_port: Arc<dyn proximadb_runtime::RecordOpsPort> = svc_bundle.record_ops.clone();
+    let record_search_port: Arc<dyn proximadb_runtime::RecordSearchPort> =
+        svc_bundle.record_ops.clone();
+    let flight = ProximaFlightService::from_services(
+        record_ops_port,
+        record_search_port,
+        Arc::clone(&svc_bundle.vector_operations_service),
+        Arc::clone(&svc_bundle.collection_service),
+        Arc::clone(&svc_bundle.graph_service),
+    )
+    .with_security_coordinator(coordinator);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral Flight test listener");
+    let addr = listener.local_addr().expect("local addr");
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+
+    let handle = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(FlightServiceServer::new(flight))
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    (addr, handle, tmp)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handshake_fails_closed_when_security_enabled_and_accepts_valid_credentials() {
+    use crate::security::SecurityConfig;
+    use crate::security::auth_service::{ApiKeyInfo, AuthenticationConfig, AuthenticationMethod};
+    use arrow_flight::flight_service_client::FlightServiceClient;
+    use futures::TryStreamExt;
+
+    let valid_key = "flight-handshake-valid-key";
+    let key_entry = ApiKeyInfo {
+        user_id: "flight-tester".into(),
+        tenant_id: Some("tenant-a".into()),
+        permissions: vec!["read".into(), "write".into()],
+        roles: Vec::new(),
+        created_at: None,
+        expires_at: None,
+        rate_limit_per_minute: None,
+        ip_restrictions: Vec::new(),
+    };
+    let mut auth = AuthenticationConfig::default();
+    auth.enabled = true;
+    auth.methods = vec![AuthenticationMethod::ApiKey];
+    auth.api_keys.insert(valid_key.into(), key_entry);
+
+    let mut security_cfg = SecurityConfig::default();
+    security_cfg.enabled = true;
+    security_cfg.authentication = auth;
+
+    let coordinator = Arc::new(
+        SecurityCoordinator::from_config(security_cfg)
+            .await
+            .expect("security coordinator"),
+    );
+
+    let (addr, handle, _tmp) = spawn_handshake_test_server(Some(coordinator)).await;
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    let mut client = FlightServiceClient::new(channel);
+
+    // 1. Missing credentials -> UNAUTHENTICATED
+    let missing_req = TonicRequest::new(futures::stream::iter(vec![HandshakeRequest {
+        protocol_version: 0,
+        payload: Default::default(),
+    }]));
+    let missing_err = client
+        .handshake(missing_req)
+        .await
+        .expect_err("missing credentials must fail closed");
+    assert_eq!(missing_err.code(), tonic::Code::Unauthenticated);
+
+    // 2. Invalid credentials -> UNAUTHENTICATED
+    let mut invalid_req = TonicRequest::new(futures::stream::iter(vec![HandshakeRequest {
+        protocol_version: 0,
+        payload: Default::default(),
+    }]));
+    invalid_req
+        .metadata_mut()
+        .insert("x-api-key", "wrong-key".parse().expect("header"));
+    let invalid_err = client
+        .handshake(invalid_req)
+        .await
+        .expect_err("invalid credentials must fail closed");
+    assert_eq!(invalid_err.code(), tonic::Code::Unauthenticated);
+
+    // 3. Valid credentials -> succeeds and yields HandshakeResponse
+    let mut valid_req = TonicRequest::new(futures::stream::iter(vec![HandshakeRequest {
+        protocol_version: 0,
+        payload: Default::default(),
+    }]));
+    valid_req
+        .metadata_mut()
+        .insert("x-api-key", valid_key.parse().expect("header"));
+    let responses: Vec<HandshakeResponse> = client
+        .handshake(valid_req)
+        .await
+        .expect("valid credentials must succeed")
+        .into_inner()
+        .try_collect()
+        .await
+        .expect("handshake response stream");
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].protocol_version, 0);
+
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handshake_succeeds_without_credentials_in_open_mode() {
+    use arrow_flight::FlightClient;
+
+    let (addr, handle, _tmp) = spawn_handshake_test_server(None).await;
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+
+    // Exercise arrow_flight::FlightClient::handshake directly to verify wire
+    // compatibility with the official Arrow Flight client.
+    let mut client = FlightClient::new(channel);
+    let payload = client
+        .handshake(bytes::Bytes::new())
+        .await
+        .expect("open-mode handshake must succeed without credentials");
+    assert!(payload.is_empty());
+
+    handle.abort();
+}

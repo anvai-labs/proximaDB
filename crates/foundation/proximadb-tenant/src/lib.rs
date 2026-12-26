@@ -208,29 +208,41 @@ impl std::fmt::Display for TenantError {
 
 impl std::error::Error for TenantError {}
 
-/// Validate a resolved request tenant BEFORE it becomes a storage-key dimension,
-/// a `DrPathBuilder` path segment, or a catalog `namespace[0]`. Mirrors the
-/// structural guard in `DrPathBuilder::validate_id`: rejects empty, `_`-prefixed
-/// (reserved system segments), path traversal (`..`), and separator / control /
-/// whitespace characters (`/`, `\`, `\0`, …). Callers validate at the ingress
-/// boundary and fail the request on error (fail-closed).
-pub fn validate_request_tenant(tenant: &str) -> Result<(), TenantError> {
-    if tenant.is_empty() {
-        return Err(TenantError::Empty);
+/// The common structural requirements for a user-controlled storage path segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathSegmentError {
+    Empty,
+    InvalidChar(char),
+}
+
+/// Check a segment before composing storage keys. Callers apply their own
+/// identifier policies, such as reserved namespaces or ASCII storage names.
+pub fn validate_path_segment(value: &str) -> Result<(), PathSegmentError> {
+    if value.is_empty() {
+        return Err(PathSegmentError::Empty);
     }
+    if value == "." || value.contains("..") {
+        return Err(PathSegmentError::InvalidChar('.'));
+    }
+    if let Some(ch) = value
+        .chars()
+        .find(|&ch| matches!(ch, '/' | '\\' | '\0') || ch.is_whitespace())
+    {
+        return Err(PathSegmentError::InvalidChar(ch));
+    }
+    Ok(())
+}
+
+/// Validate the resolved tenant before it becomes a path segment, storage key
+/// dimension or catalog namespace.
+pub fn validate_request_tenant(tenant: &str) -> Result<(), TenantError> {
     if tenant.starts_with('_') {
         return Err(TenantError::ReservedPrefix);
     }
-    if tenant.contains("..") {
-        return Err(TenantError::InvalidChar('.'));
-    }
-    if let Some(c) = tenant
-        .chars()
-        .find(|&c| c == '/' || c == '\\' || c == '\0' || c.is_whitespace())
-    {
-        return Err(TenantError::InvalidChar(c));
-    }
-    Ok(())
+    validate_path_segment(tenant).map_err(|error| match error {
+        PathSegmentError::Empty => TenantError::Empty,
+        PathSegmentError::InvalidChar(ch) => TenantError::InvalidChar(ch),
+    })
 }
 
 /// Why a tenant-scoped resource key could not be composed. Returned by
@@ -482,11 +494,16 @@ mod tests {
         assert!(validate_request_tenant("acme").is_ok());
         assert!(validate_request_tenant("default").is_ok());
         assert!(validate_request_tenant("acct-lender-us").is_ok());
+        assert!(validate_request_tenant("sales.us").is_ok());
     }
 
     #[test]
     fn validate_request_tenant_rejects_unsafe_ids() {
         assert_eq!(validate_request_tenant(""), Err(TenantError::Empty));
+        assert_eq!(
+            validate_request_tenant("."),
+            Err(TenantError::InvalidChar('.'))
+        );
         assert_eq!(
             validate_request_tenant("_operator"),
             Err(TenantError::ReservedPrefix)

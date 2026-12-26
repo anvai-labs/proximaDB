@@ -45,7 +45,6 @@ pub trait StorageIdentity: Send + Sync {
             StorageFormatStrategy::Viper => StorageEngineType::SST,
             StorageFormatStrategy::Helix => StorageEngineType::HELIX,
             StorageFormatStrategy::Nova => StorageEngineType::NOVA,
-            StorageFormatStrategy::Swift => StorageEngineType::SWIFT,
             StorageFormatStrategy::Raptor => StorageEngineType::RAPTOR,
             StorageFormatStrategy::TimeSeries => StorageEngineType::TST,
             // Future engines should override this method

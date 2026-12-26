@@ -61,7 +61,7 @@ flowchart TB
 
 ### ADR-002: Specialized Storage Engines
 
-**Status**: Accepted
+**Status**: Accepted (historical record; the engine list below is out of date — SWIFT and VIPER are removed, RAPTOR is experimental. Current tiers: `docs/SUPPORTED_SURFACE.adoc`)
 
 **Context**: Different workloads have different access patterns.
 

@@ -23,7 +23,6 @@
 //! this file with `cargo test --test <file> -- --test-threads=1`, so every
 //! boot in it shares one process.
 
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -33,19 +32,16 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::sleep;
 
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::free_port;
+
 const DIM: usize = 8;
 const ACME: &str = "acme";
 const GLOBEX: &str = "globex";
 const ACME_DOCS: &str = "acme_rest_bytes";
 const GLOBEX_DOCS: &str = "globex_rest_bytes";
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
-
 fn server_config(tmp: &TempDir) -> Config {
     let rest_port = free_port();
     let mut config = Config::default();
@@ -262,7 +258,14 @@ async fn data_written_through_the_server_reaches_the_per_tenant_storage_figure()
 
     // --- One flush of each tenant's collection.
     rest.insert(ACME, ACME_DOCS, "acme-a", 40).await;
-    db.force_flush_collection(ACME_DOCS).await?;
+    db.force_flush_tenant_collection(ACME, ACME_DOCS).await?;
+    // The name resolves in the named tenant only: globex holds no acme_rest_bytes.
+    assert!(
+        db.force_flush_tenant_collection(GLOBEX, ACME_DOCS)
+            .await
+            .is_err(),
+        "another tenant's collection is not found by name"
+    );
     // Only acme's segments exist so far: they are acme's bytes on disk.
     let acme_first = pax_segments(tmp.path());
     assert_eq!(acme_first.len(), 1, "one flush writes one segment");
@@ -270,7 +273,8 @@ async fn data_written_through_the_server_reaches_the_per_tenant_storage_figure()
     assert!(acme_first_bytes > 0);
 
     rest.insert(GLOBEX, GLOBEX_DOCS, "globex-a", 300).await;
-    db.force_flush_collection(GLOBEX_DOCS).await?;
+    db.force_flush_tenant_collection(GLOBEX, GLOBEX_DOCS)
+        .await?;
     let after_both = pax_segments(tmp.path());
     assert_eq!(after_both.len(), 2, "each collection has its own segment");
     let globex_segments = new_segments(&after_both, &acme_first);
@@ -298,7 +302,7 @@ async fn data_written_through_the_server_reaches_the_per_tenant_storage_figure()
 
     // --- A second flush of acme's collection adds its own bytes.
     rest.insert(ACME, ACME_DOCS, "acme-b", 25).await;
-    db.force_flush_collection(ACME_DOCS).await?;
+    db.force_flush_tenant_collection(ACME, ACME_DOCS).await?;
     let after_second = pax_segments(tmp.path());
     assert_eq!(
         after_second.len(),

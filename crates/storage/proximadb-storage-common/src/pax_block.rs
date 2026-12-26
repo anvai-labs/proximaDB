@@ -225,7 +225,8 @@ impl BlockZoneSummary {
         })
     }
 
-    fn i64_bounds(&self, column_id: i32) -> Option<(i64, i64)> {
+    /// The lowest and highest value of a canonical time column, when known.
+    pub fn i64_bounds(&self, column_id: i32) -> Option<(i64, i64)> {
         match column_id {
             col_id::CREATED_AT if self.present & ZONE_CREATED_AT != 0 => Some(self.created_at),
             col_id::UPDATED_AT if self.present & ZONE_UPDATED_AT != 0 => Some(self.updated_at),
@@ -783,8 +784,68 @@ impl CoalescedVectorBuffer {
 /// order — `[n u32][dim u32][validity bitmap ceil(n/8)][n·dim·f32]`, invalid
 /// rows zero-filled. Built from the SAME coalesced buffer as Regions A/B before
 /// its drop, so hoisting costs no extra buffering pass.
-pub(crate) fn exact_region_header_len(n_rows: usize) -> u64 {
-    8 + n_rows.div_ceil(8) as u64
+pub fn exact_region_header_len(n_rows: usize) -> u64 {
+    EXACT_REGION_PREFIX as u64 + n_rows.div_ceil(8) as u64
+}
+
+/// `[n u32][dim u32]`: the bytes before Region C's validity bitmap.
+pub const EXACT_REGION_PREFIX: usize = 8;
+
+/// Read the row count and embedding dimension from the Region C prefix.
+pub fn decode_exact_region_prefix(region: &[u8]) -> Result<(usize, u32)> {
+    let Some(prefix) = region.get(..EXACT_REGION_PREFIX) else {
+        bail!("exact region truncated");
+    };
+    let rows = u32::from_le_bytes(prefix[0..4].try_into()?) as usize;
+    let dim = u32::from_le_bytes(prefix[4..8].try_into()?);
+    Ok((rows, dim))
+}
+
+/// Bytes in Region C including its prefix, bitmap and f32 payload.
+pub fn exact_region_len(rows: usize, dim: u32) -> Option<u64> {
+    let payload = u64::try_from(rows).ok()?.checked_mul(u64::from(dim) * 4)?;
+    exact_region_header_len(rows).checked_add(payload)
+}
+
+/// Offset, from the start of Region C, of the validity byte that covers `row`
+/// (one bit per row, eight rows per byte); `None` for a row out of range.
+pub fn exact_region_validity_offset(n_rows: usize, row: usize) -> Option<usize> {
+    (row < n_rows).then(|| EXACT_REGION_PREFIX + row / 8)
+}
+
+/// Whether `validity_byte` — the byte [`exact_region_validity_offset`] names for
+/// `row` — marks the row's exact vector present.
+pub fn exact_region_row_is_present(validity_byte: u8, row: usize) -> bool {
+    validity_byte >> (row % 8) & 1 == 1
+}
+
+/// Byte range, from the start of Region C, of row `row`'s exact vector (`dim` f32,
+/// little-endian); `None` for a row out of range.
+pub fn exact_region_row_extent(
+    n_rows: usize,
+    dim: u32,
+    row: usize,
+) -> Option<std::ops::Range<usize>> {
+    if row >= n_rows {
+        return None;
+    }
+    let width = usize::try_from(u64::from(dim) * 4).ok()?;
+    let start = usize::try_from(exact_region_header_len(n_rows)).ok()? + row * width;
+    Some(start..start + width)
+}
+
+/// Decode one exact row from its `dim` f32 of payload; `None` when the payload
+/// is shorter.
+pub fn decode_exact_region_row(dim: u32, payload: &[u8]) -> Option<Vec<f32>> {
+    let bytes = payload.get(..usize::try_from(u64::from(dim) * 4).ok()?)?;
+    Some(
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect(),
+    )
 }
 
 fn encode_exact_region(refs: &[Option<&[f32]>], dim: usize) -> Result<Vec<u8>> {
@@ -821,13 +882,11 @@ struct ExactRegion<'a> {
 
 impl<'a> ExactRegion<'a> {
     fn from_bytes(region: &'a [u8]) -> Result<Self> {
-        if region.len() < 8 {
-            bail!("exact region truncated");
-        }
-        let n = u32::from_le_bytes(region[0..4].try_into()?) as usize;
-        let dim = u32::from_le_bytes(region[4..8].try_into()?);
-        let expected = exact_region_header_len(n) as usize + n * dim as usize * 4;
-        if region.len() < expected {
+        let (n, dim) = decode_exact_region_prefix(region)?;
+        let Some(expected) = exact_region_len(n, dim) else {
+            bail!("exact region size overflows: {n} rows × {dim} dimensions");
+        };
+        if (region.len() as u64) < expected {
             bail!(
                 "exact region payload truncated: {} < {expected}",
                 region.len()
@@ -841,27 +900,19 @@ impl<'a> ExactRegion<'a> {
     }
 
     /// Exact f32 row `i`, or `None` when the validity bitmap marks it absent.
+    /// The whole-object form of what a ranged reader addresses one row at a
+    /// time ([`exact_region_row_extent`]).
     fn decode_row(&self, row: usize) -> Option<Vec<f32>> {
-        if row >= self.n_rows {
+        let validity = self
+            .data
+            .get(exact_region_validity_offset(self.n_rows, row)?)?;
+        if !exact_region_row_is_present(*validity, row) {
             return None;
         }
-        let bitmap_base = 8usize;
-        let valid = self.data.get(bitmap_base + row / 8)? & (1 << (row % 8)) != 0;
-        if !valid {
-            return None;
-        }
-        let payload_base = bitmap_base + self.n_rows.div_ceil(8);
-        let start = payload_base + row * self.dim as usize * 4;
-        let end = start + self.dim as usize * 4;
-        let bytes = self.data.get(start..end)?;
-        Some(
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect(),
-        )
+        let payload = self
+            .data
+            .get(exact_region_row_extent(self.n_rows, self.dim, row)?)?;
+        decode_exact_region_row(self.dim, payload)
     }
 }
 
@@ -1123,9 +1174,10 @@ impl PaxSegmentWriter {
                 "disk-backed OID resolver is finalized only with the segment".to_string(),
             ));
         }
-        let bytes =
-            crate::oid_position_resolver::OidPositionResolver::from_stream_order(self.oids.clone())
-                .serialize()?;
+        let bytes = crate::oid_position_resolver::OidPositionResolver::serialize_stream_order(
+            self.oids.len() as u32,
+            self.oids.iter().map(String::as_str),
+        );
         Ok(Some(bytes))
     }
 
@@ -1390,13 +1442,22 @@ impl PaxSegmentWriter {
         self.current_writer.add_record(record)?;
         self.row_count += 1;
         if self.filter_region_on && self.coalesced_rabitq && !self.shred_spec.is_empty() {
-            let spec = &self.shred_spec;
-            self.filter_region
-                .get_or_insert_with(|| {
-                    let names: Vec<String> = spec.iter().map(|c| c.key.clone()).collect();
-                    crate::filter_region::FilterRegionBuilder::new(&names)
-                })
-                .push_row(&record.props);
+            if self.filter_region.is_none() {
+                let names: Vec<String> = self.shred_spec.iter().map(|c| c.key.clone()).collect();
+                // With local spill the codes go to the task's scratch directory
+                // too, so the builder does not grow with the rows (TD-QTIER-4).
+                let scratch = self
+                    .local_spill
+                    .as_ref()
+                    .map(|spill| spill.task_directory.path().to_path_buf());
+                self.filter_region = Some(match scratch {
+                    Some(dir) => crate::filter_region::FilterRegionBuilder::spilling(&names, &dir)?,
+                    None => crate::filter_region::FilterRegionBuilder::new(&names),
+                });
+            }
+            if let Some(builder) = self.filter_region.as_mut() {
+                builder.push_row(&record.props)?;
+            }
         }
         // ADR-042 / TD-PAXMETA-1: the per-block prune stats follow the same
         // rows, in the same order, for every coalesced segment with shred
@@ -1865,11 +1926,7 @@ impl PaxSegmentWriter {
                         self.row_count
                     );
                 }
-                let length = CoarseDirectory::serialized_len(
-                    tl.model.k_c(),
-                    dim as usize,
-                    tl.model.n_comp as usize,
-                ) as u64;
+                let length = tl.model.directory_len() as u64;
                 (SEG_LAYOUT_VERSION, SEG_HEADER_PREFIX_LEN as u64, length)
             }
             None => (SEG_LAYOUT_VERSION, SEG_HEADER_PREFIX_LEN as u64, 0),
@@ -1997,7 +2054,16 @@ impl PaxSegmentWriter {
             Vec::new()
         };
         let e_off = data_offset + spill.blocks_len;
-        let (filter_region_bytes, filter_region) = self.take_filter_region(e_off);
+        let filter_region_path = spill.task_directory.path().join("region-e.packed");
+        let filter_region = if let Some(builder) = self.filter_region.take() {
+            let mut packed = BufWriter::new(std::fs::File::create(&filter_region_path)?);
+            let directory = builder.write_to(e_off, &mut packed)?;
+            packed.flush()?;
+            (!directory.columns.is_empty()).then_some(directory)
+        } else {
+            None
+        };
+        let filter_region_len = filter_region.as_ref().map_or(0, |region| region.e_len);
         let footer = SegmentFooterIndex {
             row_count: self.row_count,
             rabitq_off,
@@ -2021,42 +2087,12 @@ impl PaxSegmentWriter {
             opr_len,
             c_off,
             c_len,
-            // TD-FPRUNE-1 P2: self-describe the shredded user columns so a
-            // filtered read resolves a user-tag field name → col-id with no
-            // catalog lookup. Gated with the footer stats (useless without them).
-            // TD-FPRUNE-1 P5 slice 3: the segment footer map carries the
-            // FULL typed column (v2 section when any entry is typed) and is
-            // emitted whenever a shred spec exists — compaction needs the
-            // types to preserve residual outputs on rewrite, so gating the
-            // map with the (default-OFF) footer-stats env would silently
-            // undo P5 at every compaction.
-            //
-            // MIXED-READ (review MAJOR-1, corrected): develop-era readers
-            // BAIL on a v2 section version (they know the tag since P2 and
-            // reject unknown versions) — they do NOT skip it. A typed map is
-            // therefore only written when the residual gate is ON:
-            // `PROXIMADB_PAX_RESIDUAL_TAIL=0` strips the types (all-untyped
-            // ⇒ byte-identical v1 section) making the kill-switch a TRUE
-            // byte-level revert — safe for mixed-binary windows (rolling
-            // restart, rollback, replica skew over shared object storage).
-            // A develop-era binary that meets a v2 footer (only possible if
-            // a newer binary wrote it) fails CLOSED at the footer parse; it
-            // never returns wrong results from the section itself.
-            shred_field_map: if self.shred_spec.is_empty() {
-                Vec::new()
-            } else if proximadb_block_format::residual_tail_enabled() {
-                self.shred_spec.clone()
-            } else {
-                self.shred_spec
-                    .iter()
-                    .map(|c| proximadb_block_format::ShredColumn::untyped(&c.key, c.column_id))
-                    .collect()
-            },
+            shred_field_map: self.shred_field_map(),
             filter_region,
             block_prune_stats: self.prune_stats.take().and_then(|b| b.finish()),
         };
         let footer_body = footer.to_bytes()?;
-        let footer_off = e_off + filter_region_bytes.len() as u64;
+        let footer_off = e_off + filter_region_len;
         let footer_len = footer_body.len() as u64;
         let header = SegmentHeaderPrefix {
             layout_version,
@@ -2094,7 +2130,9 @@ impl PaxSegmentWriter {
             total = copy_counted(&mut output, path, total)?;
         }
         total = copy_counted(&mut output, &spill.blocks_path, total)?;
-        total = write_counted(&mut output, &filter_region_bytes, total)?;
+        if filter_region_len > 0 {
+            total = copy_counted(&mut output, &filter_region_path, total)?;
+        }
         total = write_counted(&mut output, &footer_body, total)?;
         total = write_counted(&mut output, &tail, total)?;
         output.flush()?;
@@ -2396,11 +2434,7 @@ impl PaxSegmentWriter {
                         self.row_count
                     );
                 }
-                let a0_len = CoarseDirectory::serialized_len(
-                    tl.model.k_c(),
-                    dim as usize,
-                    tl.model.n_comp as usize,
-                ) as u64;
+                let a0_len = tl.model.directory_len() as u64;
                 (SEG_LAYOUT_VERSION, SEG_HEADER_PREFIX_LEN as u64, a0_len)
             }
             None => (SEG_LAYOUT_VERSION, SEG_HEADER_PREFIX_LEN as u64, 0),
@@ -2543,7 +2577,7 @@ impl PaxSegmentWriter {
             Vec::new()
         };
         let e_off = data_offset + self.file_buf.len() as u64;
-        let (filter_region_bytes, filter_region) = self.take_filter_region(e_off);
+        let (filter_region_bytes, filter_region) = self.take_filter_region(e_off)?;
         let footer = SegmentFooterIndex {
             row_count: self.row_count,
             rabitq_off,
@@ -2570,36 +2604,7 @@ impl PaxSegmentWriter {
             opr_len,
             c_off,
             c_len,
-            // TD-FPRUNE-1 P2: self-describe shredded user columns (see the other
-            // footer builder). Gated with the footer stats.
-            // TD-FPRUNE-1 P5 slice 3: the segment footer map carries the
-            // FULL typed column (v2 section when any entry is typed) and is
-            // emitted whenever a shred spec exists — compaction needs the
-            // types to preserve residual outputs on rewrite, so gating the
-            // map with the (default-OFF) footer-stats env would silently
-            // undo P5 at every compaction.
-            //
-            // MIXED-READ (review MAJOR-1, corrected): develop-era readers
-            // BAIL on a v2 section version (they know the tag since P2 and
-            // reject unknown versions) — they do NOT skip it. A typed map is
-            // therefore only written when the residual gate is ON:
-            // `PROXIMADB_PAX_RESIDUAL_TAIL=0` strips the types (all-untyped
-            // ⇒ byte-identical v1 section) making the kill-switch a TRUE
-            // byte-level revert — safe for mixed-binary windows (rolling
-            // restart, rollback, replica skew over shared object storage).
-            // A develop-era binary that meets a v2 footer (only possible if
-            // a newer binary wrote it) fails CLOSED at the footer parse; it
-            // never returns wrong results from the section itself.
-            shred_field_map: if self.shred_spec.is_empty() {
-                Vec::new()
-            } else if proximadb_block_format::residual_tail_enabled() {
-                self.shred_spec.clone()
-            } else {
-                self.shred_spec
-                    .iter()
-                    .map(|c| proximadb_block_format::ShredColumn::untyped(&c.key, c.column_id))
-                    .collect()
-            },
+            shred_field_map: self.shred_field_map(),
             filter_region,
             block_prune_stats: self.prune_stats.take().and_then(|b| b.finish()),
         };
@@ -2672,25 +2677,61 @@ impl PaxSegmentWriter {
         Ok(PaxSegmentWrite { meta, cache_seed })
     }
 
+    /// The footer's self-describing map from a user field to its column id.
+    // TD-FPRUNE-1 P2: self-describe the shredded user columns so a
+    // filtered read resolves a user-tag field name → col-id with no
+    // catalog lookup. Gated with the footer stats (useless without them).
+    // TD-FPRUNE-1 P5 slice 3: the segment footer map carries the
+    // FULL typed column (v2 section when any entry is typed) and is
+    // emitted whenever a shred spec exists — compaction needs the
+    // types to preserve residual outputs on rewrite, so gating the
+    // map with the (default-OFF) footer-stats env would silently
+    // undo P5 at every compaction.
+    //
+    // MIXED-READ (review MAJOR-1, corrected): develop-era readers
+    // BAIL on a v2 section version (they know the tag since P2 and
+    // reject unknown versions) — they do NOT skip it. A typed map is
+    // therefore only written when the residual gate is ON:
+    // `PROXIMADB_PAX_RESIDUAL_TAIL=0` strips the types (all-untyped
+    // ⇒ byte-identical v1 section) making the kill-switch a TRUE
+    // byte-level revert — safe for mixed-binary windows (rolling
+    // restart, rollback, replica skew over shared object storage).
+    // A develop-era binary that meets a v2 footer (only possible if
+    // a newer binary wrote it) fails CLOSED at the footer parse; it
+    // never returns wrong results from the section itself.
+    fn shred_field_map(&self) -> Vec<proximadb_block_format::ShredColumn> {
+        if self.shred_spec.is_empty() {
+            Vec::new()
+        } else if proximadb_block_format::residual_tail_enabled() {
+            self.shred_spec.clone()
+        } else {
+            self.shred_spec
+                .iter()
+                .map(|c| proximadb_block_format::ShredColumn::untyped(&c.key, c.column_id))
+                .collect()
+        }
+    }
+
     /// TD-FPRUNE-1 PR-E: encode Region E at `e_off` (just after Region D).
-    /// No builder, or no column kept ⇒ no bytes and no footer section.
+    /// No builder, or no column kept ⇒ no bytes and no footer section. Reading
+    /// a spilled column's codes back can fail, so this is fallible.
     fn take_filter_region(
         &mut self,
         e_off: u64,
-    ) -> (Vec<u8>, Option<crate::filter_region::FilterRegionDirectory>) {
+    ) -> Result<(Vec<u8>, Option<crate::filter_region::FilterRegionDirectory>)> {
         let Some(builder) = self.filter_region.take() else {
-            return (Vec::new(), None);
+            return Ok((Vec::new(), None));
         };
-        let built = builder.finish(e_off);
+        let built = builder.finish(e_off)?;
         if built.columns.is_empty() {
-            return (Vec::new(), None);
+            return Ok((Vec::new(), None));
         }
         let directory = crate::filter_region::FilterRegionDirectory {
             e_off,
             e_len: built.bytes.len() as u64,
             columns: built.columns,
         };
-        (built.bytes, Some(directory))
+        Ok((built.bytes, Some(directory)))
     }
 
     /// Create the parent dir + write `buf` to `self.path`; returns bytes written.
@@ -3277,6 +3318,57 @@ mod tests {
         Ok(())
     }
 
+    /// TD-QTIER-4: the addressing a ranged reader uses for Region C — the
+    /// validity byte, the row extent and the row decoder — agrees with the
+    /// whole-object decoder for every row, present or not.
+    #[test]
+    fn exact_region_addressing_agrees_with_its_decoder() -> Result<()> {
+        let dim = 5usize;
+        let rows: Vec<Option<Vec<f32>>> = (0..70)
+            .map(|row| {
+                ((row * 7 + 3) % 11 != 0).then(|| {
+                    (0..dim)
+                        .map(|d| (row * 13 + d) as f32 * 0.25 - 3.0)
+                        .collect()
+                })
+            })
+            .collect();
+        let refs: Vec<Option<&[f32]>> = rows.iter().map(Option::as_deref).collect();
+        let bytes = encode_exact_region(&refs, dim)?;
+        let region = ExactRegion::from_bytes(&bytes)?;
+        assert_eq!(region.n_rows, rows.len());
+        assert_eq!(region.dim, dim as u32);
+        let mut present = 0;
+        for (row, vector) in rows.iter().enumerate() {
+            let validity = exact_region_validity_offset(rows.len(), row).expect("in range");
+            assert_eq!(
+                exact_region_row_is_present(bytes[validity], row),
+                vector.is_some(),
+                "row {row}"
+            );
+            let extent = exact_region_row_extent(rows.len(), dim as u32, row).expect("in range");
+            let addressed = exact_region_row_is_present(bytes[validity], row)
+                .then(|| decode_exact_region_row(dim as u32, &bytes[extent.clone()]))
+                .flatten();
+            assert_eq!(addressed, *vector, "row {row}");
+            assert_eq!(region.decode_row(row), *vector, "row {row}");
+            present += usize::from(vector.is_some());
+        }
+        assert!(
+            present > 0 && present < rows.len(),
+            "some rows present, some not"
+        );
+        for out_of_range in [rows.len(), usize::MAX / 2] {
+            assert_eq!(exact_region_validity_offset(rows.len(), out_of_range), None);
+            assert_eq!(
+                exact_region_row_extent(rows.len(), dim as u32, out_of_range),
+                None
+            );
+            assert_eq!(region.decode_row(out_of_range), None);
+        }
+        Ok(())
+    }
+
     #[test]
     fn filter_region_is_written_between_d_and_footer_by_both_twins() -> Result<()> {
         // TD-FPRUNE-1 PR-E: Region E sits after Region D, its column chunks
@@ -3344,6 +3436,26 @@ mod tests {
             spilled.add_record(r)?;
             plain.add_record(r)?;
         }
+        // TD-QTIER-4: with the segment still open, the spill twin's Region-E
+        // codes are on scratch files in its task directory under the scratch
+        // root (one per filterable column).
+        let code_files = |root: &Path| -> Result<Vec<String>> {
+            let mut names = Vec::new();
+            for task in std::fs::read_dir(root)? {
+                for entry in std::fs::read_dir(task?.path())? {
+                    let name = entry?.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("filter-region-") {
+                        names.push(name);
+                    }
+                }
+            }
+            names.sort();
+            Ok(names)
+        };
+        assert_eq!(
+            code_files(scratch.path())?,
+            vec!["filter-region-0.codes", "filter-region-1.codes"]
+        );
         memory.finish()?;
         spilled.finish()?;
         plain.finish()?;
@@ -3416,6 +3528,7 @@ mod tests {
             cell_rows: vec![8, 8],
             seed: 7,
             trained_on: 16,
+            calibration: None,
         };
         let writer = |path: &Path| {
             PaxSegmentWriter::new(
@@ -3482,6 +3595,7 @@ mod tests {
             cell_rows: vec![2, 2],
             seed: 7,
             trained_on: 4,
+            calibration: None,
         };
         let mut writer = PaxSegmentWriter::new(
             &path,
@@ -4918,6 +5032,7 @@ mod tests {
             cell_rows: cell_rows.clone(),
             seed: 42,
             trained_on: n_covered as u64,
+            calibration: None,
         };
         let write = |path: &Path| -> Result<SegmentMeta> {
             let mut writer = PaxSegmentWriter::new(
@@ -5092,6 +5207,7 @@ mod tests {
             cell_rows: cell_rows.clone(),
             seed: 7,
             trained_on: n_rows as u64,
+            calibration: None,
         };
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("giant.pax");
@@ -5225,6 +5341,7 @@ mod tests {
             cell_rows: vec![50, 50], // claims 100 rows; we feed 10
             seed: 7,
             trained_on: 10,
+            calibration: None,
         };
         let mut writer = PaxSegmentWriter::new(
             &path,
@@ -5275,6 +5392,7 @@ mod tests {
             cell_rows: vec![5, 5],
             seed: 7,
             trained_on: 10,
+            calibration: None,
         };
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("cells-rg.pax");

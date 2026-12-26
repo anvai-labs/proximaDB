@@ -12,9 +12,11 @@
 //!
 //! Method (Gao & Long, "RaBitQ", SIGMOD 2024), single-centroid variant:
 //! 1. Center each vector by the column centroid `c`; keep `‖residual‖`.
-//! 2. Apply a fixed random **orthonormal rotation** `P` (regenerated from a
+//! 2. Apply a fixed random **orthonormal rotation** `R` (regenerated from a
 //!    stored `u64` seed — no matrix is persisted) so quantization error is
-//!    data-independent.
+//!    data-independent. [`super::rotation`] builds it: a structured
+//!    Walsh–Hadamard transform where the dimension allows, the original dense
+//!    matrix otherwise. The seed base says which one wrote a stored code.
 //! 3. Quantize the rotated unit residual to its **sign bits**; the implied unit
 //!    vector is `x̄ᵢ = ±1/√D`.
 //! 4. Store the bits + `dist_to_centroid = ‖residual‖` + `inv_factor =
@@ -26,15 +28,18 @@
 //! `‖residual‖² − 2·‖residual‖·⟨q̃,x̄⟩·inv_factor` (lower = nearer; the constant
 //! `‖q‖²` term is dropped). See [`RaBitQCode::l2_rank_score`].
 //!
-//! NOTE: the rotation here is a seeded Gaussian + Gram–Schmidt (O(D²)); a fast
-//! Walsh–Hadamard transform is the production follow-up. Params live in the PAX
-//! `VectorParamBlock` (centroid + seed), mirroring SQ8.
+//! The estimators and [`QueryLut`] are independent of the rotation kind. Params
+//! live in the PAX `VectorParamBlock` (centroid + seed), mirroring SQ8.
 
 use anyhow::{Result, bail};
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use super::rotation::Rotation;
 
 /// Per-column RaBitQ parameters: the centroid all vectors are centered by, the
-/// rotation seed, and the dimensionality. The rotation matrix itself is derived
-/// on demand from `seed` via [`build_rotation`] — never stored.
+/// rotation seed, and the dimensionality. The rotation itself is derived on
+/// demand from `seed` via [`Rotation::build`] — never stored.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RaBitQParams {
     pub dim: usize,
@@ -76,108 +81,46 @@ impl RaBitQEncodeScratch {
     }
 }
 
-/// SplitMix64 — a tiny, dependency-free deterministic PRNG so the rotation is
-/// reproducible from `seed` on both encode and decode.
-struct SplitMix64(u64);
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    /// Uniform f64 in [0, 1).
-    fn next_f64(&mut self) -> f64 {
-        // top 53 bits → [0,1)
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-    /// Standard normal via Box–Muller.
-    fn next_gaussian(&mut self) -> f32 {
-        let u1 = self.next_f64().max(1e-12);
-        let u2 = self.next_f64();
-        ((-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()) as f32
-    }
+/// Build the rotation a stored seed selects (see [`Rotation::build`]).
+///
+/// Fails closed — with a re-ingest instruction — for the pre-structured seed
+/// base and for a seed carrying no known base.
+pub fn build_rotation(dim: usize, seed: u64) -> Result<Rotation> {
+    Rotation::build(dim, seed)
 }
 
-/// Build a `dim × dim` orthonormal rotation matrix (row-major) from `seed` via a
-/// seeded Gaussian matrix + modified Gram–Schmidt. Deterministic: the same
-/// `(dim, seed)` always yields the same matrix, so decode regenerates it.
-pub fn build_rotation(dim: usize, seed: u64) -> Vec<f32> {
-    let mut rng = SplitMix64(seed ^ 0xA5A5_5A5A_DEAD_BEEF);
-    let mut rows: Vec<Vec<f32>> = (0..dim)
-        .map(|_| (0..dim).map(|_| rng.next_gaussian()).collect())
-        .collect();
-    // Modified Gram–Schmidt orthonormalization.
-    for i in 0..dim {
-        for j in 0..i {
-            let dot: f32 = (0..dim).map(|k| rows[i][k] * rows[j][k]).sum();
-            for k in 0..dim {
-                rows[i][k] -= dot * rows[j][k];
-            }
-        }
-        let norm: f32 = rows[i].iter().map(|v| v * v).sum::<f32>().sqrt();
-        let inv = if norm > 1e-12 { 1.0 / norm } else { 0.0 };
-        for k in 0..dim {
-            rows[i][k] *= inv;
-        }
-    }
-    // Flatten to row-major contiguous for cache-friendly apply_rotation.
-    rows.into_iter().flatten().collect()
-}
-
-/// Cached `build_rotation` — the rotation is deterministic from `(dim, seed)`,
-/// so it's identical across all blocks + queries. Without caching it was rebuilt
-/// per-block-per-query (30ms each, O(dim³) Gram-Schmidt + Box-Muller) → dominated
-/// the cascade search cost (~87%). The thread_local cache builds ONCE, then clones
-/// (~64KB memcpy) — a 1000×+ amortized win.
-pub fn build_rotation_cached(dim: usize, seed: u64) -> Vec<f32> {
-    type RotCache = std::cell::RefCell<Option<((usize, u64), Vec<f32>)>>;
+/// Per-thread cache of [`build_rotation`]: the rotation is deterministic from
+/// `(dim, seed)`, so it is identical across blocks and queries. Without the
+/// cache a dense rotation was rebuilt per block per query (O(dim³)
+/// Gram–Schmidt) and dominated the cascade search cost. The cache builds ONCE
+/// per thread and then hands out a shared handle — no matrix is copied.
+pub fn build_rotation_cached(dim: usize, seed: u64) -> Result<Arc<Rotation>> {
+    type RotCache = RefCell<Option<((usize, u64), Arc<Rotation>)>>;
     thread_local! {
-        static CACHE: RotCache = const { std::cell::RefCell::new(None) };
+        static CACHE: RotCache = const { RefCell::new(None) };
     }
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if let Some(((cd, cs), rot)) = c.as_ref()
-            && *cd == dim
-            && *cs == seed
+        if let Some(((cached_dim, cached_seed), rotation)) = c.as_ref()
+            && *cached_dim == dim
+            && *cached_seed == seed
         {
-            return rot.clone();
+            return Ok(Arc::clone(rotation));
         }
-        let rot = build_rotation(dim, seed);
-        *c = Some(((dim, seed), rot.clone()));
-        rot
+        let rotation = Arc::new(Rotation::build(dim, seed)?);
+        *c = Some(((dim, seed), Arc::clone(&rotation)));
+        Ok(rotation)
     })
 }
 
-/// Apply a rotation matrix to a vector: `out = P · v`.
-pub fn apply_rotation(rotation: &[f32], v: &[f32]) -> Vec<f32> {
-    let dim = v.len();
-    rotation
-        .chunks(dim)
-        .map(|row| row.iter().zip(v).map(|(a, b)| a * b).sum())
-        .collect()
-}
-
-/// Apply the inverse (transpose) rotation: `out = Pᵀ · v`. For an orthonormal
-/// `P`, `Pᵀ = P⁻¹`, so this maps a rotated vector back to the original basis.
-pub fn apply_rotation_transpose(rotation: &[f32], v: &[f32]) -> Vec<f32> {
-    let dim = v.len();
-    let mut out = vec![0.0f32; dim];
-    for (i, &vi) in v.iter().enumerate() {
-        // row i of P contributes vi to every output column (Pᵀ column i = P row i).
-        let row = &rotation[i * dim..(i + 1) * dim];
-        for (o, &r) in out.iter_mut().zip(row) {
-            *o += vi * r;
-        }
-    }
-    out
-}
-
 /// Coarse full-vector reconstruction from a binary code (lossy — RaBitQ is a
-/// search representation, not an exact codec). Rebuilds `centroid + ‖r‖ · Pᵀx̄`
+/// search representation, not an exact codec). Rebuilds `centroid + ‖r‖ · Rᵀx̄`
 /// where `x̄ᵢ = ±1/√D`. Direction is preserved far better than magnitude.
-pub fn reconstruct(code: &RaBitQCode, params: &RaBitQParams, rotation: &[f32]) -> Vec<f32> {
+pub fn reconstruct(
+    code: &RaBitQCode,
+    params: &RaBitQParams,
+    rotation: &Rotation,
+) -> Result<Vec<f32>> {
     let dim = params.dim;
     let inv_sqrt_d = 1.0 / (dim as f32).sqrt();
     let x_rotated: Vec<f32> = (0..dim)
@@ -186,13 +129,13 @@ pub fn reconstruct(code: &RaBitQCode, params: &RaBitQParams, rotation: &[f32]) -
             if set { inv_sqrt_d } else { -inv_sqrt_d }
         })
         .collect();
-    let x_unit = apply_rotation_transpose(rotation, &x_rotated);
-    params
+    let x_unit = rotation.apply_transpose(&x_rotated)?;
+    Ok(params
         .centroid
         .iter()
         .zip(x_unit.iter())
         .map(|(&c, &u)| c + code.dist_to_centroid * u)
-        .collect()
+        .collect())
 }
 
 /// Fit per-column params: centroid = mean of `vectors`; `seed` chosen by caller
@@ -226,8 +169,9 @@ fn packed_len(dim: usize) -> usize {
 }
 
 /// Encode one vector to a [`RaBitQCode`] using a prebuilt `rotation`
-/// (`build_rotation(params.dim, params.seed)`).
-pub fn encode(vector: &[f32], params: &RaBitQParams, rotation: &[f32]) -> RaBitQCode {
+/// (`build_rotation(params.dim, params.seed)?`). A shape mismatch yields a
+/// zeroed code, exactly as before the rotation type was introduced.
+pub fn encode(vector: &[f32], params: &RaBitQParams, rotation: &Rotation) -> RaBitQCode {
     let mut scratch = RaBitQEncodeScratch::new(params.dim);
     let mut bits = vec![0u8; packed_len(params.dim)];
     let encoded = encode_into(vector, params, rotation, &mut bits, &mut scratch);
@@ -247,7 +191,7 @@ pub fn encode(vector: &[f32], params: &RaBitQParams, rotation: &[f32]) -> RaBitQ
 pub fn encode_into(
     vector: &[f32],
     params: &RaBitQParams,
-    rotation: &[f32],
+    rotation: &Rotation,
     bits: &mut [u8],
     scratch: &mut RaBitQEncodeScratch,
 ) -> Result<(f32, f32)> {
@@ -262,12 +206,8 @@ pub fn encode_into(
             params.centroid.len()
         );
     }
-    if rotation.len() != dim.saturating_mul(dim) {
-        bail!(
-            "RaBitQ rotation length {} != dim squared {}",
-            rotation.len(),
-            dim.saturating_mul(dim)
-        );
+    if rotation.dim() != dim {
+        bail!("RaBitQ rotation dim {} != dim {dim}", rotation.dim());
     }
     if bits.len() != packed_len(dim) {
         bail!(
@@ -297,12 +237,7 @@ pub fn encode_into(
         scratch.unit.resize(dim, 0.0);
     }
     scratch.rotated.clear();
-    scratch.rotated.extend(rotation.chunks(dim).map(|row| {
-        row.iter()
-            .zip(&scratch.unit)
-            .map(|(a, b)| a * b)
-            .sum::<f32>()
-    }));
+    rotation.apply_into(&scratch.unit, &mut scratch.rotated)?;
 
     // sign bits + factor = <x̄, õ> = (1/√D) Σ|õ_i|
     bits.fill(0);
@@ -320,14 +255,15 @@ pub fn encode_into(
     Ok((dist_to_centroid, inv_factor))
 }
 
-/// Rotate a query's residual once per query: `q̃ = P · (query − centroid)`.
-pub fn rotate_query(query: &[f32], params: &RaBitQParams, rotation: &[f32]) -> Vec<f32> {
+/// Rotate a query's residual once per query: `q̃ = R · (query − centroid)`.
+/// Fails when the query is shorter than the column dimension.
+pub fn rotate_query(query: &[f32], params: &RaBitQParams, rotation: &Rotation) -> Result<Vec<f32>> {
     let residual: Vec<f32> = query
         .iter()
         .zip(params.centroid.iter())
         .map(|(&v, &c)| v - c)
         .collect();
-    apply_rotation(rotation, &residual)
+    rotation.apply(&residual)
 }
 
 impl RaBitQCode {
@@ -371,20 +307,10 @@ impl RaBitQCode {
         let r = self.dist_to_centroid;
         r * r - 2.0 * r * self.estimate_unit_ip(q_rotated)
     }
-
-    /// Inner-product ranking score against a rotated query (lower = higher IP =
-    /// nearer) — the cosine / max-IP analog of [`l2_rank_score`]. Ranks by the
-    /// residual inner product `‖r‖·⟨r̂, q̃⟩`; the centroid·q term is dropped, as in
-    /// the L2 proxy (a ranking approximation validated empirically by the cosine
-    /// recall ratchet). Negated so the shared ascending "lower = nearer" order
-    /// selects max inner-product first.
-    pub fn ip_rank_score(&self, q_rotated: &[f32]) -> f32 {
-        -self.dist_to_centroid * self.estimate_unit_ip(q_rotated)
-    }
 }
 
 /// Stage-1 RaBitQ candidate ranking: score every present code with the binary L2
-/// estimator against an already-[`rotate_query`]'d query and return up to `pool` row
+/// estimator against an already-[`rotate_query`]`d query and return up to `pool` row
 /// indices ordered nearest-first (lower estimator score = nearer). This is the
 /// approximate prefilter; the caller reranks the returned candidates against the
 /// full-precision source (decoupled rerank, per RABITQ_PAX_SEGMENT_MIGRATION_PLAN) — the
@@ -392,19 +318,6 @@ impl RaBitQCode {
 pub fn rank_candidates(q_rotated: &[f32], codes: &[Option<RaBitQCode>], pool: usize) -> Vec<usize> {
     let lut = QueryLut::build(q_rotated);
     rank_candidates_lut(&lut, codes, pool)
-}
-
-/// Stage-1 RaBitQ candidate ranking by **inner product** (cosine / max-IP):
-/// mirror of [`rank_candidates`] using [`RaBitQCode::ip_rank_score`] so the
-/// ascending "lower score = nearer" order surfaces the max-IP candidates first.
-/// Stage-2 rerank then computes the exact metric on the SQ8-decoded vectors.
-pub fn rank_candidates_ip(
-    q_rotated: &[f32],
-    codes: &[Option<RaBitQCode>],
-    pool: usize,
-) -> Vec<usize> {
-    let lut = QueryLut::build(q_rotated);
-    rank_candidates_ip_lut(&lut, codes, pool)
 }
 
 // ---------------------------------------------------------------------------
@@ -427,6 +340,26 @@ pub struct QueryLut {
     n_bytes: usize,
     inv_sqrt_d: f32,
     sum_q: f32,
+    /// Present for a cosine ranking only: the region's terms each vector's norm
+    /// is estimated from ([`QueryLut::build_cosine`]).
+    cosine: Option<Box<CosineTerms>>,
+}
+
+/// What a cosine ranking needs of a region besides the query's tables. A code
+/// estimates `⟨vector − centroid, v⟩` against any rotated vector `v` the way it
+/// estimates it against the rotated query, so the same tables serve for the
+/// centroid. `‖vector‖²` is then `‖centroid‖² + 2·⟨vector − centroid, centroid⟩
+/// + ‖vector − centroid‖²`, and the last term is the distance the code stores.
+struct CosineTerms {
+    /// The tables of the region's rotated centroid.
+    centroid: QueryLut,
+    /// `⟨centroid, query⟩`.
+    centroid_query: f32,
+    /// `‖centroid‖²`.
+    centroid_norm_squared: f32,
+    /// `9 · 4 · ‖centroid‖² / (D − 1)`: what turns a code's `r² · (inv² − 1)` into
+    /// the square of three standard errors of the squared norm it estimates.
+    norm_error_scale: f32,
 }
 
 impl QueryLut {
@@ -455,7 +388,35 @@ impl QueryLut {
             n_bytes,
             inv_sqrt_d,
             sum_q,
+            cosine: None,
         }
+    }
+
+    /// [`Self::build`] for an inner-product ranking: the query rotated about the
+    /// origin. `⟨vector, query⟩` is `⟨centroid, query⟩` plus
+    /// `⟨vector − centroid, query⟩`, and the first term is the same for every row.
+    /// Fails when the query is not of the rotation's dimension.
+    pub fn build_inner_product(query: &[f32], rotation: &Rotation) -> Result<Self> {
+        Ok(Self::build(&rotation.apply(query)?))
+    }
+
+    /// [`Self::build_inner_product`] for a cosine ranking, with the terms that
+    /// divide the inner product by the vector's norm ([`CosineTerms`]). Fails
+    /// when the query or the centroid is not of the rotation's dimension.
+    pub fn build_cosine(query: &[f32], params: &RaBitQParams, rotation: &Rotation) -> Result<Self> {
+        let rotated = rotation.apply(query)?;
+        let centroid = rotation.apply(&params.centroid)?;
+        let centroid_norm_squared: f32 = params.centroid.iter().map(|c| c * c).sum();
+        let other_dims = params.dim.saturating_sub(1).max(1) as f32;
+        Ok(Self {
+            cosine: Some(Box::new(CosineTerms {
+                centroid: Self::build(&centroid),
+                centroid_query: query.iter().zip(&params.centroid).map(|(q, c)| q * c).sum(),
+                centroid_norm_squared,
+                norm_error_scale: 36.0 * centroid_norm_squared / other_dims,
+            })),
+            ..Self::build(&rotated)
+        })
     }
 
     /// Fast `binary_dot` via LUT lookup: 16 indexed loads + 15 additions.
@@ -476,7 +437,8 @@ impl QueryLut {
             .unwrap_or(f32::INFINITY)
     }
 
-    /// IP rank score (lower = higher IP = nearer).
+    /// IP rank score (lower = higher IP = nearer). For tables built by
+    /// [`Self::build_cosine`]: the estimated cosine, negated.
     #[inline(always)]
     pub fn ip_rank_score(&self, code: &RaBitQCode) -> f32 {
         self.ip_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits)
@@ -501,7 +463,8 @@ impl QueryLut {
         Some(dist_to_centroid * dist_to_centroid - 2.0 * dist_to_centroid * ip)
     }
 
-    /// Inner-product rank score directly from the packed code fields.
+    /// Inner-product rank score directly from the packed code fields; for tables
+    /// built by [`Self::build_cosine`], the estimated cosine, negated.
     #[inline(always)]
     pub fn ip_rank_score_parts(
         &self,
@@ -512,8 +475,79 @@ impl QueryLut {
         if bits.len() != self.n_bytes {
             return None;
         }
-        let ip = self.binary_dot(bits) * inv_factor;
-        Some(-dist_to_centroid * ip)
+        match &self.cosine {
+            None => Some(-dist_to_centroid * self.binary_dot(bits) * inv_factor),
+            Some(cosine) => {
+                let (query, centroid) = self.binary_dot_pair(&cosine.centroid, bits);
+                Some(cosine.rank_score(dist_to_centroid, inv_factor, query, centroid))
+            }
+        }
+    }
+
+    /// [`Self::binary_dot`] of `self` and of `other` for the same code, in one
+    /// pass over it. A sum of table lookups is a chain of additions in which
+    /// each waits for the one before. Two tables read in four places each give
+    /// eight such chains to overlap, so the pair costs less than one chain
+    /// alone. The two tables must be of one dimension.
+    #[inline(always)]
+    fn binary_dot_pair(&self, other: &QueryLut, bits: &[u8]) -> (f32, f32) {
+        debug_assert_eq!(self.n_bytes, other.n_bytes);
+        let mut sums = [0.0f32; 8];
+        let (groups, rest) = bits.as_chunks::<4>();
+        for (group, places) in groups.iter().enumerate() {
+            for (place, &byte) in places.iter().enumerate() {
+                let column = (group * 4 + place) * 256;
+                sums[place] += self.tables[column + byte as usize];
+                sums[place + 4] += other.tables[column + byte as usize];
+            }
+        }
+        for (place, &byte) in rest.iter().enumerate() {
+            let column = (groups.len() * 4 + place) * 256;
+            sums[place] += self.tables[column + byte as usize];
+            sums[place + 4] += other.tables[column + byte as usize];
+        }
+        (
+            (2.0 * (sums[0] + sums[1] + sums[2] + sums[3]) - self.sum_q) * self.inv_sqrt_d,
+            (2.0 * (sums[4] + sums[5] + sums[6] + sums[7]) - other.sum_q) * other.inv_sqrt_d,
+        )
+    }
+}
+
+impl CosineTerms {
+    /// The cosine a code estimates, negated: a negative score is a positive
+    /// cosine. `query_dot` and `centroid_dot` are the code's sign dots with the
+    /// rotated query and centroid.
+    ///
+    /// The squared norm is itself an estimate. For a vector shorter than the
+    /// centroid its error is a large share of it: divided by the estimate alone,
+    /// the rows whose error happens to be negative score above any cosine and
+    /// take the places of neighbours. So the norm used is the estimate and three
+    /// standard errors of it, added in quadrature: next to nothing for a vector
+    /// of ordinary length, and all of it for one the code cannot measure. A sign
+    /// code estimates `⟨residual_unit, v⟩` with standard error
+    /// `‖v‖ · √((inv_factor² − 1) / (D − 1))` (the RaBitQ bound).
+    #[inline(always)]
+    fn rank_score(
+        &self,
+        dist_to_centroid: f32,
+        inv_factor: f32,
+        query_dot: f32,
+        centroid_dot: f32,
+    ) -> f32 {
+        let scale = dist_to_centroid * inv_factor;
+        let residual_squared = dist_to_centroid * dist_to_centroid;
+        let estimated = self.centroid_norm_squared + residual_squared + 2.0 * scale * centroid_dot;
+        // In f64: these are fourth powers of a length, which leave the range of an f32.
+        let error_squared = f64::from(self.norm_error_scale)
+            * f64::from(residual_squared)
+            * f64::from((inv_factor * inv_factor - 1.0).max(0.0));
+        let estimated = f64::from(estimated.max(0.0));
+        let norm_squared = (estimated * estimated + error_squared).sqrt() as f32;
+        // Only a zero vector about a zero centroid is left without a length.
+        if norm_squared <= 0.0 {
+            return 0.0;
+        }
+        -(self.centroid_query + scale * query_dot) / norm_squared.sqrt()
     }
 }
 
@@ -532,7 +566,8 @@ pub fn rank_candidates_lut(
     select_top_scores(scored, pool)
 }
 
-/// LUT-accelerated `rank_candidates_ip` — takes a pre-built [`QueryLut`].
+/// [`rank_candidates_lut`] by inner product or cosine, whichever the tables were
+/// built for ([`QueryLut::build_inner_product`], [`QueryLut::build_cosine`]).
 pub fn rank_candidates_ip_lut(
     lut: &QueryLut,
     codes: &[Option<RaBitQCode>],
@@ -576,7 +611,7 @@ pub fn encode_column(vectors: &[&[f32]], params: &RaBitQParams) -> Result<Vec<Ra
     if params.dim == 0 {
         bail!("RaBitQ requires dim > 0");
     }
-    let rotation = build_rotation(params.dim, params.seed);
+    let rotation = build_rotation(params.dim, params.seed)?;
     Ok(vectors
         .iter()
         .map(|v| encode(v, params, &rotation))
@@ -586,42 +621,52 @@ pub fn encode_column(vectors: &[&[f32]], params: &RaBitQParams) -> Result<Vec<Ra
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::baseline::functions::rotation::{
+        RABITQ_SEED_BASE_V1, RABITQ_SEED_BASE_V2, RotationKind,
+    };
 
     fn l2(a: &[f32], b: &[f32]) -> f32 {
         a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
     }
 
+    /// Deterministic generic vector in [-1, 1). Shared with the reference
+    /// capture of the pre-structured encoder below.
+    fn synth(len: usize, s: usize) -> Vec<f32> {
+        let mut z = (s as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(0x1234_5678);
+        // 2^-53 is a power of two, so scaling by it is exact, like dividing.
+        let scale = 1.0 / (1u64 << 53) as f32;
+        (0..len)
+            .map(|_| {
+                z = z
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((z >> 11) as f32 * scale) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
     #[test]
-    fn rotation_is_orthonormal() {
-        let dim = 32;
-        let rot = build_rotation(dim, 12345);
-        // rows are unit-norm and mutually orthogonal.
-        for i in 0..dim {
-            let norm: f32 = rot[i * dim..(i + 1) * dim]
-                .iter()
-                .map(|v| v * v)
-                .sum::<f32>()
-                .sqrt();
-            assert!((norm - 1.0).abs() < 1e-3, "row {i} norm {norm}");
-        }
-        let d01: f32 = (0..dim).map(|k| rot[k] * rot[dim + k]).sum();
-        assert!(d01.abs() < 1e-3, "rows 0,1 not orthogonal: {d01}");
-        // rotation preserves norm.
+    fn rotation_is_rebuilt_from_its_seed() {
+        let dim = 64;
+        let seed = RABITQ_SEED_BASE_V2 ^ 12345;
+        let first = build_rotation(dim, seed).expect("valid seed");
+        let again = build_rotation(dim, seed).expect("valid seed");
+        assert_eq!(first, again);
+        assert_ne!(first, build_rotation(dim, seed ^ 1).expect("valid seed"));
         let v: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.13).sin()).collect();
-        let rv = apply_rotation(&rot, &v);
-        let nv: f32 = v.iter().map(|x| x * x).sum();
-        let nrv: f32 = rv.iter().map(|x| x * x).sum();
-        assert!(
-            (nv - nrv).abs() / nv < 1e-2,
-            "norm not preserved: {nv} vs {nrv}"
+        assert_eq!(
+            first.apply(&v).expect("matching dim"),
+            again.apply(&v).expect("matching dim")
         );
     }
 
     #[test]
     fn bit_packing_round_trips_signs() {
         let dim = 20;
-        let params = fit_params(&[], dim, 7); // zero centroid
-        let rot = build_rotation(dim, 7);
+        let params = fit_params(&[], dim, RABITQ_SEED_BASE_V2 ^ 7); // zero centroid
+        let rot = build_rotation(dim, params.seed).expect("valid seed");
         let v: Vec<f32> = (0..dim)
             .map(|i| if i % 3 == 0 { 1.0 } else { -0.5 })
             .collect();
@@ -630,7 +675,7 @@ mod tests {
         // recompute expected signs from the rotated unit residual
         let unit_norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         let unit: Vec<f32> = v.iter().map(|x| x / unit_norm).collect();
-        let rotated = apply_rotation(&rot, &unit);
+        let rotated = rot.apply(&unit).expect("matching dim");
         for (i, &val) in rotated.iter().enumerate() {
             let set = code.bits[i / 8] & (1u8 << (i % 8)) != 0;
             assert_eq!(set, val >= 0.0, "bit {i} sign mismatch");
@@ -640,14 +685,14 @@ mod tests {
     #[test]
     fn reusable_encode_is_byte_identical_and_rejects_bad_shapes() {
         let dim = 32;
-        let seed = 73;
+        let seed = RABITQ_SEED_BASE_V2 ^ 73;
         let corpus = [
             (0..dim).map(|i| i as f32 * 0.25).collect::<Vec<_>>(),
             (0..dim).map(|i| (i as f32 * 0.3).sin()).collect::<Vec<_>>(),
         ];
         let refs = corpus.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let params = fit_params(&refs, dim, seed);
-        let rotation = build_rotation(dim, seed);
+        let rotation = build_rotation(dim, seed).expect("valid seed");
         // Allocation-heavy reference retained in the test to pin the exact
         // arithmetic order and therefore the persisted code bytes.
         let residual = corpus[1]
@@ -668,7 +713,7 @@ mod tests {
         } else {
             vec![0.0; dim]
         };
-        let rotated = apply_rotation(&rotation, &unit);
+        let rotated = rotation.apply(&unit).expect("matching dim");
         let mut expected_bits = vec![0u8; dim.div_ceil(8)];
         let mut abs_sum = 0.0f32;
         for (index, &value) in rotated.iter().enumerate() {
@@ -709,13 +754,79 @@ mod tests {
             )
             .is_err()
         );
+        // A rotation built for another dimension cannot encode this column.
+        let foreign = build_rotation(dim * 2, seed).expect("valid seed");
+        assert!(encode_into(&corpus[1], &params, &foreign, &mut bits, &mut scratch).is_err());
+    }
+
+    /// Reference codes produced by the pre-structured encoder (the dense
+    /// matrix, same seeds) for the dimensions that still take the dense
+    /// rotation. Every stored field must be reproduced exactly: the dense path's
+    /// arithmetic is unchanged.
+    #[test]
+    fn dense_fallback_encodes_what_the_previous_encoder_wrote() {
+        for (dim, column, s, dist_bits, inv_bits, bits_hex) in [
+            (
+                96usize,
+                5u64,
+                11usize,
+                0x4094_9f55u32,
+                0x3f98_faf4u32,
+                "87285c3ef360b03f3dbd640a",
+            ),
+            (
+                100,
+                5,
+                12,
+                0x40aa_8b64,
+                0x3f9a_a2b4,
+                "df10a2b5d6ace2a41796be7008",
+            ),
+            (32, 73, 13, 0x4021_07af, 0x3fa1_16a5, "107b3f13"),
+        ] {
+            let vectors: Vec<Vec<f32>> = (0..8).map(|i| synth(dim, s + i)).collect();
+            let seed = RABITQ_SEED_BASE_V2 ^ column;
+            let refs: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
+            let params = fit_params(&refs, dim, seed);
+            let rotation = build_rotation(dim, seed).expect("valid seed");
+            assert_eq!(rotation.kind(), RotationKind::Dense, "dim {dim}");
+            let code = encode(&vectors[3], &params, &rotation);
+            let expected_bits: Vec<u8> = (0..bits_hex.len() / 2)
+                .map(|i| u8::from_str_radix(&bits_hex[2 * i..2 * i + 2], 16).expect("hex"))
+                .collect();
+            assert_eq!(code.bits, expected_bits, "dim {dim} sign bits");
+            assert_eq!(
+                code.dist_to_centroid.to_bits(),
+                dist_bits,
+                "dim {dim} distance"
+            );
+            assert_eq!(
+                code.inv_factor.to_bits(),
+                inv_bits,
+                "dim {dim} inverse factor"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_and_unknown_seeds_never_build_a_rotation() {
+        assert!(build_rotation(128, RABITQ_SEED_BASE_V1 ^ 20).is_err());
+        assert!(build_rotation(128, 7).is_err());
+        assert!(
+            build_rotation_cached(128, RABITQ_SEED_BASE_V1 ^ 20).is_err(),
+            "a rejected seed must not be cached either"
+        );
+        let seed = RABITQ_SEED_BASE_V2 ^ 20;
+        let first = build_rotation_cached(128, seed).expect("valid seed");
+        let again = build_rotation_cached(128, seed).expect("valid seed");
+        assert!(Arc::ptr_eq(&first, &again), "the cached handle is shared");
     }
 
     #[test]
     fn estimator_orders_by_similarity() {
         // A vector close to the query should score lower (nearer) than a far one.
         let dim = 64;
-        let seed = 99;
+        let seed = RABITQ_SEED_BASE_V2 ^ 99;
         let near: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.05).sin()).collect();
         let mut far: Vec<f32> = near.clone();
         for (i, f) in far.iter_mut().enumerate() {
@@ -724,8 +835,8 @@ mod tests {
         let query = near.clone();
         let corpus = [near.as_slice(), far.as_slice()];
         let params = fit_params(&corpus, dim, seed);
-        let rot = build_rotation(dim, seed);
-        let q = rotate_query(&query, &params, &rot);
+        let rot = build_rotation(dim, seed).expect("valid seed");
+        let q = rotate_query(&query, &params, &rot).expect("matching dim");
         let near_code = encode(&near, &params, &rot);
         let far_code = encode(&far, &params, &rot);
         assert!(
@@ -734,6 +845,107 @@ mod tests {
             near_code.l2_rank_score(&q),
             far_code.l2_rank_score(&q)
         );
+        // A query shorter than the column cannot be rotated.
+        assert!(rotate_query(&query[..dim - 1], &params, &rot).is_err());
+    }
+
+    /// ⟨x̄, õ⟩ must stay near the √(2/π) ≈ 0.80 a random rotation gives, for
+    /// both rotation kinds: it is what the stored `inv_factor` corrects.
+    #[test]
+    fn both_rotation_kinds_keep_the_estimator_factor_in_range() {
+        for (dim, kind) in [
+            (96usize, RotationKind::Dense),
+            (128, RotationKind::Structured),
+            (384, RotationKind::Structured),
+            (768, RotationKind::Structured),
+        ] {
+            let seed = RABITQ_SEED_BASE_V2 ^ 20;
+            let params = fit_params(&[], dim, seed);
+            let rotation = build_rotation(dim, seed).expect("valid seed");
+            assert_eq!(rotation.kind(), kind, "dim {dim}");
+            let mut mean = 0.0f64;
+            let samples = 64;
+            for s in 0..samples {
+                let code = encode(&synth(dim, s + 1), &params, &rotation);
+                assert!(
+                    code.inv_factor.is_finite() && code.inv_factor > 0.0,
+                    "dim {dim}"
+                );
+                mean += f64::from(1.0 / code.inv_factor);
+            }
+            mean /= samples as f64;
+            assert!(
+                (0.60..=1.0).contains(&mean),
+                "dim {dim} kind {kind:?}: mean ⟨x̄, õ⟩ = {mean}"
+            );
+        }
+    }
+
+    /// Encode → rank → exact rerank on a clustered corpus, for each rotation
+    /// kind a dimension selects: rank by the binary estimator, rerank the top 3×
+    /// candidates against exact L2, and check recall@10 against the exact top-10.
+    #[test]
+    fn rabitq_recall_at_10_with_rerank() {
+        for (dim, kind) in [
+            (64usize, RotationKind::Structured),
+            (100, RotationKind::Dense),
+            (128, RotationKind::Structured),
+            (384, RotationKind::Structured),
+            (768, RotationKind::Structured),
+        ] {
+            let n = 400usize;
+            let seed = RABITQ_SEED_BASE_V2 ^ 2024;
+            let gen_vec = |s: usize| -> Vec<f32> {
+                let cluster = (s % 5) as f32;
+                (0..dim)
+                    .map(|d| {
+                        let base = (cluster * 7.0 + d as f32 * 0.013).sin();
+                        let jitter = (((s * 131 + d * 17) % 100) as f32 / 100.0 - 0.5) * 0.3;
+                        base + jitter
+                    })
+                    .collect()
+            };
+            let corpus: Vec<Vec<f32>> = (0..n).map(gen_vec).collect();
+            let query = gen_vec(3); // sits in cluster 3
+            let refs: Vec<&[f32]> = corpus.iter().map(|v| v.as_slice()).collect();
+
+            // exact top-10
+            let mut exact: Vec<(usize, f32)> = corpus
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i, l2(&query, v)))
+                .collect();
+            exact.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+            let exact_top: std::collections::HashSet<usize> =
+                exact.iter().take(10).map(|(i, _)| *i).collect();
+
+            // RaBitQ rank → top 30 candidates → rerank by exact L2 → top 10
+            let params = fit_params(&refs, dim, seed);
+            let rot = build_rotation(dim, seed).expect("valid seed");
+            assert_eq!(rot.kind(), kind, "dim {dim}");
+            let q = rotate_query(&query, &params, &rot).expect("matching dim");
+            let codes: Vec<RaBitQCode> = refs.iter().map(|v| encode(v, &params, &rot)).collect();
+            let mut approx: Vec<(usize, f32)> = codes
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i, c.l2_rank_score(&q)))
+                .collect();
+            approx.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+            let mut cand: Vec<usize> = approx.iter().take(30).map(|(i, _)| *i).collect();
+            cand.sort_by(|&a, &b| {
+                l2(&query, &corpus[a])
+                    .partial_cmp(&l2(&query, &corpus[b]))
+                    .unwrap()
+            });
+            let got: std::collections::HashSet<usize> = cand.into_iter().take(10).collect();
+
+            let hits = got.iter().filter(|i| exact_top.contains(i)).count();
+            let recall = hits as f32 / 10.0;
+            assert!(
+                recall >= 0.8,
+                "dim {dim} kind {kind:?}: RaBitQ recall@10 with rerank = {recall} (< 0.8)"
+            );
+        }
     }
 
     #[test]
@@ -759,85 +971,292 @@ mod tests {
     }
 
     #[test]
-    fn rabitq_recall_at_10_with_rerank() {
-        // Clustered corpus; rank by the binary estimator, rerank the top 3×
-        // candidates against exact L2, and check recall@10 vs the exact top-10.
-        let dim = 64;
-        let n = 400usize;
-        let seed = 2024;
-        let gen_vec = |s: usize| -> Vec<f32> {
-            let cluster = (s % 5) as f32;
-            (0..dim)
-                .map(|d| {
-                    let base = (cluster * 7.0 + d as f32 * 0.013).sin();
-                    let jitter = (((s * 131 + d * 17) % 100) as f32 / 100.0 - 0.5) * 0.3;
-                    base + jitter
-                })
-                .collect()
-        };
-        let corpus: Vec<Vec<f32>> = (0..n).map(gen_vec).collect();
-        let query = gen_vec(3); // sits in cluster 3
-        let refs: Vec<&[f32]> = corpus.iter().map(|v| v.as_slice()).collect();
-
-        // exact top-10
-        let mut exact: Vec<(usize, f32)> = corpus
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (i, l2(&query, v)))
-            .collect();
-        exact.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-        let exact_top: std::collections::HashSet<usize> =
-            exact.iter().take(10).map(|(i, _)| *i).collect();
-
-        // RaBitQ rank → top 30 candidates → rerank by exact L2 → top 10
-        let params = fit_params(&refs, dim, seed);
-        let rot = build_rotation(dim, seed);
-        let q = rotate_query(&query, &params, &rot);
-        let codes: Vec<RaBitQCode> = refs.iter().map(|v| encode(v, &params, &rot)).collect();
-        let mut approx: Vec<(usize, f32)> = codes
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (i, c.l2_rank_score(&q)))
-            .collect();
-        approx.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-        let mut cand: Vec<usize> = approx.iter().take(30).map(|(i, _)| *i).collect();
-        cand.sort_by(|&a, &b| {
-            l2(&query, &corpus[a])
-                .partial_cmp(&l2(&query, &corpus[b]))
-                .unwrap()
-        });
-        let got: std::collections::HashSet<usize> = cand.into_iter().take(10).collect();
-
-        let hits = got.iter().filter(|i| exact_top.contains(i)).count();
-        let recall = hits as f32 / 10.0;
-        assert!(
-            recall >= 0.8,
-            "RaBitQ recall@10 with rerank = {recall} (< 0.8)"
-        );
-    }
-
-    #[test]
     fn packed_field_scoring_matches_owned_code() {
         let query = (0..129)
             .map(|index| (index as f32 * 0.137).sin())
             .collect::<Vec<_>>();
-        let lut = QueryLut::build(&query);
         let code = RaBitQCode {
             dist_to_centroid: 3.25,
             inv_factor: 0.875,
             bits: (0..17).map(|index| (index * 37 + 11) as u8).collect(),
         };
-        assert_eq!(
-            lut.l2_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits),
-            Some(lut.l2_rank_score(&code))
-        );
-        assert_eq!(
-            lut.ip_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits),
-            Some(lut.ip_rank_score(&code))
-        );
+        let mut luts = vec![QueryLut::build(&query)];
+        // A zero centroid leaves the cosine tables the inner product over the
+        // stored distance, and both score the same packed row either way.
+        let params = fit_params(&[], 129, RABITQ_SEED_BASE_V2 ^ 5);
+        let rotation = build_rotation(129, params.seed).expect("valid seed");
+        luts.push(QueryLut::build_cosine(&query, &params, &rotation).expect("matching dim"));
+        luts.push(QueryLut::build_inner_product(&query, &rotation).expect("matching dim"));
+        for lut in &luts {
+            assert_eq!(
+                lut.l2_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits),
+                Some(lut.l2_rank_score(&code))
+            );
+            assert_eq!(
+                lut.ip_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits),
+                Some(lut.ip_rank_score(&code))
+            );
+            assert!(
+                lut.l2_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits[..16])
+                    .is_none()
+            );
+            assert!(
+                lut.ip_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits[..16])
+                    .is_none()
+            );
+        }
+    }
+
+    /// Unit vectors with a common direction and a private one of 0.65 times its
+    /// length: the mean is 0.84 long, as InstructorXL embeddings of arXiv
+    /// abstracts measure.
+    struct SharedDirection {
+        params: RaBitQParams,
+        rotation: Rotation,
+        base: Vec<Vec<f32>>,
+        queries: Vec<Vec<f32>>,
+        codes: Vec<RaBitQCode>,
+    }
+
+    impl SharedDirection {
+        /// `n - queries` rows and `queries` held-out queries; `length` scales a row
+        /// after it was normalised.
+        fn new(dim: usize, n: usize, queries: usize, length: impl Fn(usize) -> f32) -> Self {
+            let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let row = |s: usize| -> Vec<f32> {
+                let shared = synth(dim, usize::MAX - 5);
+                let private = synth(dim, s);
+                let (shared_norm, private_norm) = (norm(&shared), norm(&private));
+                let unit: Vec<f32> = (0..dim)
+                    .map(|d| shared[d] / shared_norm + 0.65 * private[d] / private_norm)
+                    .collect();
+                let unit_norm = norm(&unit);
+                unit.iter().map(|x| length(s) * x / unit_norm).collect()
+            };
+            let base: Vec<Vec<f32>> = (0..n - queries).map(row).collect();
+            let queries: Vec<Vec<f32>> = (n - queries..n).map(row).collect();
+            let refs: Vec<&[f32]> = base.iter().map(Vec::as_slice).collect();
+            let seed = RABITQ_SEED_BASE_V2 ^ 91;
+            let params = fit_params(&refs, dim, seed);
+            let rotation = build_rotation(dim, seed).expect("valid seed");
+            let codes = refs.iter().map(|r| encode(r, &params, &rotation)).collect();
+            Self {
+                params,
+                rotation,
+                base,
+                queries,
+                codes,
+            }
+        }
+
+        /// Mean recall@10 of the 100 rows `tables` keeps for each query,
+        /// against the exact top ten under `similarity` (higher = nearer).
+        fn recall(
+            &self,
+            tables: impl Fn(&Self, &[f32]) -> QueryLut,
+            similarity: impl Fn(&[f32], &[f32]) -> f32,
+        ) -> f32 {
+            let mut kept = 0usize;
+            for query in &self.queries {
+                let mut exact: Vec<(usize, f32)> = self
+                    .base
+                    .iter()
+                    .map(|row| similarity(row, query))
+                    .enumerate()
+                    .collect();
+                exact.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let truth: std::collections::HashSet<usize> =
+                    exact.into_iter().take(10).map(|(row, _)| row).collect();
+                let lut = tables(self, query);
+                let mut shortlist: Vec<(usize, f32)> = self
+                    .codes
+                    .iter()
+                    .map(|code| lut.ip_rank_score(code))
+                    .enumerate()
+                    .collect();
+                shortlist.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                kept += shortlist
+                    .into_iter()
+                    .take(100)
+                    .filter(|(row, _)| truth.contains(row))
+                    .count();
+            }
+            kept as f32 / (10 * self.queries.len()) as f32
+        }
+
+        fn cosine_tables(&self, query: &[f32]) -> QueryLut {
+            QueryLut::build_cosine(query, &self.params, &self.rotation).expect("matching dim")
+        }
+
+        fn inner_product_tables(&self, query: &[f32]) -> QueryLut {
+            QueryLut::build_inner_product(query, &self.rotation).expect("matching dim")
+        }
+
+        /// The control: tables of the centred query, which the L2 ranking uses.
+        fn centred_tables(&self, query: &[f32]) -> QueryLut {
+            let rotated = rotate_query(query, &self.params, &self.rotation);
+            QueryLut::build(&rotated.expect("matching dim"))
+        }
+
+        fn cosine(a: &[f32], b: &[f32]) -> f32 {
+            Self::dot(a, b) / (Self::dot(a, a).sqrt() * Self::dot(b, b).sqrt())
+        }
+
+        fn dot(a: &[f32], b: &[f32]) -> f32 {
+            a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>()
+        }
+    }
+
+    /// The cosine tables on unit vectors: 0.83 of the neighbours in a shortlist
+    /// of 100 in 3,000, where tables built from the centred query keep 0.67.
+    #[test]
+    fn cosine_tables_keep_the_neighbours_of_a_corpus_that_shares_a_direction() {
+        let corpus = SharedDirection::new(128, 3_000, 30, |_| 1.0);
+        let metric = corpus.recall(SharedDirection::cosine_tables, SharedDirection::cosine);
+        // Control: tables built from the centred query rank two residuals
+        // against each other, which leaves out what `⟨vector, centroid⟩` moves.
+        let residual = corpus.recall(SharedDirection::centred_tables, SharedDirection::cosine);
+        eprintln!("cosine tables {metric:.3}, centred tables {residual:.3}");
+        assert!(metric >= 0.76, "cosine tables: recall@10 {metric:.3}");
         assert!(
-            lut.l2_rank_score_parts(code.dist_to_centroid, code.inv_factor, &code.bits[..16])
-                .is_none()
+            residual < metric - 0.05,
+            "centred tables: recall@10 {residual:.3}; cosine tables {metric:.3}"
         );
+    }
+
+    #[test]
+    fn cosine_tables_hold_when_vector_lengths_differ_fourfold() {
+        let corpus =
+            SharedDirection::new(128, 3_000, 30, |row| ((row % 5) as f32 / 2.0 - 1.0).exp2());
+        let cosine = corpus.recall(SharedDirection::cosine_tables, SharedDirection::cosine);
+        let residual = corpus.recall(SharedDirection::centred_tables, SharedDirection::cosine);
+        eprintln!("lengths 0.5 to 2: cosine tables {cosine:.3}, centred tables {residual:.3}");
+        assert!(
+            cosine >= 0.55,
+            "cosine tables on lengths 0.5 to 2: {cosine:.3}"
+        );
+    }
+
+    #[test]
+    fn inner_product_tables_follow_the_inner_product() {
+        let corpus =
+            SharedDirection::new(128, 3_000, 30, |row| ((row % 5) as f32 / 2.0 - 1.0).exp2());
+        let metric = corpus.recall(SharedDirection::inner_product_tables, SharedDirection::dot);
+        let residual = corpus.recall(SharedDirection::centred_tables, SharedDirection::dot);
+        eprintln!("inner-product tables {metric:.3}, centred tables {residual:.3}");
+        assert!(
+            metric >= 0.60,
+            "inner-product tables: recall@10 {metric:.3}"
+        );
+        assert!(residual < 0.50, "centred tables: recall@10 {residual:.3}");
+    }
+
+    /// The one-pass pair is the two single dots, whatever remainder the code's
+    /// byte length leaves after its groups of four.
+    #[test]
+    fn the_one_pass_pair_is_the_two_single_dots_for_every_code_length() {
+        for dim in [8usize, 16, 24, 32, 40, 100, 129, 1_000] {
+            let first = QueryLut::build(&synth(dim, 1));
+            let second = QueryLut::build(&synth(dim, 2));
+            let bits: Vec<u8> = (0..dim.div_ceil(8)).map(|i| (i * 37 + 11) as u8).collect();
+            let (a, b) = first.binary_dot_pair(&second, &bits);
+            let (one, two) = (first.binary_dot(&bits), second.binary_dot(&bits));
+            assert!((a - one).abs() < 1e-4, "dim {dim}: first {a}, alone {one}");
+            assert!((b - two).abs() < 1e-4, "dim {dim}: second {b}, alone {two}");
+        }
+    }
+
+    /// Rows much shorter than the rest have a squared norm the code estimates
+    /// badly. They must not displace the neighbours of ordinary rows. A tenth of
+    /// the length is below the error of the estimate; three tenths, in 768
+    /// dimensions, is just above it, where a floor under the estimate alone lets
+    /// them fill the shortlist.
+    #[test]
+    fn short_rows_do_not_displace_the_neighbours_of_the_others() {
+        short_rows_leave_the_others_alone(128, 20, 0.1, 0.72);
+        short_rows_leave_the_others_alone(768, 5, 0.3, 0.72);
+    }
+
+    /// One row in `every` is `length` long; recall is over the other rows.
+    fn short_rows_leave_the_others_alone(dim: usize, every: usize, length: f32, bar: f32) {
+        let corpus =
+            SharedDirection::new(
+                dim,
+                3_000,
+                27,
+                |row| {
+                    if row % every == 2 { length } else { 1.0 }
+                },
+            );
+        // The ten nearest among the ordinary rows only.
+        let ordinary = |a: &[f32], b: &[f32]| {
+            let length = SharedDirection::dot(a, a).sqrt();
+            if length < 0.5 {
+                -1.0
+            } else {
+                SharedDirection::cosine(a, b)
+            }
+        };
+        let cosine = corpus.recall(SharedDirection::cosine_tables, ordinary);
+        let centred = corpus.recall(SharedDirection::centred_tables, ordinary);
+        let case = format!("{dim} dimensions, one row in {every} at {length}");
+        eprintln!("{case}: cosine tables {cosine:.3}, centred tables {centred:.3}");
+        assert!(cosine >= bar, "{case}: cosine tables {cosine:.3}");
+        assert!(
+            cosine > centred,
+            "{case}: {cosine:.3}, centred {centred:.3}"
+        );
+    }
+
+    #[test]
+    fn a_vector_of_no_length_never_ranks_as_a_neighbour() {
+        let corpus = SharedDirection::new(64, 500, 1, |_| 1.0);
+        let lut = corpus.cosine_tables(&corpus.base[0]);
+        let nearest = lut.ip_rank_score(&corpus.codes[0]);
+        for length in [0.0f32, 1e-6, 1e-3] {
+            let row: Vec<f32> = corpus.base[0].iter().map(|x| x * length).collect();
+            let score = lut.ip_rank_score(&encode(&row, &corpus.params, &corpus.rotation));
+            assert!(
+                score.abs() < 0.5 * nearest.abs(),
+                "length {length}: {score}, nearest {nearest}"
+            );
+        }
+        // No centroid and no length: nothing to divide by.
+        let origin = fit_params(&[], 64, corpus.params.seed);
+        let lut = QueryLut::build_cosine(&corpus.base[0], &origin, &corpus.rotation).expect("dim");
+        assert_eq!(
+            lut.ip_rank_score(&encode(&[0.0; 64], &origin, &corpus.rotation)),
+            0.0
+        );
+    }
+
+    /// A cosine does not depend on the unit of length, nor may its estimate: the
+    /// error of a squared norm grows with the fourth power of the length.
+    #[test]
+    fn cosine_scores_do_not_depend_on_the_scale_of_the_vectors() {
+        let scores = |length: f32| -> Vec<f32> {
+            let corpus = SharedDirection::new(64, 200, 1, |_| length);
+            let lut = corpus.cosine_tables(&corpus.base[0]);
+            // The query is as long as the rows; a cosine is over its length too.
+            let score = |code| lut.ip_rank_score(code) / length;
+            corpus.codes.iter().map(score).collect()
+        };
+        let unit = scores(1.0);
+        for length in [1e-6f32, 1e6, 1e12] {
+            for (row, (scaled, unit)) in scores(length).into_iter().zip(&unit).enumerate() {
+                assert!(
+                    (scaled - unit).abs() < 1e-3,
+                    "length {length:e}, row {row}: {scaled} against {unit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ranking_tables_refuse_a_query_of_another_dimension() {
+        let corpus = SharedDirection::new(64, 64, 1, |_| 1.0);
+        let short = &corpus.base[0][..63];
+        assert!(QueryLut::build_cosine(short, &corpus.params, &corpus.rotation).is_err());
+        assert!(QueryLut::build_inner_product(short, &corpus.rotation).is_err());
     }
 }

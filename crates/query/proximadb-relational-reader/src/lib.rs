@@ -455,6 +455,41 @@ impl VecReader {
     }
 }
 
+/// Shared point and batch lookup for row-backed readers. Key equality must
+/// agree with the executor even when a probe uses a different integer width.
+pub fn lookup_pk_in_rows(
+    rows: &[RelationalRow],
+    columns: &[usize],
+    key: &[ProximaValue],
+) -> Result<Option<RelationalRow>, ReaderError> {
+    if columns.is_empty() {
+        return Err(ReaderError::PkLookupUnsupported);
+    }
+    if key.len() != columns.len() {
+        return Err(ReaderError::PkArityMismatch {
+            expected: columns.len(),
+            actual: key.len(),
+        });
+    }
+    Ok(rows
+        .iter()
+        .find(|row| {
+            columns.iter().zip(key).all(|(&idx, expected)| {
+                row.get(idx)
+                    .is_some_and(|value| pk_component_matches(value, expected))
+            })
+        })
+        .cloned())
+}
+
+// Match the exact integer equality used by the executor's batch key,
+// including signed/unsigned pairs above the exact range of f64.
+fn pk_component_matches(actual: &ProximaValue, expected: &ProximaValue) -> bool {
+    actual == expected
+        || proximadb_relational_types::compare_integers(actual, expected)
+            == Some(std::cmp::Ordering::Equal)
+}
+
 #[async_trait]
 impl RelationalReader for VecReader {
     fn name(&self) -> &'static str {
@@ -534,26 +569,7 @@ impl RelationalReader for VecReader {
     }
 
     async fn lookup_pk(&self, key: &[ProximaValue]) -> Result<Option<RelationalRow>, ReaderError> {
-        if self.pk_columns.is_empty() {
-            return Err(ReaderError::PkLookupUnsupported);
-        }
-        if key.len() != self.pk_columns.len() {
-            return Err(ReaderError::PkArityMismatch {
-                expected: self.pk_columns.len(),
-                actual: key.len(),
-            });
-        }
-        for row in &self.rows {
-            let matches = self
-                .pk_columns
-                .iter()
-                .zip(key.iter())
-                .all(|(&idx, expected)| &row[idx] == expected);
-            if matches {
-                return Ok(Some(row.clone()));
-            }
-        }
-        Ok(None)
+        lookup_pk_in_rows(&self.rows, &self.pk_columns, key)
     }
 
     async fn lookup_pk_batch(
@@ -565,22 +581,8 @@ impl RelationalReader for VecReader {
         }
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            if key.len() != self.pk_columns.len() {
-                return Err(ReaderError::PkArityMismatch {
-                    expected: self.pk_columns.len(),
-                    actual: key.len(),
-                });
-            }
-            for row in &self.rows {
-                let matches = self
-                    .pk_columns
-                    .iter()
-                    .zip(key.iter())
-                    .all(|(&idx, expected)| &row[idx] == expected);
-                if matches {
-                    out.push(row.clone());
-                    break;
-                }
+            if let Some(row) = lookup_pk_in_rows(&self.rows, &self.pk_columns, key)? {
+                out.push(row);
             }
         }
         Ok(out)

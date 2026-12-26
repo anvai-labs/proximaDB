@@ -23,15 +23,10 @@
 //! 1. **SST (SSTEngine)**: Hybrid columnar (ProximaBlocks), write-optimized with three-stage filtering
 //!    - Best for: Real-time queries, frequent updates, OLTP workloads
 //!
-//!    - Best for: Analytics, batch operations, compression, OLAP workloads
-//!
-//! 3. **NOVA (NovaEngine)**: Next-gen columnar with integrated quantization
+//! 2. **NOVA (NovaEngine)**: Next-gen columnar with integrated quantization
 //!    - Best for: Mixed workloads, progressive search optimization
 //!
-//! 4. **SWIFT (SwiftEngine)**: Hierarchical superblock architecture
-//!    - Best for: Fast traversal, hot data caching
-//!
-//! 5. **RAPTOR (RaptorEngine)**: Experimental parallel tiered storage
+//! 3. **RAPTOR (RaptorEngine)**: Experimental parallel tiered storage
 //!    - Best for: Research and development of new storage patterns
 //!
 //! ## Integration Points
@@ -58,11 +53,13 @@
 // violate Rust orphan rules if the traits were foreign too. They live at
 // `src/storage/traits/{document,observability}.rs` in the root crate and are
 // re-exported from the root shim.
+pub mod kv;
 mod query;
 mod results;
 mod types;
 
 // Re-exports from decomposed submodules for backward compatibility
+pub use kv::{FsKV, StorageKV};
 pub use query::{
     ParsedQuantizationConfig, QuantizationLevel, QuantizationType, RlsRecordPredicate,
     StorageQueryContext, StorageQueryMetadata, collection_declares_axis_index,
@@ -504,7 +501,6 @@ pub trait UnifiedStorageFormat: Send + Sync {
             StorageEngineStrategy::Viper => StorageEngineType::SST,
             StorageEngineStrategy::Helix => StorageEngineType::HELIX,
             StorageEngineStrategy::Nova => StorageEngineType::NOVA,
-            StorageEngineStrategy::Swift => StorageEngineType::SWIFT,
             StorageEngineStrategy::Raptor => StorageEngineType::RAPTOR,
             StorageEngineStrategy::Cedar => StorageEngineType::SST, // CEDAR uses SST-like indexing
             StorageEngineStrategy::Chrono => StorageEngineType::SST, // CHRONO uses SST-like indexing
@@ -549,19 +545,27 @@ pub trait UnifiedStorageFormat: Send + Sync {
         Ok(())
     }
 
-    /// TD-DELVEC-1 WI-5 P1: re-mark deletion-vector bits for tombstones a crash
-    /// may have stranded between the WAL append (the commit) and `mark_deleted`.
-    /// Recovery calls this after the materialization flush with the just-replayed
-    /// tombstones — `(oid, manifest_lsn)`, where `manifest_lsn` is the durable
-    /// per-batch WAL `global_lsn` (the same space as the read side's
-    /// `snapshot_lsn`). Default no-op; the `SstEngine` impl (under
-    /// `cold-deletion-vectors`) resolves each oid → (segment, position) and marks
-    /// the DV bit. Disk-authoritative: the mark persists to `{segment}.dv`, which
-    /// the canonical serving engine `load`s on read.
+    /// TD-DELVEC-1 WI-5 P1 + TD-DELVEC-2 Step 1: re-mark deletion-vector bits
+    /// for replayed WAL mutations (both tombstones and superseding live
+    /// upserts) a crash may have stranded between the WAL append (the commit)
+    /// and `mark_deleted`. Recovery calls this after the materialization flush
+    /// with `(oid, manifest_lsn)` pairs (where `manifest_lsn` is the durable
+    /// per-batch WAL `global_lsn`, sharing the read side's `snapshot_lsn`
+    /// number space) and `exclude_segments` containing the freshly materialized
+    /// `L0_recovery_*` segment path(s).
+    ///
+    /// Implementations MUST strictly exclude every path in `exclude_segments`
+    /// so a recovered live upsert never self-deletes the freshly materialized
+    /// recovery segment. Default no-op; the `SstEngine` impl (under
+    /// `cold-deletion-vectors`) resolves each oid → (segment, position) over
+    /// pre-existing segments and marks the DV bit. Disk-authoritative: the mark
+    /// persists to `{segment}.dv`, which the canonical serving engine `load`s
+    /// on read.
     async fn reconcile_deletion_vectors(
         &self,
         _collection_id: &str,
-        _tombstones: &[(String, u64)],
+        _superseded_oids: &[(String, u64)],
+        _exclude_segments: &[String],
     ) -> Result<()> {
         Ok(())
     }
@@ -644,7 +648,7 @@ pub trait UnifiedStorageFormat: Send + Sync {
     /// ## Per-engine optimization (Phase 2F-b follow-ups)
     ///
     /// Each engine that owns its own flush SST-writer (NOVA, SST,
-    /// NOVA, RAPTOR, CHRONO, SEQUOIA) overrides this method to call
+    /// RAPTOR) overrides this method to call
     /// its own writer directly with the provided sorted iterator,
     /// skipping the WAL+memtable cost. Those optimizations land as
     /// focused per-engine commits — the trait surface is stable so
@@ -980,7 +984,7 @@ pub trait UnifiedStorageFormat: Send + Sync {
     // =============================================================================
 
     /// High-level flush operation with common pre/post processing
-    async fn flush(&self, params: FlushParameters) -> Result<FlushResult> {
+    async fn flush(&self, mut params: FlushParameters) -> Result<FlushResult> {
         let start_time = std::time::Instant::now();
 
         // Common pre-flush validation
@@ -994,6 +998,8 @@ pub trait UnifiedStorageFormat: Send + Sync {
             params.force,
             params.synchronous
         );
+
+        params.vector_records = proximadb_records::newest_copies(params.vector_records);
 
         // Delegate to engine-specific implementation
         let mut result = self.do_flush(&params).await?;
@@ -1052,7 +1058,7 @@ pub trait UnifiedStorageFormat: Send + Sync {
         // NOTE: AXIS/EventLog flush notification is intentionally NOT done here.
         // The traits layer is a pure consumer (no root-service dependency) — each
         // engine that needs to trigger async AXIS index building on flush notifies
-        // the EventLog from its own `do_flush` (see HELIX, SWIFT, NOVA), and
+        // the EventLog from its own `do_flush` (see HELIX, NOVA), and
         // SST performs direct AXIS indexing via TD-112 `index_flushed_into_axis`.
         // Centralizing it here created a reach-in into the root event-log service
         // that blocks moving this module to a crate (root-crate decomposition gap 4).
@@ -1118,11 +1124,6 @@ pub trait UnifiedStorageFormat: Send + Sync {
                 let stats = self.get_engine_stats().await?;
                 Ok(stats.memory_usage_bytes > 100 * 1024 * 1024)
             }
-            StorageEngineStrategy::Swift => {
-                // SWIFT: use SST-like heuristics
-                let stats = self.get_engine_stats().await?;
-                Ok(stats.memory_usage_bytes > 64 * 1024 * 1024) // 64MB default
-            }
             StorageEngineStrategy::Nova => {
                 // NOVA: use columnar heuristics
                 let stats = self.get_engine_stats().await?;
@@ -1183,16 +1184,6 @@ pub trait UnifiedStorageFormat: Send + Sync {
             StorageEngineStrategy::Hybrid => {
                 // Hybrid: check both strategies
                 self.should_flush(collection_id).await
-            }
-            StorageEngineStrategy::Swift => {
-                // SWIFT: compact based on file count
-                let stats = self.get_engine_stats().await?;
-                Ok(stats
-                    .engine_specific
-                    .get("file_count")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0)
-                    > 5)
             }
             StorageEngineStrategy::Nova => {
                 // NOVA: compact when row groups exceed threshold

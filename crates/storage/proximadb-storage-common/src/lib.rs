@@ -68,7 +68,6 @@ pub mod spill_regions;
 pub mod storage_error;
 pub mod storage_path;
 pub mod storage_profile;
-pub mod swift_id_index;
 pub mod tenant_performance;
 pub mod text_search;
 pub mod tiering_policy;
@@ -111,10 +110,10 @@ pub use compaction_override::{
 pub use delta_simd::{delta_decode_f32, delta_decode_i32_prefix_sum, delta_decode_i64_prefix_sum};
 pub use engine_constants::{
     BLOOM_FILTER_EXT, DEFAULT_BLOCK_METADATA_OVERHEAD_BYTES, DEFAULT_TARGET_BLOCK_SIZE_BYTES,
-    ENGINE_COLUMNAR, ENGINE_HELIX, ENGINE_NOVA, ENGINE_RAPTOR, ENGINE_SST, ENGINE_SWIFT,
-    HELIX_FILE_EXT, HELIX_MAGIC, INDEX_EXT, MAX_TARGET_BLOCK_SIZE_BYTES, METADATA_EXT,
-    MIN_TARGET_BLOCK_SIZE_BYTES, NOVA_FILE_EXT, NOVA_MAGIC, PRISM_FILE_EXT, RAPTOR_FILE_EXT,
-    RAPTOR_MAGIC, SST_FILE_EXT, SST_MAGIC, STATS_EXT, SWIFT_FILE_EXT, SWIFT_MAGIC,
+    ENGINE_COLUMNAR, ENGINE_HELIX, ENGINE_NOVA, ENGINE_RAPTOR, ENGINE_SST, HELIX_FILE_EXT,
+    HELIX_MAGIC, INDEX_EXT, MAX_TARGET_BLOCK_SIZE_BYTES, METADATA_EXT, MIN_TARGET_BLOCK_SIZE_BYTES,
+    NOVA_FILE_EXT, NOVA_MAGIC, PRISM_FILE_EXT, RAPTOR_FILE_EXT, RAPTOR_MAGIC, SST_FILE_EXT,
+    SST_MAGIC, STATS_EXT,
 };
 pub use engine_profile::EngineProfile;
 pub use engine_type::StorageEngineType;
@@ -175,10 +174,6 @@ pub use storage_profile::{
     CHURN_WORKING_SET_MB_ENV, STORAGE_PROFILE_ENV, STORAGE_PROFILE_TAG_PREFIX, StorageProfile,
     churn_working_set_ceiling_bytes, resolve_storage_profile,
 };
-pub use swift_id_index::{
-    BPlusNode, BlockLocation, IdIndex, IndexStats as SwiftIndexStats, RecordLocation,
-    TwoLevelIdIndex,
-};
 pub use tenant_performance::{
     PerformanceMonitoringConfig, SLACheckResult, SLAViolationType, TenantMetrics,
     TenantPerformanceMonitor, TenantSLA,
@@ -229,6 +224,7 @@ pub use zero_copy_traits::{
 pub mod compaction_strategy;
 pub mod policy_properties;
 pub use policy_properties::{is_policy_property, validate_policy_properties};
+pub mod probe_calibration;
 pub mod probe_policy;
 pub use compaction_strategy::{
     CompactionStrategy, resolve_effective_strategy, validate_compaction_properties,

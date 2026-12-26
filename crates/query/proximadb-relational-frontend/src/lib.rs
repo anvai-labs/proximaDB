@@ -70,11 +70,19 @@ pub enum FrontendError {
     #[error("invalid literal: {0}")]
     InvalidLiteral(String),
 
+    /// An untyped text beside a UUID that is none.
+    #[error("invalid input syntax for type uuid: \"{0}\"")]
+    InvalidUuid(String),
+
     #[error("expected exactly one statement, got {0}")]
     StatementCount(usize),
 
     #[error("type error: {0}")]
     Type(String),
+
+    /// The operands' types have no such operator.
+    #[error("operator does not exist: {0}")]
+    UndefinedOperator(String),
 }
 
 /// Machine-readable reason a query shape could not be lowered to a native
@@ -108,9 +116,9 @@ impl FrontendError {
             FrontendError::TableNotFound(_) => "table",
             FrontendError::ColumnNotFound(_) | FrontendError::AmbiguousColumn(_) => "column",
             FrontendError::Unsupported(msg) => classify_unsupported(msg),
-            FrontendError::InvalidLiteral(_) => "literal",
+            FrontendError::InvalidLiteral(_) | FrontendError::InvalidUuid(_) => "literal",
             FrontendError::StatementCount(_) => "statement",
-            FrontendError::Type(_) => "type",
+            FrontendError::Type(_) | FrontendError::UndefinedOperator(_) => "type",
         };
         LoweringDecline {
             node: node.to_string(),
@@ -290,8 +298,9 @@ fn lower_set_expr(
             left,
             right,
         } => {
-            let l = lower_set_expr(left, catalog)?;
-            let r = lower_set_expr(right, catalog)?;
+            let mut l = lower_set_expr(left, catalog)?;
+            let mut r = lower_set_expr(right, catalog)?;
+            unify_columns(op, &mut l, &mut r)?;
             let all = matches!(set_quantifier, SetQuantifier::All);
             match op {
                 SetOperator::Union => Ok(LogicalNode::Union {
@@ -320,6 +329,67 @@ fn lower_set_expr(
             "set-expr {:?}",
             std::mem::discriminant(other)
         ))),
+    }
+}
+
+/// The projections a set operation combines, below what sorts or limits them.
+fn combined_outputs<'p>(plan: &'p mut LogicalNode, found: &mut Vec<Vec<&'p mut Expr>>) {
+    match plan {
+        LogicalNode::Union { inputs, .. } => {
+            for input in inputs {
+                combined_outputs(input, found);
+            }
+        }
+        LogicalNode::SetOp { left, right, .. } => {
+            combined_outputs(left, found);
+            combined_outputs(right, found);
+        }
+        LogicalNode::Distinct { input }
+        | LogicalNode::Sort { input, .. }
+        | LogicalNode::Limit { input, .. } => combined_outputs(input, found),
+        LogicalNode::Project { outputs, .. } => {
+            found.push(outputs.iter_mut().map(|output| &mut output.expr).collect());
+        }
+        _ => {}
+    }
+}
+
+/// Gives the UUID columns of a set operation one type: PostgreSQL resolves them
+/// as the results of a CASE.
+fn unify_columns(
+    op: &SetOperator,
+    left: &mut LogicalNode,
+    right: &mut LogicalNode,
+) -> Result<(), FrontendError> {
+    let mut inputs = Vec::new();
+    combined_outputs(left, &mut inputs);
+    combined_outputs(right, &mut inputs);
+    let mut inputs: Vec<_> = inputs.into_iter().map(Vec::into_iter).collect();
+    loop {
+        let column: Vec<_> = inputs.iter_mut().filter_map(Iterator::next).collect();
+        if column.is_empty() {
+            return Ok(());
+        }
+        if !column
+            .iter()
+            .any(|expr| expr.result_type() == ProximaType::Uuid)
+        {
+            continue;
+        }
+        let operands = column
+            .iter()
+            .map(|expr| Operand {
+                expr: Expr::clone(expr),
+                // A NULL or a text constant; one an inner set operation read
+                // as a UUID has its type.
+                untyped: matches!(expr, Expr::Literal { ty, .. } if *ty == ProximaType::String),
+                text: false,
+            })
+            .collect();
+        let unified = unify_results(&op.to_string(), operands)?;
+        for (expr, of_one_type) in column.into_iter().zip(unified) {
+            *expr = of_one_type;
+        }
     }
 }
 
@@ -773,7 +843,11 @@ fn lower_subquery_join_parts(
                     ty: sub_col.ty.clone(),
                     nullable: sub_col.nullable,
                 };
-                let eq = Expr::bin(BinaryOp::Eq, outer, Expr::column(sub_ref));
+                let eq = binary(
+                    BinaryOp::Eq,
+                    Operand::new(oexpr, outer),
+                    Operand::typed(Expr::column(sub_ref)),
+                )?;
                 on = Some(match on {
                     Some(prev) => Expr::bin(BinaryOp::And, prev, eq),
                     None => eq,
@@ -928,7 +1002,11 @@ fn lower_correlated_in(
         ..in_col
     };
     let outer = lower_expr_sealed(expr, outer_scope)?;
-    let in_eq = Expr::bin(BinaryOp::Eq, outer, Expr::column(combined_in_col));
+    let in_eq = binary(
+        BinaryOp::Eq,
+        Operand::new(expr, outer),
+        Operand::typed(Expr::column(combined_in_col)),
+    )?;
     // ON = correlation AND (outer = inner_col).
     let on = Expr::bin(BinaryOp::And, d.correlation, in_eq);
     Ok(Some((kind, Some(on), d.inner)))
@@ -1270,6 +1348,8 @@ struct LoweringCtx<'a> {
     /// Column width of the base relation, frozen BEFORE any hoist. Hoisted
     /// subquery columns are appended AFTER these, so base ordinals never shift.
     base_width: usize,
+    /// Whether this is an expression of an `ON CONFLICT DO UPDATE`.
+    upsert: bool,
     /// Subquery relations to `LEFT JOIN` onto the base relation, in allocation
     /// order. Each is an `AssertMaxOneRow`-guarded plan (uncorrelated scalar).
     hoisted: Vec<HoistedSub>,
@@ -1290,6 +1370,7 @@ impl<'a> LoweringCtx<'a> {
         Self {
             catalog: Some(catalog),
             base_width,
+            upsert: false,
             hoisted: Vec::new(),
         }
     }
@@ -1299,6 +1380,7 @@ impl<'a> LoweringCtx<'a> {
         Self {
             catalog: None,
             base_width: 0,
+            upsert: false,
             hoisted: Vec::new(),
         }
     }
@@ -1573,11 +1655,11 @@ fn build_scalar_over_agg(
 ) -> Result<Expr, FrontendError> {
     match sql {
         SqlExpr::Function(f) if is_aggregate_function_name(&f.name) => Ok(agg_col.clone()),
-        SqlExpr::BinaryOp { left, op, right } => Ok(Expr::bin(
+        SqlExpr::BinaryOp { left, op, right } => binary(
             lower_binary_op(op)?,
-            build_scalar_over_agg(left, agg_col, outer_scope)?,
-            build_scalar_over_agg(right, agg_col, outer_scope)?,
-        )),
+            Operand::new(left, build_scalar_over_agg(left, agg_col, outer_scope)?),
+            Operand::new(right, build_scalar_over_agg(right, agg_col, outer_scope)?),
+        ),
         SqlExpr::UnaryOp { op, expr } => {
             let inner = build_scalar_over_agg(expr, agg_col, outer_scope)?;
             match lower_unary_op(op)? {
@@ -1662,9 +1744,7 @@ fn lower_expr(expr: &SqlExpr, scope: &Scope, ctx: &mut LoweringCtx) -> Result<Ex
             let raw = ts.value.value.clone().into_string().ok_or_else(|| {
                 FrontendError::InvalidLiteral(format!("DATE literal: {:?}", ts.value.value))
             })?;
-            let days = proximadb_data_model::parse_iso_date_to_days(&raw)
-                .ok_or_else(|| FrontendError::InvalidLiteral(format!("DATE '{raw}'")))?;
-            Ok(Expr::literal(ProximaValue::Date(days)))
+            date_literal(&raw)
         }
         SqlExpr::TypedString(ts) => Err(FrontendError::Unsupported(format!(
             "typed string literal: {}",
@@ -1673,7 +1753,7 @@ fn lower_expr(expr: &SqlExpr, scope: &Scope, ctx: &mut LoweringCtx) -> Result<Ex
         SqlExpr::BinaryOp { left, op, right } => {
             let l = lower_expr(left, scope, ctx)?;
             let r = lower_expr(right, scope, ctx)?;
-            Ok(Expr::bin(lower_binary_op(op)?, l, r))
+            written_binary(op, (left, l), (right, r))
         }
         SqlExpr::UnaryOp { op, expr } => {
             let inner = lower_expr(expr, scope, ctx)?;
@@ -1695,24 +1775,30 @@ fn lower_expr(expr: &SqlExpr, scope: &Scope, ctx: &mut LoweringCtx) -> Result<Ex
             low,
             high,
             negated,
-        } => Ok(Expr::Between {
-            expr: Box::new(lower_expr(expr, scope, ctx)?),
-            low: Box::new(lower_expr(low, scope, ctx)?),
-            high: Box::new(lower_expr(high, scope, ctx)?),
-            not: *negated,
-        }),
+        } => {
+            let value = Operand::new(expr, lower_expr(expr, scope, ctx)?);
+            between(
+                value,
+                Operand::new(low, lower_expr(low, scope, ctx)?),
+                Operand::new(high, lower_expr(high, scope, ctx)?),
+                *negated,
+            )
+        }
         SqlExpr::InList {
             expr,
             list,
             negated,
-        } => Ok(Expr::In {
-            expr: Box::new(lower_expr(expr, scope, ctx)?),
-            list: list
+        } => {
+            let value = Operand::new(expr, lower_expr(expr, scope, ctx)?);
+            let items = list
                 .iter()
-                .map(|e| lower_expr(e, scope, ctx))
-                .collect::<Result<Vec<_>, _>>()?,
-            not: *negated,
-        }),
+                .map(|e| {
+                    let item = Operand::new(e, lower_expr(e, scope, ctx)?);
+                    Ok((names_a_column(e), item))
+                })
+                .collect::<Result<Vec<_>, FrontendError>>()?;
+            in_list(value, items, *negated)
+        }
         SqlExpr::Like {
             expr,
             pattern,
@@ -1744,24 +1830,30 @@ fn lower_expr(expr: &SqlExpr, scope: &Scope, ctx: &mut LoweringCtx) -> Result<Ex
             else_result,
             ..
         } => {
-            let mut branches = Vec::with_capacity(conditions.len());
+            let mut tests = Vec::with_capacity(conditions.len());
+            let mut results = Vec::with_capacity(conditions.len() + 1);
             for cw in conditions {
                 let cond = match operand {
-                    Some(op) => Expr::bin(
+                    Some(op) => binary(
                         BinaryOp::Eq,
-                        lower_expr(op, scope, ctx)?,
-                        lower_expr(&cw.condition, scope, ctx)?,
-                    ),
+                        Operand::new(op, lower_expr(op, scope, ctx)?),
+                        Operand::new(&cw.condition, lower_expr(&cw.condition, scope, ctx)?),
+                    )?,
                     None => lower_expr(&cw.condition, scope, ctx)?,
                 };
-                branches.push((cond, lower_expr(&cw.result, scope, ctx)?));
+                tests.push(cond);
+                results.push(Operand::new(
+                    &cw.result,
+                    lower_expr(&cw.result, scope, ctx)?,
+                ));
             }
-            let otherwise = match else_result {
-                Some(e) => Some(Box::new(lower_expr(e, scope, ctx)?)),
-                None => None,
-            };
+            if let Some(e) = else_result {
+                results.push(Operand::new(e, lower_expr(e, scope, ctx)?));
+            }
+            let mut results = unify_results("CASE", results)?;
+            let otherwise = results.split_off(tests.len()).pop().map(Box::new);
             Ok(Expr::Case {
-                branches,
+                branches: tests.into_iter().zip(results).collect(),
                 otherwise,
             })
         }
@@ -1777,16 +1869,20 @@ fn lower_expr(expr: &SqlExpr, scope: &Scope, ctx: &mut LoweringCtx) -> Result<Ex
         SqlExpr::Cast {
             expr, data_type, ..
         } => {
-            let inner = lower_expr(expr, scope, ctx)?;
-            let target = sql_type_to_proxima(data_type)?;
-            if inner.result_type() == target {
-                Ok(inner)
-            } else {
-                Ok(Expr::Cast {
-                    expr: Box::new(inner),
-                    ty: target,
-                })
+            // `DATE 'text'` as the DML parser writes it. In a query the cast
+            // stays one: a date constant is not lowered for a published table.
+            if ctx.upsert
+                && matches!(data_type, SqlDataType::Date)
+                && let Some(text) = quoted_text(expr)
+            {
+                return date_literal(text);
             }
+            let inner = lower_expr(expr, scope, ctx)?;
+            if let Some(null) = null_of_type(&inner, data_type) {
+                return Ok(null);
+            }
+            let target = sql_type_to_proxima(data_type)?;
+            Ok(cast_to(inner, target, length_of(data_type)))
         }
         // Special-syntax ANSI functions → their registry FuncCall names, so they
         // answer on the native/Volcano route too (TD-OLAP-5 P1b; previously these
@@ -1875,6 +1971,159 @@ fn registry_func_call(name: &str, args: Vec<Expr>) -> Expr {
     }
 }
 
+/// The n of a cast to VARCHAR(n).
+fn length_of(data_type: &SqlDataType) -> Option<u64> {
+    use SqlDataType as D;
+    use sqlparser::ast::CharacterLength::IntegerLength;
+    match data_type {
+        D::Varchar(Some(IntegerLength { length, .. }))
+        | D::CharacterVarying(Some(IntegerLength { length, .. }))
+        | D::CharVarying(Some(IntegerLength { length, .. })) => Some(*length),
+        _ => None,
+    }
+}
+
+/// A NULL cast to TIME or NUMERIC: the engine casts no text to either, but a
+/// NULL has none to read, only its type.
+fn null_of_type(inner: &Expr, data_type: &SqlDataType) -> Option<Expr> {
+    use SqlDataType as D;
+    use sqlparser::ast::TimezoneInfo;
+    let ty = match data_type {
+        D::Time(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
+            ProximaType::Time(TimeUnit::Microsecond)
+        }
+        D::Numeric(_) | D::Decimal(_) | D::Dec(_) => ProximaType::Decimal {
+            precision: 38,
+            scale: 0,
+        },
+        _ => return None,
+    };
+    matches!(
+        inner,
+        Expr::Literal {
+            value: ProximaValue::Null,
+            ..
+        }
+    )
+    .then_some(Expr::Literal {
+        value: ProximaValue::Null,
+        ty,
+    })
+}
+
+/// Whether the values of a type are numbers.
+fn number_type(ty: &ProximaType) -> bool {
+    use ProximaType::*;
+    matches!(
+        ty,
+        Int8 | Int16
+            | Int32
+            | Int64
+            | UInt8
+            | UInt16
+            | UInt32
+            | UInt64
+            | Float16
+            | Float32
+            | Float64
+            | Decimal { .. }
+    )
+}
+
+/// Whether every value of `expr`, of an upsert, is a text for certain.
+/// `result_type` does not tell: it calls a CASE whose first value is NULL a
+/// text. In a query a derived table's column may be one (TD-RELCAST-1); an
+/// upsert names the columns of its table only, whose types are certain.
+fn certainly_text(expr: &Expr) -> bool {
+    match expr {
+        Expr::Coalesce(args) => all_certainly_text(args.iter()),
+        Expr::Case {
+            branches,
+            otherwise,
+        } => all_certainly_text(
+            branches
+                .iter()
+                .map(|(_, then)| then)
+                .chain(otherwise.as_deref()),
+        ),
+        Expr::NullIf { left, .. } => certainly_text(left),
+        // An unknown function is called a text until it is run.
+        Expr::FuncCall {
+            name, return_ty, ..
+        } => {
+            *return_ty == ProximaType::String
+                && proximadb_functions::builtins()
+                    .lookup_scalar(name)
+                    .is_some()
+        }
+        _ => expr.result_type() == ProximaType::String,
+    }
+}
+
+/// Whether the values that are no NULL are texts, and there is one.
+fn all_certainly_text<'a>(values: impl Iterator<Item = &'a Expr>) -> bool {
+    let mut values = values
+        .filter(|value| {
+            !matches!(
+                value,
+                Expr::Literal {
+                    value: ProximaValue::Null,
+                    ..
+                }
+            )
+        })
+        .peekable();
+    values.peek().is_some() && values.all(certainly_text)
+}
+
+/// The day an ISO date states.
+fn date_literal(text: &str) -> Result<Expr, FrontendError> {
+    proximadb_data_model::parse_iso_date_to_days(text)
+        .map(|days| Expr::literal(ProximaValue::Date(days)))
+        .ok_or_else(|| FrontendError::InvalidLiteral(format!("DATE '{text}'")))
+}
+
+/// The text of a quoted constant, through parentheses.
+fn quoted_text(expr: &SqlExpr) -> Option<&str> {
+    match strip_nested(expr) {
+        SqlExpr::Value(value) => match &value.value {
+            SqlValue::SingleQuotedString(text) => Some(text),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `inner` as a value of `target`; the text of a constant is cut to the length
+/// the cast states. That of a column is not (TD-RELCAST-1): the engine may call
+/// a value a text that is none.
+fn cast_to(inner: Expr, target: ProximaType, length: Option<u64>) -> Expr {
+    if inner.result_type() != target {
+        return Expr::Cast {
+            expr: Box::new(inner),
+            ty: target,
+        };
+    }
+    match (inner, length) {
+        (
+            Expr::Literal {
+                value: ProximaValue::String(value),
+                ty,
+            },
+            Some(length),
+        ) => Expr::Literal {
+            value: ProximaValue::String(
+                value
+                    .chars()
+                    .take(usize::try_from(length).unwrap_or(usize::MAX))
+                    .collect(),
+            ),
+            ty,
+        },
+        (inner, _) => inner,
+    }
+}
+
 /// Map a SQL `CAST` target type to the canonical [`ProximaType`]. Covers the standard
 /// scalar types (including every suffix the old translator strip list handled, so deleting
 /// it does not regress those casts). Postgres byte-width convention: `int4`/`int` →
@@ -1883,16 +2132,19 @@ fn registry_func_call(name: &str, args: Vec<Expr>) -> Expr {
 fn sql_type_to_proxima(dt: &SqlDataType) -> Result<ProximaType, FrontendError> {
     use SqlDataType as D;
     Ok(match dt {
-        D::Char(_) | D::Varchar(_) | D::Text => ProximaType::String,
+        // Not CHAR(n): its trailing blanks count in some places and not in
+        // others, and a text here has no way to say which it is.
+        D::Varchar(_) | D::CharacterVarying(_) | D::CharVarying(_) | D::Text => ProximaType::String,
         D::TinyInt(_) => ProximaType::Int8,
         D::SmallInt(_) => ProximaType::Int16,
         D::Int(_) | D::Int4(_) | D::Integer(_) => ProximaType::Int32,
         D::Int8(_) | D::BigInt(_) => ProximaType::Int64,
-        D::Float(_) | D::Float4 | D::Real => ProximaType::Float32,
-        D::Float8 | D::Double(_) => ProximaType::Float64,
+        D::Float(_) | D::Float4 | D::Float32 | D::Real => ProximaType::Float32,
+        D::Float8 | D::Float64 | D::Double(_) | D::DoublePrecision => ProximaType::Float64,
         D::Bool | D::Boolean => ProximaType::Boolean,
         D::Date => ProximaType::Date,
         D::Timestamp(_, _) => ProximaType::Timestamp(TimeUnit::Microsecond),
+        D::Uuid => ProximaType::Uuid,
         D::JSON => ProximaType::Json,
         D::JSONB => ProximaType::Jsonb,
         other => {
@@ -1921,6 +2173,249 @@ fn lower_binary_op(op: &BinaryOperator) -> Result<BinaryOp, FrontendError> {
             return Err(FrontendError::Unsupported(format!("binary op {:?}", other)));
         }
     })
+}
+
+/// An operand of a comparison, or of an expression that gives one of several
+/// values, whose types PostgreSQL resolves together.
+#[derive(Clone)]
+struct Operand {
+    expr: Expr,
+    /// A quoted text or a NULL as written: it takes the others' type.
+    untyped: bool,
+    /// A cast to text as written: text whatever its value, a NULL as well.
+    text: bool,
+}
+
+impl Operand {
+    fn new(written: &SqlExpr, expr: Expr) -> Self {
+        let untyped = match strip_nested(written) {
+            SqlExpr::Value(value) => matches!(
+                value.value,
+                SqlValue::SingleQuotedString(_) | SqlValue::Null
+            ),
+            _ => false,
+        };
+        let text = matches!(strip_nested(written), SqlExpr::Cast { .. })
+            && expr.result_type() == ProximaType::String;
+        Self {
+            expr,
+            untyped,
+            text,
+        }
+    }
+
+    fn typed(expr: Expr) -> Self {
+        Self {
+            expr,
+            untyped: false,
+            text: false,
+        }
+    }
+
+    /// Whether PostgreSQL has no comparison of this operand with a text.
+    fn never_text(&self) -> bool {
+        use ProximaType::*;
+        let ty = self.expr.result_type();
+        !self.untyped
+            // The registry calls every GREATEST and LEAST a double, and a
+            // derived table's column may be one.
+            && (ty != Float64
+                || matches!(
+                    self.expr,
+                    Expr::Cast { .. } | Expr::Literal { .. } | Expr::BinaryOp { .. }
+                ))
+            && (number_type(&ty)
+                || matches!(ty, Boolean | Date | Time(_) | Timestamp(_) | TimestampTz(_)))
+    }
+}
+
+/// The PostgreSQL name of an expression's type.
+fn type_name(expr: &Expr) -> String {
+    let ty = expr.result_type();
+    proximadb_relational_types::pg_type_name(&ty)
+        .map_or_else(|| format!("{ty:?}").to_lowercase(), str::to_string)
+}
+
+/// The operands of a comparison, of one type where one of them is a UUID: an
+/// untyped text is read as one (`invalid input syntax` if it is none), and a
+/// text that has its type has no comparison with a UUID, as in PostgreSQL. Nor
+/// has a cast to text with a number, a boolean, a date or a time.
+fn unify(operands: Vec<Operand>) -> Result<Vec<Expr>, FrontendError> {
+    if operands.iter().any(|operand| operand.text)
+        && let Some(other) = operands.iter().find(|operand| operand.never_text())
+    {
+        return Err(FrontendError::UndefinedOperator(format!(
+            "{} = text",
+            type_name(&other.expr)
+        )));
+    }
+    if !operands
+        .iter()
+        .any(|operand| operand.expr.result_type() == ProximaType::Uuid)
+    {
+        return Ok(operands.into_iter().map(|operand| operand.expr).collect());
+    }
+    operands
+        .into_iter()
+        .map(|Operand { expr, untyped, .. }| {
+            let value = match expr {
+                Expr::Literal { value, .. } if untyped => match value {
+                    ProximaValue::String(text) => proximadb_data_model::parse_uuid_text(&text)
+                        .map(ProximaValue::Uuid)
+                        .ok_or(FrontendError::InvalidUuid(text))?,
+                    _ => ProximaValue::Null,
+                },
+                other if other.result_type() == ProximaType::String => {
+                    return Err(FrontendError::UndefinedOperator("uuid = text".into()));
+                }
+                other => return Ok(other),
+            };
+            Ok(Expr::Literal {
+                value,
+                ty: ProximaType::Uuid,
+            })
+        })
+        .collect()
+}
+
+/// The values a CASE, COALESCE, GREATEST or LEAST chooses from, of one type.
+fn unify_results(construct: &str, operands: Vec<Operand>) -> Result<Vec<Expr>, FrontendError> {
+    unify(operands).map_err(|error| match error {
+        FrontendError::UndefinedOperator(types) => {
+            FrontendError::Type(format!("{construct} types cannot be matched: {types}"))
+        }
+        other => other,
+    })
+}
+
+/// [`binary`] of an operator and the operands as written, each with its lowering.
+fn written_binary(
+    op: &BinaryOperator,
+    (left, l): (&SqlExpr, Expr),
+    (right, r): (&SqlExpr, Expr),
+) -> Result<Expr, FrontendError> {
+    binary(
+        lower_binary_op(op)?,
+        Operand::new(left, l),
+        Operand::new(right, r),
+    )
+}
+
+/// A binary operator over two operands; a comparison resolves their types.
+fn binary(op: BinaryOp, left: Operand, right: Operand) -> Result<Expr, FrontendError> {
+    if !op.is_comparison() {
+        return Ok(Expr::bin(op, left.expr, right.expr));
+    }
+    let written = format!(
+        "{} {} {}",
+        type_name(&left.expr),
+        op.as_str(),
+        type_name(&right.expr)
+    );
+    let mut operands = unify(vec![left, right])
+        .map_err(|error| match error {
+            FrontendError::UndefinedOperator(_) => FrontendError::UndefinedOperator(written),
+            other => other,
+        })?
+        .into_iter();
+    match (operands.next(), operands.next()) {
+        (Some(left), Some(right)) => Ok(Expr::bin(op, left, right)),
+        _ => Err(FrontendError::Unsupported(
+            "a comparison of one operand".into(),
+        )),
+    }
+}
+
+/// `value BETWEEN low AND high`: two comparisons to PostgreSQL, each of which
+/// resolves its own types. A quoted text beside a UUID column and another
+/// quoted text is a UUID to the one and a text to the other.
+fn between(value: Operand, low: Operand, high: Operand, not: bool) -> Result<Expr, FrontendError> {
+    let above = binary(BinaryOp::GtEq, value.clone(), low)?;
+    let below = binary(BinaryOp::LtEq, value, high)?;
+    match (above, below) {
+        (
+            Expr::BinaryOp {
+                left: expr,
+                right: low,
+                ..
+            },
+            Expr::BinaryOp {
+                left: same,
+                right: high,
+                ..
+            },
+        ) if expr == same => Ok(Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+        }),
+        (above, below) => Ok(negated(Expr::bin(BinaryOp::And, above, below), not)),
+    }
+}
+
+/// `value IN (items)`, each item with whether it names a column. PostgreSQL
+/// resolves the value together with the items that name none, and compares it
+/// with each of the others by itself.
+fn in_list(value: Operand, items: Vec<(bool, Operand)>, not: bool) -> Result<Expr, FrontendError> {
+    let constants: Vec<Operand> = items
+        .iter()
+        .filter(|(column, _)| !column)
+        .map(|(_, item)| item.clone())
+        .collect();
+    let mut constants =
+        unify(std::iter::once(value.clone()).chain(constants).collect())?.into_iter();
+    let of_constants = constants
+        .next()
+        .ok_or_else(|| FrontendError::Unsupported("IN without a value".into()))?;
+    // The items by the value each is compared with, which is one value unless
+    // it is a quoted text that some of them make a UUID.
+    let mut tests: Vec<(Expr, Vec<Expr>)> = Vec::new();
+    for (column, item) in items {
+        let (value, item) = if column {
+            match binary(BinaryOp::Eq, value.clone(), item)? {
+                Expr::BinaryOp { left, right, .. } => (*left, *right),
+                other => return Err(FrontendError::Type(format!("IN compares by {other:?}"))),
+            }
+        } else {
+            let item = constants
+                .next()
+                .ok_or_else(|| FrontendError::Unsupported("IN without an item".into()))?;
+            (of_constants.clone(), item)
+        };
+        match tests.iter_mut().find(|(tested, _)| *tested == value) {
+            Some((_, list)) => list.push(item),
+            None => tests.push((value, vec![item])),
+        }
+    }
+    let one = tests.len() == 1;
+    tests
+        .into_iter()
+        .map(|(value, list)| Expr::In {
+            expr: Box::new(value),
+            list,
+            not: not && one,
+        })
+        .reduce(|left, right| Expr::bin(BinaryOp::Or, left, right))
+        .map(|any| negated(any, not && !one))
+        .ok_or_else(|| FrontendError::Unsupported("IN without an item".into()))
+}
+
+fn negated(expr: Expr, not: bool) -> Expr {
+    if not {
+        Expr::unary(UnaryOp::Not, expr)
+    } else {
+        expr
+    }
+}
+
+/// Whether an expression as written reads a column.
+fn names_a_column(written: &SqlExpr) -> bool {
+    sqlparser::ast::visit_expressions(written, |expr: &SqlExpr| match expr {
+        SqlExpr::Identifier(_) | SqlExpr::CompoundIdentifier(_) => std::ops::ControlFlow::Break(()),
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break()
 }
 
 /// Lower a unary operator. SQL `+` is a no-op (returns
@@ -2148,11 +2643,7 @@ fn lower_agg_projection_expr(
         SqlExpr::BinaryOp { left, op, right } => {
             let l = lower_agg_projection_expr(left, scope, group_by, group_count, aggregates)?;
             let r = lower_agg_projection_expr(right, scope, group_by, group_count, aggregates)?;
-            Ok(Expr::BinaryOp {
-                op: lower_binary_op(op)?,
-                left: Box::new(l),
-                right: Box::new(r),
-            })
+            written_binary(op, (left, l), (right, r))
         }
         SqlExpr::UnaryOp { op, expr } => {
             let inner = lower_agg_projection_expr(expr, scope, group_by, group_count, aggregates)?;
@@ -2249,11 +2740,7 @@ fn lower_having(
         SqlExpr::BinaryOp { left, op, right } => {
             let l = lower_having(left, scope, group_by, group_count, aggregates, ctx)?;
             let r = lower_having(right, scope, group_by, group_count, aggregates, ctx)?;
-            Ok(Expr::BinaryOp {
-                op: lower_binary_op(op)?,
-                left: Box::new(l),
-                right: Box::new(r),
-            })
+            written_binary(op, (left, l), (right, r))
         }
         SqlExpr::UnaryOp { op, expr } => {
             let inner = lower_having(expr, scope, group_by, group_count, aggregates, ctx)?;
@@ -2439,6 +2926,15 @@ fn lower_scalar_function(
     }
 
     let raw_name = f.name.to_string();
+    // `abs(x) FILTER (WHERE p)`: PostgreSQL refuses a FILTER clause on a
+    // function that is not an aggregate (42809). Lowering the call without it
+    // would answer as if the clause were absent.
+    if f.filter.is_some() {
+        return Err(FrontendError::Unsupported(format!(
+            "FILTER specified, but {} is not an aggregate function",
+            raw_name.to_ascii_lowercase()
+        )));
+    }
     if matches!(
         raw_name.to_uppercase().as_str(),
         "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
@@ -2453,7 +2949,9 @@ fn lower_scalar_function(
             .args
             .iter()
             .map(|fa| match fa {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => lower_expr(e, scope, ctx),
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
+                    Ok(Operand::new(e, lower_expr(e, scope, ctx)?))
+                }
                 _ => Err(FrontendError::Unsupported(
                     "unsupported scalar function argument".into(),
                 )),
@@ -2470,8 +2968,34 @@ fn lower_scalar_function(
     // COALESCE / NULLIF have NULL-aware semantics (short-circuit / equality-to-NULL)
     // that a generic eager `FuncCall` can't express, so lower them to their dedicated
     // `Expr` variants (the evaluator handles the three-valued logic natively).
-    match raw_name.to_uppercase().as_str() {
+    let function = raw_name.to_uppercase();
+    let args = match function.as_str() {
+        "NULLIF" => unify(args)?,
+        "COALESCE" | "GREATEST" | "LEAST" => unify_results(&function, args)?,
+        _ => args.into_iter().map(|operand| operand.expr).collect(),
+    };
+    match function.as_str() {
         "COALESCE" => return Ok(Expr::Coalesce(args)),
+        // The registry declares both a double. Of UUIDs they are UUIDs. Of
+        // texts they are texts in an upsert, whose assignment reads the type;
+        // a query keeps the double for every one of them, so that the two
+        // sides of a set operation agree (TD-RELCAST-1).
+        "GREATEST" | "LEAST" => {
+            let of_uuids = args
+                .iter()
+                .any(|arg| arg.result_type() == ProximaType::Uuid);
+            if of_uuids || (ctx.upsert && all_certainly_text(args.iter())) {
+                return Ok(Expr::FuncCall {
+                    name: raw_name.to_ascii_lowercase(),
+                    args,
+                    return_ty: if of_uuids {
+                        ProximaType::Uuid
+                    } else {
+                        ProximaType::String
+                    },
+                });
+            }
+        }
         "NULLIF" => {
             let [left, right] = <[Expr; 2]>::try_from(args).map_err(|_| {
                 FrontendError::Unsupported("NULLIF requires exactly 2 arguments".into())
@@ -2551,6 +3075,53 @@ fn lower_aggregate_call(
         FunctionArguments::None => (Vec::new(), false),
         FunctionArguments::Subquery(_) => {
             return Err(FrontendError::Unsupported("subquery in aggregate".into()));
+        }
+    };
+    // `agg(x) FILTER (WHERE p)`: the aggregate sees only the rows where `p` is
+    // TRUE. Lower it to `agg(CASE WHEN p THEN x END)` (no ELSE): a row where `p`
+    // is FALSE or NULL contributes NULL, and COUNT(x)/SUM/AVG/MIN/MAX (with or
+    // without DISTINCT) skip NULL inputs, so the result is exactly PostgreSQL's.
+    // `count(*)` counts rows, not values, so it becomes
+    // `count(CASE WHEN p THEN 1 END)`. A registry aggregate is not known to skip
+    // NULLs, so a FILTER on one is declined rather than rewritten or dropped.
+    let filter = match &f.filter {
+        Some(predicate) => {
+            if !matches!(name.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
+                return Err(FrontendError::Unsupported(format!(
+                    "FILTER clause on aggregate {name}"
+                )));
+            }
+            Some(lower_expr_sealed(predicate, scope)?)
+        }
+        None => None,
+    };
+    let args = match &filter {
+        None => args,
+        Some(predicate) => {
+            let keep = |value: Expr| Expr::Case {
+                branches: vec![(predicate.clone(), value)],
+                otherwise: None,
+            };
+            let args = args
+                .into_iter()
+                .map(|a| match a {
+                    Some(e) => Some(keep(e)),
+                    // `count(*)`: count a non-NULL marker on the kept rows.
+                    None => Some(keep(Expr::Literal {
+                        value: ProximaValue::Int64(1),
+                        ty: ProximaType::Int64,
+                    })),
+                })
+                .collect::<Vec<_>>();
+            if args.is_empty() {
+                // `count()` with no argument list behaves as `count(*)`.
+                vec![Some(keep(Expr::Literal {
+                    value: ProximaValue::Int64(1),
+                    ty: ProximaType::Int64,
+                }))]
+            } else {
+                args
+            }
         }
     };
     Ok(match name.as_str() {
@@ -3013,9 +3584,12 @@ impl Scope {
 /// `target_qualifier.col`; a proposed-row column only as `EXCLUDED.col`
 /// (case-insensitive, like PostgreSQL's unquoted `excluded`).
 ///
-/// Deliberate superset of PostgreSQL: there an unqualified `col` that both rows
-/// carry is ambiguous (42702); here it names the existing row, so every
-/// statement PostgreSQL accepts evaluates identically.
+/// As in PostgreSQL, an unqualified name the table carries is ambiguous
+/// (42702): `EXCLUDED` has every column of the table, so `SET i = i`,
+/// `SET t = t || 'x'` and `WHERE i = 10` name two rows — the write names
+/// the existing row as `c1.i` and the proposed one as `EXCLUDED.i`. (The
+/// lowering used to read the unqualified name as the existing row and apply
+/// the write; PostgreSQL refuses it.)
 pub fn lower_on_conflict_expr(
     expr: &SqlExpr,
     target_qualifier: &str,
@@ -3026,7 +3600,11 @@ pub fn lower_on_conflict_expr(
     for column in &mut excluded.columns {
         column.qualified_only = true;
     }
+    let scope = existing.concat(&excluded);
     let mut expr = expr.clone();
+    if let Some(name) = unqualified_table_column(&expr, schema) {
+        return Err(FrontendError::AmbiguousColumn(name));
+    }
     // `EXCLUDED` is a keyword-like pseudo-table: fold its unquoted spelling so
     // resolution does not depend on the identifier case-fold gate.
     let _ = sqlparser::ast::visit_expressions_mut(&mut expr, |e| {
@@ -3037,13 +3615,63 @@ pub fn lower_on_conflict_expr(
         {
             first.value = ON_CONFLICT_EXCLUDED.to_string();
         }
+        // A text column says its type, so that beside a number it is refused
+        // whatever the row holds: a NULL cell compares with anything.
+        if let SqlExpr::CompoundIdentifier(parts) = e
+            && let Some(name) = parts.last()
+            && scope
+                .columns
+                .iter()
+                .find(|column| {
+                    column.column.name == name.value
+                        || (name.quote_style.is_none()
+                            && ident_case_fold_enabled()
+                            && column.column.name.eq_ignore_ascii_case(&name.value))
+                })
+                .is_some_and(|column| column.column.ty == ProximaType::String)
+        {
+            *e = SqlExpr::Cast {
+                kind: sqlparser::ast::CastKind::DoubleColon,
+                expr: Box::new(e.clone()),
+                data_type: SqlDataType::Text,
+                format: None,
+            };
+        }
         std::ops::ControlFlow::<()>::Continue(())
     });
-    lower_expr_sealed(&expr, &existing.concat(&excluded))
+    let mut ctx = LoweringCtx {
+        upsert: true,
+        ..LoweringCtx::sealed()
+    };
+    let lowered = lower_expr(&expr, &scope, &mut ctx)?;
+    lowered_no_hoist(lowered, &ctx)
 }
 
 /// The pseudo-table naming the proposed row inside `ON CONFLICT DO UPDATE`.
 const ON_CONFLICT_EXCLUDED: &str = "excluded";
+
+/// The declared name of the first unqualified identifier in `expr` that names
+/// a column of the table — exactly, or (unquoted, under the case-fold gate)
+/// by a fold — as a `DO UPDATE` expression would resolve it; `None` when
+/// every unqualified name is something else.
+fn unqualified_table_column(expr: &SqlExpr, schema: &RelationalSchema) -> Option<String> {
+    let mut found: Option<String> = None;
+    let _ = sqlparser::ast::visit_expressions(expr, |candidate: &SqlExpr| {
+        if let SqlExpr::Identifier(ident) = candidate
+            && let Some(column) = schema.columns.iter().find(|column| {
+                column.name == ident.value
+                    || (ident.quote_style.is_none()
+                        && ident_case_fold_enabled()
+                        && column.name.eq_ignore_ascii_case(&ident.value))
+            })
+        {
+            found = Some(column.name.clone());
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    found
+}
 
 // =========================================================================
 // CREATE FUNCTION body lowering (F5)
@@ -3140,6 +3768,113 @@ mod tests {
         lower_sql(sql, &catalog()).unwrap_or_else(|e| panic!("lower failed: {e:?}"))
     }
 
+    /// A text compared with a UUID is read as one, in every comparison, and a
+    /// text compared with a text column is left as it is.
+    #[test]
+    fn a_text_beside_a_uuid_is_read_as_a_uuid() {
+        let mut catalog = InMemoryCatalog::new();
+        catalog.register(
+            "t",
+            RelationalSchema::new(vec![
+                ColumnInfo::new("u", ProximaType::Uuid, true),
+                ColumnInfo::new("s", ProximaType::String, true),
+            ]),
+        );
+        const CAPITALS: &str = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11";
+        for (predicate, read) in [
+            (format!("u = '{CAPITALS}'"), true),
+            (format!("'{{{CAPITALS}}}' <> u"), true),
+            (format!("u IN (NULL, '{CAPITALS}')"), true),
+            (format!("u BETWEEN '{CAPITALS}' AND '{CAPITALS}'"), true),
+            (format!("CASE u WHEN '{CAPITALS}' THEN 1 END = 1"), true),
+            (
+                format!("CASE WHEN s = 'a' THEN '{CAPITALS}' ELSE u END = u"),
+                true,
+            ),
+            (
+                format!("CASE WHEN s = 'a' THEN NULL ELSE u END = '{CAPITALS}'"),
+                true,
+            ),
+            (format!("NULLIF(u, '{CAPITALS}') IS NULL"), true),
+            (format!("COALESCE(u, '{CAPITALS}') IS NULL"), true),
+            (format!("GREATEST(NULL, u) = '{CAPITALS}'"), true),
+            (format!("LEAST(u, '{CAPITALS}') IS NULL"), true),
+            (format!("s = '{CAPITALS}'"), false),
+            (format!("GREATEST(s, 'a') = '{CAPITALS}'"), false),
+        ] {
+            let sql = format!("SELECT s FROM t WHERE {predicate}");
+            let plan = format!("{:?}", lower_sql(&sql, &catalog).expect("a plan"));
+            assert_eq!(plan.contains("Uuid(["), read, "{predicate}: {plan}");
+            assert_eq!(plan.contains(CAPITALS), !read, "{predicate}: {plan}");
+        }
+        for predicate in [
+            "u = s".to_string(),
+            format!("u <> '{CAPITALS}'::text"),
+            "1 = '1'::text".to_string(),
+            "1 <> NULL::text".to_string(),
+            "true IN ('a', NULL::text)".to_string(),
+        ] {
+            let error = lower_sql(&format!("SELECT s FROM t WHERE {predicate}"), &catalog);
+            assert!(
+                matches!(error, Err(FrontendError::UndefinedOperator(_))),
+                "{predicate}: {error:?}"
+            );
+        }
+        let mixed = "SELECT s FROM t WHERE CASE WHEN s = 'a' THEN u ELSE s END = 'a'";
+        let error = lower_sql(mixed, &catalog);
+        assert!(matches!(error, Err(FrontendError::Type(_))), "{error:?}");
+        let error = lower_sql("SELECT s FROM t WHERE u = 'nope'", &catalog).unwrap_err();
+        assert!(
+            matches!(&error, FrontendError::InvalidUuid(text) if text == "nope"),
+            "{error:?}"
+        );
+    }
+
+    /// A text that an inner set operation read as a UUID has that type in the
+    /// outer one too: read again as an untyped constant, it became a NULL.
+    #[test]
+    fn a_set_operation_over_a_set_operation_keeps_a_uuid() {
+        let mut catalog = InMemoryCatalog::new();
+        catalog.register(
+            "t",
+            RelationalSchema::new(vec![ColumnInfo::new("u", ProximaType::Uuid, true)]),
+        );
+        let sql = "SELECT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' AS x FROM t \
+                   UNION ALL SELECT u FROM t UNION ALL SELECT NULL FROM t";
+        let plan = format!("{:?}", lower_sql(sql, &catalog).expect("a plan"));
+        assert_eq!(plan.matches("Uuid([").count(), 1, "{plan}");
+        assert_eq!(plan.matches("value: Null").count(), 1, "{plan}");
+    }
+
+    /// GREATEST and LEAST over texts are a text in an upsert, whose assignment
+    /// to a column of another type reads it, a column of the table among them.
+    #[test]
+    fn greatest_of_texts_is_a_text_in_an_upsert() {
+        let schema = RelationalSchema::new(vec![
+            ColumnInfo::new("s", ProximaType::String, true),
+            ColumnInfo::new("i", ProximaType::Int32, true),
+        ]);
+        for (sql, text) in [
+            ("GREATEST(t.s, '4')", true),
+            ("LEAST(t.s, EXCLUDED.s)", true),
+            ("GREATEST(upper(t.s), NULL)", true),
+            ("GREATEST('5'::text, '4'::text)", true),
+            ("GREATEST(COALESCE(NULL, t.s), 'a')", true),
+            ("GREATEST(t.i, 4)", false),
+            (
+                "GREATEST(CASE WHEN t.i > 9 THEN NULL ELSE t.i END, 4)",
+                false,
+            ),
+        ] {
+            let expr = sqlparser::parser::Parser::new(&sqlparser::dialect::GenericDialect {})
+                .try_with_sql(sql)
+                .and_then(|mut parser| parser.parse_expr())
+                .expect("an expression");
+            let lowered = lower_on_conflict_expr(&expr, "t", &schema).expect("a lowering");
+            assert_eq!(lowered.result_type() == ProximaType::String, text, "{sql}");
+        }
+    }
+
     #[test]
     fn statistical_aggregate_in_grouped_ratio_declines_native_lowering() {
         let error = lower_sql(
@@ -3153,9 +3888,10 @@ mod tests {
         );
     }
 
-    /// TD-DML-3: an ON CONFLICT expression sees the existing row (unqualified
-    /// or table-qualified) at ordinals 0..n and the proposed row only as
-    /// `EXCLUDED.col` at n..2n.
+    /// TD-DML-3: an ON CONFLICT expression sees the existing row
+    /// (table-qualified) at ordinals 0..n and the proposed row only as
+    /// `EXCLUDED.col` at n..2n. As in PostgreSQL, an unqualified name the
+    /// table carries is ambiguous (42702): `EXCLUDED` has every column.
     #[test]
     fn on_conflict_expr_binds_existing_and_excluded_rows() {
         let schema = users_schema();
@@ -3180,10 +3916,30 @@ mod tests {
                 .unwrap_or_else(|e| panic!("eval {sql}: {e:?}"))
         };
         assert_eq!(eval("users.age + EXCLUDED.age"), ProximaValue::Int32(15));
-        assert_eq!(eval("age + excluded.age"), ProximaValue::Int32(15));
+        assert_eq!(eval("users.age + excluded.age"), ProximaValue::Int32(15));
         assert_eq!(eval("excluded.name"), ProximaValue::String("new".into()));
-        assert_eq!(eval("name"), ProximaValue::String("old".into()));
+        assert_eq!(eval("users.name"), ProximaValue::String("old".into()));
+        assert_eq!(eval("5"), ProximaValue::Int64(5));
         assert!(lower_on_conflict_expr(&parse("nobody.age"), "users", &schema).is_err());
+        // Every unqualified reference to a column of the table is ambiguous,
+        // in SET and in WHERE alike, exactly or (unquoted) by a fold.
+        let ambiguous = |sql: &str| match lower_on_conflict_expr(&parse(sql), "users", &schema) {
+            Err(FrontendError::AmbiguousColumn(name)) => name,
+            other => panic!("{sql}: {other:?}"),
+        };
+        assert_eq!(ambiguous("age + excluded.age"), "age");
+        assert_eq!(ambiguous("name"), "name");
+        assert_eq!(ambiguous("name || 'x'"), "name");
+        assert_eq!(ambiguous("AGE + 1"), "age");
+        assert_eq!(ambiguous("users.age * AGE"), "age");
+        assert_eq!(ambiguous("excluded.age + age"), "age");
+        // The table-qualified name alone is not ambiguous.
+        assert!(lower_on_conflict_expr(&parse("users.age + 1"), "users", &schema).is_ok());
+        // A name that is no column is not: it is simply not found.
+        assert!(matches!(
+            lower_on_conflict_expr(&parse("nobody"), "users", &schema),
+            Err(FrontendError::ColumnNotFound(_))
+        ));
     }
 
     #[test]
@@ -4100,6 +4856,300 @@ mod tests {
         }
     }
 
+    /// `agg(x) FILTER (WHERE p)` lowers to its NULL-skipping equivalent: every
+    /// argument becomes `CASE WHEN p THEN x END` (no ELSE), and `count(*)`
+    /// becomes `count(CASE WHEN p THEN 1 END)`. Every accumulator the engines
+    /// serve skips NULL inputs, so the aggregate sees exactly the rows `p`
+    /// keeps — the rows where `p` is FALSE or NULL contribute NULL and drop out.
+    /// Before this, `Function::filter` was never read: `count(*) FILTER (WHERE
+    /// age > 30)` lowered to a plain `count(*)` and the server answered the
+    /// UNFILTERED count.
+    #[test]
+    fn aggregate_filter_clause_narrows_the_rows_the_aggregate_sees() {
+        let plan = lower(
+            "SELECT count(*) FILTER (WHERE age > 30), sum(id) FILTER (WHERE age > 30) FROM users",
+        );
+        let LogicalNode::Project { input, .. } = plan else {
+            panic!("expected Project");
+        };
+        let LogicalNode::Aggregate {
+            aggregates,
+            group_by,
+            ..
+        } = *input
+        else {
+            panic!("expected Aggregate");
+        };
+        assert!(group_by.is_empty());
+        assert_eq!(aggregates.len(), 2);
+        assert_eq!(aggregates[0].name, "count");
+        assert_eq!(aggregates[1].name, "sum");
+        let AggregateExpr::Count {
+            arg: Some(count_arg),
+            distinct: false,
+        } = &aggregates[0].agg
+        else {
+            panic!(
+                "count(*) FILTER must lower to count(<expr>), got {:?}",
+                aggregates[0].agg
+            );
+        };
+        let AggregateExpr::Sum {
+            arg: sum_arg,
+            distinct: false,
+        } = &aggregates[1].agg
+        else {
+            panic!("expected Sum, got {:?}", aggregates[1].agg);
+        };
+
+        // Both arguments are `CASE WHEN age > 30 THEN <arg> END` with no ELSE.
+        let mut kept_values = Vec::new();
+        for (label, expr) in [("count", count_arg), ("sum", sum_arg)] {
+            let Expr::Case {
+                branches,
+                otherwise,
+            } = expr
+            else {
+                panic!("{label} FILTER must lower to a CASE, got {expr:?}");
+            };
+            assert_eq!(branches.len(), 1, "{label}: exactly one WHEN");
+            assert!(
+                otherwise.is_none(),
+                "{label}: no ELSE — an excluded row must yield NULL"
+            );
+            let (when, then) = &branches[0];
+            assert!(
+                matches!(
+                    when,
+                    Expr::BinaryOp { op: BinaryOp::Gt, left, .. }
+                        if matches!(**left, Expr::Column(ref c) if c.name == "age")
+                ),
+                "{label}: the WHEN is the FILTER predicate over `age`, got {when:?}"
+            );
+            kept_values.push(then);
+        }
+        assert!(
+            matches!(
+                *kept_values[0],
+                Expr::Literal {
+                    value: ProximaValue::Int64(1),
+                    ..
+                }
+            ),
+            "count(*) FILTER counts a non-NULL marker, got {:?}",
+            kept_values[0]
+        );
+        assert!(
+            matches!(*kept_values[1], Expr::Column(ref c) if c.name == "id"),
+            "sum(id) FILTER keeps the `id` argument, got {:?}",
+            kept_values[1]
+        );
+
+        // Semantics over the `users` row [id, name, age]: the lowered argument is
+        // non-NULL exactly on the rows the filter keeps. A NULL predicate is not
+        // TRUE, so that row is excluded too (SQL three-valued logic).
+        let eval = |e: &Expr, age: ProximaValue| -> ProximaValue {
+            let row: proximadb_relational_types::RelationalRow = vec![
+                ProximaValue::Int64(7),
+                ProximaValue::String("x".into()),
+                age,
+            ];
+            e.eval(&row, proximadb_functions::builtins())
+                .unwrap_or_else(|err| panic!("eval: {err:?}"))
+        };
+        assert_eq!(
+            eval(count_arg, ProximaValue::Int32(40)),
+            ProximaValue::Int64(1)
+        );
+        assert_eq!(eval(count_arg, ProximaValue::Int32(30)), ProximaValue::Null);
+        assert_eq!(eval(count_arg, ProximaValue::Int32(20)), ProximaValue::Null);
+        assert_eq!(eval(count_arg, ProximaValue::Null), ProximaValue::Null);
+        assert_eq!(
+            eval(sum_arg, ProximaValue::Int32(40)),
+            ProximaValue::Int64(7)
+        );
+        assert_eq!(eval(sum_arg, ProximaValue::Int32(20)), ProximaValue::Null);
+        assert_eq!(eval(sum_arg, ProximaValue::Null), ProximaValue::Null);
+    }
+
+    /// The FILTER clause survives every position an aggregate call is lowered
+    /// from: GROUP BY projections, aggregates hoisted out of an arithmetic /
+    /// CASE projection, and an aggregate extracted from HAVING.
+    #[test]
+    fn aggregate_filter_clause_survives_group_by_projection_and_having() {
+        // GROUP BY projection.
+        let plan = lower("SELECT name, count(*) FILTER (WHERE age > 30) FROM users GROUP BY name");
+        let LogicalNode::Project { input, .. } = plan else {
+            panic!("expected Project");
+        };
+        let LogicalNode::Aggregate {
+            aggregates,
+            group_by,
+            ..
+        } = *input
+        else {
+            panic!("expected Aggregate");
+        };
+        assert_eq!(group_by.len(), 1);
+        assert_eq!(aggregates.len(), 1);
+        assert!(
+            matches!(
+                &aggregates[0].agg,
+                AggregateExpr::Count {
+                    arg: Some(Expr::Case { .. }),
+                    distinct: false
+                }
+            ),
+            "GROUP BY: filtered count keeps its CASE, got {:?}",
+            aggregates[0].agg
+        );
+
+        // Aggregates nested in arithmetic are hoisted individually.
+        let plan = lower(
+            "SELECT count(*) FILTER (WHERE age > 30) - count(*) FILTER (WHERE age <= 30) FROM users",
+        );
+        let LogicalNode::Project { input, .. } = plan else {
+            panic!("expected Project");
+        };
+        let LogicalNode::Aggregate { aggregates, .. } = *input else {
+            panic!("expected Aggregate");
+        };
+        assert_eq!(aggregates.len(), 2, "two hoisted aggregates");
+        assert!(
+            aggregates.iter().all(|a| matches!(
+                &a.agg,
+                AggregateExpr::Count {
+                    arg: Some(Expr::Case { .. }),
+                    distinct: false
+                }
+            )),
+            "hoisted filtered counts keep their CASE: {:?}",
+            aggregates
+        );
+
+        // HAVING: the filtered aggregate is extracted into the Aggregate node and
+        // compared as a post-aggregate Filter.
+        let plan =
+            lower("SELECT id FROM users GROUP BY id HAVING count(*) FILTER (WHERE age > 30) > 0");
+        let LogicalNode::Project { input, .. } = plan else {
+            panic!("expected Project");
+        };
+        let LogicalNode::Filter { input, .. } = *input else {
+            panic!("expected the HAVING as a post-aggregate Filter");
+        };
+        let LogicalNode::Aggregate { aggregates, .. } = *input else {
+            panic!("expected Aggregate");
+        };
+        assert!(
+            matches!(
+                &aggregates[0].agg,
+                AggregateExpr::Count {
+                    arg: Some(Expr::Case { .. }),
+                    distinct: false
+                }
+            ),
+            "HAVING: filtered count keeps its CASE, got {:?}",
+            aggregates[0].agg
+        );
+    }
+
+    /// `count(DISTINCT x) FILTER (WHERE p)` keeps DISTINCT over the filtered
+    /// argument: the excluded rows contribute NULL, which COUNT(DISTINCT) skips.
+    #[test]
+    fn aggregate_filter_clause_keeps_distinct() {
+        let plan = lower("SELECT count(DISTINCT name) FILTER (WHERE age > 30) FROM users");
+        let LogicalNode::Project { input, .. } = plan else {
+            panic!("expected Project");
+        };
+        let LogicalNode::Aggregate { aggregates, .. } = *input else {
+            panic!("expected Aggregate");
+        };
+        assert!(
+            matches!(
+                &aggregates[0].agg,
+                AggregateExpr::Count { arg: Some(Expr::Case { branches, otherwise: None }), distinct: true }
+                    if matches!(&branches[0].1, Expr::Column(c) if c.name == "name")
+            ),
+            "count(DISTINCT name) FILTER: {:?}",
+            aggregates[0].agg
+        );
+    }
+
+    /// A registry aggregate is not known to skip NULL inputs, so the CASE
+    /// rewrite is not proven equivalent for it: a FILTER on one is declined
+    /// (the caller answers 0A000 or falls back to an engine that applies the
+    /// clause), never lowered as if the FILTER were absent.
+    #[test]
+    fn aggregate_filter_clause_on_a_registry_aggregate_is_declined() {
+        let err = lower_sql(
+            "SELECT product(age) FILTER (WHERE age > 30) FROM users",
+            &catalog(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, FrontendError::Unsupported(m) if m.contains("FILTER")),
+            "got {err:?}"
+        );
+        // Negative control: the same aggregate without FILTER lowers.
+        lower("SELECT product(age) FROM users");
+    }
+
+    /// A FILTER clause on a scalar function is refused in every position the
+    /// frontend lowers a scalar call from — never lowered as the bare call.
+    #[test]
+    fn filter_clause_on_a_scalar_function_is_declined() {
+        for sql in [
+            "SELECT abs(age) FILTER (WHERE age > 30) FROM users",
+            "SELECT count(*) FROM users WHERE abs(age) FILTER (WHERE false) > 15",
+            "SELECT name, count(*) FROM users GROUP BY name \
+             HAVING length(name) FILTER (WHERE false) > 0",
+        ] {
+            let err = lower_sql(sql, &catalog()).unwrap_err();
+            assert!(
+                matches!(&err, FrontendError::Unsupported(m)
+                    if m.contains("FILTER specified") && m.contains("not an aggregate function")),
+                "`{sql}`: got {err:?}"
+            );
+        }
+        // Negative control: the same calls without FILTER lower.
+        lower("SELECT abs(age) FROM users");
+        lower("SELECT count(*) FROM users WHERE abs(age) > 15");
+    }
+
+    /// Negative control: without FILTER the aggregate sees every row — `count(*)`
+    /// stays `arg: None` (which the footer-count elision relies on) and `sum(id)`
+    /// takes the bare column.
+    #[test]
+    fn aggregate_without_filter_clause_keeps_the_plain_shape() {
+        let plan = lower("SELECT count(*), sum(id) FROM users");
+        let LogicalNode::Project { input, .. } = plan else {
+            panic!("expected Project");
+        };
+        let LogicalNode::Aggregate { aggregates, .. } = *input else {
+            panic!("expected Aggregate");
+        };
+        assert_eq!(aggregates.len(), 2);
+        assert!(
+            matches!(
+                &aggregates[0].agg,
+                AggregateExpr::Count {
+                    arg: None,
+                    distinct: false
+                }
+            ),
+            "unfiltered count(*) is count(*): {:?}",
+            aggregates[0].agg
+        );
+        assert!(
+            matches!(
+                &aggregates[1].agg,
+                AggregateExpr::Sum { arg: Expr::Column(c), distinct: false } if c.name == "id"
+            ),
+            "unfiltered sum(id) takes the bare column: {:?}",
+            aggregates[1].agg
+        );
+    }
+
     #[test]
     fn having_with_aggregate_lowers_to_filter_over_aggregate() {
         // TD-REL-LOWER-5 slice 3 (Q11): `HAVING sum(total) > 100` — an aggregate
@@ -4928,6 +5978,34 @@ mod td_rel_lower_order_by {
                 ),
                 Err(FrontendError::InvalidLiteral(_)),
             ));
+        }
+    }
+
+    /// VARCHAR(n) cuts a text; CHAR(n) is not read.
+    #[test]
+    fn a_character_cast_keeps_its_length() {
+        use sqlparser::ast::CharacterLength::IntegerLength;
+        let length = |length| Some(IntegerLength { length, unit: None });
+        for (text, data_type, expected) in [
+            ("abc", SqlDataType::Varchar(length(2)), "ab"),
+            ("a  ", SqlDataType::CharacterVarying(length(2)), "a "),
+            ("\u{e9}bc", SqlDataType::CharVarying(length(2)), "\u{e9}b"),
+            ("a  ", SqlDataType::Varchar(None), "a  "),
+            ("abc ", SqlDataType::Text, "abc "),
+        ] {
+            let cast = cast_to(
+                Expr::literal(ProximaValue::String(text.into())),
+                ProximaType::String,
+                length_of(&data_type),
+            );
+            assert_eq!(
+                cast,
+                Expr::literal(ProximaValue::String(expected.into())),
+                "{text:?}::{data_type}"
+            );
+        }
+        for data_type in [SqlDataType::Char(length(3)), SqlDataType::Character(None)] {
+            assert!(sql_type_to_proxima(&data_type).is_err(), "{data_type}");
         }
     }
 }

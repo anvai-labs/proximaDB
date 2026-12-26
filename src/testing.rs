@@ -1003,3 +1003,137 @@ async fn hold_read(state: std::sync::Arc<ReadGateState>, gate: ReadGate) {
     }
     state.waiting.fetch_sub(1, Ordering::SeqCst);
 }
+
+/// ADR-100: the process-global catalog slot the WAL, recovery and the
+/// background owner lookup read, holding ONE numeric collection `id` owned by
+/// `tenant` through its `tenant:<id>` tag. A test that drives a background
+/// owner lookup (compaction worker, staged commit) installs it and calls
+/// [`Self::restore`]. The slot is process-global: a test that swaps it runs
+/// under `serial_test::serial` on the default group, with every other test
+/// that swaps it.
+pub(crate) struct GlobalCatalogGuard {
+    slot:
+        std::sync::Arc<tokio::sync::RwLock<Option<std::sync::Arc<crate::catalog::CatalogManager>>>>,
+    previous: Option<std::sync::Arc<crate::catalog::CatalogManager>>,
+}
+
+impl GlobalCatalogGuard {
+    /// Install a catalog that knows collection `id` (named `name`, in the
+    /// `default` namespace) owned by `tenant`.
+    pub(crate) async fn install_owned_collection(
+        catalog: &str,
+        id: u64,
+        name: &str,
+        tenant: &str,
+    ) -> anyhow::Result<Self> {
+        use proximadb_catalog::Catalog;
+        let catalog = std::sync::Arc::new(InMemoryTestCatalog::new(catalog.to_string()));
+        let namespace = vec!["default".to_string()];
+        catalog
+            .create_namespace(&namespace, StdHashMap::new())
+            .await?;
+        let schema = crate::storage::metadata::collection_mapping::catalog_schema_from_collection(
+            &crate::proto::proximadb_v1::Collection {
+                id: id.to_string(),
+                config: Some(crate::proto::proximadb_v1::CollectionConfig {
+                    name: name.to_string(),
+                    dimension: 32,
+                    tags: vec![format!("tenant:{tenant}")],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )?;
+        catalog
+            .create_table(
+                &proximadb_catalog::TableIdentifier::new(namespace, name),
+                schema,
+            )
+            .await?;
+        let manager = std::sync::Arc::new(crate::catalog::CatalogManager::new());
+        manager.register(catalog).await?;
+        let slot = crate::storage::persistence::write_ahead_log::get_global_catalog();
+        let previous = slot.write().await.replace(manager);
+        Ok(Self { slot, previous })
+    }
+
+    /// Put the previous catalog back. Call before asserting, so a failure
+    /// leaks nothing into the next test's lookups.
+    pub(crate) async fn restore(self) {
+        *self.slot.write().await = self.previous;
+    }
+}
+
+/// ADR-100: the provider-request family by `(tenant_id, reason)`: requests
+/// summed over provider, kind and status, from the process-wide registry. A
+/// test that drives a real metered store reads it before and after and takes
+/// [`family_delta`]; the counters are process-global, so such a test runs
+/// under `serial_test::serial(adr100_operator_line)`.
+pub(crate) fn provider_family_by_owner() -> std::collections::BTreeMap<(String, String), u64> {
+    let mut by_owner = std::collections::BTreeMap::new();
+    for family in prometheus::default_registry().gather() {
+        if family.name() != "proximadb_object_store_provider_requests_total" {
+            continue;
+        }
+        for metric in family.get_metric() {
+            let label = |name: &str| {
+                metric
+                    .get_label()
+                    .iter()
+                    .find(|label| label.name() == name)
+                    .map(|label| label.value().to_string())
+                    .unwrap_or_default()
+            };
+            let requests = metric.get_counter().value() as u64;
+            *by_owner
+                .entry((label("tenant_id"), label("reason")))
+                .or_insert(0u64) += requests;
+        }
+    }
+    by_owner
+}
+
+/// ADR-100 test support: a cloud store over the in-process fake provider, built
+/// as the leaf builders build one (the same endpoint, region and credential
+/// configuration), metered by the provider-request sink; `strict` overrides the
+/// strict-unscoped gate per store (`None`: the environment decides). Every test
+/// that drives a real metered store builds it here, once.
+pub(crate) fn fake_provider_store(
+    bucket: &str,
+    fake: &proximadb_object_store::fake_provider::FakeProvider,
+    strict: Option<bool>,
+) -> std::sync::Arc<dyn object_store::ObjectStore> {
+    let options = proximadb_object_store::ProviderStoreOptions::new()
+        .with_config("aws_endpoint", "http://fake-s3.local:9000")
+        .with_config("aws_access_key_id", "k")
+        .with_config("aws_secret_access_key", "s")
+        .with_config("aws_region", "us-east-1")
+        .with_config("aws_virtual_hosted_style_request", "false")
+        .with_config("allow_http", "true")
+        .with_connector(std::sync::Arc::new(fake.clone()))
+        .with_sink(std::sync::Arc::new(
+            crate::metrics::provider_meter::IoTraceProviderMeterSink,
+        ));
+    let options = match strict {
+        Some(strict) => options.with_strict(strict),
+        None => options,
+    };
+    proximadb_object_store::provider_store(&format!("s3://{bucket}"), options)
+        .expect("metered store")
+        .0
+}
+
+/// What `after` added to `before`, without the owners that did not move.
+pub(crate) fn family_delta(
+    before: &std::collections::BTreeMap<(String, String), u64>,
+    after: &std::collections::BTreeMap<(String, String), u64>,
+) -> std::collections::BTreeMap<(String, String), u64> {
+    let mut delta = std::collections::BTreeMap::new();
+    for (owner, requests) in after {
+        let added = requests.saturating_sub(before.get(owner).copied().unwrap_or(0));
+        if added > 0 {
+            delta.insert(owner.clone(), added);
+        }
+    }
+    delta
+}

@@ -1,6 +1,6 @@
 # ProximaDB Build and Test Makefile
 
-.PHONY: provider-store-factory-check env-gate-check ci-lane-coverage-check qa-gate-summary-check all clean build test test-python test-rust test-fast check-fast check-pkg test-pkg server-dev install-fast-tools benchmark release install help capability-matrix-check mvp-contract-check mvp-smoke-test context-benchmark-check workspace-boundaries-check tenant-path-check tenant-ingress-check catalog-seal-check deterministic-commit-contract-check branch-promotion-policy-check work-commit-check validated-commit-check workspace-rebuild-baseline panic-policy-report panic-policy-no-regression panic-policy-module-guard panic-policy-baseline silent-failure-report silent-failure-no-regression silent-failure-baseline capability-facade-report capability-facade-no-regression capability-facade-baseline type-name-ratchet-report type-name-ratchet-no-regression v1-proto-usage-report v1-proto-usage-no-regression v1-proto-usage-baseline hygiene-check proto-check verify-openapi-spec gen-go-sdk gen-ts-sdk gen-rust-sdk gen-python-sdk release-check query-conformance-check docs-claim-check design-status-check status-asof-check release-smoke release-evidence-contract-check cloud-emulator-test
+.PHONY: provider-store-factory-check collection-name-resolution-check env-gate-check ci-lane-coverage-check qa-gate-summary-check all clean build test test-python test-rust test-fast check-fast check-pkg test-pkg server-dev install-fast-tools benchmark release install help capability-matrix-check mvp-contract-check mvp-smoke-test context-benchmark-check workspace-boundaries-check tenant-path-check tenant-ingress-check catalog-seal-check deterministic-commit-contract-check branch-promotion-policy-check work-commit-check validated-commit-check workspace-rebuild-baseline panic-policy-report panic-policy-no-regression panic-policy-module-guard panic-policy-baseline silent-failure-report silent-failure-no-regression silent-failure-baseline capability-facade-report capability-facade-no-regression capability-facade-baseline type-name-ratchet-report type-name-ratchet-no-regression v1-proto-usage-report v1-proto-usage-no-regression v1-proto-usage-baseline hygiene-check proto-check verify-openapi-spec gen-go-sdk gen-ts-sdk gen-rust-sdk gen-python-sdk release-check query-conformance-check docs-claim-check design-status-check status-asof-check release-smoke release-evidence-contract-check cloud-emulator-test
 
 # Default target
 all: build test
@@ -133,10 +133,12 @@ clippy:
 env-gate-check:
 	@echo "🚪 Validating env-gate registry..."
 	python3 scripts/check_env_gates.py
+	python3 scripts/check_env_gate_exit_rules.py
 
 ci-lane-coverage-check:
 	@echo "🛬 Validating integration-test CI lane coverage..."
 	python3 scripts/check_ci_lane_coverage.py
+	python3 scripts/check_frozen_test_lanes.py
 
 qa-gate-summary-check:
 	@echo "🚦 Validating qa-gate.yml's required aggregate wiring (TD-CI-8 Pilot 4)..."
@@ -206,14 +208,44 @@ proto-check:
 # memory and fails if it drifts from the committed docs/openapi/proximadb-openapi.yaml.
 # Mirrors the proto-sync generated-artifact gate. Regenerate with:
 #   UPDATE_OPENAPI_SPEC=1 cargo test -p proximadb --test openapi_spec_gen
-.PHONY: dup-report dup-ratchet-report dup-ratchet-check dup-ratchet-baseline
+.PHONY: dup-report dup-exact-scan dup-exact-baseline dup-report-renamed dup-ratchet-report dup-ratchet-check dup-ratchet-baseline dup-new-clones-check dup-clone-baseline dup-clone-baseline-prune
+# One definition of the census configuration: every dup-* target below scans the same
+# tree the same way and differs only in the clone KIND it reports and what it is compared
+# against. Methodology: docs/10-quality/DUPLICATION_CENSUS_2026_10_20.md.
+JSCPD_VERSION := 5.4.3
+JSCPD_CENSUS := . --format rust,python,markdown,asciidoc --min-tokens 50 --similarity
 # Frozen planning snapshots deliberately preserve source prose; do not charge their overlap
 # with current contracts as new duplication. Current docs, evidence and code remain checked.
+JSCPD_IGNORE := **/target/**,**/node_modules/**,**/_generated/**,**/*_pb2*.py,third_party/**,crates/foundation/proximadb-proto/src/proto/**,data/**,bench-data/**,artifacts/**,metadata/**,log/**,**/.git/**,ui/**,roadmap/**,docs/history/planning/**
+DUP_CLONE_BASELINE := docs/10-quality/DUP_CLONE_BASELINE.json
+
 dup-report: ## Copy/paste duplication census (jscpd) — report lands in target/jscpd-report/
-	@echo " replaying the duplication census (flags inline — census config lives here; see docs/10-quality/DUPLICATION_CENSUS_2026_10_20.md)"
-	npx --yes jscpd . --format rust,python,markdown,asciidoc --min-tokens 50 --similarity \
+	@echo " replaying the duplication census (census config: JSCPD_CENSUS / JSCPD_IGNORE here; see docs/10-quality/DUPLICATION_CENSUS_2026_10_20.md)"
+	npx --yes jscpd@$(JSCPD_VERSION) $(JSCPD_CENSUS) \
 		--reporters silent,json,markdown --output target/jscpd-report \
-		--ignore "**/target/**,**/node_modules/**,**/_generated/**,**/*_pb2*.py,third_party/**,crates/foundation/proximadb-proto/src/proto/**,data/**,bench-data/**,artifacts/**,metadata/**,log/**,**/.git/**,ui/**,roadmap/**,docs/history/planning/**"
+		--ignore "$(JSCPD_IGNORE)"
+
+# Per-clone gate. Exact clones only: the AST-`similar` pairs jscpd emits are not stable
+# between runs (which pairs get reported depends on scheduling), so a fingerprint taken
+# over them would false-alarm on an unchanged tree. The JSON report is written even when
+# the gate fails; scripts/dup_ratchet.py reads it to name the offending clones.
+# --fail-on-empty: a scan that analyses nothing must not read as "no new clones".
+dup-exact-scan: ## Exact-clone census against the per-clone fingerprint baseline — fails on any clone it does not cover
+	npx --yes jscpd@$(JSCPD_VERSION) $(JSCPD_CENSUS) --reporters silent,json \
+		--output target/jscpd-report --report-name new-clones \
+		--ignore "$(JSCPD_IGNORE)" --kind exact --fail-on-empty \
+		--baseline $(DUP_CLONE_BASELINE) --fail-on-new-clones 0
+
+dup-exact-baseline: ## Rewrite the per-clone fingerprint baseline (with justification, same PR)
+	npx --yes jscpd@$(JSCPD_VERSION) $(JSCPD_CENSUS) --reporters silent \
+		--ignore "$(JSCPD_IGNORE)" --kind exact --fail-on-empty \
+		--baseline $(DUP_CLONE_BASELINE) --update-baseline
+
+dup-report-renamed: ## Advisory: Type-2 clones (renamed identifiers) that the ratchet census does not count
+	@echo "🔍 renamed-identifier clone report (advisory, not a gate)..."
+	npx --yes jscpd@$(JSCPD_VERSION) $(JSCPD_CENSUS) --reporters console,json \
+		--output target/jscpd-report --report-name renamed \
+		--ignore "$(JSCPD_IGNORE)" --ignore-identifiers
 
 docs-semantics-report: ## Near-duplicate docs sections (advisory; tier-2 semantic report)
 	@echo "📄 docs semantic near-duplicate report (deterministic TF-IDF; advisory only)..."
@@ -230,6 +262,21 @@ dup-ratchet-check: ## Fail if duplication rose above baseline + tolerance
 dup-ratchet-baseline: ## Refresh the duplication baseline (with justification, same PR)
 	@echo "🧹 refreshing duplication baseline..."
 	python3 scripts/dup_ratchet.py --mode update-baseline
+
+dup-new-clones-check: ## Fail if any exact clone is not covered by the per-clone fingerprint baseline
+	@echo "🧹 duplication new-clone check..."
+	python3 scripts/dup_ratchet.py --mode new-clones
+
+# Additive on purpose: a refresh on one branch must not drop the fingerprints of clones
+# that live on another open branch (the baseline was seeded with the PRs open when the
+# gate was introduced). Pruning is the deliberate, separate action.
+dup-clone-baseline: ## Add this tree's exact-clone fingerprints to the baseline (with justification, same PR)
+	@echo "🧹 adding this tree's fingerprints to the per-clone baseline..."
+	python3 scripts/dup_ratchet.py --mode update-clone-baseline
+
+dup-clone-baseline-prune: ## Rewrite the per-clone baseline to exactly this tree's fingerprints
+	@echo "🧹 rewriting the per-clone fingerprint baseline from this tree alone..."
+	python3 scripts/dup_ratchet.py --mode update-clone-baseline --prune
 
 verify-openapi-spec:
 	@echo "🧬 Validating OpenAPI spec ↔ handler drift (spec-from-code)..."
@@ -306,7 +353,12 @@ provider-store-factory-check:
 	@echo "Validating that every cloud object-store client is built by the metered factory (ADR-100)..."
 	python3 scripts/check_provider_store_factory.py
 
-work-commit-check: fmt-check qa-gate-summary-check deterministic-commit-contract-check branch-promotion-policy-check docs-claim-check design-status-check doc-references-check status-asof-check capability-matrix-check mvp-contract-check mvp-smoke-test context-benchmark-check workspace-boundaries-check tenant-path-check tenant-ingress-check ownerless-create-check provider-store-factory-check catalog-seal-check panic-policy-module-guard panic-policy-workspace-no-regression silent-failure-no-regression capability-facade-no-regression type-name-ratchet-no-regression hygiene-check env-gate-check ci-lane-coverage-check dup-ratchet-check release-build-features-check release-evidence-contract-check orphan-rust-files-check
+collection-name-resolution-check:
+	@echo "Validating that every system-scope collection lookup is listed (TD-COLLNAME-1)..."
+	python3 scripts/check_collection_name_resolution.py --self-test
+	python3 scripts/check_collection_name_resolution.py
+
+work-commit-check: fmt-check qa-gate-summary-check deterministic-commit-contract-check branch-promotion-policy-check docs-claim-check design-status-check doc-references-check status-asof-check capability-matrix-check mvp-contract-check mvp-smoke-test context-benchmark-check workspace-boundaries-check tenant-path-check tenant-ingress-check ownerless-create-check collection-name-resolution-check provider-store-factory-check catalog-seal-check panic-policy-module-guard panic-policy-workspace-no-regression silent-failure-no-regression capability-facade-no-regression type-name-ratchet-no-regression partial-td-ceiling-check hygiene-check env-gate-check ci-lane-coverage-check dup-ratchet-check dup-new-clones-check release-build-features-check release-evidence-contract-check orphan-rust-files-check
 	@echo "✅ work-commit-check: deterministic architecture and commit guardrails passed"
 
 validated-commit-check: work-commit-check
@@ -337,6 +389,11 @@ capability-facade-no-regression:
 
 capability-facade-baseline:
 	python3 scripts/count_capability_facades.py --mode baseline
+
+.PHONY: partial-td-ceiling-check
+partial-td-ceiling-check:
+	@echo "Enforcing the Partial-TD ceiling (ADR-105 R5, TD-SHAPE-1 S3)..."
+	python3 scripts/check_partial_td_ceiling.py
 
 type-name-ratchet-report:
 	python3 scripts/count_type_name_collisions.py --mode report
@@ -598,7 +655,7 @@ integration-full: build-release
 
 # Cloud object-store emulator tier validation (TD-168/TD-173): Azurite/LocalStack/fake-gcs
 # via Docker. The exact path the qa-gate CI job runs (single source of truth).
-# Requires docker + aws/az CLIs + curl.
+# Requires Docker, cargo-nextest, the AWS and Azure CLIs, and curl.
 cloud-emulator-test:
 	@echo "☁️  Validating object-store Cool tier against Azure/S3/GCS emulators..."
 	@bash scripts/run_cloud_emulator_tests.sh

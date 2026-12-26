@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: Apache-2.0
+= TD-NPLAN-1: Native plan inspection, execution evidence and adaptive decisions
+:status: Partial
+:toc:
+
+Experimental, default off. Part of NE-0 under
+link:../../12-design/adr/ADR-101-native-plan-evidence.adoc[ADR-101].
+link:../../12-design/ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc#plan-evidence[Specification and baseline].
+link:../../current/TRACKER.adoc[Central pickup].
+link:TD-OLAP-4-tpcds-performance-evidence-ledger.adoc[TD-OLAP-4] retains the
+strict ledger and release gates. See link:TD-AQE-1-adaptive-execution-roadmap.adoc[TD-AQE-1]
+for existing DataFusion and native work. Existing implementations on another
+route need proof before claiming coverage on the published path.
+
+== Dependencies and stop conditions
+
+The letters identify acceptance gates within this TD. Implementation status
+lives in the tracker. B and C can progress independently after A. Experiments
+can run in isolation before their promotion dependencies are complete.
+
+....
+NE-0 ledger + enrolled host + live grant + pinned AnvaiReader
+                 |
+     A  shared preparation and redacted inspection
+            /                     \
+ B  attempts and actuals        C  scan proof and pruning
+            \                     /
+             D  admission and local parallel stages
+                    |
+             E  advisory learning and evaluation
+                    |
+             F  canaries and optional remote execution
+....
+
+[cols="1,2,4",options="header"]
+|===
+| Gate | Dependencies and existing owners | Exit evidence
+| A / P0
+| ADR-097 S6, S9, S10, ADR-064, TD-OLAP-4
+| Share the authorized prepared object, classify validated operators,
+emit bounded versioned occurrences with parent edges, partition count,
+field counts and hint flags. Repeated subplans get distinct IDs. Plain
+EXPLAIN opens no reader and writes no completion. ANALYZE executes once
+under the same identity, limits and cancellation as SELECT. Verify JSON
+through psql, typed refusal, missing host, schema drift, denied/stale
+binding, mixed inputs, aliases and unsupported namespace. Keep the
+default feature lane unchanged.
+| B / P0
+| A, TD-TRACE-1/2, TD-METERDIR-1, ADR-100, TD-EXEC-2
+| Record private bound identity, attempt, revision and task spans. Reconcile
+one terminal outcome or explicit incomplete evidence after a restart,
+duplicate, late event, lost event, cancellation, grant change, exhausted
+budget and client disconnect. Verify exactly-once cost attribution.
+Provide authorized profile lookup and plan diff without rerunning SQL.
+| C / P1
+| A, TD-PLANSTATS-1, TD-OLAP-2, TD-OLAPFMT-6, TD-AQE-1, shared pgdatalake reader
+| Prove hint acceptance and avoided work by layer. Test DATE, DECIMAL and
+binary-compatible text before widening the predicate matrix. Compare
+unsorted and sorted input, missing optional metadata, empty inputs,
+NULLs, deletes, stale validators and correlated filters. Always recheck
+exact residuals. Keep one grant check and meter per required operation.
+| D / P1
+| B and C, TD-OLAP-12, TD-EXEC-2, AQE-S7/S8, S5 splits, S8 cost
+| Admit bounded CPU, memory, IO, spill and tenant credits. Demonstrate
+disjoint, retry-safe coverage on local 1/2/4/8 worker sweeps. Validate
+ordered merge, hash exchange, backpressure, slow consumers, concurrent
+tenants, skew, deadlock freedom and cleanup. Evaluate safe shared subplans.
+Hold the fixed one-worker route available.
+| E / P2
+| B, C, D, TD-ROUTE-1, TD-RL-1, AQE-S10
+| Replay sealed observations with a frozen policy. Hold out template
+families across dialects, scales and time. Report mispredictions, failure
+and abstention rates, confidence, p95/p99, throughput, physical requests
+and fully attributed cost per correct result. Simulate stale statistics
+and pressure changes. No live override at this gate.
+| F / gated
+| E, service quotas, recovery and publication fences, AQE-S12..14
+| Review opt-in read-only canaries, rollback and auto-disable independently.
+Only propose remote exchange after measuring a single-node limit, retry
+and transfer cost. Demonstrate attempt fencing and no duplicate output
+on worker loss. A canary does not enable distributed scheduling.
+|===
+
+== Gate A implementation scope
+
+The feature implementation gives the PGWire and embedded callers the
+same redacted version 1 occurrence tree. The shape digest is reproducible
+from the ordered node list. Plain inspection and one-shot analyzed reads
+share binding, limits and the scheduler. Use the
+link:../../../integrations/anvai-reader/qualification/native-sql/README.md#inspect-a-published-plan-through-postgresql-clients[inspection controls].
+The public profile is bounded to 4,096 nodes. The fixed schema for the
+outer PGWire result is independent of whether the caller will be admitted.
+It contains no input names or privileges. Do not treat a successful
+Describe as evidence of a grant. The boundary tests count the root
+and every child occurrence, including shared inputs. Recompute the
+digest independently. Exercise a named statement across a search path
+change in both directions. Reject a changed parameter binding mode
+before opening the reader, including when an integer would overflow.
+
+The digest deliberately groups queries with different parameters. Private
+bound identity, task spans and audit recovery remain in B. A pre-existing
+hostless external route can still choose another executor. A strict
+require-native session setting and wider hosted policy coverage remain
+separate gates. Do not claim those from the qualification host.
+
+== Gate B implementation scope
+
+The link:../../../src/query/execution/native_published/attempt.rs[host port]
+covers SELECT and ANALYZE after explicit native dispatch. The opt-in
+link:../../../integrations/anvai-reader/qualification/native-sql/README.md#recover-native-execution-attempts[local qualification adapter]
+persists starts, conversions and classified failures. Exercise a restart,
+duplicate and conflicting events, simultaneous writers, a missing start,
+an interrupted write, a late terminal, access loss and restoration, a
+changed tenant or subject, budget failure and cancellation while recording
+the terminal. Plain plans must create no execution event. Compare the
+unaltered default controls before accepting the change.
+
+=== Local writer loss (2026-12-15)
+
+Use a private database and a separate qualification process. Require a
+second opener to see SQLite busy between transactions, while the first
+process still owns the journal. Exercise the same conversion twice in
+independent databases. Stop once inside SQLite's pre-commit callback
+and once immediately after the writer has acknowledged commit. Kill the
+blocked process without running destructors. Timing delays cannot decide
+which side of commit was reached.
+
+Before the adapter reconciles the journal, inspect what SQLite retained.
+Preserve every committed row, including its owner and sequence. The first
+restart must mark each abandoned start incomplete once. A committed
+conversion survives unchanged. A second restart must be idempotent.
+Reject late conflicting terminals, never reconstruct scan coverage from
+a durable outcome and admit a fresh attempt under a new ID. Keep a
+second principal in flight across both cuts to detect misattribution.
+
+This gate covers local process loss. It does not establish power-loss
+durability, delivery to a client or fencing across machines.
+
+=== Remaining Gate B work
+
+The remaining B work is independent of C.
+
+* Cover routing refusals before native dispatch, the private bound query
+and policy version, operator spans and revisions. Never recover these
+by guessing from a SQL digest or the public shape.
+* Correlate delivery and disconnect with durable outcomes after conversion.
+Give authorized operators a tenant-scoped lookup and diff. Define retention,
+admission under backpressure, recovery ownership and redaction for hosting.
+* Reconcile actual provider costs once under retries with ADR-100. A local
+journal is not an invoice or a replacement for the provider meter.
+* Roll back by omitting the adapter. Stop the local host before archiving
+the private database and its side files. Keep prior evidence read-only.
+
+The single-principal restart fixture compares every event with the
+initial owner, including denials and the first pair after restart.
+Change both owner fields together, then change the entire second
+process. Both controls must fail. This invariant belongs to the fixture.
+Separate production attempts can have different owners.
+
+=== Shared reader lifecycle checks
+
+The link:../../../integrations/anvai-reader/README.md#shared-reader-admission[local admission control]
+checks overlapping stream lifetimes on one pinned object-store assignment.
+Require independent live grants even on a warm hit. A cancelled or
+revoked pull cannot produce completion. A consumer retaining an Arrow
+slice still occupies batch and byte capacity after the stream stops.
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#check-two-local-principals[paired PGWire control]
+uses two trust-asserted subjects in the default tenant. Each meter slot
+must agree with both journal events for that attempt. Prime with one
+subject and require warm reuse on the other subject’s first read. Revoke only the peer
+after overlapping identical scans, require a denied bind with no read,
+and verify a fully revalidated warm read for the survivor. This is a
+prerequisite for D. Authenticated tenancy, queue fairness, concurrent
+transport attribution and incomplete cache fills remain open.
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#verify-single-stream-admission-through-pgwire[single-stream PGWire control]
+keeps the journal open for two attempts while setting the reader's stream
+limit to one. Hold a partial origin response. Require an independent grant
+check, the pinned reader's refusal, one occupied permit, no resolution
+and zero GETs from the contending attempt. Retry on its original connection
+after the holder drains. Verify a new opening, validation and released
+resources. A sampled occupancy count cannot prove a peak or fair scheduling.
+Stream pressure and the separate adapter byte-retention tests do not
+establish shared host memory admission.
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interrupt-an-active-range-miss[active miss control]
+depends on paired identities, attempt recovery, the fixed snapshot and
+per-opening request meters. Hold back half of a cold range inside the
+projected ticket column. A host grant change or a PostgreSQL cancellation must end that
+attempt before the response is released. Record its physical GETs without
+crediting a conversion. Wait for the failed meter and require the next
+owner to refetch that range and revalidate on a warm repeat. Keep worker
+retirement and release of reservations as separate proof obligations.
+HTTP success alone cannot establish a reusable fill.
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#compare-two-cold-range-readers[cold pair control]
+also depends on https://github.com/anvai-labs/pgdatalake/pull/366[bounded reader waits].
+Compare the same range with two independent opens. Require the follower's own
+conditional file probe before counting a duplicate. Verify the two physical
+meters against the origin and the two answers against Parquet. Fail the contrast
+on origin timeout, a duplicate transfer of held bytes in the sharing arm,
+a missing duplicate in the probe arm or no post-wait hit for the shared
+follower. A waiter can time out and still find bytes on recheck.
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interrupt-a-shared-producer[producer interruption control]
+holds the first response and any exact retry independently. Require two
+distinct starts before producer failure. Sample after the second file probe
+or after the second range request, then interrupt only the producer.
+Release the retry after the failed meter is visible. Verify both the
+survivor and its warm repeat. The producer can observe the survivor's
+inventory hit, so retain separate request attribution even on failure.
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interpret-range-waits-by-opening[private opening meter]
+uses https://github.com/anvai-labs/pgdatalake/pull/373[reader subscriptions].
+Require a balanced wait ledger and independent evidence of fallback.
+An observed notification alone cannot establish a fill. A successful
+aggregate alone cannot establish waiter registration. Gate C still needs
+per-task attribution, bounded progress under pressure and authenticated
+multi-tenant trials.
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#observe-three-simultaneous-waiters[simultaneous waiter control]
+raises only the local recording limit from two attempts to four. Keep the
+third-start rejection in the default host and prove rejection and slot
+recovery at the opt-in bound too. Sample three first subscriptions twice
+while the origin holds the producer. Require the same attempts to be
+pending in both collections, independent file validations and one
+transfer of the held bytes. Cross-check each terminal against its own
+native receipt and physical meter. A successful probe under a fixed
+budget leaves starvation and cache churn open.
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interrupt-a-producer-with-three-waiters[producer loss control]
+requires all three subscriptions before signalling cancellation or grant
+revocation. Hold the three retries until the failed opening is metered.
+Require one notified miss per survivor, exact replacement reads, independent
+native completions and a fifth warm attempt. The forced barrier exposes
+duplicate work. Before changing reader policy, measure uncoordinated
+arrivals and compare a bounded replacement producer against direct retries.
+Retain independent access decisions, account for all attempted reads,
+and prevent a second producer failure from starving remaining clients.
+
+== Gate C controls and remaining proof
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#interpret-the-counters[binding counters]
+close the gap between offering a hint and successful translation. Check
+mixed sources, unreported outcomes, invalid field IDs, replacement of a
+previously valid hint, and a bound source that returns every row. The
+native residual must still preserve NULLs and duplicates. Compare the
+private conversion with its native receipt and PGWire actuals.
+
+The shared reader at `fd70b9dd0` reports file selection and row group
+decisions. The adapter in https://github.com/anvai-labs/proximaDB/pull/2677[#2677]
+exposes them on consumed EOF. The
+link:../../../integrations/anvai-reader/qualification/native-sql/README.md#verify-physical-scan-coverage[local serial controls]
+tie those observations to the private attempt, independently of logical
+bindings. They cover repeated openings, a partial sibling, an empty
+selection and reuse after an early stop. A directory scan cannot prove a provider request.
+
+The separate link:../../../integrations/anvai-reader/qualification/native-sql/README.md#match-each-garage-meter-to-its-sql-attempt[Garage control]
+pairs each consumed EOF with an S3 request meter under the same local
+attempt and reader run. Reconcile the private logs after shutdown.
+Preserve both sides of self-joins and reject a request on a denied bind.
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#check-overlapping-identical-selects[overlap control]
+uses the journal UUID and a one-based opening assigned at native dispatch.
+Only the live execution holds the UUID. Keep it out of prepared plans,
+SQL results and grants. Index coverage by opening before joining each
+meter on UUID and run. Two identical statements can finish in either
+order. Require independent authorization, complete EOF, result equality
+and journal overlap. Release volatile handles even when cancellation
+prevents a callback. Never manufacture a terminal on drop.
+
+These IDs do not identify distributed tasks, partitions or retries. Next,
+preserve per-occurrence identity across tasks and capture the response
+bytes alongside request counts. Test absent page indexes and Bloom
+filters before attributing skips to either. Keep B and C partial until
+the full exit matrix passes.
+
+The https://github.com/anvai-labs/proximaDB/pull/2672[attempt and meter controls]
+include seven local customer-key probes per scale, each matched to independent
+Parquet values, plus a separate loopback Garage trial over packed Iceberg
+store-sales manifests. Both inventory and range reuse were off for Garage.
+All ticket values were nonnegative. Direct BETWEEN and the ABS expression
+returned count 145 and sum 2,198 at each scale. Only the direct predicate
+offered a reader hint. The out-of-range key returned zero matches.
+
+[cols="1,1,1,1",options="header"]
+|===
+| Fixture | Direct GETs | Computed GETs | Out-of-range GETs
+| SF1 / 13 files | 7 | 127 | 3
+| SF10 / 123 files | 7 | 1,221 | 3
+|===
+
+Each total includes three metadata GETs. These single local observations
+measure request avoidance for specific inputs. They cannot distinguish
+each exclusion layer or establish cloud latency or price. Preserve the exact
+residual. Do not remove ABS on signed data based on this fixture.
+
+=== Scalar aggregate evidence
+
+For the link:../../12-design/ADAPTIVE_QUERY_EXECUTION_2026_12_14.adoc#bigint-batch[BIGINT subtotal],
+compare the statement reservation high-water mark separately from
+resident memory. Hold input bindings and the reader revision fixed.
+Require identical result types, NULL handling, values, delivered rows,
+Arrow bytes and request counts before comparing elapsed time. Confirm
+that a small budget still refuses a larger unsupported shape.
+
+Measure time inside reader pulls separately from time waiting for
+consumer demand. Record batch count and delivered rows. A wait interval
+includes scheduler and wakeup delay. Neither interval identifies CPU
+time or provider billing. Keep diagnostic instrumentation separate from
+the release binary used for parity.
+
+=== Reader window decision gate
+
+The link:../../../bench_results/native_windows_20261215/README.md[SF1 and SF10 controls]
+compare the pinned reader policies across one and six leaves. Budgeted
+is the next candidate for shared admission. Keep the host default Off.
+The reader owns slot selection and projection-aware growth. The planner
+may describe expected consumption and enforce an upper bound. Never
+infer permission, freshness or a completed scan from a cache hit.
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#compare-selective-reads-across-manifest-layouts[selective manifest sweep]
+holds the Parquet objects, SQL residuals and reader policy constant.
+Use one fresh host per snapshot to isolate the cold admission cost from
+warm validation. Count the self-join once per SQL statement and attribute
+both source openings separately. Matching aggregate output alone cannot
+establish pruning. Require unchanged file selection, row-group counts and
+Parquet traffic across widths. A denied bind must perform no origin GET.
+
+The link:../../../integrations/anvai-reader/qualification/native-sql/README.md#compare-cold-manifest-windows-on-garage[cold window qualification]
+pairs both settings on every layout. Treat the per-open setting as
+configuration evidence only. Require observed overlap, memory pressure
+and tail latency under competing readers before changing the default.
+
+* Compare manifest rewrite amplification, cold admission memory and
+  cache pressure before selecting a width. Keep validation and live
+  grants independent for every opening.
+* Attribute future bytes by attempt, task and opening before allowing
+  multiple active statements per process. Process snapshots only support
+  serial statements. A self-join needs one aggregate delta across siblings.
+* Extend local interruption controls to authenticated principals across tenants,
+  repeated producer loss, constrained cache space and restart.
+  Require release of reservations and no partial fill served as complete.
+* Compare tails and fairness under a fixed host budget. Record pressure,
+  cache occupancy and grant-check cost apart from decoded Arrow buffers.
+  Keep Gate D blocked until both B and C have their remaining evidence.
+
+[[wsl-distributed-trial]]
+== Deferred WSL distributed execution trial (Gate F)
+
+Record only until remote execution and exchange are ready for testing.
+Then install Kubernetes locally on the WSL host and schedule three
+containerized execution workers using Docker-built images and containerd.
+The proposed budget is four CPU cores and 32 GB RAM per worker. Confirm
+whether the budget is shared or per worker before provisioning. The latter
+needs 12 cores and 96 GB plus host, control-plane and storage headroom.
+Check allocatable resources and avoid any network overlapping
+`192.168.1.0/24`. No cluster is provisioned by this change.
+
+Compare one worker with three through PGWire at SF1, then SF10. Record
+actual worker IDs and overlapping task spans, exchange bytes, spill,
+request meters and resource ceilings. Verify output multiplicity and
+ordering against the reference. Interrupt a worker during exchange and
+check retry fencing, incomplete attempts, single cost attribution and
+cleanup. Three replicas alone do not establish distributed execution.
+Keep the single-host failure domain explicit.
+
+== Pickup instructions
+
+. Read the tracker and the linked design. Fetch develop, check existing
+callers and feature gates. Check `src/datafusion/native_tiles/{mod,schedule,scan}.rs`,
+`src/query/execution/native_published.rs`, the PGWire relational pipeline
+and `integrations/anvai-reader/qualification/native-sql`. Preserve normal
+routing, catalog identity and the pinned reader dependency.
+. Start with a failing deterministic control for the next unproved claim.
+Test narrow cases before the cohort in `.github/workflows/native-reader.yml`.
+Use the link:../../../integrations/anvai-reader/qualification/native-sql/README.md[PGWire harness]
+and its isolated local fixture. Never regenerate missing benchmark evidence
+from a plan preview, or overwrite the baseline.
+. For a newly authorized workload comparison, start at SF1. Advance to SF10
+only after correct values, types, order, multiplicity, route, controls and
+cost attribution. Keep the two unresolved PostgreSQL references separate.
+A sample per cell establishes conformance observations only.
+. At each change record the tested commit, exact reader, controls, pending
+gates, next counterexample and rollback in the existing tracker or linked
+evidence. Keep implementation and measurement claims distinct.

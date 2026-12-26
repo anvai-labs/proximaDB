@@ -8,104 +8,26 @@
 //! connecting tenant's rows. Backend-agnostic — the tenant shapes only the
 //! logical partition/path, not any object-store scheme.
 
-use std::net::TcpListener;
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
-use tempfile::TempDir;
-use tokio::time::sleep;
 use tokio_postgres::SimpleQueryMessage;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
+#[path = "common/pg_server.rs"]
+mod pg_server;
 
-struct PgwireTestServer {
-    pg_port: u16,
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
-}
+use pg_server::TestPgServer;
 
-impl PgwireTestServer {
-    async fn start() -> anyhow::Result<Self> {
-        let pg_port = free_port();
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.unified_mode = false;
-        config.api.pg_port = Some(pg_port);
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http_client.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!("REST server didn't become ready within 20s");
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-        sleep(Duration::from_millis(200)).await;
-
-        Ok(Self {
-            pg_port,
-            rest_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
-    }
-
-    /// Connection string for a specific tenant (`database` = tenant/catalog).
-    fn conn_string_for(&self, database: &str) -> String {
-        format!(
-            "host=127.0.0.1 port={} user=postgres dbname={} sslmode=disable",
-            self.pg_port, database
-        )
-    }
-}
-
-impl Drop for PgwireTestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+fn conn_string_for(server: &TestPgServer, database: &str) -> String {
+    format!(
+        "host=127.0.0.1 port={} user=postgres dbname={} sslmode=disable",
+        server.pg_port, database
+    )
 }
 
 /// Connect a client scoped to `database` (= tenant).
-async fn connect(server: &PgwireTestServer, database: &str) -> tokio_postgres::Client {
+async fn connect(server: &TestPgServer, database: &str) -> tokio_postgres::Client {
     let (client, connection) =
-        tokio_postgres::connect(&server.conn_string_for(database), tokio_postgres::NoTls)
+        tokio_postgres::connect(&conn_string_for(&server, database), tokio_postgres::NoTls)
             .await
             .expect("tokio-postgres connect");
     tokio::spawn(async move {
@@ -114,6 +36,65 @@ async fn connect(server: &PgwireTestServer, database: &str) -> tokio_postgres::C
         }
     });
     client
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tenant_ingress_refuses_a_relative_dot_segment() {
+    let server = TestPgServer::start().await.expect("server start");
+    let result =
+        tokio_postgres::connect(&conn_string_for(&server, "."), tokio_postgres::NoTls).await;
+    let error = result.err().expect("startup must refuse the tenant");
+    assert_eq!(error.code().map(|code| code.code()), Some("28000"));
+    let client = connect(&server, "sales.us").await;
+    assert!(client.simple_query("SELECT 1").await.is_ok());
+
+    let rest = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!(
+            "http://127.0.0.1:{}/api/v2/collections",
+            server.rest_port
+        ));
+    let control = rest
+        .try_clone()
+        .unwrap()
+        .header("x-tenant-id", "acme")
+        .send()
+        .await
+        .unwrap();
+    assert!(control.status().is_success(), "{}", control.status());
+    let response = rest
+        .header("x-tenant-id", ".")
+        .send()
+        .await
+        .expect("REST request");
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    use proximadb::proto::proximadb_v2::{
+        V2ListCollectionsRequest, proxima_record_service_client::ProximaRecordServiceClient,
+    };
+    let mut grpc =
+        ProximaRecordServiceClient::connect(format!("http://127.0.0.1:{}", server.grpc_port))
+            .await
+            .expect("gRPC connection");
+    let mut control = tonic::Request::new(V2ListCollectionsRequest::default());
+    control
+        .metadata_mut()
+        .insert("x-tenant-id", "acme".parse().unwrap());
+    grpc.list_collections(control)
+        .await
+        .expect("ordinary tenant");
+    let mut request = tonic::Request::new(V2ListCollectionsRequest::default());
+    request
+        .metadata_mut()
+        .insert("x-tenant-id", ".".parse().unwrap());
+    let error = grpc
+        .list_collections(request)
+        .await
+        .expect_err("gRPC ingress must refuse the tenant");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
 }
 
 /// First value of column `col` across the rows, as text.
@@ -133,7 +114,7 @@ fn row_count(messages: &[SimpleQueryMessage]) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pgwire_relational_writes_and_reads_are_tenant_isolated() {
-    let server = PgwireTestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let acme_tenant = format!("acmecorp_{}", server.pg_port);
     let globex_tenant = format!("globexco_{}", server.pg_port);
     let table = format!("orders_tbl_{}", server.pg_port);
@@ -247,15 +228,52 @@ async fn read_message(stream: &mut tokio::net::TcpStream) -> std::io::Result<(u8
 }
 
 /// Drive `COPY … FROM STDIN` over the SIMPLE query protocol — what `psql \copy`
-/// and most bulk loaders use, and the only COPY path this server implements
-/// (tokio-postgres's `copy_in` goes through the extended protocol instead).
+/// and most bulk loaders use (tokio-postgres's `copy_in` goes through the
+/// extended protocol instead).
 /// Returns the CommandComplete tag, or the server's error message.
 async fn copy_csv_simple(
-    server: &PgwireTestServer,
+    server: &TestPgServer,
     database: &str,
     table: &str,
     rows: &str,
 ) -> Result<String, String> {
+    let statement = format!("COPY {table} FROM STDIN WITH (FORMAT csv)");
+    copy_simple(server, database, &statement, rows).await
+}
+
+/// [`copy_csv_simple`] for any COPY statement.
+async fn copy_simple(
+    server: &TestPgServer,
+    database: &str,
+    statement: &str,
+    rows: &str,
+) -> Result<String, String> {
+    let mut stream = start_copy(server, database, statement).await?;
+    send_frames(&mut stream, &[(b'd', rows.as_bytes()), (b'c', b"")])
+        .await
+        .map_err(|e| e.to_string())?;
+    copy_outcome(&mut stream).await
+}
+
+async fn send_frames(
+    stream: &mut tokio::net::TcpStream,
+    frames: &[(u8, &[u8])],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    for (kind, body) in frames {
+        stream.write_u8(*kind).await?;
+        stream.write_i32(body.len() as i32 + 4).await?;
+        stream.write_all(body).await?;
+    }
+    Ok(())
+}
+
+/// Connect, send the statement and read up to CopyInResponse.
+async fn start_copy(
+    server: &TestPgServer,
+    database: &str,
+    statement: &str,
+) -> Result<tokio::net::TcpStream, String> {
     use tokio::io::AsyncWriteExt;
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.pg_port))
         .await
@@ -283,11 +301,10 @@ async fn copy_csv_simple(
         }
     }
 
-    let query = format!("COPY {table} FROM STDIN WITH (FORMAT csv)\0");
-    let mut frame = vec![b'Q'];
-    frame.extend_from_slice(&((query.len() + 4) as i32).to_be_bytes());
-    frame.extend_from_slice(query.as_bytes());
-    stream.write_all(&frame).await.map_err(|e| e.to_string())?;
+    let query = format!("{statement}\0");
+    send_frames(&mut stream, &[(b'Q', query.as_bytes())])
+        .await
+        .map_err(|e| e.to_string())?;
     let (kind, body) = read_message(&mut stream).await.map_err(|e| e.to_string())?;
     if kind != b'G' {
         return Err(format!(
@@ -297,16 +314,14 @@ async fn copy_csv_simple(
         ));
     }
 
-    let mut frame = vec![b'd'];
-    frame.extend_from_slice(&((rows.len() + 4) as i32).to_be_bytes());
-    frame.extend_from_slice(rows.as_bytes());
-    frame.push(b'c');
-    frame.extend_from_slice(&4_i32.to_be_bytes());
-    stream.write_all(&frame).await.map_err(|e| e.to_string())?;
+    Ok(stream)
+}
 
+/// The CommandComplete tag or the error, read up to ReadyForQuery.
+async fn copy_outcome(stream: &mut tokio::net::TcpStream) -> Result<String, String> {
     let mut outcome = Err("connection closed before CommandComplete".to_string());
     loop {
-        let (kind, body) = read_message(&mut stream).await.map_err(|e| e.to_string())?;
+        let (kind, body) = read_message(stream).await.map_err(|e| e.to_string())?;
         match kind {
             b'C' => {
                 outcome = Ok(String::from_utf8_lossy(&body)
@@ -324,16 +339,13 @@ async fn copy_csv_simple(
 /// TD-PGWIRE-COPY-1: `COPY … FROM STDIN` is pgwire's bulk ingest for VECTOR
 /// collections (rows are `id,<vector>`). It had no end-to-end coverage at all.
 /// Now that it routes through the tenant-context insert and the primary-pod
-/// gate, pin that an ordinary COPY still lands every parseable row (an
-/// unparseable vector is skipped, as before) and that the rows are readable.
+/// gate, pin that an ordinary COPY lands every row and that they are readable.
 ///
-/// The collection is created over REST: a pgwire `CREATE TABLE … VECTOR(n)`
-/// now parses as a RELATIONAL table whose backing collection is not an n-dim
-/// vector collection, so COPY into it fails with a dimension mismatch — a
-/// pre-existing gap recorded on TD-PGWIRE-COPY-1, not exercised here.
+/// The collection is created over REST: a pgwire `CREATE TABLE … VECTOR(n)` is a
+/// SQL table, which `pgwire_copy_into_a_sql_table_stores_the_rows_it_reports` covers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pgwire_copy_from_stdin_ingests_vector_rows() {
-    let server = PgwireTestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let collection = format!("embeds_coll_{}", server.pg_port);
     let rest = format!("http://127.0.0.1:{}", server.rest_port);
     let http = reqwest::Client::builder()
@@ -342,24 +354,27 @@ async fn pgwire_copy_from_stdin_ingests_vector_rows() {
         .build()
         .expect("http client");
 
-    let created = http
-        .post(format!("{rest}/api/v2/collections"))
-        .json(&serde_json::json!({
-            "name": collection,
-            "dimension": 3,
-            "engine": "sst",
-            "distance_metric": "cosine",
-            "canonical_embedding_precision": "fp32",
-            "enable_proxima_record": false
-        }))
-        .send()
-        .await
-        .expect("create collection");
-    assert!(
-        created.status().is_success(),
-        "create collection: {}",
-        created.text().await.unwrap_or_default()
-    );
+    let namespaced = format!("ns1.{collection}");
+    for name in [&collection, &namespaced] {
+        let created = http
+            .post(format!("{rest}/api/v2/collections"))
+            .json(&serde_json::json!({
+                "name": name,
+                "dimension": 3,
+                "engine": "sst",
+                "distance_metric": "cosine",
+                "canonical_embedding_precision": "fp32",
+                "enable_proxima_record": false
+            }))
+            .send()
+            .await
+            .expect("create collection");
+        assert!(
+            created.status().is_success(),
+            "create collection: {}",
+            created.text().await.unwrap_or_default()
+        );
+    }
 
     // REST collections without a tenant header live in the default tenant;
     // COPY as that same tenant (startup database).
@@ -367,14 +382,11 @@ async fn pgwire_copy_from_stdin_ingests_vector_rows() {
         &server,
         proximadb_tenant::DEFAULT_TENANT,
         &collection,
-        "v1,[0.1,0.2,0.3]\nv2,[0.4,0.5,0.6]\nbad,not-a-vector\n",
+        "v1,[0.1,0.2,0.3]\nv2,[0.4,0.5,0.6]\n",
     )
     .await
     .expect("COPY must succeed");
-    assert_eq!(
-        tag, "COPY 2",
-        "COPY must report the two parseable vector rows (the unparseable one is skipped)"
-    );
+    assert_eq!(tag, "COPY 2", "COPY must report the two vector rows");
 
     let read_vector = |id: &'static str| {
         let http = http.clone();
@@ -395,6 +407,38 @@ async fn pgwire_copy_from_stdin_ingests_vector_rows() {
         read_vector("v2").await.is_some(),
         "COPY row v2 must be readable"
     );
+
+    // A name with a namespace is not its last part.
+    let tag = copy_csv_simple(
+        &server,
+        proximadb_tenant::DEFAULT_TENANT,
+        &namespaced,
+        "n1,[0.1,0.2,0.3]\n",
+    )
+    .await;
+    assert_eq!(tag.as_deref(), Ok("COPY 1"));
+    assert!(read_vector("n1").await.is_none(), "not in {collection}");
+    let read = http
+        .get(format!("{rest}/api/v2/collections/{namespaced}/records/n1"))
+        .send()
+        .await
+        .expect("read record");
+    assert!(read.status().is_success(), "{}", read.status());
+
+    // A row that cannot be read refuses the COPY; it used to be left out.
+    let bad = copy_csv_simple(
+        &server,
+        proximadb_tenant::DEFAULT_TENANT,
+        &collection,
+        "v4,[0.1,0.2,0.3]\nbad,not-a-vector\n",
+    )
+    .await;
+    assert!(
+        bad.as_ref()
+            .is_err_and(|error| error.contains("22P02") && error.contains("line 2")),
+        "{bad:?}"
+    );
+    assert!(read_vector("v4").await.is_none(), "nothing is stored");
 
     // Insert-only, like INSERT: re-running a COPY that carries an existing id
     // must be REJECTED (an error, never a false `COPY n`) and must not
@@ -435,5 +479,250 @@ async fn pgwire_copy_from_stdin_ingests_vector_rows() {
     assert!(
         read_vector("v3").await.is_none(),
         "a rejected batch must write none of its rows"
+    );
+}
+
+/// TD-PGWIRE-COPY-2: COPY into a SQL table stores the rows it reports. It used
+/// to answer `COPY 0` or `COPY n` with nothing stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgwire_copy_into_a_sql_table_stores_the_rows_it_reports() {
+    let server = TestPgServer::start().await.expect("server start");
+    let client = connect(&server, "acme").await;
+    client
+        .simple_query(
+            "CREATE TABLE loads (id INTEGER PRIMARY KEY, name TEXT, price DOUBLE PRECISION, \
+             active BOOLEAN DEFAULT true)",
+        )
+        .await
+        .expect("create");
+    let copy = |statement: &'static str, rows: &'static str| {
+        let server = &server;
+        async move { copy_simple(server, "acme", statement, rows).await }
+    };
+    let stored = || async {
+        pg_server::rows_null_as(
+            &client,
+            "SELECT id, name, price, active FROM loads ORDER BY id",
+            "NULL",
+        )
+        .await
+        .iter()
+        .map(|row| row.join("|"))
+        .collect::<Vec<_>>()
+    };
+
+    // Text, the default: tabs, `\N` for NULL, backslash escapes.
+    let tag = copy(
+        "COPY loads FROM STDIN",
+        "1\tone\t1.5\tt\n2\t\\N\t\\N\tf\n3\ta\\tb\t3\tt\n\\.\n",
+    )
+    .await;
+    assert_eq!(tag.as_deref(), Ok("COPY 3"));
+    // CSV: quotes, an embedded comma and newline, an empty field is NULL and a
+    // quoted empty field is not; the left-out column takes its DEFAULT.
+    let tag = copy(
+        "COPY loads (id, name, price) FROM STDIN WITH (FORMAT csv, HEADER true)",
+        "id,name,price\n4,\"x, \"\"y\"\"\",4\n5,\"two\nlines\",\n6,\"\",6\n",
+    )
+    .await;
+    assert_eq!(tag.as_deref(), Ok("COPY 3"));
+    let tag = copy(
+        "COPY loads (id, name) FROM STDIN CSV DELIMITER ';'",
+        "7;semi\n",
+    )
+    .await;
+    assert_eq!(tag.as_deref(), Ok("COPY 1"));
+    let expected = [
+        "1|one|1.5|t",
+        "2|NULL|NULL|f",
+        "3|a\tb|3|t",
+        "4|x, \"y\"|4|t",
+        "5|two\nlines|NULL|t",
+        "6||6|t",
+        "7|semi|NULL|t",
+    ];
+    assert_eq!(stored().await, expected);
+
+    // A row that cannot be stored refuses the whole COPY, with PostgreSQL's code.
+    for (case, statement, rows, sqlstate) in [
+        (
+            "range",
+            "COPY loads FROM STDIN",
+            "8\ta\t1\tt\n99999999999\tb\t1\tt\n",
+            "22003",
+        ),
+        (
+            "syntax",
+            "COPY loads FROM STDIN",
+            "8\ta\t1\tt\nnine\tb\t1\tt\n",
+            "22P02",
+        ),
+        (
+            "duplicate key",
+            "COPY loads FROM STDIN",
+            "8\ta\t1\tt\n1\tb\t1\tt\n",
+            "23505",
+        ),
+        (
+            "missing column",
+            "COPY loads FROM STDIN",
+            "8\ta\t1\tt\n9\tb\n",
+            "22P04",
+        ),
+        (
+            "extra column",
+            "COPY loads FROM STDIN",
+            "8\ta\t1\tt\tmore\n",
+            "22P04",
+        ),
+        (
+            "open quote",
+            "COPY loads FROM STDIN CSV",
+            "8,\"a,1,t\n",
+            "22P04",
+        ),
+        (
+            "unknown column",
+            "COPY loads (id, nope) FROM STDIN",
+            "8\ta\n",
+            "42703",
+        ),
+        (
+            "repeated column",
+            "COPY loads (id, name, name) FROM STDIN",
+            "8\ta\tb\n",
+            "42701",
+        ),
+        (
+            "unknown table",
+            "COPY nowhere FROM STDIN",
+            "8\ta\n",
+            "42P01",
+        ),
+        (
+            "binary",
+            "COPY loads FROM STDIN WITH (FORMAT binary)",
+            "",
+            "0A000",
+        ),
+        (
+            "server file",
+            "COPY loads FROM '/tmp/loads.csv'",
+            "",
+            "0A000",
+        ),
+        ("export", "COPY loads TO STDOUT", "", "0A000"),
+        (
+            "unknown option",
+            "COPY loads FROM STDIN WITH (NONSENSE 1)",
+            "",
+            "42601",
+        ),
+    ] {
+        let refused = copy(statement, rows).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.contains(sqlstate)),
+            "{case}: expected {sqlstate}, got {refused:?}"
+        );
+        assert_eq!(stored().await, expected, "{case}: nothing is stored");
+    }
+
+    // Drivers send COPY over the extended protocol, with a Sync before the rows.
+    for (row, stored_rows) in [("8\tdriver\t8\tt\n", 1), ("8\tagain\t8\tt\n", 0)] {
+        let sink = client
+            .copy_in::<_, bytes::Bytes>("COPY loads FROM STDIN")
+            .await
+            .expect("COPY starts");
+        let mut sink = std::pin::pin!(sink);
+        futures::SinkExt::send(&mut sink, bytes::Bytes::from_static(row.as_bytes()))
+            .await
+            .expect("send");
+        let copied = sink.finish().await;
+        if stored_rows == 1 {
+            assert_eq!(copied.expect("COPY"), 1);
+        } else {
+            let error = copied.expect_err("a duplicate key");
+            assert_eq!(error.code().map(|code| code.code()), Some("23505"));
+        }
+        assert_eq!(
+            stored().await.last().map(String::as_str),
+            Some("8|driver|8|t")
+        );
+    }
+
+    // A VECTOR column takes pgvector's text form.
+    client
+        .simple_query("CREATE TABLE points (id TEXT PRIMARY KEY, v VECTOR(3))")
+        .await
+        .expect("create");
+    let tag = copy("COPY points FROM STDIN", "p\t[1,2,3]\n").await;
+    assert_eq!(tag.as_deref(), Ok("COPY 1"));
+    assert_eq!(
+        pg_server::pipe_rows(&client, "SELECT id, v FROM points").await,
+        ["p|[1,2,3]"]
+    );
+
+    // Another tenant's table is a missing one.
+    let other = copy_simple(&server, "globex", "COPY loads FROM STDIN", "8\ta\t1\tt\n").await;
+    assert!(
+        other.as_ref().is_err_and(|error| error.contains("42P01")),
+        "{other:?}"
+    );
+}
+
+/// A COPY over the size limit is refused and stores nothing. When one message is
+/// over it, the message is not read, so the connection ends: its bytes must not
+/// run as the next statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgwire_copy_refuses_a_payload_over_the_limit() {
+    use tokio::io::AsyncWriteExt;
+    let server = TestPgServer::start().await.expect("server start");
+    let client = connect(&server, "acme").await;
+    client
+        .simple_query("CREATE TABLE big (id TEXT PRIMARY KEY)")
+        .await
+        .expect("create");
+    let start = || start_copy(&server, "acme", "COPY big FROM STDIN");
+
+    let mut stream = start().await.expect("CopyInResponse");
+    let half = vec![b'x'; 130 << 20];
+    send_frames(&mut stream, &[(b'd', &half), (b'd', &half), (b'c', b"")])
+        .await
+        .expect("send");
+    let refused = copy_outcome(&mut stream).await;
+    assert!(
+        refused.as_ref().is_err_and(|e| e.contains("54000")),
+        "{refused:?}"
+    );
+    // The same connection goes on.
+    send_frames(&mut stream, &[(b'Q', b"SELECT 1\0")])
+        .await
+        .expect("send");
+    assert!(copy_outcome(&mut stream).await.is_ok());
+
+    let mut stream = start().await.expect("CopyInResponse");
+    stream.write_all(b"d\x7f\xff\xff\xff").await.expect("send");
+    // The server may have closed already.
+    let _ = send_frames(
+        &mut stream,
+        &[(b'Q', b"INSERT INTO big VALUES ('smuggled')\0")],
+    )
+    .await;
+    let mut messages = Vec::new();
+    while let Ok(Ok((kind, body))) =
+        tokio::time::timeout(Duration::from_secs(10), read_message(&mut stream)).await
+    {
+        messages.push((kind as char, String::from_utf8_lossy(&body).into_owned()));
+    }
+    assert!(
+        matches!(&messages[..], [('E', error)] if error.contains("FATAL") && error.contains("54000")),
+        "{messages:?}"
+    );
+    assert!(
+        pg_server::pipe_rows(&client, "SELECT id FROM big")
+            .await
+            .is_empty()
     );
 }

@@ -15,12 +15,11 @@
 //!
 //! Phase 2+: FilterProjectOperator + pipeline execution + LogicalNode lowering.
 
+use crate::query::execution::arrow_rows::record_batches_to_pipeline_result;
 use crate::query::execution::engine::{
     ExecutionError, ExecutionPipelineResult, ExecutionStreamResult,
 };
-use proximadb_data_model::ProximaValue;
 use proximadb_relational_planner::PhysicalPlan;
-use proximadb_relational_types::{ColumnInfo, RelationalRow, RelationalSchema};
 use std::sync::Arc;
 
 proximadb_config::env_gate! {
@@ -453,160 +452,14 @@ pub(crate) async fn build_scan_ctx(physical: &PhysicalPlan) -> Option<super::nat
     }
 }
 
-// ---------------------------------------------------------------------------
-// Arrow → RelationalRow conversion (Phase 1 — the output bridge)
-// ---------------------------------------------------------------------------
-
-/// Convert Arrow RecordBatches → ExecutionPipelineResult.
-/// Self-contained (zero DataFusion dependency). Mirrors the DataFusion adapter's
-/// private `record_batches_to_pipeline_result` but lives here so the native
-/// engine doesn't depend on the adapter. Consumed by `try_vectorized`.
-pub(crate) fn record_batches_to_pipeline_result(
-    arrow_schema: &arrow::datatypes::Schema,
-    batches: &[arrow_array::RecordBatch],
-) -> ExecutionPipelineResult {
-    let schema = arrow_schema_to_relational(arrow_schema);
-    let mut rows: Vec<RelationalRow> = Vec::new();
-    for batch in batches {
-        rows.extend(record_batch_to_rows(batch));
-    }
-    ExecutionPipelineResult { schema, rows }
-}
-
-fn arrow_schema_to_relational(schema: &arrow::datatypes::Schema) -> RelationalSchema {
-    let columns: Vec<ColumnInfo> = schema
-        .fields()
-        .iter()
-        .map(|f| {
-            ColumnInfo::new(
-                f.name().clone(),
-                arrow_type_to_proxima(f.data_type()),
-                f.is_nullable(),
-            )
-        })
-        .collect();
-    RelationalSchema::new(columns)
-}
-
-fn arrow_type_to_proxima(dt: &arrow::datatypes::DataType) -> proximadb_data_model::ProximaType {
-    use arrow::datatypes::DataType as D;
-    use proximadb_data_model::ProximaType;
-    match dt {
-        D::Boolean => ProximaType::Boolean,
-        D::Int8 => ProximaType::Int8,
-        D::Int16 => ProximaType::Int16,
-        D::Int32 => ProximaType::Int32,
-        D::Int64 => ProximaType::Int64,
-        D::UInt8 => ProximaType::UInt8,
-        D::UInt16 => ProximaType::UInt16,
-        D::UInt32 => ProximaType::UInt32,
-        D::UInt64 => ProximaType::UInt64,
-        D::Float32 => ProximaType::Float32,
-        D::Float64 => ProximaType::Float64,
-        D::Utf8 | D::LargeUtf8 => ProximaType::String,
-        D::Binary | D::LargeBinary => ProximaType::Binary,
-        D::Date32 | D::Date64 => ProximaType::Date,
-        _ => ProximaType::String,
-    }
-}
-
-fn record_batch_to_rows(batch: &arrow_array::RecordBatch) -> Vec<RelationalRow> {
-    let ncols = batch.num_columns();
-    let mut rows: Vec<RelationalRow> = Vec::with_capacity(batch.num_rows());
-    for r in 0..batch.num_rows() {
-        let mut row: RelationalRow = Vec::with_capacity(ncols);
-        for c in 0..ncols {
-            row.push(arrow_cell_to_proxima(batch.column(c).as_ref(), r));
-        }
-        rows.push(row);
-    }
-    rows
-}
-
-pub(crate) fn arrow_cell_to_proxima(array: &dyn arrow_array::Array, row: usize) -> ProximaValue {
-    use arrow::datatypes::DataType as D;
-    use proximadb_data_model::{ProximaValue, TimeUnit};
-
-    if array.is_null(row) {
-        return ProximaValue::Null;
-    }
-    macro_rules! v {
-        ($t:ty, $ctor:path) => {
-            array
-                .as_any()
-                .downcast_ref::<$t>()
-                .map(|a| $ctor(a.value(row)))
-        };
-    }
-    match array.data_type() {
-        D::Boolean => v!(arrow_array::BooleanArray, ProximaValue::Boolean),
-        D::Int8 => v!(arrow_array::Int8Array, ProximaValue::Int8),
-        D::Int16 => v!(arrow_array::Int16Array, ProximaValue::Int16),
-        D::Int32 => v!(arrow_array::Int32Array, ProximaValue::Int32),
-        D::Int64 => v!(arrow_array::Int64Array, ProximaValue::Int64),
-        D::UInt8 => v!(arrow_array::UInt8Array, ProximaValue::UInt8),
-        D::UInt16 => v!(arrow_array::UInt16Array, ProximaValue::UInt16),
-        D::UInt32 => v!(arrow_array::UInt32Array, ProximaValue::UInt32),
-        D::UInt64 => v!(arrow_array::UInt64Array, ProximaValue::UInt64),
-        D::Float32 => v!(arrow_array::Float32Array, ProximaValue::Float32),
-        D::Float64 => v!(arrow_array::Float64Array, ProximaValue::Float64),
-        D::Utf8 => array
-            .as_any()
-            .downcast_ref::<arrow_array::StringArray>()
-            .map(|a| ProximaValue::String(a.value(row).to_string())),
-        D::LargeUtf8 => array
-            .as_any()
-            .downcast_ref::<arrow_array::LargeStringArray>()
-            .map(|a| ProximaValue::String(a.value(row).to_string())),
-        D::Binary => array
-            .as_any()
-            .downcast_ref::<arrow_array::BinaryArray>()
-            .map(|a| ProximaValue::Binary(a.value(row).to_vec())),
-        D::LargeBinary => array
-            .as_any()
-            .downcast_ref::<arrow_array::LargeBinaryArray>()
-            .map(|a| ProximaValue::Binary(a.value(row).to_vec())),
-        D::Date32 => v!(arrow_array::Date32Array, ProximaValue::Date),
-        D::Date64 => array
-            .as_any()
-            .downcast_ref::<arrow_array::Date64Array>()
-            .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Millisecond)),
-        D::Timestamp(unit, _) => match unit {
-            arrow::datatypes::TimeUnit::Second => array
-                .as_any()
-                .downcast_ref::<arrow_array::TimestampSecondArray>()
-                .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Second)),
-            arrow::datatypes::TimeUnit::Millisecond => array
-                .as_any()
-                .downcast_ref::<arrow_array::TimestampMillisecondArray>()
-                .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Millisecond)),
-            arrow::datatypes::TimeUnit::Microsecond => array
-                .as_any()
-                .downcast_ref::<arrow_array::TimestampMicrosecondArray>()
-                .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Microsecond)),
-            arrow::datatypes::TimeUnit::Nanosecond => array
-                .as_any()
-                .downcast_ref::<arrow_array::TimestampNanosecondArray>()
-                .map(|a| ProximaValue::Timestamp(a.value(row), TimeUnit::Nanosecond)),
-        },
-        _ => None,
-    }
-    .unwrap_or_else(|| {
-        match arrow::util::display::ArrayFormatter::try_new(
-            array,
-            &arrow::util::display::FormatOptions::default(),
-        ) {
-            Ok(f) => ProximaValue::String(f.value(row).to_string()),
-            Err(_) => ProximaValue::Null,
-        }
-    })
-}
+// Arrow → RelationalRow conversion lives in `crate::query::execution::arrow_rows`.
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow_array::{Int64Array, RecordBatch};
+    use proximadb_data_model::ProximaValue;
     use std::sync::Arc;
 
     #[test]

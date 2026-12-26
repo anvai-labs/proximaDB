@@ -9,7 +9,7 @@
 //! │                     FORMAT ABSTRACTION LAYER                                 │
 //! │  ┌───────────────────────────────────────┐  ┌─────────────────────────────┐ │
 //! │  │         INTERNAL FORMATS              │  │    OPEN TABLE FORMATS       │ │
-//! │  │  SST, Helix, Nova, Swift,            │  │  Delta Lake, Iceberg, Hudi, │ │
+//! │  │  SST, Helix, Nova,                   │  │  Delta Lake, Iceberg, Hudi, │ │
 //! │  │  Raptor, Orion                       │  │  LanceDB, DuckDB, Parquet   │ │
 //! │  └───────────────────────────────────────┘  └─────────────────────────────┘ │
 //! │                          │                              │                    │
@@ -172,9 +172,6 @@ pub use adapters::{
     // Factory functions
     create_sst_adapter,
 };
-// SWIFT adapters are `experimental-engines`-gated (TD-152 deprecation; same as RAPTOR).
-#[cfg(feature = "experimental-engines")]
-pub use adapters::{SwiftFormatAdapter, create_swift_adapter};
 // RAPTOR adapters are `experimental-engines`-gated (RAPTOR needs AXIS clustering).
 #[cfg(feature = "experimental-engines")]
 pub use adapters::{RaptorFormatAdapter, create_raptor_adapter};
@@ -193,7 +190,6 @@ mod tests {
         assert!(FormatRegistry::is_internal_format(FormatType::Sst));
         assert!(FormatRegistry::is_internal_format(FormatType::Helix));
         assert!(FormatRegistry::is_internal_format(FormatType::Nova));
-        assert!(FormatRegistry::is_internal_format(FormatType::Swift));
         assert!(FormatRegistry::is_internal_format(FormatType::Raptor));
         assert!(FormatRegistry::is_internal_format(FormatType::Orion));
 

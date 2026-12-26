@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open.**
+| Status | **Resolved (2026-12-23, with TD-SEARCH-5).** The index records which segments filled it, so the check compares names and reads nothing; `durable_vector_count_for_rebuild` and `AxisCoverage`, named below, are gone. The first search over segments too coarse to rebuild from reads each of them whole, once per process.
 | Priority | MEDIUM-HIGH on object storage for orchestrated (AXIS) collections. The cost is hidden: it runs before the search and is not part of the search's own read plan.
 | Component | `src/storage/engines/sst/search/mod.rs` (`ensure_axis_index_from_sst` called before every orchestrated search at :1216 and :3085; the check at :1272; `durable_vector_count_for_rebuild` reads a segment whole at :1408–:1425 when its directory facts are absent)
 | Relates to | TD-PAXMETA-1 (directory facts), TD-SEARCH-3, TD-112 (lazy AXIS rebuild), the co-design mandate

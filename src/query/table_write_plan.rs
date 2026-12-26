@@ -148,7 +148,6 @@ pub enum ComputeBackend {
     Native,
     DataFusionLocal,
     DataFusionDistributed,
-    PolarsLocal,
     DuckDbCompat,
     ExternalDelegated(String),
 }
@@ -827,7 +826,6 @@ impl TableWriteRouter {
                     2.0
                 }
             }
-            ComputeBackend::PolarsLocal => 1.4,
             ComputeBackend::DuckDbCompat => 2.5,
             ComputeBackend::ExternalDelegated(_) => {
                 if target_authority(context.target_schema).is_external_authoritative() {
@@ -1440,7 +1438,11 @@ fn target_primary_format(schema: &CatalogTableSchema) -> Option<CatalogPhysicalF
     primary_layout(schema).map(|layout| layout.physical_format.clone())
 }
 
-fn primary_layout(schema: &CatalogTableSchema) -> Option<&proximadb_catalog::CatalogStorageLayout> {
+/// The layout a table's writes go to: the one named `primary`, else the first.
+/// Shared by the write plan, the write executor and the record store.
+pub(crate) fn primary_layout(
+    schema: &CatalogTableSchema,
+) -> Option<&proximadb_catalog::CatalogStorageLayout> {
     schema
         .storage_layouts
         .iter()

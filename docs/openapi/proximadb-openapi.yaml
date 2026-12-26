@@ -8,7 +8,7 @@ info:
   license:
     name: Apache-2.0
     identifier: Apache-2.0
-  version: 0.7.0
+  version: 0.8.0
 servers:
 - url: http://localhost:5678
   description: Local ProximaDB server
@@ -1188,6 +1188,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: Write lock conflict, or an integrity / cardinality violation (SQLSTATE class 23 / 21).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: SQL request body exceeds the JSON envelope limit.
           content:
             application/json:
               schema:
@@ -2375,6 +2381,8 @@ paths:
           $ref: '#/components/responses/UnifiedBadRequest'
         '401':
           $ref: '#/components/responses/UnifiedMissingIdentity'
+        '404':
+          $ref: '#/components/responses/UnifiedCollectionNotFound'
         '415':
           $ref: '#/components/responses/UnifiedUnsupportedMediaType'
         '422':
@@ -2429,6 +2437,8 @@ paths:
           $ref: '#/components/responses/UnifiedBadRequest'
         '401':
           $ref: '#/components/responses/UnifiedMissingIdentity'
+        '404':
+          $ref: '#/components/responses/UnifiedCollectionNotFound'
         '415':
           $ref: '#/components/responses/UnifiedUnsupportedMediaType'
         '422':
@@ -2483,6 +2493,8 @@ paths:
           $ref: '#/components/responses/UnifiedBadRequest'
         '401':
           $ref: '#/components/responses/UnifiedMissingIdentity'
+        '404':
+          $ref: '#/components/responses/UnifiedCollectionNotFound'
         '415':
           $ref: '#/components/responses/UnifiedUnsupportedMediaType'
         '422':
@@ -2537,6 +2549,8 @@ paths:
           $ref: '#/components/responses/UnifiedBadRequest'
         '401':
           $ref: '#/components/responses/UnifiedMissingIdentity'
+        '404':
+          $ref: '#/components/responses/UnifiedCollectionNotFound'
         '415':
           $ref: '#/components/responses/UnifiedUnsupportedMediaType'
         '422':
@@ -2705,6 +2719,8 @@ paths:
           $ref: '#/components/responses/UnifiedBadRequest'
         '401':
           $ref: '#/components/responses/UnifiedMissingIdentity'
+        '404':
+          $ref: '#/components/responses/UnifiedCollectionNotFound'
         '415':
           $ref: '#/components/responses/UnifiedUnsupportedMediaType'
         '422':
@@ -5193,14 +5209,8 @@ components:
           - 'null'
           format: int64
           description: |-
-            Total number of records, or `null` when the server does not know.
-
-            `null` is a real answer here, not a gap. The counter is maintained by
-            `MetadataStore::update_stats`, which the record write path does not call,
-            so a collection that has never had stats written carries none. Reporting
-            `0` in that case is a *confident wrong answer* — indistinguishable from a
-            genuinely empty collection, and it cost one downstream project a false
-            durability bug report before the cause was found (#1527).
+            Last recorded collection count, or `null` when unknown.
+            This value can lag writes and deletes.
           minimum: 0
         storage_size_bytes:
           type: integer
@@ -5265,6 +5275,19 @@ components:
             Stable string matching the proto `EmbeddingPrecision::as_str_name()`
             (e.g. "EMBEDDING_PRECISION_FP16"). `None` when the collection didn't
             set a non-default (Unspecified/Fp32) precision.
+        pax_vector_quant:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Resolved PAX vector base quantization strategy for this collection
+            (TD-RESTQUANT-1): `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
+
+            Resolved via the same precedence as SST PAX flushes
+            (`resolve_pax_vector_quant`: kill-switch / `pax_vector_format:off` >
+            per-collection `pax_vector_quant` > `PROXIMADB_PAX_VECTOR_QUANT` >
+            default `"rabitq"`). Optional in the schema for wire compatibility with
+            older servers; always populated by this server.
         storage_class:
           type: string
           description: |-
@@ -5359,8 +5382,15 @@ components:
           - integer
           - 'null'
           format: int64
-          description: Record count (if include_stats is true)
+          description: Last recorded count when include_stats is true and a count is available.
           minimum: 0
+        pax_vector_quant:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+            `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
     CreateCollectionV2Request:
       type: object
       description: |-
@@ -5407,9 +5437,9 @@ components:
           description: |-
             Storage engine selection
 
-            Options: "auto", "sst", "helix", "swift", "nova", "raptor", "tst"
+            Options: "auto", "sst", "helix", "nova", "raptor", "tst"
             Default: "auto" (system selects optimal engine)
-            ("viper" is no longer accepted — deprecated by ADR-093)
+            ("viper" and "swift" are no longer accepted — removed by ADR-093 and ADR-096 §3)
             `storage_engine` is accepted as an alias.
         schema:
           oneOf:
@@ -5513,7 +5543,9 @@ components:
               Per-collection cold/warm search routing policy (ADR-028). When omitted,
               the system decides cost-derived (`mode = "auto"`). Owners with hard SLAs
               override here; query-time precedence is per-query `search_mode` > this
-              policy > cost-model auto-default.
+              policy > cost-model auto-default. Its `shortlist_multiplier` and `nprobe`
+              size the SST cascade's shortlist and coarse probe for this collection
+              (ADR-104 D4).
         description:
           type:
           - string
@@ -5564,6 +5596,25 @@ components:
             collection's grant charges ("pool_id" in [storage.reservation_pools]);
             omitted ⇒ the configured default pool. Unknown ids are refused at
             admission with the configured ids listed.
+        pax_vector_quant:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Per-collection PAX vector base quantization strategy (TD-RESTQUANT-1).
+
+            Controls the base vector column encoding written by SST PAX flushes and
+            compaction (distinct from `quantization`, which configures legacy ANN
+            index quantization levels).
+
+            Accepted values (case-insensitive):
+            - `"rabitq"` (default when omitted): RaBitQ 1-bit codes + tier-2 rerank
+            - `"sq8"`: 8-bit scalar quantization
+            - `"rawf32"` (aliases: `"raw_f32"`, `"raw"`, `"f32"`): exact raw f32
+            - `"auto"`: defer to the block writer's env-driven legacy selector
+
+            Unrecognized values (including empty or whitespace-only strings) are
+            rejected with 400.
       additionalProperties: false
     CreateCollectionV2Response:
       type: object
@@ -5598,6 +5649,13 @@ components:
           - string
           - 'null'
           description: Schema ID (if schema was defined)
+        pax_vector_quant:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Resolved PAX vector base quantization strategy (TD-RESTQUANT-1):
+            `"rabitq"` | `"sq8"` | `"rawf32"` | `"auto"`.
         created_at:
           type: string
           description: Creation timestamp
@@ -6075,7 +6133,8 @@ components:
           - 'null'
           description: |-
             Cold-start index warming: "auto" (default) | "eager" | "lazy" | "never".
-            Index/auto modes only — rejected when `mode = "exact"`.
+            Index/auto modes only — rejected when `mode = "exact"`. Reserved: it is
+            stored and returned, and no component reads it yet.
         byte_budget:
           type:
           - integer
@@ -6091,8 +6150,21 @@ components:
           - 'null'
           format: int32
           description: |-
-            nprobe override for index modes. 0/omitted ⇒ cost-derived. Rejected when
+            Coarse cells probed. 0/omitted ⇒ cost-derived. On the SST cascade this is
+            the number of coarse cells each segment's probe reads. Rejected when
             `mode = "exact"`.
+          minimum: 0
+        shortlist_multiplier:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            Shortlist multiplier for the SST cascade (ADR-104 D4): each segment keeps
+            `top_k × shortlist_multiplier` rows for the rerank, never fewer than
+            `top_k` and never more than the segment (or the filter's matching rows)
+            holds. 0/omitted ⇒ the legacy formula, `max(top_k × 100, 1% of the rows,
+            1000)`. Rejected when `mode = "exact"`.
           minimum: 0
       additionalProperties: false
     IndexSpecOutput:
@@ -7232,6 +7304,10 @@ components:
             "include_text": true
         }
         ```
+
+        A key this type does not declare is refused with 400. It used to be
+        ignored, so a client that sent `filter` in place of `filters` got
+        unfiltered rows and no error.
       required:
       - vector
       - top_k
@@ -7247,6 +7323,28 @@ components:
           type: integer
           description: Number of results to return
           minimum: 1
+        shortlist_multiplier:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            Shortlist multiplier for this query (ADR-104 D4): each segment keeps
+            `top_k × shortlist_multiplier` rows for the rerank. Omitted or 0 ⇒ the
+            collection's `index_policy.shortlist_multiplier`, and when that names none
+            the engine's formula. Never fewer than `top_k` rows and never more than a
+            segment (or the filter's matching rows) holds.
+          minimum: 0
+        nprobe:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            Coarse cells for this query's probe to read from each segment (ADR-104 D4).
+            Omitted or 0 ⇒ cost-derived. Naming a count selects the approximate cascade for
+            this query: it is the typed `SearchMode::Approximate { nprobe }`.
+          minimum: 0
         filters:
           type:
           - array
@@ -7280,6 +7378,7 @@ components:
             in the response (LLD §1 contract). Defaults to `false` so
             non-debug requests don't pay the JSON serialization cost of
             the ~30-field trace envelope.
+      additionalProperties: false
     TypedSearchResponse:
       type: object
       description: Search response with typed results
@@ -10442,6 +10541,15 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/UnifiedBareError'
+    UnifiedCollectionNotFound:
+      description: |-
+        The vector or document search in the query names a collection that does
+        not exist for this tenant. A plain SQL table that does not exist, and an
+        unknown prepared statement, are answered with 500.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
     UnifiedDeadlineExceeded:
       description: The unified query exceeded the execution deadline.
       content:

@@ -94,15 +94,17 @@ Emits nothing when the values are consistent.
 {{- fail (printf `proximadb.storage.durabilityMode is %q, which the server does not recognise: it must be "local_volume" or "object_store_serverless". The server ignores an unknown value and infers the mode.` $mode) -}}
 {{- end -}}
 {{- if and $store (not $mode) -}}
-{{- fail `proximadb.storage.objectStoreUrl is set but proximadb.storage.durabilityMode is not. Set it: "local_volume" for compute that can mount a volume (EC2, EKS, ECS on EC2; the vector WAL on the data volume), or "object_store_serverless" for compute that cannot (the vector WAL on the object store). Left empty, the server infers the mode from the storage scheme and only warns when the vector WAL has no volume.` -}}
+{{- fail `proximadb.storage.objectStoreUrl is set but proximadb.storage.durabilityMode is not. Set it: "local_volume" for compute that can mount a volume (EC2, EKS, ECS on EC2; the vector WAL on the data volume), or "object_store_serverless" for an object-store vector WAL (a data volume is still required). Left empty, the server infers the mode from the storage scheme and only warns when the vector WAL has no volume.` -}}
 {{- end -}}
 {{- if and $store (eq $mode "local_volume") (not .Values.persistence.enabled) -}}
 {{- fail `proximadb.storage.durabilityMode is "local_volume" with storage.objectStoreUrl set, but persistence.enabled is false: the vector WAL would be written to an emptyDir and lost when the pod is replaced. Set persistence.enabled=true. The other mode needs the data volume too: under "object_store_serverless" it holds the relational WAL.` -}}
 {{- end -}}
-{{- if and $store (eq $mode "local_volume") (or (empty .Values.proximadb.durableVolume.deploymentId) (empty .Values.proximadb.durableVolume.controlUrl)) -}}
-{{- fail `proximadb.storage.durabilityMode is "local_volume" with storage.objectStoreUrl set: set proximadb.durableVolume.deploymentId and proximadb.durableVolume.controlUrl (the writer-epoch authority, an object-store URL off the volume). The server refuses to start without them.` -}}
-{{- end -}}
 {{- if and $store (eq $mode "object_store_serverless") (not .Values.persistence.enabled) -}}
 {{- fail `proximadb.storage.durabilityMode is "object_store_serverless" with storage.objectStoreUrl set, but persistence.enabled is false. The mode puts the vector WAL on the object store. It does not move the relational WAL, which holds the acknowledged writes of SQL and document tables and is written under the data directory. With persistence disabled that is an emptyDir, and those writes are lost when the pod is replaced. Set persistence.enabled=true.` -}}
+{{- end -}}
+{{- $id := .Values.proximadb.durableVolume.deploymentId -}}
+{{- $control := .Values.proximadb.durableVolume.controlUrl -}}
+{{- if and $store (or (eq $id nil) (empty (trim (toString $id))) (eq $control nil) (empty (trim (toString $control)))) -}}
+{{- fail `Both object-store modes require proximadb.durableVolume.deploymentId and proximadb.durableVolume.controlUrl for the writer epoch. Use a stable deployment ID and a shared authority off the volume.` -}}
 {{- end -}}
 {{- end -}}

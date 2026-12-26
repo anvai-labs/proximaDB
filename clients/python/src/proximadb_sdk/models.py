@@ -98,14 +98,15 @@ class StorageEngine(str, Enum):
 
     Default: SST (row-based, write-optimized). VIPER was removed (ADR-093
     stage 3) — the value is retained for wire compatibility and the server
-    rejects it; SWIFT/RAPTOR are experimental (TD-SDKENG-1).
+    rejects it. SWIFT was removed too (#2764, ADR-096 §3), under the same
+    rule; RAPTOR is experimental (TD-SDKENG-1).
     """
 
     VIPER = "viper"  # REMOVED (ADR-093 S3) — wire-compat value; server rejects it
     SST = "sst"  # Row-based, write-optimized with three-stage filtering (DEFAULT)
     NOVA = "nova"  # Progressive columnar storage with multi-level quantization
     HELIX = "helix"  # Locality-optimized storage with Hilbert curve clustering
-    SWIFT = "swift"  # High-speed row-based with FastLanes encoding
+    SWIFT = "swift"  # REMOVED (#2764) — wire-compat value; server rejects it
     RAPTOR = "raptor"  # Adaptive row-group management with PxK optimization
     MMAP = "mmap"  # Memory-mapped storage
     HYBRID = "hybrid"  # Hybrid storage approach
@@ -244,7 +245,7 @@ class StorageEngineType(int, Enum):
     SST = 2  # Row-based, write-optimized with three-stage filtering
     NOVA = 3  # Progressive columnar storage with multi-level quantization
     HELIX = 4  # Locality-optimized storage with Hilbert curve clustering
-    SWIFT = 5  # High-speed row-based with FastLanes encoding
+    SWIFT = 5  # REMOVED (#2764) — wire-compat value only; server rejects it
     RAPTOR = 6  # Adaptive row-group management with PxK optimization
 
 

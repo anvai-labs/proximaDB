@@ -64,6 +64,7 @@
 //! - **Smart Defaults**: Automatic selection of optimal configurations
 
 use anyhow::{Context, Result};
+use proximadb_catalog::table_properties::{ADOPTED_TABLE_PROPERTY, is_adopted_table};
 
 /// Serializes collection-config read-modify-write (`update_collection`, the
 /// owner backfill) so a stamped owner can never be overwritten by a write that
@@ -1144,11 +1145,41 @@ impl CollectionService {
         Ok(collection)
     }
 
-    /// Internal (system) lookup by name or id, not scoped to any tenant: for
-    /// background flush, compaction, recovery and the owner backfill. Request
-    /// paths resolve through `collection_for_tenant`.
+    /// Whether `identifier` has the shape of a collection object id: the
+    /// decimal id (ADR-031) or a legacy UUID. Anything else is a name.
+    pub(crate) fn is_object_id(identifier: &str) -> bool {
+        identifier.parse::<u64>().is_ok() || uuid::Uuid::parse_str(identifier).is_ok()
+    }
+
+    /// Internal (system) lookup, narrow by construction (TD-COLLNAME-1 PR-2):
+    /// for background flush, compaction, recovery, the owner backfill and the
+    /// single-process embedded library. An id resolves to its collection whoever
+    /// owns it. A NAME resolves in the default tenant only, never system-wide:
+    /// internal work that carries a name runs where every collection is the
+    /// default tenant's, and on a multi-tenant server a named tenant's
+    /// collection is invisible here — "not found", fail closed — where a
+    /// system-wide scan picked the one holder and refused on two. Request paths
+    /// resolve through `collection_for_tenant` / `resolve(Tenant(..))`.
     pub async fn collection_internal(&self, identifier: &str) -> Result<Option<Collection>> {
-        self.collection(identifier).await
+        if Self::is_object_id(identifier)
+            && let Some(collection) = self.resolve_by_id(identifier).await?
+        {
+            return Ok(Some(collection));
+        }
+        self.resolve(
+            proximadb_tenant::CollectionScope::Tenant(proximadb_tenant::DEFAULT_TENANT),
+            identifier,
+        )
+        .await
+    }
+
+    /// Resolve a collection by its object id alone: whoever owns it, and never
+    /// a collection that merely carries the id as its name.
+    pub async fn resolve_by_id(&self, id: &str) -> Result<Option<Collection>> {
+        let Some(catalog_manager) = &self.catalog_manager else {
+            return Ok(None);
+        };
+        read_collection_asset_by_id(catalog_manager, id).await
     }
 
     /// List all collections, filtered to the given tenant context if multi-tenant mode is active.
@@ -2159,8 +2190,7 @@ impl CollectionService {
                 if let Some(cache) = &self.syscat_cache
                     && self.tenant_manager.is_none()
                     && !self.tenant_mode.is_multi_tenant()
-                    && identifier.parse::<u64>().is_err()
-                    && uuid::Uuid::parse_str(identifier).is_err()
+                    && !Self::is_object_id(identifier)
                 {
                     return cache
                         .resolve(Self::DEFAULT_VERSION_TENANT, identifier)
@@ -2219,15 +2249,23 @@ impl CollectionService {
     }
 
     /// Convert Collection to core Collection - direct proto to core mapping
-    /// Get IndexConfig for a collection by name or UUID with caching
+    /// Get IndexConfig for a collection by name or UUID with caching.
+    ///
+    /// TD-COLLNAME-1 PR-2: resolved through the internal lookup (an id is
+    /// whoever's; a name is the default tenant's) and cached by the
+    /// collection's id only. The cache used to be keyed by the raw identifier,
+    /// so one tenant's name and another tenant's same-named collection shared
+    /// an entry.
     pub async fn native_index_config(
         &self,
         identifier: &str,
     ) -> Result<Option<crate::index::config::RuntimeIndexConfig>> {
         debug!("🔍 Getting IndexConfig for collection: {}", identifier);
 
-        // Check cache first
-        if let Some(cached_config) = self.index_config_cache.get(identifier) {
+        // Check cache first (an id is its own cache key; a name is not).
+        if Self::is_object_id(identifier)
+            && let Some(cached_config) = self.index_config_cache.get(identifier)
+        {
             debug!(
                 "📋 Retrieved IndexConfig from cache for collection: {}",
                 identifier
@@ -2235,14 +2273,12 @@ impl CollectionService {
             return Ok(Some(cached_config.value().clone()));
         }
 
-        if let Some(proto_collection) = self.get_native_proto(identifier).await? {
+        if let Some(proto_collection) = self.collection_internal(identifier).await? {
             let index_config = self.parse_index_config_from_proto(&proto_collection)?;
 
-            // Cache the result
+            // Cache the result under the collection's id
             self.index_config_cache
-                .insert(identifier.to_string(), index_config.clone());
-            self.index_config_cache
-                .insert(proto_collection.id.clone(), index_config.clone()); // Cache by UUID too
+                .insert(proto_collection.id.clone(), index_config.clone());
 
             debug!("📋 Cached IndexConfig for collection: {}", identifier);
             Ok(Some(index_config))
@@ -3758,9 +3794,9 @@ impl CollectionService {
             match self.filesystem_factory.get_filesystem(base_location) {
                 Ok(filesystem) => {
                     // Every root is attempted (a failure on one never skips
-                    // the others), and only roots proven gone — deleted, or
-                    // absent — have their warm-tier entries purged. A root
-                    // whose existence check fails is left for a retry.
+                    // the others). The local cache entries of every root go,
+                    // also when the remote delete failed: the collection is
+                    // out of the catalog, so nothing reads them again.
                     let mut gone: Vec<&String> = Vec::new();
                     let mut failures: Vec<String> = Vec::new();
                     for collection_dir in &roots {
@@ -3791,7 +3827,7 @@ impl CollectionService {
                             ),
                         }
                     }
-                    for collection_dir in &gone {
+                    for collection_dir in &roots {
                         let purged = crate::storage::engines::sst::core::purge_warm_tier_prefix(
                             collection_dir,
                         )
@@ -3972,17 +4008,7 @@ impl CollectionService {
             // A pgwire table owns its relational schema. Once adopted it also
             // carries collection provenance, so asset.kind alone cannot tell
             // us it is safe to rebuild from the narrower collection config.
-            // Legacy adopted rows predate the marker and still have distinct
-            // table and backing collection ids and no reserved oid column.
-            const ADOPTED: &str = "collection.adopted_table";
-            let adopted = existing.properties.contains_key("collection.id")
-                && (existing.properties.contains_key(ADOPTED)
-                    || (existing.object_id.is_some()
-                        && existing.object_id != collection.id.parse().ok()
-                        && !existing
-                            .columns
-                            .iter()
-                            .any(|col| col.id == 0 && col.name == "oid")));
+            let adopted = is_adopted_table(&existing);
             // A metadata-only update must not regenerate layouts or erase
             // projections (including the discovery snapshot), primary-pod
             // placement, and other metadata owned by the catalog.
@@ -4002,7 +4028,14 @@ impl CollectionService {
             if adopted || metadata_only {
                 existing.properties.extend(schema.properties);
                 if adopted {
-                    existing.properties.insert(ADOPTED.into(), "true".into());
+                    existing
+                        .properties
+                        .insert(ADOPTED_TABLE_PROPERTY.into(), "true".into());
+                } else {
+                    // An entry written before collections were marked as
+                    // vector data (TD-SQLCOLL-1).
+                    existing.workload_profile = schema.workload_profile;
+                    existing.storage_specialization = schema.storage_specialization;
                 }
                 existing.updated_at_ms = collection.updated_at;
                 return Self::replace_collection_schema(
@@ -4049,12 +4082,10 @@ impl CollectionService {
                     .insert("vector.dimension".to_string(), config.dimension.to_string());
                 // TD-COLLTIME-1: proto is milliseconds now — no µs→ms adapter.
                 existing.updated_at_ms = collection.updated_at;
-                if existing.storage_layouts.is_empty() {
-                    existing.storage_layouts = schema.storage_layouts.clone();
-                }
-                if existing.location.is_none() {
-                    existing.location = schema.location.clone();
-                }
+                crate::storage::metadata::collection_mapping::install_backing_storage(
+                    &mut existing,
+                    &schema,
+                )?;
 
                 // TD-METERDIR-1 step 14: carry the creating tenant onto the row
                 // being adopted. Only a row that records no owner is stamped; a
@@ -4092,7 +4123,9 @@ impl CollectionService {
                     }
                 }
 
-                existing.properties.insert(ADOPTED.into(), "true".into());
+                existing
+                    .properties
+                    .insert(ADOPTED_TABLE_PROPERTY.into(), "true".into());
                 // TD-GRPCCREATE-1 validates first; TD-CATREPLACE-1 replaces in
                 // place — no drop window in which the collection has no table.
                 return Self::replace_collection_schema(
@@ -4293,6 +4326,22 @@ pub(in crate::services) async fn read_collection_asset(
         );
     }
     Ok(Some(first))
+}
+
+/// Id-only system read of one collection asset (TD-COLLNAME-1 PR-2): the
+/// collection whose object id is exactly `id`, whoever owns it. Nothing is
+/// matched by name, so the internal lookup (`collection_internal`) can never
+/// pick a tenant's collection by a name it holds.
+pub(in crate::services) async fn read_collection_asset_by_id(
+    catalog_manager: &CatalogManager,
+    id: &str,
+) -> Result<Option<Collection>> {
+    Ok(
+        read_collections_from_catalog(catalog_manager, CollectionScan::Resolution)
+            .await?
+            .into_iter()
+            .find(|collection| collection.id == id),
+    )
 }
 
 /// Tenant-scope read of one collection asset (TD-COLLNAME-1): a name is read
@@ -5074,7 +5123,7 @@ mod tests {
             "precondition: the DDL row records no owner"
         );
 
-        <CollectionService as proximadb_runtime::CollectionPort>::create_collection(
+        let created = <CollectionService as proximadb_runtime::CollectionPort>::create_collection(
             &service,
             collection_config("adopt_me"),
             Some("acme"),
@@ -5082,6 +5131,32 @@ mod tests {
         .await?;
 
         let adopted = catalog.get_table(&identifier).await?;
+        let assigned = created
+            .storage_assignment
+            .as_ref()
+            .expect("minted assignment");
+        assert!(assigned.typed_collection_id.is_some());
+        let reread = crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
+            &identifier,
+            &adopted,
+        )?
+        .expect("persisted collection");
+        let stored = reread
+            .storage_assignment
+            .as_ref()
+            .expect("persisted assignment");
+        assert_eq!(stored.typed_account_id, assigned.typed_account_id);
+        assert_eq!(stored.typed_namespace_id, assigned.typed_namespace_id);
+        assert_eq!(stored.typed_collection_id, assigned.typed_collection_id);
+        assert_eq!(stored.base_location, assigned.base_location);
+        assert_eq!(stored.engine, assigned.engine);
+        assert_eq!(adopted.location, ddl_row.location);
+        assert_eq!(adopted.object_id, ddl_row.object_id);
+        assert_eq!(reread.id, created.id);
+        let primary = &adopted.storage_layouts[0];
+        assert_eq!(primary.layout_kind, ddl_row.storage_layouts[0].layout_kind);
+        assert_eq!(primary.authority, ddl_row.storage_layouts[0].authority);
+        assert_eq!(primary.properties.get("collection_id"), Some(&created.id));
         assert_eq!(
             adopted.properties.get("owner").map(String::as_str),
             Some("acme"),
@@ -6397,6 +6472,47 @@ mod tests {
         Ok(())
     }
 
+    /// An entry written before collections were marked as vector data
+    /// (TD-SQLCOLL-1) is marked by the collection's next update.
+    #[tokio::test]
+    async fn an_update_marks_an_older_entry_as_vector_data() -> Result<()> {
+        use proximadb_catalog::{
+            CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile,
+        };
+
+        let (svc, mgr, _temp_dir) = service_in_tempdir().await?;
+        let config = collection_config("older_entry");
+        assert!(svc.create_collection(&config).await?.success);
+        let collection = svc.collection("older_entry").await?.expect("collection");
+        let id = CollectionService::collection_asset_identifier(&collection)?;
+        let catalog = mgr.default_catalog().await?;
+        let marks =
+            |schema: &CatalogTableSchema| (schema.workload_profile, schema.storage_specialization);
+        let vector = (
+            CatalogWorkloadProfile::Vector,
+            CatalogStorageSpecialization::VectorAnn,
+        );
+        assert_eq!(marks(&catalog.get_table(&id).await?), vector, "created");
+
+        let mut older = catalog.get_table(&id).await?;
+        older.workload_profile = CatalogWorkloadProfile::default();
+        older.storage_specialization = CatalogStorageSpecialization::default();
+        CollectionService::replace_collection_schema(catalog.as_ref(), &id, &id, older).await?;
+        assert_ne!(marks(&catalog.get_table(&id).await?), vector, "older");
+
+        let update = CollectionConfig {
+            description: Some("tweaked".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            svc.update_collection("older_entry", Some(update))
+                .await?
+                .success
+        );
+        assert_eq!(marks(&catalog.get_table(&id).await?), vector, "updated");
+        Ok(())
+    }
+
     /// TD-CATREPLACE-1: a schema update (the record-schema switch
     /// `apply_schema_update` always sets) carries the authoritative FULL
     /// filterable list — an empty list REMOVES the columns. Before, an empty
@@ -7092,11 +7208,14 @@ mod tests {
                     .is_none(),
                 "no tenant is denied"
             );
-            assert!(
-                CollectionPort::get_collection_internal(&service, reference)
-                    .await?
-                    .is_some(),
-                "internal lookup"
+            // TD-COLLNAME-1 PR-2: an internal lookup resolves an id whoever
+            // owns it, but a NAME only in the default tenant — a named
+            // tenant's collection is invisible to a tenantless name lookup.
+            let internal = CollectionPort::get_collection_internal(&service, reference).await?;
+            assert_eq!(
+                internal.is_some(),
+                reference == created.id.as_str(),
+                "internal lookup of {reference}: ids resolve, a tenant's name does not"
             );
             assert!(
                 CollectionPort::get_collection(&service, reference, Some(""))
@@ -7457,6 +7576,161 @@ mod tests {
             assert!(deleted.success, "acme deletes by id: {deleted:?}");
         }
 
+        Ok(())
+    }
+
+    /// TD-COLLNAME-1 PR-2: the internal lookup never resolves a name
+    /// system-wide. Two named tenants and the default tenant each hold `x`: the
+    /// internal lookup answers the default tenant's `x` (the system-wide scan
+    /// refused on two holders). A name only a named tenant holds (`y`) is not
+    /// found by the internal lookup — the system-wide scan picked acme's — while
+    /// an id resolves whoever owns it. `resolve(System, ..)` itself keeps
+    /// decision 3: one holder resolves, two are an error.
+    #[tokio::test]
+    async fn an_internal_name_lookup_resolves_in_the_default_tenant_only() -> Result<()> {
+        use proximadb_runtime::CollectionPort;
+        use proximadb_tenant::CollectionScope::{System, Tenant};
+
+        use crate::services::collection::same_name_fixture_tests as same_name_fixture;
+        async fn internal(
+            service: &CollectionService,
+            identifier: &str,
+        ) -> Result<Option<Collection>> {
+            CollectionPort::get_collection_internal(service, identifier)
+                .await
+                .with_context(|| format!("internal lookup of {identifier}"))
+        }
+        let shape = |_: &str| CollectionConfig {
+            dimension: 8,
+            primary_index: Some("default".to_string()),
+            auto_index_selection: Some(false),
+            ..Default::default()
+        };
+
+        let fixture = same_name_fixture::held_by_three_tenants("x", shape).await?;
+        let service = &fixture.service;
+        // A name only acme holds.
+        let acme_y = same_name_fixture::create_named(service, "y", "acme", shape)
+            .await?
+            .id;
+        let id = |tenant: &str| fixture.id(tenant);
+        assert_ne!(id("default"), id("acme"));
+
+        // A name several tenants hold: the default tenant's, never a pick
+        // among the holders and never the system-wide ambiguity error.
+        assert_eq!(
+            internal(service, "x").await?.context("x")?.id,
+            id("default")
+        );
+        // The same through the service method the port delegates to.
+        assert_eq!(
+            service.collection_internal("x").await?.context("x")?.id,
+            id("default")
+        );
+        // A name only a named tenant holds: not found (the scan picked acme's).
+        assert!(
+            internal(service, "y").await?.is_none(),
+            "y is acme's alone; an internal lookup must not pick it"
+        );
+        // Its id resolves whoever owns it.
+        assert_eq!(
+            internal(service, &acme_y)
+                .await?
+                .context("acme's y by id")?
+                .id,
+            acme_y
+        );
+        assert_eq!(
+            service
+                .resolve_by_id(&id("globex"))
+                .await?
+                .context("globex's x by id")?
+                .id,
+            id("globex")
+        );
+        // A name nobody holds: not found.
+        assert!(internal(service, "zz").await?.is_none());
+        // The tenant-scoped lookups are unchanged.
+        assert_eq!(
+            service
+                .resolve(Tenant("acme"), "x")
+                .await?
+                .context("acme's x")?
+                .id,
+            id("acme")
+        );
+        // Decision 3 holds for the system scope: one holder resolves, two error.
+        assert_eq!(service.resolve(System, "y").await?.context("y")?.id, acme_y);
+        let ambiguous = service
+            .resolve(System, "x")
+            .await
+            .expect_err("a system name lookup with two holders is an error");
+        assert!(
+            ambiguous.to_string().contains("held by 3 tenants"),
+            "{ambiguous}"
+        );
+
+        Ok(())
+    }
+
+    /// TD-COLLNAME-1 PR-2: the index-config cache is keyed by the collection's
+    /// id, never by the identifier a caller addressed it with. Three tenants
+    /// hold `x` with different primary indexes: each id reads its own
+    /// collection's config (twice, so the second read is the cached one), a
+    /// name reads the default tenant's `x`, and no lookup is refused as an
+    /// ambiguous name or served another tenant's config.
+    #[tokio::test]
+    async fn the_index_config_cache_is_keyed_by_the_collection_id() -> Result<()> {
+        use crate::services::collection::same_name_fixture_tests as same_name_fixture;
+        // Each tenant's x has its own primary index.
+        let fixture =
+            same_name_fixture::held_by_three_tenants("x", |tenant: &str| CollectionConfig {
+                dimension: 8,
+                primary_index: Some(
+                    match tenant {
+                        "acme" => "hnsw",
+                        "globex" => "ivf",
+                        _ => "flat",
+                    }
+                    .to_string(),
+                ),
+                auto_index_selection: Some(false),
+                ..Default::default()
+            })
+            .await?;
+        let service = &fixture.service;
+        let ids = |tenant: &str| fixture.id(tenant);
+
+        for pass in 0..2 {
+            for (tenant, hnsw, ivf) in [("acme", true, false), ("globex", false, true)] {
+                let config = service
+                    .native_index_config(&ids(tenant))
+                    .await
+                    .with_context(|| format!("pass {pass}: {tenant}'s x by id"))?
+                    .with_context(|| format!("pass {pass}: {tenant}'s x by id"))?;
+                assert_eq!(config.hnsw_config.is_some(), hnsw, "pass {pass}: {tenant}");
+                assert_eq!(config.ivf_config.is_some(), ivf, "pass {pass}: {tenant}");
+            }
+            // A name is the default tenant's x: neither hnsw nor ivf.
+            let config = service
+                .native_index_config("x")
+                .await
+                .context("pass: default's x by name")?
+                .context("pass: default's x by name")?;
+            assert!(
+                config.hnsw_config.is_none() && config.ivf_config.is_none(),
+                "pass {pass}: the default tenant's x"
+            );
+        }
+        // The cache holds one entry per collection id and none for the name.
+        let cached: Vec<String> = service
+            .index_config_cache
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        assert_eq!(cached.len(), 3, "one entry per collection id: {cached:?}");
+        assert!(!cached.iter().any(|key| key == "x"), "{cached:?}");
+        assert!(service.native_index_config("zz").await?.is_none());
         Ok(())
     }
 
@@ -9579,6 +9853,8 @@ impl proximadb_runtime::CollectionPort for CollectionService {
         CollectionService::resolve_collection_id(self, identifier).await
     }
 
+    /// TD-COLLNAME-1 PR-2: an id resolves whoever owns it; a name resolves in
+    /// the default tenant only (see [`Self::collection_internal`]).
     async fn get_collection_internal(
         &self,
         identifier: &str,

@@ -36,10 +36,11 @@
 //! turns the first and the last of those into one boot warning; it never
 //! lifts the every-root-on-the-volume refusal. A declared
 //! `object_store_serverless` with an explicit local WAL root, on a deployment
-//! with object-store data, is a conflict and is refused. A declared `object_store_serverless` on a deployment with
-//! object-store data boots with one warning: the mode moves the vector WAL to
-//! the object store and leaves the relational WAL under `data_dir`, on local
-//! storage. An INFERRED `local_volume` is never refused by this preflight:
+//! with object-store data, is a conflict and is refused. Declared serverless
+//! mode with object-store data requires the local relational WAL and its
+//! directory to be on the configured volume's filesystem. The mount-check
+//! override permits an unverified mount, with a warning. It cannot lift a
+//! placement refusal. An INFERRED `local_volume` is never refused by this preflight:
 //! with no volume, or one not on a filesystem of its own, it boots with one
 //! warning; with a volume that passes it boots with none; and a WAL root off
 //! the volume is left to the every-root check, which refuses it (ADR-098 D3:
@@ -294,6 +295,7 @@ fn examine_deployment(
         }
         None => None,
     };
+    let relational_wal = relational_wal_path(config);
     let volume = ready.as_ref().map(|ready| {
         let filesystem = on_own_filesystem(&ready.root, |path| probe.device_of(path));
         VolumeFacts {
@@ -301,6 +303,14 @@ fn examine_deployment(
             on_own_filesystem: filesystem.as_ref().ok().copied(),
             probe_error: filesystem.as_ref().err().map(|err| format!("{err}")),
             holds_wal_root: holds_wal_root(&placement, &ready.root),
+            holds_relational_wal: if placement.declared
+                && placement.mode == DurabilityMode::ObjectStoreServerless
+                && object_store_data
+            {
+                holds_relational_wal(&relational_wal, &ready.root, |path| probe.device_of(path))
+            } else {
+                None
+            },
         }
     });
     Ok((
@@ -309,7 +319,7 @@ fn examine_deployment(
             object_store_data,
             override_set,
             volume,
-            relational_wal: relational_wal_path(config),
+            relational_wal,
         },
         ready,
     ))
@@ -333,6 +343,44 @@ fn relational_wal_path(config: &Config) -> PathBuf {
 fn holds_wal_root(placement: &WalPlacement, volume_root: &Path) -> Option<bool> {
     let wal_root = durable_locations::local_path(placement.effective_root.as_deref()?)?;
     Some(resolve(&wal_root).ok()?.starts_with(volume_root))
+}
+
+/// The active WAL and its directory (which holds sealed segments and the
+/// retention floor) must both be under the volume and on its filesystem.
+/// Check the nearest existing ancestor for paths the appender will create.
+fn holds_relational_wal(
+    wal: &Path,
+    volume_root: &Path,
+    device_of: impl Fn(&Path) -> io::Result<u64>,
+) -> Option<bool> {
+    let Some(parent) = wal.parent() else {
+        return Some(false);
+    };
+    let mut ancestors = Vec::with_capacity(2);
+    for path in [wal, parent] {
+        // Find symlinks even when their target is missing. In that case
+        // canonicalization fails and the placement cannot be established.
+        match resolve_path(path, |path| match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }) {
+            Ok((resolved, Some(ancestor))) if resolved.starts_with(volume_root) => {
+                ancestors.push(ancestor);
+            }
+            _ => return Some(false),
+        }
+    }
+    let root_device = device_of(volume_root).ok()?;
+    let mut verified = Some(true);
+    for ancestor in ancestors {
+        match device_of(&ancestor) {
+            Ok(device) if device != root_device => return Some(false),
+            Ok(_) => {}
+            Err(_) => verified = None,
+        }
+    }
+    verified
 }
 
 /// `PROXIMADB_WAL_MOUNT_CHECK_DISABLE` (registry rule 3): `1`, `true`, `on`
@@ -385,6 +433,9 @@ pub(crate) struct VolumeFacts {
     /// The WAL root resolves under `root`. `None` when there is no local WAL
     /// root to place.
     pub(crate) holds_wal_root: Option<bool>,
+    /// The relational WAL and its directory resolve onto the configured
+    /// volume. `None` when mount identity is unknown or the check does not apply.
+    pub(crate) holds_relational_wal: Option<bool>,
 }
 
 /// The WAL-mode preflight's decision for one boot (TD-METERDIR-1 step 13).
@@ -392,11 +443,8 @@ pub(crate) struct VolumeFacts {
 pub(crate) enum WalBootVerdict {
     /// Nothing to report.
     Clear,
-    /// Boot, and say this once: the operator override; a configuration whose
-    /// `local_volume` mode was only inferred; or a declared
-    /// `object_store_serverless` mode, whose relational WAL stays under
-    /// `data_dir`. Printed on every such boot: the server cannot see whether
-    /// that directory is on durable storage.
+    /// Boot with one warning after an explicit override or a failed check for
+    /// an inferred local-volume configuration.
     Warn(String),
     /// Refuse to start.
     Refuse(String),
@@ -405,24 +453,25 @@ pub(crate) enum WalBootVerdict {
 /// How to satisfy a declared `local_volume` mode: the migration every
 /// refusal and warning under the guard points at. `config/cloud-object-store-volume.toml`
 /// is this layout, written out.
-const VOLUME_FIX: &str = "for a launch type that can mount a volume, configure one — \
+const VOLUME_FIX: &str = "with durability_mode = \"local_volume\", configure a durable volume — \
      [oltp.durable_volume] root (PROXIMADB_OLTP_DURABLE_VOLUME) at the mount point itself with \
      data_dir beneath it, plus deployment_id and control_url, as \
-     config/cloud-object-store-volume.toml does — and keep the WAL root beneath that root; for \
-     a launch type that cannot mount one, declare durability_mode = \"object_store_serverless\"";
+     config/cloud-object-store-volume.toml does — and keep the WAL root beneath that root. \
+     Volume-free SQL and document writes with object_store_serverless require the shared \
+     object-store WAL (TD-RELWAL-1)";
 
 /// Decide one boot from the facts. Pure.
 ///
 /// 1. A declared `object_store_serverless` with an explicit local WAL root, on
 ///    a deployment with object-store data, contradicts itself: refused, and
 ///    the override does not apply.
-/// 2. A declared `object_store_serverless` with object-store data and no such
-///    root boots with one warning. The mode puts the vector WAL on the object
-///    store. The relational WAL stays under `data_dir`, on local storage, and
-///    the server cannot see whether that storage is durable.
-/// 3. The volume guard applies only to a DECLARED `local_volume` mode with
-///    object-store data. All-local storage is never refused or warned: there
-///    the WAL and the data share one disk.
+/// 2. A declared object-store serverless profile also requires a mounted
+///    volume for the local relational WAL until shared object WAL lands.
+///    The override permits a missing or unverified mount. A known placement
+///    outside the configured volume or unresolved containment refuses boot.
+/// 3. The local-volume mode also checks the configured mount when the
+///    deployment uses object-store data. All-local deployments share a disk
+///    for data and WAL and take the all-local path.
 /// 4. Under the guard: no volume configured, or a volume not on a filesystem
 ///    of its own (or one the probe could not examine) — refused unless the
 ///    override is set, then one warning. A WAL root outside the configured
@@ -462,14 +511,33 @@ pub(crate) fn decide_wal_boot(facts: &WalBootFacts) -> WalBootVerdict {
         && placement.mode == DurabilityMode::ObjectStoreServerless
         && facts.object_store_data
     {
-        return WalBootVerdict::Warn(format!(
-            "durability_mode is declared object_store_serverless, which puts the vector WAL on the \
-             object store. The relational WAL is not on it: it is written to {} under data_dir, on \
-             local storage. Acknowledged writes to SQL and document tables are lost when the \
-             compute is replaced unless data_dir is on durable storage. The Helm chart refuses \
-             this mode without a persistent volume for that reason",
-            facts.relational_wal.display()
-        ));
+        let wal = facts.relational_wal.display();
+        if let Some(volume) = &facts.volume {
+            if volume.holds_relational_wal == Some(false) {
+                return WalBootVerdict::Refuse(format!(
+                    "refusing to start: the relational WAL {wal} is outside the configured \
+                     durable volume {} or its placement cannot be resolved; configure data_dir \
+                     on that volume's filesystem",
+                    volume.root.display()
+                ));
+            }
+            if volume.holds_relational_wal == Some(true) && volume.on_own_filesystem == Some(true) {
+                return WalBootVerdict::Clear;
+            }
+        }
+        let finding = format!(
+            "declared object_store_serverless with object-store data and no verified \
+             durable volume for the relational WAL at {wal}. Acknowledged writes to SQL \
+             and document tables require that WAL after compute replacement. Configure \
+             [oltp.durable_volume] at a dedicated mount and set data_dir beneath it"
+        );
+        return if facts.override_set {
+            WalBootVerdict::Warn(format!(
+                "PROXIMADB_WAL_MOUNT_CHECK_DISABLE is set: booting with {finding}"
+            ))
+        } else {
+            WalBootVerdict::Refuse(format!("refusing to start: {finding}"))
+        };
     }
 
     if !facts.object_store_data || placement.mode != DurabilityMode::LocalVolume {
@@ -582,24 +650,32 @@ fn existing_root(root: &str) -> anyhow::Result<PathBuf> {
 /// Shared with the cold-backup unleased-state check (review round 2, MED-3:
 /// the SPINE-5 symlink class applies to every recorded durable location).
 pub(crate) fn resolve(path: &Path) -> anyhow::Result<PathBuf> {
+    resolve_path(path, |path| Ok(path.exists())).map(|(resolved, _)| resolved)
+}
+
+fn resolve_path(
+    path: &Path,
+    exists: impl Fn(&Path) -> io::Result<bool>,
+) -> anyhow::Result<(PathBuf, Option<PathBuf>)> {
     let absolute =
         std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))?;
     let mut existing = absolute.as_path();
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     loop {
-        if existing.exists() {
-            let mut resolved = existing.canonicalize()?;
+        if exists(existing)? {
+            let ancestor = existing.canonicalize()?;
+            let mut resolved = ancestor.clone();
             for part in rest.iter().rev() {
                 resolved.push(part);
             }
-            return Ok(resolved);
+            return Ok((resolved, Some(ancestor)));
         }
         match (existing.parent(), existing.file_name()) {
             (Some(parent), Some(name)) => {
                 rest.push(name.to_os_string());
                 existing = parent;
             }
-            _ => return Ok(absolute),
+            _ => return Ok((absolute, None)),
         }
     }
 }
@@ -1065,6 +1141,33 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn relational_wal_requires_its_file_and_directory_on_the_volume() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let volume = temp.path().canonicalize()?;
+        let parent = volume.join("pgwire");
+        let wal = parent.join("canonical-records.wal");
+
+        // A fresh volume has neither the WAL nor its directory.
+        assert_eq!(holds_relational_wal(&wal, &volume, |_| Ok(1)), Some(true));
+        std::fs::create_dir(&parent)?;
+        std::fs::File::create(&wal)?;
+        // A different mount can cover the directory or the active file alone.
+        for other_mount in [&parent, &wal] {
+            assert_eq!(
+                holds_relational_wal(&wal, &volume, |path| {
+                    Ok(if path == other_mount { 2 } else { 1 })
+                }),
+                Some(false)
+            );
+        }
+        assert_eq!(
+            holds_relational_wal(&wal, &volume, |_| Err(io::ErrorKind::Unsupported.into())),
+            None
+        );
+        Ok(())
+    }
+
     // ---- TD-METERDIR-1 step 13: the WAL-mode preflight ----------------------
     //
     // `decide_wal_boot` is pure, so every case in the step's criterion is a
@@ -1096,6 +1199,7 @@ mod tests {
             on_own_filesystem,
             probe_error: None,
             holds_wal_root,
+            holds_relational_wal: None,
         }
     }
 
@@ -1422,30 +1526,61 @@ mod tests {
             )),
             WalBootVerdict::Clear
         );
-        // A declared serverless mode on a deployment with object-store data
-        // is no conflict without a local root, but it is not silent: the
-        // relational WAL stays under data_dir.
+        // The vector WAL can use an object store while relational writes
+        // still need a verified local mount. An explicit override warns.
         for explicit_root in [None, Some("s3://bucket/wal")] {
-            let warned = warning(&facts(
-                placement(
-                    DurabilityMode::ObjectStoreServerless,
-                    true,
-                    explicit_root,
-                    explicit_root,
-                ),
+            let serverless = placement(
+                DurabilityMode::ObjectStoreServerless,
                 true,
-                None,
-                false,
-            ));
+                explicit_root,
+                explicit_root,
+            );
+            let refused = refusal(&facts(serverless.clone(), true, None, false));
             for expected in [
                 "declared object_store_serverless",
                 "relational WAL",
                 "/srv/data/pgwire/canonical-records.wal",
                 "SQL and document tables",
             ] {
+                assert!(refused.contains(expected), "{expected:?}: {refused}");
+            }
+            let warned = warning(&facts(serverless.clone(), true, None, true));
+            assert!(warned.contains("PROXIMADB_WAL_MOUNT_CHECK_DISABLE"));
+
+            let mounted = VolumeFacts {
+                holds_relational_wal: Some(true),
+                ..volume_facts(Path::new("/srv"), Some(true), None)
+            };
+            assert_eq!(
+                decide_wal_boot(&facts(
+                    serverless.clone(),
+                    true,
+                    Some(mounted.clone()),
+                    false
+                )),
+                WalBootVerdict::Clear
+            );
+            let unverified = VolumeFacts {
+                on_own_filesystem: None,
+                ..mounted.clone()
+            };
+            assert!(matches!(
+                decide_wal_boot(&facts(serverless.clone(), true, Some(unverified), false)),
+                WalBootVerdict::Refuse(_)
+            ));
+            let outside = VolumeFacts {
+                holds_relational_wal: Some(false),
+                ..mounted
+            };
+            for override_set in [false, true] {
                 assert!(
-                    warned.contains(expected),
-                    "{explicit_root:?}: {expected:?} missing from: {warned}"
+                    refusal(&facts(
+                        serverless.clone(),
+                        true,
+                        Some(outside.clone()),
+                        override_set
+                    ))
+                    .contains("outside the configured durable volume")
                 );
             }
         }
@@ -1813,6 +1948,82 @@ mod tests {
             message.contains("declare durability_mode = \"local_volume\""),
             "{message}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn serverless_boot_binds_the_mounted_relational_volume() -> anyhow::Result<()> {
+        struct Mounted<'a>(&'a Path);
+        impl BootProbe for Mounted<'_> {
+            fn env(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn device_of(&self, path: &Path) -> io::Result<u64> {
+                Ok(if path.starts_with(self.0) { 2 } else { 1 })
+            }
+        }
+        let layout = Unmounted::new()?;
+        let mut config = layout.config(Some(DurabilityMode::ObjectStoreServerless));
+        config.storage.wal_config.write_buffer_directory = "s3://bucket/wal".into();
+        let guard = acquire_with(&config, &Mounted(&layout.vol))
+            .await?
+            .expect("mounted");
+        assert_eq!(guard.epoch, 1);
+        assert!(layout.volume_id().is_file());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serverless_override_cannot_bypass_a_misplaced_wal() -> anyhow::Result<()> {
+        for link in ["pgwire", "pgwire/canonical-records.wal"] {
+            for dangling in [false, true] {
+                let layout = Unmounted::new()?;
+                let config = layout.config(Some(DurabilityMode::ObjectStoreServerless));
+                let path = config.server.data_dir.join(link);
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                let target = layout._dir.path().join("elsewhere");
+                if !dangling {
+                    if link == "pgwire" {
+                        std::fs::create_dir(&target)?;
+                    } else {
+                        std::fs::write(&target, b"")?;
+                    }
+                }
+                std::os::unix::fs::symlink(target, path)?;
+                let error = acquire_with(&config, &InjectedProbe::new(&override_env, false))
+                    .await
+                    .err()
+                    .expect("placement must be established");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("outside the configured durable volume"),
+                    "{error}"
+                );
+                assert!(!layout.vol.join(CONTROL_DIR).exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn serverless_boot_checks_the_relational_wal_before_acquiring_epoch() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("data");
+        let config = object_store_config(&data, Some(DurabilityMode::ObjectStoreServerless));
+        let probe = InjectedProbe::new(&|_| None, false);
+        let result = acquire_with(&config, &probe).await;
+        let error = result
+            .err()
+            .expect("unverified relational WAL must refuse startup");
+        assert!(
+            error
+                .to_string()
+                .contains("no verified durable volume for the relational WAL")
+        );
+        assert!(!data.exists());
         Ok(())
     }
 }

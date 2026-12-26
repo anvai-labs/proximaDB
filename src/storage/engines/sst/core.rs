@@ -92,15 +92,17 @@ pub async fn purge_warm_tier_prefix(path_prefix: &str) -> usize {
     // TD-DELVEC-1 C3: invalidate the OID resolver cache entries under this prefix
     // (collection-drop) — BEFORE the warm_caches guard (the resolver cache is
     // independent of the warm-tier pair). Mirrors C2's compaction-retire placement.
-    #[cfg(feature = "cold-deletion-vectors")]
     if let Some(cache) = get_global_oid_resolver_cache() {
         cache.invalidate_prefix(path_prefix);
     }
+    // Everything on local disk goes here, also when only one of the two DRAM
+    // caches below is armed.
+    let on_disk = super::segment_io::forget_directory(path_prefix);
     let Some((invariants, survivor)) = get_warm_tier_caches() else {
-        return 0;
+        return on_disk;
     };
     let invariant_entries = invariants.invalidate_prefix_all(path_prefix).await;
-    invariant_entries + survivor.purge_prefix(path_prefix).await
+    on_disk + invariant_entries + survivor.purge_prefix(path_prefix).await
 }
 
 /// TD-DELVEC-1 WI-3c / C2: process-global OID resolver cache (sibling to
@@ -108,14 +110,12 @@ pub async fn purge_warm_tier_prefix(path_prefix: &str) -> usize {
 /// path (`purge_retired_segment_cache_entries`) can invalidate entries for
 /// compacted-away segments via `get_global_oid_resolver_cache()`. `None` inner =
 /// cache disabled (`PROXIMADB_OID_RESOLVER_CACHE_MB == 0`).
-#[cfg(feature = "cold-deletion-vectors")]
 static GLOBAL_OID_RESOLVER_CACHE: std::sync::OnceLock<
     Option<Arc<crate::storage::engines::sst::oid_resolver_cache::OidResolverCache>>,
 > = std::sync::OnceLock::new();
 
 /// The process-global OID resolver cache, if an engine armed one (mb > 0).
 /// Borrowed (not cloned) — `invalidate` only needs `&self`.
-#[cfg(feature = "cold-deletion-vectors")]
 pub fn get_global_oid_resolver_cache()
 -> Option<&'static Arc<crate::storage::engines::sst::oid_resolver_cache::OidResolverCache>> {
     GLOBAL_OID_RESOLVER_CACHE.get().and_then(Option::as_ref)
@@ -365,10 +365,9 @@ pub struct SstEngine {
     pub(crate) segment_invariants_cache:
         Option<Arc<crate::storage::engines::sst::segment_format::SegmentInvariantsCache>>,
 
-    /// TD-DELVEC-1 WI-3c: per-segment OID→position resolver cache. Feature-gated
-    /// `cold-deletion-vectors`. Empty on boot; lazy-filled by the resolve path
+    /// TD-DELVEC-1 WI-3c: per-segment OID→position resolver cache, for deletes and for the
+    /// newer copies of a search's hits (TD-SST-2). Empty on boot; lazy-filled by the resolve path
     /// (`read_resolver` on cache miss). Compaction invalidates on retire.
-    #[cfg(feature = "cold-deletion-vectors")]
     pub(crate) oid_resolver_cache:
         Option<Arc<crate::storage::engines::sst::oid_resolver_cache::OidResolverCache>>,
 
@@ -510,6 +509,18 @@ impl SstEngine {
         // compaction completes (re-arming the flush path's training trigger).
         // It MUST be linked before start_workers, which clones the handle into
         // each worker task.
+        // TD-DELVEC-1 WI-3a-remaining-A + TD-DELVEC-2 Step 1: per-engine
+        // deletion-vector store. Created before `compaction.start_workers` so
+        // the compaction manager shares the SAME `Arc<DeletionVectorStore>` —
+        // compaction reads live DVs and evicts retired segment entries from
+        // this in-memory store on input retirement instead of leaving orphans.
+        #[cfg(feature = "cold-deletion-vectors")]
+        let deletion_vector_store = Some(std::sync::Arc::new(
+            crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore::new(
+                filesystem.clone(),
+            ),
+        ));
+
         let training_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
             Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         // TD-COMPACT-6 D1: construct via with_atomic_coordinator so the
@@ -522,6 +533,10 @@ impl SstEngine {
                     SstError::Internal(format!("Failed to create compaction manager: {}", e))
                 })?;
         compaction.set_training_in_flight(training_in_flight.clone());
+        #[cfg(feature = "cold-deletion-vectors")]
+        if let Some(ref dv_store) = deletion_vector_store {
+            compaction.set_deletion_vector_store(dv_store.clone());
+        }
         // Wrap in Arc BEFORE start_workers: start_workers takes `self: &Arc<Self>`
         // so each worker can clone the Arc and reuse THIS persistent instance
         // (warmed reader/compactor/factory) instead of building a cold
@@ -608,7 +623,11 @@ impl SstEngine {
                     }
                     let root = std::path::PathBuf::from(path).join("pax-warm-tier-v1");
                     let max_bytes = max_gb.saturating_mul(1024 * 1024 * 1024);
-                    match proximadb_cache::PersistentByteStore::open(root, max_bytes) {
+                    match proximadb_cache::PersistentByteStore::open_shared(
+                        root,
+                        max_bytes,
+                        crate::storage::trait_components::path_resolver::storage_owner,
+                    ) {
                         Ok(store) => {
                             // TD-TIER-1 SC4-1: register this singleton as the
                             // process residency store — the reservation
@@ -723,8 +742,7 @@ impl SstEngine {
         }
 
         // TD-DELVEC-1 WI-3c: process-global OID resolver cache (sibling to the
-        // invariants cache). Feature-gated; 0 disables (lazy-load on each delete).
-        #[cfg(feature = "cold-deletion-vectors")]
+        // invariants cache). 0 disables it: each use loads the region.
         let oid_resolver_cache = GLOBAL_OID_RESOLVER_CACHE
             .get_or_init(|| {
                 let mb = std::env::var("PROXIMADB_OID_RESOLVER_CACHE_MB")
@@ -740,17 +758,6 @@ impl SstEngine {
                 })
             })
             .clone();
-
-        // TD-DELVEC-1 WI-3a-remaining-A: per-engine deletion-vector store. Not a
-        // process-global singleton (unlike the resolver cache): the DV store is
-        // authoritative owned state for this engine's segments, so per-engine
-        // ownership is the natural model + avoids the OnceLock test hazard.
-        #[cfg(feature = "cold-deletion-vectors")]
-        let deletion_vector_store = Some(std::sync::Arc::new(
-            crate::storage::engines::sst::deletion_vector_store::DeletionVectorStore::new(
-                filesystem.clone(),
-            ),
-        ));
 
         Ok(Self {
             config,
@@ -772,7 +779,6 @@ impl SstEngine {
             pca_model_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             segment_invariants_cache,
             survivor_cache,
-            #[cfg(feature = "cold-deletion-vectors")]
             oid_resolver_cache,
             #[cfg(feature = "cold-deletion-vectors")]
             deletion_vector_store,

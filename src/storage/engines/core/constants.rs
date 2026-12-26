@@ -66,21 +66,6 @@ pub mod nova {
     pub const DEFAULT_PROGRESSIVE_BATCH_SIZE: usize = 100;
 }
 
-/// SWIFT engine specific constants
-pub mod swift {
-    /// SWIFT file magic constant (4 bytes)
-    pub const MAGIC: [u8; 4] = *b"SWFT";
-
-    /// Current SWIFT file format version
-    pub const VERSION: u32 = 1;
-
-    /// Default superblock size
-    pub const DEFAULT_SUPERBLOCK_SIZE: usize = 256;
-
-    /// Proxima encoding bits
-    pub const DEFAULT_PROXIMA_BITS: u8 = 16;
-}
-
 /// RAPTOR engine specific constants
 pub mod raptor {
     /// RAPTOR file magic constant (4 bytes)
@@ -162,9 +147,6 @@ pub mod block_sizes {
     /// Default vectors per block for HELIX Proxima blocks
     pub const HELIX_DEFAULT_VECTORS_PER_BLOCK: usize = 128;
 
-    /// Default vectors per SWIFT superblock
-    pub const SWIFT_DEFAULT_VECTORS_PER_SUPERBLOCK: usize = 256;
-
     /// Default vectors per NOVA progressive block
     pub const NOVA_DEFAULT_VECTORS_PER_BLOCK: usize = 100;
 
@@ -193,9 +175,6 @@ pub mod block_sizes {
     /// Target file size for SST files (64MB)
     pub const SST_TARGET_FILE_SIZE_BYTES: usize = 64 * 1024 * 1024;
 
-    /// Target superblock size for SWIFT (1GB)
-    pub const SWIFT_TARGET_SUPERBLOCK_SIZE_BYTES: usize = 1024 * 1024 * 1024;
-
     /// Minimum file size before compaction (1MB)
     pub const MIN_FILE_SIZE_FOR_COMPACTION_BYTES: usize = 1024 * 1024;
 
@@ -216,7 +195,7 @@ pub mod block_sizes {
 /// Block pruning configuration constants
 /// These control when block-level pruning is applied vs full scan
 pub mod pruning {
-    /// Minimum blocks before pruning is cost-effective (SST/HELIX/SWIFT)
+    /// Minimum blocks before pruning is cost-effective (SST/HELIX)
     pub const MIN_BLOCKS_FOR_PRUNING: usize = 100;
 
     /// Minimum files before file-level pruning is effective
@@ -260,7 +239,6 @@ mod tests {
         // Ensure all magic constants are 4 bytes
         assert_eq!(sst::MAGIC.len(), 4);
         assert_eq!(nova::MAGIC.len(), 4);
-        assert_eq!(swift::MAGIC.len(), 4);
         assert_eq!(raptor::MAGIC.len(), 4);
         assert_eq!(prism::MAGIC.len(), 4);
         assert_eq!(helix::MAGIC.len(), 4);

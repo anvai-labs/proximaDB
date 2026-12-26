@@ -1,0 +1,580 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-License-Identifier: Apache-2.0
+= TD-QTIER-7: INT8 distance is a constant and PQ codes are hashes — the non-PAX quantizers are placeholders
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Partial → Resolved.** Part 1 (INT8) fixed 2026-12-18 in the change that files this TD. Part 2 (PQ completion) fixed 2026-12-19; what stays open is listed at the end of that part.
+| Priority | **HIGH** for part 1 (a silent wrong-answer path), **MEDIUM** for part 2.
+| Component | `crates/foundation/proximadb-distance-kernel/src/engine.rs`, `crates/foundation/proximadb-distance-kernel/src/quantized.rs`; part 2: `crates/modalities/proximadb-quantization-kernel/src/quantization_engine.rs`, `crates/modalities/proximadb-quantization-kernel/src/storage_engine.rs`, `crates/modalities/proximadb-vector/src/quantization/product.rs`, `src/storage/engines/nova/quantized_columns.rs`, `src/storage/engines/core/search/progressive_search.rs`, `crates/storage/proximadb-storage-common/src/format_conversion.rs`, `src/index/axis/indexes/dual_store_ivf.rs`
+| Relates to | link:../../12-design/adr/ADR-026-pax-canonical-vector-path.adoc[ADR-026] (the PAX ladder is the canonical vector path), link:../../12-design/adr/ADR-062-coalesced-rabitq-header-self-describing-footer-pax-layout.adoc[ADR-062] (scan-then-rerank), link:TD-SECSCAN-1-v0.4.0-security-alert-triage.adoc[TD-SECSCAN-1] (a bad query scores worst, it never aborts), link:TD-FACADE-1-capability-facades.adoc[TD-FACADE-1] (facades that compute nothing)
+| Blocked by | Nothing.
+|===
+
+== Why this TD exists
+
+The quantization ladder decision record (in flight in the evidence-matrix PR)
+makes the PAX RaBitQ → SQ8 → exact ladder the canonical vector path and gives
+every other quantizer an explicit disposition. Checking those dispositions
+against the source showed that two of the non-PAX quantizers are placeholders
+rather than implementations, and that one claim about the rerank path itself
+was wrong. This record states what was claimed, what the code did, and what
+changed, per the premise-verification rule in
+link:../../12-design/HOW_TO_FILE_TD_AND_ADR.adoc[the filing convention].
+
+== Premise verification (the plan's claims against the source)
+
+Claimed: the SQ8 rerank "decodes each candidate to f32 and scores with scalar
+sums", the SIMD answer is the zero-caller `affine_u8` batch kernel in
+`proximadb-distance-kernel`, and cosine/dot kernels would have to be written.
+
+What is true, verified by reading and by `rg` on `develop` at `e3c95eeb2`:
+
+* The canonical coalesced cascade already reranks through the codec crate's
+  fused kernels: `rerank_sq8_distance`
+  (`src/storage/engines/sst/segment_format.rs`) calls `sq8::l2_squared` (SIMD)
+  at its three call sites. Only `sq8::dot_product` and
+  `sq8::dot_and_norm_squared` were scalar.
+* The block-format reader path (`score_rerank_rows_from_stripe`, reached through
+  `PaxBlockReader::rerank_rows` and `RangedSegmentReader::rerank_candidate_rows`)
+  did decode each candidate — and nothing in production reaches it: `rg` finds
+  `rerank_rows` called only by the crate's own tests, and
+  `rerank_candidate_rows` only from `RangedSegmentReader::rabitq_search`, which
+  is itself called only by its own test.
+* `affine_u8.rs` is a second copy of the same SIMD L2 kernel, with zero
+  callers, in a crate `proximadb-block-format` does not depend on. The reader's
+  own `RankMetric` doc says that dependency is kept out on purpose.
+* A two's-complement `i8` code read as `u8` is **not** an affine-u8 code with
+  offset `-zero_point * scale`: negative codes land `256 * scale` off unless
+  every byte is first converted to offset-binary.
+
+What that changes: the SIMD dot/norm kernels were added beside the existing
+SIMD L2 in `crates/horizontal/proximadb-codec/src/baseline/functions/sq8.rs`
+and dispatch through the workspace hardware selector, so the canonical path
+gets them with no engine change and no new crate dependency. The reader path
+was routed onto the same kernels for consistency. The INT8 fix reconstructs
+the codes and reuses the f32 kernels. `affine_u8.rs` is left as it is: wiring
+it would add a dependency and a second kernel family beside one that already
+runs in production, and retiring it needs product sign-off (a zero-consumer
+surface). Consolidating the two SIMD L2 copies is a follow-up for whoever
+touches `affine_u8.rs` next.
+
+One existing test lost its meaning with the reader change and is an
+independent oracle again. `ranged_rerank_scorer_matches_whole_rerank_rows`
+pins the S1b invariant: the ranged Stage-2 read returns the same
+`(row, distance)` as the whole-block rerank. It replicates the ranged path by
+decoding the rerank stripe by hand (presence bitmap, payload, per-row stride)
+and scoring each candidate with the scalar `score_rerank_row`. With SQ8 rows
+scored by the fused kernels the two sides are no longer byte-identical,
+because the kernels sum in another order, so the test requires the same rows
+and every distance within the kernels' tolerance, `max(|score|, 1) * 1e-5`,
+both nearest first.
+
+A first cut of this change had the replication call the shared
+`score_rerank_rows_from_stripe` as well, which compared the scorer with
+itself. The adversarial review caught it; with a one-byte shift of the
+validity bitmap in the shared scorer that version stayed green, and the
+restored oracle fails (`row 42: scalar 0.00038083075 against fused 35.996986`
+for L2). The two read paths themselves are compared by
+`ranged_rabitq_cascade_matches_whole_block`; both tests cover inner product as
+well as L2 and cosine.
+
+== Part 1 — INT8 distance returned 0.0 for every pair (FIXED)
+
+=== What the code did
+
+`UnifiedDistanceCompute::calculate_int8_distance` was a "compatibility
+placeholder": it ignored every argument and returned
+`SimilarityResult::new(0.0, metric)`. The INT8 branch of
+`QuantizedDistanceCalculator::compute_distance` quantized the query as well,
+called it, and multiplied the result by the optional length renormalization —
+so every INT8 candidate scored exactly 0.0 and all of them tied, under every
+metric.
+
+Reachability: the branch is selected by `SelectedFormat::INT8`. Its one
+production constructor is NOVA's `columnar_integration.rs`, whose loader is
+itself a placeholder that returns dummy vectors and discards the distances; the
+other callers are an example and a bench-only engine. So the defect was
+reachable but had no consumer that could have noticed it, which is how it
+survived. Two private neighbours in `quantized.rs`
+(`compute_int8_distance_with_table` and its cache) are simplified placeholders
+too — one indexes a lookup table with a negative `i8` cast to `usize` — and are
+left untouched, marked as they were.
+
+=== The fix
+
+* New `calculate_int8_distance_asymmetric(query: &[f32], codes: &[i8], scale,
+  zero_point, metric)`: reconstructs `value = (code - zero_point) * scale` —
+  the convention every `Int8VectorData` producer encodes with — into a pooled
+  f32 buffer and scores with the existing f32 kernels. Asymmetric on purpose:
+  quantizing the query too adds the query's own quantization error to every
+  comparison.
+* `calculate_int8_distance` (two int8 vectors, per-vector scales) now
+  reconstructs both sides and scores, keeping its signature.
+* The calculator's INT8 branch passes the f32 query and keeps the
+  `length_renorm` semantics unchanged.
+* Fail-closed: a non-finite or non-positive scale, or a width mismatch, scores
+  worst-possible (`INFINITY`, `NEG_INFINITY` for dot product) — the convention
+  the f32 kernel already uses for a mismatch — never a finite distance that
+  looks plausible.
+
+=== Verification
+
+Observed on `develop` at `f0d47d60b` plus this change, on an arm64 host (the NEON
+kernels run). The AVX2 kernels cannot be executed on this machine at all: they were
+compile-checked for `x86_64-unknown-linux-gnu` (also with `RUSTFLAGS=-D warnings`), and
+CI's `Rust touched-crate fast check` job ran these crates' unit tests on an
+`ubuntu-24.04` runner; the run on the reviewed head passed 586 tests, the fused-versus-scalar SQ8 tests among them. That is
+weaker evidence than it looks: the lane is advisory (`continue-on-error`), the required
+`Rust Tests (unit)` lane runs the same workspace, and nothing in either log records which
+backend the runtime selector picked — so on its own a green run only shows the crate's
+tests passed, not that they judged the AVX2 code.
+
+To make that claim checkable, the crate now compares the AVX2 traversals against the
+scalar reference by calling them directly:
+`avx2_kernels_match_the_scalar_reference_when_the_selector_picks_them` in
+`crates/horizontal/proximadb-codec/src/baseline/functions/sq8.rs`. It asks the same
+selector which path is live and, only when it answers AVX2, calls the AVX2 functions and
+compares them with the scalar reference over dimension classes that include tails of one to
+seven lanes, then requires the public entry points to agree exactly with the direct call.
+Where AVX2 is absent it prints a skip and passes, so a passing run of that test is the
+intrinsics being judged rather than an inference about the runner. It is `#[cfg]`-gated to
+x86_64, so it does not appear in the arm64 counts below (380 codec tests here; 381 on an
+x86_64 runner).
+
+* *Red before the fix.* With `engine.rs` and `quantized.rs` restored to the
+  placeholder, `cargo test -p proximadb-distance-kernel` reports 99 passed and
+  5 failed: the five INT8 tests that existed at that point, each on the
+  placeholder itself (`INT8 distance 0 vs dequantize-then-exact 26.07`,
+  `ranking collapsed: near=0 middle=0 far=0`). The two engine-level
+  asymmetric-distance tests were added afterwards; the review repeated the
+  restoration with all seven present and both fail on the placeholder too. A
+  first attempt at this observation was invalid and was discarded: the fixture
+  generator overflowed an `i8` before the code under test ran.
+* *Green after the fix.* 103 block-format, 380 codec and 106 distance-kernel unit tests
+  pass on arm64 (plus 4 and 1 doc tests respectively), re-run after the round-2 changes.
+* *Mutation.* Adding the zero point instead of subtracting it in the
+  reconstruction turns the three oracle-based INT8 tests red; the restore is
+  verified byte-identical.
+* *Oracle.* A scalar f64 dequantize-then-exact reference, absolute tolerance
+  `1e-4`, for L2, cosine and dot, on 384-lane fixtures with per-vector scales
+  and zero points.
+* *Rerank equivalence.* SIMD against scalar within `max(|score|, 1) * 1e-5` —
+  the tolerance the codec and engine tests already use for fused-versus-decode
+  comparisons — with identical top-10 sets and no neighbouring inversion larger
+  than the tolerance.
+* *Before and after on the canonical cascade.* 200 SIFT queries against 20,000
+  vectors through `search_vectors_unified`, top-10 dumped from the unmodified
+  build and from this one; each binary reproduces itself exactly across runs.
+  Euclidean and cosine: identical ordered top-10 on every query (largest
+  public-score difference 2.98e-07). Dot product: identical on 197 of 200;
+  three queries swap adjacent candidates at ranks 8 to 10. The swapped
+  candidates are near-ties — exact dot products within 0.6% of each other,
+  below the SQ8 quantization error, since the codes are lossy for this subset
+  (values span 0 to 183, so the scale is 183/255) — and the swap comes from the
+  summation order. Two of the three moves agree better with the exact order
+  than before.
+* *Ratchet arms, baseline binary against this one* (N=100,000, 200 queries):
+  `sift_pax_cascade_recall_at_10_ratchet` 0.9865 and 0.9865,
+  `sift_pax_cascade_recall_at_10_ratchet_rg_layout` 0.9865 and 0.9865,
+  `sift_pax_filtered_cascade_recall_ratchet` 0.9905 and 0.9905, with the same
+  GETs and bytes per query; `pax_cascade_prod_search_test` passes on both.
+* *Duplication ratchet.* The first cut of the SIMD kernels copied the decode
+  and load prologue of the existing L2 kernels and failed `dup-ratchet-check`
+  (132,639 duplicated lines against a cap of 132,575). Each architecture now
+  has one decode routine that every fused SQ8 kernel calls, and the new
+  kernels reuse the scalar function for their tail: 132,535 lines, under the
+  cap.
+* *A narrow query fails closed for both tiers (round 2).* SQ8 rows are scored by the
+  fused kernels, which report a width mismatch; FP16 rows are scored by the scalar
+  reference, which zips the row against the query and would silently score a prefix. The
+  check moved into `score_rerank_rows_from_stripe`, once, for either kind. Observed red
+  first: 16-wide FP16 rows scored a 15-wide query as
+  `[(0, 3.7499604), (3, 21.96223), (7, 299789.6)]`, three plausible distances for a
+  comparison that never happened; green after, with the SQ8 arm unchanged.
+* *The Stage-2 oracle keys rows by id (round 2).* Both sides are sorted by their own
+  distances, so comparing the distance at the same index cannot see a defect that moves
+  row labels between distances. Negative control: rotating the labels the shared scorer
+  returns leaves the index-wise distance sequence intact and the row multiset identical,
+  and the oracle fails (`row 380: scalar 29.158237 against fused 0.00038083078 (L2)`)
+  while `ranged_rabitq_cascade_matches_whole_block` stays green — which is the reason the
+  oracle exists. Restoring the code returns both to passing.
+* *The direct-AVX2 test failed in CI, and the bound was wrong, not the kernels.* The
+  first x86_64 run of `avx2_kernels_match_the_scalar_reference_when_the_selector_picks_them`
+  reported `dim 384: AVX2 dot -0.43014526 vs scalar -0.4301554`, a difference of 1.01e-5
+  against the crate's usual absolute floor of 1e-5. That fixture's inner product is a
+  difference of cancelling terms: at 384-d the terms sum in magnitude to about 2,000 while
+  the result is about -0.43, so summing in eight lanes instead of one reassociates the
+  rounding below the floor the other tests use on results that do not cancel. The signed
+  fixture is now bounded by `1e-5 · Σ|xᵢqᵢ|` (about 2.0e-2 at 384-d — still four orders of
+  magnitude below what a wrong lane, a wrong decode or a missing tail would produce), and a
+  second, non-negative fixture that does not cancel carries the tight bound. That CI failure
+  is also the evidence the intrinsics execute on the runner: the message came from inside the
+  AVX2 branch, so its selector reported AVX2. On this machine's x86_64 emulation the test
+  prints its skip, because the emulation does not expose AVX2.
+* *x86_64 emulation run.* The block-format crate's 103 unit tests pass under
+  `--target x86_64-apple-darwin` as well, so the reader's changed paths are exercised on
+  x86_64 codegen too (through the scalar kernels there, since that path exposes no AVX2).
+* *The rerank stage's share of a query.* The ratchet harness reports no
+  per-stage time, so none was claimed here. The quantization evidence matrix
+  measured afterwards (the evidence PR, whose harness records the engine's
+  stage accumulators) puts Region B, the survivor ranges fetched and re-ranked
+  together, at no more than 9% of a query's wall time on SIFT at 10k, 100k and
+  1M rows (4.2 of 45.4 ms at 1M), so the rerank's own share is lower still. The kernels are a
+  correctness and completeness matter for the cosine and dot metrics, not a
+  latency lever; no performance claim is made for them.
+
+== Part 2 — PQ completion (the plan; carried out 2026-12-19, see the next section)
+
+`UnifiedQuantizationEngine::quantize_to_pq` assigns each subvector's code by
+*hashing* the subvector (`simple_pq_encode`: a placeholder that never consults
+a codebook). NOVA's `quantized_columns.rs` trains a codebook and then calls it,
+so the stored codes do not correspond to the codebook they were trained
+against. The public `calculate_pq_distance` computes a distance between code
+*indices*; a real asymmetric-distance-table implementation exists as a private
+neighbour.
+
+Plan, in this order:
+
+. Encoder: nearest-centroid assignment against the trained codebook, through
+  the existing batch distance kernel.
+. Trainer: `kmeans_clustering_seeded` from `proximadb-clustering-kernel`
+  replaces the private loop (one k-means, not one per crate).
+. Distance: the public function delegates to the real lookup tables.
+. Consumers: fix NOVA, delegate the vector modality's `product.rs`, and make
+  the `format_conversion.rs` PQ bucket delegate or fail closed.
+. Evidence: codes equal argmin centroid; distance equals
+  dequantize-then-exact; a recall/bytes row in the measured matrix. The
+  support-tier row for PQ is corrected only after that row exists.
+
+A PAX-native PQ region is not part of this plan: it needs its own decision
+record, and only if PQ beats the training-free refinement plane on the same
+evidence.
+
+== Part 2 — PQ completion (2026-12-19)
+
+The plan above is carried out; this section records what the code did, what it
+does now, and what was observed, in the order of the plan.
+
+=== What the code did (verified by reading on `feat/quant-wave1-stack` at `408755e7b`)
+
+* `UnifiedQuantizationEngine::quantize_to_pq` hashed each subvector into a code
+  (`simple_pq_encode`), so no call could produce codes a codebook could score.
+  Its callers named no codebook: NOVA's `build_pq_column` trained one under an
+  id and then called the encoder without the id; `progressive_search.rs` called
+  it at two runtime-quantization sites and tagged the result `codebook_id: None`.
+* The engine's `codebook_cache` — "for fast lock-free access in async contexts" —
+  was read by two synchronous paths and written by none. Every synchronous PQ
+  path therefore could only fail: `calculate_quantized_distance` never reached a
+  codebook, and `dequantize_sync` of a PQ vector always errored.
+* The distance kernel's public `calculate_pq_distance` added the *rooted*
+  per-subspace Euclidean distances (per-subspace cosine distances, negated
+  dots), which is not the distance between the query and the reconstruction
+  under any metric, and scored an empty input 0.0. The engine's asynchronous
+  paths squared the kernel's per-subspace values and summed — correct for
+  Euclidean and nothing else — and the engine's public `calculate_pq_distance`
+  (codes against codes) compared code *indices*.
+* Six copies of PQ scoring existed beside each other: the two above, the
+  calculator's dead private `PQDistanceTable` (per-subspace cosine; it also
+  took a codebook row's flat length for its centroid count), the storage
+  engine's private lookup-table builder reading a cache of all-zero centroids
+  that its own trainer put there, `progressive_search.rs::score_product`, which
+  ranked candidates by `code / 255`, and `src/index/axis/indexes/dual_store_ivf.rs`,
+  whose `ProductQuantizer` summed rooted subspaces and trained with a private
+  ten-iteration k-means. A separate encoder, the vector modality's
+  `quantization/product.rs`, "trained" by filling the codebook with random
+  values in [-1, 1).
+
+=== What was done
+
+* *One distance implementation.* The distance kernel owns PQ scoring.
+  `UnifiedDistanceCompute::squared_euclidean` exposes the squared sum its
+  Euclidean kernels accumulate before rooting (the kernels are renamed
+  `euclidean_squared_*` so no name says distance and returns a square; the
+  rooted path is unchanged bit for bit). On it, `pq_distance_tables` builds one
+  lookup table per subspace for an f32 query (`PqDistanceTables`) and
+  `pq_symmetric_tables` the per-subspace code-pair tables for two coded vectors
+  (`PqSymmetricTables`); the public `calculate_pq_distance` (flat codebook,
+  signature unchanged) is a thin wrapper that scores worst-possible when the
+  input cannot be scored. Served metrics: Euclidean (squared L2 per table, one
+  root at the end), Manhattan (L1 per table), DotProduct (dot per table, so the
+  raw value is the plain dot product, the convention of `calculate_distance`)
+  and Cosine (a dot table and a centroid-norm table: `1 − Σ⟨q,c⟩ / √(‖q‖²·Σ‖c‖²)`).
+  Every other metric is refused (`pq_metric` names it), never approximated by
+  Euclidean. Fail-closed as the INT8 path is: an empty input, a query that does
+  not split over the subspaces, a codebook row that is not whole centroids, a
+  code outside its codebook or a refused metric scores `INFINITY`
+  (`NEG_INFINITY` raw for the dot product, which still ranks last).
+* *The other copies delegate or fail closed, two engine-private stages excepted (see "What remains open").* The engine's asynchronous
+  `calculate_distance` and `calculate_batch_distances` build the kernel's
+  tables (once per query for a batch); its public `calculate_pq_distance` — now
+  `(codes, codes, &Codebook, metric)` — reads the kernel's code-pair tables,
+  which the engine keeps per codebook id and metric and rebuilds when the
+  codebook under that id has been retrained. After another engine sharing the
+  store retrains, that happens once this engine reads the codebook again through
+  an async path; until then its synchronous paths use the old codebook;
+  `calculate_quantized_distance` dispatches there with the codebook from the
+  cache. The storage engine's private builder and its zero cache are gone: its
+  PQ arm dequantizes through the unified engine and scores with the f32 kernel,
+  and its trainer caches the trained centroids. `score_product`,
+  `FormatConverter::to_pq` and its FP32→`QuantizedPQ` bucket (which bin-coded
+  each segment's mean), NOVA's `asymmetric_distance_pq` (which returned 0.0),
+  and the two runtime-quantization sites in `progressive_search.rs` fail with
+  an error that names what is missing. The calculator's dead private tables are
+  left as they were, like the INT8 neighbours in part 1 (lead below). AXIS's
+  `ProductQuantizer` trains through `kmeans_clustering_seeded` and scores
+  through `pq_distance_tables`; `product.rs` trains through the same kernel
+  and assigns codes through the clustering kernel's new `nearest_centroid`,
+  which `kmeans_assign` and the Lloyd step now share (one nearest-centroid test).
+* *The encoder.* `quantize_to_pq(vector, codebook_id, num_subvectors, bits)`
+  assigns each subspace the code of its nearest centroid — the argmin of the
+  batch f32 kernel's Euclidean distances over that subspace's centroids — and
+  fails closed when the engine holds no trained codebook under the id (the port
+  trait takes the id too). The level-based `quantize` path uses the same
+  `encode_pq` (its private copy truncated codes above 255).
+* *Where a trained codebook lives.* `train_pq_codebook` writes the store and
+  the synchronous cache; every read of the store through the engine
+  (`codebook`, `load_codebook`, the asynchronous `quantize`/`calculate_distance`)
+  refreshes the cache. So train, encode and score work in one process with no
+  async step in between, and an engine built over a populated store loads its
+  codebooks explicitly. The trainer's k-means is the clustering kernel's
+  `kmeans_clustering` — not a private copy — and was left as it is: its start
+  is unseeded. The trainer now refuses input it cannot train from (a short
+  vector was a slice panic, a long one an index panic inside the k-means, more
+  subspaces than coordinates, codes above 8 bits).
+* `dequantize` gained a PQ arm and `dequantize_pq` takes the width from the
+  codebook (the synchronous path assumed 128) and refuses a code the codebook
+  does not name instead of zero-filling it.
+
+=== What was measured
+
+The probe is `quant_probe_pq_recall` in `tests/quant_matrix_eval.rs` (ledger row
+`quant_pq8_recall_sift100000`): PQ on its own, in memory — no storage engine, no
+scan, no shortlist, no rerank — on the first 100,000 SIFT rows (128-d) with the
+100 SIFT queries, Euclidean, top-10. Configuration, stated plainly: *PQ8* — 8
+subquantizers of 16 coordinates, 256 centroids per subquantizer (8 bits per
+code), one codebook trained by the engine on the first 10,000 rows, every row
+encoded to its nearest centroid, each query ranked over all 100,000 rows by the
+asymmetric lookup tables against the exact top-10. It was run four times with
+the same command and not tuned.
+
+* *recall@10: 0.440, 0.443, 0.444 and 0.454* on the four runs — a spread of about
+  a hundredth, since the k-means start is unseeded. This is PQ8's own number,
+  and it is well below the RaBitQ→SQ8 cascade's 0.987 at the same scale (ledger
+  row `quant_matrix_default_cascade_sift100000`), which re-ranks 1000 survivors
+  per segment from SQ8. PQ8 keeps 8 bytes per vector, but on its own it loses
+  more than half of the top-10. It is the honest number the program wanted
+  before anyone compares: a PAX-native PQ region would be a shortlist tier at
+  best, never a replacement for the cascade's rerank, and nothing here argues
+  for building one.
+* *bytes per vector: 8* (one per subquantizer) against 512 as f32 — 64× — plus
+  a 128 KiB codebook per collection.
+* *encode time: 69.9 µs per vector on one thread* (the first 10,000 rows,
+  sequential) and 2.5 s of wall time for all 100,000 rows across all cores;
+  training took 15.1 s. Indicative timings on a shared development machine —
+  the recall and the bytes are the claim. The encoder is the unoptimised first
+  cut: it goes through the batch kernel's per-centroid result construction
+  (lead below).
+
+=== Verification
+
+Observed on an arm64 host (the NEON kernels run) on `feat/quant-pq-completion`.
+
+* *Red before the fix.* `pq_distance_unchanged_by_length_backstop` pinned the
+  former aggregation: it expected `1 + √41` for codes `[0, 1]` and failed on
+  `√42` (assertion `failed: (result.raw_value - expected).abs() < 1e-5`), the
+  f32 kernel's own distance to the reconstruction. `test_pq_distance_calculation`
+  in the engine pinned the code-index arithmetic (`Manhattan 16.0`, `dot −40.0`
+  for codes `[1,2,3,4]` against `[2,3,4,5]`) and was replaced by the tests below.
+* *Oracle.* Scalar f64 dequantize-then-exact, absolute-or-relative `1e-4`, for
+  Euclidean, Manhattan, dot product and cosine, on the asymmetric kernel entry
+  point, its explicit tables, the symmetric tables, the engine's asynchronous
+  and batch paths, and the calculator's PQ branch
+  (`pq_distance_matches_dequantize_then_exact_for_every_metric`).
+* *Codes.* `pq_codes_are_the_nearest_centroid_of_an_explicit_codebook` checks
+  every subspace by hand on a two-subspace, three-centroid codebook, ties
+  included, on `quantize_to_pq` and on `quantize`; widths and code widths
+  that disagree with the codebook are errors.
+* *One process.* `pq_train_encode_and_score_in_one_process`: train on 256
+  vectors, encode through the synchronous `quantize_to_pq` with no async step,
+  and every vector is its own nearest neighbour by `calculate_batch_distances`;
+  `calculate_quantized_distance` agrees with the asymmetric distance to within
+  one reconstruction error; an untrained id still fails on the same engine.
+* *Fail closed.* `pq_paths_fail_closed_without_a_trained_codebook`: the encoder
+  refuses with "train", `calculate_quantized_distance` of a vector against
+  itself scores `INFINITY` where the former arithmetic scored 0.0;
+  `pq_distance_fails_closed_on_unusable_input` and
+  `pq_symmetric_distance_matches_dequantize_then_exact` cover the kernel's six
+  unscorable shapes and a refused metric; `train_pq_codebook_fails_closed_on_untrainable_input`
+  covers the ragged input that used to panic.
+* *Mutations, each applied to the committed tree and reverted with the restore
+  verified clean (`git status` empty for the file).*
+** *The original aggregation* (a root taken per subspace: `.sqrt()` on the
+   squared-L2 table entry) turns five kernel tests red —
+   `pq_distance_unchanged_by_length_backstop` (`2.7208683 against the
+   reconstruction's 6.4807405`), `pq_asymmetric_distance_matches_dequantize_then_exact`
+   (`Euclidean asymmetric PQ distance: 2.0114837 against dequantize-then-exact
+   2.5364145560463305`), `pq_symmetric_tables_match_dequantize_then_exact`,
+   `pq_tables_accept_subspaces_of_different_widths`, and the calculator's
+   `pq_distance_matches_dequantize_then_exact_for_every_metric`
+   (`calculator 2.5304396 against dequantize-then-exact 6.4031243`).
+** *A wrong centroid* (`code ^ 1` in the asymmetric lookup) turns four red
+   (`pq_asymmetric_distance_matches_dequantize_then_exact`: `3.0499003 against
+   dequantize-then-exact 2.5364145560463305`; `pq_tables_accept_subspaces_of_different_widths`:
+   `left: 3.3166249, right: 0.0` for a query equal to its own reconstruction;
+   `pq_distance_unchanged_by_length_backstop`; the calculator's test: `calculator 1
+   against dequantize-then-exact 6.4031243`).
+** *The original symmetric arithmetic* (the squared difference of code
+   indices) turns `pq_symmetric_tables_match_dequantize_then_exact` red
+   (`26.664583 against dequantize-then-exact 3.6938666712088843`).
+** *The original encoder* (a hash of the subvector's first coordinate into the
+   codebook) turns `pq_codes_are_the_nearest_centroid_of_an_explicit_codebook`
+   red (`left: [0, 0], right: [1, 0]`) and `pq_train_encode_and_score_in_one_process`
+   red (`left: 241, right: 0`: a vector's own nearest is row 241).
+** *The trainer without its width check* panics in
+   `train_pq_codebook_fails_closed_on_untrainable_input` with `range end index
+   8 out of range for slice of length 7` — the behaviour every caller had before.
+
+=== What remains open
+
+* A PAX-native PQ region: out of scope here, as the plan says; the measured
+  recall above is the honest number to compare against the training-free
+  refinement plane before anyone proposes it.
+* Training is unseeded (`kmeans_clustering` uses `thread_rng`; `TrainingConfig.seed`
+  is always `None`), so a codebook retrained on the same sample may differ
+  from the one the data was encoded with. Switching the trainer to
+  `kmeans_clustering_seeded` is a one-line change held back on purpose in this
+  PR ("leave the trainer's algorithm alone"); it should land with a seed
+  parameter on `train_pq_codebook`.
+* The calculator's dead private `PQDistanceTable` family in
+  `proximadb-distance-kernel/src/quantized.rs` (per-subspace cosine, a flat
+  length for a centroid count) and its TD-FACADE-1 pin test should be retired
+  together.
+* NOVA's codebook id is `nova_pq_{segments}_{bits}` — not collection-specific,
+  so two collections of different widths sharing an engine and a store would
+  overwrite each other's codebook. `build_pq_column` has no production caller.
+* `StorageQuantizationEngine::pq_ranking_stage` zips candidates with distances
+  by index after `filter_map`-ing out candidates without a primary, so the
+  two misalign when any candidate lacks one (it now sorts by `rank_value`, which
+  was also wrong for the dot product). `fast_approximation_stage` is dead code.
+* `src/index/axis/indexes/dual_store_ivf.rs` still carries a private k-means
+  for its *IVF* centroids (`assign_nearest_centroids`/`cluster_mean`, lines
+  ~300–335), which this PR did not touch; its PQ `encode`/`decode` have no
+  caller, and the "quantized" search path never reads the codes.
+* `tests/quantization/` has a `mod.rs` but no `main.rs` and no `[[test]]`
+  entry, so cargo does not compile it: `pq_codebook_training_tests.rs` calls
+  `train_codebook`, `quantize_vector` and a four-argument
+  `calculate_pq_distance` that do not exist. Left as found.
+* The AVX2 kernels were compile-checked for `x86_64-unknown-linux-gnu` only;
+  see part 1's caveat.
+* **A codebook does not survive a restart (adversarial review, 2026-12-20).**
+  `load_codebook`/`codebook()` is read only lazily inside the engine's own
+  quantize/score paths, and every production engine wires
+  `InMemoryCodebookStore` (search_interface, columnar, raptor, …) — nothing
+  calls `load_codebook` at startup to repopulate a stored codebook. The
+  consequence is the mandated fail-closed behaviour: after a restart a
+  persisted PQ collection's symmetric `calculate_quantized_distance` returns
+  `f32::INFINITY` for every pair (an empty result, no error) and the async
+  path errors "Codebook … not found". This must be wired before PQ is
+  selectable — a startup `load_codebook` loop over the stored ids, or a
+  persistent store in place of `InMemoryCodebookStore`. PQ is not selectable
+  today (see `SUPPORTED_SURFACE`), so this is a follow-up, not a regression.
+* **Two engine-private PQ stages still do not compute a distance** (found by
+  the review of 2026-12-22, by reading): NOVA's
+  `progressive_search.rs` `DistanceTable::compute_for_query` fills every entry
+  with `0.5`, and NOVA's `columnar_search.rs` PQ stage gives every candidate
+  distance `0.0`. (A third, SWIFT's `phase3_pq_refinement`, left with that
+  engine in #2764.) They neither delegate to the kernel's tables nor fail
+  closed. Each needs the codebook its codes were written with, which neither
+  of them holds. Whether a served search reaches them was not measured; PQ is not
+  selectable.
+* The two runtime-quantization refusals in core `progressive_search.rs` have no
+  test of their own; `score_product`'s and `asymmetric_distance_pq`'s do.
+* `ProductQuantizer::train` (`proximadb-vector/src/quantization/product.rs:88`)
+  indexes `self.codebook.centroids[0][0].len()` before any size check, so
+  `codebook_size == 0` panics; the new guard rejects only `codebook_size >
+  256`. Pre-existing, low reach (misconfiguration), surfaced because the file
+  was edited.
+
+== Review (2026-12-18) and what it left open
+
+A zero-context adversarial review of this change returned NOT CLEAR on one
+finding, which is fixed above: the Stage-2 parity test compared the shared
+scorer with itself. Its other findings are recorded here as leads. None is a
+defect on a path that runs today.
+
+* The INT8 width check in `calculate_int8_distance_asymmetric` is redundant
+  with the backstop in `compute_distance_simd`, which returns the same
+  worst-possible score for a mismatch. Removing the check turns no test red;
+  the public behaviour is pinned by
+  `asymmetric_int8_distance_fails_closed_on_unusable_input`.
+* The block-format entry points `rerank_rows` and `rerank_candidate_rows`
+  turn the width error into `None`, and the test-only `rabitq_search` then
+  returns the coarse order with synthetic distances. That `.ok()` design
+  predates this change; `rerank_rows` now documents the new `None` cause.
+* `score_sq8_row_fused` (block-format) and the cascade's
+  `rerank_sq8_distance` (`src/storage/engines/sst/segment_format.rs`) are the
+  same metric-to-kernel dispatch with different cosine guards (`+1e-12`
+  against a zero guard). Consolidate by moving the cascade's function down.
+* `apply_length_renorm` multiplies a real distance by the renormalization for
+  cosine as well as for inner product, and a negative renormalization would
+  turn a fail-closed `INFINITY` into `NEG_INFINITY`, the best score. Dormant:
+  every `Int8VectorData` constructor passes `None`.
+* The symmetric `calculate_int8_distance` has no production caller. Its one
+  non-example caller, a bench-only engine, reinterprets `u8` codes from
+  `quantize_scalar` as `i8`, so it now receives a real number under the wrong
+  convention where it received 0.0.
+* `src/storage/engines/universal/quantized_calculator.rs` decoded
+  `code * scale + zero_point`, where every producer encodes
+  `(code - zero_point) * scale`: a pre-existing divergent twin. Moot since
+  2026-12-18: `develop` retired that file as production-dead (`b55236087`,
+  round 5 of the duplication program).
+
+== Adjacent facts recorded for whoever touches this area next
+
+* `fused_quantization.rs` (`proximadb-storage-common`) holds SIMD fused
+  decoders for INT4/INT8/binary with no production consumer. INT4 and INT6
+  remain enum variants without a selectable PAX path; nothing was deleted.
+* The SQ8 flush encoder is still scalar. Reusing the SIMD u8 quantizer is
+  gated on a post-rotation flush trace that shows encode as a material share.
+
+== Review, round 2 (2026-12-18)
+
+A second zero-context review, scoped to the commits after the first review, returned
+**CLEAR WITH NOTES**. In a copy of the tree it reproduced this change's own negative
+control (a one-byte shift of the rerank stripe's validity bitmap fails the restored oracle
+with `row 42: scalar 0.00038083075 against fused 35.996986 (L2)`, leaving the two-read-path
+test green), confirmed that the new `DotProduct` arms reach the fused dot kernel rather than
+an unused path, and confirmed two of the leads above (the INT8 width check is genuinely
+redundant with the kernel's backstop, and no non-test caller sets `length_renorm`).
+
+Two of its notes were real and are fixed, both described in Verification: the narrow-query
+rule did not hold for FP16, and the restored oracle compared distances by index rather than
+by row. Its third point — that the AVX2 claim rested on the runner class rather than on
+evidence — is addressed by the direct-call test, and the CI caveat is now stated where the
+claim is made.
+
+Nothing it found changed the INT8 or SIMD arithmetic; that part of its report was a
+confirmation of the first review's line-by-line reading.
+
+== Stacked onto the rotation change (2026-12-19)
+
+The recall and parity tests here rank with `PaxBlockReader::rabitq_rank`, and that method
+changed underneath them while this TD was in review: TD-QTIER-2 (the structured rotation)
+made it return `Result<Option<Vec<usize>>>`, so a stripe written with the legacy seed base is
+an error that names the remedy instead of an empty ranking. This branch is therefore rebased
+onto that change and lands after it. What moved in the rebased series is confined to tests:
+
+* the one recall harness, `cascade_recall_mean`, unwraps both layers, as every other caller
+  of `rabitq_rank` already does;
+* the deduplication commit now also removes the cosine twin that TD-QTIER-2 had added beside
+  the pre-existing one (61 lines): its callers go through the thin wrapper over
+  `cascade_recall_mean`;
+* the shared fixture commit dropped out of the series, because TD-QTIER-2 already carries
+  `rabitq_block_of`, byte for byte.
+
+The block-format test set is the union of the two changes: 105 test functions, which is
+`develop`'s 96 plus TD-QTIER-2's 5 plus the 4 added here, with none dropped. At runtime
+108 pass and 0 fail. The two branches do not merge without this reconciliation; taken
+separately, each merges cleanly into `develop`.

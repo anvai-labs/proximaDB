@@ -5,9 +5,9 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open** (filed 2026-11-03, split from TD-MEMTABLE-MVCC-1 residual (c)).
-| Priority | **MEDIUM**: compaction and multi-tier dedup resolve versions by a rule that disagrees with the serving path — compaction can promote a version that the memtable/read path would not have chosen.
-| Component | `crates/horizontal/proximadb-mvcc-resolution/src/mvcc_resolution.rs` (`compare_records` at :229, `effective_version` at :253).
+| Status | **Resolved 2026-12-24** (filed 2026-11-03, split from TD-MEMTABLE-MVCC-1 residual (c)).
+| Priority | Filed as MEDIUM; it was **P0**: compaction undid committed updates.
+| Component | `crates/horizontal/proximadb-mvcc-resolution/src/mvcc_resolution.rs`.
 | Relates | TD-MEMTABLE-MVCC-1 (the parent TD; its residual (c)).
 |===
 
@@ -32,3 +32,19 @@
 == Scope note from the filing session
 
 This was residual (c) on TD-MEMTABLE-MVCC-1. It has real production callers in the compaction path — this is NOT dead code. Changing the ordering changes which version compaction promotes, so it needs benchmark evidence, not just a comparator swap.
+
+== Outcome (2026-12-24)
+
+Observed on `develop` 68d7d72bb with the default settings: INSERT, flush, UPDATE, flush,
+`POST /api/v2/collections/{id}/compact`. Every read then returned the row as it was before the
+UPDATE. Flushed rows carry no version number by default, so all copies tied and the oldest
+`created_at_ns` won. By reading, two more rules lost rows: a version sequence that did not start at
+1 dropped the id, and any expired copy dropped a newer live one.
+
+The resolver and the spill merge now order copies by `VersionKey`, the order of every read, and
+drop an id only if its newest copy is dead. "Newest" means the latest `updated_at_ns`, which is
+the last write since TD-MVCCRES-4, except in the cases of TD-MVCCRES-6 and TD-MVCCRES-7. No recall
+measurement was needed: the rule decides which copy of an id is kept, not how vectors are encoded or
+searched.
+
+Test: `tests/pgwire_newest_version_wins_e2e.rs`, and the unit tests of the resolver.

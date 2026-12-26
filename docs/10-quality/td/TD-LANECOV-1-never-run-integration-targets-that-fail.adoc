@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-11-10).** Found by the item-7 lane burn-down (#2502). Each target here is still on `scripts/ci_lane_baseline.txt` and must stay off a lane until it passes.
+| Status | **Open (filed 2026-11-10).** Found by the item-7 lane burn-down (#2502). A target stays off a lane until it passes. Measured and largely closed on 2026-12-21 (last section): the baseline went from 43 targets to 10, and what is still open is listed there.
 | Evidence | All 75 default-feature, hermetic-looking baseline targets were run on develop `4f256e8b9` (`cargo nextest run -p proximadb --profile integration --retries 0 --test ...`). 64 passed and are wired into the new burn-down lane. The 9 below failed; each was then **re-run twice in isolation** to separate deterministic failures from load.
 | Why it matters | These tests were compiled by CI but executed by none, which is the release-review F2 shape. Several guard a property that has since regressed, and nothing noticed.
 |===
@@ -62,9 +62,9 @@ deliberate change; **investigate** = deterministic failure, cause not yet proven
 | Depends on a developer-local git hook that no checkout or CI runner has. Delete the assertion (or the target, if it pins nothing else).
 
 | `helix_prune_debug_test`
-| Failed once in the 75-target batch; **passed 2/2 in isolation**
-| flaky
-| Load/timing-sensitive. Not wired; make it deterministic before adding it to a lane.
+| Failed once in the 75-target batch; **passed 2/2 in isolation**. Superseded 2026-12-21: measured on `f4f913660`, one test fails on most runs
+| **real** (was classed flaky)
+| The failing test is `test_helix_with_clustered_data`, approximate recall on clustered data (last section). The binary's other 11 tests are wired into `rust-integration-test-baseline`; that one is excluded there with `-E` until the engine is fixed.
 |===
 
 == Also not wired (not failures)
@@ -73,10 +73,11 @@ deliberate change; **investigate** = deterministic failure, cause not yet proven
   real test in an always-disabled module, and its 4 remaining tests have
   comment-only bodies;
   `test_record_store_route` is one empty placeholder. Wiring them would let the
-  ratchet certify coverage that checks nothing, so they stay on the baseline.
-  Owner decision: implement, or delete with sign-off.
+  ratchet certify coverage that checks nothing, so they stayed on the baseline.
+  Owner decision 2026-12-21: deleted (last section).
 * `abac_vector_pushdown_integration_test` compiles out without `abac-policy`. Wired 2026-12-02 into the authorization lane's `--features abac-policy` run (four feature-gated tests); that lane runs when `authz_changes` matches.
-* `cdc_rest_changefeed_e2e`: requires `cdc-kafka`.
+* `cdc_rest_changefeed_e2e`: requires `cdc-kafka`. Runs, with the other two
+  `cdc_*` targets, in `rust-integration-test-baseline` since 2026-12-21.
 * 43 targets that need external services, are cfg-gated or `#[ignore]`d.
 
 == Progress
@@ -174,3 +175,242 @@ Exit for these two rows: a PR adds a step beside `wal_fsync_crash_recovery` in t
 proving each passes 3/3 locally, and cites the CI run id in which both ran. A guard that lists
 `apps/*/tests/*.rs` and fails when a target is named by no workflow step (the server-crate
 analogue of `scripts/ci_lane_baseline.txt`) would stop the next one.
+
+== Embedded-crate targets in no lane (2026-12-19)
+
+PR #2728's author ran `cargo nextest run -p proximadb-embedded` over all of
+that crate's test targets locally, on the PR tree, and got 240 of 243; the
+three failures were then reproduced on an export of develop `e3c95eeb2`, as
+the PR's body records. They are below. They were not re-run for this filing,
+which records the report and the wiring, read on develop `2704b53ef`.
+
+The wiring: since #2728 (`d4454150e`) the storage lane runs the embedded
+crate's `--lib` tests only (`.github/workflows/ci.yml:3226`, with a comment
+saying the unit lane runs the root package alone). Six of the crate's eleven
+integration targets are named by a `run:` step: `embedded_tenant_context`
+(`ci.yml:3218`) and `embedded_code_graph_parity_e2e` (`ci.yml:3616`) on their
+own, and `axis_edge_cases_test`, `embedded_engine_parity_test`,
+`engine_ttl_conformance_test` and `objstore_zero_vector_recovery_test` in the
+nextest `--test` list at `ci.yml:3750` (which selects `-p proximadb-embedded`
+as well). None of the three below is named by any workflow. Where each target
+stands:
+
+[cols="3,3,2,4", options="header"]
+|===
+| Target :: test | Failure as reported | Lane on develop `2704b53ef` | Notes
+
+| `embedded_flush_recovery` :: `embedded_flush_persists_and_recovers`
+| Fails; the report did not record the assertion
+| Compiles in qa-gate (`qa-gate.yml:163`); runs there only under the name filter `recall` (`qa-gate.yml:188`), which this test's name does not match
+| `crates/binding/proximadb-embedded/tests/embedded_flush_recovery.rs:86`. It runs in no lane on any tier. `scripts/check_ci_lane_coverage.py` counts the target as covered because the `--test` invocation is inside a `run:` block; the `recall` filter is invisible to it. **investigate**
+
+| `fp16_canonical_bytes_metric_e2e` :: `fp16_records_increment_canonical_bytes_metric_at_flush`
+| Fails; as reported, the metrics scrape labels by collection id while the test looks by name
+| None; on the committed baseline (`scripts/ci_lane_baseline.txt:19`)
+| `crates/binding/proximadb-embedded/tests/fp16_canonical_bytes_metric_e2e.rs:91`. **investigate**: a stale test or a metric-label regression, not yet proven
+
+| `all_engines_50k_benchmark` :: `test_all_engines_quick_smoke_test`
+| `Expected at least 4 engines to pass smoke test, got 3` (the assertion at `:524–528`)
+| None; on the committed baseline (`scripts/ci_lane_baseline.txt:1`)
+| `crates/binding/proximadb-embedded/tests/all_engines_50k_benchmark.rs:459`. **stale or real, undecided**: which engine no longer passes, and whether that is deliberate (ADR-093 deprecates VIPER), was not checked for this filing
+|===
+
+Exit for these three rows: each is triaged by the key above, fixed on one
+side, and moved into a lane in the same PR; `embedded_flush_recovery` either
+runs whole in qa-gate (the `recall` filter dropped once its other tests pass)
+or gains a feat→develop step, so the coverage guard's "covered" verdict
+matches what runs.
+
+**Answered 2026-12-21** (the last section): all three were stale tests, each
+repaired, and all three targets run in `rust-integration-test-baseline` on
+every PR; `embedded_flush_recovery` runs whole there. The qa-gate `recall`
+filter is still in place.
+
+== 2026-12-21: the rest of the baseline measured, repaired and given a lane
+
+The sections above record what the never-run targets are, not what happens
+when they run. Measured read-only on develop `f4f913660` (the tree this
+change was cut from), one nextest invocation per feature set
+(`--profile integration --retries 0`), each failure then re-run twice in
+isolation:
+
+[cols="4,1,1,1,1,1", options="header"]
+|===
+| Group | Targets | Run | Pass | Fail | Ignored
+
+| Root crate, default features
+| 34 | 249 | 241 | 8 | 40
+
+| Root crate, `--features cdc-kafka`
+| 3 | 75 | 75 | 0 | 0
+
+| Embedded crate (its four baseline targets and `embedded_flush_recovery`)
+| 5 | 48 | 45 | 3 | 1
+
+| Root crate, tests that exist only under `experimental-turboquant` or `duckdb`
+| 3 | 0 | 0 | 0 | 0
+|===
+
+Every failure failed again in isolation; the HELIX recall test alone varies, and
+has also passed on a retry. Of the passes, 38 asserted nothing. In 32 the
+test printed a notice and returned before its first assertion, because nothing
+listened at the fixed address it used or its opt-in was not set
+(`api_v2_integration_test` 22, `rest_grpc_parity_test` 6,
+`multimodal_integration_test` 2, `external_table_s3_pgwire_e2e` 2). The other
+six had no assertion in their body (`gap_implementation_tests` 4,
+`test_record_store_route` 1, `filesystem_integration_test` 1).
+
+=== The lane
+
+`rust-integration-test-baseline` ("Rust Integration Tests (baseline)") in
+`ci.yml` has the burn-down lane's shape and executes 29 targets: 20 of the
+root crate and the embedded crate's six (four from the baseline,
+`embedded_flush_recovery`, which only a name filter in qa-gate had hidden, and
+the new `client_argument_label_e2e`) under the default
+features, in one nextest invocation (one root build); and the three
+`cdc-kafka` targets in a second, because they require that non-default feature while the others must
+keep running under the defaults (no other lane runs them). It is in
+`ci-success`'s `needs` and in the tree-reuse groups
+(`scripts/ci_tree_reuse.py`). `scripts/ci_lane_baseline.txt` goes from 43
+entries to 10.
+
+Run locally with the two commands as written in `ci.yml`: 281 of 281 in the first, 75 of 75
+in the second. Three HELIX tests were excluded at the time (recall, clustered
+performance, scalability); the HELIX fix of 2026-12-22 wired them in.
+
+=== The eleven failures, and the ones that appeared once the tests ran
+
+Classification as in the triage table above.
+
+[cols="3,1,5", options="header"]
+|===
+| Target :: test | Class | Finding and disposition
+
+| `search_top_k_cap_e2e` :: `wrong_dimension_is_a_client_error_on_every_search_route`
+| **real — fixed**
+| Four search routes answered a wrong-dimension query vector with a 400 that named the collection by its internal object id, and so did pgwire's `vector_search(...)`. The service layer labels a client-argument error with the identifier it was given, and three entry points gave it the id they had just resolved the caller's name to: the REST v1 entity-search handler; `FusionService::graph_fusion_search` (REST v2 entity search, graph fusion-search over REST and gRPC); and `VectorOpsPort::unified_search_native` (pgwire's vector search and the DataFusion filtered-ANN scan behind `vector_search(...)`), which the first
+review of this change found: there the name was put back with
+`label_client_collection`, which never overwrites a label, so the attempt was
+a silent no-op. They must keep resolving (TD-COLLNAME-1: the search acts on the id resolved in the request tenant), so the typed error now gets the caller's identifier put back at the boundary (`relabel_client_collection`). The first two were red on `f4f913660`. The port had no test. A client reaches it through `vector_search('name', '[…]', k)`, which checks no dimension of its own; `ORDER BY embedding <-> …` reports the column's declared dimension first. Both the port (`client_argument_label_e2e`, embedded crate) and the statement (`pgwire_crossmodal_join_e2e::vector_search_wrong_dimension_names_the_collection_as_the_statement_did`) have a test, each seen red without the fix and green with it. The `ORDER BY` message is pinned too (`wrong_dimension_on_pgwire_names_the_collection_as_the_caller_did`), and the gRPC halves of the route test now require the name as the REST halves do.
+
+| `fp16_network_e2e` :: `rest_insert_into_fp16_collection_increments_canonical_bytes_metric`; `fp16_v2_insert_search_e2e` :: `rest_v2_insert_into_fp16_collection_accumulates_canonical_bytes_metric`
+| **real — fixed**
+| The gauge `proximadb_embedding_precision_canonical_bytes{collection,precision}` was emitted twice for a request write, by the handler and by the WAL, both under the object id, so its figure was double and a caller could not find its collection by name. Labelling the handler's emission by name would have merged same-named collections of different tenants, and the gauge only ever grew, so it never was the bytes at rest the docs presented. Replaced (owner decision 2026-12-22) by one counter, `proximadb_embedding_ingested_bytes_total{tenant_id,collection,collection_id,precision}`, counted once, when the WAL that owns the write has accepted it: the vector WAL for collections, the canonical record WAL for vector tables stored as rows (a JSON column beside the vector, or a declared `oltp`/`olap`/`htap` workload), which the gauge had never seen; at most 200 collections have their own series and the rest share `other`. The docs send readers to `stats.storage_size_bytes` for bytes at rest. A test with two tenants' `docs` pins the separation.
+
+| `fp16_canonical_bytes_metric_e2e` (embedded) :: `fp16_records_increment_canonical_bytes_metric_at_flush`
+| **real — fixed**
+| The test looked the series up by collection name; an embedded write has no request handler in front of it, so only the WAL's id-labelled series existed. The single counter above carries the name for every writer, and the test asserts the same exact counts (6400 and 12,800) by tenant and name.
+
+| `helix_performance_comparison_test` :: `test_performance_comparison_uniform_distribution`, `test_scalability_comparison`
+| **stale — fixed**
+| The benchmark helper gave the engines `test_collection` as the collection id; the compaction boundary requires a decimal catalog object id. One is minted per run and the name stays. `test_scalability_comparison` gates on a wall-clock ratio against a 25x bar. It was about 19x when it was excluded; with the HELIX fix it is about 5x (5.5 ms at 1k vectors, 28.6 ms at 20k, debug build), so it is wired in.
+
+| `helix_performance_comparison_test` :: `test_performance_comparison_clustered_distribution`
+| **real — fixed**
+| With the id repaired, HELIX answered in 169 ms against SST's 22 ms (0.13x; bar 0.30x): a search with `SearchMode::Approximate` took its own path, which read every block. That path is deleted; the search uses the common scan with block pruning and measures 0.63x.
+
+| `helix_prune_debug_test` :: `test_helix_with_clustered_data`
+| **real — fixed**
+| Same path: it ranked every vector by raw dot product, cut at `k * 10` and re-ranked by cosine, whatever metric the request named, and it dropped the filter. The common scan ranked by cosine too. With the test's data seeded, recall was 5 of 10 before the fix and is 10 of 10 after. `results_follow_the_requests_metric_and_filter` compares every metric, with and without a filter, with a brute-force scan. What remains is in TD-HELIX-3.
+
+| `all_engines_50k_benchmark` (embedded) :: `test_all_engines_quick_smoke_test`
+| **stale — fixed**
+| The bar for "all engines" was a literal 4, written when VIPER was the fourth engine. ADR-093 deprecated VIPER; `benchmark_engines()` lists three production engines. The bar is now each of those three, by name; the experimental engines are reported, not gated, so they can neither raise nor lower it.
+
+| `embedded_flush_recovery` :: `embedded_flush_persists_and_recovers`
+| **stale — fixed**
+| The test's helper looked the collection up with `get_collection_with_tenant_context(name, None)`, which answers `None` for a request that carries no tenant context (fail closed). Observed with a print in the test: `list_collections()` saw the collection the test had just created and the helper did not. It now uses `collection_internal`, the lookup documented for the embedded library. The target runs whole in the new lane; the qa-gate step still runs it under its `recall` filter.
+
+| `fp16_network_e2e` :: `grpc_create_fp16_collection_persists_canonical_precision`
+| **stale — deleted**
+| It called the v1 `CollectionService`, which the server does not register; the v2 proto has no embedding-precision field. gRPC has no surface for the property; REST covers it.
+
+| `api_v2_integration_test` :: `test_search_with_eq_filter`
+| **stale — fixed**
+| A search result returns `props` as typed values (`{"type": …, "value": …}`). The test read the value as a plain string, never found one, and skipped its own assertion for every result.
+|===
+
+=== Tests that could not fail
+
+[cols="3,5", options="header"]
+|===
+| Target | What changed
+
+| `api_v2_integration_test` (22 tests)
+| Talked to `http://127.0.0.1:5678` and returned before its first assertion unless a server listened there; against a server of `f4f913660`, 21 passed and one failed (the row above). Each test now boots `TestPgServer`; every early return and every arm that printed a failure and passed is an `expect`. `cleanup()` deletes through the v2 route and asserts the status (it called the removed v1 route and ignored the result). `test_list_collections_with_stats`, `test_search_include_vector` and `test_complete_workflow` asserted nothing where it mattered (the last had no assertion at all); they do now. `test_search_with_range_filter` checks that the filter bounds the results, not only that the route accepts it; `test_insert_records_empty_vector` takes a 200 that reports the record failed or a 4xx, and nothing else. The fixed sleeps before a list or a search are gone: a search defaults to `VectorFreshnessMode::Strong`, so the first one after an insert must see it, and that is what the tests now assert.
+
+| `multimodal_integration_test` :: `test_federated_query_via_rest`, `test_multimodel_query_via_rest`
+| Same fixed address, same silent return, and the routes they called (`/api/v1/unified/*`) are removed. They now boot the server, seed a collection with two records, and check both halves of each route: `/api/v2/unified/federated` and `/api/v2/unified/multi-model` answer a query over that collection with both records, and reject the same request over a collection that does not exist — with an `error`, by the route itself (not the router's 404), pinned to today's status. The print-only `test_multimodal_summary` is removed.
+
+| `external_table_s3_pgwire_e2e` (2 tests)
+| Returned as a pass unless `PROXIMADB_S3_E2E=1` was set. Both are `#[ignore]`d now, and an explicitly requested run (`--run-ignored`) fails without the opt-in. Stays on the baseline.
+
+| Deleted, or no longer a target
+| `gap_implementation_tests` (its real tests sit in a module that never compiles; four are comment-only), `test_record_store_route` (one empty placeholder), `filesystem_integration_test` (one test that only emits debug lines), `tests/lib.rs` (included by nothing) and `rest_grpc_parity_test` (v1 REST routes and v1 gRPC services, neither served any more; a v2 wire-parity suite is still to be written) no longer exist: deleted by owner decision. `tests/openapi_helpers.rs` moved under `tests/common/`: a top-level `tests/*.rs` file is a test target, and this one ran zero tests.
+|===
+
+=== Found on the way
+
+* **The v2 unified query routes answered a client condition as a server
+  fault. Fixed in the follow-up change for vector and document searches.** One
+  over a collection that does not exist got `500 {"error":"sql authority execution failed"}` from
+  `POST /api/v2/unified/federated` and `500 {"error":"federated_query failed"}`
+  from `POST /api/v2/unified/multi-model`. Both answer 404
+  `collection_not_found` now, naming the collection, as `/api/v2/query` and the
+  other REST routes do; the two multimodal tests assert it. Still answered with
+  500 on these routes: plain SQL over a table that does not exist, a prepared
+  statement that does not exist, and a query vector of the wrong dimension.
+* **pgwire answered a wrong-dimension vector as an internal error. Fixed in
+  the follow-up change.** `vector_search(...)` and `ORDER BY embedding <-> …`,
+  over a catalog table and over a native collection, failed with SQLSTATE
+  `XX000`; they answer `22000` now, the class pgvector uses. The message is
+  unchanged.
+* `helix_performance_comparison_test::test_memory_efficiency` and
+  `test_concurrent_query_performance` carry no assertion (they fail only on
+  an error). `benchmark_engine` now requires that an engine answer every
+  query: both timing guards pass for an engine that returns nothing
+  quickly.
+* A not-found error raised by the service layer is built from the id it was
+  handed, outside the relabel above: reachable only if the collection is
+  deleted between the handler's own resolution and the search's, when a
+  caller that asked for `orders` would read `Collection '16' not found`.
+  Left as it is (first review of this change, noting it for completeness).
+* `TestPgServer`'s `Drop` spawns the shutdown on the runtime, so under a
+  plain `#[tokio::test]` (current-thread runtime) the shutdown is never
+  polled: the server's tasks end with the process and the temp directory is
+  removed while they may still write. True of every user of that harness
+  (97 targets); this change adds about 24 boots per lane run.
+* **Every insert added two derived props, and could panic doing it. Fixed in
+  the follow-up change.** `proximadb.pseudo_query` (the record's `title`,
+  `content`, `description`, `summary`, `body`, `category` and `tags` text,
+  concatenated) and `proximadb.pseudo_query_source_fields` were stored with the
+  record and returned by search, past a strict schema and with no reader. The
+  text was cut with `String::truncate(512)`, which panics when byte 512 is
+  inside a character: on `8968a69d9`, one REST insert whose `content` is 300
+  times `あ` got a closed connection. The generator is deleted (owner decision
+  2026-12-22), and `api_v2_integration_test` inserts that record.
+* `helix_performance_comparison_test::test_pruning_effectiveness` is
+  `#[ignore]`d; run explicitly on `f4f913660` it fails ("0/10 from correct
+  cluster"). Same family as the two HELIX rows above.
+
+=== What stays on the baseline
+
+[cols="3,7", options="header"]
+|===
+| Entries | Reason
+
+| `clickbench_ledger_e2e`, `cost_trace_pgwire_multimodal_e2e`, `document_observability_integration_test`, `flight_v2_bench`, `infrastructure_integration_test`, `sql_ast_golden`
+| Every test is `#[ignore]`d, and nextest exits 4 for a target with nothing to run, so a lane cannot name them alone. In a release `--run-ignored` run on `f4f913660`: `document_observability_integration_test` 7/7; 1/1 each for `cost_trace_pgwire_multimodal_e2e`, `flight_v2_bench` and `sql_ast_golden`; `infrastructure_integration_test` 1/28, the other 27 needing a live cluster, Prometheus and Grafana; `clickbench_ledger_e2e` was not run. A scheduled `--run-ignored` lane could execute the first four.
+
+| `external_table_s3_pgwire_e2e`
+| Needs `PROXIMADB_S3_E2E=1` and the SeaweedFS fixture.
+
+| `turboquant_e2e_propagation_test`, `turboquant_e2e_test`
+| Their tests exist only under `experimental-turboquant`; the feature matrix compiles them (`cargo check --tests`) and nothing executes them. Run once by hand with the feature for this change: 12 of 12 pass.
+
+| `duckdb_route_pgwire_e2e`
+| Same under `duckdb`. Run once by hand with the feature for this change: 1 of 1 passes.
+|===
+
+Exit criterion unchanged: a row closes when the engine or the test is fixed
+and the target runs in a lane.

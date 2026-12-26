@@ -70,9 +70,17 @@ pub mod udf;
 // P4: shared logical lowering — relational LogicalNode -> DataFusion LogicalPlan
 pub mod logical_lowering;
 
+#[cfg(feature = "native-sql-tiles")]
+pub mod native_tiles;
+
 // Track B (§8 moat): cross-modal source bridge — vector-search results as a
 // DataFusion-joinable table so one SQL plan joins vector similarity with relational data.
 pub mod cross_modal;
+
+// ADR-097 P3 / TD-SEAM-6: lazy DataFusion ExecutionPlan for filtered vector ANN searches
+// with conservative score-threshold pushdown, safe fetch pushdown, projection pushdown,
+// and join runtime-filter absorption.
+pub mod filtered_ann_exec;
 
 // TD-DOC-PUSHDOWN-1 (ADR-055 P-Pushdown): correct, storage-inclusive `documents(collection)` PAX
 // pushdown provider — flushed PAX-pruned scan + unflushed WAL delta + dead-filter/tombstone merge.
@@ -93,6 +101,10 @@ pub use table_provider::{
     create_nova_table_provider,
     // Factory functions
 };
+
+pub use cross_modal::{DocumentScanExec, GraphTraverseExec, TimeseriesRangeExec};
+pub use document_pax_provider::DocumentPaxScanExec;
+pub use filtered_ann_exec::FilteredAnnExec;
 
 pub use scan_executor::{PartitionInfo, ProximaDBScanExec};
 

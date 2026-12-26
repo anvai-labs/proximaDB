@@ -637,15 +637,14 @@ impl QuantizedDistanceCalculator {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("INT8 data not available"))?;
 
-                // Use native INT8 distance computation from unified engine
-                let query_int8 =
-                    self.quantize_query_to_int8(query, int8_data.scale, int8_data.zero_point)?;
-                let result = self.distance_engine.calculate_int8_distance(
-                    &query_int8,
+                // Asymmetric: the f32 query against the reconstructed codes.
+                // The former path quantized the query too and called a
+                // distance that returned 0.0 for every pair, so every INT8
+                // candidate tied.
+                let result = self.distance_engine.calculate_int8_distance_asymmetric(
+                    query,
                     &int8_data.values,
                     int8_data.scale,
-                    int8_data.scale, // Assume same scale for simplicity
-                    int8_data.zero_point,
                     int8_data.zero_point,
                     &self.config.distance_metric,
                 );
@@ -1736,5 +1735,280 @@ mod tests {
         // not produce the intended bias correction. Helper falls through.
         let out = apply_length_renorm(0.7, Some(1.05), &DistanceMetric::Euclidean);
         assert_eq!(out, 0.7);
+    }
+
+    // ------------------------------------------------------------------
+    // INT8 — the real metric distance, not a constant
+    // ------------------------------------------------------------------
+
+    const INT8_FIXTURE_SCALE: f32 = 0.01;
+    const INT8_FIXTURE_ZERO_POINT: i8 = -3;
+
+    /// Deterministic INT8 fixture: 384 codes and a query, distinct in every lane.
+    fn int8_fixture() -> (Vec<f32>, Vec<i8>) {
+        fn xorshift(state: &mut u32) -> u32 {
+            *state ^= *state << 13;
+            *state ^= *state >> 17;
+            *state ^= *state << 5;
+            *state
+        }
+        let mut state = 0x9e37_79b9u32;
+        // Widen before the offset: `as i8 - 100` underflows for codes above 127.
+        let codes: Vec<i8> = (0..384)
+            .map(|_| ((xorshift(&mut state) % 201) as i32 - 100) as i8)
+            .collect();
+        let query: Vec<f32> = (0..384)
+            .map(|_| (xorshift(&mut state) % 1001) as f32 / 1000.0 - 0.5)
+            .collect();
+        (query, codes)
+    }
+
+    /// Scalar f64 oracle for one INT8 candidate: reconstruct
+    /// `(code - zero_point) * scale` (the convention every `Int8VectorData`
+    /// producer encodes with) and apply the metric with the same raw-value
+    /// meaning as the f32 kernel (rooted L2, `1 - cos`, plain dot).
+    fn int8_oracle(
+        query: &[f32],
+        codes: &[i8],
+        scale: f32,
+        zero_point: i8,
+        metric: DistanceMetric,
+    ) -> f64 {
+        let reconstructed: Vec<f64> = codes
+            .iter()
+            .map(|&code| (f64::from(code) - f64::from(zero_point)) * f64::from(scale))
+            .collect();
+        let dot: f64 = query
+            .iter()
+            .zip(&reconstructed)
+            .map(|(&value, code)| f64::from(value) * code)
+            .sum();
+        let norm = reconstructed
+            .iter()
+            .map(|value| value * value)
+            .sum::<f64>()
+            .sqrt();
+        let query_norm = query
+            .iter()
+            .map(|&value| f64::from(value) * f64::from(value))
+            .sum::<f64>()
+            .sqrt();
+        match metric {
+            DistanceMetric::Euclidean => query
+                .iter()
+                .zip(&reconstructed)
+                .map(|(&value, code)| (f64::from(value) - code).powi(2))
+                .sum::<f64>()
+                .sqrt(),
+            DistanceMetric::Cosine => 1.0 - dot / (norm * query_norm),
+            DistanceMetric::DotProduct => dot,
+            other => panic!("unsupported metric in the INT8 oracle: {other:?}"),
+        }
+    }
+
+    fn int8_candidate(values: Vec<i8>) -> QuantizedVectorData {
+        QuantizedVectorData {
+            fp32: None,
+            binary: None,
+            int8: Some(Int8VectorData {
+                values,
+                scale: INT8_FIXTURE_SCALE,
+                zero_point: INT8_FIXTURE_ZERO_POINT,
+                length_renorm: None,
+            }),
+            pq: None,
+        }
+    }
+
+    async fn int8_similarity(
+        query: &[f32],
+        candidate: &QuantizedVectorData,
+        metric: DistanceMetric,
+    ) -> f32 {
+        let calculator = QuantizedDistanceCalculator::new(QuantizedDistanceConfig {
+            distance_metric: metric,
+            ..Default::default()
+        })
+        .expect("calculator");
+        calculator
+            .compute_distance(query, candidate, SelectedFormat::INT8)
+            .await
+            .expect("INT8 distance")
+            .similarity
+    }
+
+    /// The INT8 branch must return the metric distance between the f32 query
+    /// and the reconstructed candidate. It used to call a compatibility
+    /// placeholder that returned 0.0 for every pair, so every INT8 candidate
+    /// tied at one "distance" whatever the metric.
+    #[tokio::test]
+    async fn int8_distance_matches_dequantize_then_exact_for_every_metric() {
+        let (query, codes) = int8_fixture();
+        let candidate = int8_candidate(codes.clone());
+        for metric in [
+            DistanceMetric::Euclidean,
+            DistanceMetric::Cosine,
+            DistanceMetric::DotProduct,
+        ] {
+            let actual = int8_similarity(&query, &candidate, metric).await;
+            let expected = int8_oracle(
+                &query,
+                &codes,
+                INT8_FIXTURE_SCALE,
+                INT8_FIXTURE_ZERO_POINT,
+                metric,
+            );
+            assert!(
+                (f64::from(actual) - expected).abs() <= 1e-4,
+                "{metric:?}: INT8 distance {actual} vs dequantize-then-exact {expected}"
+            );
+        }
+    }
+
+    /// A query-shaped candidate is nearer than a mixed one, which is nearer
+    /// than the negated query — under the INT8 path as under f32.
+    #[tokio::test]
+    async fn int8_candidates_rank_by_distance_not_as_one_tie() {
+        let (query, codes) = int8_fixture();
+        let quantize = |value: f32| {
+            ((value / INT8_FIXTURE_SCALE).round() + f32::from(INT8_FIXTURE_ZERO_POINT))
+                .clamp(-128.0, 127.0) as i8
+        };
+        let aligned: Vec<i8> = query.iter().map(|&value| quantize(value)).collect();
+        let negated: Vec<i8> = aligned.iter().map(|&code| -code).collect();
+        let mixed: Vec<i8> = aligned
+            .iter()
+            .zip(&codes)
+            .map(|(&left, &right)| if left > right { left } else { right })
+            .collect();
+        let near =
+            int8_similarity(&query, &int8_candidate(aligned), DistanceMetric::Euclidean).await;
+        let middle =
+            int8_similarity(&query, &int8_candidate(mixed), DistanceMetric::Euclidean).await;
+        let far =
+            int8_similarity(&query, &int8_candidate(negated), DistanceMetric::Euclidean).await;
+        assert!(
+            near < middle && middle < far,
+            "INT8 Euclidean ranking collapsed: near={near} middle={middle} far={far}"
+        );
+    }
+
+    /// `length_renorm` scales the real distance for the inner-product-shaped
+    /// metrics and leaves Euclidean alone.
+    #[tokio::test]
+    async fn int8_length_renorm_scales_the_real_distance() {
+        let (query, codes) = int8_fixture();
+        let renorm = 1.05f32;
+        let candidate = |renorm: Option<f32>| QuantizedVectorData {
+            int8: Some(Int8VectorData {
+                values: codes.clone(),
+                scale: INT8_FIXTURE_SCALE,
+                zero_point: INT8_FIXTURE_ZERO_POINT,
+                length_renorm: renorm,
+            }),
+            ..int8_candidate(Vec::new())
+        };
+        for metric in [DistanceMetric::Cosine, DistanceMetric::DotProduct] {
+            let plain = int8_similarity(&query, &candidate(None), metric).await;
+            // Guards the comparison below against a constant-zero distance,
+            // which the renormalization would scale into another zero.
+            assert!(
+                plain.abs() > 1e-3,
+                "{metric:?}: the un-renormalized INT8 distance must be a real value, got {plain}"
+            );
+            let corrected = int8_similarity(&query, &candidate(Some(renorm)), metric).await;
+            let expected = plain * renorm;
+            assert!(
+                (corrected - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                "{metric:?}: renormed INT8 distance {corrected} vs {expected}"
+            );
+        }
+        let plain = int8_similarity(&query, &candidate(None), DistanceMetric::Euclidean).await;
+        let corrected =
+            int8_similarity(&query, &candidate(Some(renorm)), DistanceMetric::Euclidean).await;
+        assert_eq!(corrected, plain, "Euclidean must not be renormalized");
+    }
+
+    // ------------------------------------------------------------------
+    // PQ — the calculator's branch reaches the kernel's real distance
+    // (TD-QTIER-7 part 2)
+    // ------------------------------------------------------------------
+
+    fn pq_candidate(codes: Vec<u8>, codebook: Vec<Vec<f32>>) -> QuantizedVectorData {
+        QuantizedVectorData {
+            fp32: None,
+            binary: None,
+            int8: None,
+            pq: Some(PQVectorData {
+                codes,
+                codebook,
+                codebook_hash: 0,
+                length_renorm: None,
+            }),
+        }
+    }
+
+    /// The PQ branch must return the metric distance between the f32 query and
+    /// the reconstruction — the kernel's `calculate_pq_distance`, which it
+    /// used to be a second copy of with the sum-of-rooted-subspaces error.
+    #[tokio::test]
+    async fn pq_distance_matches_dequantize_then_exact_for_every_metric() {
+        // 4-d query, 2 subspaces of 2: subvector 0 centroids (0,0),(1,0);
+        // subvector 1 centroids (0,1),(5,5); codes pick (1,0) then (5,5).
+        let query = [1.0f32, 0.0, 0.0, 1.0];
+        let codebook = vec![vec![0.0f32, 0.0, 1.0, 0.0], vec![0.0f32, 1.0, 5.0, 5.0]];
+        let candidate = pq_candidate(vec![1, 1], codebook);
+        let reconstruction = [1.0f32, 0.0, 5.0, 5.0];
+        let compute = UnifiedDistanceCompute::new(DistanceMetric::Euclidean);
+        for metric in [
+            DistanceMetric::Euclidean,
+            DistanceMetric::Manhattan,
+            DistanceMetric::DotProduct,
+            DistanceMetric::Cosine,
+        ] {
+            let calculator = QuantizedDistanceCalculator::new(QuantizedDistanceConfig {
+                distance_metric: metric,
+                ..Default::default()
+            })
+            .expect("calculator");
+            let result = calculator
+                .compute_distance(&query, &candidate, SelectedFormat::PQ)
+                .await
+                .expect("PQ distance");
+            let expected = compute.calculate_distance(&query, &reconstruction, &metric);
+            assert!(
+                (result.similarity - expected.raw_value).abs() <= 1e-4,
+                "{metric:?}: calculator {} against dequantize-then-exact {}",
+                result.similarity,
+                expected.raw_value
+            );
+            assert!(matches!(result.method, ComputationMethod::PQApproximation));
+        }
+        // Ranked, not tied: the far reconstruction (0,1,5,5) scores worse than
+        // the near one (1,0,5,5) under Euclidean.
+        let calculator = QuantizedDistanceCalculator::new(QuantizedDistanceConfig::default())
+            .expect("calculator");
+        let far = pq_candidate(
+            vec![0, 1],
+            candidate
+                .pq
+                .as_ref()
+                .map(|p| p.codebook.clone())
+                .unwrap_or_default(),
+        );
+        let near = calculator
+            .compute_distance(&query, &candidate, SelectedFormat::PQ)
+            .await
+            .expect("near");
+        let far = calculator
+            .compute_distance(&query, &far, SelectedFormat::PQ)
+            .await
+            .expect("far");
+        assert!(
+            near.similarity < far.similarity,
+            "{} vs {}",
+            near.similarity,
+            far.similarity
+        );
     }
 }

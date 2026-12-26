@@ -37,6 +37,7 @@ for ProximaDB's vector-search-via-SQL story but is **not** sufficient
 to host metadata/system tables (tenant tier, DR policies, RBAC,
 audit log, billing) or to be addressed by standard ORMs (SQLx,
 Diesel, Prisma, Django, SQLAlchemy, Hibernate).
+(Since 2026-12-24 the name for such tables is _system tables_; see the support contract's Terms.)
 
 A live probe against the running server in 2026-05-25 confirmed the
 gap. The probe found:
@@ -422,9 +423,11 @@ following concrete semantics and honestly-documented divergences:
 
 * `BEGIN` / `START TRANSACTION` / `COMMIT` / `END` / `ROLLBACK` / `ABORT` execute for real
   over both wire protocols. `SET TRANSACTION READ ONLY|WRITE` and `SET statement_timeout`
-  are honored (timeout enforced on COMMIT replay: the replayed statement
-  errors with 25P02 and the transaction aborts; 57014 is the cancel-path
-  code).
+  are honored. During legacy COMMIT replay, a statement timeout ends
+  preflight with 25P02 while no durable operation has started. Once a write
+  can have durable effects, replay completes append and apply and reports
+  the resulting outcome. An uncertain outcome sends FATAL 08007 and closes
+  the connection. Earlier successful statements can remain durable.
 * **Write buffer**: DML inside an explicit transaction accumulates in a bounded per-connection
   buffer (10k statements / 8 MiB; exceeding = 54000 + the transaction aborts). The
   primary-pod and tenant-visibility gates run at BUFFER time. COMMIT drains sequentially.
@@ -450,6 +453,49 @@ merge read). ADR-095 also closes the two P2.D divergences recorded above. A tran
 **one WAL commit record** (no partial durability after a mid-COMMIT failure, TD-PGOLTP-1), and
 reads overlay the transaction's own write set (TD-PGOLTP-4). Savepoints and transactional DDL
 (P3.B / P2.D residue) are TD-PGOLTP-9.
+
+== Amendment 2026-12-15: implicit transaction boundaries
+
+This contract gates the wire integration. The coordinator refactor preserves
+the existing transaction boundaries while it exposes staging and commit phases.
+
+Keep a transaction state on the PgWire connection with explicit and implicit
+lifetimes. A simple Query message opens an implicit unit for its statements
+when there is no explicit transaction. Success ends the unit at the message
+boundary. An error discards the unit and stops processing the message.
+Validate the syntax of the whole message before its first statement runs.
+BEGIN promotes an open implicit unit to explicit and retains its staged
+effects. COMMIT or ROLLBACK closes an implicit unit with a warning. Commands
+later in the same message can start another implicit unit after successful
+transaction control.
+
+In the extended protocol, keep the implicit unit across Execute messages
+until Sync. Parse, Bind, Describe and Flush never commit. An error in any
+phase aborts the current unit and discards extended messages through Sync.
+Sync finishes the implicit unit before ReadyForQuery. A recoverable commit
+failure emits an ErrorResponse and ReadyForQuery for that Sync. An
+indeterminate outcome emits `08007` and closes the connection. An explicit transaction continues across Sync,
+including the failed state until an ending command. Discard staged effects
+if the server observes a disconnect before handing off commit. Once the
+durable commit begins, apply ADR-095's commit-outcome contract.
+
+PgWire owns the message state and transaction boundaries. It checks caller
+identity, tenant visibility and primary-pod routing before handing an
+authorized write to the coordinator. The DML coordinator owns staging, lock
+lifetime, statements' actual results and the single durable commit. Use the
+staged view for reads within the unit. REST SQL retains its one-statement
+request boundary and can use the same executor.
+See link:ADR-095-postgres-compatible-oltp-on-object-storage.adoc#_d3_pgwire_implicit_units[ADR-095 D3].
+
+Qualify against
+https://www.postgresql.org/docs/19/protocol-flow.html#PROTOCOL-FLOW-MULTI-STATEMENT[PostgreSQL 19 simple Query]
+and https://www.postgresql.org/docs/19/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY[extended Query].
+Cover two successful writes, a later duplicate and a later execution failure,
+staged visibility within the unit, invisibility from another session, Flush,
+pipelined Sync boundaries, BEGIN promotion, explicit COMMIT and ROLLBACK,
+cancellation, and disconnect. Include a failed COMMIT followed by another
+statement in the same message. Check rows, command tags and ReadyForQuery
+status. Validate recovery after restart on the supported durable WAL.
 
 == Sequencing rules
 

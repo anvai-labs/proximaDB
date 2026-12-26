@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+= TD-LAKEIO-3: Meter and coalescing owners; multi-partition native_tiles scans
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | Open. Filed 2026-12-17.
+| Priority | P2
+| Governs | link:../../12-design/adr/ADR-102-anvai-lake-io-adoption-and-arrow-dataframe-seam.adoc[ADR-102] D4, D7; owning contracts pgdatalake 23, 02c, 02e, 01k and 06h at https://github.com/anvai-labs/pgdatalake/blob/bd61f878f1cd0ebb2dd61a102e05ff8e8c451e68/specs/lakehouse/modules/06h-lake-io-frame.md[`bd61f878f1c`]
+| Depends on | 06h F2 (ScanUnit) and Group 4 (Meter and ObjectIo ports)
+| Stop condition | Stop if ledger reconciliation fails or parallel tiles change the result multiset.
+|===
+
+== Problem
+
+The Anvai S3 route uses its own transport and per-attempt meter, outside
+the ADR-100 HTTP-boundary meter. `IopsBudget` coalescing (ADR-062, and
+ADR-073 which is Proposed and must check overlap with ADR-085) overlaps
+Anvai's read windows (pgdatalake 02c, 02e), and the ADR-085 warm tier
+overlaps its disk tier. On the published path `native_tiles` runs one
+partition (`scan.rs` declares `UnknownPartitioning(1)`, `mod.rs` sets one
+target partition) with its own pull scheduler. `ExecutionOperator::split_parallel`
+is consumed only by the TD-OLAP-12 morsel scheduler, which is default-off
+and serves only `ParquetScanOperator`.
+
+== Plan
+
+. Implement Anvai's Meter and ObjectIo ports with ProximaDB's metered
+  client, so every Anvai object request produces one or more ADR-100
+  ledger entries in the same read attempt's trace: one per HTTP attempt,
+  including client retries and LIST pages beyond the first. Credential
+  requests follow ADR-100 D2a. An Anvai request future polled on a helper
+  thread or a host `Spawn` task carries the read attempt's trace by capturing
+  `io_trace::current_handle()` on the authorizing task and re-entering it
+  with `io_trace::scope_with_handle`. Anvai receipts stay diagnostic.
+. Name one coalescing owner per path and one disk budget per node when
+  ProximaDB and an Anvai cache share a host.
+. Make `native_tiles` scans multi-partition from host-minted ScanUnits
+  over Anvai tiles in its own scheduler, or route them into the morsel
+  scheduler. Prove stable, disjoint coverage first: ProximaDB, as the
+  minting host, rejects overlapping or duplicate coverage before dispatch,
+  and every 06h F2 refusal happens before any data-object request (06h F2).
+
+== Acceptance
+
+On a mixed workload, for each Anvai read attempt, the ADR-100 entries
+attributed to it equal its Anvai requests plus the recorded client
+retries and LIST pages beyond the first, with bytes matching. An
+unexplained difference
+fails. Multi-partition scans return the same multiset as one partition,
+including deletes and NULLs. An overlapping or duplicate unit set is
+rejected before dispatch, and each 06h F2 refusal vector issues no data-object request.

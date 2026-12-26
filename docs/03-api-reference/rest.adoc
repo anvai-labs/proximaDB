@@ -174,16 +174,12 @@ the async embedding drainer — coerces records to the collection's
 canonical precision before WAL append, and compaction preserves it
 through rewrites.
 
-Observability: `proximadb_embedding_precision_canonical_bytes` exposes
-the per-(collection, precision) byte total at the
-`/metrics/prometheus` endpoint. Operators can verify a collection is
-storing fp16 by scraping after some ingest:
-
-[source,bash]
-----
-curl -s http://localhost:5678/metrics/prometheus | grep canonical_bytes
-# proximadb_embedding_precision_canonical_bytes{collection="embeddings_fp16",precision="fp16"} N
-----
+Observability: the counter `proximadb_embedding_ingested_bytes_total` at
+`/metrics/prometheus` shows the embedding bytes written per tenant, collection
+and precision. See
+xref:../05-concepts/embedding-precision.adoc#_verifying_the_storage_win[Verifying the storage win]
+for how to read it, and `stats.storage_size_bytes` of
+`GET /api/v2/collections/{name}` for the space a collection takes at rest.
 
 NOTE: `/metrics/prometheus` and `/metrics/json` are operator endpoints: their
 series carry every tenant's `tenant_id` and collection names. With

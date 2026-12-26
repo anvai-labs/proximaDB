@@ -187,7 +187,7 @@ impl IdMapIndex {
             let table = self
                 .id_table
                 .read()
-                .expect("IdMapIndex::id_table read lock poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut seen_in_call: std::collections::HashSet<u64> =
                 std::collections::HashSet::with_capacity(n);
             for &id in ids {
@@ -214,7 +214,7 @@ impl IdMapIndex {
         let mut table = self
             .id_table
             .write()
-            .expect("IdMapIndex::id_table write lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         table.id_to_slot.reserve(n);
         for (i, &id) in ids.iter().enumerate() {
             table.id_to_slot.insert(id, base_slot + i);
@@ -236,7 +236,7 @@ impl IdMapIndex {
         let mut table = self
             .id_table
             .write()
-            .expect("IdMapIndex::id_table write lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let slot = match table.id_to_slot.remove(&id) {
             Some(s) => s,
             None => return Ok(false),
@@ -295,7 +295,7 @@ impl IdMapIndex {
         let mut table = self
             .id_table
             .write()
-            .expect("IdMapIndex::id_table write lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         table.slot_to_id.clear();
         table.id_to_slot.clear();
     }
@@ -346,7 +346,7 @@ impl IdMapIndex {
             let t = self
                 .id_table
                 .read()
-                .expect("IdMapIndex::id_table read lock poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if t.slot_to_id.len() != n_vectors {
                 return Err(TurboQuantError::InvalidFileFormat(format!(
                     "ID table size {} != inner store n_vectors {}",
@@ -447,7 +447,7 @@ impl IdMapIndex {
         let mut table = self
             .id_table
             .write()
-            .expect("IdMapIndex::id_table write lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         table.slot_to_id = persisted.ids;
         table.id_to_slot = id_to_slot;
         Ok(())
@@ -468,7 +468,7 @@ impl IdMapIndex {
         let table = self
             .id_table
             .read()
-            .expect("IdMapIndex::id_table read lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out = Vec::with_capacity(inner_hits.len());
         for (score, slot) in inner_hits {
             // The inner store guarantees in-range slots for the

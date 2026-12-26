@@ -1,0 +1,225 @@
+name: Native Iceberg reader
+
+# The optional adapter has its own lockfile and is outside the server workspace.
+on:
+  pull_request:
+  push:
+    branches: [develop]
+    paths:
+      - 'integrations/anvai-reader/Cargo.lock'
+      - 'integrations/anvai-reader/qualification/native-sql/Cargo.lock'
+      - '.github/actions/rust-setup/**'
+      - '.github/workflows/native-reader.yml'
+      - '.cargo/**'
+      - 'rust-toolchain*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-reader-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Classify native reader changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      fixture: ${{ steps.lanes.outputs.fixture }}
+      root: ${{ steps.lanes.outputs.root }}
+      host: ${{ steps.lanes.outputs.host }}
+      reader: ${{ steps.lanes.outputs.reader }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: python3 -m unittest discover -s scripts -p test_native_reader_ci.py
+      - id: lanes
+        run: python3 scripts/native_reader_ci.py
+
+  fixture:
+    name: Validate native SQL fixture and receipts
+    needs: changes
+    if: needs.changes.outputs.fixture == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install -r integrations/anvai-reader/qualification/native-sql/requirements.txt
+          python -m unittest discover -s scripts/bench -p test_sql_corpus.py
+          python -m unittest discover -s integrations/anvai-reader/qualification/native-sql
+
+  native-rust:
+    name: Build and test the native SQL planner and PGWire
+    needs: changes
+    if: needs.changes.outputs.root == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # Match the dev-test cache writer in ci.yml. Setting CARGO_BUILD_JOBS here
+    # changes the rust-cache key before setup restores dependencies.
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: rustfmt
+          shared-key: 'dev-test'
+          save-if: false
+          add-job-id-key: false
+          install-nextest: 'true'
+          apt-packages: 'g++ libssl-dev pkg-config protobuf-compiler'
+      - name: Reserve swap for the root test binary
+        run: |
+          sudo fallocate -l 12G /mnt/swapfile-native
+          sudo chmod 600 /mnt/swapfile-native
+          sudo mkswap /mnt/swapfile-native
+          sudo swapon /mnt/swapfile-native
+          free -h
+          df -h / /mnt
+      - name: Test PGWire translator
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: cargo test --locked -p proximadb-pgwire-translator
+      - name: Test opt-in plans, native execution and transport
+        # The root lib-test build shares the unit lane's memory constraints.
+        # Serialize compilation while retaining both nextest workers.
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          cargo nextest run --locked -p proximadb --lib --features native-sql-tiles \
+            --profile unit --test-threads=2 \
+            -E 'test(datafusion::native_tiles) | test(datafusion::logical_lowering) | test(network::postgres::protocol::) | test(network::arrow_ipc::service::native::) | test(network::postgres::relational_pipeline::tests) | test(query::execution::datafusion_engine::constant_select::tests)'
+
+  qualification-host:
+    name: Link PGWire to the pinned reader and test the qualification host
+    needs: changes
+    if: needs.changes.outputs.host == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: rustfmt
+          use-cache: 'false'
+          apt-packages: 'g++ libssl-dev pkg-config protobuf-compiler'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: 'v2-rust'
+          shared-key: native-qualification-host
+          workspaces: integrations/anvai-reader/qualification/native-sql -> target
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
+      - run: cargo fmt --manifest-path integrations/anvai-reader/qualification/native-sql/Cargo.toml --check
+      - name: Reserve swap for linking the server and reader
+        run: |
+          sudo fallocate -l 12G /mnt/swapfile-host
+          sudo chmod 600 /mnt/swapfile-host
+          sudo mkswap /mnt/swapfile-host
+          sudo swapon /mnt/swapfile-host
+      - run: cargo test --locked --manifest-path integrations/anvai-reader/qualification/native-sql/Cargo.toml
+
+  local-reader:
+    name: Native reader controls and published Iceberg fixture
+    needs: changes
+    if: needs.changes.outputs.reader == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: integrations/anvai-reader
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: rustfmt, clippy
+          use-cache: 'false'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: 'v2-rust'
+          shared-key: local-native-iceberg-reader
+          workspaces: integrations/anvai-reader -> target
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pyarrow==20.0.0 avro-python3==1.10.2
+      # The runtime stays on its Cargo pin. Only the failure harness and
+      # v1 vector come from the separate, immutable conformance revision.
+      - uses: actions/checkout@v7
+        with:
+          repository: anvai-labs/pgdatalake
+          ref: c18d1caf7c5c841c12da4e5c947c106f58fb0bc7
+          path: reader-oracle
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /specs/lakehouse/modules/fixtures/embedded-reader-v1.json
+            /src/test/lakehouse/fixtures/embedded_reader_fixture.py
+            /src/test/lakehouse/fixtures/recorded_stream_check.py
+            /src/test/lakehouse/fixtures/validation_origin.py
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --lib --test controls --test published
+      - name: Check partial delivery, cancellation and fresh pipeline recovery
+        run: python tests/terminal.py "$GITHUB_WORKSPACE/reader-oracle"
+      - name: Check pinned local and catalog fixtures, including spill
+        run: |
+          mkdir -p target/spill
+          TMPDIR="$PWD/target/spill" python tests/fixture.py --catalog-cache
+
+  native-sql:
+    name: Native SQL tiles and PGWire contracts
+    needs: [changes, fixture, native-rust, qualification-host, local-reader]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all selected native reader checks
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          FIXTURE: ${{ needs.fixture.result }}
+          NATIVE_RUST: ${{ needs.native-rust.result }}
+          HOST: ${{ needs.qualification-host.result }}
+          READER: ${{ needs.local-reader.result }}
+          FIXTURE_SELECTED: ${{ needs.changes.outputs.fixture }}
+          NATIVE_RUST_SELECTED: ${{ needs.changes.outputs.root }}
+          HOST_SELECTED: ${{ needs.changes.outputs.host }}
+          READER_SELECTED: ${{ needs.changes.outputs.reader }}
+        run: |
+          test "$CHANGES" = success
+          for lane in FIXTURE NATIVE_RUST HOST READER; do
+            selected=${lane}_SELECTED
+            case "${!selected}:${!lane}" in
+              true:success|false:skipped) ;;
+              *) echo "::error::$lane selected=${!selected} concluded=${!lane}"; exit 1 ;;
+            esac
+          done

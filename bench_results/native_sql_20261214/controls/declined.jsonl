@@ -1,0 +1,12 @@
+{"name":"unsupported_timestamp","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}
+{"name":"unsupported_stats","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}
+{"name":"unsupported_caret","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}
+{"name":"unsupported_interval_precision","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}
+{"name":"unsupported_scale","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}
+{"name":"unsupported_window_distinct","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}
+{"name":"unsupported_time","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}
+{"name":"unsupported_interval","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}
+{"name":"unsupported_timezone","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}
+{"name":"unsupported_date_hour","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}
+{"name":"unsupported_untyped_lag","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}
+{"name":"unsupported_short_interval","native":{"step":"Parse","state":"0A000","why":"ERROR:  unsupported published statement or parameter type\n"}}

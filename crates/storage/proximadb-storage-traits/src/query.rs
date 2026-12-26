@@ -71,7 +71,7 @@ impl RlsRecordPredicate {
 /// - `core::search::SearchPlan` - Used for search planning/optimization
 /// - `core::service_types::SearchRequest` - Used for API request representation
 ///
-/// Used by: Storage engines (SST, NOVA, NOVA, SWIFT, RAPTOR)
+/// Used by: Storage engines (SST, NOVA, NOVA, RAPTOR)
 /// Created by: VectorOperationsService.execute_search_internal()
 ///
 /// Design principles:
@@ -283,13 +283,17 @@ impl StorageQueryContext {
                 proximadb_proto::proximadb_v1::StorageEngine::Sst => StorageFormatStrategy::Sst,
                 proximadb_proto::proximadb_v1::StorageEngine::Nova => StorageFormatStrategy::Nova,
                 proximadb_proto::proximadb_v1::StorageEngine::Helix => StorageFormatStrategy::Helix,
-                proximadb_proto::proximadb_v1::StorageEngine::Swift => StorageFormatStrategy::Swift,
                 proximadb_proto::proximadb_v1::StorageEngine::Raptor => {
                     StorageFormatStrategy::Raptor
                 }
                 proximadb_proto::proximadb_v1::StorageEngine::Tst => {
                     StorageFormatStrategy::TimeSeries
                 }
+                // SWIFT was removed (ADR-096 §3). The wire value is kept and the
+                // engine factory rejects it, so a record that holds it is never
+                // served; this answer is only the SST baseline for a caller that
+                // asks before the factory does.
+                proximadb_proto::proximadb_v1::StorageEngine::Swift => StorageFormatStrategy::Sst,
                 _ => StorageFormatStrategy::Sst,
             });
 

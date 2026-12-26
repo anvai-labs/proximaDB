@@ -319,11 +319,50 @@ pub enum JoinKind {
     /// emitted only when the ON predicate is FALSE for EVERY right row;
     /// any TRUE (match) OR NULL/UNKNOWN (the probe key is NULL, or the
     /// build side contains a NULL key) excludes it. So `x NOT IN (S)` is
-    /// empty when S contains any NULL, and a NULL `x` is never emitted.
+    /// empty when S contains any NULL. An empty S admits even a NULL x.
     AntiNullAware,
 }
 
 impl JoinKind {
+    /// Keep logical output order and widen only the sides that can receive
+    /// NULL padding. Do not construct right fields for left-only results.
+    pub fn output_columns<T>(
+        self,
+        mut left: Vec<T>,
+        right: impl FnOnce() -> Vec<T>,
+        mut make_nullable: impl FnMut(&mut T),
+    ) -> Vec<T> {
+        let (pad_left, pad_right) = match self {
+            Self::Semi | Self::Anti | Self::AntiNullAware => return left,
+            Self::Inner | Self::Cross => (false, false),
+            Self::Left => (false, true),
+            Self::Right => (true, false),
+            Self::Full => (true, true),
+        };
+        let mut right = right();
+        if pad_left {
+            left.iter_mut().for_each(&mut make_nullable);
+        }
+        if pad_right {
+            right.iter_mut().for_each(make_nullable);
+        }
+        left.extend(right);
+        left
+    }
+
+    /// Schema shared by logical planning, physical planning and row execution.
+    pub fn output_schema(
+        self,
+        left: RelationalSchema,
+        right: impl FnOnce() -> RelationalSchema,
+    ) -> RelationalSchema {
+        RelationalSchema::new(self.output_columns(
+            left.columns,
+            || right().columns,
+            |column| column.nullable = true,
+        ))
+    }
+
     pub fn as_str(self) -> &'static str {
         use JoinKind::*;
         match self {
@@ -585,45 +624,7 @@ impl LogicalNode {
             ),
             LogicalNode::Join {
                 left, right, kind, ..
-            } => {
-                let mut cols = left.output_schema().columns;
-                let right_cols = right.output_schema().columns;
-                // Outer-join sides get `nullable = true` for the
-                // possibly-NULL columns.
-                let (left_nullable, right_nullable) = match kind {
-                    JoinKind::Inner
-                    | JoinKind::Cross
-                    | JoinKind::Semi
-                    | JoinKind::Anti
-                    | JoinKind::AntiNullAware => (false, false),
-                    JoinKind::Left => (false, true),
-                    JoinKind::Right => (true, false),
-                    JoinKind::Full => (true, true),
-                };
-                if left_nullable {
-                    for c in &mut cols {
-                        c.nullable = true;
-                    }
-                }
-                // Semi/Anti/null-aware-anti joins emit only the left side.
-                if matches!(
-                    kind,
-                    JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
-                ) {
-                    return RelationalSchema::new(cols);
-                }
-                let right_cols: Vec<ColumnInfo> = right_cols
-                    .into_iter()
-                    .map(|mut c| {
-                        if right_nullable {
-                            c.nullable = true;
-                        }
-                        c
-                    })
-                    .collect();
-                cols.extend(right_cols);
-                RelationalSchema::new(cols)
-            }
+            } => kind.output_schema(left.output_schema(), || right.output_schema()),
             LogicalNode::Aggregate {
                 group_by,
                 aggregates,
@@ -806,14 +807,12 @@ impl LogicalNode {
             LogicalNode::Distinct { input } => input.validate(),
             LogicalNode::AssertMaxOneRow { input } => input.validate(),
             LogicalNode::Union { inputs, .. } => {
-                if inputs.is_empty() {
+                let Some((first, rest)) = inputs.split_first() else {
                     return Ok(());
-                }
-                let mut iter = inputs.iter();
-                let first = iter.next().unwrap();
+                };
                 first.validate()?;
                 let first_schema = first.output_schema();
-                for (idx_input, other) in iter.enumerate() {
+                for other in rest {
                     other.validate()?;
                     let other_schema = other.output_schema();
                     if first_schema.len() != other_schema.len() {
@@ -836,7 +835,6 @@ impl LogicalNode {
                             });
                         }
                     }
-                    let _ = idx_input;
                 }
                 Ok(())
             }

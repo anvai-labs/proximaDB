@@ -89,9 +89,8 @@ pub(super) fn validate_external_schema(
                         | DataType::Date32
                         | DataType::Decimal128(_, _)
                 )
-                || crate::query::execution::datafusion_engine::arrow_type_to_proxima(
-                    field.data_type(),
-                ) != column.data_type
+                || crate::query::execution::arrow_rows::arrow_type_to_proxima(field.data_type())
+                    != column.data_type
         })
     {
         anyhow::bail!(

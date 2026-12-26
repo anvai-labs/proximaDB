@@ -9,6 +9,8 @@
 [.lead]
 **Why HELIX exists and how spatial locality transforms vector search**
 
+NOTE: The table of cases where HELIX is the wrong choice, and the related-engines list, name SWIFT. That engine was removed on 2026-12-22 (#2764). Engine tiers: link:../../SUPPORTED_SURFACE.adoc[the support contract].
+
 == Design Philosophy
 
 === The Problem HELIX Solves
@@ -79,9 +81,9 @@ HELIX chooses Hilbert over Z-order because **locality quality is paramount** - t
 | Uses global WAL; avoids duplicate write buffering
 | Slightly higher flush latency (acceptable for read-optimized workload)
 
-| **5-stage progressive search**
-| Each stage is cheaper than the next; eliminate candidates early
-| Complexity; tuning difficulty
+| **Prune blocks, then scan at full precision**
+| One scan serves every search mode, so metric, filter and record versions are handled once
+| A block that is read is read whole
 |===
 
 == Architecture Overview
@@ -249,64 +251,35 @@ graph LR
 | PCA model drift makes HELIX suboptimal
 |===
 
-== Progressive Search: The 5-Stage Pipeline
+== Search: Prune, Then Scan
 
-=== Why Five Stages?
+Every search mode runs the same scan. It ranks by the metric of the request, applies
+the filter, and keeps the newest copy of each record among the rows it reads.
 
-Each stage is exponentially cheaper than the next. Early elimination saves expensive computation.
+. **Files.** A file whose Hilbert range is far from the query's key is skipped.
+  Exact search reads every file. So does the default mode on a collection of at most
+  64 MiB of vectors and 100,000 records, and an explicit approximate search over
+  several files, because a skipped file or block could hold the newer copy of a record.
+. **Blocks.** Blocks are selected as described below. The searches named
+  above read every block. The default mode on a larger collection skips files and blocks
+  and can return a superseded copy (TD-DELVEC-2).
+. **Records.** Each record of a selected block is filtered and scored on its
+  full-precision vector.
 
-[source,mermaid]
-----
-%%{init: {"theme": "neutral"}}%%
-flowchart TB
-    subgraph S1["Stage 1: Hilbert Range (SSTable level)"]
-        A[1000 SSTables] -->|Hilbert distance| B[100 SSTables]
-    end
-
-    subgraph S2["Stage 2: Binary Quantization (1-bit)"]
-        B -->|Hamming distance| C[10K candidates]
-    end
-
-    subgraph S3["Stage 3: INT8 Quantization (8-bit)"]
-        C -->|SIMD L2| D[1K candidates]
-    end
-
-    subgraph S4["Stage 4: PQ8 Product Quantization"]
-        D -->|Lookup tables| E[100 candidates]
-    end
-
-    subgraph S5["Stage 5: FP32 Reranking"]
-        E -->|Full precision L2| F[Top-K Results]
-    end
-
-    style S1 fill:#e6f3ff,stroke:#4a90e2
-    style S2 fill:#fff3e6,stroke:#f4a261
-    style S3 fill:#e6ffe6,stroke:#93c47d
-    style S4 fill:#ffe6f3,stroke:#e066a0
-    style S5 fill:#f3e6ff,stroke:#9066e0
-----
-
-|===
-| Stage | Compression | Distance | Cost per Vector | Purpose
-
-| Hilbert Range | N/A | Key subtraction | ~10ns | Skip entire files
-| Binary | 768→96 bits | Hamming | ~5ns | Ultra-fast coarse filter
-| INT8 | 768→768 bytes | SIMD L2 | ~50ns | Balance speed/accuracy
-| PQ8 | 768→32 bytes | LUT lookup | ~100ns | High compression filter
-| FP32 | 768×4 bytes | Full L2 | ~500ns | Final precise ranking
-|===
+There is no quantized stage: segments do not store quantized vectors.
 
 === Block-Level Centroid Selection
 
-Within each SSTable, HELIX selects `max(3, sqrt(n))` blocks closest to query:
+Within an SSTable of at least 100 blocks, HELIX selects `max(3, sqrt(n))` blocks closest to the query
+by default; `nprobe` raises that number. A smaller file is read whole.
 
 [source,text]
 ----
 Query vector → PCA project → Hilbert encode → Query key
 
 For each SSTable in Hilbert range:
-    1. Load block centroids from index
-    2. Compute distance: query_centroid → each block_centroid
+    1. Load block centroids from the file header
+    2. Rank the blocks by centroid distance under the request's metric
     3. Select sqrt(num_blocks) closest blocks
     4. Scan only selected blocks for candidates
 
@@ -530,7 +503,7 @@ enable_liquid_clustering = true  # Learn from query patterns
 [source,bash]
 ----
 # See Hilbert pruning decisions
-RUST_LOG=proximadb::storage::engines::impls::helix::progressive_search=debug
+RUST_LOG=proximadb::storage::engines::helix::proxima=debug
 
 # Trace PCA training
 RUST_LOG=proximadb::storage::engines::impls::helix::pca_manager=trace
@@ -544,7 +517,7 @@ RUST_LOG=proximadb::storage::engines::impls::helix::compaction=debug
 1. **Spatial locality through Hilbert curves** - Adjacent vectors in N-dim stay adjacent in 1D storage
 2. **PCA dimensionality reduction** - Make Hilbert tractable for high-dimensional vectors
 3. **Per-collection PCA models** - Optimal projection for each data distribution
-4. **5-stage progressive search** - Eliminate candidates with increasingly expensive operations
+4. **Prune, then scan** - Skip files and blocks, score the rest at full precision
 5. **Hilbert-aware compaction** - Maintain spatial locality as data grows
 
 ---

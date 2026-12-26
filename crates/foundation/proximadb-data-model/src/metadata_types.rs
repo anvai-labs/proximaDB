@@ -159,7 +159,7 @@ impl TypedMetadata {
     /// This method should be used when loading metadata from storage
     pub async fn from_json_map_interned(
         json_map: HashMap<String, serde_json::Value>,
-        interner: &proximadb_interner::StringInterner,
+        interner: &crate::StringInterner,
     ) -> Self {
         let mut map = HashMap::with_capacity(json_map.len());
         for (key, value) in json_map {

@@ -5,7 +5,7 @@
 //!
 //! - **SST Engine**: Z-order (Morton) curve - fast, simple
 //! - **HELIX Engine**: Hilbert curve - better locality, orthogonal traversal
-//! - **SWIFT Engine**: AdaCurve - learned, data-adaptive curves
+//! - **AdaCurve**: learned, data-adaptive curves (no live engine selects it; it was SWIFT's)
 //!
 //! Each engine implements this trait with its own curve type while sharing
 //! the common pruning and encoding infrastructure.
@@ -26,7 +26,7 @@
 //!    ┌───────────┐       ┌───────────┐       ┌───────────┐
 //!    │  Z-Order  │       │  Hilbert  │       │ AdaCurve  │
 //!    │  Encoder  │       │  Encoder  │       │  Encoder  │
-//!    │   (SST)   │       │  (HELIX)  │       │  (SWIFT)  │
+//!    │   (SST)   │       │  (HELIX)  │       │ (unused)  │
 //!    └───────────┘       └───────────┘       └───────────┘
 //! ```
 
@@ -44,7 +44,7 @@ pub enum CurveType {
     Hilbert,
 
     /// Adaptive curve: Learned from data distribution
-    /// Used by SWIFT engine
+    /// Not selected by a live engine (it was the removed SWIFT engine's curve)
     AdaCurve,
 }
 
@@ -71,7 +71,7 @@ impl CurveType {
 /// Trait for spatial curve encoding used by storage engines
 ///
 /// This trait abstracts over different space-filling curve implementations
-/// to enable unified block-level pruning across SST, HELIX, and SWIFT engines.
+/// to enable unified block-level pruning across SST and HELIX engines.
 pub trait SpatialCurveEncoder: Send + Sync {
     /// Get the curve type
     fn curve_type(&self) -> CurveType;

@@ -58,7 +58,7 @@ impl VectorExtractor for RaptorExtractor {
         }
 
         // ID filter as a set, built once per extraction (was: a linear
-        // `ids.contains` per record — TD-DSEFF-1 parity with sst/nova/swift).
+        // `ids.contains` per record — TD-DSEFF-1 parity with sst/nova).
         let id_filter = crate::storage::trait_components::extractor::build_id_filter(
             request.vector_ids.as_ref(),
         );

@@ -21,7 +21,7 @@ use crate::storage::persistence::filesystem::FilesystemFactory;
 
 /// Canonical storage engine type (re-exported from `proximadb-storage-common` via
 /// `core::types`). The previous local 7-variant copy was consolidated into the
-/// single source of truth — variant sets were identical (SST/NOVA/SWIFT/
+/// single source of truth — variant sets were identical (SST/NOVA/
 /// HELIX/RAPTOR/TST). The dead `from_proto`/`from_str_uppercase`/`file_extension`
 /// helpers had no external callers and were dropped (proto bridging lives on the
 /// canonical type and the proto-bridge impls in `background_flush_context`).
@@ -517,37 +517,6 @@ impl CompactionTaskBuilder {
         }
 
         Ok(None)
-    }
-
-    /// Get all compactable files for a collection (used by the columnar engines for size-based compaction)
-    pub async fn get_all_compactable_files(
-        collection_id: &str,
-        data_directory: &str,
-        extension: &str,
-        engine_type: StorageEngineType,
-        filesystem: Arc<FilesystemFactory>,
-    ) -> Result<Vec<String>> {
-        let file_discovery = CompactionFileDiscovery::new(filesystem);
-        let filtered_files = file_discovery
-            .discover_compactable_files(collection_id, data_directory, extension, engine_type)
-            .await?;
-
-        // Get all compactable files across all levels
-        let mut all_files = Vec::new();
-        for (_level, files) in filtered_files.compactable_files {
-            for file_meta in files {
-                all_files.push(file_meta.path);
-            }
-        }
-
-        if all_files.is_empty() && filtered_files.pending_count > 0 {
-            info!(
-                "⏸️ {} COMPACTION: All {} files are pending AXIS processing for collection {}",
-                engine_type, filtered_files.pending_count, collection_id
-            );
-        }
-
-        Ok(all_files)
     }
 }
 

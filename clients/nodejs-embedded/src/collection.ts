@@ -13,6 +13,7 @@ import type {
   ProximaRecord,
   VectorRecord,
   SearchResult,
+  Filter,
   JsonValue,
 } from "./types";
 import {
@@ -608,16 +609,17 @@ export class CollectionHandle {
   }
 
   /**
-   * Search vectors (convenience method)
+   * Search vectors (convenience method). `filter` is a built `Filter`: the
+   * REST search route cannot take an expression string.
    */
   async searchVectors(
     queryVector: number[],
     topK: number = 10,
-    filter?: string
+    filter?: Filter
   ): Promise<SearchResult[]> {
     const builder = this.search().vector(queryVector).topK(topK);
     if (filter) {
-      builder.filter(filter);
+      builder.withFilter(filter);
     }
     return await builder.execute();
   }

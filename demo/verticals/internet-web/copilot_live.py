@@ -26,15 +26,15 @@ Env: ``PROXIMADB_URL`` (default ``http://localhost:5678``). Pure stdlib (urllib)
 
 from __future__ import annotations
 
-import hashlib
-import json
-import math
 import os
-import time
-import urllib.error
-import urllib.request
-from datetime import datetime
+import sys
 from pathlib import Path
+
+# Add demo root to path for the shared copilot harness (utils import)
+demo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+sys.path.insert(0, demo_root)
+
+from utils.copilot_harness import Harness  # noqa: E402
 
 BASE = os.environ.get("PROXIMADB_URL", "http://localhost:5678").rstrip("/")
 DATA = Path(os.environ.get("DATA", Path(__file__).parent / "data"))
@@ -44,46 +44,18 @@ PM_COLL = "web_postmortems"
 BURST_THRESHOLD = 200.0  # a single-bucket 5xx volume this large is an incident, not noise
 ALERT_PAGE = "/pricing"  # the page the SRE was paged about
 
-
-# ── tiny REST client (stdlib) ───────────────────────────────────────────────────
-def _req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(f"{BASE}{path}", data=data, method=method,
-                                 headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return r.status, json.loads(r.read() or b"{}")
-    except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"{}")
-
-
-def api(method: str, path: str, body: dict | None = None, label: str = "") -> dict:
-    t = time.time()
-    status, resp = _req(method, path, body)
-    ms = (time.time() - t) * 1000
-    if label:
-        print(f"     [API {'✓' if 200 <= status < 300 else '✗'}] {method} {path}  ({status}, {ms:.0f} ms)")
-    return resp
-
-
-def embed(text: str, dim: int = EMB_DIM) -> list[float]:
-    v = [0.0] * dim
-    for tok in text.lower().replace("/", " ").replace(",", " ").replace(".", " ").split():
-        v[int(hashlib.md5(tok.encode()).hexdigest(), 16) % dim] += 1.0
-    norm = math.sqrt(sum(x * x for x in v)) or 1.0
-    return [round(x / norm, 6) for x in v]
-
-
-def unwrap(x):
-    return x["value"] if isinstance(x, dict) and "value" in x else x
-
-
-def iso_ms(iso: str) -> int:
-    return int(datetime.fromisoformat(iso).timestamp() * 1000)
-
-
-def _load(name: str):
-    return json.loads((DATA / name).read_text())
+# Shared copilot plumbing (REST client, hash embedding, prop unwrap, dataset
+# load, printer) bound to this vertical's constants; the hops below are unchanged.
+_harness = Harness(base_url=BASE, data_dir=DATA, emb_dim=EMB_DIM,
+                   separators=("/", ",", "."),
+                   analyst_role="sre", analyst_label="🧑‍💻 SRE",
+                   copilot_label="🛰️  copilot")
+api = _harness.api
+embed = _harness.embed
+unwrap = _harness.unwrap
+iso_ms = _harness.iso_ms
+_load = _harness._load
+say = _harness.say
 
 
 # ── setup (real ProximaDB writes) ───────────────────────────────────────────────
@@ -167,10 +139,6 @@ def trace_dependency_chain(entity) -> list[str]:
               label=f"Cypher trace dependency chain from {entity}")
     rows = res.get("data", {}).get("rows", [])
     return [r.get("node_id") or r.get("id") for r in rows]
-
-
-def say(role, text):
-    print(f"\n{'🧑‍💻 SRE' if role == 'sre' else '🛰️  copilot'}: {text}")
 
 
 def main() -> None:

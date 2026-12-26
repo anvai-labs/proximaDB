@@ -46,7 +46,9 @@ pub struct GetCounters {
     /// plan, while `io_trace.range_gets` is *measured* at the leaf. The two
     /// agreeing is the proof that neither is lying.
     pub batched_range_reads: AtomicU64,
-    /// Total bytes returned to callers (logical bytes).
+    /// Total bytes returned to callers at this port. A pinned wave is planned
+    /// above this port and arrives as individual physical ranges, including
+    /// any gap bytes. Its shared slices do not issue additional requests.
     pub bytes_read: AtomicU64,
     /// Bytes fetched but never returned — the gap over-read coalescing paid to
     /// save a request. Kept separate so `bytes_read` keeps meaning "what the
@@ -179,7 +181,7 @@ crate::forward_filesystem_impl! {
         filesystem_type, supports_mmap, write, publish_immutable_file, supports_bounded_local_file_write,
         write_local_file, write_if_absent, append, supports_append,
         supports_conditional_replace, delete, exists, metadata, list, create_dir,
-        create_dir_all, copy, move_file, sync, sync_file, sync_data, open_file,
+        create_dir_all, copy, copy_with_options, move_file, sync, sync_file, sync_data, open_file,
     ];
     {
         fn as_any(&self) -> &dyn std::any::Any {
@@ -202,6 +204,13 @@ crate::forward_filesystem_impl! {
             self.counters.range_reads.fetch_add(1, RELAXED);
             self.counters.bytes_read.fetch_add(bytes, RELAXED);
             Ok(buf)
+        }
+
+        async fn read_pinned_range(&self, request: crate::PinnedRange<'_>) -> FsResult<bytes::Bytes> {
+            let bytes = self.inner.read_pinned_range(request).await?;
+            self.counters.range_reads.fetch_add(1, RELAXED);
+            self.counters.bytes_read.fetch_add(bytes.len() as u64, RELAXED);
+            Ok(bytes)
         }
 
         fn range_coalesce_policy(&self) -> Option<crate::RangeCoalescePolicy> {

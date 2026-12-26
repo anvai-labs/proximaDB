@@ -4,11 +4,11 @@
 :toc: left
 :toclevels: 3
 :icons: font
-:last-updated: 2026-10-16
+:last-updated: 2026-12-23
 
 [cols="1,3"]
 |===
-| Status | **Proposed (2026-10-16).** Each decision is tracked by a `TD-PGOLTP-*` entry and ships default-OFF until its gate passes. **Implemented (opt-in):** D3 atomic COMMIT, as a group frame plus a staging decorator (TD-PGOLTP-1 S1–S2), and D1/D2 volume check, epoch log, fence and watchdog (TD-PGOLTP-2 S1–S2). Group commit, epoch stamping (S3) and D4–D8 are open.
+| Status | **Proposed (2026-10-16).** Why it stays Proposed (2026-12-23): link:ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] D2 accepts this ADR at level PG-OLTP-1 when that level's gates pass, and ADR-105 §3.1 plans no work beyond that level here. Each decision is tracked by a `TD-PGOLTP-*` entry and ships default-OFF until its gate passes. **Implemented (opt-in):** D3 atomic COMMIT, as a group frame plus a staging decorator (TD-PGOLTP-1 S1–S2), and D1/D2 volume check, epoch log, fence and watchdog (TD-PGOLTP-2 S1–S2). Group commit, epoch stamping (S3) and D4–D8 are open.
 | Date | 2026-10-16
 | Deciders | Vijaykumar Singh
 | Relates to | ADR-018 (pgwire SQL parity: this ADR is the storage design ADR-018 P3.B said MVCC "likely" needs), ADR-020 (canonical WAL authority), ADR-045 / ADR-046 (PAX durable core, LSN-coherent merge read), ADR-063 (object-store WAL recovery tokens), ADR-069 (local-disk WAL, tiered flush), ADR-072 (foundational contracts: F2 PK, F5 FK), ADR-084 D2 (multi-node coordination is commercial), ADR-094 (unified storage substrate)
@@ -355,6 +355,76 @@ consumer of D1/D2; they do not change unrelated OLTP surfaces or certify automat
   other. This is what lets `oltp-integrity` become **default ON** for relational tables.
 * **Autocommit statements** take the same path as a one-statement transaction. There is only one
   write path.
+
+[#_d3_pgwire_implicit_units]
+==== PgWire implicit units
+
+The protocol boundary in link:ADR-018-pgwire-sql-parity-roadmap.adoc#_amendment_2026_12_15_implicit_transaction_boundaries[ADR-018]
+needs an open staging transaction. The current batch coordinator already
+forks the normal DML service onto `StagingTableRecordStore`. Split start,
+statement execution and commit so the same coordinator can serve the batch
+caller and a connection driving one statement at a time.
+
+* Resolve the tenant, table identity and required foreign-key or cascade locks
+  before staging a statement. Keep a fixed tenant for the open unit. Record
+  actual scoped tables in its write summary, including cascade writes.
+  Retain the locks and leases through commit or abort. For an open unit
+  acquiring new locks, use a bounded acquisition
+  policy with a typed conflict and all-or-nothing release on abort. Sorted
+  acquisition of the new subset alone cannot avoid cycles with locks held
+  from earlier statements.
+* Keep staged mutations and deferred effects private. Bound their memory
+  as well as admitted SQL text. DML returns its actual result from staging.
+  Reads route through the transaction's staged view where supported by D4.
+  A route that cannot observe a required staged write must give a typed
+  refusal before it emits a result. Defer durable statistics and cache
+  invalidation to the commit outcome.
+* Hand a successful unit to the existing one-frame durable commit once.
+  Release its holds after apply or abort. Report an indeterminate commit
+  as `08007` and close the connection. Preserve WAL recovery and cache
+  invalidation on an indeterminate acknowledgement.
+  The task that owns append and apply also invalidates affected tenant and
+  table dependencies after success or an indeterminate outcome. It includes
+  submitted names and canonical targets from the staged writes, including
+  cascade children. A disconnected protocol waiter cannot cancel this step.
+* Qualify transactional DDL, COPY, and multi-batch table writes before
+  admitting them into an implicit unit. Existing legacy replay and direct
+  writers do not satisfy this contract. Preserve the opt-in atomic WAL
+  configuration while those paths and same-unit reads are qualified.
+* An open unit also needs lease ownership that survives repeated acquisition
+  on the same pod, including zero-row UPDATE and DELETE. Each guard holds one
+  reference to the resource at its acquired generation. Coordinate the last
+  holder's release with new acquisitions and renewal for that resource.
+  A process-owned worker can finish abandoned local cleanup independently of
+  lease renewal and unrelated resources. Once local ownership ends, a failed
+  or interrupted tombstone leaves durable expiry as the fallback.
+  Publish a release only for the same durable generation, with the lease
+  manifest's expected-parent check. A delayed guard from an older generation
+  must leave newer ownership intact. Expiry or a fenced renewal ends the
+  transaction's write authority. Cover the durable append with the writer
+  fence through apply.
+* Exercise contention between statements, release of one of two live holds,
+  delayed release after reacquisition, and renewal racing the last release.
+  Test commit-owned cache invalidation after the protocol waiter disconnects.
+  Live-delete publication needs the commit LSN from the durable frame, so
+  qualify that publication only after commit.
+
+==== Retained DML lease generations at append
+
+Atomic DML passes its retained lease guards through the record-store route to
+the framed WAL. After obtaining the append lock, the WAL reads the current
+lease for each distinct acquired resource and generation. The owner,
+generation and lease identity must match, and all confirmed expiries must
+still be live after the last read. An ended or replaced generation refuses
+the unit with `40001` before any frame bytes are written.
+
+This check qualifies admission to the local WAL under the deployment's
+writer-ownership contract. Storage-enforced epoch publication remains a D2
+requirement for shared volumes. Binding every staged batch to its resolved guard remains part of
+implicit-unit qualification. The separate volume writer fence continues
+through WAL acknowledgement and record apply. The current PgWire DML
+constructor has no table lease service. This slice qualifies the
+lease-enabled coordinator and catalog route before that service is wired.
 
 === D4 — Snapshot = commit LSN; MVCC in the memtable; row-level locks
 

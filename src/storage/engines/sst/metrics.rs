@@ -109,7 +109,15 @@ lazy_static! {
     );
     pub static ref PAX_DEFERRED_REHYDRATE_RETRIES: IntCounter = counter(
         "proximadb_pax_deferred_rehydrate_retries_agg_total",
-        "Vector searches re-run on the per-segment path because a merged winner could not be rehydrated (O1)",
+        "Vector searches re-run on the per-segment path because the deferred resolve failed: a merged winner that could not be rehydrated, or an exact final polish that could not read its rows (O1, ADR-104 D7)",
+    );
+    pub static ref PAX_POLISH_SEARCHES: IntCounter = counter(
+        "proximadb_pax_polish_searches_agg_total",
+        "Vector searches whose merged top c·k were re-scored from the exact tier (ADR-104 D7, mode 3)",
+    );
+    pub static ref PAX_POLISH_RESCORED: IntCounter = counter(
+        "proximadb_pax_polish_rescored_agg_total",
+        "Merged candidates re-scored from the exact tier by an exact final polish (ADR-104 D7, mode 3)",
     );
     pub static ref STAGE_F_REGION_E: IntCounter = counter(
         "proximadb_stage_f_region_e_agg_total",
@@ -155,9 +163,9 @@ lazy_static! {
 
 /// Tier label for the per-tier aggregate counters. Must stay in sync with the
 /// SST `CacheTier` declaration order (the io_trace `tier_get_ops` index
-/// contract): IdxA, Ctl, Meta, ProbeA, Surv, OID, FiltD, Rehyd.
+/// contract): IdxA, Ctl, Meta, ProbeA, Surv, OID, FiltD, Rehyd, Polsh.
 pub const TIER_LABELS: [&str; crate::observability::io_trace::PAX_TIER_COUNT] = [
-    "IdxA", "Ctl", "Meta", "ProbeA", "Surv", "OID", "FiltD", "Rehyd",
+    "IdxA", "Ctl", "Meta", "ProbeA", "Surv", "OID", "FiltD", "Rehyd", "Polsh",
 ];
 
 /// Record a coarse-probe outcome to the aggregate operator surface. Mirrors the

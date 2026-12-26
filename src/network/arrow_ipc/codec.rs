@@ -196,6 +196,8 @@ impl FlightSearchTicket {
             collection_id: self.collection_id.clone(),
             query_vector: self.query_vector.clone(),
             top_k: self.top_k,
+            shortlist_multiplier: None,
+            nprobe: None,
             filters,
         })
     }
@@ -1484,6 +1486,8 @@ mod tests {
             version: None,
             timestamp: None,
             source: None,
+            created_at_ns: 0,
+            updated_at_ns: 0,
         }
     }
 

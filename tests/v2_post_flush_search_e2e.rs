@@ -22,142 +22,62 @@
 //!     filter enforcement reads via `list_all_records_with_tenant_context`).
 
 use std::collections::BTreeSet;
-use std::net::TcpListener;
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use serde_json::json;
-use tempfile::TempDir;
 use tokio::time::sleep;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::TestPgServer;
+
+/// Drain the collection's WAL/memtable into persisted storage so the next
+/// read cannot be served from memory.
+async fn force_flush(server: &TestPgServer, collection: &str) -> anyhow::Result<()> {
+    server.db().force_flush_collection(collection).await
 }
 
-struct TestServer {
-    rest_port: u16,
-    db: Option<ProximaDB>,
-    _tmp_data: TempDir,
+/// Every `*.pax` file under the server's data dir, sorted.
+fn persisted_pax_files(server: &TestPgServer) -> Vec<String> {
+    fn visit(path: &std::path::Path, files: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, files);
+            } else if path.extension().is_some_and(|ext| ext == "pax") {
+                files.push(path.display().to_string());
+            }
+        }
+    }
+    let mut files = Vec::new();
+    visit(server.data_dir(), &mut files);
+    files.sort();
+    files
 }
 
-impl TestServer {
-    async fn start() -> anyhow::Result<Self> {
-        let rest_port = free_port();
-        let tmp_data = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp_data.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = free_port();
-        config.api.arrow_flight_port = free_port();
-        config.api.pg_port = Some(free_port());
-        config.api.unified_mode = false;
-        config.storage.storage_locations = vec![proximadb::core::config::StorageLocation {
-            url: format!("file://{}", tmp_data.path().display()),
-            ..Default::default()
-        }];
-        config.storage.wal_config.write_buffer_directory =
-            format!("file://{}/wal", tmp_data.path().display());
-
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()?;
-        let health_url = format!("http://127.0.0.1:{}/health", rest_port);
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match http.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => break,
-                _ => {
-                    if std::time::Instant::now() > deadline {
-                        anyhow::bail!("REST didn't become ready in 15s");
-                    }
-                    sleep(Duration::from_millis(100)).await;
-                }
+/// Every file under the server's data dir, sorted.
+fn persisted_files(server: &TestPgServer) -> Vec<String> {
+    fn visit(path: &std::path::Path, files: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, files);
+            } else {
+                files.push(path.display().to_string());
             }
         }
-
-        Ok(Self {
-            rest_port,
-            db: Some(db),
-            _tmp_data: tmp_data,
-        })
     }
-
-    fn base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-
-    /// Drain the collection's WAL/memtable into persisted storage so the next
-    /// read cannot be served from memory.
-    async fn force_flush(&self, collection: &str) -> anyhow::Result<()> {
-        self.db
-            .as_ref()
-            .expect("db present")
-            .force_flush_collection(collection)
-            .await
-    }
-
-    fn persisted_pax_files(&self) -> Vec<String> {
-        fn visit(path: &std::path::Path, files: &mut Vec<String>) {
-            let Ok(entries) = std::fs::read_dir(path) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    visit(&path, files);
-                } else if path.extension().is_some_and(|ext| ext == "pax") {
-                    files.push(path.display().to_string());
-                }
-            }
-        }
-
-        let mut files = Vec::new();
-        visit(self._tmp_data.path(), &mut files);
-        files.sort();
-        files
-    }
-
-    fn persisted_files(&self) -> Vec<String> {
-        fn visit(path: &std::path::Path, files: &mut Vec<String>) {
-            let Ok(entries) = std::fs::read_dir(path) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    visit(&path, files);
-                } else {
-                    files.push(path.display().to_string());
-                }
-            }
-        }
-
-        let mut files = Vec::new();
-        visit(self._tmp_data.path(), &mut files);
-        files.sort();
-        files
-    }
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
+    let mut files = Vec::new();
+    visit(server.data_dir(), &mut files);
+    files.sort();
+    files
 }
 
 fn http_client() -> reqwest::Client {
@@ -204,9 +124,9 @@ async fn unflushed_batch_count(collection_id: &str) -> usize {
 /// return the same top-1 hit before AND after a forced flush.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_vector_search_survives_flush() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_flush_vec");
     let dim: usize = 8;
     let n: usize = 5;
@@ -306,7 +226,7 @@ async fn v2_vector_search_survives_flush() {
     );
 
     // Force the WAL→storage flush, then re-run the identical search.
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     assert_eq!(
         unflushed_batch_count(collection_id).await,
         0,
@@ -334,9 +254,9 @@ async fn v2_vector_search_survives_flush() {
 /// the same matching set before AND after a forced flush.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_filtered_scan_survives_flush() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_flush_scan");
 
     let create = http
@@ -425,17 +345,17 @@ async fn v2_filtered_scan_survives_flush() {
     );
 
     // Force the WAL→storage flush, then re-run the identical filtered scan.
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     assert_eq!(
         unflushed_batch_count(collection_id).await,
         0,
         "force-flush must retire the metadata path's published WAL epoch"
     );
-    let persisted_pax_files = server.persisted_pax_files();
+    let persisted_pax_files = persisted_pax_files(&server);
     assert!(
         !persisted_pax_files.is_empty(),
         "force-flush returned without publishing a PAX segment; physical files: {:?}",
-        server.persisted_files()
+        persisted_files(&server)
     );
 
     let expected_all: BTreeSet<String> =
@@ -462,9 +382,9 @@ async fn v2_filtered_scan_survives_flush() {
 /// the flushed live copy and the merge resurrected it (invariant #16d).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_scan_hides_a_record_deleted_after_flush() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_flush_del");
 
     let create = http
@@ -501,11 +421,11 @@ async fn v2_scan_hides_a_record_deleted_after_flush() {
     sleep(Duration::from_millis(500)).await;
 
     // Both live copies are now flushed; the delete below stays unflushed.
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     assert!(
-        !server.persisted_pax_files().is_empty(),
+        !persisted_pax_files(&server).is_empty(),
         "setup: force-flush must publish a PAX segment; physical files: {:?}",
-        server.persisted_files()
+        persisted_files(&server)
     );
 
     let delete = http
@@ -580,9 +500,9 @@ async fn v2_scan_hides_a_record_deleted_after_flush() {
 /// dead winner without consulting storage returned 404 for a live record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_get_returns_a_record_reinserted_after_delete_and_flush() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_reinsert");
     let create = http
         .post(format!("{base}/api/v2/collections"))
@@ -624,7 +544,7 @@ async fn v2_get_returns_a_record_reinserted_after_delete_and_flush() {
     sleep(Duration::from_millis(500)).await;
 
     // Flush: the re-insert goes to storage; the tombstone-only batch stays.
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
 
     let get = http
         .get(format!("{base}/api/v2/collections/{name}/records/x"))
@@ -673,9 +593,9 @@ async fn v2_get_returns_a_record_reinserted_after_delete_and_flush() {
 /// newer one. (Probe for the flushed point-lookup winner rule.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_get_returns_the_newer_of_two_flushed_versions() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_twover");
     let create = http
         .post(format!("{base}/api/v2/collections"))
@@ -702,7 +622,7 @@ async fn v2_get_returns_the_newer_of_two_flushed_versions() {
         .json()
         .await
         .expect("json");
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     let after: serde_json::Value = http
         .get(format!("{base}/api/v2/collections/{name}/records/x"))
         .send()
@@ -752,9 +672,9 @@ async fn v2_get_returns_the_newer_of_two_flushed_versions() {
 /// Values are deliberately irregular so no quantization grid can hit them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_fp32_point_read_is_byte_exact_after_flush() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_fp32_fid");
     let dim: usize = 8;
     let n: usize = 6;
@@ -838,16 +758,16 @@ async fn v2_fp32_point_read_is_byte_exact_after_flush() {
         );
     }
 
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     assert_eq!(
         unflushed_batch_count(&collection_id).await,
         0,
         "force-flush must drain the WAL so reads come from the segment"
     );
     assert!(
-        !server.persisted_pax_files().is_empty(),
+        !persisted_pax_files(&server).is_empty(),
         "flush must have produced a PAX segment: {:?}",
-        server.persisted_files()
+        persisted_files(&server)
     );
 
     for (i, want) in written.iter().enumerate() {
@@ -866,21 +786,17 @@ async fn v2_fp32_point_read_is_byte_exact_after_flush() {
 /// "no input has the tier", so the merged segment was written lossy and an
 /// `fp32` collection re-lossified at its first compaction.
 ///
-/// Drives the production operator trigger: five forced flushes reach the
-/// default L0 threshold (`L0_COMPACTION_THRESHOLD = 5`), then an explicit
-/// operator compaction (the same entry point as `COMPACT TABLE`) merges the
-/// five tier'd segments into one and AWAITS the result. The background
-/// worker's admission gate never reliably opens on memory-tight CI runners,
-/// so the wall-clock poll this test used first could pass only on an idle
-/// dev box.
+/// Four forced flushes stay below the background L0 threshold. The explicit
+/// operator FULL compaction (the same entry point as `COMPACT TABLE`) then
+/// merges those segments into one and reports the pass it completed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v2_fp32_point_read_is_byte_exact_after_compaction() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_fp32_cmp");
     let dim: usize = 8;
-    let flushes: usize = 5;
+    let flushes: usize = 4;
     let per_flush: usize = 3;
 
     let create = http
@@ -926,35 +842,42 @@ async fn v2_fp32_point_read_is_byte_exact_after_compaction() {
             insert.status(),
             insert.text().await.unwrap_or_default()
         );
-        server.force_flush(&name).await.expect("force flush");
+        force_flush(&server, &name).await.expect("force flush");
     }
 
-    // Every flushed segment carries the exact tier (TD-READFID-1). The
-    // explicit operator compaction awaits the merge, so the result is
-    // deterministic on any runner; the short settle only covers the file
-    // listing's visibility of retired L0s.
-    // The PRODUCTION operator surface: POST /api/v2/collections/{id}/compact
-    // (TD-COMPACT-14) — same entry as `COMPACT TABLE`, awaits, and reports
-    // segments_before/after so the merge is asserted, not polled.
+    // This bit-exact read test needs one merged segment. Request a FULL
+    // cross-level collapse, since a plain compaction pass can leave
+    // multiple segments after background compaction has run.
     let compact = http
         .post(format!(
             "{}/api/v2/collections/{}/compact",
-            server.base_url(),
+            server.rest_url(),
             name
         ))
-        .json(&json!({"full": false}))
+        .json(&json!({"full": true, "target_segments": 1}))
         .send()
         .await
         .expect("compact request");
+    let compact_status = compact.status();
+    let compact_body = compact.text().await.expect("compact response body");
     assert!(
-        compact.status().is_success(),
-        "compact: {} {}",
-        compact.status(),
-        compact.text().await.unwrap_or_default()
+        compact_status.is_success(),
+        "compact: {compact_status} {compact_body}"
     );
+    let compact: serde_json::Value = serde_json::from_str(&compact_body).expect("compact response");
+    assert_eq!(
+        compact["segments_before"].as_u64(),
+        Some(flushes as u64),
+        "{compact}"
+    );
+    assert!(
+        compact["passes"].as_u64().is_some_and(|passes| passes > 0),
+        "{compact}"
+    );
+    assert_eq!(compact["segments_after"].as_u64(), Some(1), "{compact}");
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let merged = loop {
-        let pax = server.persisted_pax_files();
+        let pax = persisted_pax_files(&server);
         if pax.len() == 1 {
             break pax[0].clone();
         }
@@ -1010,9 +933,9 @@ async fn v2_fp32_point_read_is_byte_exact_after_compaction() {
 /// off-spec, so nothing else guards it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v2_compact_full_response_reports_provenance_and_target_override() {
-    let server = TestServer::start().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name("v2_cmp_prov");
     let dim: usize = 8;
 
@@ -1055,7 +978,7 @@ async fn v2_compact_full_response_reports_provenance_and_target_override() {
             .await
             .expect("insert");
         assert!(insert.status().is_success());
-        server.force_flush(&name).await.expect("force flush");
+        force_flush(&server, &name).await.expect("force flush");
     }
 
     // Zero is rejected with an actionable error, not silently clamped.
@@ -1117,7 +1040,7 @@ async fn v2_compact_full_response_reports_provenance_and_target_override() {
     // milliseconds, so a sub-ms compaction legitimately reports 0.
     assert!(body["duration_ms"].is_u64(), "duration_ms reported: {body}");
     assert_eq!(
-        server.persisted_pax_files().len(),
+        persisted_pax_files(&server).len(),
         after as usize,
         "the summary matches the on-disk segment count"
     );
@@ -1137,10 +1060,10 @@ async fn v2_compact_full_response_reports_provenance_and_target_override() {
 
 /// A fresh server plus a uniquely-named SST collection with a filterable
 /// integer `cat` column.
-async fn filterable_fixture(prefix: &str) -> (TestServer, reqwest::Client, String, String) {
-    let server = TestServer::start().await.expect("server start");
+async fn filterable_fixture(prefix: &str) -> (TestPgServer, reqwest::Client, String, String) {
+    let server = TestPgServer::start().await.expect("server start");
     let http = http_client();
-    let base = server.base_url();
+    let base = server.rest_url();
     let name = unique_name(prefix);
     let create = http
         .post(format!("{base}/api/v2/collections"))
@@ -1245,11 +1168,11 @@ async fn filtered_search_hides_a_record_deleted_after_flush() {
     put(&http, &base, &name, "keep", 0.0, 3).await;
     put(&http, &base, &name, "gone", 0.1, 3).await;
     sleep(Duration::from_millis(500)).await;
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     assert!(
-        !server.persisted_pax_files().is_empty(),
+        !persisted_pax_files(&server).is_empty(),
         "setup: flush must publish a PAX segment; files: {:?}",
-        server.persisted_files()
+        persisted_files(&server)
     );
     delete_record(&http, &base, &name, "gone").await;
     assert_filtered(
@@ -1273,7 +1196,7 @@ async fn filtered_search_hides_a_flushed_record_updated_out_of_the_predicate() {
     put(&http, &base, &name, "stay", 0.0, 3).await;
     put(&http, &base, &name, "moved", 0.1, 3).await;
     sleep(Duration::from_millis(500)).await;
-    server.force_flush(&name).await.expect("force flush");
+    force_flush(&server, &name).await.expect("force flush");
     // Unflushed newer version of `moved` with cat=5.
     put(&http, &base, &name, "moved", 0.1, 5).await;
     sleep(Duration::from_millis(300)).await;
@@ -1306,12 +1229,12 @@ async fn filtered_search_returns_a_record_reinserted_after_delete_and_flush() {
     let (server, http, base, name) = filterable_fixture("flt_reins").await;
     put(&http, &base, &name, "phoenix", 0.0, 3).await;
     sleep(Duration::from_millis(300)).await;
-    server.force_flush(&name).await.expect("flush 1");
+    force_flush(&server, &name).await.expect("flush 1");
     delete_record(&http, &base, &name, "phoenix").await;
     sleep(Duration::from_millis(300)).await;
     put(&http, &base, &name, "phoenix", 0.0, 3).await;
     sleep(Duration::from_millis(300)).await;
-    server.force_flush(&name).await.expect("flush 2");
+    force_flush(&server, &name).await.expect("flush 2");
     assert_filtered(
         &http,
         &base,
@@ -1343,8 +1266,8 @@ async fn filtered_search_after_flush_is_answered_from_region_e() {
         }
     }
     sleep(Duration::from_millis(500)).await;
-    server.force_flush(&name).await.expect("force flush");
-    let files = server.persisted_pax_files();
+    force_flush(&server, &name).await.expect("force flush");
+    let files = persisted_pax_files(&server);
     let with_region_e = files
         .iter()
         .filter_map(|f| std::fs::read(f).ok())
@@ -1374,5 +1297,438 @@ async fn filtered_search_after_flush_is_answered_from_region_e() {
     assert!(
         proximadb::storage::engines::sst::metrics::STAGE_F_REGION_E.get() > before,
         "the filtered search must be answered from Region E"
+    );
+}
+
+fn deterministic_vec(index: usize, dim: usize) -> Vec<f32> {
+    let mut state: u64 = (index as u64)
+        .wrapping_add(1)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (0..dim)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f32 / (1u64 << 53) as f32) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+async fn flight_flush_collection(
+    flight_port: u16,
+    collection_name: &str,
+    tenant: Option<&str>,
+) -> anyhow::Result<()> {
+    use arrow_flight::flight_service_client::FlightServiceClient;
+    use futures::TryStreamExt;
+    let endpoint = format!("http://127.0.0.1:{flight_port}");
+    let channel = tonic::transport::Endpoint::from_shared(endpoint)?
+        .connect()
+        .await?;
+    let mut client = FlightServiceClient::new(channel);
+    let action = arrow_flight::Action {
+        r#type: "flush_collection".to_string(),
+        body: serde_json::to_vec(&json!({ "collection_id": collection_name }))?.into(),
+    };
+    let mut req = tonic::Request::new(action);
+    if let Some(t) = tenant {
+        req.metadata_mut().insert("x-tenant-id", t.parse()?);
+    }
+    let stream = client.do_action(req).await?;
+    let _: Vec<_> = stream.into_inner().try_collect().await?;
+    Ok(())
+}
+
+fn spawn_phase2_process(test_name: &str, dir: &std::path::Path, collection_name: &str) {
+    let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", test_name, "--nocapture"])
+        .env("TD_SST_1_PHASE2_DIR", dir)
+        .env("TD_SST_1_PHASE2_COLL", collection_name)
+        .output()
+        .expect("spawn phase2 process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "phase2 process for {test_name} failed ({}):\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+        output.status
+    );
+}
+
+async fn create_collection_ok(
+    http: &reqwest::Client,
+    base: &str,
+    tenant: Option<&str>,
+    payload: serde_json::Value,
+    label: &str,
+) {
+    let mut req = http
+        .post(format!("{base}/api/v2/collections"))
+        .json(&payload);
+    if let Some(t) = tenant {
+        req = req.header("x-tenant-id", t);
+    }
+    let resp = req.send().await.expect("create collection");
+    let st = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    assert!(st.is_success(), "{label}: {st} {body}");
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_assert_clean(
+    http: &reqwest::Client,
+    base: &str,
+    name: &str,
+    tenant: Option<&str>,
+    query: Vec<f32>,
+    top_k: usize,
+    deleted_ids: &BTreeSet<String>,
+    must_contain: Option<&str>,
+    label: &str,
+) {
+    let mut req = http
+        .post(format!("{base}/api/v2/collections/{name}/search"))
+        .json(&json!({ "vector": query, "top_k": top_k }));
+    if let Some(t) = tenant {
+        req = req.header("x-tenant-id", t);
+    }
+    let resp = req.send().await.expect("search request");
+    let st = resp.status();
+    let text = resp.text().await.expect("search body");
+    assert!(st.is_success(), "{label} failed with {st}: {text}");
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("search json");
+    let got = ids(parsed["results"].as_array().expect("results"));
+    let leaked: Vec<_> = got.intersection(deleted_ids).cloned().collect();
+    assert!(
+        leaked.is_empty(),
+        "{label} leaked deleted ids: {leaked:?} (all got={got:?})"
+    );
+    if let Some(expected_id) = must_contain {
+        assert!(
+            got.contains(expected_id),
+            "{label} missing live control row {expected_id}; got={got:?}"
+        );
+    }
+}
+
+async fn start_phase1_dir_server() -> (tempfile::TempDir, TestPgServer, String) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server = TestPgServer::start_in_dir(tmp.path().to_path_buf())
+        .await
+        .expect("server start");
+    let base = server.rest_url();
+    (tmp, server, base)
+}
+
+async fn run_td_sst_1_tombstone_replay_scenario(
+    test_name: &str,
+    canonical_embedding_precision: Option<&str>,
+) {
+    let http = http_client();
+    let dim: usize = 32;
+    let total: usize = 300;
+    let deleted_ids: BTreeSet<String> = (0..total).step_by(5).map(|i| format!("r{i:04}")).collect();
+    assert_eq!(deleted_ids.len(), 60);
+
+    if let Ok(phase2_dir) = std::env::var("TD_SST_1_PHASE2_DIR") {
+        let name = std::env::var("TD_SST_1_PHASE2_COLL").expect("phase2 collection name");
+        let server = TestPgServer::start_in_dir(std::path::PathBuf::from(&phase2_dir))
+            .await
+            .expect("phase2 server start");
+        let base = server.rest_url();
+
+        for probe_idx in (0..total).filter(|i| i % 5 != 0).step_by(2) {
+            let expected = format!("r{probe_idx:04}");
+            search_assert_clean(
+                &http,
+                &base,
+                &name,
+                None,
+                deterministic_vec(probe_idx, dim),
+                20,
+                &deleted_ids,
+                Some(&expected),
+                &format!("{test_name} post-restart live probe={probe_idx}"),
+            )
+            .await;
+        }
+        for deleted_idx in (0..total).step_by(5) {
+            search_assert_clean(
+                &http,
+                &base,
+                &name,
+                None,
+                deterministic_vec(deleted_idx, dim),
+                10,
+                &deleted_ids,
+                None,
+                &format!("{test_name} post-restart deleted probe={deleted_idx}"),
+            )
+            .await;
+        }
+        server.shutdown().await;
+        return;
+    }
+
+    let (tmp, server, base) = start_phase1_dir_server().await;
+    let name = unique_name(test_name);
+
+    let mut create_body = json!({
+        "name": name,
+        "dimension": dim,
+        "engine": "sst",
+        "distance_metric": "euclidean",
+        "enable_proxima_record": true,
+    });
+    if let Some(prec) = canonical_embedding_precision {
+        create_body["canonical_embedding_precision"] = json!(prec);
+    }
+    create_collection_ok(&http, &base, None, create_body, test_name).await;
+
+    let records: Vec<serde_json::Value> = (0..total)
+        .map(|i| {
+            json!({
+                "id": format!("r{i:04}"),
+                "vector": deterministic_vec(i, dim),
+                "props": { "idx": i as i64 },
+            })
+        })
+        .collect();
+    upsert(&http, &base, &name, json!(records)).await;
+    force_flush(&server, &name).await.expect("flush inserts");
+
+    for id in &deleted_ids {
+        delete_record(&http, &base, &name, id).await;
+    }
+    force_flush(&server, &name).await.expect("flush deletes");
+
+    for probe_idx in [1usize, 7, 42, 101, 253] {
+        let expected = format!("r{probe_idx:04}");
+        search_assert_clean(
+            &http,
+            &base,
+            &name,
+            None,
+            deterministic_vec(probe_idx, dim),
+            50,
+            &deleted_ids,
+            Some(&expected),
+            &format!("{test_name} pre-restart probe={probe_idx}"),
+        )
+        .await;
+    }
+
+    server.shutdown().await;
+    spawn_phase2_process(test_name, tmp.path(), &name);
+}
+
+/// TD-SST-1: small fp32 collection (`canonical_embedding_precision = "fp32"`),
+/// 300 rows of 32 dims, flush after inserts, delete every 5th row (60 deletes),
+/// flush after deletes, real cross-process server restart, search with default
+/// Adaptive mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn td_sst_1_fp32_exact_search_survives_tombstone_replay_restart() {
+    run_td_sst_1_tombstone_replay_scenario(
+        "td_sst_1_fp32_exact_search_survives_tombstone_replay_restart",
+        Some("fp32"),
+    )
+    .await;
+}
+
+/// TD-SST-1 control: same lifecycle on a default-precision collection (no fp32
+/// declaration, no tier tag, default RaBitQ base) across a REAL process restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn td_sst_1_default_precision_control_survives_tombstone_replay_restart() {
+    run_td_sst_1_tombstone_replay_scenario(
+        "td_sst_1_default_precision_control_survives_tombstone_replay_restart",
+        None,
+    )
+    .await;
+}
+
+/// TD-SST-1 sibling experiment: three tenants each owning a collection named
+/// `x` with 4-dim vectors and `X-Tenant-ID` on every request; insert, flush,
+/// delete, flush, REAL cross-process restart; verify GET returns 404 AND search
+/// returns 0 deleted records for every tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn td_sst_1_three_tenants_4dim_same_name_tombstone_replay_restart() {
+    let http = http_client();
+    let tenants = ["tenant_alpha", "tenant_beta", "tenant_gamma"];
+    let name = "x";
+    let dim: usize = 4;
+
+    if let Ok(phase2_dir) = std::env::var("TD_SST_1_PHASE2_DIR") {
+        let server = TestPgServer::start_in_dir(std::path::PathBuf::from(&phase2_dir))
+            .await
+            .expect("phase2 server start");
+        let base = server.rest_url();
+
+        for (t_idx, tenant) in tenants.iter().enumerate() {
+            let deleted: BTreeSet<String> = [format!("t{t_idx}_r0"), format!("t{t_idx}_r5")]
+                .into_iter()
+                .collect();
+            for del_id in &deleted {
+                let get = http
+                    .get(format!("{base}/api/v2/collections/{name}/records/{del_id}"))
+                    .header("x-tenant-id", *tenant)
+                    .send()
+                    .await
+                    .expect("get deleted");
+                assert_eq!(
+                    get.status().as_u16(),
+                    404,
+                    "tenant={tenant} GET deleted {del_id} must be 404, got {}",
+                    get.status()
+                );
+            }
+            for probe_i in [0usize, 5, 1, 7] {
+                let must_contain =
+                    (probe_i != 0 && probe_i != 5).then(|| format!("t{t_idx}_r{probe_i}"));
+                search_assert_clean(
+                    &http,
+                    &base,
+                    name,
+                    Some(tenant),
+                    deterministic_vec(t_idx * 100 + probe_i, dim),
+                    10,
+                    &deleted,
+                    must_contain.as_deref(),
+                    &format!("3-tenant restart tenant={tenant} probe={probe_i}"),
+                )
+                .await;
+            }
+        }
+        server.shutdown().await;
+        return;
+    }
+
+    let (tmp, server, base) = start_phase1_dir_server().await;
+
+    for (t_idx, tenant) in tenants.iter().enumerate() {
+        create_collection_ok(
+            &http,
+            &base,
+            Some(tenant),
+            json!({
+                "name": name,
+                "dimension": dim,
+                "engine": "sst",
+                "distance_metric": "euclidean",
+                "enable_proxima_record": true,
+            }),
+            &format!("create for {tenant}"),
+        )
+        .await;
+
+        let records: Vec<serde_json::Value> = (0..10)
+            .map(|i| {
+                json!({
+                    "id": format!("t{t_idx}_r{i}"),
+                    "vector": deterministic_vec(t_idx * 100 + i, dim),
+                    "props": { "owner": tenant, "idx": i as i64 },
+                })
+            })
+            .collect();
+        let ins = http
+            .post(format!("{base}/api/v2/collections/{name}/records/batch"))
+            .header("x-tenant-id", *tenant)
+            .json(&json!({ "records": records, "upsert": true }))
+            .send()
+            .await
+            .expect("insert");
+        assert!(
+            ins.status().is_success(),
+            "insert for {tenant}: {}",
+            ins.status()
+        );
+
+        flight_flush_collection(server.flight_port, name, Some(tenant))
+            .await
+            .expect("flight flush inserts");
+
+        for del_i in [0usize, 5] {
+            let id = format!("t{t_idx}_r{del_i}");
+            let del = http
+                .delete(format!("{base}/api/v2/collections/{name}/records/{id}"))
+                .header("x-tenant-id", *tenant)
+                .send()
+                .await
+                .expect("delete");
+            assert!(
+                del.status().is_success(),
+                "delete {id} for {tenant}: {}",
+                del.status()
+            );
+        }
+        flight_flush_collection(server.flight_port, name, Some(tenant))
+            .await
+            .expect("flight flush deletes");
+    }
+
+    server.shutdown().await;
+    spawn_phase2_process(
+        "td_sst_1_three_tenants_4dim_same_name_tombstone_replay_restart",
+        tmp.path(),
+        name,
+    );
+}
+
+/// TD-SST-1 negative control: an exact search over a genuinely lossy segment
+/// (carrying vector rows and no raw-f32 tier) MUST still fail with the PR #1709
+/// error message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn td_sst_1_lossy_vector_segment_still_fails_exact_search() {
+    let server = TestPgServer::start().await.expect("server start");
+    let http = http_client();
+    let base = server.rest_url();
+    let name = unique_name("td_sst_1_lossy_neg");
+    let dim: usize = 32;
+
+    create_collection_ok(
+        &http,
+        &base,
+        None,
+        json!({
+            "name": name,
+            "dimension": dim,
+            "engine": "sst",
+            "distance_metric": "euclidean",
+            "enable_proxima_record": true,
+            "tags": ["pax_f32_tier:off"],
+            "index_policy": { "mode": "exact" },
+        }),
+        "create lossy exact collection",
+    )
+    .await;
+
+    let records: Vec<serde_json::Value> = (0..16)
+        .map(|i| {
+            json!({
+                "id": format!("v{i}"),
+                "vector": deterministic_vec(i, dim),
+            })
+        })
+        .collect();
+    upsert(&http, &base, &name, json!(records)).await;
+    force_flush(&server, &name).await.expect("flush inserts");
+
+    let resp = http
+        .post(format!("{base}/api/v2/collections/{name}/search"))
+        .json(&json!({
+            "vector": deterministic_vec(0, dim),
+            "top_k": 5,
+        }))
+        .send()
+        .await
+        .expect("exact search over lossy segment");
+    let st = resp.status();
+    let text = resp.text().await.expect("body");
+    assert!(
+        st.is_server_error(),
+        "exact search over genuinely lossy vector segment must fail closed, got {st}: {text}"
+    );
+    assert!(
+        text.contains("exact vector search requires authoritative raw-f32 values"),
+        "expected PR #1709 authority message, got: {text}"
     );
 }

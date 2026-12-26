@@ -23,7 +23,7 @@ use arrow::array::{
 use arrow::compute::{concat, take};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow_buffer::NullBuffer;
-use proximadb_graph_subset::{discover_default_graph_id, legacy_graph_row_to_node};
+use proximadb_query::graph_runtime::{discover_default_graph_id, legacy_graph_row_to_node};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -514,25 +514,7 @@ impl FederatedExecutor {
                     }
                 };
 
-                let doc_store = self.storage.get_document_store().ok_or_else(|| {
-                    anyhow!(
-                        "Document store is not configured for collection '{}'",
-                        target
-                    )
-                })?;
-
-                let documents = doc_store
-                    .query_documents(target, doc_filter, self.config.batch_size, 0)
-                    .await?;
-
-                if documents.is_empty() {
-                    return Ok(FederatedExecutionResult::empty_with_schema(
-                        Self::document_query_schema(&[], None),
-                    ));
-                }
-
-                let batch = Self::build_document_record_batch(&documents, None)?;
-                Ok(FederatedExecutionResult::from_batch(batch))
+                self.read_documents(target, doc_filter, None).await
             }
 
             ModelType::Graph => {
@@ -540,8 +522,9 @@ impl FederatedExecutor {
                 let graph_store = self.storage.get_graph_store().ok_or_else(|| {
                     anyhow!("Graph store is not configured for target '{}'", target)
                 })?;
+                let tenant = crate::query::request_scope::resolution_tenant(target)?;
 
-                let nodes = graph_store.fetch_all_nodes().await?;
+                let nodes = graph_store.fetch_all_nodes(tenant.as_deref()).await?;
                 if nodes.is_empty() {
                     return Ok(FederatedExecutionResult::empty_with_schema(
                         Self::graph_query_schema(&[], None),
@@ -623,7 +606,7 @@ impl FederatedExecutor {
             };
 
             let request = crate::proto::proximadb_v1::VectorSearchRequest {
-                collection_id,
+                collection_id: collection_id.clone(),
                 queries: vec![crate::proto::proximadb_v1::SearchQuery {
                     vector: query_vector,
                     filters: std::collections::HashMap::new(),
@@ -653,7 +636,13 @@ impl FederatedExecutor {
                     None => proximadb_runtime::PortIdentity::anonymous(),
                 },
             };
-            let response = vector_ops.search_v1(request, identity).await?;
+            let response = vector_ops.search_v1(request, identity).await.map_err(|e| {
+                crate::services::operations::vectors::relabel_client_collection(
+                    e,
+                    &collection_id,
+                    collection,
+                )
+            })?;
             let records = response
                 .results
                 .map(|result| result.results)
@@ -995,12 +984,14 @@ impl FederatedExecutor {
             .ok_or_else(|| anyhow!("Graph store is not configured"))?;
 
         if let Some(graph_service) = graph_store.service() {
-            let default_graph = discover_default_graph_id(graph_service.as_ref()).await;
+            let graphs =
+                crate::graph::RequestScopedGraphReads::for_current_request(graph_service.as_ref())?;
+            let default_graph = discover_default_graph_id(&graphs).await;
             if let Ok(graph_query) =
                 lower_supported_graph_query_expr(cypher, None, default_graph.as_deref())
             {
                 let executed = execute_graph_query_expr_with_start_nodes(
-                    graph_service.as_ref(),
+                    &graphs,
                     &graph_query,
                     start_nodes.map(Vec::as_slice),
                 )
@@ -1035,13 +1026,18 @@ impl FederatedExecutor {
             }
         }
 
+        let tenant = crate::query::request_scope::resolution_tenant("default")?;
         let nodes = if let Some(start_node_ids) = start_nodes {
             let mut result_nodes = Vec::new();
             for node_id in start_node_ids {
-                if let Some(node) = graph_store.fetch_node(node_id).await? {
+                if let Some(node) = graph_store.fetch_node(tenant.as_deref(), node_id).await? {
                     result_nodes.push(node);
                     if cypher.contains("-->") || cypher.contains("-[") {
-                        result_nodes.extend(graph_store.fetch_neighbors(node_id).await?);
+                        result_nodes.extend(
+                            graph_store
+                                .fetch_neighbors(tenant.as_deref(), node_id)
+                                .await?,
+                        );
                     }
                 }
             }
@@ -1055,12 +1051,14 @@ impl FederatedExecutor {
                 .filter(|s| !s.is_empty());
 
             if let Some(label) = label {
-                graph_store.fetch_nodes_by_label(label).await?
+                graph_store
+                    .fetch_nodes_by_label(tenant.as_deref(), label)
+                    .await?
             } else {
-                graph_store.fetch_all_nodes().await?
+                graph_store.fetch_all_nodes(tenant.as_deref()).await?
             }
         } else {
-            graph_store.fetch_all_nodes().await?
+            graph_store.fetch_all_nodes(tenant.as_deref()).await?
         };
 
         if nodes.is_empty() {
@@ -1216,18 +1214,30 @@ impl FederatedExecutor {
         filter: Option<&String>,
         source_alias: Option<&str>,
     ) -> Result<FederatedExecutionResult> {
-        let doc_store = self
-            .storage
-            .get_document_store()
-            .ok_or_else(|| anyhow!("Document store is not configured"))?;
-
         let doc_filter = match filter {
             Some(filter) => Self::parse_document_query_filter(filter)?,
             None => None,
         };
 
+        self.read_documents(collection, doc_filter, source_alias)
+            .await
+    }
+
+    /// The request tenant's documents in `collection` that match `doc_filter`.
+    async fn read_documents(
+        &self,
+        collection: &str,
+        doc_filter: Option<DocumentFilter>,
+        source_alias: Option<&str>,
+    ) -> Result<FederatedExecutionResult> {
+        let doc_store = self
+            .storage
+            .get_document_store()
+            .ok_or_else(|| anyhow!("Document store is not configured"))?;
+
+        let storage_key = Self::request_key(collection, proximadb_tenant::scoped_resource_key)?;
         let documents = doc_store
-            .query_documents(collection, doc_filter, self.config.batch_size, 0)
+            .query_documents(&storage_key, doc_filter, self.config.batch_size, 0)
             .await?;
 
         if documents.is_empty() {
@@ -1874,6 +1884,22 @@ impl FederatedExecutor {
         }
     }
 
+    /// The storage key of a resource the query names, composed for the request
+    /// tenant with the `compose` its other surfaces use. A name that is not a
+    /// plain name — such as another tenant's key — reads as missing. Internal
+    /// execution uses the name as given.
+    fn request_key(
+        name: &str,
+        compose: fn(&str, &str) -> std::result::Result<String, proximadb_tenant::ScopedKeyError>,
+    ) -> Result<String> {
+        match crate::query::request_scope::resolution_tenant(name)? {
+            Some(tenant) => compose(&tenant, name).map_err(|_| {
+                crate::services::operations::vectors::CollectionNotFound::new(name).into()
+            }),
+            None => Ok(name.to_string()),
+        }
+    }
+
     /// Execute observability query
     async fn execute_observability_query(
         &self,
@@ -1903,6 +1929,8 @@ impl FederatedExecutor {
             .storage
             .get_observability_store()
             .ok_or_else(|| anyhow!("Observability store is not configured"))?;
+        let namespace = Self::request_key(namespace, proximadb_tenant::tenant_qualified_key)?;
+        let namespace = namespace.as_str();
         let now_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)

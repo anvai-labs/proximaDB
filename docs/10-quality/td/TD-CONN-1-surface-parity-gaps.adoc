@@ -22,7 +22,7 @@ holes for specific modalities:
 | Gap | Evidence
 | **REST graph-write absent** | `network/rest/v2/graphs.rs` exposes `fusion-search` + impact-analysis only; graph edge/node writes go through gRPC `ProximaGraphService` or Arrow Flight `DoExchange`. REST is read-only for graph.
 | **gRPC has no timeseries service** | Timeseries is reachable via REST v2 (`network/rest/v2/timeseries.rs`) and SQL SELECT federation, but there is no dedicated `ProximaTimeSeriesService` in `network/grpc/v2/`.
-| **pgwire COPY partial; transactions = P2.D** | `handle_copy_in` vectorizes record batches but Arrow COPY is partial; `BEGIN/COMMIT/ROLLBACK` are REAL since ADR-018 P2.D delivery (2026-09-10 — buffered writes, read-only txns, 25P02 failed-txn semantics; savepoints/2PC still 0A000). COPY completion is in-scope.
+| **pgwire COPY partial; transactions = P2.D** | COPY into SQL tables, and from drivers, works since 2026-12-23 (TD-PGWIRE-COPY-2); Arrow COPY into collections is partial; `BEGIN/COMMIT/ROLLBACK` are REAL since ADR-018 P2.D delivery (2026-09-10 — buffered writes, read-only txns, 25P02 failed-txn semantics; savepoints/2PC still 0A000). COPY completion is in-scope.
 |===
 
 Cross-referenced (owned elsewhere, listed here for the completion view only): MCP checkpoint write
@@ -53,6 +53,15 @@ not re-implement graph mutation in the REST layer). OpenAPI spec regenerated in 
 C2 — **gRPC timeseries service.** Add a `ProximaTimeSeriesService` that delegates to the same TST
 engine surface the REST handlers call. Proto contract + generated stubs in the same PR
 (`make proto-check`).
+
+*Owner decision (2026-12-16): one table namespace across pgwire and REST.* A table created over
+either surface resolves on both, through one catalog (directive 18b). Observed 2026-12-16 on
+develop `ae9d20006`: a table created over pgwire answers REST `/api/v2/sql` with HTTP 500
+(`… not configured in FederatedQueryContext …`), and a table
+created over REST answers pgwire with 42P01 (`Table 'y_t' does not exist`). Both directions are
+recorded in the 2026-12-16 re-verification's notes only; no raw output of that check was kept. This is built after
+link:TD-COLLNAME-1-collection-names-are-global-across-tenants.adoc[TD-COLLNAME-1] PR-2 lands,
+because its resolver changes are the foundation. Rejected: documenting two table worlds.
 
 C4 — **pgwire COPY completion.** Finish the Arrow COPY-in arm to parity with text/binary COPY, routing
 to the durable single-statement DML path (M5). Transactions remain deferred (ADR-018 Phase 3).

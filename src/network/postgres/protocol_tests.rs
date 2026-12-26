@@ -1,44 +1,23 @@
 use super::*;
 use crate::catalog::{CatalogColumn, CatalogTableSchema};
 use crate::query::multimodal_router;
+use crate::services::dml::{
+    RelationalSelectPredicateCondition as SelectPredicateCondition,
+    RelationalSelectPredicateInput as SelectPredicate,
+    RelationalSelectPredicateOperator as SelectPredicateOperator, SqlValueLiteral,
+};
 use proximadb_records::{ProximaRecord, ProximaTreeNode};
 
+/// A WHERE that is there and cannot be read is refused: it must never become
+/// an unfiltered scan.
 #[test]
-fn extract_where_handles_trailing_where_and_prefixed_columns() {
-    // WHERE ending the string must not panic (the -1/+7 dance sliced one
-    // past the end — abort-class under panic=abort).
-    for trailing in [
+fn a_malformed_where_is_refused_and_an_absent_one_is_none() {
+    let parser = SqlFrontendParser::new();
+    for malformed in [
         "SELECT ' WHERE ' FROM t WHERE",
         "SELECT * FROM t WHERE\n",
-        "SELECT * FROM t WHERE\t",
         "SELECT * FROM t WHERE\u{2003}",
-        "SELECT * FROM t WHERE\u{00a0}",
         "SELECT * FROM t WHERE/* comment */",
-    ] {
-        assert!(PostgresProtocol::extract_select_where_clause(trailing).is_some());
-        assert!(PostgresProtocol::extract_select_where_predicates(trailing).is_none());
-        assert!(PostgresProtocol::extract_legacy_select_predicates(trailing).is_err());
-    }
-
-    // A 'limit_val' column must not shadow a later real LIMIT terminator.
-    let predicate = PostgresProtocol::extract_select_where_clause(
-        "SELECT * FROM t WHERE limit_val > 5 LIMIT 3",
-    );
-    assert_eq!(predicate, Some("limit_val > 5"));
-
-    // Clause keywords used as qualified identifiers are not clauses. The
-    // scanner must continue to the real top-level WHERE/ORDER BY tokens.
-    let predicate = PostgresProtocol::extract_select_where_clause(
-        "SELECT t.where FROM t WHERE t.limit > 5 ORDER BY t.id",
-    );
-    assert_eq!(predicate, Some("t.limit > 5"));
-
-    let predicate = PostgresProtocol::extract_select_where_clause(
-        "SELECT COUNT(*) FILTER (WHERE active) FROM t WHERE id = 7",
-    );
-    assert_eq!(predicate, Some("id = 7"));
-
-    for malformed in [
         "SELECT * FROM t ( WHERE id = 7",
         "SELECT * FROM t )",
         "SELECT * FROM t (]",
@@ -46,17 +25,23 @@ fn extract_where_handles_trailing_where_and_prefixed_columns() {
         "SELECT * FROM t /* WHERE id = 7",
         "SELECT * FROM t WHERE id = 1 LIMIT 2 (",
         "SELECT * FROM t WHERE id = 1 LIMIT 2 /* unterminated",
+        "SELECT * FROM t WHERE id = 1 << 2",
+        "SELECT * FROM t WHERE n = 0e10000000000",
     ] {
         assert!(
-            PostgresProtocol::extract_legacy_select_predicates(malformed).is_err(),
-            "malformed structure must not become an unfiltered scan: {malformed}"
+            parser.parse_select_where_clause(malformed).is_err(),
+            "{malformed}"
         );
     }
-    assert!(
-        PostgresProtocol::extract_legacy_select_predicates("SELECT somewhere FROM t")
-            .expect("an identifier containing WHERE is still WHERE-less")
-            .is_empty()
-    );
+    for without in ["SELECT somewhere FROM t", "SELECT ' WHERE ' FROM t"] {
+        assert!(
+            parser
+                .parse_select_where_clause(without)
+                .expect(without)
+                .is_none(),
+            "{without}"
+        );
+    }
 }
 
 #[test]
@@ -393,7 +378,7 @@ fn substitute_placeholders_handles_two_digit_indices() {
     // The old ordered str::replace turned "$10" into "<val1>0"; verify each
     // placeholder is matched by its full digit run.
     let rendered: Vec<Option<String>> = (1..=12).map(|n| Some(format!("v{n}"))).collect();
-    let out = substitute_placeholders("a=$1 b=$10 c=$11 d=$2 e=$12", &rendered, &[]);
+    let out = substitute_placeholders("a=$1 b=$10 c=$11 d=$2 e=$12", &rendered, &[]).unwrap();
     assert_eq!(out, "a='v1' b='v10' c='v11' d='v2' e='v12'");
 }
 
@@ -401,11 +386,11 @@ fn substitute_placeholders_handles_two_digit_indices() {
 fn substitute_placeholders_null_and_escaping_and_literals() {
     let rendered = vec![None, Some("O'Brien".to_string())];
     // $1 -> NULL (unquoted); $2 -> quoted with '' escaping.
-    let out = substitute_placeholders("x=$1, y=$2", &rendered, &[]);
+    let out = substitute_placeholders("x=$1, y=$2", &rendered, &[]).unwrap();
     assert_eq!(out, "x=NULL, y='O''Brien'");
 
     // A `$1` inside a single-quoted string literal must NOT be substituted.
-    let out2 = substitute_placeholders("SELECT '$1', $2", &rendered, &[]);
+    let out2 = substitute_placeholders("SELECT '$1', $2", &rendered, &[]).unwrap();
     assert_eq!(out2, "SELECT '$1', 'O''Brien'");
 
     // A substituted value that itself contains `$2` is not re-substituted.
@@ -413,7 +398,7 @@ fn substitute_placeholders_null_and_escaping_and_literals() {
         Some("has $2 inside".to_string()),
         Some("second".to_string()),
     ];
-    let out3 = substitute_placeholders("$1 | $2", &rendered2, &[]);
+    let out3 = substitute_placeholders("$1 | $2", &rendered2, &[]).unwrap();
     assert_eq!(out3, "'has $2 inside' | 'second'");
 }
 
@@ -441,6 +426,397 @@ fn decode_binary_param_integers_and_floats_are_big_endian() {
     );
     assert_eq!(decode_binary_param(&[1], &PgType::Bool).unwrap(), "true");
     assert_eq!(decode_binary_param(&[0], &PgType::Bool).unwrap(), "false");
+}
+
+#[test]
+fn numeric_and_date_params_round_trip_postgres_binary_shapes() {
+    let decimal = ProximaType::Decimal {
+        precision: 7,
+        scale: 4,
+    };
+    assert_eq!(pg_type_for_catalog_data_type(&decimal).oid(), 1700);
+    assert_eq!(
+        super::super::relational_pipeline::pg_type_for(&decimal).oid(),
+        1700
+    );
+    assert_eq!(
+        PgType::from_oid(1231),
+        PgType::Array(Box::new(PgType::Numeric))
+    );
+    for (oid, text) in [
+        (1700, "-12.3400"),
+        (1082, "1999-12-31"),
+        (1082, "2000-01-01"),
+    ] {
+        let ty = PgType::from_oid(oid);
+        let bytes = PostgresProtocol::encode_binary_cell(text, &ty).unwrap();
+        assert_eq!(decode_binary_param(&bytes, &ty).unwrap(), text);
+    }
+    assert!(decode_binary_param(&i32::MAX.to_be_bytes(), &PgType::Date).is_err());
+    assert!(decode_binary_param(&[0; 3], &PgType::Date).is_err());
+    assert!(decode_binary_param(&[0; 3], &PgType::Numeric).is_err());
+}
+
+#[test]
+fn decode_binary_param_timestamp_uuid_bytea_and_jsonb() {
+    // Microseconds since 2000-01-01: 24 years with six leap days and one more day.
+    let days = 24 * 365 + 6 + 1;
+    let seconds = days * 86_400 + 3 * 3_600 + 4 * 60 + 5;
+    let text =
+        |micros: i64, ty: &PgType| decode_binary_param(&micros.to_be_bytes(), ty).expect("decodes");
+    assert_eq!(
+        text(seconds * 1_000_000, &PgType::Timestamp),
+        "2024-01-02 03:04:05"
+    );
+    assert_eq!(text(0, &PgType::Timestamp), "2000-01-01 00:00:00");
+    assert_eq!(
+        text(1_000_001, &PgType::Timestamp),
+        "2000-01-01 00:00:01.000001"
+    );
+    assert_eq!(text(-1_000_000, &PgType::Timestamp), "1999-12-31 23:59:59");
+    assert_eq!(text(0, &PgType::Timestamptz), "2000-01-01 00:00:00+00");
+    let uuid = [
+        0x6f, 0x90, 0x97, 0xc1, 0x4c, 0x5a, 0x4b, 0x9f, 0x8a, 0x6e, 0x2d, 0x3f, 0x1b, 0x0c, 0x9e,
+        0x11,
+    ];
+    assert_eq!(
+        decode_binary_param(&uuid, &PgType::Uuid).unwrap(),
+        "6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11"
+    );
+    assert_eq!(
+        decode_binary_param(&[0, 1, 255], &PgType::Bytea).unwrap(),
+        "\\x0001ff"
+    );
+    assert_eq!(
+        decode_binary_param(&[1, b'{', b'}'], &PgType::Jsonb).unwrap(),
+        "{}"
+    );
+    assert!(decode_binary_param(&[0; 15], &PgType::Uuid).is_err());
+    assert!(decode_binary_param(&[0; 7], &PgType::Timestamp).is_err());
+}
+
+#[test]
+fn a_boolean_or_number_parameter_is_written_as_its_bare_literal() {
+    use super::{boolean_literal, is_number_literal, plain_literal, substitute_placeholders_with};
+    for text in ["true", "t", "TRUE", "yes", "1", " on "] {
+        assert_eq!(boolean_literal(text), Some("true"), "{text}");
+    }
+    for text in ["false", "f", "No", "off", "0"] {
+        assert_eq!(boolean_literal(text), Some("false"), "{text}");
+    }
+    assert_eq!(boolean_literal("tru"), None);
+    assert_eq!(boolean_literal("1; DROP TABLE t"), None);
+    for text in [
+        "12", "-12", "+12", "12.5", ".5", "12.", "12.5e-3", "1E5", "1e+5",
+    ] {
+        assert!(is_number_literal(text), "{text}");
+    }
+    for text in [
+        "",
+        "-",
+        "12-",
+        "1 2",
+        "12 -- x",
+        "1e",
+        "0x10",
+        "NaN",
+        "1;DROP TABLE t",
+        "12\n",
+    ] {
+        assert!(!is_number_literal(text), "{text}");
+    }
+    assert!(plain_literal(&PgType::Bool, "true"));
+    assert!(plain_literal(&PgType::Int4, "-7"));
+    assert!(plain_literal(&PgType::Float8, "2.5"));
+    assert!(!plain_literal(&PgType::Text, "true"));
+    assert!(!plain_literal(&PgType::Bool, "1; DROP"));
+    let rendered = vec![
+        Some("true".to_string()),
+        Some("-7".to_string()),
+        Some("O'Reilly".to_string()),
+        None,
+        Some("1 OR 1=1".to_string()),
+    ];
+    let plain = vec![true, true, false, false, false];
+    let out = substitute_placeholders_with(
+        "INSERT INTO t (a, b, c, d, e) VALUES ($1, $2, $3, $4, $5)",
+        &rendered,
+        &[],
+        &plain,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        "INSERT INTO t (a, b, c, d, e) VALUES (true, -7, 'O''Reilly', NULL, '1 OR 1=1')"
+    );
+    // A negative number after a minus must not become a `--` comment that
+    // swallows the rest of the statement: `n > 0-$1 AND id = $2` with -5
+    // would read `n > 0--5 AND id = 999`, i.e. `n > 0`, and a DELETE or
+    // UPDATE with it would touch every row.
+    let out = substitute_placeholders_with(
+        "DELETE FROM t WHERE n > 0-$1 AND id = $2",
+        &[Some("-5".to_string()), Some("999".to_string())],
+        &[],
+        &[true, true],
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert!(!out.contains("--"), "{out}");
+    assert_eq!(out, "DELETE FROM t WHERE n > 0- -5 AND id = 999");
+    let out = substitute_placeholders_with(
+        "SELECT 1-$1, 1 -$1, ($1), f(-$1)",
+        &[Some("-5".to_string())],
+        &[],
+        &[true],
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert!(!out.contains("--"), "{out}");
+    // With a cast the quoted form stays: the cast needs a string.
+    let out = substitute_placeholders_with(
+        "SELECT $1",
+        &rendered[..1],
+        &[Some("BOOLEAN")],
+        &plain,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(out, "SELECT CAST('true' AS BOOLEAN)");
+    // A number a client spells with a leading plus carries no sign to write:
+    // `+1` is `1`. Written as `+1`, the write path refused it (42601) where
+    // PostgreSQL inserts the row.
+    let out = substitute_placeholders_with(
+        "INSERT INTO t (a, b, c) VALUES ($1, $2, $3)",
+        &[
+            Some("+1".to_string()),
+            Some("+5".to_string()),
+            Some("false".to_string()),
+        ],
+        &[],
+        &[true, true, true],
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(out, "INSERT INTO t (a, b, c) VALUES (1, 5, false)");
+    let out = substitute_placeholders_with(
+        "SELECT 1+$1, 2 +$1, 1-$1",
+        &[Some("+5".to_string())],
+        &[],
+        &[true],
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(out, "SELECT 1+5, 2 +5, 1-5");
+    let out = substitute_placeholders_with(
+        "INSERT INTO t (a) VALUES ($1)",
+        &[Some("+1.5e1".to_string())],
+        &[],
+        &[true],
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(out, "INSERT INTO t (a) VALUES (1.5e1)");
+}
+
+/// A double precision parameter used only as a row count is rounded at Bind
+/// as PostgreSQL rounds it when it coerces the count to bigint (half to
+/// even: 2.5 → 2, 3.5 → 4), and written as the integer; a parameter of another
+/// type, or used anywhere else, is left as sent.
+#[test]
+fn a_double_precision_row_count_is_rounded_half_to_even_at_bind() {
+    let rounded = |sql: &str, ty: &PgType, value: &str| {
+        let mut rendered = vec![Some(value.to_string())];
+        let which =
+            row_counts_rounded(sql, &mut rendered, std::slice::from_ref(ty)).expect("a row count");
+        (rendered[0].clone().unwrap_or_default(), which.bare)
+    };
+    let limit = "SELECT id FROM t ORDER BY id LIMIT +$1";
+    assert_eq!(
+        rounded(limit, &PgType::Float8, "2.5"),
+        ("2".into(), vec![1])
+    );
+    assert_eq!(
+        rounded(limit, &PgType::Float8, "3.5"),
+        ("4".into(), vec![1])
+    );
+    assert_eq!(
+        rounded(limit, &PgType::Float8, "0.5"),
+        ("0".into(), vec![1])
+    );
+    assert_eq!(
+        rounded(limit, &PgType::Float4, "1.5"),
+        ("2".into(), vec![1])
+    );
+    assert_eq!(rounded(limit, &PgType::Float8, "2"), ("2".into(), vec![1]));
+    // Out of range or not a number: left for the engine to refuse.
+    assert_eq!(
+        rounded(limit, &PgType::Float8, "1e30"),
+        ("1e30".into(), vec![])
+    );
+    assert_eq!(
+        rounded(limit, &PgType::Float8, "NaN"),
+        ("NaN".into(), vec![])
+    );
+    // Another type, or the parameter used elsewhere too.
+    assert_eq!(
+        rounded(limit, &PgType::Numeric, "2.5"),
+        ("2.5".into(), vec![])
+    );
+    // An integer-typed count is written as the bare canonical integer the
+    // reader accepts, whatever its text: `+2`, `002`, ` 2 ` are `2` (it used
+    // to keep its text, and a typed `CAST` around it was refused by the
+    // reader as `this LIMIT expression`).
+    for (ty, text, canonical) in [
+        (&PgType::Int8, "2", "2"),
+        (&PgType::Int8, "+2", "2"),
+        (&PgType::Int8, "002", "2"),
+        (&PgType::Int8, " 2 ", "2"),
+        (&PgType::Int2, "2", "2"),
+        (&PgType::Int4, "2", "2"),
+    ] {
+        assert_eq!(
+            rounded(limit, ty, text),
+            (canonical.into(), vec![1]),
+            "{ty:?} {text:?}"
+        );
+    }
+    // Used as a count and in a WHERE too, an integer count is still written bare.
+    assert_eq!(
+        rounded("SELECT 1 WHERE $1 > 0 LIMIT $1", &PgType::Int8, "+2"),
+        ("2".into(), vec![1])
+    );
+    // An integer row count whose text is not an integer is refused (22P02),
+    // never read as the fraction it spells.
+    for (ty, text, name) in [
+        (&PgType::Int8, "2.5", "bigint"),
+        (&PgType::Int4, "1e3", "integer"),
+        (&PgType::Int2, "", "smallint"),
+    ] {
+        let mut rendered = vec![Some(text.to_string())];
+        let refused =
+            row_counts_rounded("SELECT 1 LIMIT $1", &mut rendered, std::slice::from_ref(ty))
+                .expect_err("refused");
+        assert_eq!(
+            refused.to_string(),
+            format!("invalid input syntax for type {name}: \"{text}\"")
+        );
+    }
+    // A negative count is PostgreSQL's 2201W, named for its clause.
+    for (ty, text, sql, message) in [
+        (
+            &PgType::Int8,
+            " -3 ",
+            "SELECT 1 LIMIT $1",
+            "LIMIT must not be negative",
+        ),
+        (
+            &PgType::Float8,
+            "-1",
+            "SELECT 1 LIMIT $1",
+            "LIMIT must not be negative",
+        ),
+        (
+            &PgType::Float8,
+            "-0.6",
+            "SELECT 1 OFFSET $1",
+            "OFFSET must not be negative",
+        ),
+    ] {
+        let mut rendered = vec![Some(text.to_string())];
+        let refused =
+            row_counts_rounded(sql, &mut rendered, std::slice::from_ref(ty)).expect_err("refused");
+        assert_eq!(refused.to_string(), message, "{ty:?} {text:?} {sql}");
+    }
+    // Half to even rounds -0.5 to zero, which is not negative (PostgreSQL
+    // accepts `OFFSET -0.5` and refuses `OFFSET -0.6`).
+    let mut rendered = vec![Some("-0.5".to_string())];
+    let counts = row_counts_rounded("SELECT 1 OFFSET $1", &mut rendered, &[PgType::Float8])
+        .expect("not negative");
+    assert_eq!(counts.bare, vec![1]);
+    assert_eq!(rendered[0].as_deref(), Some("0"));
+}
+
+/// A double precision parameter that is a row count AND appears elsewhere is
+/// the rounded integer at its count uses alone (`rounded`: each use's token
+/// location and text) and keeps its value everywhere else; it used to be left
+/// as sent and the count read `LIMIT CAST('2.5' AS DOUBLE PRECISION)`, which
+/// the legacy reader refused (0A000 where PostgreSQL answered rows).
+#[test]
+fn a_float_row_count_used_elsewhere_is_rounded_at_its_count_uses_alone() {
+    let sql = "SELECT id FROM w WHERE i <= $1 LIMIT $1";
+    let mut rendered = vec![Some("2.5".to_string())];
+    let counts = row_counts_rounded(sql, &mut rendered, &[PgType::Float8]).expect("a row count");
+    assert_eq!(rendered[0].as_deref(), Some("2.5"), "the value is kept");
+    assert!(counts.bare.is_empty());
+    assert_eq!(counts.rounded.len(), 1, "{counts:?}");
+    let (at, text) = &counts.rounded[0];
+    assert_eq!(text, "2");
+    let offset = ByteLocations::new(sql).seek(*at).expect("a byte offset");
+    assert!(sql[offset..].starts_with("$1"), "{at:?} {offset}");
+    assert!(sql[..offset].ends_with("LIMIT "), "{sql}");
+    // Two uses as counts: one rounded text per use.
+    let sql = "SELECT id FROM w WHERE i <= $1 ORDER BY id LIMIT $1 OFFSET $1";
+    let counts = row_counts_rounded(sql, &mut rendered, &[PgType::Float8]).expect("a row count");
+    assert_eq!(counts.rounded.len(), 2, "{counts:?}");
+    assert!(counts.rounded.iter().all(|(_, text)| text == "2"));
+    // The count alone stays as before: the parameter itself is the integer.
+    let mut rendered = vec![Some("2.5".to_string())];
+    let counts = row_counts_rounded(
+        "SELECT id FROM w LIMIT $1",
+        &mut rendered,
+        &[PgType::Float8],
+    )
+    .expect("a row count");
+    assert_eq!(rendered[0].as_deref(), Some("2"));
+    assert_eq!(counts.bare, vec![1]);
+    assert!(counts.rounded.is_empty());
+}
+
+/// ParameterDescription reports the OID of the type Bind decodes a value by.
+/// The published plan path (`native-sql-tiles`) re-types an open parameter
+/// after Parse deduced it (`$1 + 1`: integer by PostgreSQL, bigint by that
+/// planner); the reported OID follows the re-typed one, and nothing else moves.
+#[test]
+fn a_reported_parameter_oid_follows_a_type_rewritten_after_parse() {
+    use super::reported_oids_follow_rewritten_types;
+    let types = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| match *name {
+                "int4" => PgType::Int4,
+                "int8" => PgType::Int8,
+                "text" => PgType::Text,
+                "unknown" => PgType::Unknown,
+                "bpchar" => PgType::from_oid(1042),
+                _ => panic!("no such type in this test: {name}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    // `$1 + 1` re-typed bigint, `$2` untouched, `$3::bpchar` kept as declared.
+    let mut oids = vec![23, 25, 1042];
+    reported_oids_follow_rewritten_types(
+        &mut oids,
+        &types(&["int4", "text", "bpchar"]),
+        &types(&["int8", "text", "bpchar"]),
+    );
+    assert_eq!(oids, vec![20, 25, 1042]);
+    // Nothing rewritten (every build without that path): the OIDs stand.
+    let mut oids = vec![23, 20, 1042, 1186];
+    let at_parse = types(&["int4", "int8", "bpchar", "unknown"]);
+    reported_oids_follow_rewritten_types(&mut oids, &at_parse, &at_parse);
+    assert_eq!(oids, vec![23, 20, 1042, 1186]);
+    // A rewrite to `Unknown` is no type to report: the OID stands.
+    let mut oids = vec![23];
+    reported_oids_follow_rewritten_types(&mut oids, &types(&["int4"]), &types(&["unknown"]));
+    assert_eq!(oids, vec![23]);
 }
 
 #[test]
@@ -799,69 +1175,6 @@ fn portal_page_bounds_treats_zero_budget_as_unlimited() {
     assert!(complete);
 }
 
-#[test]
-fn test_copy_format_detection() {
-    // CopyFormat is private, so we test the detect_copy_format delegation path
-    // by verifying the enum values and their properties directly.
-    assert_eq!(CopyFormat::Text, CopyFormat::Text);
-    assert_eq!(CopyFormat::Csv, CopyFormat::Csv);
-    assert_eq!(CopyFormat::Binary, CopyFormat::Binary);
-    assert_eq!(CopyFormat::Arrow, CopyFormat::Arrow);
-
-    // All four variants are distinct
-    assert_ne!(CopyFormat::Text, CopyFormat::Csv);
-    assert_ne!(CopyFormat::Text, CopyFormat::Binary);
-    assert_ne!(CopyFormat::Text, CopyFormat::Arrow);
-    assert_ne!(CopyFormat::Csv, CopyFormat::Binary);
-    assert_ne!(CopyFormat::Csv, CopyFormat::Arrow);
-    assert_ne!(CopyFormat::Binary, CopyFormat::Arrow);
-
-    // Verify the detection logic inline (mirrors detect_copy_format)
-    let detect = |query: &str| -> CopyFormat {
-        let upper = query.to_uppercase();
-        if upper.contains("FORMAT ARROW") || upper.contains("FORMAT 'ARROW'") {
-            CopyFormat::Arrow
-        } else if upper.contains("FORMAT CSV") || upper.contains("FORMAT 'CSV'") {
-            CopyFormat::Csv
-        } else if upper.contains("FORMAT BINARY") || upper.contains("FORMAT 'BINARY'") {
-            CopyFormat::Binary
-        } else {
-            CopyFormat::Text
-        }
-    };
-
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (FORMAT ARROW)"),
-        CopyFormat::Arrow
-    );
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (FORMAT 'ARROW')"),
-        CopyFormat::Arrow
-    );
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (FORMAT CSV, HEADER true)"),
-        CopyFormat::Csv
-    );
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (FORMAT 'CSV')"),
-        CopyFormat::Csv
-    );
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (FORMAT BINARY)"),
-        CopyFormat::Binary
-    );
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (FORMAT 'BINARY')"),
-        CopyFormat::Binary
-    );
-    // Default is Text when no FORMAT clause
-    assert_eq!(detect("COPY my_table FROM STDIN"), CopyFormat::Text);
-    assert_eq!(
-        detect("COPY my_table FROM STDIN WITH (HEADER true)"),
-        CopyFormat::Text
-    );
-}
-
 // pgwire's private `extract_explain_with_analyze` was deleted (TD-SPINE-6
 // round 3, MED-1): its substring `contains("ANALYZE")` check executed
 // `EXPLAIN (ANALYZE off) <DML>`. pgwire now calls the ONE shared
@@ -997,82 +1310,6 @@ fn test_write_intent_overrides_from_session_parameters() {
 }
 
 #[test]
-fn test_extract_select_limit_for_relational_scan() {
-    assert_eq!(
-        PostgresProtocol::extract_select_limit("SELECT * FROM t LIMIT 25;"),
-        Some(25)
-    );
-    assert_eq!(
-        PostgresProtocol::extract_select_limit("SELECT * FROM t ORDER BY id"),
-        None
-    );
-}
-
-#[test]
-fn test_extract_selected_column_names_for_relational_select() {
-    assert!(PostgresProtocol::extract_selected_column_names("SELECT * FROM customers").is_empty());
-    assert_eq!(
-        PostgresProtocol::extract_selected_column_names(
-            "SELECT c_id, customers.c_name AS name FROM customers WHERE c_id = 1"
-        ),
-        vec!["c_id".to_string(), "c_name".to_string()]
-    );
-}
-
-#[test]
-fn test_extract_select_where_predicates_for_relational_scan() {
-    let predicates = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM customers WHERE c_name = 'alice updated' AND c_active = true LIMIT 1;",
-    )
-    .expect("simple AND predicates should parse");
-
-    assert_eq!(predicates.len(), 2);
-    assert_eq!(predicates[0].column_name, "c_name");
-    match &predicates[0].condition {
-        SelectPredicateCondition::Comparison { operator, literal } => {
-            assert_eq!(*operator, SelectPredicateOperator::Equal);
-            assert_eq!(literal, "alice updated");
-        }
-        other => panic!("unexpected predicate: {other:?}"),
-    }
-    assert_eq!(predicates[1].column_name, "c_active");
-    match &predicates[1].condition {
-        SelectPredicateCondition::Comparison { literal, .. } => {
-            assert_eq!(literal, "true");
-        }
-        other => panic!("unexpected predicate: {other:?}"),
-    }
-}
-
-#[test]
-fn test_extract_select_where_in_like_and_null_predicates() {
-    let predicates = PostgresProtocol::extract_select_where_predicates(
-            "SELECT * FROM customers WHERE c_id IN (1, 2) AND c_name LIKE 'alice%' AND c_notes IS NULL;",
-        )
-        .expect("IN, LIKE, and IS NULL predicates should parse");
-
-    assert_eq!(predicates.len(), 3);
-    match &predicates[0].condition {
-        SelectPredicateCondition::In { literals, negated } => {
-            assert!(!negated);
-            assert_eq!(literals, &vec!["1".to_string(), "2".to_string()]);
-        }
-        other => panic!("unexpected predicate: {other:?}"),
-    }
-    match &predicates[1].condition {
-        SelectPredicateCondition::Like { pattern, negated } => {
-            assert!(!negated);
-            assert_eq!(pattern, "alice%");
-        }
-        other => panic!("unexpected predicate: {other:?}"),
-    }
-    match &predicates[2].condition {
-        SelectPredicateCondition::IsNull { negated } => assert!(!negated),
-        other => panic!("unexpected predicate: {other:?}"),
-    }
-}
-
-#[test]
 fn test_record_matches_relational_scan_predicates() {
     let record = ProximaRecord {
         oid: "1".to_string(),
@@ -1110,21 +1347,21 @@ fn test_record_matches_relational_scan_predicates() {
             column_name: "name".to_string(),
             condition: SelectPredicateCondition::Comparison {
                 operator: SelectPredicateOperator::Equal,
-                literal: "alice".to_string(),
+                literal: SqlValueLiteral::String("alice".to_string()),
             },
         },
         SelectPredicate {
             column_name: "balance".to_string(),
             condition: SelectPredicateCondition::Comparison {
                 operator: SelectPredicateOperator::GreaterThanOrEqual,
-                literal: "75.00".to_string(),
+                literal: SqlValueLiteral::String("75.00".to_string()),
             },
         },
         SelectPredicate {
             column_name: "active".to_string(),
             condition: SelectPredicateCondition::Comparison {
                 operator: SelectPredicateOperator::Equal,
-                literal: "true".to_string(),
+                literal: SqlValueLiteral::String("true".to_string()),
             },
         },
     ];
@@ -1133,6 +1370,14 @@ fn test_record_matches_relational_scan_predicates() {
         DmlService::record_matches_select_predicate_inputs(&record, &schema, &predicates)
             .expect("predicates should resolve")
     );
+}
+
+/// Untyped text literals, as an `IN` list holds them.
+fn texts(values: &[&str]) -> Vec<SqlValueLiteral> {
+    values
+        .iter()
+        .map(|value| SqlValueLiteral::String((*value).to_string()))
+        .collect()
 }
 
 #[test]
@@ -1160,14 +1405,15 @@ fn test_record_matches_in_like_and_null_relational_scan_predicates() {
         SelectPredicate {
             column_name: "id".to_string(),
             condition: SelectPredicateCondition::In {
-                literals: vec!["1".to_string(), "2".to_string()],
+                literals: texts(&["1", "2"]),
                 negated: false,
             },
         },
         SelectPredicate {
             column_name: "name".to_string(),
             condition: SelectPredicateCondition::Like {
-                pattern: "alice%".to_string(),
+                pattern: crate::services::dml::like_pattern::LikeMatcher::new("alice%")
+                    .expect("pattern"),
                 negated: false,
             },
         },
@@ -1198,7 +1444,7 @@ fn test_record_matches_not_in_rejects_excluded_values() {
     let predicates = vec![SelectPredicate {
         column_name: "id".to_string(),
         condition: SelectPredicateCondition::In {
-            literals: vec!["1".to_string(), "2".to_string(), "5".to_string()],
+            literals: texts(&["1", "2", "5"]),
             negated: true,
         },
     }];
@@ -1307,184 +1553,6 @@ fn test_extract_vector_dimension() {
     );
 }
 
-#[test]
-fn test_or_predicate_same_column_folds_to_in() {
-    let predicates = PostgresProtocol::extract_select_where_predicates(
-        "SELECT c_id, c_name FROM pgwire_smoke_customer WHERE c_id = 1 OR c_id = 2;",
-    )
-    .expect("single-column OR should fold to IN");
-
-    assert_eq!(predicates.len(), 1);
-    assert_eq!(predicates[0].column_name, "c_id");
-    match &predicates[0].condition {
-        SelectPredicateCondition::In { literals, negated } => {
-            assert!(!negated);
-            assert_eq!(literals, &vec!["1".to_string(), "2".to_string()]);
-        }
-        other => panic!("expected In, got: {other:?}"),
-    }
-}
-
-#[test]
-fn test_or_predicate_three_values_folds_to_in() {
-    let predicates = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM orders WHERE status = 'N' OR status = 'P' OR status = 'C';",
-    )
-    .expect("three-value OR on same column should fold");
-
-    assert_eq!(predicates.len(), 1);
-    match &predicates[0].condition {
-        SelectPredicateCondition::In { literals, .. } => {
-            assert_eq!(
-                literals,
-                &vec!["N".to_string(), "P".to_string(), "C".to_string()]
-            );
-        }
-        other => panic!("expected In, got: {other:?}"),
-    }
-}
-
-#[test]
-fn test_or_predicate_multi_column_falls_back_to_full_scan() {
-    // Different columns: col1 = v1 OR col2 = v2 — cannot fold, returns None → full scan
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE col1 = 1 OR col2 = 2;",
-    );
-    assert!(
-        result.is_none(),
-        "multi-column OR should return None (full scan)"
-    );
-}
-
-#[test]
-fn test_or_predicate_non_equality_falls_back_to_full_scan() {
-    // OR with non-equality: col > v1 OR col < v2 — cannot fold
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE col > 5 OR col < 0;",
-    );
-    assert!(
-        result.is_none(),
-        "non-equality OR should return None (full scan)"
-    );
-}
-
-#[test]
-fn test_and_chain_with_in_predicate_parses_correctly() {
-    // AND-chain: one IN predicate + one equality — both must be extracted
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE c_id IN (1, 2, 3) AND c_active = true;",
-    );
-    let predicates = result.expect("AND chain with IN must parse");
-    assert_eq!(predicates.len(), 2);
-    let in_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("c_id"))
-        .expect("IN predicate for c_id must be present");
-    match &in_pred.condition {
-        SelectPredicateCondition::In { literals, negated } => {
-            assert!(!negated);
-            assert_eq!(literals.len(), 3);
-        }
-        other => panic!("expected In condition, got {:?}", other),
-    }
-    let eq_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("c_active"))
-        .expect("equality predicate for c_active must be present");
-    match &eq_pred.condition {
-        SelectPredicateCondition::Comparison { literal, .. } => {
-            assert_eq!(literal, "true");
-        }
-        other => panic!("expected Comparison condition, got {:?}", other),
-    }
-}
-
-#[test]
-fn test_and_chain_with_is_null_predicate() {
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE label IS NULL AND c_id = 5;",
-    );
-    let predicates = result.expect("AND chain with IS NULL must parse");
-    assert_eq!(predicates.len(), 2);
-    let null_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("label"))
-        .expect("IS NULL predicate for label must be present");
-    match &null_pred.condition {
-        SelectPredicateCondition::IsNull { negated } => {
-            assert!(!negated, "IS NULL must not be negated");
-        }
-        other => panic!("expected IsNull condition, got {:?}", other),
-    }
-}
-
-#[test]
-fn test_and_chain_with_like_predicate_parses_correctly() {
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE label LIKE 'prefix%' AND c_id = 5;",
-    );
-    let predicates = result.expect("AND chain with LIKE must parse");
-    assert_eq!(predicates.len(), 2);
-    let like_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("label"))
-        .expect("LIKE predicate for label must be present");
-    match &like_pred.condition {
-        SelectPredicateCondition::Like { pattern, negated } => {
-            assert_eq!(pattern, "prefix%");
-            assert!(!negated, "LIKE must not be negated");
-        }
-        other => panic!("expected Like condition, got {:?}", other),
-    }
-    let id_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("c_id"))
-        .expect("comparison predicate for c_id must be present");
-    assert!(matches!(
-        &id_pred.condition,
-        SelectPredicateCondition::Comparison { literal, .. } if literal == "5"
-    ));
-}
-
-#[test]
-fn test_and_chain_with_is_not_null_predicate() {
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE label IS NOT NULL AND c_active = true;",
-    );
-    let predicates = result.expect("AND chain with IS NOT NULL must parse");
-    assert_eq!(predicates.len(), 2);
-    let not_null_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("label"))
-        .expect("IS NOT NULL predicate for label must be present");
-    match &not_null_pred.condition {
-        SelectPredicateCondition::IsNull { negated } => {
-            assert!(*negated, "IS NOT NULL must be negated=true");
-        }
-        other => panic!("expected IsNull(negated=true) condition, got {:?}", other),
-    }
-}
-
-#[test]
-fn test_and_chain_with_not_in_predicate_parses_correctly() {
-    let result = PostgresProtocol::extract_select_where_predicates(
-        "SELECT * FROM t WHERE c_id NOT IN (10, 20, 30) AND c_active = false;",
-    );
-    let predicates = result.expect("AND chain with NOT IN must parse");
-    assert_eq!(predicates.len(), 2);
-    let not_in_pred = predicates
-        .iter()
-        .find(|p| p.column_name.eq_ignore_ascii_case("c_id"))
-        .expect("NOT IN predicate for c_id must be present");
-    match &not_in_pred.condition {
-        SelectPredicateCondition::In { literals, negated } => {
-            assert_eq!(literals.len(), 3);
-            assert!(*negated, "NOT IN must be negated=true");
-        }
-        other => panic!("expected In(negated=true) condition, got {:?}", other),
-    }
-}
-
 // === ADR-018 Phase 2: IF NOT EXISTS tests ===
 
 #[test]
@@ -1513,161 +1581,7 @@ fn test_drop_table_with_if_exists() {
 
 // ---------------- ADR-018 Phase 2: multi-column ORDER BY ----------------
 
-#[test]
-fn order_by_single_column_default_asc_nulls_last() {
-    let keys = PostgresProtocol::extract_select_order_by("SELECT * FROM t ORDER BY name")
-        .unwrap()
-        .expect("single-col keys");
-    assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0].column, "name");
-    assert!(!keys[0].desc);
-    // Postgres default: ASC → NULLS LAST.
-    assert!(!keys[0].nulls_first);
-}
-
-#[test]
-fn order_by_explicit_desc_default_nulls_first() {
-    let keys = PostgresProtocol::extract_select_order_by("SELECT * FROM t ORDER BY score DESC")
-        .unwrap()
-        .expect("keys");
-    assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0].column, "score");
-    assert!(keys[0].desc);
-    // Postgres default: DESC → NULLS FIRST.
-    assert!(keys[0].nulls_first);
-}
-
-#[test]
-fn order_by_explicit_nulls_first_overrides_default() {
-    let keys =
-        PostgresProtocol::extract_select_order_by("SELECT * FROM t ORDER BY score ASC NULLS FIRST")
-            .unwrap()
-            .expect("keys");
-    assert_eq!(keys.len(), 1);
-    assert!(!keys[0].desc);
-    // Override: NULLS FIRST under ASC.
-    assert!(keys[0].nulls_first);
-}
-
-#[test]
-fn order_by_explicit_nulls_last_overrides_default() {
-    let keys =
-        PostgresProtocol::extract_select_order_by("SELECT * FROM t ORDER BY score DESC NULLS LAST")
-            .unwrap()
-            .expect("keys");
-    assert_eq!(keys.len(), 1);
-    assert!(keys[0].desc);
-    // Override: NULLS LAST under DESC.
-    assert!(!keys[0].nulls_first);
-}
-
-#[test]
-fn order_by_multi_column_preserves_declaration_order() {
-    let keys = PostgresProtocol::extract_select_order_by(
-        "SELECT * FROM t ORDER BY name ASC, score DESC, created_at",
-    )
-    .unwrap()
-    .expect("multi-col keys (Phase 2)");
-    assert_eq!(keys.len(), 3);
-    assert_eq!(keys[0].column, "name");
-    assert!(!keys[0].desc);
-    assert_eq!(keys[1].column, "score");
-    assert!(keys[1].desc);
-    assert_eq!(keys[2].column, "created_at");
-    assert!(!keys[2].desc);
-}
-
-#[test]
-fn order_by_multi_column_per_key_nulls() {
-    let keys = PostgresProtocol::extract_select_order_by(
-        "SELECT * FROM t ORDER BY a NULLS FIRST, b DESC NULLS LAST",
-    )
-    .unwrap()
-    .expect("keys");
-    assert_eq!(keys.len(), 2);
-    assert!(keys[0].nulls_first); // explicit NULLS FIRST on ASC
-    assert!(!keys[1].nulls_first); // explicit NULLS LAST on DESC
-}
-
-#[test]
-fn order_by_terminates_at_limit() {
-    let keys = PostgresProtocol::extract_select_order_by("SELECT * FROM t ORDER BY name LIMIT 10")
-        .unwrap()
-        .expect("keys");
-    assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0].column, "name");
-}
-
-#[test]
-fn order_by_terminates_at_offset() {
-    let keys = PostgresProtocol::extract_select_order_by("SELECT * FROM t ORDER BY name OFFSET 5")
-        .unwrap()
-        .expect("keys");
-    assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0].column, "name");
-}
-
-#[test]
-fn order_by_no_clause_returns_none() {
-    assert!(
-        PostgresProtocol::extract_select_order_by("SELECT * FROM t")
-            .unwrap()
-            .is_none(),
-    );
-}
-
 // ---------------- TD-185b: ORDER BY fails closed, resolves aliases ----------------
-
-#[test]
-fn order_by_inside_a_window_clause_is_not_the_result_ordering() {
-    // The pgwire-accuracy lane caught this: the `OVER (… ORDER BY ts)` window
-    // specification matched the keyword probe and the projection tail became
-    // the "key". The scan must be paren-aware.
-    let result = PostgresProtocol::extract_select_order_by(
-        "select hostname, usage_user, usage_user - lag(usage_user) over \
-         (partition by hostname order by ts) as delta from cpu",
-    );
-    assert!(
-        result.unwrap().is_none(),
-        "a window ORDER BY is not a top-level ORDER BY"
-    );
-
-    // A real top-level clause after a window spec is still found, with the
-    // window's inner ORDER BY never contributing keys.
-    let keys = PostgresProtocol::extract_select_order_by(
-        "select hostname, avg(usage_user) over (partition by hostname order by ts \
-         rows between 1 preceding and current row) as moving_avg from cpu \
-         order by hostname, ts",
-    )
-    .unwrap()
-    .expect("top-level keys");
-    assert_eq!(keys.len(), 2);
-    assert_eq!(keys[0].column, "hostname");
-    assert_eq!(keys[1].column, "ts");
-}
-
-#[test]
-fn order_by_malformed_clause_is_an_error_not_silent_unordered() {
-    // An ORDER BY that is present but unparsable must surface as Err — the
-    // caller fails closed instead of silently returning storage order.
-    let result = PostgresProtocol::extract_select_order_by("SELECT * FROM t ORDER BY");
-    assert!(result.is_err(), "empty ORDER BY clause must error");
-    let result = PostgresProtocol::extract_select_order_by("SELECT * FROM t ORDER BY ,,");
-    assert!(result.is_err(), "segment-less ORDER BY clause must error");
-}
-
-#[test]
-fn projection_alias_extraction_resolves_order_by_aliases() {
-    let aliases = PostgresProtocol::extract_projection_aliases(
-        "SELECT k.k_person2 AS friend, n.name FROM knows k JOIN nation n ON true",
-    );
-    assert_eq!(aliases.len(), 1, "only explicit AS pairs, got {aliases:?}");
-    assert_eq!(aliases[0], ("k_person2".to_string(), "friend".to_string()));
-
-    // No projection / `SELECT *` → no aliases.
-    assert!(PostgresProtocol::extract_projection_aliases("SELECT * FROM t").is_empty());
-    assert!(PostgresProtocol::extract_projection_aliases("SELECT a FROM t").is_empty());
-}
 
 // ---------------- TD-PGWIRE-AUTH-1: pgwire auth-posture ladder ----------------
 
@@ -1730,15 +1644,6 @@ fn pgwire_auth_defaults_to_trust_and_ignores_unknown_values() {
         PgwireAuthMode::resolve(false, Some("bogus"), Some("also-bogus")),
         PgwireAuthMode::Trust
     );
-}
-
-#[test]
-fn split_top_level_commas_respects_string_literals() {
-    let parts = PostgresProtocol::split_top_level_commas("a, 'b, c', d");
-    assert_eq!(parts.len(), 3);
-    assert_eq!(parts[0].trim(), "a");
-    assert_eq!(parts[1].trim(), "'b, c'");
-    assert_eq!(parts[2].trim(), "d");
 }
 
 // ── Slice 6.3: primary-pod gate ─────────────────────────────────
@@ -2178,6 +2083,53 @@ fn missing_column_and_table_errors_map_to_their_sqlstates() {
     ] {
         assert_eq!(message_error_sqlstate(message), "XX000", "{message}");
     }
+    // An expression failure the relational executor reports as text carries
+    // PostgreSQL's class — an arithmetic overflow 22003, a zero divisor 22012 —
+    // matched on the engine's whole message; anything looser stays XX000.
+    for (message, code) in [
+        (
+            "query execution error: open: expression error: arithmetic overflow",
+            "22003",
+        ),
+        (
+            "query execution error: open: expression error: division by zero",
+            "22012",
+        ),
+        (
+            "query execution error: open: reader error: predicate evaluation failed: cast from String to Date is not supported",
+            "0A000",
+        ),
+        (
+            "query execution error: open: reader error: predicate evaluation failed: invalid input syntax for type Uuid: \"no\npe\"",
+            "22P02",
+        ),
+        (
+            "catalog-table vector search failed: query vector has dimension 3, but 't.embedding' requires 4",
+            "22000",
+        ),
+        (
+            "native collection vector search failed: Query vector has dimension 3 but the collection expects dimension 4",
+            "22000",
+        ),
+        (
+            "query execution error: collect: Execution error: vector search: Query vector has dimension 3 but collection 'docs' expects dimension 4",
+            "22000",
+        ),
+    ] {
+        assert_eq!(message_error_sqlstate(message), code, "{message}");
+    }
+    for message in [
+        "query execution error: open: expression error: operator - is not defined for operand types String and String",
+        "query execution error: open: expression error: arithmetic overflow in 'x'",
+        "invalid input 'query execution error: open: expression error: arithmetic overflow'",
+        // A stored vector of another dimension is the server's fault, and a
+        // value that quotes the message is not the message.
+        "catalog-table vector search failed: stored vector in 't.embedding' has dimension 3, expected 4",
+        "invalid input 'catalog-table vector search failed: query vector has dimension 3, but 't.e' requires 4'",
+        "division by zero",
+    ] {
+        assert_eq!(message_error_sqlstate(message), "XX000", "{message}");
+    }
     // The chain is read for the classification only.
     let wrapped = anyhow::anyhow!("Table 'nosuch' does not exist").context("INSERT into nosuch");
     assert_eq!(execution_error_sqlstate(&wrapped), "42P01");
@@ -2252,11 +2204,11 @@ fn a_token_is_located_after_newlines_and_wide_characters() {
     let one = vec![Some("42".to_string())];
     let cast = vec![Some("INTEGER")];
     assert_eq!(
-        substitute_placeholders("SELECT 'héllo wörld — ✓', $1", &one, &cast),
+        substitute_placeholders("SELECT 'héllo wörld — ✓', $1", &one, &cast).unwrap(),
         "SELECT 'héllo wörld — ✓', CAST('42' AS INTEGER)"
     );
     assert_eq!(
-        substitute_placeholders("INSERT INTO t\nVALUES\n('a;\nb', $1)", &one, &[]),
+        substitute_placeholders("INSERT INTO t\nVALUES\n('a;\nb', $1)", &one, &[]).unwrap(),
         "INSERT INTO t\nVALUES\n('a;\nb', '42')"
     );
     assert_eq!(
@@ -2549,19 +2501,19 @@ fn single_value_queries_name_their_column_and_set_time_zone_parses() {
     let one = vec![Some("42".to_string())];
     let int_cast = vec![Some("INTEGER")];
     assert_eq!(
-        substitute_placeholders("SELECT $$price $1$$, $1", &one, &int_cast),
+        substitute_placeholders("SELECT $$price $1$$, $1", &one, &int_cast).unwrap(),
         "SELECT $$price $1$$, CAST('42' AS INTEGER)"
     );
     assert_eq!(
-        substitute_placeholders("SELECT E'it\\'s $1', $1", &one, &int_cast),
+        substitute_placeholders("SELECT E'it\\'s $1', $1", &one, &int_cast).unwrap(),
         "SELECT E'it\\'s $1', CAST('42' AS INTEGER)"
     );
     assert_eq!(
-        substitute_placeholders("SELECT -- don't\n $1", &one, &int_cast),
+        substitute_placeholders("SELECT -- don't\n $1", &one, &int_cast).unwrap(),
         "SELECT -- don't\n CAST('42' AS INTEGER)"
     );
     assert_eq!(
-        substitute_placeholders("SELECT $1 AS \"$1\"", &one, &int_cast),
+        substitute_placeholders("SELECT $1 AS \"$1\"", &one, &int_cast).unwrap(),
         "SELECT CAST('42' AS INTEGER) AS \"$1\""
     );
 }

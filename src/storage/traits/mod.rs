@@ -132,14 +132,6 @@ pub fn engine_capabilities(
             Capability::HNSWIndex,
             Capability::IVFIndex,
         ]),
-        StorageEngineStrategy::Swift => CapabilitySet::from_capabilities(&[
-            Capability::Scan,
-            Capability::Filter,
-            Capability::VectorSearch,
-            Capability::CosineDistance,
-            Capability::EuclideanDistance,
-            Capability::BloomFilter,
-        ]),
         StorageEngineStrategy::Raptor => CapabilitySet::from_capabilities(&[
             Capability::Scan,
             Capability::Filter,

@@ -1,7 +1,7 @@
 //! Common operations for all storage engines
 //!
 //! This module provides shared infrastructure and utilities used across all
-//! storage engine implementations (SST, SWIFT, NOVA, RAPTOR, HELIX).
+//! storage engine implementations (SST, NOVA, RAPTOR, HELIX).
 //!
 //! ## Module Organization
 //!
@@ -24,7 +24,7 @@
 //! the new `ProximaCodec` API. See `proximacodec` module for details.
 
 // Common Storage Engine Infrastructure
-// Shared capabilities and abstractions for all storage engines (SST, SWIFT, NOVA)
+// Shared capabilities and abstractions for all storage engines (SST, NOVA)
 
 // Core operations modules
 // NOTE: search modules moved to core/search
@@ -55,15 +55,7 @@ pub struct CoreOpsFilterableColumn {
 }
 
 /// Column data types for type-safe filtering
-#[derive(Debug, Clone)]
-pub enum ColumnData {
-    String,
-    Integer,
-    Float,
-    Boolean,
-    DateTime,
-    Json,
-}
+pub use crate::core::search::search_interface::ColumnData;
 
 // Zero-copy I/O moved to core/io/zero_copy
 
@@ -273,7 +265,7 @@ pub struct UniversalEngineConfig {
 /// Engine type classification
 #[derive(Debug, Clone)]
 pub enum EngineType {
-    /// Row-based storage (SST, SWIFT)
+    /// Row-based storage (SST)
     RowBased,
     /// Columnar storage (NOVA)
     Columnar,
@@ -436,13 +428,7 @@ pub struct CoreOpsBloomFilterConfig {
     pub filter_type: BloomFilter,
 }
 
-#[derive(Debug, Clone)]
-pub enum BloomFilter {
-    Standard,
-    Counting,
-    Cuckoo,
-    XorFilter,
-}
+pub use proximadb_engine_core::proximablocks::index_structures::BloomFilter;
 
 /// Index maintenance configuration
 #[derive(Debug, Clone)]

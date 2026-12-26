@@ -5,9 +5,9 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Mitigated (2026-11-04).** The shared v1 encoding is now ONE copy (`serialize_bincode_batch` / `deserialize_bincode_batch`) used by both named slots; all doc comments disclose the bincode backing; a byte-identity pin test holds the slots to raw bincode. The facade itself (three enum variants, one wire format) is OPEN — see Decision. *Decision recorded 2026-11-19 (link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D4): Collapse;* the collapse itself is not yet implemented.
-| Priority | **MEDIUM**: no data loss or corruption (all three slots round-trip through one proven encoding), but the config surface promises semantics it does not deliver — an operator selecting "avro" for schema evolution, or "proto" for proto-first interop, silently gets bincode v1.
-| Component | `src/storage/persistence/write_ahead_log/serialization/{mod,proto,avro}.rs`; `SerializationFormat` enum (config strings `proto`/`bincode`/`avro`); consumers: `SerializerFactory::create`, `write_ahead_log/mod.rs`, `recovery_manager.rs`, `memtable/specialized/wal_behavior.rs`.
+| Status | **Resolved (2026-12-16).** link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D4 collapse executed: `BincodeSerializer` is now the single canonical WAL serializer (`SerializerFactory::create` routes `ProtocolBuffers`, `Bincode`, and `Avro` all to `BincodeSerializer`); the fake WAL `proto`/`avro` serializer structs and the memtable Avro bincode-placeholder module are removed; `SerializationFormat::ProtocolBuffers`/`Avro` and `ProtocolBuffersSerializer`/`AvroSerializer` remain only as legacy parse/type aliases for backwards-compatible config and `.pbwal`/`.avwal` recovery; `wal_behavior.rs` decodes through `BincodeSerializer` directly.
+| Priority | **MEDIUM**: no data loss or corruption (all three slots round-trip through one proven encoding), but the config surface previously promised semantics it did not deliver — an operator selecting "avro" for schema evolution, or "proto" for proto-first interop, silently got bincode v1.
+| Component | `src/storage/persistence/write_ahead_log/serialization/mod.rs`, `src/storage/persistence/write_ahead_log/serialization/bincode.rs`, `src/storage/memtable/serialization/mod.rs`, `src/storage/memtable/specialized/wal_behavior.rs`; `SerializationFormat` enum (config strings `proto`/`bincode`/`avro`).
 | Relates to | TD-WAL-2 (multimodal WAL convergence — the unified WAL is where a real format split would land), the v2 segment-header precision work (`v2_segment_header.rs`, `wire_v2`), the B-harness finding that surfaced it (duplicate-suspect 1.00 + td-candidate 0.90/0.95, `report/llm_module_analysis/`, 2026-11-04).
 | Found | 2026-11-04, by the per-module LLM analysis harness (wave B) at confidence 1.00 ("ProtocolBuffersSerializer delegates to bincode" / "AvroSerializer delegates to bincode"), then hand-verified against current `develop` (files had moved from `write_ahead_log/*_serialization_strategy.rs` to `write_ahead_log/serialization/*.rs` since the 2026-11-01 index).
 |===
@@ -40,20 +40,12 @@ duplicate class the dedup program hunts, but with a lying contract on top.
 
 No wire format, enum value, config string, or factory mapping changed.
 
-== Decision (OPEN): collapse or implement
+== Decision & Resolution (ADR-098 D4)
 
-Two coherent end-states; picking one is a product decision, not a refactor:
+*Decision 2026-11-19 (link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D4): Collapse (option 1).* The WAL has one real encoding; Avro exists only at the Iceberg export seam, never as a WAL or memtable format.
 
-. **Collapse (recommended default):** keep `Bincode` as the only real v1 format; treat `ProtocolBuffers`/`Avro` as parse-only aliases mapping to the bincode slot (deprecate the variants). Cheap, honest, zero wire change. The v2 precision path then has exactly one name too.
-. **Implement:** give `proto` a real prost encoding via `proximadb_proto` (the crate exists for exactly this) and `avro` a real schema-aware encoding, dispatched behind the v2 segment header so v1 bytes stay mixed-read-safe (format-migration discipline #8). Only worth it if an external consumer actually needs to read WAL slots with a non-Rust reader.
+*Executed 2026-12-16:*
 
-Until decided: the facade is disclosed at every doc site, and the byte pin
-holds the two slots together.
-
-*Decision 2026-11-19 (link:../../12-design/adr/ADR-098-metadata-spine.adoc[ADR-098] D4): Collapse (option 1).* The WAL has one real encoding; Avro exists only at the Iceberg export seam, never as a WAL or memtable format. The same collapse covers the memtable twin (`src/storage/memtable/serialization/avro.rs`, also a bincode placeholder) and its `wal_behavior.rs` call site.
-
-== Residual
-
-* **Same-named memtable twin:** `src/storage/memtable/serialization/avro.rs` is ALSO a bincode facade (its own inline comment says "Placeholder - implement actual Avro"). This TD's fix covers the WAL serialization module only; the memtable twin folds into the same collapse-vs-implement decision.
-* `wal_behavior.rs` (memtable) selects `AvroSerializer` directly — under option 1 that call site should migrate to the canonical alias in the same PR that collapses the variants.
-* The v1-fp32-only refuse-error on non-Fp32 records for the named slots is pre-existing behavior, unchanged here; it folds into whichever end-state is chosen.
+* **WAL serialization collapsed (`src/storage/persistence/write_ahead_log/serialization/`):** removed the duplicate `proto.rs` and `avro.rs` facade implementations and the temporary shared v1 shim. `BincodeSerializer` is the single canonical `VectorBatchSerializer` implementation; `SerializerFactory::create` routes `Bincode`, `ProtocolBuffers`, and `Avro` all to `BincodeSerializer` (so legacy config strings and `.pbwal`/`.avwal` recovery files remain 100% mixed-read-safe and also inherit the v2 precision-aware wire path cleanly). `SerializationFormat::ProtocolBuffers`/`Avro` and `ProtocolBuffersSerializer`/`AvroSerializer` are documented legacy parse/type aliases for `Bincode`/`BincodeSerializer`.
+* **Memtable twin collapsed (`src/storage/memtable/serialization/` & `src/storage/memtable/specialized/wal_behavior.rs`):** removed the placeholder memtable Avro serializer module (`avro.rs`, two capability-facade markers) and migrated `WALBehaviorWrapper::add_wal_operation` directly onto `BincodeSerializer` for `"bincode" | "avro" | "proto"` payloads.
+* **Tests:** `test_serializer_factory_collapses_all_formats_to_bincode` and `test_legacy_aliases_emit_canonical_bincode_v1_and_v2_bytes` pin that all legacy aliases resolve to `BincodeSerializer`, produce byte-identical v1 (raw bincode) and v2 (precision-aware) bytes, and decode legacy v1 bytes losslessly.

@@ -185,7 +185,7 @@ mod tests {
         ),
         (
             "src/services/collection/manager.rs",
-            24,
+            25,
             "collection writer/reader internals including rename between two owner-derived keys; a request-scoped read goes through \
              resolve(CollectionScope::Tenant) and reads only that tenant's key (TD-COLLNAME-1); \
              the at-rest pass reads every row to write its byte figure (no request reaches it); \
@@ -195,6 +195,17 @@ mod tests {
             "src/services/ddl/mod.rs",
             7,
             "namespace DDL scoped via tenant_scoped_namespace, and unit tests",
+        ),
+        (
+            "src/services/dml/tests.rs",
+            1,
+            "unit test: drops a table of its own catalog between the listing and the read",
+        ),
+        (
+            "src/services/graph_collection.rs",
+            1,
+            "graph collection metadata service partitions descriptors under [tenant, \
+             \"__graph_collections\"] or [\"__graph_collections\"] in the default catalog",
         ),
         (
             "src/services/operations/catalog_bulk_write.rs",
@@ -212,6 +223,36 @@ mod tests {
             3,
             "WAL recovery lists collections, flush resolves an exact global collection id, \
              and the tenant collision test seeds the catalog. No bare-name lookup.",
+        ),
+    ];
+
+    /// Background owner lookups by collection id (ADR-100 D3): a task with no
+    /// owner in scope reads its collection's owner from the catalog — a
+    /// tenant-less read in the system scope, BY ID ONLY (TD-COLLNAME-1
+    /// `CollectionScope::System`: an id resolves to its collection whoever owns
+    /// it; never a name, which is unique only within a tenant). The resolver is
+    /// `write_ahead_log::collection_owner_by_id`; every caller is listed with
+    /// the work it attributes.
+    const ALLOWED_BACKGROUND_OWNER_LOOKUP: &[(&str, usize, &str)] = &[
+        (
+            "src/storage/persistence/write_ahead_log/mod.rs",
+            1,
+            "the resolver itself: the by-id catalog read recovery and the flush driver \
+             already use, returning the collection's effective owner",
+        ),
+        (
+            "src/storage/engines/sst/compaction.rs",
+            1,
+            "the compaction worker: a task queued with no owner in scope (boot, recovery, \
+             an unscoped caller) takes its collection's owner before compacting",
+        ),
+        (
+            "src/storage/transaction_coordinator.rs",
+            1,
+            "a staged commit or its abort with no owner in scope takes the operation's \
+             collection owner before it writes or deletes (the orphaned-staging cleanup \
+             passes no collection id, lands on ownerless_collection, and has no \
+             production caller)",
         ),
     ];
 
@@ -1794,6 +1835,15 @@ mod tests {
             d = "default"
         );
         assert_eq!(borrowed_defaults(&defaults), 1);
+    }
+
+    #[test]
+    fn background_owner_lookups_are_all_listed() {
+        // Built so this file does not match itself.
+        check(
+            &format!("collection_owner_by_{}(", "id"),
+            ALLOWED_BACKGROUND_OWNER_LOOKUP,
+        );
     }
 
     #[test]

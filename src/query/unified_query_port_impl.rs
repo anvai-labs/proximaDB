@@ -222,7 +222,9 @@ fn bind_federated_sql_parameters(query: &str, parameters: &[ProximaValue]) -> Re
                         param_index + 1
                     )
                 })?;
-                bound.push_str(&proxima_value_to_sql_literal(value)?);
+                let literal = proxima_value_to_sql_literal(value)?;
+                ensure_query_size_bytes(bound.len().saturating_add(literal.len()))?;
+                bound.push_str(&literal);
                 param_index += 1;
             }
             _ => bound.push(ch),
@@ -237,6 +239,7 @@ fn bind_federated_sql_parameters(query: &str, parameters: &[ProximaValue]) -> Re
         ));
     }
 
+    ensure_query_size(&bound)?;
     Ok(bound)
 }
 
@@ -320,6 +323,20 @@ fn uql_to_federated_sql(
     let mut parser = UQLParser::new();
     let statement = match parser.parse(query) {
         Ok(statement) => statement,
+        Err(error) if error.is::<proximadb_uql::UqlResourceLimit>() => {
+            // The UQL lexer can see SQL dollar-quoted literal contents as
+            // syntax. A resource refusal there does not claim valid SQL.
+            if let Ok(bound) = bind_federated_sql_parameters(query, parameters)
+                && crate::query::sql_frontend::admission::parse_admitted(
+                    &bound,
+                    &sqlparser::dialect::PostgreSqlDialect {},
+                )
+                .is_ok()
+            {
+                return Ok(None);
+            }
+            return Err(InvalidQueryInput(format!("{error} (SQLSTATE 54001)")).into());
+        }
         Err(_) => return Ok(None),
     };
 
@@ -491,15 +508,19 @@ fn effective_identity_or_fail(identity: &PortIdentity<'_>) -> Result<OwnedPortId
 /// `EXPLAIN SELECT`) is rejected with a message naming EXPLAIN, and the
 /// accepted read then runs through the authority's read-only entry.
 fn ensure_plain_sql_is_read(sql: &str) -> Result<()> {
+    use crate::query::sql_frontend::admission::parse_admitted;
     use sqlparser::ast::Statement as SqlStatement;
     use sqlparser::dialect::PostgreSqlDialect;
-    use sqlparser::parser::Parser;
 
     // PostgreSqlDialect (MED-1, round 2): the relational pipeline's own
     // lowering (`lower_pgvector_select`) parses with it — the GenericDialect
     // does not tokenize `<->`, which rejected valid KNN reads.
-    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
-        .map_err(|error| InvalidQueryInput(format!("cannot parse statement: {error}")))?;
+    let statements = parse_admitted(sql, &PostgreSqlDialect {}).map_err(|error| {
+        InvalidQueryInput(format!(
+            "cannot parse statement: {error} (SQLSTATE {})",
+            error.sqlstate()
+        ))
+    })?;
     let (is_read, explain_shaped) = match statements.as_slice() {
         // Exactly one statement — the port, like /api/v2/sql, is a
         // single-statement surface. HIGH-1 (round 2): read-vs-write is
@@ -580,12 +601,16 @@ fn set_expr_is_pure_read(body: &sqlparser::ast::SetExpr) -> bool {
 
 /// L4 (round 2): the port surfaces carry /api/v2/sql's query-size contract —
 /// a plain-SQL body is capped at 1 MiB.
-const MAX_PORT_QUERY_BYTES: usize = 1024 * 1024;
+const MAX_PORT_QUERY_BYTES: usize = crate::query::sql_frontend::admission::MAX_SQL_BYTES;
 
 fn ensure_query_size(sql: &str) -> Result<()> {
-    if sql.len() > MAX_PORT_QUERY_BYTES {
+    ensure_query_size_bytes(sql.len())
+}
+
+fn ensure_query_size_bytes(bytes: usize) -> Result<()> {
+    if bytes > MAX_PORT_QUERY_BYTES {
         return Err(InvalidQueryInput(format!(
-            "query exceeds the {MAX_PORT_QUERY_BYTES}-byte limit"
+            "query exceeds the {MAX_PORT_QUERY_BYTES}-byte limit (SQLSTATE 54001)"
         ))
         .into());
     }
@@ -696,18 +721,10 @@ async fn run_sql_via_one_planner_within_deadline(
     // L4: the size cap applies to every text the port executes (the bound /
     // lowered text — each entry also checks the RAW input before lowering).
     ensure_query_size(sql)?;
-    // A SELECT without FROM past pgwire's bounds is refused here, before the
-    // AST read classification below parses it. That parse builds a tree as
-    // deep as the statement is long, and dropping it recurses once per level:
-    // a 1 MiB `SELECT 1 + 1 + …` within the size cap above overflowed a
-    // worker's stack. The answer is the one the authority gives a shorter
-    // statement past the same bounds.
-    if let Some(message) =
-        crate::network::postgres::relational_pipeline::from_less_select_is_too_complex(sql)
-    {
-        return Err(crate::query::facade::adapter::relational_failure(&message));
-    }
     if origin == PortSqlOrigin::PortLowered {
+        crate::query::sql_frontend::admission::tokenize_admitted(sql).map_err(|error| {
+            InvalidQueryInput(format!("{error} (SQLSTATE {})", error.sqlstate()))
+        })?;
         // Port-synthesized extension SQL (VECTOR_SEARCH/GRAPH_QUERY/
         // DOCUMENT_QUERY/LOGS/METRICS/RERANK): keep the federated lowering +
         // its result rendering. No relational table resolves for these, so
@@ -757,7 +774,11 @@ async fn run_sql_via_one_planner_within_deadline(
         // path cannot serve) keeps its own actionable message; anything else
         // gains the authority context.
         .map_err(|error| {
-            if error.downcast_ref::<InvalidQueryInput>().is_some() {
+            if let Some(admission) =
+                error.downcast_ref::<crate::query::sql_frontend::admission::SqlAdmissionError>()
+            {
+                InvalidQueryInput(format!("{admission} (SQLSTATE {})", admission.sqlstate())).into()
+            } else if error.downcast_ref::<InvalidQueryInput>().is_some() {
                 error
             } else {
                 error.context("sql authority execution failed")
@@ -962,9 +983,7 @@ impl UnifiedQueryPort for UnifiedQueryPortImpl {
             query.chars().take(120).collect::<String>()
         );
         let parameters = parameters.unwrap_or_default();
-        let (sql, origin) = match uql_to_federated_sql(&query, &parameters, limit)
-            .with_context(|| format!("UQL lowering failed for query '{}'", query))?
-        {
+        let (sql, origin) = match uql_to_federated_sql(&query, &parameters, limit)? {
             // Port-lowered extension SQL is trusted to take the federated
             // branch; raw user text (parse failed / no UQL claim) goes to the
             // authority first (HIGH-1).
@@ -1144,7 +1163,9 @@ impl UnifiedQueryPort for UnifiedQueryPortImpl {
             "prepare_statement has no request identity; the caller must act as a tenant",
         ))?;
         // L4 (round 3): the cap applies at prepare time too.
-        ensure_query_size(&query)?;
+        crate::query::sql_frontend::admission::tokenize_admitted(&query).map_err(|error| {
+            InvalidQueryInput(format!("{error} (SQLSTATE {})", error.sqlstate()))
+        })?;
         let ttl = Duration::from_secs(ttl_seconds.unwrap_or(3600));
         let cache_id = self
             .cache
@@ -1184,6 +1205,9 @@ impl UnifiedQueryPort for UnifiedQueryPortImpl {
                 }
                 PreparedStatementError::Expired(_) => {
                     anyhow!("prepared statement expired: {}", statement_id)
+                }
+                PreparedStatementError::SqlTextTooLarge => {
+                    InvalidQueryInput(format!("{e} (SQLSTATE 54001)")).into()
                 }
                 other => anyhow!("prepared statement error: {}", other),
             })?;
@@ -1923,6 +1947,30 @@ mod tests {
         .expect("vector UQL must lower")
         .expect("vector UQL must be claimed");
         assert!(claimed.contains("VECTOR_SEARCH('p'"));
+    }
+
+    #[test]
+    fn uql_budget_allows_admitted_parameterized_sql_fallback() {
+        let query = format!(
+            "SELECT $${}$$ AS description, ? AS quantity",
+            "word ".repeat(32_768)
+        );
+        assert!(
+            UQLParser::new()
+                .parse(&query)
+                .unwrap_err()
+                .is::<proximadb_uql::UqlResourceLimit>()
+        );
+        let params = [ProximaValue::Int64(1)];
+        assert!(
+            uql_to_federated_sql(&query, &params, None)
+                .unwrap()
+                .is_none()
+        );
+        let unused = [ProximaValue::Int64(1), ProximaValue::Int64(2)];
+        let error = uql_to_federated_sql(&query, &unused, None).unwrap_err();
+        assert!(error.is::<InvalidQueryInput>());
+        assert!(error.to_string().contains("54001"));
     }
 
     #[test]

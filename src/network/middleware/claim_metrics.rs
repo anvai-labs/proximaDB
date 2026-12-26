@@ -26,7 +26,7 @@ use prometheus::{CounterVec, register_counter_vec};
 
 /// Panic-policy-safe `CounterVec` registration (same shape as
 /// `metrics/operational_metrics.rs`): fall back to a fresh unregistered vec on
-/// the pathological double-register rather than `.expect()` — registration
+/// the pathological double-register rather than panicking — registration
 /// failure must not take the process down (the gate degrades to uncounted,
 /// matching the `.map(inc)`-style guards at the recording sites).
 fn counter_vec(name: &str, help: &str, labels: &[&str]) -> CounterVec {

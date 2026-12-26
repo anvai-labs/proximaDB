@@ -18,14 +18,19 @@
 //!     .lte("price", 500)
 //!     .build();
 //!
-//! // Complex filter with AND/OR
-//! let filter = FilterBuilder::new()
+//! // Complex filter with AND/OR. The REST search route takes conditions that
+//! // all have to hold, so a search refuses a filter with an OR group.
+//! let with_or = FilterBuilder::new()
 //!     .eq("status", "active")
 //!     .and()
 //!     .group(|f| f.eq("category", "tech").or().eq("category", "science"))
 //!     .build();
 //!
-//! // Use with search
+//! // Use with search: an AND-only filter
+//! let filter = FilterBuilder::new()
+//!     .eq("status", "active")
+//!     .in_list("category", vec!["tech", "science"])
+//!     .build();
 //! let results = client.collection("items")
 //!     .search()
 //!     .vector(&query)
@@ -169,6 +174,75 @@ impl Filter {
     /// Convert to filter expression string (simple cases)
     pub fn to_expression(&self) -> String {
         self.root.to_expression()
+    }
+}
+
+/// One entry of the search route's `filters` list. The server combines the
+/// entries with AND.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TypedFilter {
+    /// Field name
+    pub field: String,
+    /// Operator, in the server's spelling
+    pub op: &'static str,
+    /// Comparison value
+    pub value: Value,
+}
+
+/// SDK operation name to the operator the search route accepts.
+fn wire_op(operation: &str) -> Option<&'static str> {
+    Some(match operation {
+        "equals" => "eq",
+        "not_equals" => "neq",
+        "gt" => "gt",
+        "gte" => "gte",
+        "lt" => "lt",
+        "lte" => "lte",
+        "in" => "in",
+        "contains" => "contains",
+        "starts_with" => "starts_with",
+        "ends_with" => "ends_with",
+        _ => return None,
+    })
+}
+
+impl Filter {
+    /// Lower the filter to the flat list the search route takes.
+    ///
+    /// A filter the list cannot express (an OR group, `not_in`, `exists`,
+    /// `is_null`) is an error naming the reason: sending the search without it
+    /// would return unfiltered rows.
+    pub fn to_typed_filters(&self) -> std::result::Result<Vec<TypedFilter>, String> {
+        let mut out = Vec::new();
+        self.root.push_typed_filters(&mut out)?;
+        Ok(out)
+    }
+}
+
+impl FilterGroup {
+    fn push_typed_filters(&self, out: &mut Vec<TypedFilter>) -> std::result::Result<(), String> {
+        if self.operator != "and" && self.conditions.len() > 1 {
+            return Err("OR groups are not supported by the REST search route".to_string());
+        }
+        for node in &self.conditions {
+            match node {
+                FilterNode::Condition(c) => {
+                    let (Some(op), Some(value)) = (wire_op(&c.operation), c.value.as_ref()) else {
+                        return Err(format!(
+                            "operation '{}' on field '{}' is not supported by the REST search route",
+                            c.operation, c.field
+                        ));
+                    };
+                    out.push(TypedFilter {
+                        field: c.field.clone(),
+                        op,
+                        value: value.clone(),
+                    });
+                }
+                FilterNode::Group(g) => g.push_typed_filters(out)?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -479,10 +553,17 @@ pub fn range<V: Into<Value> + Clone>(field: impl Into<String>, min: V, max: V) -
 
 /// Create an AND filter combining multiple filters
 pub fn and_filters(filters: Vec<Filter>) -> Filter {
-    let conditions: Vec<FilterNode> = filters
-        .into_iter()
-        .flat_map(|f| f.root.conditions)
-        .collect();
+    // An AND child's conditions join this group. Any other child stays a
+    // group of its own: flattening it would turn `(a OR b) AND c` into
+    // `a AND b AND c`.
+    let mut conditions: Vec<FilterNode> = Vec::new();
+    for f in filters {
+        if f.root.operator == "and" {
+            conditions.extend(f.root.conditions);
+        } else {
+            conditions.push(FilterNode::Group(f.root));
+        }
+    }
 
     Filter {
         root: FilterGroup {

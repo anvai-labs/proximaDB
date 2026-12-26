@@ -375,6 +375,9 @@ impl CatalogIntrospectionService {
                 Err(_) => continue,
             };
             for ns in listed {
+                if proximadb_catalog::is_internal_graph_namespace(&ns.levels) {
+                    continue;
+                }
                 // A request sees only its own tenant's namespaces.
                 if let Some(tenant) = self.tenant.as_deref() {
                     let tenant = proximadb_tenant::resolve_request_tenant(Some(tenant));
@@ -1298,6 +1301,9 @@ impl CatalogIntrospectionService {
         for catalog_name in self.catalog_manager.list_catalogs().await {
             let catalog = self.catalog_manager.get_catalog(&catalog_name).await?;
             for namespace in catalog.list_namespaces(None).await? {
+                if proximadb_catalog::is_internal_graph_namespace(&namespace.levels) {
+                    continue;
+                }
                 for table_id in catalog.list_tables(&namespace.levels).await? {
                     let schema = catalog.get_table(&table_id).await?;
                     if !self.visible_to_tenant(&table_id, &schema) {
@@ -2016,5 +2022,69 @@ mod tests {
             .expect("primary key constraint");
         assert_eq!(pk[2], "p");
         assert_eq!(pk[4], "id");
+    }
+
+    #[tokio::test]
+    async fn internal_graph_collections_are_excluded_from_introspection() {
+        use proximadb_catalog::CatalogColumn;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(CatalogManager::new());
+        manager
+            .create_native_catalog("default", dir.path().to_str().unwrap())
+            .await
+            .unwrap();
+        manager.set_default_catalog("default").await.unwrap();
+        let catalog = manager.get_catalog("default").await.unwrap();
+
+        let graph_ns = vec![
+            "acme".to_string(),
+            proximadb_catalog::GRAPH_COLLECTIONS_NAMESPACE.to_string(),
+        ];
+        catalog
+            .create_namespace_for_tenant(&graph_ns, HashMap::new(), Some("acme"))
+            .await
+            .unwrap();
+        let graph_tid = TableIdentifier::new(graph_ns, "social");
+        let mut graph_schema = CatalogTableSchema::new("social")
+            .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false));
+        graph_schema
+            .properties
+            .insert("asset.kind".into(), "graph_collection".into());
+        catalog
+            .create_table(&graph_tid, graph_schema)
+            .await
+            .unwrap();
+
+        let introspection = CatalogIntrospectionService::new(manager).for_tenant("acme");
+
+        let ns_res = introspection
+            .execute_select("SELECT * FROM xcatalog.namespaces")
+            .await
+            .expect("namespaces query")
+            .expect("namespaces result");
+        assert!(
+            !ns_res.rows.iter().any(|r| {
+                r.iter()
+                    .any(|cell| cell.contains(proximadb_catalog::GRAPH_COLLECTIONS_NAMESPACE))
+            }),
+            "__graph_collections leaked into xcatalog.namespaces: {:?}",
+            ns_res.rows
+        );
+
+        let tbl_res = introspection
+            .execute_select("SELECT * FROM information_schema.tables")
+            .await
+            .expect("tables query")
+            .expect("tables result");
+        assert!(
+            !tbl_res.rows.iter().any(|r| {
+                r.iter().any(|cell| {
+                    cell == "social"
+                        || cell.contains(proximadb_catalog::GRAPH_COLLECTIONS_NAMESPACE)
+                })
+            }),
+            "graph descriptor leaked into information_schema.tables: {:?}",
+            tbl_res.rows
+        );
     }
 }

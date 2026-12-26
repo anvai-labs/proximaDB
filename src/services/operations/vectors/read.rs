@@ -84,31 +84,23 @@ impl VectorReadCoordinator {
             .resolve_collection_object_id(collection_id)
             .await?
             .to_string();
-        // The unflushed winner INCLUDING tombstones (#16d, TD-PGWIRE-VECDEL-1).
-        // A live winner is served from the WAL. A DEAD winner is not
-        // authoritative on its own: flush retains tombstone-only batches while
-        // retiring vector batches (tombstone persistence is still open,
-        // TD-USUB-1), so after delete → re-insert → flush the memtable holds
-        // only the stale tombstone and storage holds the newer live copy. So a
-        // dead winner still consults storage, and the stored copy wins only if
-        // it is live AND strictly newer (the WAL wins ties) — the same
-        // freshness rule as the storage-inclusive list merge.
+        // The unflushed winner, tombstones included. A flush publishes rows with a vector
+        // and leaves tombstones and rows without one in the WAL (TD-USUB-1), so only a
+        // winner with a vector is known to be the newest copy. Any other may be older than
+        // a flushed one: a re-insert after a delete, or a row whose vector came later.
         let unflushed = self
             .wal_manager
             .search_latest_version_by_id(&collection_id, &vector_id.to_string())
             .await?;
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let dead_wal_winner = match unflushed {
-            Some(record) if !record.is_dead(now_ns) => {
-                return Ok(Some(Self::project(
-                    record,
-                    include_vector,
-                    include_metadata,
-                )));
+        let unflushed = match unflushed {
+            Some(record) if record.has_vector() => {
+                return Ok((!record.is_dead(now_ns))
+                    .then(|| Self::project(record, include_vector, include_metadata)));
             }
-            dead_or_miss => dead_or_miss,
+            older_or_miss => older_or_miss,
         };
-        let record = {
+        let stored = {
             let collection = self.resolver.get_or_load_collection(&collection_id).await?;
             let storage_assignment = collection.storage_assignment.as_ref();
             let base_path = storage_assignment
@@ -137,18 +129,16 @@ impl VectorReadCoordinator {
                     .await?,
             )
         };
-        let record = match (dead_wal_winner, record) {
-            // WAL miss: storage is the only source. A dead stored version is
-            // not a record (a TTL-expired id must not satisfy `contains()`).
-            (None, stored) => stored.filter(|stored| !stored.is_dead(now_ns)),
-            // Dead WAL winner: only a live, strictly newer stored copy survives.
-            (Some(tombstone), Some(stored))
-                if !stored.is_dead(now_ns) && stored.updated_at_ns > tombstone.updated_at_ns =>
+        // The newest copy decides, the unflushed one on a tie; if it is dead, so is the row.
+        let record = match (unflushed, stored) {
+            (Some(unflushed), Some(stored))
+                if stored.version_key().supersedes(&unflushed.version_key()) =>
             {
                 Some(stored)
             }
-            (Some(_), _) => None,
-        };
+            (unflushed, stored) => unflushed.or(stored),
+        }
+        .filter(|record| !record.is_dead(now_ns));
 
         Ok(record.map(|record| Self::project(record, include_vector, include_metadata)))
     }

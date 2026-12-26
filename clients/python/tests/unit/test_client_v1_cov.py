@@ -512,15 +512,24 @@ def test_advanced_vector_search_rest(rest_client, monkeypatch):
         lambda url, json=None, **k: captured.update(url=url, json=json)
         or FakeResp({"results": []}),
     )
-    out = rest_client.advanced_vector_search(
-        "col",
-        [0.1],
-        filters={"k": "v"},
-        accuracy_threshold=0.8,
-        search_params={"timeout_ms": 100},
-    )
+    with pytest.warns(UserWarning, match="not supported by the REST search route"):
+        out = rest_client.advanced_vector_search(
+            "col",
+            [0.1],
+            filters={"k": "v"},
+            accuracy_threshold=0.8,
+            search_params={"timeout_ms": 100},
+        )
     assert out == {"results": []}
-    assert captured["json"]["accuracy_threshold"] == 0.8
+    # Only keys the route declares are sent; it refuses any other with 400.
+    assert set(captured["json"]) == {
+        "vector",
+        "top_k",
+        "include_vector",
+        "include_text",
+        "filters",
+    }
+    assert captured["json"]["filters"] == [{"field": "k", "op": "eq", "value": "v"}]
 
 
 def test_advanced_vector_search_rest_error(rest_client, monkeypatch):

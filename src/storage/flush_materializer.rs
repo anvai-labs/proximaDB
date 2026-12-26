@@ -69,6 +69,13 @@ pub struct CollectionFlushPlan {
     pub dimension: u32,
     /// Owning tenant, when known — the A6 fence input. `None` ⇒ fence fails open.
     pub tenant_id: Option<String>,
+    /// ADR-100 D3: the tenant that owns this collection's provider requests
+    /// (`effective_owner`): a collection that records no owner belongs to the
+    /// default tenant, so its flush is the operator line's `default_tenant`;
+    /// `None` only when its recorded owners conflict (then `ownerless_collection`).
+    /// Not `tenant_id`: that is the isolation tenant, `None` for an unattributed
+    /// collection, and it labels the legacy write estimates.
+    pub owner: Option<String>,
     /// TD-FPRUNE-1 M1: the collection's declared filterable columns, carried from
     /// the catalog `meta` so the flush can shred them into typed user-columns
     /// (footer min/max + bloom + self-describing field-map). The transitional
@@ -117,6 +124,16 @@ pub struct CollectionFlushPlan {
     /// not applied over an opt-out the flush cannot see. A plain map here
     /// silently re-introduced "empty means loaded" for every such caller.
     pub properties: Option<std::collections::HashMap<String, String>>,
+    /// Deterministic 64-bit schema fingerprint from `CatalogTableSchema` (`0` = legacy/absent).
+    pub schema_fingerprint: u64,
+}
+
+impl CollectionFlushPlan {
+    /// Attach the catalog schema fingerprint to this flush plan.
+    pub fn with_schema_fingerprint(mut self, fingerprint: u64) -> Self {
+        self.schema_fingerprint = fingerprint;
+        self
+    }
 }
 
 /// Build a [`CollectionFlushPlan`] from a collection's catalog metadata. The single
@@ -158,6 +175,7 @@ pub fn flush_plan_from_collection_meta(
         }
     };
     let tenant_id = proximadb_tenant::tenant_id_of(meta);
+    let owner = proximadb_tenant::effective_owner(meta);
     let collection_object_id = meta.id.parse().with_context(|| {
         format!(
             "catalog collection '{}' has a non-numeric object identity",
@@ -175,6 +193,7 @@ pub fn flush_plan_from_collection_meta(
         engine_type,
         dimension,
         tenant_id,
+        owner,
         // TD-FPRUNE-1 M1: carry the declared filterable columns from the full
         // catalog meta so the flush can shred them (the reconstructed DTO below
         // would otherwise drop them).
@@ -188,6 +207,7 @@ pub fn flush_plan_from_collection_meta(
         default_access_tier: config.and_then(|c| c.default_access_tier),
         pool_id: config.and_then(|c| c.pool_id.clone()),
         properties,
+        schema_fingerprint: 0,
     })
 }
 
@@ -546,9 +566,11 @@ async fn materialize_collection_with_coordinator(
 }
 
 /// ADR-100 D3 (PR-2): the flush is background work owned by the collection's
-/// tenant — every provider request it issues is billed to that tenant. A
-/// collection whose plan carries no tenant is `Operator("ownerless_collection")`
-/// (operator line, alertable), never unscoped.
+/// owner (`plan.owner`) — every provider request it issues is billed to that
+/// tenant. A collection that records no owner is the default tenant's, which
+/// the provider family carries as the operator line's `default_tenant`; one
+/// whose recorded owners conflict is `Operator("ownerless_collection")`
+/// (operator line, alertable). Never unscoped.
 #[allow(clippy::too_many_arguments)]
 async fn materialize_collection_with_coordinator_mode(
     coordinator: &FlushExecutionCoordinator,
@@ -561,7 +583,7 @@ async fn materialize_collection_with_coordinator_mode(
     collection_admission: CollectionAdmission,
 ) -> Result<Option<CollectionFlushOutcome>> {
     crate::observability::io_trace::with_collection_scope(
-        plan.tenant_id.as_deref(),
+        plan.owner.as_deref(),
         "bg:flush",
         materialize_collection_scoped(
             coordinator,
@@ -760,7 +782,8 @@ async fn materialize_collection_scoped(
         // Loaded-or-not is carried from the plan builder verbatim.
         collection_properties: plan.properties.clone(),
         ..Default::default()
-    };
+    }
+    .with_schema_fingerprint(plan.schema_fingerprint);
 
     // The single trait `flush()` funnel (validation + post-processing + do_flush).
     let result = match engine.flush(flush_params).await {
@@ -933,6 +956,8 @@ mod tests {
         last_storage_assignment: Mutex<Option<StorageAssignment>>,
         last_precision: Mutex<Option<i32>>,
         last_config: Mutex<Option<CollectionConfig>>,
+        /// The id and the write time of each row of the last flush.
+        last_rows: Mutex<Vec<(String, i64)>>,
     }
 
     impl RecordingEngine {
@@ -952,6 +977,7 @@ mod tests {
                 last_storage_assignment: Mutex::new(None),
                 last_precision: Mutex::new(None),
                 last_config: Mutex::new(None),
+                last_rows: Mutex::default(),
             }
         }
 
@@ -995,6 +1021,11 @@ mod tests {
 
         async fn do_flush(&self, params: &FlushParameters) -> Result<FlushResult> {
             self.flush_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_rows.lock().expect("test rows lock") = params
+                .vector_records
+                .iter()
+                .map(|row| (row.oid.clone(), row.updated_at_ns))
+                .collect();
             *self
                 .last_storage_assignment
                 .lock()
@@ -1073,6 +1104,7 @@ mod tests {
             engine_type: ProtoStorageEngine::Sst as i32,
             dimension: 2,
             tenant_id: Some("test-tenant".to_string()),
+            owner: Some("test-tenant".to_string()),
             filterable_columns: Vec::new(),
             enable_proxima_record: None,
             canonical_embedding_precision: None,
@@ -1081,6 +1113,7 @@ mod tests {
             default_access_tier: None,
             pool_id: None,
             properties: None,
+            schema_fingerprint: 0,
         }
     }
 
@@ -1125,6 +1158,37 @@ mod tests {
             )
             .await
             .expect("test batch must enter the WAL");
+    }
+
+    /// A real SST engine whose `s3://` is `backend`, registered with a
+    /// coordinator of `permits`.
+    async fn sst_engine_over_s3(
+        backend: Arc<dyn crate::storage::persistence::filesystem::FileSystem>,
+        permits: usize,
+    ) -> (
+        Arc<crate::storage::engines::sst::SstEngine>,
+        FlushExecutionCoordinator,
+    ) {
+        let mut filesystem = crate::storage::persistence::filesystem::FilesystemFactory::create(
+            crate::storage::persistence::filesystem::FilesystemConfig::default(),
+        )
+        .await
+        .expect("filesystem factory");
+        filesystem.register_test_backend("s3", backend);
+        let engine = Arc::new(
+            crate::storage::engines::sst::SstEngine::new_with_config(
+                crate::core::SstConfig::default(),
+                Arc::new(filesystem),
+                Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
+            )
+            .await
+            .expect("sst engine"),
+        );
+        let coordinator = FlushExecutionCoordinator::new(permits);
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+        (engine, coordinator)
     }
 
     async fn add_batch(write_buffer: &WALBehaviorWrapper, collection_object_id: u64, oid: &str) {
@@ -1285,6 +1349,50 @@ mod tests {
         let remaining = write_buffer.get_unflushed_batches("113").await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].vector_records[0].oid, "dead");
+    }
+
+    /// TD-SST-2: a segment with two copies of a row answers a search with the older one.
+    #[tokio::test]
+    async fn a_flush_writes_only_the_newest_copy_of_a_row() {
+        let coordinator = FlushExecutionCoordinator::new(1);
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        let written = |oid, updated_at_ns| proximadb_records::ProximaRecord {
+            updated_at_ns,
+            ..record(oid)
+        };
+        // Rows without an id are not copies of each other.
+        let first = vec![written("a", 1), written("b", 5), written("", 1)];
+        let second = vec![
+            written("a", 2),
+            written("b", 3),
+            written("", 2),
+            written("b", 5),
+        ];
+        add_records_batch(&write_buffer, 114, first).await;
+        add_records_batch(&write_buffer, 114, second).await;
+        let engine = Arc::new(RecordingEngine::new());
+        coordinator
+            .register_engine(ProtoStorageEngine::Sst, engine.clone())
+            .await;
+        materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &plan(114),
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("flush")
+        .expect("a segment");
+
+        let mut rows = engine.last_rows.lock().expect("test rows lock").clone();
+        rows.sort();
+        let want = [("", 1), ("", 2), ("a", 2), ("b", 5)];
+        assert_eq!(rows, want.map(|(oid, time)| (oid.to_string(), time)));
+        let left = write_buffer.get_unflushed_batches("114").await;
+        assert!(left.expect("unflushed batches").is_empty());
     }
 
     #[tokio::test]
@@ -1664,25 +1772,7 @@ mod tests {
         };
 
         let store = TestObjectStore::new();
-        let mut filesystem = crate::storage::persistence::filesystem::FilesystemFactory::create(
-            crate::storage::persistence::filesystem::FilesystemConfig::default(),
-        )
-        .await
-        .expect("filesystem factory");
-        filesystem.register_test_backend("s3", store.clone());
-        let engine = Arc::new(
-            crate::storage::engines::sst::SstEngine::new_with_config(
-                crate::core::SstConfig::default(),
-                Arc::new(filesystem),
-                Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
-            )
-            .await
-            .expect("sst engine"),
-        );
-        let coordinator = FlushExecutionCoordinator::new(1);
-        coordinator
-            .register_engine(ProtoStorageEngine::Sst, engine.clone())
-            .await;
+        let (engine, coordinator) = sst_engine_over_s3(store.clone(), 1).await;
         let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
         let collection_object_id: u64 = 4242;
         let collection = collection_object_id.to_string();
@@ -1772,7 +1862,9 @@ mod tests {
 
     /// The object-store requests one SST flush costs, pinned per kind:
     /// 3 PUT (staging, final, centroid directory), 2 ranged GET (directory
-    /// build), 3 LIST, 1 DELETE (the staged object's own key), 0 HEAD.
+    /// build), 2 LIST (L0 admission, and one shared by the directory publish
+    /// and the compaction check), 1 DELETE (the staged object's own key), 0
+    /// HEAD.
     ///
     /// Four requests that bought nothing are gone (before: 3/0/2/2/4/2): a
     /// HEAD of the staged segment for a size the upload had just reported
@@ -1789,25 +1881,7 @@ mod tests {
         };
 
         let store = TestObjectStore::new();
-        let mut filesystem = crate::storage::persistence::filesystem::FilesystemFactory::create(
-            crate::storage::persistence::filesystem::FilesystemConfig::default(),
-        )
-        .await
-        .expect("filesystem factory");
-        filesystem.register_test_backend("s3", store.clone());
-        let engine = Arc::new(
-            crate::storage::engines::sst::SstEngine::new_with_config(
-                crate::core::SstConfig::default(),
-                Arc::new(filesystem),
-                Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
-            )
-            .await
-            .expect("sst engine"),
-        );
-        let coordinator = FlushExecutionCoordinator::new(1);
-        coordinator
-            .register_engine(ProtoStorageEngine::Sst, engine.clone())
-            .await;
+        let (_engine, coordinator) = sst_engine_over_s3(store.clone(), 1).await;
         let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
         let collection_object_id: u64 = 4343;
         let mut flush_plan = plan(collection_object_id);
@@ -1875,9 +1949,202 @@ mod tests {
                 count(RequestKind::List),
                 count(RequestKind::Delete),
             ),
-            (3, 0, 2, 0, 3, 1),
+            (3, 0, 2, 0, 2, 1),
             "requests per kind (PUT, GET, ranged GET, HEAD, LIST, DELETE): {ledger:#?}"
         );
+    }
+
+    /// The requests one small flush sends over HTTP, through the upload body the
+    /// S3 and Azure back-ends run: three PUTs (staging, final, centroid
+    /// directory), two LISTs (L0 admission, and one the directory publish and
+    /// the compaction check share), two ranged GETs and one DELETE. No
+    /// multipart upload: a segment that fits one part is one PUT.
+    ///
+    /// The shared LIST also serves the next query: discovery right after the
+    /// flush sends nothing, finds the new segment, and knows the directory the
+    /// flush just wrote.
+    #[tokio::test]
+    async fn a_small_flush_sends_three_puts_and_two_lists_and_the_next_discovery_none() {
+        use crate::storage::engines::sst::centroid_directory_reader::load_directory;
+        use crate::storage::persistence::filesystem::object_store_fs::test_support::over_store;
+        use proximadb_object_store::fake_provider::FakeProvider;
+
+        let fake = FakeProvider::new();
+        let store = crate::testing::fake_provider_store("flush-wire", &fake, None);
+        let backend = Arc::new(over_store(store));
+        let (engine, coordinator) = sst_engine_over_s3(backend.clone(), 1).await;
+        let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+        let collection_object_id: u64 = 4444;
+        let mut flush_plan = plan(collection_object_id);
+        flush_plan.base_location = "s3://flush-wire".to_string();
+        flush_plan.collection_identity = None;
+        add_batch(&write_buffer, collection_object_id, "v0").await;
+
+        materialize_collection_with_coordinator(
+            &coordinator,
+            &write_buffer,
+            &flush_plan,
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .expect("flush succeeds")
+        .expect("a batch was published");
+
+        let mut sent: std::collections::BTreeMap<&str, usize> = Default::default();
+        let received = fake.received();
+        for request in &received {
+            let kind = match request.method.as_str() {
+                "GET" if request.query.contains("list-type") => "LIST",
+                "POST" if request.query == "delete" => "DELETE",
+                method => method,
+            };
+            *sent.entry(kind).or_default() += 1;
+        }
+        // The GETs: the retirement ledger, which a new collection does not have,
+        // and two ranges of the segment for the directory.
+        let expected = [("DELETE", 1), ("GET", 3), ("LIST", 2), ("PUT", 3)];
+        assert_eq!(
+            sent.into_iter().collect::<Vec<_>>(),
+            expected,
+            "{received:#?}"
+        );
+
+        fake.clear_received();
+        let directory = format!("s3://flush-wire/{collection_object_id}/data");
+        let segments = engine
+            .discover_sstable_files(&directory)
+            .await
+            .expect("discovery");
+        assert_eq!(segments.len(), 1, "the flushed segment is live");
+        assert_eq!(fake.received(), [], "discovery reuses the flush's listing");
+        let loaded = load_directory(backend.as_ref(), &directory)
+            .await
+            .expect("the directory the flush wrote is known without a LIST");
+        assert_eq!((loaded.generation, loaded.segments.len()), (1, 1));
+    }
+
+    /// ADR-100 D5, PR-2 acceptance: a flush on the fake provider. The
+    /// production materializer into a real `SstEngine`, through the real
+    /// `object_store` client and the metering connector (behind a leaf-shaped
+    /// test filesystem, since the cloud leaves are behind cargo features), with
+    /// strict mode ON (an unscoped request fails the flush). Two tenants flush
+    /// concurrently on ONE provider: every provider entry is owned by its
+    /// collection's tenant, the two own equal counts, and the entries equal
+    /// the requests the provider received — none dropped, none counted twice.
+    #[tokio::test]
+    #[serial(adr100_operator_line)]
+    async fn a_flush_on_the_fake_provider_is_owned_by_the_collections_tenant() {
+        use crate::metrics::consumption_metrics::install_billing_observer;
+        use crate::storage::persistence::filesystem::test_object_store::MeteredObjectStoreFileSystem;
+        use crate::testing::{fake_provider_store, family_delta, provider_family_by_owner};
+        use proximadb_object_store::fake_provider::FakeProvider;
+
+        install_billing_observer();
+        let fake = FakeProvider::new();
+        let store = fake_provider_store("flush-meter", &fake, Some(true));
+        let leaf = MeteredObjectStoreFileSystem::new("flush-meter", store);
+        let (engine, coordinator) = sst_engine_over_s3(Arc::new(leaf), 2).await;
+
+        // Collection ids no other test flushes. `alpha` and `beta` are owned;
+        // `gamma` records no owner (it belongs to the default tenant, which the
+        // plan carries as owner `default`); `conflicting`'s recorded owners
+        // conflict, so it has no owner at all (the plan carries none).
+        let (alpha, beta, gamma, conflicting) = (
+            9_100_000_101u64,
+            9_100_000_102,
+            9_100_000_103,
+            9_100_000_104,
+        );
+        fn flush_plan(id: u64, owner: Option<&str>) -> CollectionFlushPlan {
+            let mut plan = plan(id);
+            plan.base_location = format!("s3://flush-meter/{id}");
+            plan.collection_identity = None;
+            plan.owner = owner.map(str::to_string);
+            plan
+        }
+        let coordinator = &coordinator;
+        let flush = |id: u64, owner: Option<&'static str>| async move {
+            let write_buffer = Arc::new(WALBehaviorWrapper::new(MemtableConfig::default()));
+            add_batch(&write_buffer, id, "v0").await;
+            materialize_collection_with_coordinator(
+                coordinator,
+                &write_buffer,
+                &flush_plan(id, owner),
+                None,
+                None,
+                true,
+                None,
+            )
+            .await
+            .expect("the flush succeeds: no unscoped request under strict mode")
+            .expect("a batch was published");
+        };
+
+        let before = provider_family_by_owner();
+        let fake_before = fake.received().len();
+        tokio::join!(
+            flush(alpha, Some("tenant-alpha-flush")),
+            flush(beta, Some("tenant-beta-flush"))
+        );
+        // Quiesce whatever the two flushes detached before reading the family.
+        if let Some(compaction) = engine.compaction_manager() {
+            let _ = compaction
+                .await_compaction_quiescence(std::time::Duration::from_secs(10))
+                .await;
+        }
+        let after = provider_family_by_owner();
+        let delta = family_delta(&before, &after);
+        let issued = fake.received().len() - fake_before;
+        let total: u64 = delta.values().sum();
+        assert!(total > 0, "the flushes reached the provider: {delta:?}");
+        assert_eq!(
+            total as usize, issued,
+            "one entry per request the provider served: {delta:?}"
+        );
+        assert_eq!(
+            delta
+                .get(&("tenant-alpha-flush".to_string(), String::new()))
+                .copied(),
+            delta
+                .get(&("tenant-beta-flush".to_string(), String::new()))
+                .copied(),
+            "two equal flushes, two equal counts: {delta:?}"
+        );
+        for (owner, requests) in &delta {
+            assert!(
+                matches!(owner.0.as_str(), "tenant-alpha-flush" | "tenant-beta-flush")
+                    && owner.1.is_empty(),
+                "every entry is owned by its collection's tenant, nothing on the operator line: {delta:?}"
+            );
+            assert!(*requests > 0);
+        }
+
+        // An unattributed collection belongs to the default tenant: the operator
+        // line's `default_tenant`. A collection with no owner at all is
+        // `_operator/ownerless_collection` — recorded, never unscoped.
+        let before = provider_family_by_owner();
+        flush(gamma, Some("default")).await;
+        flush(conflicting, None).await;
+        let after = provider_family_by_owner();
+        let delta = family_delta(&before, &after);
+        let requests = |tenant: &str, reason: &str| {
+            delta
+                .get(&(tenant.to_string(), reason.to_string()))
+                .copied()
+                .unwrap_or(0)
+        };
+        assert!(requests("_operator", "default_tenant") > 0, "{delta:?}");
+        assert!(
+            requests("_operator", "ownerless_collection") > 0,
+            "{delta:?}"
+        );
+        assert_eq!(requests("_operator", "unscoped"), 0, "{delta:?}");
+        // The legacy `default` label is never a tenant of this family: the
+        // default-tenant collection's requests went to the operator line above.
+        assert_eq!(requests("default", ""), 0, "{delta:?}");
     }
 
     /// TD-TIER-1 SC6 (review SF5): `pool_id` must ride the flush plan and

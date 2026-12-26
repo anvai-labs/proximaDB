@@ -78,7 +78,7 @@ impl ProductionHybridBackend {
 
 #[async_trait]
 impl HybridSearchBackend for ProductionHybridBackend {
-    async fn scope_collection(&self, collection: &str, tenant: &str) -> RankResult<()> {
+    async fn scope_collection(&self, collection: &str, tenant: &str) -> RankResult<String> {
         // Without a collection port nothing can be resolved within a tenant.
         let Some(collection_port) = &self.collection_port else {
             return Err(RankError::CollectionNotFound(collection.to_string()));
@@ -87,7 +87,7 @@ impl HybridSearchBackend for ProductionHybridBackend {
             .get_collection(collection, Some(tenant))
             .await
         {
-            Ok(Some(_)) => Ok(()),
+            Ok(Some(resolved)) => Ok(resolved.id),
             Ok(None) => Err(RankError::CollectionNotFound(collection.to_string())),
             Err(err) => Err(RankError::ModelInference {
                 model_id: "production_hybrid_backend.collection".to_string(),

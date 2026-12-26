@@ -457,9 +457,8 @@ impl SchemaEvolution for DefaultSchemaEvolution {
             }
         }
 
-        // Recompute fingerprint
-        new_schema.fingerprint =
-            ProximaSchema::compute_fingerprint_for_columns(&new_schema.columns);
+        // Recompute deterministic schema fingerprint
+        new_schema.refresh_fingerprint();
 
         Ok(new_schema)
     }

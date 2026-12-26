@@ -1,0 +1,60 @@
+= TD-RESTQUANT-1: the PAX base quantization (`pax_vector_quant`) of a collection is not settable over REST
+:status: Resolved
+:filed: 2026-12-24
+:resolved: 2026-12-25
+:priority: P2
+
+== Problem
+
+The base quantization of a collection's PAX segments (RaBitQ, SQ8 or raw f32) is a typed field,
+`pax_vector_quant`, of the v1 `CollectionConfig` message that a gRPC create carries (resolver
+`resolve_pax_vector_quant` in `src/storage/engines/sst/flush/mod.rs`). The REST v2 create request
+has no such field, so the OpenAPI specification and every generated REST client lack it. This is
+not the `quantization` object that REST v2 does accept (`QuantizationConfigInput`, with
+`custom_levels[].quantization_type` of scalar, product or binary, validated in
+`src/network/rest/v2/collections.rs`): that object does not choose the PAX base format.
+REST is the canonical API of the MVP corridor (`docs/00-product/MVP_TRUST_CORRIDOR.toml`). Over
+REST a collection's base format can be chosen only through the string tag `pax_vector_format:`.
+Found on 2026-12-24 while recording the format-tag conditions (TD-TBL-3, "The two collection-level
+selectors"); this TD does not re-verify it.
+
+== Why it matters
+
+The owner confirmed on 2026-12-24 (ADR-105 §3.2) that `pax_vector_format:` is retired only when
+the typed field is settable through OpenAPI and the generated clients. Until this TD closes, that
+tag cannot be retired, and a REST user can choose the PAX base format only through that string
+tag. (TD-TBL-3 names a second condition for the retirement: the writer generalization merged.)
+
+== Done when
+
+* The REST v2 create request carries the typed field, emitted into
+  `docs/openapi/proximadb-openapi.yaml` from the handler and regenerated into every SDK client in
+  the same change (the spec-driven SDK rule).
+* An unrecognised value is rejected with a specific error, not mapped to a default.
+* An end-to-end test creates a collection over REST with each accepted value and reads the
+  resolved quantization back.
+* TD-TBL-3's list of documents to correct is worked through.
+
+== Resolution
+
+Resolved 2026-12-25:
+
+* Added optional `pax_vector_quant` to `CreateCollectionV2Request` and surfaced the resolved
+  value on `CreateCollectionV2Response`, `CollectionV2Response`, and `CollectionV2Summary`
+  (`src/network/rest/v2/collections.rs`), backed by the shared fail-closed parser and resolver
+  (`parse_pax_vector_quant`, `pax_vector_quant_label`, `resolve_pax_vector_quant` in
+  `src/storage/engines/sst/flush/mod.rs`).
+* Unrecognized values (including empty/whitespace strings) return HTTP 400 naming the rejected
+  value and accepted vocabulary instead of silently falling back to `Auto`.
+* Regenerated `docs/openapi/proximadb-openapi.yaml` and all four spec-driven SDKs (Go, TypeScript,
+  Rust, Python).
+* Added unit and full-server REST E2E tests (`tests/rest_pax_vector_quant_e2e.rs`) covering all
+  accepted values, aliases, omitted default, and fail-closed 400 rejection.
+* Worked through TD-TBL-3's three stale documents (`proto/proximadb/v1/collection_types.proto`,
+  `docs/_internal/status/PHASE_F_ARMING_RUNBOOK_2026_07_02.adoc`, and ADR-081 D5) without
+  prematurely retiring `pax_vector_format:off` (which still awaits TD-TBL-3 step 2 writer
+  generalization).
+
+== Related
+
+TD-TBL-3 (the condition this unblocks), ADR-105 §3.2 R3, roadmap gate G1.

@@ -379,7 +379,13 @@ async fn run(common: cli::CommonArgs, serve: cli::ServeArgs) -> anyhow::Result<(
     // record are already on the volume. The preflight comes before the volume
     // identity is bound, before `_control` is created on it, and before the
     // writer epoch is won.
-    let _writer_epoch = writer_epoch::acquire(&config).await?;
+    // ADR-100 D3 (ruling 2026-12-16): the provider requests a SERVER BOOT
+    // issues belong to the operator — nobody's tenant caused them — so the
+    // boot runs in one operator scope (`boot`): the writer epoch, the catalog
+    // load, recovery, up to the listeners. A collection's own recovery inside
+    // it opens that collection's scope and keeps its owner.
+    let _writer_epoch =
+        proximadb::observability::io_trace::in_boot_scope(writer_epoch::acquire(&config)).await?;
     if let Some(guard) = &_writer_epoch {
         info!(
             epoch = guard.epoch,
@@ -426,9 +432,13 @@ async fn run(common: cli::CommonArgs, serve: cli::ServeArgs) -> anyhow::Result<(
 
     // Create and start the database
     runtime_state.set_phase(runtime_state::Phase::RecoveringStorage);
-    let mut db = ProximaDB::new(config).await?;
+    let mut db = proximadb::observability::io_trace::in_boot_scope(ProximaDB::new(config)).await?;
 
-    // Start the database engine
+    // Start the database engine. NOT inside `in_boot_scope`: `start()` wraps its
+    // I/O steps (the storage start, graph and write-buffer recovery) in the boot
+    // scope individually, and its last step binds the listeners. The operator's
+    // `boot` scope must be closed before the first request can be served
+    // (ADR-100 D3), so boot I/O and serving never share one scope.
     runtime_state.set_phase(runtime_state::Phase::Binding);
     db.start().await?;
 

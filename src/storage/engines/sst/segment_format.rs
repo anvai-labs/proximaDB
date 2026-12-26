@@ -1,6 +1,6 @@
 //! Mixed-format vector-segment read primitives (P3 Phase A).
 //!
-//! ProximaDB's vector engines (SST/HELIX/SWIFT) historically persist segments as
+//! ProximaDB's vector engines (SST/HELIX) historically persist segments as
 //! row-based [`ProximaDataBlock`] (raw f32). The RaBitQ path (P3) stores vectors in
 //! the columnar PAX segment format, which carries quantized codes and enables ~30×
 //! ANN. To migrate additively — mixed-read-safe and default-OFF — a reader must
@@ -44,6 +44,7 @@ use proximadb_storage_common::segment_layout::{
 
 use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
 use crate::storage::engines::sst::centroid_directory_reader::DirectoryChoice;
+use crate::storage::engines::sst::shortlist_policy::ShortlistPolicy;
 use crate::storage::engines::sst::survivor_range_cache::SurvivorRangeCache;
 
 // `SegmentFormat` (detection + `is_pax_segment`) now lives in the format layer —
@@ -247,10 +248,44 @@ pub fn write_pax_segment_full_with_layout(
     shred_spec: &[proximadb_block_format::ShredColumn],
     destination_url: Option<&str>,
 ) -> Result<SegmentMeta> {
+    write_pax_segment_full_with_layout_and_fingerprint(
+        path,
+        records,
+        collection_id,
+        0,
+        embedding_count,
+        quant,
+        rerank_quant,
+        f32_tier,
+        target_block,
+        rg_layout,
+        shred_spec,
+        destination_url,
+    )
+}
+
+/// Like [`write_pax_segment_full_with_layout`] with an explicit catalog
+/// `schema_fingerprint` (`0` = legacy/absent sentinel).
+#[allow(clippy::too_many_arguments)]
+pub fn write_pax_segment_full_with_layout_and_fingerprint(
+    path: &Path,
+    records: &[ProximaRecord],
+    collection_id: &str,
+    schema_fingerprint: u64,
+    embedding_count: usize,
+    quant: VectorQuant,
+    rerank_quant: VectorQuant,
+    f32_tier: bool,
+    target_block: Option<usize>,
+    rg_layout: bool,
+    shred_spec: &[proximadb_block_format::ShredColumn],
+    destination_url: Option<&str>,
+) -> Result<SegmentMeta> {
     Ok(write_pax_segment_full_internal(
         path,
         records,
         collection_id,
+        schema_fingerprint,
         embedding_count,
         quant,
         rerank_quant,
@@ -281,10 +316,46 @@ pub fn write_pax_segment_full_with_cache_seed_and_layout(
     shred_spec: &[proximadb_block_format::ShredColumn],
     destination_url: Option<&str>,
 ) -> Result<proximadb_storage_common::pax_block::PaxSegmentWrite> {
+    write_pax_segment_full_with_cache_seed_and_layout_and_fingerprint(
+        path,
+        records,
+        collection_id,
+        0,
+        embedding_count,
+        quant,
+        rerank_quant,
+        f32_tier,
+        target_block,
+        rg_layout,
+        include_sq8,
+        shred_spec,
+        destination_url,
+    )
+}
+
+/// Like [`write_pax_segment_full_with_cache_seed_and_layout`] with an explicit
+/// catalog `schema_fingerprint` (`0` = legacy/absent sentinel).
+#[allow(clippy::too_many_arguments)]
+pub fn write_pax_segment_full_with_cache_seed_and_layout_and_fingerprint(
+    path: &Path,
+    records: &[ProximaRecord],
+    collection_id: &str,
+    schema_fingerprint: u64,
+    embedding_count: usize,
+    quant: VectorQuant,
+    rerank_quant: VectorQuant,
+    f32_tier: bool,
+    target_block: Option<usize>,
+    rg_layout: bool,
+    include_sq8: bool,
+    shred_spec: &[proximadb_block_format::ShredColumn],
+    destination_url: Option<&str>,
+) -> Result<proximadb_storage_common::pax_block::PaxSegmentWrite> {
     write_pax_segment_full_internal(
         path,
         records,
         collection_id,
+        schema_fingerprint,
         embedding_count,
         quant,
         rerank_quant,
@@ -331,6 +402,7 @@ fn write_pax_segment_full_internal(
     path: &Path,
     records: &[ProximaRecord],
     collection_id: &str,
+    schema_fingerprint: u64,
     embedding_count: usize,
     quant: VectorQuant,
     rerank_quant: VectorQuant,
@@ -386,6 +458,7 @@ fn write_pax_segment_full_internal(
         path,
         records,
         collection_id,
+        schema_fingerprint,
         embedding_count,
         quant,
         rerank_quant,
@@ -428,6 +501,7 @@ pub fn write_pax_segment_compacted(
         path,
         records,
         collection_id,
+        0,
         embedding_count,
         quant,
         rerank_quant,
@@ -458,6 +532,7 @@ pub fn write_pax_segment_compacted_with_cache_seed(
         path,
         records,
         collection_id,
+        0,
         embedding_count,
         quant,
         rerank_quant,
@@ -487,10 +562,44 @@ pub fn write_pax_segment_compacted_shredded(
     destination_url: Option<&str>,
     rg_layout: Option<bool>,
 ) -> Result<SegmentMeta> {
+    write_pax_segment_compacted_shredded_with_fingerprint(
+        path,
+        records,
+        collection_id,
+        0,
+        embedding_count,
+        quant,
+        rerank_quant,
+        f32_tier,
+        target_block,
+        shred_spec,
+        destination_url,
+        rg_layout,
+    )
+}
+
+/// Like [`write_pax_segment_compacted_shredded`] with an explicit
+/// `schema_fingerprint` propagated from the compacted inputs (`0` = legacy).
+#[allow(clippy::too_many_arguments)]
+pub fn write_pax_segment_compacted_shredded_with_fingerprint(
+    path: &Path,
+    records: &[ProximaRecord],
+    collection_id: &str,
+    schema_fingerprint: u64,
+    embedding_count: usize,
+    quant: VectorQuant,
+    rerank_quant: VectorQuant,
+    f32_tier: bool,
+    target_block: Option<usize>,
+    shred_spec: &[proximadb_block_format::ShredColumn],
+    destination_url: Option<&str>,
+    rg_layout: Option<bool>,
+) -> Result<SegmentMeta> {
     Ok(write_pax_segment_compacted_internal(
         path,
         records,
         collection_id,
+        schema_fingerprint,
         embedding_count,
         quant,
         rerank_quant,
@@ -528,10 +637,46 @@ pub fn write_pax_segment_compacted_with_cache_seed_shredded(
     destination_url: Option<&str>,
     rg_layout: Option<bool>,
 ) -> Result<proximadb_storage_common::pax_block::PaxSegmentWrite> {
+    write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
+        path,
+        records,
+        collection_id,
+        0,
+        embedding_count,
+        quant,
+        rerank_quant,
+        f32_tier,
+        target_block,
+        include_sq8,
+        shred_spec,
+        destination_url,
+        rg_layout,
+    )
+}
+
+/// Like [`write_pax_segment_compacted_with_cache_seed_shredded`] with an
+/// explicit `schema_fingerprint` propagated from the compacted inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
+    path: &Path,
+    records: &[ProximaRecord],
+    collection_id: &str,
+    schema_fingerprint: u64,
+    embedding_count: usize,
+    quant: VectorQuant,
+    rerank_quant: VectorQuant,
+    f32_tier: bool,
+    target_block: Option<usize>,
+    include_sq8: bool,
+    shred_spec: &[proximadb_block_format::ShredColumn],
+    destination_url: Option<&str>,
+    rg_layout: Option<bool>,
+) -> Result<proximadb_storage_common::pax_block::PaxSegmentWrite> {
     write_pax_segment_compacted_internal(
         path,
         records,
         collection_id,
+        schema_fingerprint,
         embedding_count,
         quant,
         rerank_quant,
@@ -549,6 +694,7 @@ fn write_pax_segment_compacted_internal(
     path: &Path,
     records: &[ProximaRecord],
     collection_id: &str,
+    schema_fingerprint: u64,
     embedding_count: usize,
     quant: VectorQuant,
     rerank_quant: VectorQuant,
@@ -618,6 +764,7 @@ fn write_pax_segment_compacted_internal(
         path,
         records,
         collection_id,
+        schema_fingerprint,
         embedding_count,
         quant,
         rerank_quant,
@@ -636,17 +783,23 @@ fn write_pax_segment_compacted_internal(
 /// resolved MVCC and produced final IVF cell order. This is the same writer
 /// policy as [`write_pax_segment_compacted_internal`] without re-materializing
 /// records or fitting a second model.
+///
+/// Without a vector (`has_vectors == false`: delete markers) there is no region to spill, and the
+/// writer keeps its compressed blocks in memory, in the layout that a flush gives such rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pax_spill_compaction_writer(
     path: &Path,
     scratch_root: &Path,
     collection_id: &str,
+    schema_fingerprint: u64,
     embedding_count: usize,
     rerank_quant: VectorQuant,
     f32_tier: bool,
     rg_layout: bool,
     target_block: Option<usize>,
     expected_rows: usize,
+    has_vectors: bool,
+    shred_spec: Vec<proximadb_block_format::ShredColumn>,
     two_level: Option<proximadb_storage_common::coarse_directory::CoarseModel>,
 ) -> Result<PaxSegmentWriter> {
     if !coalesced_rabitq_enabled() {
@@ -658,7 +811,7 @@ pub(crate) fn pax_spill_compaction_writer(
         BlockMode::Pax,
         BlockCompression::Zstd,
         collection_id,
-        0,
+        schema_fingerprint,
         embedding_count.max(1),
         target_block,
     )
@@ -668,6 +821,8 @@ pub(crate) fn pax_spill_compaction_writer(
     // emits as Region C on the spill twin (f32 spool + header/copy).
     .with_f32_tier(f32_tier)
     .with_rerank_quant(rerank_quant)
+    .with_shred_columns(shred_spec)
+    .with_filter_region(filter_region_write_enabled())
     .with_lossless_clustered(lossless_clustered_enabled() && two_level.is_some())
     .with_lossless_scalar(lossless_scalar_enabled())
     // The spill path is itself default-off. Preserve canonical MVCC sequence
@@ -688,6 +843,9 @@ pub(crate) fn pax_spill_compaction_writer(
     if let Some(model) = two_level {
         writer = writer.with_two_level(model);
     }
+    if !has_vectors {
+        return Ok(writer);
+    }
     writer.with_local_spill(scratch_root)
 }
 
@@ -698,6 +856,7 @@ fn write_pax_segment_ordered(
     path: &Path,
     records: &[ProximaRecord],
     collection_id: &str,
+    schema_fingerprint: u64,
     embedding_count: usize,
     quant: VectorQuant,
     rerank_quant: VectorQuant,
@@ -717,7 +876,7 @@ fn write_pax_segment_ordered(
         BlockMode::Pax,
         BlockCompression::Zstd,
         collection_id,
-        0, // schema_fingerprint — derived from the catalog schema in a later phase
+        schema_fingerprint,
         embedding_count.max(1),
         target_block,
     )
@@ -870,6 +1029,7 @@ pub struct PaxCompactionInputTiers {
 struct PaxInputTierProbe {
     exact: bool,
     rerank_quant: Option<VectorQuant>,
+    has_vector_rows: bool,
 }
 
 /// Resolve [`PaxCompactionInputTiers`] for a compaction task's inputs.
@@ -899,24 +1059,31 @@ pub async fn pax_compaction_input_tiers(
 ) -> anyhow::Result<PaxCompactionInputTiers> {
     let mut saw_pax = false;
     let mut all_exact = true;
+    let mut carries_vectors = false;
     let mut rerank_quant: Option<VectorQuant> = None;
     for f in input_files {
         match f.extension().and_then(|e| e.to_str()) {
             Some("pax") => {}
-            Some("sst") | None => continue,
+            Some("sst") | None => {
+                carries_vectors = true;
+                continue;
+            }
             Some(_) => {
+                carries_vectors = true;
                 all_exact = false;
                 continue;
             }
         }
-        saw_pax = true;
-        // Once the intersection is false and a rerank quant is known, the
-        // remaining inputs cannot change the answer — skip their I/O.
-        if !all_exact && rerank_quant.is_some() {
-            continue;
-        }
         let url = f.to_string_lossy();
         let probe = probe_pax_input_tiers(port, &url).await?;
+        if !probe.has_vector_rows {
+            // A vectorless PAX segment (e.g. a recovery-replayed tombstone-only
+            // segment) carries no vector values to lose precision on and must
+            // neither poison `all_exact` nor claim exactness on its own.
+            continue;
+        }
+        saw_pax = true;
+        carries_vectors = true;
         all_exact &= probe.exact;
         if rerank_quant.is_none() {
             rerank_quant = probe.rerank_quant;
@@ -925,7 +1092,7 @@ pub async fn pax_compaction_input_tiers(
     Ok(PaxCompactionInputTiers {
         f32_tier: saw_pax && all_exact,
         rerank_quant: rerank_quant.unwrap_or(VectorQuant::Sq8),
-        carries_vectors: true,
+        carries_vectors,
     })
 }
 
@@ -962,6 +1129,7 @@ async fn probe_pax_input_tiers(
             return Ok(PaxInputTierProbe {
                 exact: footer.has_f32_tier,
                 rerank_quant: None,
+                has_vector_rows: footer.row_count > 0 && footer.embed_dim > 0,
             });
         }
         Ok(None) => {}
@@ -986,6 +1154,7 @@ async fn probe_pax_input_tiers(
         })?;
     Ok(PaxInputTierProbe {
         exact: pax_segment_has_exact_vector_authority(&bytes),
+        has_vector_rows: pax_segment_has_vector_rows(&bytes),
         rerank_quant: pax_segment_rerank_quant(bytes),
     })
 }
@@ -1029,6 +1198,105 @@ pub(crate) async fn read_coalesced_segment_footer(
         .map_err(|e| anyhow::anyhow!("footer parse for {url}: {e}"))
 }
 
+/// Read ONLY a PAX segment's `BlockHeader.schema_fingerprint` using bounded
+/// ranged reads (never loading the full segment into RAM).
+///
+/// - Coalesced PAX: reads header prefix + footer via
+///   [`read_coalesced_segment_footer`], then fetches `HEADER_SIZE` (64 B) at
+///   `footer.blocks[0].offset`.
+/// - Non-coalesced PAX: fetches `HEADER_SIZE` (64 B) at offset `0`.
+/// - Returns `Ok(0)` for non-PAX / legacy `0` / empty inputs.
+pub(crate) async fn read_pax_schema_fingerprint_bounded(
+    port: &std::sync::Arc<dyn proximadb_storage_ports::FilesystemPort>,
+    url: &str,
+) -> anyhow::Result<u64> {
+    use proximadb_block_format::{BlockHeader, HEADER_SIZE};
+
+    let fs = port
+        .get_filesystem(url)
+        .map_err(|e| anyhow::anyhow!("filesystem for {url}: {e}"))?;
+    let block_offset = match read_coalesced_segment_footer(port, url).await {
+        Ok(Some(footer)) => match footer.blocks.first() {
+            Some(first) => first.offset,
+            None => return Ok(0),
+        },
+        Ok(None) | Err(_) => 0,
+    };
+    let header_bytes = fs
+        .read_range_resident(url, block_offset, HEADER_SIZE as u64)
+        .await
+        .map_err(|e| anyhow::anyhow!("block header read for {url}: {e}"))?;
+    if header_bytes.len() < HEADER_SIZE {
+        return Ok(0);
+    }
+    match BlockHeader::from_bytes(&header_bytes[..HEADER_SIZE]) {
+        Ok(header) => Ok(header.schema_fingerprint),
+        Err(_) => Ok(0),
+    }
+}
+
+/// Merge input segment `schema_fingerprint` values across a compaction batch:
+/// - All zero (legacy) → `Some(0)`.
+/// - All non-zero values identical → `Some(fp)`.
+/// - Any two non-zero values differ (mixed-schema compaction after schema
+///   evolution) → `None`, signaling the caller to resolve the current
+///   authoritative fingerprint from the catalog or fall back to `0` rather than
+///   stamping an older stale fingerprint.
+pub(crate) fn merge_input_schema_fingerprints<I: IntoIterator<Item = u64>>(
+    fingerprints: I,
+) -> Option<u64> {
+    let mut agreed: Option<u64> = None;
+    for fp in fingerprints {
+        if fp == 0 {
+            continue;
+        }
+        match agreed {
+            None => agreed = Some(fp),
+            Some(existing) if existing == fp => {}
+            Some(_) => return None,
+        }
+    }
+    Some(agreed.unwrap_or(0))
+}
+
+/// Resolve the authoritative output `schema_fingerprint` for a compaction batch
+/// using ONLY catalog lookup + bounded ranged header reads (never full-object
+/// reads, preserving local-spill compaction's bounded-memory guarantee).
+///
+/// Precedence:
+/// 1. Authoritative catalog schema fingerprint for `collection_id` (zero segment I/O).
+/// 2. Unanimous non-zero `schema_fingerprint` across all `.pax` inputs (via bounded
+///    ranged header reads).
+/// 3. `0` (`LEGACY_SCHEMA_FINGERPRINT_SENTINEL`) when inputs are legacy or carry
+///    conflicting evolved fingerprints with no catalog override.
+pub(crate) async fn resolve_compaction_schema_fingerprint_bounded(
+    port: &std::sync::Arc<dyn proximadb_storage_ports::FilesystemPort>,
+    input_files: &[std::path::PathBuf],
+    collection_id: &str,
+) -> u64 {
+    if let Some(meta) =
+        crate::storage::persistence::write_ahead_log::resolve_collection_meta_by_id_from_catalog(
+            collection_id,
+        )
+        .await
+        && meta.schema_fingerprint != 0
+    {
+        return meta.schema_fingerprint;
+    }
+
+    let mut probed = Vec::with_capacity(input_files.len());
+    for input in input_files {
+        if input.extension().and_then(|e| e.to_str()) != Some("pax") {
+            continue;
+        }
+        let url = input.to_string_lossy();
+        if let Ok(fp) = read_pax_schema_fingerprint_bounded(port, &url).await {
+            probed.push(fp);
+        }
+    }
+    merge_input_schema_fingerprints(probed).unwrap_or(0)
+}
+
 /// Verify both copies of the coalesced footer extent before using complete
 /// bytes for route admission. An overflowing extent cannot authorize a scan.
 pub(super) fn checked_complete_footer(
@@ -1068,6 +1336,47 @@ pub(super) fn checked_complete_footer(
     let footer = prefetched_slice(bytes, header.footer_off, tail_len)
         .ok_or_else(|| anyhow::anyhow!("PAX footer outside body"))?;
     Ok(Some(SegmentFooterIndex::parse(footer)?))
+}
+
+/// True when this PAX segment carries at least one vector row (or cannot be
+/// verified as vectorless — non-PAX and parse failures fail closed).
+///
+/// A recovery-replayed tombstone-only PAX segment (`L0_recovery_*.pax`) holds
+/// delete markers with empty embeddings and zero vector columns (so
+/// `PaxSegmentWriter` falls through to the legacy non-coalesced layout). Such
+/// a segment has no vector values to lose precision on, so exact vector search
+/// must decode its tombstones instead of rejecting it as "lossy" (TD-SST-1),
+/// while still failing closed on every segment that carries lossy vector rows
+/// without a raw-f32 tier (PR #1709).
+pub fn pax_segment_has_vector_rows(bytes: &[u8]) -> bool {
+    if SegmentFormat::detect(bytes) != SegmentFormat::Pax {
+        return true;
+    }
+    if proximadb_storage_common::segment_layout::is_coalesced_segment(bytes) {
+        let Ok(Some(footer)) = checked_complete_footer(bytes) else {
+            return true;
+        };
+        return footer.row_count > 0 && footer.embed_dim > 0;
+    }
+    let Ok(mut scanner) = PaxSegmentScanner::from_bytes(bytes.to_vec(), ScanPredicate::default())
+    else {
+        return true;
+    };
+    loop {
+        match scanner.try_next_block() {
+            Ok(Some(reader)) => {
+                let has_vec_col = reader.vector_params().entries.iter().any(|entry| {
+                    (entry.column_id >= col_id::EMBED_BASE && entry.column_id < col_id::USER_BASE)
+                        || entry.column_id >= col_id::RERANK_BASE
+                });
+                if has_vec_col && reader.row_count() > 0 {
+                    return true;
+                }
+            }
+            Ok(None) => return false,
+            Err(_) => return true,
+        }
+    }
 }
 
 /// True only when every vector row in this PAX segment has an authoritative
@@ -1367,13 +1676,8 @@ pub(crate) async fn pax_filtered_row_allow(
     // canonical-name filter with no such prop matches nothing anyway (props
     // never hold the canonical fields), so canonical pruning bought nothing.
     let resolve_field = |field: &str| -> Option<i32> { ctx.field_map.get(field).copied() };
-    let mut block_start: Vec<u64> = Vec::with_capacity(footer.blocks.len());
-    let mut acc = 0u64;
-    for b in &footer.blocks {
-        block_start.push(acc);
-        acc += b.row_count as u64;
-    }
-    let n_rows = acc as usize;
+    let (block_start, rows) = block_row_offsets(&footer);
+    let n_rows = rows as usize;
     let mut allow = RowAllow::new(n_rows);
     let mut stats = FilteredRowAllowStats {
         blocks_total: footer.blocks.len(),
@@ -1754,7 +2058,7 @@ async fn segment_size_or_stat(
 /// one buffer per range, in order), falling back to serial reads if the wave
 /// fails, so a transient wave error costs latency, never a cascade-to-exact
 /// fallback. Callers record tier GETs.
-async fn read_ranges_wave_or_serial(
+pub(crate) async fn read_ranges_wave_or_serial(
     fs: &dyn proximadb_storage_filesystem_types::FileSystem,
     path: &str,
     ranges: &[std::ops::Range<u64>],
@@ -1985,6 +2289,76 @@ fn stage_f_waves(fetches: &[CoalescedFetch], max_bytes: u64) -> Vec<&[CoalescedF
     waves
 }
 
+/// A coalesced segment's header prefix and footer. Cache-first (TD-RDSTRAT-13
+/// 2b): the probe warmed the invariants cache EARLIER IN THIS QUERY, so a later
+/// reader's lookups are L1 hits — no HEAD, no header GET, no footer GET.
+/// TD-PAXDIR-1 D6: a directory-planned scan with a decode key takes the pair
+/// from the directory too (its scan never cached metadata). On a miss (cold
+/// cache) the pair is read from the segment, each GET recorded under `tier`.
+/// `what` names the reader in its error messages.
+pub(crate) async fn segment_layout(
+    fs: &dyn proximadb_storage_filesystem_types::FileSystem,
+    path: &str,
+    cache: Option<&SegmentInvariantsCache>,
+    tier: CacheTier,
+    what: &str,
+) -> Result<(
+    proximadb_storage_common::segment_layout::SegmentHeaderPrefix,
+    proximadb_storage_common::segment_layout::SegmentFooterIndex,
+)> {
+    use proximadb_storage_common::segment_layout::{SegmentFooterIndex, SegmentHeaderPrefix};
+
+    let trace_on = get_trace_on();
+    let cached = match cache {
+        Some(cache) => cache.get_or_promote(path).await.value(),
+        None => None,
+    };
+    if let Some(inv) = cached.or_else(|| directory_decoded_invariants().map(Arc::new)) {
+        return match (
+            SegmentHeaderPrefix::parse(&inv.header_bytes),
+            SegmentFooterIndex::parse(&inv.footer_bytes),
+        ) {
+            (Ok(header), Ok(footer)) => Ok((header, footer)),
+            (Err(e), _) | (_, Err(e)) => Err(anyhow::anyhow!("{what} cached layout {path}: {e}")),
+        };
+    }
+    let size = fs
+        .object_size_resident(path)
+        .await
+        .map_err(|e| anyhow::anyhow!("{what} stat {path}: {e}"))?;
+    if size < (SEG_HEADER_PREFIX_LEN as u64 + SEGMENT_MAGIC.len() as u64) {
+        anyhow::bail!("{what} {path}: not a coalesced segment");
+    }
+    let read_len = (coalesced_header_prefetch_floor() as u64).min(size);
+    let header_bytes = fs
+        .read_range_resident(path, 0, read_len)
+        .await
+        .map_err(|e| anyhow::anyhow!("{what} header {path}: {e}"))?;
+    record_get_physical(path, tier, read_len, trace_on);
+    let header = SegmentHeaderPrefix::parse(&header_bytes)
+        .map_err(|e| anyhow::anyhow!("{what} header parse {path}: {e}"))?;
+    let footer_bytes = fs
+        .read_range_resident(path, header.footer_off, header.footer_len)
+        .await
+        .map_err(|e| anyhow::anyhow!("{what} footer {path}: {e}"))?;
+    record_get_physical(path, tier, header.footer_len, trace_on);
+    let footer = SegmentFooterIndex::parse(&footer_bytes)?;
+    Ok((header, footer))
+}
+
+/// The first row ordinal in each block and the total rows accounted for.
+pub(crate) fn block_row_offsets(
+    footer: &proximadb_storage_common::segment_layout::SegmentFooterIndex,
+) -> (Vec<u64>, u64) {
+    let mut starts = Vec::with_capacity(footer.blocks.len());
+    let mut rows = 0;
+    for block in &footer.blocks {
+        starts.push(rows);
+        rows += u64::from(block.row_count);
+    }
+    (starts, rows)
+}
+
 /// TD-FPRUNE-1 cascade top-k rehydration: fetch FULL records — props included —
 /// for specific global row positions. The cascade path ranks from codes and
 /// returns id+score (+reconstructed vector); the exact path it replaces returns
@@ -2006,7 +2380,6 @@ pub(crate) async fn read_records_by_positions(
     cache: Option<&SegmentInvariantsCache>,
 ) -> Result<Vec<Option<proximadb_records::ProximaRecord>>> {
     use proximadb_block_format::{PaxBlockReader, record::FlatRow};
-    use proximadb_storage_common::segment_layout::{SegmentFooterIndex, SegmentHeaderPrefix};
 
     // TD-RDSTRAT-13 PR-B: attribute the whole rehydration pass (metadata +
     // header/footer + block fetches + decode) — the second Region-D read.
@@ -2017,57 +2390,10 @@ pub(crate) async fn read_records_by_positions(
         return Ok(out);
     }
 
-    // 1-2. Header prefix + footer → block table. Cache-first (TD-RDSTRAT-13
-    // 2b): the probe warmed the invariants cache EARLIER IN THIS QUERY, so the
-    // rehydrate's lookups are L1 hits — no HEAD, no header GET, no footer GET.
-    // On a miss (cold cache), fall back to the exact stat+read path.
-    // TD-PAXDIR-1 D6: a directory-planned scan with a decode key takes the
-    // block table from the directory too (its scan never cached metadata).
-    let cached = match cache {
-        Some(cache) => cache.get_or_promote(path).await.value(),
-        None => None,
-    };
+    // 1-2. Header prefix + footer → block table (cache-first; see `segment_layout`).
     let (_header, footer) =
-        if let Some(inv) = cached.or_else(|| directory_decoded_invariants().map(Arc::new)) {
-            match (
-                SegmentHeaderPrefix::parse(&inv.header_bytes),
-                SegmentFooterIndex::parse(&inv.footer_bytes),
-            ) {
-                (Ok(h), Ok(f)) => (h, f),
-                (Err(e), _) | (_, Err(e)) => {
-                    anyhow::bail!("rehydrate cached layout {path}: {e}")
-                }
-            }
-        } else {
-            let size = fs
-                .object_size_resident(path)
-                .await
-                .map_err(|e| anyhow::anyhow!("rehydrate stat {path}: {e}"))?;
-            if size < (SEG_HEADER_PREFIX_LEN as u64 + SEGMENT_MAGIC.len() as u64) {
-                anyhow::bail!("rehydrate {path}: not a coalesced segment");
-            }
-            let read_len = (coalesced_header_prefetch_floor() as u64).min(size);
-            let header_bytes = fs
-                .read_range_resident(path, 0, read_len)
-                .await
-                .map_err(|e| anyhow::anyhow!("rehydrate header {path}: {e}"))?;
-            record_get_physical(path, CacheTier::Rehydrate, read_len, trace_on);
-            let header = SegmentHeaderPrefix::parse(&header_bytes)
-                .map_err(|e| anyhow::anyhow!("rehydrate header parse {path}: {e}"))?;
-            let footer_bytes = fs
-                .read_range_resident(path, header.footer_off, header.footer_len)
-                .await
-                .map_err(|e| anyhow::anyhow!("rehydrate footer {path}: {e}"))?;
-            record_get_physical(path, CacheTier::Rehydrate, header.footer_len, trace_on);
-            let footer = SegmentFooterIndex::parse(&footer_bytes)?;
-            (header, footer)
-        };
-    let mut block_start: Vec<u64> = Vec::with_capacity(footer.blocks.len());
-    let mut acc = 0u64;
-    for b in &footer.blocks {
-        block_start.push(acc);
-        acc += b.row_count as u64;
-    }
+        segment_layout(fs, path, cache, CacheTier::Rehydrate, "rehydrate").await?;
+    let (block_start, _) = block_row_offsets(&footer);
 
     // 3. Map positions → (block, local row). Sorted block set dedups fetches.
     let mut wanted: Vec<(usize, u32, usize)> = Vec::with_capacity(positions.len()); // (block, local, out_idx)
@@ -2256,7 +2582,7 @@ fn env_u64_or(name: &str, default: u64) -> u64 {
 /// on Azure. Selected logical slices are retained separately, so bridging a
 /// bounded gap changes only bytes transferred, never the rows passed to the
 /// ranker or recall.
-fn default_probe_range_policy(
+pub(crate) fn default_probe_range_policy(
     path: &str,
 ) -> crate::storage::engines::sst::readers::sst_query_engine::ObjectRangeCoalescePolicy {
     let target =
@@ -2273,7 +2599,7 @@ fn default_probe_range_policy(
 /// have been selected. It cannot change nprobe, survivors, ranking, or recall.
 /// Explicit diagnostic overrides retain precedence; the default-OFF chooser
 /// gate preserves the fixed policy byte-for-byte when unset.
-fn resolve_adaptive_range_policy<F>(
+pub(crate) fn resolve_adaptive_range_policy<F>(
     path: &str,
     region: &str,
     gap_env: &str,
@@ -2362,7 +2688,7 @@ where
 /// Estimate a coalesced plan without allocating its payload-bearing fetch
 /// structures. `ranges` must be ordered by start offset and contain the exact
 /// logical byte extents that the executable planner will receive.
-fn estimate_coalesced_byte_ranges<I>(
+pub(crate) fn estimate_coalesced_byte_ranges<I>(
     ranges: I,
     policy: &crate::storage::engines::sst::readers::sst_query_engine::ObjectRangeCoalescePolicy,
 ) -> crate::storage::engines::core::coalesce_strategy::RangePlanEstimate
@@ -2503,6 +2829,18 @@ fn rehydrate_block_fetches(
     plan_coalesced_block_ranges(footer, blocks, &policy)
 }
 
+fn fits_coalesced_range(
+    current_start: u64,
+    current_end: u64,
+    start: u64,
+    end: u64,
+    policy: &crate::storage::engines::sst::readers::sst_query_engine::ObjectRangeCoalescePolicy,
+) -> bool {
+    start.saturating_sub(current_end) <= policy.max_gap_bytes
+        && (policy.max_range_bytes == 0
+            || end.saturating_sub(current_start) <= policy.max_range_bytes)
+}
+
 /// Plan coalesced ranged GETs over a set of survivor block indices using the
 /// shared `ObjectRangeCoalescePolicy` thresholds (ADR-062 D3 — the GET win is the
 /// *policy* planning merged ranges; `FileSystem::read_ranges` only executes them).
@@ -2524,21 +2862,12 @@ fn plan_coalesced_block_ranges(
         let start = b.offset;
         let end = b.offset + b.size as u64;
         let merge = match out.last_mut() {
-            Some(last) => {
-                let gap = start.saturating_sub(last.end);
-                let merged_len = end - last.start;
-                let within_gap = gap <= policy.max_gap_bytes;
-                let within_max =
-                    policy.max_range_bytes == 0 || merged_len <= policy.max_range_bytes;
-                if within_gap && within_max {
-                    last.end = last.end.max(end);
-                    last.blocks.push(bi);
-                    true
-                } else {
-                    false
-                }
+            Some(last) if fits_coalesced_range(last.start, last.end, start, end, policy) => {
+                last.end = last.end.max(end);
+                last.blocks.push(bi);
+                true
             }
-            None => false,
+            _ => false,
         };
         if !merge {
             out.push(CoalescedFetch {
@@ -2551,46 +2880,38 @@ fn plan_coalesced_block_ranges(
     out
 }
 
-/// One coalesced survivor byte-range into Region B (the rows it covers).
-struct RowFetch {
-    start: u64,
-    end: u64,
+/// One coalesced byte-range of fixed-stride rows (the rows it covers).
+pub(crate) struct RowFetch {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
     rows: Vec<usize>,
 }
 
-/// Plan coalesced ranged GETs over sorted, deduplicated survivor SQ8 row runs
-/// in Region B (ADR-065). Each survivor `g` maps to
-/// `[codes_base + g·dim, +dim]`; adjacent runs within `policy` merge into one
-/// GET. The caller normalizes once so adaptive candidates and the executable
-/// plan share one ordering pass.
-fn plan_coalesced_row_ranges(
+/// Plan coalesced ranged GETs over sorted, deduplicated fixed-stride row runs:
+/// by default survivor SQ8 rows in Region B (ADR-065), where each survivor `g`
+/// maps to `[codes_base + g·dim, +dim]`. A reader of wider rows passes their
+/// byte width as `row_bytes` (the exact tier's are `dim·4`). Adjacent runs
+/// within `policy` merge into one GET. The caller normalizes once so adaptive
+/// candidates and the executable plan share one ordering pass.
+pub(crate) fn plan_coalesced_row_ranges(
     survivors: &[usize],
-    dim: usize,
+    row_bytes: usize,
     codes_base: u64,
     policy: &crate::storage::engines::sst::readers::sst_query_engine::ObjectRangeCoalescePolicy,
 ) -> Vec<RowFetch> {
     debug_assert!(survivors.windows(2).all(|pair| pair[0] < pair[1]));
-    let dim64 = dim as u64;
+    let stride = row_bytes as u64;
     let mut out: Vec<RowFetch> = Vec::new();
     for &g in survivors {
-        let start = codes_base + (g as u64) * dim64;
-        let end = start + dim64;
+        let start = codes_base + (g as u64) * stride;
+        let end = start + stride;
         let merge = match out.last_mut() {
-            Some(last) => {
-                let gap = start.saturating_sub(last.end);
-                let merged_len = end - last.start;
-                let within_gap = gap <= policy.max_gap_bytes;
-                let within_max =
-                    policy.max_range_bytes == 0 || merged_len <= policy.max_range_bytes;
-                if within_gap && within_max {
-                    last.end = last.end.max(end);
-                    last.rows.push(g);
-                    true
-                } else {
-                    false
-                }
+            Some(last) if fits_coalesced_range(last.start, last.end, start, end, policy) => {
+                last.end = last.end.max(end);
+                last.rows.push(g);
+                true
             }
-            None => false,
+            _ => false,
         };
         if !merge {
             out.push(RowFetch {
@@ -2703,43 +3024,78 @@ fn canonical_score_from_rank_score(metric: RankMetric, rank_score: f32) -> f32 {
 /// → measured recall 0.968; 1% of 100k → 0.991). Env-overridable:
 /// `PROXIMADB_PAX_RABITQ_POOL_MULT` (default 100), `..._MIN` (1000),
 /// `PROXIMADB_PAX_RABITQ_POOL_RATE` (default 0.01).
+///
+/// This is what a query falls back to when neither its request nor its collection
+/// names a shortlist multiplier (ADR-104 D4, [`super::shortlist_policy::ShortlistPolicy`]).
 pub fn pax_rabitq_pool_for_top_k(k: usize, n: usize) -> usize {
-    // Direct override for the survivor-pool sweep (eval knob): force M to a
-    // fixed value to map the GETs-vs-recall curve and the M-scaling law
-    // (linear fraction vs N^e vs log). Must stay ≥ k (need ≥ top-k survivors).
-    if let Some(pool) = std::env::var("PROXIMADB_PAX_RABITQ_POOL")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|m| *m >= k)
-    {
+    if let Some(pool) = pinned_survivor_pool(k) {
         // TD-SECSCAN-1 §5: the pool can never usefully exceed the segment's
         // rows, and an unclamped value derived from a client `top_k` used to
         // drive a multi-TB merge allocation downstream.
         return pool.min(n.max(1));
     }
-    static C: std::sync::OnceLock<(usize, usize, f64)> = std::sync::OnceLock::new();
-    let (mult, min, rate) = C.get_or_init(|| {
-        let mult = std::env::var("PROXIMADB_PAX_RABITQ_POOL_MULT")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(100);
-        let min = std::env::var("PROXIMADB_PAX_RABITQ_POOL_MIN")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1000);
-        let rate = std::env::var("PROXIMADB_PAX_RABITQ_POOL_RATE")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|f| *f > 0.0)
-            .unwrap_or(0.01);
-        (mult, min, rate)
-    });
-    let by_k = k.saturating_mul(*mult);
+    let LegacyPoolFormula {
+        mult, min, rate, ..
+    } = *legacy_pool_formula();
+    let by_k = k.saturating_mul(mult);
     let by_n = ((n as f64) * rate).ceil() as usize;
     // TD-SECSCAN-1 §5: clamp to the segment rows — with `k = u32::MAX` (an
     // uncapped surface) `by_k` alone was a ~4e11 survivor pool feeding a
     // `Vec::with_capacity(pool * degree)` merge buffer.
-    by_k.max(by_n).max(*min).min(n.max(1))
+    by_k.max(by_n).max(min).min(n.max(1))
+}
+
+/// The survivor pool an evaluation harness pins for its sweep: force M to a fixed value
+/// to map the GETs-vs-recall curve and the M-scaling law (linear fraction vs N^e vs
+/// log). Read on every call, so a harness can change it between searches. It must stay
+/// ≥ k (top-k survivors are needed at the very least), and it only ever sets what neither
+/// a request nor a collection named.
+fn pinned_survivor_pool(k: usize) -> Option<usize> {
+    std::env::var("PROXIMADB_PAX_RABITQ_POOL")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|m| *m >= k)
+}
+
+/// The formula's three terms, with the environment's values where it gave usable ones.
+#[derive(Clone, Copy)]
+struct LegacyPoolFormula {
+    mult: usize,
+    min: usize,
+    rate: f64,
+    /// The environment supplied at least one term.
+    from_env: bool,
+}
+
+fn legacy_pool_formula() -> &'static LegacyPoolFormula {
+    static C: std::sync::OnceLock<LegacyPoolFormula> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let term = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+        };
+        let mult = term("PROXIMADB_PAX_RABITQ_POOL_MULT");
+        let min = term("PROXIMADB_PAX_RABITQ_POOL_MIN");
+        let rate = std::env::var("PROXIMADB_PAX_RABITQ_POOL_RATE")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|f| *f > 0.0);
+        LegacyPoolFormula {
+            mult: mult.unwrap_or(100),
+            min: min.unwrap_or(1000),
+            rate: rate.unwrap_or(0.01),
+            from_env: mult.is_some() || min.is_some() || rate.is_some(),
+        }
+    })
+}
+
+/// Whether a top-`k` survivor pool on this process comes from an environment setting
+/// rather than from the formula's defaults: the pinned pool, or one of the terms. This is
+/// what the access trace reports as the pool's source for a query that named no
+/// multiplier.
+pub(crate) fn pax_rabitq_pool_overridden_by_environment(k: usize) -> bool {
+    pinned_survivor_pool(k).is_some() || legacy_pool_formula().from_env
 }
 
 /// Morsel merge-buffer capacity for ranking a region of `n_rows` rows into a
@@ -3563,8 +3919,9 @@ pub async fn prefetch_segment_invariants(
 /// 1. **Scan** the coalesced RaBitQ header region (one ranged GET, header-prefix
 ///    coalesced in) — `keep=100%`: rank ALL codes → approximate distance for
 ///    every vector (zero prune loss).
-/// 2. **Select** the top-M survivors (M = `pax_rabitq_pool_for_top_k(k, n)`,
-///    scaled with the segment's row count so it stays ~1% of the corpus).
+/// 2. **Select** the top-M survivors. M is the query's shortlist policy
+///    ([`ShortlistPolicy::pool_for`]): a multiplier named on the request or the
+///    collection, else the legacy formula `max(k·100, 1% of the rows, 1000)`.
 /// 3. **Rerank** survivors: because the segment is cluster-ordered
 ///    (`cluster_order_pca_ivf`), survivors fall in few adjacent blocks → the
 ///    `ObjectRangeCoalescePolicy` plans merged/coalesced ranged GETs → fetch the
@@ -3602,6 +3959,9 @@ pub enum CacheTier {
     /// and the blocks holding the hits, when not served from the cache or
     /// the cascade's hand-off.
     Rehydrate,
+    /// Exact final polish (ADR-104 D7, mode 3): the validity bytes and the
+    /// exact rows of the top `c·k` merged candidates, per segment per query.
+    Polish,
 }
 
 impl CacheTier {
@@ -3616,13 +3976,18 @@ impl CacheTier {
             Self::ResultPayload => "OID",
             Self::FilterRowAllow => "FiltD",
             Self::Rehydrate => "Rehyd",
+            Self::Polish => "Polsh",
         }
     }
     /// Eviction priority (lower = evict first under memory pressure). Region A is
     /// pinned (a hit saves the most); query-dependent ranges are evicted first.
     pub fn evict_priority(self) -> u8 {
         match self {
-            Self::ProbeIndex | Self::SurvivorPayload | Self::FilterRowAllow | Self::Rehydrate => 0,
+            Self::ProbeIndex
+            | Self::SurvivorPayload
+            | Self::FilterRowAllow
+            | Self::Rehydrate
+            | Self::Polish => 0,
             Self::ResultPayload => 1,
             Self::InvariantMeta => 2,
             Self::InvariantIndex | Self::SearchControl => 3,
@@ -3647,7 +4012,7 @@ fn record_get(tier: CacheTier, len: u64) {
 /// the env-gated diagnostic `record_get` push when `trace_on`. One call per
 /// physical ranged GET keeps the 1:1 recording invariant the wave code
 /// documents (batch-time recording for waved ranges).
-fn record_get_physical(path: &str, tier: CacheTier, len: u64, trace_on: bool) {
+pub(crate) fn record_get_physical(path: &str, tier: CacheTier, len: u64, trace_on: bool) {
     if crate::storage::engines::sst::query_body::get(path).is_some() {
         return;
     }
@@ -3665,7 +4030,7 @@ fn record_pax_region_read(path: &str, region_a: u64, region_b: u64) {
 }
 
 /// Whether the env-gated per-GET diagnostic trace (`record_get`) is on.
-fn get_trace_on() -> bool {
+pub(crate) fn get_trace_on() -> bool {
     std::env::var_os("PROXIMADB_TRACE_GETS").is_some()
         || std::env::var_os("PROXIMADB_TRACE_PAX_STAGES").is_some()
 }
@@ -3753,6 +4118,7 @@ pub struct CoarseProbeSettings {
     pub probe_algorithm: proximadb_storage_common::probe_policy::ProbeAlgorithm,
     pub probe_base_bytes: u64,
     pub probe_cap_bytes: u64,
+    pub probe_target_recall: f64,
 }
 
 // TD-COMPACT-9: overwritable, NOT first-wins. Every production `SstEngine::new()`
@@ -3863,7 +4229,7 @@ impl From<crate::core::config::CoarseProbeConfig> for CoarseProbeSettings {
                     algorithm = %c.algorithm,
                     "coarse_probe.algorithm is not a known probe \
                      algorithm (sqrt/cbrt/fourth_root/log/fixed/\
-                     byte_budget); falling back to sqrt — fix the \
+                     byte_budget/calibrated); falling back to sqrt — fix the \
                      construction site"
                 );
                 Default::default()
@@ -3878,6 +4244,7 @@ impl From<crate::core::config::CoarseProbeConfig> for CoarseProbeSettings {
                 .saturating_mul(1024 * 1024),
             probe_cap_bytes: bounded_probe_mb("cap_mb", c.cap_mb, max_mb, reads_budget)
                 .saturating_mul(1024 * 1024),
+            probe_target_recall: c.target_recall,
         }
     }
 }
@@ -3947,7 +4314,7 @@ fn env_probe_layer() -> proximadb_storage_common::probe_policy::ServerProbePolic
             None => warn_junk_env(
                 "PROXIMADB_PAX_READ_PROBE_ALGORITHM",
                 &name,
-                "sqrt|cbrt|fourth_root|log|fixed|byte_budget",
+                "sqrt|cbrt|fourth_root|log|fixed|byte_budget|calibrated",
             ),
         }
     }
@@ -3974,6 +4341,21 @@ fn env_probe_layer() -> proximadb_storage_common::probe_policy::ServerProbePolic
                 "PROXIMADB_PAX_READ_PROBE_CAP_MB",
                 &cap,
                 "an integer of at most 1048576 (MiB); 0 = no cap",
+            ),
+        }
+    }
+    if let Ok(target) = std::env::var("PROXIMADB_PAX_READ_PROBE_TARGET_RECALL") {
+        match target.trim().parse::<f64>() {
+            Ok(target)
+                if proximadb_storage_common::probe_policy::TARGET_RECALL_RANGE
+                    .contains(&target) =>
+            {
+                server.target_recall = Some(target)
+            }
+            _ => warn_junk_env(
+                "PROXIMADB_PAX_READ_PROBE_TARGET_RECALL",
+                &target,
+                "a number from 0.5 to 0.99",
             ),
         }
     }
@@ -4041,6 +4423,7 @@ fn settings_policy(s: &CoarseProbeSettings) -> proximadb_storage_common::probe_p
         max_cells: Some(s.nprobe_max),
         base_bytes: Some(s.probe_base_bytes),
         cap_bytes: Some(s.probe_cap_bytes),
+        target_recall: Some(s.probe_target_recall),
     };
     let env = env_probe_layer();
     if env.algorithm.is_some() {
@@ -4051,6 +4434,9 @@ fn settings_policy(s: &CoarseProbeSettings) -> proximadb_storage_common::probe_p
     }
     if env.cap_bytes.is_some() {
         server.cap_bytes = env.cap_bytes;
+    }
+    if env.target_recall.is_some() {
+        server.target_recall = env.target_recall;
     }
     proximadb_storage_common::probe_policy::resolve_probe_policy(
         &std::collections::HashMap::new(),
@@ -4090,6 +4476,13 @@ fn cached_probe_policy() -> proximadb_storage_common::probe_policy::ProbePolicy 
         }
     }
     resolved
+}
+
+/// Whether compaction measures each output's probe calibration (TD-RDSTRAT-15):
+/// when the policy reads one.
+pub(crate) fn probe_calibration_requested() -> bool {
+    cached_probe_policy().algorithm
+        == proximadb_storage_common::probe_policy::ProbeAlgorithm::Calibrated
 }
 
 /// Policy nprobe (TD-RDSTRAT-14): the resolved plan's cell count for a pool of
@@ -4175,8 +4568,10 @@ pub fn coarse_probe_enabled() -> bool {
 /// corpus rows and mean cell bytes). Env override precedence unchanged.
 fn coarse_probe_nprobe(
     k_c: usize,
+    k: usize,
     path: &str,
     dir: &proximadb_storage_common::coarse_directory::CoarseDirectory,
+    filtered: bool,
 ) -> usize {
     std::env::var("PROXIMADB_PAX_READ_COARSE_NPROBE")
         .ok()
@@ -4195,6 +4590,12 @@ fn coarse_probe_nprobe(
             // reads plan byte_budget with the zeroed fallback geometry — a
             // full-pool probe for one query (#2419 review round 18).
             let policy = cached_probe_policy();
+            if policy.algorithm
+                == proximadb_storage_common::probe_policy::ProbeAlgorithm::Calibrated
+            {
+                let calibration = dir.model.calibration.as_ref();
+                return policy.calibrated_cells(calibration, k, k_c, filtered);
+            }
             if policy.algorithm
                 != proximadb_storage_common::probe_policy::ProbeAlgorithm::ByteBudget
             {
@@ -4230,40 +4631,54 @@ fn coarse_probe_nprobe(
 /// `PROXIMADB_PAX_READ_CENTROID_DIRECTORY_NPROBE` → else the same geometric
 /// default as the per-segment probe, applied to the **total** usable cells
 /// (`ceil(sqrt(cells) × multiplier)`), so S segments of k cells probe about
-/// `2·sqrt(S·k)` cells instead of `S · 2·sqrt(k)`.
+/// `2·sqrt(S·k)` cells instead of `S · 2·sqrt(k)`. Under `calibrated` a segment
+/// with a calibration reads its own count, within the configured floor and
+/// ceiling, and the default applies to the cells of the others.
 pub(crate) fn centroid_directory_nprobe_for(
     first_url: &str,
-    total_cells: usize,
-    corpus_rows: u64,
-    avg_cell_bytes: u64,
-) -> usize {
-    std::env::var("PROXIMADB_PAX_READ_CENTROID_DIRECTORY_NPROBE")
+    usable: &proximadb_storage_common::centroid_directory::UsableCells<'_>,
+    k: usize,
+) -> proximadb_storage_common::centroid_directory::CellCount {
+    let total = std::env::var("PROXIMADB_PAX_READ_CENTROID_DIRECTORY_NPROBE")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or_else(|| {
-            // Policy read ONCE; the rowgroup budget (registry + env scan) is
-            // resolved ONLY for byte_budget — every other algorithm ignores
-            // it, and this runs per directory-planned query (#2419 review
-            // round 19; same rule as the per-segment path).
-            let policy = cached_probe_policy();
-            let rowgroup_bytes = if policy.algorithm
-                == proximadb_storage_common::probe_policy::ProbeAlgorithm::ByteBudget
-            {
-                proximadb_storage_common::iops_budget::IopsBudget::for_path(first_url)
-                    .target_block_bytes()
-            } else {
-                0
-            };
-            geometric_nprobe_with(
-                &policy,
-                total_cells,
-                corpus_rows,
-                rowgroup_bytes,
-                avg_cell_bytes,
+        .filter(|n| *n > 0);
+    // Policy read ONCE; the rowgroup budget (registry + env scan) is
+    // resolved ONLY for byte_budget — every other algorithm ignores
+    // it, and this runs per directory-planned query (#2419 review
+    // round 19; same rule as the per-segment path).
+    let policy = cached_probe_policy();
+    let by_rule = |usable: &proximadb_storage_common::centroid_directory::UsableCells<'_>| {
+        let rowgroup_bytes = if policy.algorithm
+            == proximadb_storage_common::probe_policy::ProbeAlgorithm::ByteBudget
+        {
+            proximadb_storage_common::iops_budget::IopsBudget::for_path(first_url)
+                .target_block_bytes()
+        } else {
+            0
+        };
+        geometric_nprobe_with(
+            &policy,
+            usable.cells,
+            usable.rows,
+            rowgroup_bytes,
+            usable.avg_group_bytes,
+        )
+        .min(usable.cells.max(1))
+    };
+    match total {
+        Some(total) => total.min(usable.cells.max(1)).into(),
+        None if policy.algorithm
+            == proximadb_storage_common::probe_policy::ProbeAlgorithm::Calibrated =>
+        {
+            usable.calibrated(
+                // Filtered queries are planned per segment, never here.
+                |calibration, cells| policy.calibrated_cells(Some(calibration), k, cells, false),
+                by_rule,
             )
-        })
-        .min(total_cells.max(1))
+        }
+        None => by_rule(usable).into(),
+    }
 }
 
 tokio::task_local! {
@@ -4322,11 +4737,34 @@ tokio::task_local! {
     static TOPK_STASH: Arc<TopkBlockStash>;
 }
 
-/// Run one segment's cascade + rehydrate with a fresh [`TopkBlockStash`].
-pub(crate) async fn scope_topk_stash<F: std::future::Future>(scan: F) -> F::Output {
-    TOPK_STASH
-        .scope(Arc::new(TopkBlockStash::default()), scan)
-        .await
+tokio::task_local! {
+    /// Rows a deferred cascade returns per segment, as a multiple of `k`: 1,
+    /// or the polish factor `c` when the query's best `c·k` rows are re-scored
+    /// from the exact tier after the merge (ADR-104 D7, mode 3).
+    static RERANK_RETURN_FACTOR: u32;
+}
+
+/// Run one segment scan with its deferred cascade returning `factor·k` rows.
+pub(crate) async fn scope_rerank_return_factor<F: std::future::Future>(
+    factor: u32,
+    scan: F,
+) -> F::Output {
+    RERANK_RETURN_FACTOR.scope(factor, scan).await
+}
+
+/// The multiple of `k` a deferred cascade returns; 1 outside a polish.
+fn rerank_return_factor() -> u32 {
+    RERANK_RETURN_FACTOR.try_with(|factor| *factor).unwrap_or(1)
+}
+
+/// Run one segment's cascade + rehydrate with a fresh [`TopkBlockStash`], its
+/// deferred cascade returning `return_factor·k` rows.
+pub(crate) async fn scope_topk_stash<F: std::future::Future>(
+    return_factor: u32,
+    scan: F,
+) -> F::Output {
+    let scan = TOPK_STASH.scope(Arc::new(TopkBlockStash::default()), scan);
+    scope_rerank_return_factor(return_factor, scan).await
 }
 
 /// Where the cascade hands top-k blocks to its rehydration: the directory
@@ -4621,6 +5059,7 @@ async fn coarse_probe_survivors(
     query: &[f32],
     metric: RankMetric,
     k: usize,
+    shortlist: ShortlistPolicy,
     trace_on: bool,
     cached: Option<&SegmentInvariants>,
     prefix: &[u8],
@@ -4681,7 +5120,12 @@ async fn coarse_probe_survivors(
         })
         .collect();
     cell_dist.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    let nprobe = coarse_probe_nprobe(k_c, path, &dir);
+    // ADR-104 D4: a count the request or the collection named is the probe's width;
+    // otherwise the cost-derived rule.
+    let nprobe = shortlist.coarse_nprobe().map_or_else(
+        || coarse_probe_nprobe(k_c, k, path, &dir, row_allow.is_some()),
+        |n| n.get() as usize,
+    );
     // TD-PAXDIR-1 D2: the collection directory already ranked this segment's
     // cells against every other segment's; probe exactly its choice (valid,
     // non-empty, distinct cells only). Filtered queries never carry a
@@ -4710,7 +5154,8 @@ async fn coarse_probe_survivors(
         Some(allow) => {
             // TD-SECSCAN-1 §5: probing stops at the pool (or the allowed
             // rows — there is nothing more to match).
-            let target = pax_rabitq_pool_for_top_k(k, allow.len().max(1))
+            let target = shortlist
+                .pool_for(k, allow.len().max(1))
                 .max(k)
                 .min(allow.len());
             let mut selected = Vec::new();
@@ -5115,7 +5560,7 @@ async fn coarse_probe_survivors(
             });
         }
     }
-    let pool = pax_rabitq_pool_for_top_k(k, probed_rows as usize);
+    let pool = shortlist.pool_for(k, probed_rows as usize);
     // TD-FPRUNE-1 M3: rank the probed cells' codes RESTRICTED to allowed rows
     // (`row_allow`) so the survivor pool fills with predicate-matching candidates;
     // `None` is the unfiltered whole-cell rank (unchanged).
@@ -5430,6 +5875,7 @@ pub async fn rabitq_search_segment_coalesced(
         path,
         query,
         k,
+        ShortlistPolicy::LEGACY,
         metric,
         cache,
         survivor_cache,
@@ -5453,6 +5899,7 @@ pub async fn rabitq_search_segment_coalesced_allowed(
     path: &str,
     query: &[f32],
     k: usize,
+    shortlist: ShortlistPolicy,
     metric: RankMetric,
     cache: Option<&SegmentInvariantsCache>,
     survivor_cache: Option<&SurvivorRangeCache>,
@@ -5614,6 +6061,7 @@ pub async fn rabitq_search_segment_coalesced_allowed(
             query,
             metric,
             k,
+            shortlist,
             trace_on,
             cached.as_deref(),
             &header_bytes,
@@ -5673,7 +6121,8 @@ pub async fn rabitq_search_segment_coalesced_allowed(
             // deliberate: the allowed count is typically well below the morsel
             // threshold; morsel-parallel allowed rank is a P3 follow-up.
             Some(allow) => {
-                let pool = pax_rabitq_pool_for_top_k(k, allow.len().max(1))
+                let pool = shortlist
+                    .pool_for(k, allow.len().max(1))
                     .max(k)
                     .min(allow.len().max(1));
                 region.rank_allowed(query, metric, pool, allow)
@@ -5681,7 +6130,7 @@ pub async fn rabitq_search_segment_coalesced_allowed(
             None => {
                 // ADR-062 PR2: adaptive survivor pool — scale M with the
                 // segment's rows.
-                let pool = pax_rabitq_pool_for_top_k(k, region.n_rows());
+                let pool = shortlist.pool_for(k, region.n_rows());
                 rank_region_morsels(region, query, metric, pool.max(k)).await
             }
         };
@@ -6203,11 +6652,15 @@ pub async fn rabitq_search_segment_coalesced_allowed(
     drop(prefetched_b); // D5: the same-wave extents are spent
     if deferring_topk_oids() {
         // O1: positions + distances only (nearest-first, as step 7 below
-        // orders them); the caller resolves OIDs after the global merge.
+        // orders them); the caller resolves OIDs after the global merge. Under
+        // an exact final polish the caller needs the best `c·k` of every
+        // segment, not `k`: the pool is unchanged, only more of its ranking
+        // is returned.
+        let returned = k.saturating_mul(rerank_return_factor() as usize);
         return Ok(Some(
             scored
                 .iter()
-                .take(k)
+                .take(returned)
                 .map(|(g, dist)| CascadeHit {
                     oid: String::new(),
                     distance: canonical_score_from_rank_score(metric, *dist),
@@ -6222,12 +6675,7 @@ pub async fn rabitq_search_segment_coalesced_allowed(
     //    blocks via cumulative row counts.
     // TD-RDSTRAT-13 PR-B: fetch+decode wall attributed here (both arms).
     let region_d_started = std::time::Instant::now();
-    let mut block_start: Vec<u64> = Vec::with_capacity(footer.blocks.len());
-    let mut acc = 0u64;
-    for b in &footer.blocks {
-        block_start.push(acc);
-        acc += b.row_count as u64;
-    }
+    let (block_start, _) = block_row_offsets(&footer);
     let mut block_rows: std::collections::BTreeMap<usize, Vec<usize>> =
         std::collections::BTreeMap::new();
     for &g in &top_k_rows {

@@ -230,13 +230,7 @@ impl Default for StorageOperationMetrics {
 }
 
 /// Overall flush status for monitoring
-#[derive(Debug, Clone)]
-pub struct FlushStatus {
-    pub sst_active_flushes: usize,
-    pub helix_active_flushes: usize,
-    pub total_flushes_completed: u64,
-    pub average_flush_time_ms: f64,
-}
+pub use crate::flush::FlushStatus;
 
 /// Helper function for operation type names
 fn operation_type_name(op: OperationType) -> &'static str {

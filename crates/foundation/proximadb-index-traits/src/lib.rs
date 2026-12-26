@@ -232,6 +232,12 @@ pub trait IndexMetrics: Send + Sync {
     /// Number of vectors currently registered in the index for `collection_id`.
     async fn registered_vector_count(&self, collection_id: &str) -> usize;
 
+    /// `Some` when the index was filled from every one of `segments` (file names
+    /// or URLs) and has not been cleared since. The value changes when the index
+    /// is cleared, so two equal answers around a query mean that the query saw
+    /// all of them.
+    async fn segment_coverage(&self, collection_id: &str, segments: &[&str]) -> Option<u64>;
+
     /// Whether the collection has an in-memory IVF index (for health diagnostics).
     async fn has_ivf_index(&self, collection_id: &str) -> bool;
 

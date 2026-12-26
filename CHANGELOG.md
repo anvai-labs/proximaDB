@@ -2,6 +2,381 @@
 
 All notable changes to ProximaDB will be documented in this file.
 
+## [Unreleased]
+
+## [0.8.0] - 2026-12-26
+
+**Upgrade:** start 0.8.0 with an empty data directory or object-store prefix and
+load the data again. Opening a 0.7.0 data directory with 0.8.0 has not been
+tested as a whole, and collections on the three removed engines cannot be
+opened. Where an entry below says what a change does to data stored before, it
+describes that change by itself.
+
+**Also in this release, merged before entries were written here (2026-12-22):**
+the VIPER, SWIFT and CEDAR engines are removed; HELIX is Experimental until
+TD-HELIX-2 and TD-HELIX-3 are fixed; SQL text is limited to 1 MiB and 32,768
+tokens per statement (`54001`); `config/cloud-object-store.toml` needs a mounted
+volume for the SQL and document WAL and three new environment variables
+(TD-RELWAL-1); the WAL's durability mode can be declared (`durability_mode`);
+REST v2 graph impact analysis is scoped to the tenant; a collection name that
+is taken answers 409; nineteen Cargo features are removed, `sql_frontend`
+among them; building from source needs Rust 1.99. `docs/release-notes/v0.8.0.md` describes them.
+
+**Fixed (a JSON value could keep the server from starting):** the vector WAL could write
+a JSON value of a collection's record and not read it back. After a stop before the next
+flush the server then exited at every start, for every tenant ("WAL recovery failed").
+0.7.0 does this for a REST record with a typed `json` or `jsonb` value
+(`{"type": "jsonb", "value": …}`). The value is now written, in every binary file, as
+one byte string that is read back as it was; every other kind of value keeps the bytes it
+had. The same fix covers the cold graph store, the unified WAL's frames, and the spill
+files of a compaction (off by default), which had the same fault. **0.8.0 writes a JSON value in this
+new form in every store** (data files, the WALs, the graph's cold store). It reads both
+forms; 0.7.0 cannot read files that 0.8.0 wrote. **A 0.7.0 WAL that already holds such a value and was not flushed cannot be
+recovered**, by 0.8.0 either: the file does not say what types the value has. One
+unreadable WAL file still stops the whole server (TD-WAL-7).
+
+**Fixed (SST search during a compaction, TD-COMPACT-13):** an approximate search
+that ran while a compaction removed its input files could return fewer rows, or
+none, without an error, and the query cache then repeated that answer. A listing
+of a local directory failed as if the directory did not exist when a file went
+away under it, and a search left out a segment that was gone. Now the listing
+starts over, and a search that could not read a segment because it is gone runs
+again on a new listing; after three attempts it fails with an error. When a
+compaction could not delete its inputs, a search no longer drops them from an
+older listing that lacks their replacement. A lookup by id, which answered an
+error in that moment, lists again too. A segment that is still there but cannot
+be read, or that the store gives no answer about, is left out as before.
+
+**Fixed (SDK search filters):** the Go, Node and Rust SDKs sent a search filter
+under a key the REST search route does not read, so a filtered search returned
+unfiltered rows with no error. They now send the route's typed `filters` list,
+and read the results' `props`, taking the value out of each typed cell
+(`{"type": …, "value": …}`), also inside an array, map or struct value. The
+Python SDK does the same for nested values now, and in its async client, which
+returned the cells. The Python SDK no longer sends `search_hints`, and
+its deprecated v1 client no longer sends `accuracy_threshold` and
+`search_params`, on the REST route, which never read them; both warn instead.
+**Breaking (REST search):** `POST /api/v2/collections/{collection}/search` refuses
+a body key it does not declare with 400 and the key's name; it used to ignore it.
+The declared keys are `vector`, `top_k`, `filters`, `nprobe`,
+`shortlist_multiplier`, `include_vector`, `include_text` and `debug`. A client
+that sends `filter`, `k`, `include_metadata`, `search_mode` or `timeout_ms` has
+to drop or rename the key. Any other body the route cannot read (a missing
+`vector`, a value of the wrong type, malformed JSON) now also answers 400 with
+the JSON error body of the other routes, in place of 422 with plain text.
+**Breaking (SDKs):** in Go, Node and Rust a filter the route cannot express is
+refused in the client before any request, in place of being dropped: an OR
+group (also one combined into an AND with `and_filters` / `andFilters`, which
+used to be flattened into an AND), `not_in`, and in Node and Rust also
+`exists`, `is_null` and a filter given as an expression string (Node's
+`searchVectors` takes a built `Filter` in place of a string). A search sends
+only the keys the route reads: the search mode (`exact`, `approximate`,
+`adaptive`) sends nothing except `nprobe`, and `include_metadata` and the
+timeout setters send nothing; the server ignored all of them before. In Node a
+result is `{id, score, metadata, vector}`; the raw `props` key is gone. In Rust
+a filter set with `with_filter` and the `filter_*` methods now apply together;
+the methods used to replace the other.
+
+**Changed (cost):** on S3 and Azure a flushed segment of up to 8 MiB is uploaded
+with one PUT per copy in place of a multipart upload, and the check for a due
+compaction reuses the listing the flush already fetched. The first small flush of a
+collection on S3 sends five requests at the PUT price instead of ten (TD-METERDIR-1).
+
+**Fixed (S3 and Azure):** a merged segment no longer has to be downloaded and uploaded
+again in one request to go live, which failed when that took longer than the request
+timeout. S3 copies the object itself, and the server checks the copy before it deletes the
+source; other copies go in 8 MiB parts. Storage with encryption
+configured is unchanged (TD-COMPACT-11).
+
+**Fixed (local disk cache):** the cache's directories are open to the server's own user
+only (Unix); if their mode cannot be set, the cache stays off with a warning. Dropping
+a collection also removes the whole-segment and region copies kept for a pinned
+collection, including one whose write finishes after the drop (TD-CACHE-9).
+
+**Fixed (local disk cache):** a full cache takes in a new working set (it evicted every
+newcomer once all its entries had been read), makes room in batches, and under pressure
+no tenant loses entries while it holds less than its fair share (TD-CACHE-12).
+
+**Added (experimental, off by default):** a compacted SST segment can record how
+many of its cells a search has to read for a recall target
+(`[storage.sst_config.coarse_probe] algorithm = "calibrated"`, `target_recall`),
+in place of one rule for all data. It needs
+`PROXIMADB_PAX_READ_PROBE_EXPERIMENTAL=1`, and applies to segments compacted
+while it is on (TD-RDSTRAT-15).
+
+**Fixed (lost writes):** a write that carried an older time than the row's last
+write was accepted and then not returned: a gRPC upsert without `updated_at_ms`
+and `timestamp_ms`, or a SQL UPDATE that set a column named `timestamp`. By
+reading, also an Arrow Flight record with an old `updated_at_ns`, and a SQL
+INSERT with an old `timestamp` after a DELETE. The server now sets the time of
+the last write itself (TD-MVCCRES-4).
+**Changed:** a write's `updated_at_ms` (gRPC), `updated_at_ns` (Arrow Flight,
+embedded) is ignored, so record scans list rows in the order the server wrote
+them. The creation time still comes from the client.
+
+**Fixed (wrong search results, SST):** after an UPDATE moved a row's vector and
+both copies were flushed, the default search could still return the row at its old
+place, until a compaction. The same held for a deleted row, or one that no longer
+matched the filter, whose newer copy was flushed with other rows (TD-SST-2).
+
+**Fixed (expired rows returned, SST):** after a compaction of some of a
+collection's segments, a row that had expired could be returned again, as its older
+copy in a segment that the compaction did not read. Compaction now keeps a marker for
+such a row until it reads every segment (TD-MVCCRES-3).
+
+**Fixed (lost updates):** compaction could bring back an older copy of an updated
+row, and drop a row that was written again after it expired. It now keeps the
+copy with the latest `updated_at_ns`, as reads do (TD-MVCCRES-1). Rows that
+compaction already reverted cannot be recovered. A vector added by an update to a
+row inserted without one was hidden after a flush, and the next update lost it
+(TD-MVCCRES-2).
+
+**Fixed (lost rows and wrong results, SQL on collections):** `props`,
+`tenant_id`, `created_at_ns` and `updated_at_ns` of a collection (a table created
+through the vector API) read as NULL in SQL. `WHERE props->>'lang' = 'en'` found nothing, and
+`DELETE ... WHERE props IS NULL` removed every row. They now have their values
+in SELECT, UPDATE and DELETE; `tenant_id` is the collection's owner. `WHERE
+embedding IS NULL` matched rows that have a vector, and a metadata field named
+`oid` or `embedding` hid the real one; both are fixed. SQL can write `props` as
+a JSON object, which replaces the metadata and leaves the declared columns,
+the ones given in the collection's schema with their type; a declared column is
+set by its name and refused inside `props`. The server sets
+the other three. Comparing the whole `props` object can be refused (TD-SQLCOLL-2).
+
+**Breaking (SQL on collections):** a metadata field that has the name of
+one of the collection's own columns (`oid`, `embedding`, `tenant_id`,
+`created_at_ns`, `updated_at_ns`, `props`) is no longer read under that name.
+Check UPDATE and DELETE first: `WHERE tenant_id <> 'x'` now compares the
+collection's owner and can match every row. Read the field in a SELECT with
+`props->>'tenant_id'`.
+
+**Changed (recall, SST):** compaction ranks the cells of a segment in 64
+dimensions, where it used 10 to 14. Searches over compacted text embeddings
+find more of the true neighbours at the same number of cells read; on a 384-d
+corpus recall@10 went from 0.87 to 0.92. Choosing the cells takes 2 to 2.6 times
+as long as it would at the old width, and the clustering step before it is
+faster than it was. A collection compacted before gets the new width when a
+compaction rewrites most of its rows; small segments keep a narrow one. `ncomp_floor = 0` under
+`[storage.sst_config.coarse_probe]` turns this off for models trained from then
+on (TD-IVF-3).
+
+**Documentation (security):** ProximaDB does not encrypt its data files or its
+WAL, and no setting turns that on. `config/production.toml`, the enterprise
+Kubernetes example and several documents said otherwise; they are corrected.
+Encrypt every volume and bucket that holds data (TD-ENC-1).
+
+**Changed (security, breaking):** the server no longer starts when security and
+audit logging are on and `[security.audit] encryption_enabled = true`. The
+setting only encoded sensitive fields as base64, which anyone can read. Set it
+to `false` and encrypt the volume that holds the audit log (TD-ENC-1). Fields
+that older audit files hold as base64 are their plain text; decode them as such.
+
+**Fixed (configuration):** `[storage.sst_config.coarse_probe]` may name any
+subset of its keys. Leaving out `enable_read_probe` or `enable_write_train` was
+a start-up error.
+
+**Fixed (lost rows, SQL):** `COPY table FROM STDIN` stores the rows of a SQL
+table. It reported success and stored nothing. Text and CSV are read, with a
+column list and the usual options, from `psql \copy` and from drivers; a row
+that cannot be stored refuses the whole COPY, as in INSERT. BYTEA and TIME
+columns cannot be loaded yet. One COPY takes at most 1,000,000 rows and 256 MiB.
+COPY into a collection now refuses a row it cannot read, a blank line included,
+instead of leaving it out (TD-PGWIRE-COPY-2).
+
+**Fixed (missing results, SST):** with the in-memory index turned on
+(`enable_axis_indexes`, off by default), a search after a restart could miss
+stored rows once enough new ones had arrived (TD-SEARCH-5).
+
+**Fixed (data loss):** over pgwire, a `DELETE` or `UPDATE` could change rows its
+`WHERE` does not match: `d > '2026-01-15'` on a `DATE` column, `f < 1e400`,
+`i NOT LIKE NULL OR i LIKE '%'` on an integer column, or a malformed date or
+UUID after `<>` changed every row. Dates, times, UUIDs, booleans and numbers now
+compare as values, and text the column's type cannot read is refused.
+So could a backslash or an `ESCAPE` in `LIKE`, which was ignored, a date
+compared with a text column, a float compared with a large integer or a
+`NUMERIC`, and a column of another table (`other.id = 1`), which is now `42P01`.
+`LIMIT`, `ORDER BY`, `USING` and `FROM` in a `DELETE` or `UPDATE` were ignored, so
+`DELETE … LIMIT 1` deleted every match; they are refused, as is a column assigned
+twice in one `SET`. A cast inside another cast, a sign before a date or a text,
+and a `NaN`, time or interval parameter are read by their type or refused.
+`NUMERIC` arithmetic in a `WHERE` has PostgreSQL's digits and scale
+(`n <> 1 / 3.0`), and a parameter keeps its declared type under a cast
+(`t = $1::text` for a UUID in capitals).
+
+**Fixed (wrong data):** a number below 0.1 written with an exponent (`5e-2`,
+`8.1e-5`) was stored as 1 or -1 in an integer column; it is 0. A `REAL` stored in
+a `NUMERIC` column has the six digits it is good for, a `DOUBLE PRECISION` 15.
+Rows stored before keep their value.
+
+**Fixed (performance):** a cast over float arithmetic was evaluated twice at every
+level, so each nested cast doubled the time of a statement.
+
+**Breaking (pgwire SQL):** an unqualified target column in `ON CONFLICT … DO
+UPDATE` is refused with `42702`, as in PostgreSQL: write
+`SET counter = t.counter + 1`. A `WHERE` the server cannot read is refused with
+`0A000` in a `SELECT`, an `UPDATE` and a `DELETE`; the last two said `42601`. `TIME '24:00:00'` is not stored.
+
+**Breaking (gRPC SQL):** `ExecuteQuery` returns a `UUID` column as a `uuid_value`
+(16 bytes, declared `UUID`); it was a `text_value`. REST and pgwire still answer
+its text, and the Python client turns the value into the same text, with hyphens.
+
+**Fixed (vector search over a table):** the `WHERE` beside `ORDER BY … <->` compared
+a literal's text with the column, so a condition on a `DATE`, `NUMERIC` or `UUID`
+column found nothing and `<>` found every row. It reads as any other `WHERE` now.
+A column that does not exist is refused with `42703`; the search returned no rows.
+
+**Fixed (wrong results):** `max`, `min` and `ORDER BY` over an expression that mixes integer
+and float types, as in `max(CASE WHEN ... THEN i ELSE 0 END)` or
+`max(GREATEST(i, b))`, followed the order of the rows. They compare the numbers.
+A `NUMERIC` column is still ordered by its text there (TD-ROWORDER-1).
+
+**Changed (SQL conditions):** a stored value that the column's type cannot read,
+such as an empty text in a UUID column, matches no comparison: `u <> '...'`
+no longer finds that row. An aggregate, a join or an upsert reads such a UUID as
+NULL. SQL no longer writes such a value, and earlier versions did.
+
+**Fixed (wrong rows):** in an aggregate, a join, `GREATEST`, `LEAST` or the `WHERE` of an
+upsert, `NaN` was equal to every number or to none, so an upsert could change a row it
+had to leave and a join missed the rows that hold it. It equals a `NaN` and is above
+every number, as in PostgreSQL. There, too,
+the text of a constant cast to `VARCHAR(n)` is cut to its length now, and a cast to
+`CHAR(n)` is refused; over a table that `ALTER TABLE … MATERIALIZE` published neither is
+so everywhere, and the length is still ignored for a column (TD-RELCAST-1).
+
+**Fixed (pgwire):** a parameter a client declares as `unknown` (OID 705) takes its type
+from the statement, as one it leaves undeclared; the query was refused.
+
+**Fixed (SQL):** `NUMERIC ' 5 '` is the number 5, as `CAST(' 5 ' AS NUMERIC)` is. A write
+stored its text, blanks included, in a text column and took `NUMERIC ' x '`, which is
+now refused with `22P02`. A cast to `NUMERIC` reads `1_000` and `0x1F`. `CHAR 'abc'`
+keeps its text, as in PostgreSQL, where `CAST('abc' AS CHAR)` is one character. A type's
+name before anything but a text (`INT 5`) is a syntax error, `42601`.
+
+**Fixed (SQL):** a write of a `timestamp(n)` or a `time(n)` rounds its text to `n` fraction
+digits, as PostgreSQL does.
+
+**Breaking (SQL):** `ON CONFLICT DO UPDATE SET` refuses a `CHAR` for a column that is no
+text (`42804`), as it does `'5'::text`; `SET i = CHAR '5'` stored 5.
+
+**Fixed (SQL):** `concat` skips a `NULL` argument on every route.
+
+**Fixed (SQL):** a `DELETE` failed with an internal error when another connection
+dropped an unrelated table at the same moment.
+
+**Changed (pgwire):** a `UUID` is stored in lower case with hyphens, whatever
+spelling was written. Rewrite a row whose UUID key was stored in another
+spelling: `=` does not find it. Integer overflow and division by zero answer
+`22003` and `22012`.
+
+**Fixed (tenant isolation):** the SQL table functions `DOCUMENT_QUERY`,
+`GRAPH_QUERY`, `LOGS`, `METRICS`, `TRACES` and `documents`, the AQL
+`observability` source and a gRPC graph query without a `graph_id` now read only
+resources of the request's tenant. Name a collection or namespace by its plain
+name; a name containing `/` is refused. Named tenants can now read their own
+documents and graphs through `DOCUMENT_QUERY` and `GRAPH_QUERY`. Known limit:
+logs, metrics and traces written over REST are not yet visible to SQL and AQL
+(TD-OBSSTORE-1). Upgrade multi-tenant deployments.
+
+**Fixed (wrong results, HELIX):**
+
+* A search ranks by the metric of the request. HELIX ranked every search by
+  cosine, so Euclidean and dot-product results were in the wrong order, exact
+  mode included. Scores of those searches change.
+* A search with `nprobe` applies its filter to the stored records. HELIX
+  ignored the filter there, including one added by an access policy
+  (`abac-policy` builds).
+* The default mode reads a collection of at most 64 MiB of vectors and 100,000
+  records whole, and is exact on it. Such a search is slower than the partial
+  read it replaces.
+* `nprobe` sets the least number of blocks read. HELIX ignored it and read
+  every block. A collection held in one file of 100 blocks or more is now read
+  in part, so it answers faster but can miss neighbours. Raise `nprobe` for
+  recall.
+
+**Fixed (block order for a dot product):** a HELIX search that reads part of a
+file reads the blocks nearest to the query. SST's block reader ranked blocks by
+the inner product in the wrong direction, so it chose the farthest ones; both
+engines now share the corrected order. SST searches of `.pax` segments do not
+use that ranking.
+
+**Fixed (wrong results):** the federated planner no longer reuses a cached plan
+for a query that differs in a literal (vector, limit, filter, graph pattern).
+
+**Fixed (missing rows):** SQL reads the rows of a collection created through REST
+or the SDK, and writes to the same store. It returned no rows. `UPDATE` changes
+the columns it names and keeps the row's vector and other metadata. Rows of a table
+with a `VECTOR` column and no JSON column no longer disappear from SQL when they
+are flushed. A collection created before this version stays empty to SQL until
+its next metadata update (over REST, `PUT /api/v2/collections/{name}/schema`;
+over gRPC, any collection update) or until it is recreated. From then on SQL no
+longer shows rows it had inserted into it earlier: they are in the other store
+and are not carried over (TD-SQLCOLL-1).
+
+**Changed for tables in the vector store** (collections created through REST or
+the SDK, and tables with a `VECTOR` column and no JSON column): SQL reads their
+rows and never the copy that `ALTER TABLE … MATERIALIZE` publishes, which goes
+stale at the next write. Window functions need that copy and stay refused with
+`0A000` there. `GET /api/v2/collections/{name}/changes` answers
+`unsupported_capability` instead of an empty list. With `[oltp] atomic_commit`,
+a transaction that writes to a collection is refused, as it already was for
+such tables (TD-SQLCOLL-1).
+
+**Fixed (wrong results, SST collections):** a vector search by cosine or by dot
+product could keep the wrong rows for its rerank when the vectors of the collection
+share a direction, as text embeddings do. The first stage of the search ranked by
+the inner product of two residuals; it now ranks by the metric. On InstructorXL
+embeddings of 300,000 arXiv abstracts (768 dimensions, cosine), after a full
+compaction, a shortlist of 100 rows keeps 97.2% of the nearest neighbours
+where it kept 81.4%, and the engine's default shortlist keeps 97.2%
+where it kept 96.5%. A cosine search took 2% to 12% longer at the default shortlist in
+our runs. Stored segments are unchanged. Recall is still
+lower in a cosine collection whose vectors differ much in length; store unit
+vectors there (TD-QTIER-9).
+
+**Fixed:** `ALTER TABLE … MATERIALIZE` failed with an internal error on a table
+with a `VECTOR` column. Flushing a table with a `VECTOR` and a JSON column failed
+too when the table keeps its rows in Parquet segments.
+
+**Fixed (wrong results):** in a table with two `VECTOR` columns, a row that leaves
+one out reads NULL there. It read the other column's vector. It still can after
+a `VECTOR` column of the table is dropped or renamed (TD-SQLCOLL-1).
+
+**Fixed:** a full scan fails when a collection's segments cannot be listed; it
+returned only the unflushed rows. A scan that loses a segment to a compaction
+starts again.
+
+**Fixed (wrong results):** over pgwire, `SELECT id, v <-> '[..]' AS d FROM t ORDER
+BY d LIMIT k` returns the nearest rows with their distances. It returned the
+collection's name, dimension and row count (TD-PGVEC-1).
+
+**Breaking (pgwire vector search):** a search ordered by `<->`, `<=>` or `<#>`
+needs a `LIMIT`; without one it returned 10 rows. A clause it used to ignore
+(`WITH`, `DISTINCT`, `GROUP BY`, `FETCH`, `TABLESAMPLE`, `FOR UPDATE` and
+others) is refused with SQLSTATE `0A000`.
+
+**Breaking (metrics):** the gauge
+`proximadb_embedding_precision_canonical_bytes{collection,precision}` is
+replaced by the counter
+`proximadb_embedding_ingested_bytes_total{tenant_id,collection,collection_id,precision}`.
+Point dashboards at the new name; for bytes at rest use
+`stats.storage_size_bytes` of `GET /api/v2/collections/{name}`.
+
+**Fixed:** inserting a record whose `title`, `content`, `description`,
+`summary`, `body`, `category` or `tags` text was long and not plain ASCII
+could panic the request, and the client got a closed connection. The code that
+did it derived two props the client never sent, `proximadb.pseudo_query` and
+`proximadb.pseudo_query_source_fields`; it is removed.
+
+**Breaking:**
+
+* New records no longer carry those two props. Records already stored keep
+  theirs until they are rewritten.
+* `/api/v2/unified/*` answers a vector or document search over a collection
+  that does not exist with 404 `collection_not_found`, naming it, instead of
+  500. The body is the standard error envelope.
+* pgwire reports a query vector of the wrong dimension as SQLSTATE `22000`
+  instead of `XX000`; the message is unchanged.
+
 ## [0.7.0] - 2026-11-10
 
 Platform and packaging release: macOS Apple Silicon joins the supported

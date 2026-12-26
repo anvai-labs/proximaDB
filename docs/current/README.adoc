@@ -17,6 +17,27 @@ picked up. Do not preload history, the whole TD register or all ADRs.
 | link:TIER1_SC6_COST_WORKSHEET.adoc[Tier-1 SC6 cost worksheet] | How are E1/SC3/SC5/SC6 storage-class measurements normalized for cost comparison?
 |===
 
+== Weekly tracker review
+
+Check the tracker at every pickup. Use the UTC date of its last full
+reconciliation. Review every seven days, with a hard maximum of 30 days.
+If there is no full-review stamp, start at the next active session.
+Coordinate one review across parallel sessions.
+
+. Fetch `origin/develop`. Compare every active row with merged commits,
+open branches and PRs, the responsible TD and the relevant plan or
+acceptance evidence. Distinguish local experiments from merged behavior
+and deployed support. Mark unknowns explicitly.
+. Reconcile duplicate or conflicting entries. Verify status, owner, next
+test, blocker and dependencies. Move completed detail into `docs/history/`
+or link its existing evidence. Prune obsolete branches and stale handoffs.
+Preserve unresolved work, references and recovery instructions.
+. Check links and TD/ADR uniqueness, then commit the reviewed tracker with
+its supporting corrections. Record `// full-review: YYYY-MM-DD <develop SHA>`
+near the top only after reviewing the whole queue. Scope partial checks
+separately and never advance that stamp for routine edits. If blocked,
+record the remaining checks and notify the owner when overdue.
+
 == Authority and reference material
 
 The tracker owns the live coordination queue; a TD owns its detailed defect and acceptance

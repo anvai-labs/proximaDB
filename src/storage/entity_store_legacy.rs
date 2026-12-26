@@ -717,6 +717,7 @@ impl ProximaEntityStore {
                     scenario: Some("sks_entity_search".to_string()),
                     search_mode: crate::core::search::SearchMode::default(),
                     freshness_mode: None,
+                    shortlist_multiplier: None,
                 };
                 let vos_results = vs
                     .unified_search_v1_for_tenant(

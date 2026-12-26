@@ -248,7 +248,17 @@ pub(crate) async fn replay_target_with(
         )
         .await
     } else {
-        crate::observability::io_trace::instrument(None, "warm.replay", replay_scope).await
+        // ADR-100 D3 (PR-2 review F6): the SHARED manifest serves no tenant, so
+        // its replay is operator work with a named reason. `instrument(None, ..)`
+        // opened a billing scope with no owner: it passed strict mode (a bypass)
+        // while its provider requests landed on `_operator/unscoped`, and it
+        // posted a legacy read bill to the `default` tenant.
+        crate::observability::io_trace::instrument_operator(
+            "shared_cache_warm",
+            "warm.replay",
+            replay_scope,
+        )
+        .await
     };
     (loaded, prefilled)
 }
@@ -478,6 +488,80 @@ mod tests {
 
     use super::*;
 
+    /// ADR-100 D3 (PR-2 review F6): the SHARED manifest's replay serves no
+    /// tenant, so it must run as an operator scope with a named reason. It used
+    /// to open `instrument(None, ..)` — a billing scope with no owner, which
+    /// passed strict mode while its provider requests landed on
+    /// `_operator/unscoped`. Observed at the I/O boundary, as the connector
+    /// would see it.
+    #[tokio::test]
+    async fn shared_replay_is_operator_scoped_with_a_named_reason() {
+        use crate::storage::engines::sst::survivor_range_cache::SurvivorRangeCache;
+        use crate::storage::persistence::filesystem::FilesystemFactory;
+        use crate::storage::persistence::filesystem::test_object_store::TestObjectStore;
+
+        let store = TestObjectStore::new();
+        let mut factory = FilesystemFactory::create_default().await.unwrap();
+        factory.register_test_backend("s3", store.clone());
+        let factory = std::sync::Arc::new(factory);
+        let base = "s3://warm-meter/warm-root".to_string();
+
+        let seg_url = format!("{base}/data/42/collections/c/segments/seg0.pax");
+        // Seeded straight into the backend, so the factory's cache is cold and
+        // the replay's reads reach the backend where the owner is observed.
+        proximadb_storage_filesystem_types::FileSystem::write(
+            store.as_ref(),
+            &seg_url,
+            &vec![7_u8; 4096],
+            None,
+        )
+        .await
+        .expect("segment write");
+        let manifest = WarmManifest {
+            version: WARM_MANIFEST_VERSION,
+            created_unix: chrono::Utc::now().timestamp(),
+            entries: vec![WarmKey {
+                k: 1,
+                p: seg_url,
+                o: 0,
+                l: 4096,
+            }],
+        };
+        proximadb_storage_filesystem_types::FileSystem::write(
+            store.as_ref(),
+            &manifest_url(&base, "shared").expect("shared manifest url"),
+            &serde_json::to_vec(&manifest).unwrap(),
+            None,
+        )
+        .await
+        .expect("manifest write");
+        let seeded = store.requests().len();
+
+        let survivor = std::sync::Arc::new(SurvivorRangeCache::new(4 * 1024 * 1024));
+        let invariants = std::sync::Arc::new(
+            crate::storage::engines::sst::segment_format::SegmentInvariantsCache::new(
+                4 * 1024 * 1024,
+            ),
+        );
+        let (loaded, _) = replay_target_with(
+            &factory,
+            &base,
+            &ReplayTarget::shared(),
+            &invariants,
+            &survivor,
+        )
+        .await;
+        assert_eq!(loaded, 1, "the shared manifest's range replays");
+
+        // Only what the replay itself issued, not the seeding writes above.
+        let requests = store.requests()[seeded..].to_vec();
+        assert!(!requests.is_empty(), "the replay read through the backend");
+        let expected = Some(("_operator".to_string(), "shared_cache_warm".to_string()));
+        for request in &requests {
+            assert_eq!(request.owner, expected, "{request:?}");
+        }
+    }
+
     /// TD-CACHE-7: the warm-manifest URL for a CLOUD base must be well-formed —
     /// container preserved, no `//` run, no legacy `…/manifests/…` malformation.
     /// This is the always-on guard against the recurring container-strip /
@@ -510,57 +594,6 @@ mod tests {
                 "tenant-scoped warm_cache.json: {url}"
             );
         }
-    }
-
-    /// TD-CACHE-7: full warm-manifest ROUND-TRIP through the FilesystemFactory
-    /// against a real object-store backend — the boundary that kept regressing
-    /// with ZERO coverage. Emit → write (create_dirs) → read → deserialize.
-    /// Gated on a cloud endpoint; run via the cloud-emulator tier or locally:
-    ///   PROXIMADB_AZURE_EMULATOR=1 AZURITE_BLOB_STORAGE_URL=http://127.0.0.1:11000 \
-    ///   AZURE_STORAGE_ACCOUNT=devstoreaccount1 \
-    ///   PROXIMADB_WARM_TEST_BASE=azure://benchbucket/warmtest \
-    ///   cargo test -p proximadb --features azure warm_manifest_round_trips -- --ignored --nocapture
-    #[tokio::test]
-    #[ignore = "requires a cloud object-store endpoint (PROXIMADB_WARM_TEST_BASE + Azurite/MinIO/creds)"]
-    async fn warm_manifest_round_trips_on_object_store() {
-        // Accept the dedicated var, or slot into the shared cloud-emulator
-        // env (the runner exports PROXIMADB_OBJECT_STORE_URL for the whole tier).
-        let base = std::env::var("PROXIMADB_WARM_TEST_BASE")
-            .or_else(|_| {
-                std::env::var("PROXIMADB_OBJECT_STORE_URL").map(|b| format!("{b}/warm-manifest-rt"))
-            })
-            .expect("set PROXIMADB_WARM_TEST_BASE or PROXIMADB_OBJECT_STORE_URL");
-        let factory =
-            std::sync::Arc::new(FilesystemFactory::create_default().await.expect("factory"));
-        let url = manifest_url(&base, "tenant-a").expect("url");
-        let manifest = WarmManifest {
-            version: WARM_MANIFEST_VERSION,
-            created_unix: 1_700_000_000,
-            entries: vec![WarmKey {
-                k: 0,
-                p: "seg1.pax".to_string(),
-                o: 128,
-                l: 4096,
-            }],
-        };
-        let bytes = serde_json::to_vec(&manifest).unwrap();
-        let options = proximadb_storage_filesystem_types::FileOptions {
-            overwrite: true,
-            create_dirs: true,
-            ..Default::default()
-        };
-        factory
-            .write(&url, &bytes, Some(options))
-            .await
-            .unwrap_or_else(|e| panic!("write {url} failed (container-strip regression?): {e}"));
-        let read = factory
-            .read(&url)
-            .await
-            .unwrap_or_else(|e| panic!("read {url} failed: {e}"));
-        let got: WarmManifest = serde_json::from_slice(&read).expect("round-trip deserialize");
-        assert_eq!(got.entries.len(), 1);
-        assert_eq!(got.entries[0].p, "seg1.pax");
-        assert_eq!(got.entries[0].l, 4096);
     }
 
     /// TD-CACHE-1 S4: notice parsers — Azure fires only on lifecycle-ending

@@ -1,0 +1,94 @@
+# oracle: PostgreSQL 19.0 (Homebrew) on 127.0.0.1:55434, recorded 2026-12-16 (first taken from 14.25, regenerated from 19.0 the same day by owner decision)
+jdbc	select_param:integer	ok	7
+jdbc	select_cast:integer	ok	7
+jdbc	select_one_plus_param:integer	ok	8
+jdbc	select_one_plus_cast:integer	ok	8
+jdbc	select_param_plus_one:integer	ok	8
+jdbc	where_column_eq:integer	ok	7
+jdbc	where_column_eq_cast:integer	ok	7
+jdbc	where_id_eq:integer	ok	7
+jdbc	where_id_eq_cast:integer	ok	7
+jdbc	where_id_gt_order:integer	ok	<no rows>
+jdbc	where_id_gt_cast_order:integer	ok	<no rows>
+jdbc	select_param:bigint	ok	5000000000
+jdbc	select_cast:bigint	ok	5000000000
+jdbc	select_one_plus_param:bigint	ok	5000000001
+jdbc	select_one_plus_cast:bigint	ok	5000000001
+jdbc	select_param_plus_one:bigint	ok	5000000001
+jdbc	where_column_eq:bigint	ok	<no rows>
+jdbc	where_column_eq_cast:bigint	ok	<no rows>
+jdbc	where_id_eq:bigint	ok	<no rows>
+jdbc	where_id_eq_cast:bigint	ok	<no rows>
+jdbc	where_id_gt_order:bigint	ok	<no rows>
+jdbc	where_id_gt_cast_order:bigint	ok	<no rows>
+jdbc	select_param:float	ok	2.5
+jdbc	select_cast:float	ok	2.5
+jdbc	select_one_plus_param:float	ok	3.5
+jdbc	select_one_plus_cast:float	ok	3.5
+jdbc	select_param_plus_one:float	ok	3.5
+jdbc	where_column_eq:float	ok	<no rows>
+jdbc	where_column_eq_cast:float	ok	<no rows>
+jdbc	where_id_eq:float	ok	<no rows>
+jdbc	where_id_eq_cast:float	ok	<no rows>
+jdbc	where_id_gt_order:float	ok	7
+jdbc	where_id_gt_cast_order:float	ok	7
+jdbc	select_param:boolean	ok	true
+jdbc	select_cast:boolean	ok	true
+jdbc	select_one_plus_param:boolean	error:42883	ERROR: operator does not exist: integer + boolean   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit ty
+jdbc	select_one_plus_cast:boolean	error:42883	ERROR: operator does not exist: integer + boolean   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit ty
+jdbc	select_param_plus_one:boolean	error:42883	ERROR: operator does not exist: boolean + integer   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit ty
+jdbc	where_column_eq:boolean	ok	7
+jdbc	where_column_eq_cast:boolean	ok	7
+jdbc	where_id_eq:boolean	error:42883	ERROR: operator does not exist: integer = boolean   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit ty
+jdbc	where_id_eq_cast:boolean	error:42883	ERROR: operator does not exist: integer = boolean   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit ty
+jdbc	where_id_gt_order:boolean	error:42883	ERROR: operator does not exist: integer > boolean   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit ty
+jdbc	where_id_gt_cast_order:boolean	error:42883	ERROR: operator does not exist: integer > boolean   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit ty
+jdbc	select_param:text	ok	héllo wörld 日本語
+jdbc	select_cast:text	ok	héllo wörld 日本語
+jdbc	select_one_plus_param:text	error:42883	ERROR: operator does not exist: integer + character varying   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add e
+jdbc	select_one_plus_cast:text	error:42883	ERROR: operator does not exist: integer + text   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit type 
+jdbc	select_param_plus_one:text	error:42883	ERROR: operator does not exist: character varying + integer   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add e
+jdbc	where_column_eq:text	ok	<no rows>
+jdbc	where_column_eq_cast:text	ok	<no rows>
+jdbc	where_id_eq:text	error:42883	ERROR: operator does not exist: integer = character varying   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add e
+jdbc	where_id_eq_cast:text	error:42883	ERROR: operator does not exist: integer = text   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit type 
+jdbc	where_id_gt_order:text	error:42883	ERROR: operator does not exist: integer > character varying   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add e
+jdbc	where_id_gt_cast_order:text	error:42883	ERROR: operator does not exist: integer > text   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit type 
+jdbc	select_param:timestamp	ok	2024-01-02 03:04:05-06
+jdbc	select_cast:timestamp	ok	2024-01-02 03:04:05.0
+jdbc	select_one_plus_param:timestamp	error:22P02	ERROR: invalid input syntax for type integer: "2024-01-02 03:04:05-06"   Where: unnamed portal parameter $1 = '...'
+jdbc	select_one_plus_cast:timestamp	error:42883	ERROR: operator does not exist: integer + timestamp without time zone   Detail: No operator of that name accepts the given argument types.   Hint: You might nee
+jdbc	select_param_plus_one:timestamp	error:22P02	ERROR: invalid input syntax for type integer: "2024-01-02 03:04:05-06"   Where: unnamed portal parameter $1 = '...'
+jdbc	where_column_eq:timestamp	ok	<no rows>
+jdbc	where_column_eq_cast:timestamp	ok	<no rows>
+jdbc	where_id_eq:timestamp	error:22P02	ERROR: invalid input syntax for type integer: "2024-01-02 03:04:05-06"   Where: unnamed portal parameter $1 = '...'
+jdbc	where_id_eq_cast:timestamp	error:42883	ERROR: operator does not exist: integer = timestamp without time zone   Detail: No operator of that name accepts the given argument types.   Hint: You might nee
+jdbc	where_id_gt_order:timestamp	error:22P02	ERROR: invalid input syntax for type integer: "2024-01-02 03:04:05-06"   Where: unnamed portal parameter $1 = '...'
+jdbc	where_id_gt_cast_order:timestamp	error:42883	ERROR: operator does not exist: integer > timestamp without time zone   Detail: No operator of that name accepts the given argument types.   Hint: You might nee
+jdbc	select_param:uuid	ok	6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11
+jdbc	select_cast:uuid	ok	6f9097c1-4c5a-4b9f-8a6e-2d3f1b0c9e11
+jdbc	select_one_plus_param:uuid	error:42883	ERROR: operator does not exist: integer + uuid   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit type 
+jdbc	select_one_plus_cast:uuid	error:42883	ERROR: operator does not exist: integer + uuid   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit type 
+jdbc	select_param_plus_one:uuid	error:42883	ERROR: operator does not exist: uuid + integer   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit type 
+jdbc	where_column_eq:uuid	ok	7
+jdbc	where_column_eq_cast:uuid	ok	7
+jdbc	where_id_eq:uuid	error:42883	ERROR: operator does not exist: integer = uuid   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit type 
+jdbc	where_id_eq_cast:uuid	error:42883	ERROR: operator does not exist: integer = uuid   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit type 
+jdbc	where_id_gt_order:uuid	error:42883	ERROR: operator does not exist: integer > uuid   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit type 
+jdbc	where_id_gt_cast_order:uuid	error:42883	ERROR: operator does not exist: integer > uuid   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit type 
+jdbc	select_param:bytes	ok	[B@26f67b76
+jdbc	select_cast:bytes	ok	[B@153f5a29
+jdbc	select_one_plus_param:bytes	error:42883	ERROR: operator does not exist: integer + bytea   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit type
+jdbc	select_one_plus_cast:bytes	error:42883	ERROR: operator does not exist: integer + bytea   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit type
+jdbc	select_param_plus_one:bytes	error:42883	ERROR: operator does not exist: bytea + integer   Detail: No operator of that name accepts the given argument types.   Hint: You might need to add explicit type
+jdbc	cast:quote	ok	O'Reilly "x" \ it's
+jdbc	untyped:quote	ok	O'Reilly "x" \ it's
+jdbc	cast:multibyte	ok	héllo wörld 日本語 🙂
+jdbc	untyped:multibyte	ok	héllo wörld 日本語 🙂
+jdbc	plus:two_params	ok	14
+jdbc	insert:all_columns	ok	1 row(s)
+jdbc	insert:two_columns	ok	1 row(s)
+jdbc	insert:returning	ok	424331
+jdbc	update:set_and_where	ok	1 row(s)
+jdbc	delete:where	ok	0 row(s)
+jdbc	delete:after_minus	ok	0 row(s)

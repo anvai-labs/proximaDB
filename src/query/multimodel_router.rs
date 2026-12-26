@@ -25,7 +25,7 @@
 //!     ├── Document     → DocumentService            → DocumentRecord
 //!     ├── Graph        → GraphOperationsService      → Node/Edge/Path
 //!     ├── Observability → ObservabilityService       → MetricSample/LogEntry/TraceData
-//!     └── Relational   → RelationalService (SEQUOIA) → TypedRow
+//!     └── Relational   → RelationalService          → RelationalRow
 //! ```
 
 pub use proximadb_data_model::DataModel;
@@ -174,7 +174,10 @@ pub fn detect_store_type_from_query(
     if upper.contains("<->")
         || upper.contains("<=>")
         || upper.contains("<#>")
-        || upper.contains("VECTOR_DISTANCE")
+        || upper
+            .split("VECTOR_DISTANCE")
+            .skip(1)
+            .any(|rest| rest.trim_start().starts_with('('))
     {
         return DataModel::Vector;
     }
@@ -255,7 +258,7 @@ pub enum MultiModelResult {
     Observability(ObservabilityResult),
     /// Relational query results
     Relational {
-        rows: Vec<crate::storage::engines::sequoia::TypedRow>,
+        rows: Vec<proximadb_relational_types::RelationalRow>,
         column_names: Vec<String>,
         total_count: Option<u64>,
     },
@@ -333,12 +336,12 @@ mod tests {
         assert_eq!(helix.engine.as_deref(), Some("HELIX"));
         assert!(helix.is_record_or_hybrid());
 
-        let swift = detect_storage_options_from_create(
-            "COMMENT ON TABLE agent_store IS 'xcatalog.namespace=agentic.demo;engine=SWIFT;layout=hybrid'",
+        let from_comment = detect_storage_options_from_create(
+            "COMMENT ON TABLE agent_store IS 'xcatalog.namespace=agentic.demo;engine=NOVA;layout=hybrid'",
         );
-        assert_eq!(swift.engine.as_deref(), Some("SWIFT"));
-        assert_eq!(swift.layout.as_deref(), Some("hybrid"));
-        assert!(swift.is_record_or_hybrid());
+        assert_eq!(from_comment.engine.as_deref(), Some("NOVA"));
+        assert_eq!(from_comment.layout.as_deref(), Some("hybrid"));
+        assert!(from_comment.is_record_or_hybrid());
     }
 
     #[test]
@@ -362,6 +365,22 @@ mod tests {
                 None
             ),
             DataModel::Vector
+        );
+    }
+
+    #[test]
+    fn a_table_named_like_the_distance_function_is_no_vector_query() {
+        assert_eq!(
+            detect_store_type_from_query("SELECT vector_distance (a, b) FROM vecs", "vecs", None),
+            DataModel::Vector
+        );
+        assert_eq!(
+            detect_store_type_from_query(
+                "SELECT * FROM vector_distances",
+                "vector_distances",
+                None
+            ),
+            DataModel::Relational
         );
     }
 

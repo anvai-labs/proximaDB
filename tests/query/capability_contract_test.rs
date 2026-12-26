@@ -52,7 +52,7 @@ use std::path::PathBuf;
 
 use proximadb::query::capability::{Capability, CapabilityRegistry, CapabilitySet};
 use proximadb::storage::engines::factory::{
-    create_sst, create_viper, create_helix, create_nova, create_swift, create_raptor,
+    create_sst, create_viper, create_helix, create_nova, create_raptor,
     global_capability_registry,
 };
 use proximadb::storage::traits::UnifiedStorageEngine;
@@ -397,34 +397,6 @@ async fn test_nova_capability_contract() {
     ctx.save_snapshot(&snapshot);
 
     println!("NOVA capability contract: ✅ PASSED");
-    println!("Capabilities: {}", snapshot.capabilities.len());
-}
-
-#[tokio::test]
-#[cfg(feature = "experimental-engines")]
-async fn test_swift_capability_contract() {
-    let ctx = TestContext::new();
-    let engine = create_swift(&Default::default()).await.unwrap();
-
-    let (results, snapshot) = ctx
-        .verify_engine_capabilities("SWIFT", &*engine)
-        .await;
-
-    let failures: Vec<_> = results
-        .iter()
-        .filter(|r| !r.supported)
-        .collect();
-
-    if !failures.is_empty() {
-        panic!(
-            "SWIFT engine failed capability contract:\n{:?}",
-            failures
-        );
-    }
-
-    ctx.save_snapshot(&snapshot);
-
-    println!("SWIFT capability contract: ✅ PASSED");
     println!("Capabilities: {}", snapshot.capabilities.len());
 }
 

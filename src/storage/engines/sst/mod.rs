@@ -121,7 +121,6 @@
 //! ## ❌ **NOT OPTIMAL FOR:**
 //!
 //! - **Large Analytical Queries**: NOVA better for complex analytics
-//! - **Hierarchical Data**: SWIFT better for organized hierarchical storage
 //! - **Batch-Heavy Workloads**: NOVA more efficient for large batch processing
 //! - **Memory-Constrained Systems**: Row-based format uses more memory than columnar
 //!
@@ -166,7 +165,6 @@
 //! ## Integration with Common Infrastructure
 //!
 //! ### Row-Based Format Module (`core/formats/proximablocks/`)
-//! - Shared block structures with SWIFT engine
 //! - Common compression configuration
 //! - Unified batch operations
 //!
@@ -255,6 +253,7 @@ pub mod centroid_directory_reader; // TD-PAXDIR-1 D2: query-side global cell sel
 pub mod codebook_integration;
 pub mod collections;
 pub mod core;
+mod probe_calibration;
 #[cfg(feature = "cold-deletion-vectors")]
 pub use proximadb_sst_engine::deletion_vector_store; // extracted TD-DECOMP-82; TD-DELVEC-1 WI-3a-remaining-A: CAS'd per-segment DV store
 // TD-DELVEC-1 WI-3b: cold-delete → DV-bit integration test (in-crate, to read
@@ -263,6 +262,14 @@ pub use proximadb_sst_engine::deletion_vector_store; // extracted TD-DECOMP-82; 
 #[cfg(all(test, feature = "cold-deletion-vectors"))]
 #[path = "tests/cold_delete_dv_test.rs"]
 mod cold_delete_dv_test;
+// TD-SST-2: newer copies of a search's hits in other segments. In-crate, like the targets above.
+#[cfg(test)]
+#[path = "tests/newer_copies_test.rs"]
+mod newer_copies_test;
+// Scaffolding shared by the cold_*_test targets and newer_copies_test (collection, engine).
+#[cfg(test)]
+#[path = "tests/cold_support.rs"]
+mod cold_support;
 // TD-DELVEC-1 WI-4 (slice 1): merge-on-read integration test — a cold delete is
 // invisible on the exact `.pax` scan path (`search_pax_file_exact`). In-crate
 // (#[path], like cold_delete_dv_test) to read the pub(crate) DV store + discovery.
@@ -288,6 +295,12 @@ mod cold_recovery_reconcile_test;
 #[cfg(all(test, feature = "cold-deletion-vectors"))]
 #[path = "tests/cold_compaction_dv_test.rs"]
 mod cold_compaction_dv_test;
+// TD-DELVEC-2 Step 1: supersede-on-upsert DV marking, MVCC snapshot checks,
+// zero-self-deletion structural guard, and moved-vector exact + RaBitQ cascade
+// non-resurface tests.
+#[cfg(all(test, feature = "cold-deletion-vectors"))]
+#[path = "tests/cold_supersede_dv_test.rs"]
+mod cold_supersede_dv_test;
 // TD-PAXDIR-1 D2: the collection centroid directory on a multi-segment
 // collection (recall vs brute force, reads vs the per-segment path). In-crate
 // (#[path]) to drive the pub(crate) fan-out and the directory publisher.
@@ -298,16 +311,16 @@ mod centroid_directory_search_test;
 #[path = "tests/directory_block_prune_test.rs"]
 mod directory_block_prune_test;
 pub mod flush;
-#[cfg(feature = "cold-deletion-vectors")]
 pub mod oid_resolve; // TD-DELVEC-1 WI-3c-1c: resolve_oid_positions + read_resolver lazy-load
-#[cfg(feature = "cold-deletion-vectors")]
 pub use proximadb_storage_common::oid_resolver_cache;
 pub mod cache_policy;
+pub mod exact_polish; // ADR-104 D7, mode 3: the exact final polish of the merged top c·k
 pub mod pca_manager; // PCA caching for Z-Order spatial encoding
 mod query_body;
 pub mod search;
 pub mod segment_format; // P3 Phase A: mixed-format (ProximaBlocks/PAX) read primitives
 pub mod segment_io; // TD-TIER-1 SC4-4: whole-segment residency read seam
+pub mod shortlist_policy; // ADR-104 D4: the survivor pool is a per-query policy value
 
 /// `CompactionParameters.hints` key a compaction producer sets to `false` when
 /// its `collection_config` is synthesized rather than the catalog meta (no tags
@@ -378,7 +391,7 @@ use self::error::{Result, SstError};
 
 // Import search optimization components
 
-// Import Proxima common structures (shared with SWIFT)
+// Import Proxima common structures (shared block format)
 use crate::storage::engines::core::formats::proximablocks::block_structures::{
     BlockCompressionConfig, BlockStatistics, ProximaBlockMetadata, ProximaDataBlock,
 };

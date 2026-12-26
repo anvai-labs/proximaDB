@@ -28,7 +28,7 @@
 //! │   - Node.js: NAPI-RS (feature = "nodejs")               │
 //! ├─────────────────────────────────────────────────────────────┤
 //! │         ProximaDB Core (Rust)                           │
-//! │   - Storage Engines (SST, NOVA, SWIFT, etc.)            │
+//! │   - Storage Engines (SST, NOVA, etc.)                   │
 //! │   - Multi-disk support via StorageLocation              │
 //! │   - WAL persistence                                     │
 //! │   - Compute (SIMD-accelerated)                          │
@@ -1358,55 +1358,7 @@ impl EmbeddedProximaDB {
             ..Default::default()
         };
 
-        // When a tenant is configured, the creating tenant owns the collection
-        // (the same stamping the networked create path applies), so the
-        // tenant-scoped insert/get below resolve it.
-        let tenant_ctx = self.embedded_tenant_context();
-        self.runtime.block_on(async {
-            let response = match tenant_ctx.as_ref() {
-                Some(ctx) => {
-                    self.shared_services
-                        .collection_service
-                        .create_collection_with_tenant_context(&collection_config, Some(ctx))
-                        .await
-                }
-                None => {
-                    self.shared_services
-                        .collection_service
-                        .create_collection(&collection_config)
-                        .await
-                }
-            }
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                Box::new(std::io::Error::other(e.to_string()))
-            })?;
-
-            // Check if the collection service returned an error in the response
-            if !response.success {
-                let error_msg = response
-                    .error_code
-                    .unwrap_or_else(|| "Unknown error".to_string());
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Failed to create collection '{}': {}", name, error_msg),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-
-            // Register the collection in the global cache for EventLog consumer
-            // This enables AXIS index building when flush events occur
-            if let Some(collection) = response.collection {
-                proximadb::services::events::log::register_collection_in_cache(
-                    std::sync::Arc::new(collection),
-                );
-                tracing::info!(
-                    "📦 EMBEDDED: Registered collection '{}' in global cache for AXIS indexing",
-                    name
-                );
-            }
-
-            Ok(())
-        })
+        self.create_collection_as_configured(name, &collection_config)
     }
 
     /// Create a collection with explicit index configuration
@@ -1414,8 +1366,8 @@ impl EmbeddedProximaDB {
     /// # Arguments
     /// * `name` - Collection name
     /// * `dimension` - Vector dimension
-    /// * `engine` - Optional storage engine ("sst", "helix", "swift", "nova", "raptor", "tst")
-    /// * `index_type` - Index type: "hnsw", "ivf", "flat", "lsh", or "none"
+    /// * `engine` - Optional storage engine ("sst", "helix", "nova", "raptor", "tst")
+    /// * `index_type` - Index type: "hnsw", "ivf", "flat", or "none"
     ///
     /// # Example
     /// ```rust,ignore
@@ -1430,7 +1382,7 @@ impl EmbeddedProximaDB {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use proximadb::proto::proximadb_v1::{
             CollectionConfig, CompressionAlgorithm, HnswConfig, IndexConfig, IndexingAlgorithm,
-            IvfConfig, LshConfig, StorageConfig,
+            IvfConfig, StorageConfig,
         };
 
         let requested_engine = engine.unwrap_or(&self.config.default_engine);
@@ -1474,18 +1426,11 @@ impl EmbeddedProximaDB {
                     ..Default::default()
                 }]
             }
-            "lsh" => {
-                vec![IndexConfig {
-                    index_name: "lsh_index".to_string(),
-                    algorithm: IndexingAlgorithm::Lsh as i32,
-                    enabled: Some(true),
-                    lsh_config: Some(LshConfig {
-                        n_hash_tables: Some(10),
-                        n_hash_functions: Some(8),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }]
+            "lsh" | "annoy" => {
+                return Err(
+                    "LSH/Annoy index has been retired per ADR-097 D2. Supported: hnsw, ivf, flat, none"
+                        .into(),
+                );
             }
             "flat" | "none" => {
                 // No index - brute force search
@@ -1493,7 +1438,7 @@ impl EmbeddedProximaDB {
             }
             other => {
                 return Err(format!(
-                    "Unknown index type: {}. Supported: hnsw, ivf, lsh, flat, none",
+                    "Unknown index type: {}. Supported: hnsw, ivf, flat, none",
                     other
                 )
                 .into());
@@ -1512,30 +1457,58 @@ impl EmbeddedProximaDB {
             ..Default::default()
         };
 
+        self.create_collection_as_configured(name, &collection_config)
+    }
+
+    /// Create `collection_config` as the library acts. When a tenant is
+    /// configured the creating tenant owns the collection (the stamping the
+    /// networked create path applies), so the tenant-scoped reads and writes
+    /// resolve it; without one the library is single-tenant and creates it
+    /// unattributed. A refused create is an `InvalidInput` error naming `name`.
+    fn create_collection_as_configured(
+        &self,
+        name: &str,
+        collection_config: &proximadb::proto::proximadb_v1::CollectionConfig,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let tenant_ctx = self.embedded_tenant_context();
         self.runtime.block_on(async {
-            let response = self.shared_services.collection_service
-                .create_collection(&collection_config)
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::other(e.to_string()))
-                })?;
+            let response = match tenant_ctx.as_ref() {
+                Some(ctx) => {
+                    self.shared_services
+                        .collection_service
+                        .create_collection_with_tenant_context(collection_config, Some(ctx))
+                        .await
+                }
+                None => {
+                    self.shared_services
+                        .collection_service
+                        .create_collection(collection_config)
+                        .await
+                }
+            }
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                Box::new(std::io::Error::other(e.to_string()))
+            })?;
 
             if !response.success {
-                let error_msg = response.error_code.unwrap_or_else(|| "Unknown error".to_string());
+                let error_msg = response
+                    .error_code
+                    .unwrap_or_else(|| "Unknown error".to_string());
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    format!("Failed to create collection '{}': {}", name, error_msg)
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                    format!("Failed to create collection '{name}': {error_msg}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
 
-            // Register the collection in the global cache for EventLog consumer
+            // Register the collection in the global cache for the EventLog
+            // consumer: AXIS indexes are built when its flush events occur.
             if let Some(collection) = response.collection {
                 proximadb::services::events::log::register_collection_in_cache(
-                    std::sync::Arc::new(collection)
+                    std::sync::Arc::new(collection),
                 );
                 tracing::info!(
-                    "📦 EMBEDDED: Registered collection '{}' with index type '{}' for AXIS indexing",
-                    name, index_type
+                    "📦 EMBEDDED: Registered collection '{name}' in global cache for AXIS indexing"
                 );
             }
 
@@ -1551,11 +1524,16 @@ impl EmbeddedProximaDB {
         // Check write access before deleting collection
         self.check_write_access()?;
 
+        // Deleted within the tenant the library acts as (TD-COLLNAME-1 PR-2):
+        // the system-wide delete refused a tenant's own collection by name as
+        // soon as another tenant held that name.
+        let tenant_ctx =
+            proximadb::storage::tenant::context::TenantContext::for_tenant_id(self.lookup_tenant());
         self.runtime.block_on(async {
             let response = self
                 .shared_services
                 .collection_service
-                .delete_collection(name)
+                .delete_collection_with_tenant_context(name, Some(&tenant_ctx))
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                     Box::new(std::io::Error::other(e.to_string()))
@@ -1590,6 +1568,52 @@ impl EmbeddedProximaDB {
             .tenant_id
             .clone()
             .map(proximadb::storage::tenant::context::TenantContext::for_tenant_id)
+    }
+
+    /// The tenant an embedded collection lookup acts as (TD-COLLNAME-1 PR-2):
+    /// the configured tenant, else the default tenant. Every name the library
+    /// resolves on its caller's behalf is resolved within it, never through a
+    /// system-wide lookup, which on a catalog that holds more than one tenant's
+    /// collections would answer with another tenant's collection of that name.
+    fn lookup_tenant(&self) -> &str {
+        self.config
+            .tenant_id
+            .as_deref()
+            .filter(|tenant| !tenant.is_empty())
+            .unwrap_or(proximadb_tenant::DEFAULT_TENANT)
+    }
+
+    /// The identifier to hand the vector-operations service for `collection`
+    /// (TD-COLLNAME-1 PR-2). That service resolves a bare name through the
+    /// internal lookup, which answers the default tenant's collection of that
+    /// name. Without a configured tenant that is the library's own scope, and
+    /// the identifier passes through unchanged. With one, the name is resolved
+    /// within the configured tenant here and the collection's id is passed on,
+    /// so the tenant's own collection is the one acted on and another tenant's
+    /// collection of the same name never is. A collection the tenant does not
+    /// hold is the not-found error the service itself gives.
+    async fn vector_ops_identifier<'a>(
+        &self,
+        collection: &'a str,
+    ) -> anyhow::Result<std::borrow::Cow<'a, str>> {
+        let Some(tenant) = self
+            .config
+            .tenant_id
+            .as_deref()
+            .filter(|tenant| !tenant.is_empty())
+        else {
+            return Ok(std::borrow::Cow::Borrowed(collection));
+        };
+        match self
+            .collection_port
+            .get_collection(collection, Some(tenant))
+            .await?
+        {
+            Some(resolved) => Ok(std::borrow::Cow::Owned(resolved.id)),
+            None => Err(anyhow::Error::from(
+                proximadb::services::operations::vectors::CollectionNotFound::new(collection),
+            )),
+        }
     }
 
     /// Insert vectors into a collection
@@ -1839,8 +1863,17 @@ impl EmbeddedProximaDB {
                 .collect();
 
             let result = self.runtime.block_on(async {
+                // The collection the library's tenant resolves
+                // (TD-COLLNAME-1 PR-2: see `vector_ops_identifier`). The query
+                // adapter runs as internal execution below, whose name lookup
+                // is the default tenant's.
+                let target = self.vector_ops_identifier(collection).await.map_err(
+                    |e| -> Box<dyn std::error::Error + Send + Sync> {
+                        Box::new(std::io::Error::other(e.to_string()))
+                    },
+                )?;
                 let request = proximadb::proto::proximadb_v1::VectorSearchRequest {
-                    collection_id: collection.to_string(),
+                    collection_id: target.into_owned(),
                     queries: vec![proximadb::proto::proximadb_v1::SearchQuery {
                         vector: query_vector,
                         filters: filter_map,
@@ -1931,11 +1964,16 @@ impl EmbeddedProximaDB {
         };
 
         let result = self.runtime.block_on(async {
+            let target = self.vector_ops_identifier(collection).await.map_err(
+                |e| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(std::io::Error::other(e.to_string()))
+                },
+            )?;
             let results = self
                 .shared_services
                 .vector_operations_service
                 .unified_search_native(
-                    collection,
+                    &target,
                     query_vector,
                     fetch_k,
                     None,
@@ -2062,13 +2100,16 @@ impl EmbeddedProximaDB {
         // Create channel for result batches
         let (sender, receiver) = mpsc::channel(buffer_size);
 
-        // Create executor
-        let executor = StreamingSearchExecutor::new(
-            collection.to_string(),
-            query_vector,
-            top_k,
-            config.clone(),
-        );
+        // Create executor, for the collection the library's tenant resolves
+        // (TD-COLLNAME-1 PR-2: see `vector_ops_identifier`).
+        let target = self
+            .runtime
+            .block_on(self.vector_ops_identifier(collection))
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                Box::new(std::io::Error::other(e.to_string()))
+            })?;
+        let executor =
+            StreamingSearchExecutor::new(target.into_owned(), query_vector, top_k, config.clone());
 
         // Get vector operations service
         let vector_operations =
@@ -2097,7 +2138,7 @@ impl EmbeddedProximaDB {
         self.runtime.block_on(async {
             let collection = self
                 .collection_port
-                .get_collection_internal(name)
+                .get_collection(name, Some(self.lookup_tenant()))
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                     Box::new(std::io::Error::other(e.to_string()))
@@ -2179,7 +2220,7 @@ impl EmbeddedProximaDB {
         self.runtime.block_on(async {
             let opt = self
                 .collection_port
-                .get_collection_internal(collection)
+                .get_collection(collection, Some(self.lookup_tenant()))
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                     Box::new(std::io::Error::other(e.to_string()))
@@ -2244,29 +2285,21 @@ impl EmbeddedProximaDB {
                 .tenant_id
                 .as_deref()
                 .filter(|tenant| !tenant.is_empty());
-            // Embedded single-process use: a configured tenant scopes the
-            // lookup; without one the library acts internally.
-            let collection_record = match tenant_id {
-                Some(tenant) => {
-                    self.collection_port
-                        .get_collection(collection, Some(tenant))
-                        .await
-                }
-                None => {
-                    self.collection_port
-                        .get_collection_internal(collection)
-                        .await
-                }
-            }
-            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
-                Box::new(std::io::Error::other(error.to_string()))
-            })?
-            .ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("Collection '{collection}' not found"),
-                ))
-            })?;
+            // Embedded single-process use: the name is resolved within the
+            // configured tenant, else the default tenant (TD-COLLNAME-1 PR-2).
+            let collection_record = self
+                .collection_port
+                .get_collection(collection, Some(self.lookup_tenant()))
+                .await
+                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(std::io::Error::other(error.to_string()))
+                })?
+                .ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("Collection '{collection}' not found"),
+                    ))
+                })?;
             let canonical_collection_id = collection_record.id;
             let revision_tenant =
                 tenant_id.unwrap_or(proximadb::catalog::DEFAULT_CORPUS_VERSION_TENANT);
@@ -2473,7 +2506,6 @@ impl EmbeddedProximaDB {
                             continue;
                         }
                     };
-                    let collection_name = plan.collection_name.clone();
                     let fallback_engine = self
                         .shared_services
                         .vector_operations_service
@@ -2510,12 +2542,14 @@ impl EmbeddedProximaDB {
                             // Update collection stats (the optimizer skips index lookup if
                             // it sees 0 vectors) + invalidate the cache so the next search
                             // loads fresh stats. Stats use the submitted count (parity with
-                            // the prior embedded behavior).
+                            // the prior embedded behavior). Both address the collection
+                            // by the id the flush resolved (TD-COLLNAME-1: a name is
+                            // only unique within a tenant).
                             if let Err(e) = self
                                 .shared_services
                                 .collection_service
                                 .update_stats(
-                                    &collection_name,
+                                    &collection_metadata.id,
                                     outcome.vectors_submitted as i64,
                                     outcome.bytes as i64,
                                 )
@@ -2529,7 +2563,7 @@ impl EmbeddedProximaDB {
                             } else {
                                 self.shared_services
                                     .vector_operations_service
-                                    .invalidate_collection_cache(&collection_name);
+                                    .invalidate_collection_cache(&collection_metadata.id);
                             }
 
                             tracing::info!(
@@ -2646,11 +2680,15 @@ impl EmbeddedProximaDB {
 
             // Step 2: Search in flushed storage using the unified storage engine
             // Use a filter-based search to find the specific vector by ID
-            let results = self
-                .shared_services
-                .vector_operations_service
-                .unified_search_by_id(collection, vector_id)
-                .await;
+            let results = match self.vector_ops_identifier(collection).await {
+                Ok(target) => {
+                    self.shared_services
+                        .vector_operations_service
+                        .unified_search_by_id(&target, vector_id)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
 
             match results {
                 Ok(Some(record)) => {
@@ -2732,9 +2770,14 @@ impl EmbeddedProximaDB {
         let records = Arc::new(vec![tombstone]);
 
         self.runtime.block_on(async {
+            let target = self.vector_ops_identifier(collection).await.map_err(
+                |e| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(std::io::Error::other(e.to_string()))
+                },
+            )?;
             self.shared_services
                 .vector_operations_service
-                .insert_vectors_direct(collection, records)
+                .insert_vectors_direct(&target, records)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                     Box::new(std::io::Error::other(e.to_string()))
@@ -2792,9 +2835,14 @@ impl EmbeddedProximaDB {
         let records = Arc::new(tombstones);
 
         self.runtime.block_on(async {
+            let target = self.vector_ops_identifier(collection).await.map_err(
+                |e| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(std::io::Error::other(e.to_string()))
+                },
+            )?;
             self.shared_services
                 .vector_operations_service
-                .insert_vectors_direct(collection, records)
+                .insert_vectors_direct(&target, records)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                     Box::new(std::io::Error::other(e.to_string()))
@@ -2886,9 +2934,14 @@ impl EmbeddedProximaDB {
                 let records = Self::build_embedded_vector_records(ids, vectors, metadata, now_ns)?;
 
                 self.runtime.block_on(async {
+                    let target = self.vector_ops_identifier(collection).await.map_err(
+                        |e| -> Box<dyn std::error::Error + Send + Sync> {
+                            Box::new(std::io::Error::other(e.to_string()))
+                        },
+                    )?;
                     self.shared_services
                         .vector_operations_service
-                        .insert_vectors_direct(collection, std::sync::Arc::new(records))
+                        .insert_vectors_direct(&target, std::sync::Arc::new(records))
                         .await
                         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                             Box::new(std::io::Error::other(e.to_string()))
@@ -3997,6 +4050,29 @@ impl EmbeddedProximaDB {
                 DocumentFusionSpec, FusionOidKey, FusionService, GraphFusionParams, GraphGrain,
             };
 
+            // The vector seed searches the collection the library's tenant
+            // resolves (TD-COLLNAME-1 PR-2: see `vector_ops_identifier`).
+            let vector_target = self
+                .vector_ops_identifier(vector_collection)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(std::io::Error::other(e.to_string()))
+                })?;
+            // The document leg (only with a text query) reads the full-text
+            // index under the id of the collection the library's tenant
+            // resolves, the same way.
+            let document_target = match document_collection.as_deref() {
+                _ if !text_query.as_deref().is_some_and(|t| !t.trim().is_empty()) => None,
+                Some(named) => Some(
+                    self.vector_ops_identifier(named)
+                        .await
+                        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                            Box::new(std::io::Error::other(e.to_string()))
+                        })?
+                        .into_owned(),
+                ),
+                None => Some(vector_target.to_string()),
+            };
             let service = FusionService::new(
                 self.shared_services.vector_operations_service.clone(),
                 self.shared_services.graph_service.clone(),
@@ -4011,7 +4087,7 @@ impl EmbeddedProximaDB {
                 // Embedded stays single-tenant by default (unscoped, byte-identical legacy behavior).
                 tenant: None,
                 tenant_stable_id: None, // FA-2 PR-D3: embedded path — no client subject
-                vector_collection: vector_collection.to_string(),
+                vector_collection: vector_target.into_owned(),
                 query_vector,
                 max_depth,
                 edge_types,
@@ -4041,7 +4117,7 @@ impl EmbeddedProximaDB {
                     .filter(|t| !t.trim().is_empty())
                     .map(|t| DocumentFusionSpec {
                         text_query: t.clone(),
-                        collection: document_collection.clone(),
+                        collection: document_target.clone(),
                         weight: document_weight.unwrap_or(1.0),
                         k: None,
                     }),
@@ -4703,9 +4779,10 @@ impl EmbeddedProximaDB {
         let result = self
             .runtime
             .block_on(async {
+                let target = self.vector_ops_identifier(collection).await?;
                 self.shared_services
                     .vector_operations_service
-                    .insert_batch(collection, records)
+                    .insert_batch(&target, records)
                     .await
             })
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
@@ -4781,7 +4858,10 @@ impl EmbeddedProximaDB {
 
         let exists = self
             .runtime
-            .block_on(self.collection_port.get_collection_internal(&table_id.name))
+            .block_on(
+                self.collection_port
+                    .get_collection(&table_id.name, Some(self.lookup_tenant())),
+            )
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                 Box::new(std::io::Error::other(e.to_string()))
             })?

@@ -603,6 +603,82 @@ func TestSearchRecordsRequestMatchesSpec(t *testing.T) {
 	assertBodyHasRequiredKeys(t, cap.Body, requiredKeysForRequestBody(spec, op))
 }
 
+// A filter must reach the wire as the spec's `filters` list. Before this test
+// the adapter sent no filter at all and the server answered unfiltered rows.
+func TestSearchRecordsSendsFiltersAndReadsProps(t *testing.T) {
+	srv, cap := newCapturingServer(t,
+		`{"results":[{"id":"r1","score":0.5,"props":{"tag":{"type":"string","value":"a"},"n":{"type":"int","value":2},"tags":{"type":"array","value":[{"type":"string","value":"x"}]},"dims":{"type":"struct","value":{"w":{"type":"int64","value":3}}},"doc":{"type":"jsonb","value":{"type":"t","value":1}}},"vector":[1,2]}],"latency_ms":7,"total_matches":3,"request_id":"rq"}`)
+	a := newTestAdapter(t, srv.URL)
+
+	q := &SearchQuery{
+		Vector: []float32{0.1, 0.2},
+		TopK:   5,
+		Filter: &Filter{And: []Filter{
+			{Field: "tag", Operator: "eq", Value: "a"},
+			{Field: "n", Operator: "ne", Value: 2},
+		}},
+	}
+	resp, err := a.Search(context.Background(), "col_abc", q)
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+
+	var body struct {
+		Filters []map[string]any `json:"filters"`
+		Filter  any              `json:"filter"`
+	}
+	if err := json.Unmarshal(cap.Body, &body); err != nil {
+		t.Fatalf("body: %v", err)
+	}
+	if body.Filter != nil {
+		t.Fatalf("body carries the off-spec key `filter`: %s", cap.Body)
+	}
+	if len(body.Filters) != 2 {
+		t.Fatalf("filters: got %d entries, want 2: %s", len(body.Filters), cap.Body)
+	}
+	if body.Filters[0]["field"] != "tag" || body.Filters[0]["op"] != "eq" || body.Filters[0]["value"] != "a" {
+		t.Fatalf("first filter: %v", body.Filters[0])
+	}
+	if body.Filters[1]["op"] != "neq" {
+		t.Fatalf("`ne` must be sent as the server's `neq`: %v", body.Filters[1])
+	}
+
+	// The route sends typed cells; Metadata holds the plain values.
+	if len(resp.Results) != 1 || resp.Results[0].Metadata["tag"] != "a" || resp.Results[0].Metadata["n"] != float64(2) {
+		t.Fatalf("props must be read into Metadata as plain values: %+v", resp.Results)
+	}
+	tags, _ := resp.Results[0].Metadata["tags"].([]interface{})
+	doc, _ := resp.Results[0].Metadata["doc"].(map[string]interface{})
+	dims, _ := resp.Results[0].Metadata["dims"].(map[string]interface{})
+	if len(tags) != 1 || tags[0] != "x" || dims["w"] != float64(3) || doc["type"] != "t" || doc["value"] != float64(1) {
+		t.Fatalf("an array's and a struct's cells are unwrapped and a json value stays whole: %+v", resp.Results[0].Metadata)
+	}
+	if len(resp.Results[0].Vector) != 2 || resp.TookMs != 7 || resp.TotalCount != 3 {
+		t.Fatalf("vector, latency_ms and total_matches must be read: %+v", resp)
+	}
+}
+
+// A filter the flat list cannot express is refused before any request is sent.
+func TestSearchRecordsRefusesFiltersTheRouteCannotExpress(t *testing.T) {
+	srv, cap := newCapturingServer(t, `{"results":[],"latency_ms":1,"request_id":"rq"}`)
+	a := newTestAdapter(t, srv.URL)
+
+	for name, f := range map[string]*Filter{
+		"or group":         {Or: []Filter{{Field: "a", Operator: "eq", Value: 1}, {Field: "b", Operator: "eq", Value: 2}}},
+		"nested or group":  {And: []Filter{{Or: []Filter{{Field: "a", Operator: "eq", Value: 1}}}}},
+		"unknown operator": {Field: "a", Operator: "not_in", Value: []int{1}},
+		"missing field":    {Operator: "eq", Value: 1},
+	} {
+		q := &SearchQuery{Vector: []float32{0.1}, TopK: 1, Filter: f}
+		if _, err := a.Search(context.Background(), "col_abc", q); err == nil {
+			t.Fatalf("%s: Search returned no error", name)
+		}
+	}
+	if cap.Method != "" {
+		t.Fatalf("a refused filter must send no request; saw %s %s", cap.Method, cap.Path)
+	}
+}
+
 func TestExecuteQueryRequestMatchesSpec(t *testing.T) {
 	spec := loadSpec(t)
 	srv, cap := newCapturingServer(t, `{"records":[]}`)

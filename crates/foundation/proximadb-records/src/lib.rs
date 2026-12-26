@@ -943,7 +943,10 @@ pub fn is_record_dead(valid_to_ns: Option<i64>, now_ns: i64) -> bool {
 /// beat its own delete); then `version`. Pick the winner FIRST, then apply
 /// the dead filter to it (the PR #2063 rule). Filtering dead copies before
 /// resolution lets an older live copy resurface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// The derived `Ord` IS this order: it compares the fields as declared, so do
+/// not reorder them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct VersionKey {
     /// Last-write time in NANOSECONDS. Full precision on purpose: the WAL
     /// (`unflushed_supersedes`), memtable and get-by-id orders compare ns, and a
@@ -961,13 +964,7 @@ impl VersionKey {
     /// Strictly newer than `other` under the shared order. Equal keys are not
     /// newer (the caller keeps whichever it saw first).
     pub fn supersedes(&self, other: &Self) -> bool {
-        if self.updated_at_ns != other.updated_at_ns {
-            return self.updated_at_ns > other.updated_at_ns;
-        }
-        if self.tombstone != other.tombstone {
-            return self.tombstone;
-        }
-        self.version > other.version
+        self > other
     }
 }
 
@@ -1030,6 +1027,34 @@ impl NewestVersionIndex {
     pub fn is_empty(&self) -> bool {
         self.newest.is_empty()
     }
+}
+
+/// Whether rows with this id are separate rows, not copies of one row.
+#[inline]
+pub fn is_append_only_oid(oid: &str) -> bool {
+    oid == "null" || oid == "none" || oid.trim().is_empty()
+}
+
+/// The newest copy of each row, and of equally new copies the last one. A segment must not hold
+/// an older one: an approximate search returns it when only that copy is near the query
+/// (TD-SST-2).
+pub fn newest_copies(mut records: Vec<ProximaRecord>) -> Vec<ProximaRecord> {
+    let mut newest: std::collections::HashMap<&str, (VersionKey, usize)> =
+        std::collections::HashMap::with_capacity(records.len());
+    let mut keep = vec![true; records.len()];
+    for (i, record) in records.iter().enumerate() {
+        if is_append_only_oid(&record.oid) {
+            continue;
+        }
+        let copy = (record.version_key(), i);
+        let known = newest.entry(&record.oid).or_insert(copy);
+        let older = copy.min(*known).1;
+        *known = copy.max(*known);
+        keep[older] = older == known.1;
+    }
+    let mut keep = keep.into_iter();
+    records.retain(|_| keep.next().unwrap_or(true));
+    records
 }
 
 /// Keep only each id's newest copy (the shared [`VersionKey`] order),
@@ -1197,6 +1222,14 @@ mod version_key_tests {
 }
 
 impl ProximaRecord {
+    /// Whether the record has a vector, so a flush can publish it to a segment. Tombstones
+    /// and rows without a vector stay in the write-ahead log.
+    pub fn has_vector(&self) -> bool {
+        self.embeddings
+            .first()
+            .is_some_and(|embedding| !embedding.values.is_empty())
+    }
+
     /// This copy's position in the shared newest-copy order. Uses
     /// `updated_at_ns` (as the WAL hit and SST do); `created_at_ns` only when no
     /// last-write time was recorded (0).

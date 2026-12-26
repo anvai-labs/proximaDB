@@ -195,12 +195,15 @@ impl QuantizedColumns {
             .train_pq_codebook(vectors, num_segments, bits_per_code, &codebook_id)
             .await?;
 
-        // Quantize vectors using trained codebook
+        // Quantize vectors against the codebook just trained: nearest-centroid
+        // codes, which the engine finds by this id. (Until 2026-12 the call
+        // named no codebook and hashed each subvector.)
         let mut pq_codes = Vec::with_capacity(vectors.len());
 
         for vector in vectors {
             let codes = self.quantization_engine.quantize_to_pq(
                 vector,
+                &codebook_id,
                 num_segments,
                 bits_per_code as u32,
             )?;
@@ -389,19 +392,57 @@ pub fn hamming_distance(a: &[u8], b: &[u8]) -> u32 {
         .sum()
 }
 
-/// Helper to compute asymmetric distance for PQ
+/// Fails closed: this helper has no engine to score with, and the 0.0 it
+/// returned until 2026-12 tied every pair at one "distance". Score PQ codes
+/// with `UnifiedQuantizationEngine::calculate_distance`, whose lookup tables
+/// are the one PQ distance implementation (TD-QTIER-7 part 2).
 pub fn asymmetric_distance_pq(
     _query: &[f32],
     _pq_code: &[u8],
     _codebook: &Codebook,
 ) -> Result<f32> {
-    // This will use the unified engine's PQ distance computation
-    // For now, return placeholder
-    Ok(0.0)
+    Err(anyhow!(
+        "asymmetric_distance_pq is not wired to a distance engine; score PQ codes with \
+         UnifiedQuantizationEngine::calculate_distance (TD-QTIER-7 part 2)"
+    ))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::compute::distance_computation::engine::UnifiedDistanceCompute;
+    use crate::compute::quantization::quantization_engine::InMemoryCodebookStore;
+
+    fn engine() -> Arc<UnifiedQuantizationEngine> {
+        Arc::new(UnifiedQuantizationEngine::new(
+            Arc::new(UnifiedDistanceCompute::default()),
+            Arc::new(InMemoryCodebookStore::new()),
+        ))
+    }
+
+    fn vectors(rows: usize) -> Vec<Vec<f32>> {
+        (0..rows)
+            .map(|i| {
+                (0..16)
+                    .map(|j| ((i * 7 + j * 3) % 23) as f32 / 4.0)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The helper has no distance engine: an error, not the `0.0` that tied
+    /// every pair.
+    #[tokio::test]
+    async fn asymmetric_pq_distance_fails_closed() -> Result<()> {
+        let engine = engine();
+        engine
+            .train_pq_codebook(&vectors(16), 4, 2, "refused")
+            .await?;
+        let codebook = engine.codebook("refused").await?;
+        assert!(asymmetric_distance_pq(&[0.0; 16], &[0; 4], &codebook).is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_binary_quantization() {
         // Test will use unified quantization engine
@@ -414,9 +455,32 @@ mod tests {
         // Placeholder for now
     }
 
+    /// The PQ column's codes are the nearest-centroid codes of the codebook
+    /// the builder trained (TD-QTIER-7 part 2): every code is inside its
+    /// subspace's codebook, the same code encodes the same vector through the
+    /// engine by the column's codebook id, and the id is named in the column
+    /// metadata. Until 2026-12 the builder encoded without the id, so the
+    /// codes were hashes of the subvectors.
     #[tokio::test]
     async fn test_pq_quantization() {
-        // Test will use unified quantization engine
-        // Placeholder for now
+        let rows = vectors(64);
+        let engine = engine();
+        let mut columns = QuantizedColumns::new(engine.clone());
+        columns.build_pq_column(&rows, 4, 8).await.unwrap();
+        let pq = columns.pq_data.as_ref().expect("pq column");
+        let id = &pq.codebook_id;
+        assert_eq!(pq.codes.len(), rows.len());
+        for (row, codes) in rows.iter().zip(&pq.codes) {
+            assert_eq!(codes.len(), 4, "one byte per segment");
+            let again = engine.quantize_to_pq(row, id, 4, 8).unwrap();
+            assert_eq!(
+                &again, codes,
+                "the engine encodes the same codes by the column's codebook id"
+            );
+        }
+        let info = columns.metadata.pq_column.as_ref().expect("pq column info");
+        assert_eq!(&info.codebook_id, id);
+        // A vector of another width is refused, not hashed.
+        assert!(engine.quantize_to_pq(&rows[0][..15], id, 4, 8).is_err());
     }
 }

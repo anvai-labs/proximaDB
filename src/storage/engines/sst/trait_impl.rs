@@ -19,7 +19,7 @@
 //! Contains the main trait implementations for the SST engine,
 //! delegating to the appropriate modules for actual functionality.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use tracing::info;
@@ -57,23 +57,57 @@ impl UnifiedStorageFormat for SstEngine {
         self.flush_implementation(params).await
     }
 
-    /// TD-DELVEC-1 WI-5 P1: re-mark deletion-vector bits for recovery tombstones
-    /// (see `UnifiedStorageFormat::reconcile_deletion_vectors`). The just-flushed
-    /// `L0_recovery_*` segments exist on disk, so `resolve_oid_positions` can find
-    /// each tombstone's target row; the mark persists to `{segment}.dv` (disk-
-    /// authoritative, read by the canonical serving engine). Best-effort — a
-    /// resolve/mark failure logs + continues; the tombstone stays coherent.
+    /// TD-DELVEC-1 WI-5 P1 + TD-DELVEC-2 Step 1: re-mark deletion-vector bits
+    /// for replayed WAL mutations (both tombstones and superseding live
+    /// upserts; see `UnifiedStorageFormat::reconcile_deletion_vectors`).
+    ///
+    /// Strictly excludes every segment in `exclude_segments` (normalized so
+    /// `file://` vs raw paths match identically) so a freshly materialized
+    /// `L0_recovery_*` segment holding recovered live upserts is NEVER marked
+    /// deleted. Persists to `{segment}.dv` (disk-authoritative). Best-effort —
+    /// a resolve/mark failure logs + continues; tombstones and read-time MVCC
+    /// stay coherent.
     #[cfg(feature = "cold-deletion-vectors")]
     async fn reconcile_deletion_vectors(
         &self,
         collection_id: &str,
-        tombstones: &[(String, u64)],
+        superseded_oids: &[(String, u64)],
+        exclude_segments: &[String],
     ) -> Result<()> {
+        if superseded_oids.is_empty() {
+            return Ok(());
+        }
         let Some(dv_store) = self.deletion_vector_store.as_ref() else {
             return Ok(());
         };
-        for (oid, lsn) in tombstones {
-            let hits = match self.resolve_oid_positions(collection_id, oid).await {
+        let excluded: std::collections::HashSet<String> = exclude_segments
+            .iter()
+            .map(|p| crate::storage::engines::sst::oid_resolve::normalize_segment_path(p))
+            .collect();
+        let eligible_segments: Vec<String> = match self.list_pax_segments(collection_id).await {
+            Ok(segs) => segs
+                .into_iter()
+                .filter(|seg| {
+                    let norm =
+                        crate::storage::engines::sst::oid_resolve::normalize_segment_path(seg);
+                    !excluded.contains(&norm)
+                })
+                .collect(),
+            Err(e) => {
+                tracing::warn!(
+                    "recovery DV reconcile: list_pax_segments failed for {collection_id}: {e:?}"
+                );
+                return Ok(());
+            }
+        };
+        if eligible_segments.is_empty() {
+            return Ok(());
+        }
+        for (oid, lsn) in superseded_oids {
+            let hits = match self
+                .resolve_oid_positions_in_segments(&eligible_segments, oid)
+                .await
+            {
                 Ok(hits) => hits,
                 Err(e) => {
                     tracing::warn!("recovery DV reconcile: resolve failed for {oid}: {e:?}");
@@ -166,10 +200,12 @@ impl UnifiedStorageFormat for SstEngine {
                 );
             }
         };
-        let tenant_id = params
+        // ADR-100 D3: the collection's OWNER (a collection that records none
+        // belongs to the default tenant), for the compaction plan's scope.
+        let owner = params
             .collection_config
             .as_ref()
-            .and_then(proximadb_tenant::tenant_id_of);
+            .and_then(proximadb_tenant::effective_owner);
         let collection_id = params.get_collection_id()?;
         let collection_object_id = params.get_collection_object_id()?;
         let collection_dir = params.get_data_dir()?;
@@ -242,6 +278,8 @@ impl UnifiedStorageFormat for SstEngine {
         let vector_quant = Some(super::flush::resolve_pax_vector_quant(
             params.collection_config.as_ref(),
         ));
+        let distance_metric =
+            super::flush::collection_distance_metric(params.collection_config.as_ref());
         // TD-TIER-1 SC5: the output object carries the collection's tier.
         let access_tier = params
             .collection_config
@@ -264,7 +302,7 @@ impl UnifiedStorageFormat for SstEngine {
                 params.timeout_ms.unwrap_or(full_config.full_timeout_ms),
             );
             let summary = crate::observability::io_trace::with_collection_scope(
-                tenant_id.as_deref(),
+                owner.as_deref(),
                 "bg:compaction_plan",
                 compaction.compact_collection_full(
                     collection_object_id,
@@ -272,6 +310,7 @@ impl UnifiedStorageFormat for SstEngine {
                     precision_hint,
                     rg_layout,
                     vector_quant,
+                    distance_metric,
                     access_tier,
                     timeout,
                     rg_tags,
@@ -370,7 +409,7 @@ impl UnifiedStorageFormat for SstEngine {
         }
 
         let enqueued = crate::observability::io_trace::with_collection_scope(
-            tenant_id.as_deref(),
+            owner.as_deref(),
             "bg:compaction_plan",
             compaction.enqueue_due_compaction(
                 collection_object_id,
@@ -380,6 +419,7 @@ impl UnifiedStorageFormat for SstEngine {
                 precision_hint,
                 rg_layout,
                 vector_quant,
+                distance_metric,
                 access_tier,
                 rg_tags,
             ),
@@ -482,9 +522,10 @@ impl UnifiedStorageFormat for SstEngine {
 
         let data_path =
             collection_data_path_typed(base_path, collection_id, typed_path_identity(identity));
-        let all_records = self
-            .read_all_records(collection_id, Some(&data_path))
-            .await?;
+        let all_records = crate::storage::common::segment_read::retry_missing_segment(|| {
+            self.read_all_records(collection_id, Some(&data_path))
+        })
+        .await?;
 
         let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
         Ok(all_records
@@ -559,38 +600,27 @@ impl UnifiedStorageFormat for SstEngine {
         // a genuinely empty one, and every caller of this function — scan, and the
         // TD-112 AXIS rebuild — would then report zero rows with no signal at all.
         // That silence is expensive: it is usable as a false durability oracle, which
-        // is exactly how it was hit (anvai-labs/proximaDB#1524).
+        // is exactly how it was hit (anvai-labs/proximaDB#1524). Only a directory
+        // that does not exist is empty: nothing has been flushed yet.
         let mut files = Vec::new();
-        match fs.list(storage_url).await {
-            Ok(entries) => {
-                for entry in &entries {
-                    if crate::storage::common::compaction_orchestrator::StagingDetector
-                        .is_published_entry(storage_url, entry)
-                        && (entry.url.ends_with(".sst")
-                            || entry.url.ends_with(".proximablock")
-                            || entry.url.ends_with(".pax"))
-                    {
-                        files.push(entry.url.clone());
-                    }
-                }
-                tracing::debug!(
-                    "sst.read_all_records: {} listed {} entries, {} segment files",
-                    storage_url,
-                    entries.len(),
-                    files.len()
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "sst.read_all_records: cannot list segment directory {} ({}); \
-                     reporting no stored records for collection {} — callers will see \
-                     an empty result that reflects the listing failure, not the data",
-                    storage_url,
-                    e,
-                    collection_id
-                );
+        let entries =
+            crate::storage::common::segment_read::list_segments(fs.as_ref(), storage_url).await?;
+        for entry in &entries {
+            if crate::storage::common::compaction_orchestrator::StagingDetector
+                .is_published_entry(storage_url, entry)
+                && (entry.url.ends_with(".sst")
+                    || entry.url.ends_with(".proximablock")
+                    || entry.url.ends_with(".pax"))
+            {
+                files.push(entry.url.clone());
             }
         }
+        tracing::debug!(
+            "sst.read_all_records: {} listed {} entries, {} segment files",
+            storage_url,
+            entries.len(),
+            files.len()
+        );
         if files.is_empty() {
             return Ok(Vec::new());
         }
@@ -615,7 +645,7 @@ impl UnifiedStorageFormat for SstEngine {
                 let bytes = fs
                     .read_resident(file)
                     .await
-                    .map_err(|e| anyhow::anyhow!("read_all_records: read pax {file}: {e}"))?;
+                    .with_context(|| format!("read_all_records: read pax {file}"))?;
                 all.extend(
                     crate::storage::engines::sst::segment_format::read_segment_records(
                         &bytes,

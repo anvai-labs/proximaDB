@@ -30,9 +30,9 @@
 //!   truncated to `top_k`.
 //!
 //! [`reconcile_against_wal_state`] is the two-stage search's merge: it drops a
-//! persisted/indexed candidate whose OID has a live unflushed version (that
-//! version is authoritative even when the query skipped it as non-matching),
-//! and lets a candidate beat a dead unflushed version only if strictly newer.
+//! persisted/indexed candidate whose OID has an unflushed version, even one the
+//! query skipped as non-matching, unless that version may be older
+//! ([`WalOidState::MayBeOlder`]) and the candidate is strictly newer.
 //!
 //! The function is a pure data transform: no I/O, no concurrency, no
 //! filesystem. Fully unit-testable.
@@ -169,19 +169,16 @@ pub fn resolve_freshest(
     best
 }
 
-/// The state of one OID's FRESHEST unflushed version, from the same WAL
-/// snapshot the WAL leg scored.
+/// What an OID's freshest unflushed version, from the WAL snapshot the WAL leg scored, says
+/// about persisted and indexed copies of the OID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalOidState {
-    /// A live version: authoritative over every persisted / indexed copy
-    /// (the get-by-id rule). If it matched the query and made the WAL leg's
-    /// cut it is already a WAL hit; otherwise the OID is not a valid result.
-    Live,
-    /// A tombstone or TTL-expired version written at `updated_at_ms`. A
-    /// persisted copy survives only if it is STRICTLY newer — a stale retained
-    /// tombstone (flush keeps tombstone-only batches, TD-USUB-1) must not hide
-    /// a newer flushed re-insert; an equal-millisecond copy loses to the delete.
-    Dead { updated_at_ms: i64 },
+    /// A version with a vector: no flush has passed it, so it is the newest copy (the
+    /// get-by-id rule). If it is not a live WAL hit, the OID is not a result.
+    Newest,
+    /// A tombstone or a row without a vector. A flush leaves these in
+    /// the WAL, so a persisted copy can be newer; one of the same millisecond is not.
+    MayBeOlder { updated_at_ms: i64 },
 }
 
 /// Merge WAL hits with the other sources' candidates, reconciling each
@@ -192,13 +189,9 @@ pub enum WalOidState {
 /// lookup carries their suppression. Every other
 /// candidate is first resolved to its freshest copy across AXIS/storage, then:
 /// * no unflushed version of its OID → kept;
-/// * a live unflushed version → dropped (the WAL copy is authoritative: it is
-///   either already a WAL hit, failed the predicate, or was outside the WAL
-///   leg's top-k over distinct current matches, so cannot be in the global
-///   top-k);
-/// * a dead unflushed version → kept only if strictly newer (ms) than it. A
-///   candidate without version facts can never prove that and is dropped —
-///   the historical "WAL beats storage" outcome.
+/// * [`WalOidState::Newest`] → dropped;
+/// * [`WalOidState::MayBeOlder`] → kept only if strictly newer. A candidate without
+///   version facts can never prove that and is dropped.
 pub fn reconcile_against_wal_state(
     wal_hits: Vec<OptimizedSearchRecord>,
     others: impl IntoIterator<Item = (CandidateSource, OptimizedSearchRecord)>,
@@ -220,8 +213,8 @@ pub fn reconcile_against_wal_state(
         }
         let keep = match wal_state(&oid) {
             None => true,
-            Some(WalOidState::Live) => false,
-            Some(WalOidState::Dead { updated_at_ms }) => {
+            Some(WalOidState::Newest) => false,
+            Some(WalOidState::MayBeOlder { updated_at_ms }) => {
                 candidate.updated_at.is_some_and(|u| u > updated_at_ms)
             }
         };
@@ -487,17 +480,17 @@ mod tests {
             ),
             (CandidateSource::Storage, versioned("stay", 0.8, 100, false)),
         ];
-        let state = |oid: &str| (oid == "moved").then_some(WalOidState::Live);
+        let state = |oid: &str| (oid == "moved").then_some(WalOidState::Newest);
         let merged = reconcile_against_wal_state(vec![], others, &state, 0);
         let mut kept: Vec<&str> = merged.keys().map(String::as_str).collect();
         kept.sort();
         assert_eq!(kept, vec!["stay"]);
     }
 
-    /// R7: a persisted copy NEWER than a dead unflushed version (a stale
-    /// retained tombstone) wins; an equal-ms or older copy loses.
+    /// R7: a persisted copy NEWER than the unflushed version (a tombstone or
+    /// a row without a vector that a flush left) wins; an equal-ms or older copy loses.
     #[test]
-    fn persisted_copy_beats_only_an_older_dead_unflushed_version() {
+    fn persisted_copy_beats_only_an_older_unflushed_version() {
         let others = vec![
             (
                 CandidateSource::Storage,
@@ -506,7 +499,7 @@ mod tests {
             (CandidateSource::Storage, versioned("tied", 0.8, 250, false)),
             (CandidateSource::Storage, versioned("gone", 0.7, 100, false)),
         ];
-        let state = |_: &str| Some(WalOidState::Dead { updated_at_ms: 250 });
+        let state = |_: &str| Some(WalOidState::MayBeOlder { updated_at_ms: 250 });
         let merged = reconcile_against_wal_state(vec![], others, &state, 0);
         let kept: Vec<&str> = merged.keys().map(String::as_str).collect();
         assert_eq!(kept, vec!["reborn"]);
@@ -523,8 +516,8 @@ mod tests {
             (CandidateSource::Axis, live("has_dead_wal", 0.7)),
         ];
         let state = |oid: &str| match oid {
-            "has_live_wal" => Some(WalOidState::Live),
-            "has_dead_wal" => Some(WalOidState::Dead { updated_at_ms: 1 }),
+            "has_live_wal" => Some(WalOidState::Newest),
+            "has_dead_wal" => Some(WalOidState::MayBeOlder { updated_at_ms: 1 }),
             _ => None,
         };
         let merged = reconcile_against_wal_state(vec![], others, &state, 0);
@@ -542,8 +535,8 @@ mod tests {
         ];
         let others = vec![(CandidateSource::Storage, versioned("w", 0.95, 100, false))];
         let state = |oid: &str| match oid {
-            "w" => Some(WalOidState::Live),
-            "t" => Some(WalOidState::Dead { updated_at_ms: 400 }),
+            "w" => Some(WalOidState::Newest),
+            "t" => Some(WalOidState::MayBeOlder { updated_at_ms: 400 }),
             _ => None,
         };
         let merged = reconcile_against_wal_state(wal_hits, others, &state, 0);

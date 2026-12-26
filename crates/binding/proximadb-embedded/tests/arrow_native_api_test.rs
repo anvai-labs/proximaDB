@@ -172,7 +172,7 @@ mod file_split_tests {
     #[test]
     fn test_superblock_split_creation() {
         let split = FileSplit::new_superblock(
-            "/data/collection/file.swift".to_string(),
+            "/data/collection/file.helix".to_string(),
             0,
             vec![0, 1, 2, 3],
             0,

@@ -78,7 +78,7 @@
 //! results = await provider.search_similar(query)
 //! ```
 
-pub use proximadb_llm_config::config;
+pub use proximadb_config::llm_config as config;
 pub mod embedding;
 pub mod rag;
 pub mod semantic_cache;

@@ -18,63 +18,26 @@
 //!    pgwire e2e suites).
 
 use std::collections::HashMap;
-use std::net::TcpListener;
 use std::time::Duration;
 
-use proximadb::core::Config;
-use proximadb::database::ProximaDB;
 use proximadb::security::auth_service::{
     AuthenticationConfig, AuthenticationMethod, JwtConfig, SSOConfig, ScramUserConfig,
 };
 use proximadb::security::security_coordinator::{PgwireSecurityConfig, SecurityConfig};
-use tempfile::TempDir;
-use tokio::time::sleep;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
+#[path = "common/pg_server.rs"]
+mod pg_server;
 
-struct ScramTestServer {
-    pg_port: u16,
-    db: Option<ProximaDB>,
-    _tmp: TempDir,
-}
+use pg_server::TestPgServer;
 
-impl Drop for ScramTestServer {
-    fn drop(&mut self) {
-        if let Some(mut db) = self.db.take() {
-            tokio::spawn(async move {
-                let _ = db.shutdown().await;
-            });
-        }
-    }
-}
-
-impl ScramTestServer {
-    /// Boot a server with the given pgwire posture and scram-users map
-    /// (`None` auth ⇒ trust; `None` users ⇒ no security section at all —
-    /// the trust default every existing pgwire e2e relies on).
-    async fn start(
-        pgwire_auth: Option<&str>,
-        scram_users: Option<Vec<(&'static str, &'static str)>>,
-    ) -> anyhow::Result<Self> {
-        let pg_port = free_port();
-        let rest_port = free_port();
-        let grpc_port = free_port();
-        let tmp = TempDir::new()?;
-
-        let mut config = Config::default();
-        config.server.bind_address = "127.0.0.1".to_string();
-        config.server.port = rest_port;
-        config.server.data_dir = tmp.path().to_path_buf();
-        config.api.rest_port = rest_port;
-        config.api.grpc_port = grpc_port;
-        config.api.unified_mode = false;
-        config.api.pg_port = Some(pg_port);
-
+/// Boot the shared in-process server with the given pgwire posture and
+/// scram-users map (`None` auth => trust; `None` users => no security section
+/// at all — the trust default every existing pgwire e2e relies on).
+async fn start_server(
+    pgwire_auth: Option<&'static str>,
+    scram_users: Option<Vec<(&'static str, &'static str)>>,
+) -> anyhow::Result<TestPgServer> {
+    TestPgServer::start_with(move |cfg| {
         if let Some(scram_users) = scram_users {
             // Typed config so the test owns the plaintext→verifier conversion
             // path (the same code the config-file boot runs).
@@ -113,7 +76,7 @@ impl ScramTestServer {
                 scram_users: users,
                 ..Default::default()
             };
-            config.security = Some(SecurityConfig {
+            cfg.security = Some(SecurityConfig {
                 enabled: true,
                 authentication,
                 pgwire: PgwireSecurityConfig {
@@ -122,45 +85,20 @@ impl ScramTestServer {
                 ..Default::default()
             });
         }
+    })
+    .await
+}
 
-        let mut db = ProximaDB::new(config).await?;
-        db.start().await?;
-
-        // Health-wait (same shape as the other pgwire harnesses).
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()?;
-        let health = format!("http://127.0.0.1:{rest_port}/health");
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match http.get(&health).send().await {
-                Ok(r) if r.status().is_success() => break,
-                _ if std::time::Instant::now() > deadline => {
-                    anyhow::bail!("REST not ready");
-                }
-                _ => sleep(Duration::from_millis(100)).await,
-            }
-        }
-        sleep(Duration::from_millis(200)).await;
-
-        Ok(Self {
-            pg_port,
-            db: Some(db),
-            _tmp: tmp,
-        })
+/// A pgwire connection string for `user`, with the password when given.
+fn conn_str(server: &TestPgServer, user: &str, password: Option<&str>) -> String {
+    let mut s = format!(
+        "host=127.0.0.1 port={} user={user} dbname=proximadb sslmode=disable",
+        server.pg_port
+    );
+    if let Some(password) = password {
+        s.push_str(&format!(" password={password}"));
     }
-
-    fn conn_str(&self, user: &str, password: Option<&str>) -> String {
-        let mut s = format!(
-            "host=127.0.0.1 port={} user={user} dbname=proximadb sslmode=disable",
-            self.pg_port
-        );
-        if let Some(password) = password {
-            s.push_str(&format!(" password={password}"));
-        }
-        s
-    }
+    s
 }
 
 async fn connect(conn_str: &str) -> Result<(), tokio_postgres::Error> {
@@ -193,23 +131,21 @@ fn pgwire_scram_auth_matrix() {
 
 async fn pgwire_scram_auth_matrix_impl() {
     // ── 1. Trust default (no security): credential-less connect works. ──
-    let trust_server = ScramTestServer::start(None, None)
-        .await
-        .expect("trust server start");
-    connect(&trust_server.conn_str("postgres", None))
+    let trust_server = start_server(None, None).await.expect("trust server start");
+    connect(&conn_str(&trust_server, "postgres", None))
         .await
         .expect("trust default must accept a credential-less connection");
 
     // ── 2. SCRAM required + correct password → works. ──
-    let scram_server = ScramTestServer::start(Some("password"), Some(scram_users()))
+    let scram_server = start_server(Some("password"), Some(scram_users()))
         .await
         .expect("scram server start");
-    connect(&scram_server.conn_str("postgres", Some("s3cret")))
+    connect(&conn_str(&scram_server, "postgres", Some("s3cret")))
         .await
         .expect("SCRAM with the correct password must authenticate");
 
     // ── 3. SCRAM required + wrong password → rejected. ──
-    let err = connect(&scram_server.conn_str("postgres", Some("wrong")))
+    let err = connect(&conn_str(&scram_server, "postgres", Some("wrong")))
         .await
         .expect_err("wrong password must be rejected");
     let db = err
@@ -224,12 +160,12 @@ async fn pgwire_scram_auth_matrix_impl() {
     // ── 4. SCRAM required + no credential → rejected. ──
     // Rejected client-side (no password to answer the SASL challenge with) or
     // server-side (28P01) — either way the connection MUST NOT open.
-    connect(&scram_server.conn_str("postgres", None))
+    connect(&conn_str(&scram_server, "postgres", None))
         .await
         .expect_err("credential-less connect must be rejected when SCRAM is required");
 
     // ── 5. SCRAM required + unknown user → same rejection class. ──
-    let err = connect(&scram_server.conn_str("nobody", Some("s3cret")))
+    let err = connect(&conn_str(&scram_server, "nobody", Some("s3cret")))
         .await
         .expect_err("unknown user must be rejected");
     let db = err
@@ -277,7 +213,7 @@ async fn malformed_sasl_length_is_rejected_not_fatal_impl() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
-    let server = ScramTestServer::start(Some("password"), Some(scram_users()))
+    let server = start_server(Some("password"), Some(scram_users()))
         .await
         .expect("scram server start");
 
@@ -335,7 +271,7 @@ async fn malformed_sasl_length_is_rejected_not_fatal_impl() {
     // The decisive assertion: the server process is still alive and the
     // listener still accepts NEW, well-formed connections. `scram_users()`
     // provisions "postgres" with password "s3cret".
-    connect(&server.conn_str("postgres", Some("s3cret")))
+    connect(&conn_str(&server, "postgres", Some("s3cret")))
         .await
         .expect("server must survive a malformed pre-auth SASL frame from another client");
 }

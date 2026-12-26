@@ -67,6 +67,40 @@ textual merge conflict. The convention below removes both failure modes.
    work, stating what was claimed, what is actually true, and how you verified it.
    See "Premise verification" below — this is a rule, not a nicety.
 
+8. **A fix does not move a TD from Open to Partial** (owner ruling 2026-12-24,
+   link:adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] §3.2 R5).
+   Mark the fixed part resolved and file what remains as its own Open TD, so every
+   open item has one owner and one status.
+   * TDs that were Partial before the ruling keep their status. A tracker TD that
+     lists slices is not covered: it stays Open and says what is done so far.
+   * `scripts/check_partial_td_ceiling.py` fails when the number of Partial TDs in
+     `docs/10-quality/td/` differs from the ceiling in
+     `docs/10-quality/PARTIAL_TD_CEILING.json`: above it is a rise, and below it the
+     change that resolved a Partial TD lowers the file with `--mode baseline` (owner,
+     2026-12-24). If two changes wrote the same lower number and merged, the ceiling
+     is one too high and the guard says so: run `--mode baseline` in the next change. It counts Partial only (owner,
+     2026-12-24), so it does not see "In Progress", and it does not read the legacy
+     table in `TECHNICAL_DEBT.adoc` or the archive. A change that raises the number
+     in the ceiling file is refused in review; no exception is granted.
+
+9. **Two fields say where the work stands against the product** (ADR-105 D3).
+   * A TD for a defect on a Supported surface carries a **P-level**, `P0` to `P3`
+     for a new TD, in its header (`:priority:` or a `Priority` row). An open P0 or P1
+     there is what the stop rule reads; a fix for wrong results, lost rows or a broken
+     transaction invariant, shown by a test that fails without it, is never blocked
+     by that rule (R6). Existing TDs that say HIGH, MEDIUM or LOW keep their value
+     until they are next edited.
+   * A new ADR names **the corridor gate it advances**, or says `frozen work`, in a
+     `Gate` row of its header. The corridor gate is one of the roadmap's named
+     gates (G1 to G4, link:../current/ROADMAP.adoc[the roadmap]); the owner ruled
+     this on 2026-12-24 (ADR-105 §3.2). Frozen work is recorded, not scheduled.
+
++
+`scripts/check_td_adr_unique.py` fails an ADR numbered above 105 whose header table has no
+`Gate` row or whose `Gate` value does not start with G1 to G4 or `frozen work`. It checks the
+form; whether the named gate is the right one is for review. No guard checks the P-level yet:
+which TDs are on a Supported surface is not recorded in a form a script can read; review does.
+
 == Premise verification (required before implementing a TD or ADR)
 
 A filed entry ages the moment it is written: the code moves, adjacent work lands,
@@ -136,12 +170,16 @@ is a separate, batched, post-merge effort — not something to do incidentally.
 | File a standalone numbered TD | scan `docs/10-quality/td/` + the legacy table for the highest `TD-NNN`, use +1, heading `= TD-NNN: …`
 | File an ADR | scan `docs/12-design/adr/` for the highest `ADR-NNN`, use +1; `ADR-NNN-<slug>.adoc`, heading `= ADR-NNN: …`; add a row to `adr/README.adoc`
 | Check before pushing | `python3 scripts/check_td_adr_unique.py` (exit 0 = unique)
+| Finish part of a TD | resolve that part, file the remainder as its own Open TD (rule 8); do not set `Partial`
+| File a TD for a defect on a Supported surface | add its P-level, `P0` to `P3` (rule 9)
+| File an ADR | add a `Gate` row: the gate it advances, or `frozen work` (rule 9: one of G1 to G4)
 | **Implement an existing TD/ADR** | **verify its load-bearing premises against current source FIRST; grep whether the thing it says to build already exists and count callers; correct the document in the same PR when a premise is wrong** (see "Premise verification")
 |===
 
 == Verification
 
 `python3 scripts/check_td_adr_unique.py` — exits 0 when all ADR numbers and TD ids
-are unique; exits 1 (with a specific message) on a duplicate. Add `--strict` to
+are unique and every ADR numbered above 105 has its `Gate` row (rule 9); exits 1 (with a
+specific message) on a duplicate or on a missing or wrong `Gate` row. Add `--strict` to
 also fail on the unindexed-ADR warnings. The CI **Docs Validation** job runs it on
 every PR.

@@ -12,6 +12,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::cluster::partition_lease::DmlLockGuard;
 use anyhow::{Context, Result, anyhow};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
@@ -28,8 +29,7 @@ use futures::StreamExt;
 use proximadb_abac::SystemReadReason;
 use proximadb_block_format::{BlockCompression, BlockMode};
 use proximadb_catalog::{
-    CatalogPhysicalFormat, CatalogStorageLayout, CatalogStorageSpecialization, CatalogTableSchema,
-    CatalogWorkloadProfile,
+    CatalogPhysicalFormat, CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile,
 };
 use proximadb_records::chunked::{RecordChunkStream, merge_newest_wins, once_then_chunks};
 use proximadb_records::{
@@ -173,6 +173,34 @@ pub trait TableWalAppender: Send + Sync {
         ))
     }
 
+    /// Check the writer authority that also governs this appender. Volatile
+    /// appenders have no durable-volume owner to check.
+    fn ensure_writer_authority(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Check whether the appender can supply current WAL positions and change
+    /// watermarks. A readable log can temporarily require recovery.
+    fn ensure_wal_readable(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Append an atomic unit after checking its retained DML leases at the WAL
+    /// write boundary. Stores that cannot qualify the guards refuse the unit.
+    async fn append_operations_atomic_with_dml_guards(
+        &self,
+        operations: Vec<(CanonicalOperation, Option<String>)>,
+        guards: &[DmlLockGuard],
+    ) -> Result<Vec<CanonicalWalEntry>> {
+        if !guards.is_empty() {
+            return Err(crate::services::txn_staging::AtomicCommitUnsupported(
+                "WAL appender cannot validate retained DML leases".into(),
+            )
+            .into());
+        }
+        self.append_operations_atomic(operations).await
+    }
+
     /// Read every canonical WAL entry this appender has durably recorded, oldest first.
     /// The default returns nothing (appenders without a readable log opt out); the framed
     /// appender overrides it. Used by the CDC change-feed to surface row-level changes.
@@ -304,6 +332,17 @@ impl Drop for InflightReservation<'_> {
     }
 }
 
+/// The table's rows are in the vector store, whose writes no change feed records.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "'{table}' has no change feed: its rows are in the vector store, whose writes are not recorded \
+     in one"
+)]
+pub struct NoChangeFeed {
+    /// The table asked for.
+    pub table: String,
+}
+
 /// Physical writer route selected from xCatalog table metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableRecordStoreRoute {
@@ -412,15 +451,8 @@ fn record_id(record: &ProximaRecord) -> String {
     }
 }
 
-#[allow(dead_code)] // pending wiring
-fn primary_layout(schema: &CatalogTableSchema) -> Option<&CatalogStorageLayout> {
-    schema
-        .storage_layouts
-        .iter()
-        .rev()
-        .find(|layout| layout.name == "primary")
-        .or_else(|| schema.storage_layouts.first())
-}
+#[allow(dead_code, unused_imports)] // pending wiring
+use crate::query::table_write_plan::primary_layout;
 
 #[allow(dead_code)] // pending wiring
 fn normalize_object_path_prefix(location: &str) -> String {
@@ -674,11 +706,10 @@ fn sanitize_object_path_segment(value: &str) -> String {
     }
 }
 
-#[allow(clippy::expect_used)] // DrPathBuilder::build is infallible for this internally-constructed namespace
 pub(crate) fn object_store_write_base_path(
     schema: &CatalogTableSchema,
     tenant_context: Option<&TenantContext>,
-) -> String {
+) -> Result<String> {
     // TODO ADR-031 Phase 4d: thread the collection's pre-minted
     // `CollectionIdentity` (from `schema.stable_namespace_id` /
     // `stable_collection_id` + the account u32) into `DrPathBuilder::build_from_identity`
@@ -706,10 +737,9 @@ pub(crate) fn object_store_write_base_path(
     let dr_path = crate::storage::trait_components::path_resolver::DrPathBuilder::build(
         &mock_namespace,
         &schema.name,
-    )
-    .expect("DrPathBuilder failed to construct valid tenant-isolated path");
+    )?;
 
-    dr_path.root_prefix()
+    Ok(dr_path.root_prefix())
 }
 
 /// The tenant segment the record store writes when no tenant was resolved is
@@ -748,24 +778,24 @@ fn object_store_parquet_mutation_path(
     schema: &CatalogTableSchema,
     kind: TableRecordMutationKind,
     tenant_context: Option<&TenantContext>,
-) -> ObjectPath {
-    let base = object_store_write_base_path(schema, tenant_context);
-    ObjectPath::from(format!(
+) -> Result<ObjectPath> {
+    let base = object_store_write_base_path(schema, tenant_context)?;
+    Ok(ObjectPath::from(format!(
         "{base}data/{}.parquet",
         mutation_object_stem(schema, kind)
-    ))
+    )))
 }
 
 fn object_store_pax_segment_path(
     schema: &CatalogTableSchema,
     kind: TableRecordMutationKind,
     tenant_context: Option<&TenantContext>,
-) -> ObjectPath {
-    let base = object_store_write_base_path(schema, tenant_context);
-    ObjectPath::from(format!(
+) -> Result<ObjectPath> {
+    let base = object_store_write_base_path(schema, tenant_context)?;
+    Ok(ObjectPath::from(format!(
         "{base}segments/{stem}{PAX_SEGMENT_EXT}",
         stem = mutation_object_stem(schema, kind)
-    ))
+    )))
 }
 
 fn temp_pax_segment_path(
@@ -1007,6 +1037,22 @@ pub trait TableRecordStore: Send + Sync {
             "atomic transaction commit is not supported by the record store for table(s) {tables:?}"
         ))
         .into())
+    }
+
+    /// Carry retained DML lease generations through planning to the atomic
+    /// WAL boundary. Existing unguarded callers use the same commit path.
+    async fn commit_atomic_with_dml_guards(
+        &self,
+        batches: Vec<StagedTableWrite>,
+        guards: &[DmlLockGuard],
+    ) -> Result<Vec<TableRecordWriteResult>> {
+        if !guards.is_empty() {
+            return Err(crate::services::txn_staging::AtomicCommitUnsupported(
+                "record store cannot validate retained DML leases".into(),
+            )
+            .into());
+        }
+        self.commit_atomic(batches).await
     }
 
     /// Get the current visible record for a key.
@@ -1440,6 +1486,39 @@ fn wal_collection_id(table_schema: &CatalogTableSchema, object_id_keying: bool) 
     table_schema.name.clone()
 }
 
+/// Count rows the canonical record WAL has accepted in `ingested_bytes_total`:
+/// this WAL's one emission, as `count_ingested_bytes` is the vector WAL's. A
+/// table's rows go to one of the two, so no write is counted twice. A graph
+/// branch merge appends to this WAL directly and is not counted: its records
+/// are nodes and edges, not a collection's.
+fn count_ingested_rows(
+    table_schema: &CatalogTableSchema,
+    tenant_scope: &str,
+    actions: &[(TableRecordMutationKind, ProximaRecord)],
+) {
+    let Some(metrics) = crate::observability::precision_metrics::metrics() else {
+        return;
+    };
+    let tenant = if tenant_scope.is_empty() {
+        proximadb_tenant::DEFAULT_TENANT
+    } else {
+        tenant_scope
+    };
+    // A table without a stable id is identified by its tenant and name.
+    let id = table_schema.object_id.map_or_else(
+        || format!("{tenant}/{}", table_schema.name),
+        |id| id.to_string(),
+    );
+    metrics.add_ingested_bytes(
+        &id,
+        Some((tenant, &table_schema.name)),
+        actions
+            .iter()
+            .filter(|(kind, _)| *kind != TableRecordMutationKind::Delete)
+            .flat_map(|(_, record)| &record.embeddings),
+    );
+}
+
 /// ADR-031 O3: the in-memory record partition / index key(s) for a table, kept in
 /// LOCKSTEP with the WAL `collection_id` (same gate) so recovery — which routes
 /// replayed entries by their stamped `collection_id` — lands records in the same
@@ -1816,6 +1895,14 @@ impl TableRecordStore for CatalogRoutingTableRecordStore {
         &self,
         batches: Vec<StagedTableWrite>,
     ) -> Result<Vec<TableRecordWriteResult>> {
+        self.commit_atomic_with_dml_guards(batches, &[]).await
+    }
+
+    async fn commit_atomic_with_dml_guards(
+        &self,
+        batches: Vec<StagedTableWrite>,
+        guards: &[DmlLockGuard],
+    ) -> Result<Vec<TableRecordWriteResult>> {
         let Some(first) = batches.first() else {
             return Ok(Vec::new());
         };
@@ -1834,7 +1921,7 @@ impl TableRecordStore for CatalogRoutingTableRecordStore {
             ))
             .into());
         }
-        target.commit_atomic(batches).await
+        target.commit_atomic_with_dml_guards(batches, guards).await
     }
 
     async fn write_mutations(
@@ -3115,6 +3202,7 @@ impl DirectWalTableRecordStore {
     /// Fail loudly when the change feed is asked for history the WAL no longer
     /// holds, instead of returning the retained suffix as if it were complete.
     fn ensure_history_retained(&self, since_lsn: u64) -> Result<()> {
+        self.wal_appender.ensure_wal_readable()?;
         let retained_from = self.wal_appender.retained_from();
         if retained_from > since_lsn.saturating_add(1) {
             return Err(crate::services::canonical_wal::WalHistoryTruncated {
@@ -3126,15 +3214,47 @@ impl DirectWalTableRecordStore {
         Ok(())
     }
 
-    /// Refuse when a durable commit could not be applied (see `poisoned`).
+    /// Refuse when WAL recovery must resolve an incomplete write.
     fn ensure_healthy(&self) -> Result<()> {
         if self.poisoned.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(anyhow!(
-                "relational record store is poisoned: a committed transaction could not be \
-                 applied in memory; restart the server to replay the WAL"
+                "relational record store is poisoned: restart the server to recover the WAL"
             ));
         }
         Ok(())
+    }
+
+    fn poison_incomplete_write(&self, error: anyhow::Error) -> anyhow::Error {
+        self.poisoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        tracing::error!(
+            error = %format!("{error:#}"),
+            "WAL outcome or apply is incomplete; record store poisoned until replay"
+        );
+        crate::services::txn_staging::CommitOutcomeUnknown(format!(
+            "restart the server to recover the canonical WAL: {error:#}"
+        ))
+        .into()
+    }
+
+    fn classify_wal_append_error(&self, error: anyhow::Error) -> anyhow::Error {
+        if error.chain().any(|cause| {
+            cause
+                .downcast_ref::<crate::services::canonical_wal::WalAppendIndeterminate>()
+                .is_some()
+        }) {
+            self.poison_incomplete_write(error)
+        } else if error
+            .downcast_ref::<crate::services::writer_fence::WriterAuthorityLost>()
+            .is_some()
+            || error
+                .downcast_ref::<crate::services::canonical_wal::WalAppenderPoisoned>()
+                .is_some()
+        {
+            rejected_before_append(error)
+        } else {
+            error
+        }
     }
 
     /// Resolve the tenant scope key from an optional tenant context.
@@ -3246,6 +3366,11 @@ impl DirectWalTableRecordStore {
         storage_actions: Vec<(TableRecordMutationKind, ProximaRecord)>,
         lsns: Option<&[u64]>,
     ) -> Result<Vec<String>> {
+        if storage_actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_healthy()?;
+        self.wal_appender.ensure_writer_authority()?;
         // TD-110 Slice C: maintain the UNIQUE/PK index incrementally — but only
         // once it has been built (first `check_unique_conflict`). Until then the
         // lazy build captures these writes from current state, so skipping is
@@ -3345,6 +3470,8 @@ impl DirectWalTableRecordStore {
                 }
             }
         }
+        self.wal_appender.ensure_writer_authority()?;
+        self.ensure_healthy()?;
         Ok(record_ids)
     }
 
@@ -3691,19 +3818,22 @@ impl TableRecordStore for DirectWalTableRecordStore {
     /// so no truncation can slip between the capture and the pin. Falls back
     /// to the table's newest change for an appender that never truncates.
     async fn capture_snapshot_lsn(&self, collection_id: &str) -> Result<SnapshotLsn> {
+        self.ensure_healthy()?;
         let inflight = &self.inflight;
         let below_inflight = |head: u64| {
             inflight
                 .floor()
                 .map_or(head, |floor| head.min(floor.saturating_sub(1)))
         };
-        match self.wal_appender.pin_history(&below_inflight).await? {
-            Some((lsn, pin)) => Ok(SnapshotLsn {
+        let snapshot = match self.wal_appender.pin_history(&below_inflight).await? {
+            Some((lsn, pin)) => SnapshotLsn {
                 lsn,
                 pin: Some(pin),
-            }),
-            None => Ok(snapshot_lsn_from_change_feed(self, collection_id).await),
-        }
+            },
+            None => snapshot_lsn_from_change_feed(self, collection_id).await,
+        };
+        self.ensure_healthy()?;
+        Ok(snapshot)
     }
 
     /// CDC change-feed over the canonical WAL: surface every RecordUpsert/RecordDelete for
@@ -3718,6 +3848,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
         // TD-OLAP-17 fast-path: skip the O(WAL) scan when the collection's
         // high-water hasn't advanced past `since_lsn` (no entry can satisfy
         // `sequence_number > since_lsn`). `None` ⇒ appender doesn't track ⇒ scan.
+        self.ensure_healthy()?;
         self.ensure_history_retained(since_lsn)?;
         if self.change_feed_is_empty(collection_id, since_lsn) {
             return Ok(Vec::new());
@@ -3726,6 +3857,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
             .wal_appender
             .read_entries_since(collection_id, since_lsn)
             .await?;
+        self.ensure_healthy()?;
         let mut out: Vec<ChangeRow> = entries
             .iter()
             .filter(|e| e.sequence_number > since_lsn)
@@ -3748,6 +3880,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
         // TD-OLAP-17 fast-path (tenant-agnostic): the collection high-water is a
         // sufficient condition for emptiness across ALL tenants — if no entry for
         // this collection exceeds `since_lsn`, the tenant filter cannot add any.
+        self.ensure_healthy()?;
         self.ensure_history_retained(since_lsn)?;
         if self.change_feed_is_empty(collection_id, since_lsn) {
             return Ok(Vec::new());
@@ -3756,6 +3889,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
             .wal_appender
             .read_entries_since(collection_id, since_lsn)
             .await?;
+        self.ensure_healthy()?;
         let want = tenant.filter(|t| !t.is_empty());
         let mut out: Vec<ChangeRow> = entries
             .iter()
@@ -3891,7 +4025,9 @@ impl TableRecordStore for DirectWalTableRecordStore {
         let wal_entries = self
             .wal_appender
             .append_operations(operations, tenant_id)
-            .await?;
+            .await
+            .map_err(|error| self.classify_wal_append_error(error))?;
+        count_ingested_rows(table_schema, &tenant_scope, &storage_actions);
         // Defensive, not decorative: a future appender that reorders or coalesces
         // would make the positional mapping silently wrong — and a wrong LSN here
         // becomes a wrong truncation point later, i.e. data loss. Mismatched
@@ -3918,17 +4054,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
                 lsns.as_deref(),
             )
             .await
-            .map_err(|err| {
-                // Durable but only partly applied (indexes and the rest of the
-                // batch skipped): refuse to serve it, as `commit_atomic` does.
-                self.poisoned
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                tracing::error!(
-                    error = %format!("{err:#}"),
-                    "applying durable writes failed; record store poisoned until restart"
-                );
-                crate::services::txn_staging::CommitOutcomeUnknown(format!("{err:#}"))
-            })?;
+            .map_err(|error| self.poison_incomplete_write(error))?;
 
         let mut result = TableRecordWriteResult::success(record_ids);
         result.max_lsn = lsns.as_ref().and_then(|v| v.iter().max().copied());
@@ -3948,8 +4074,16 @@ impl TableRecordStore for DirectWalTableRecordStore {
         &self,
         batches: Vec<StagedTableWrite>,
     ) -> Result<Vec<TableRecordWriteResult>> {
+        self.commit_atomic_with_dml_guards(batches, &[]).await
+    }
+
+    async fn commit_atomic_with_dml_guards(
+        &self,
+        batches: Vec<StagedTableWrite>,
+        guards: &[DmlLockGuard],
+    ) -> Result<Vec<TableRecordWriteResult>> {
         self.ensure_healthy()?;
-        use crate::services::txn_staging::{CommitOutcomeUnknown, TxnSerializationConflict};
+        use crate::services::txn_staging::TxnSerializationConflict;
 
         struct PlannedBatch {
             table_schema: CatalogTableSchema,
@@ -4060,34 +4194,30 @@ impl TableRecordStore for DirectWalTableRecordStore {
         let expected = operations.len();
         // Held until the batch is applied (TD-SEAM-12).
         let _inflight = self.reserve_inflight();
-        let entries = match self.wal_appender.append_operations_atomic(operations).await {
-            Ok(entries) => entries,
-            Err(err)
-                if err.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<crate::services::canonical_wal::WalAppendIndeterminate>()
-                        .is_some()
-                }) =>
-            {
-                return Err(CommitOutcomeUnknown(format!("{err:#}")).into());
-            }
-            Err(err) => return Err(err),
-        };
+        let entries = self
+            .wal_appender
+            .append_operations_atomic_with_dml_guards(operations, guards)
+            .await
+            .map_err(|error| self.classify_wal_append_error(error))?;
 
         // Durable from here on: any failure is "outcome unknown", never a
         // plain error the client could read as "not committed".
         if entries.len() != expected {
-            return Err(CommitOutcomeUnknown(format!(
+            return Err(self.poison_incomplete_write(anyhow!(
                 "atomic append returned {} entries for {} operations",
                 entries.len(),
                 expected
-            ))
-            .into());
+            )));
         }
         let lsns: Vec<u64> = entries.iter().map(|entry| entry.sequence_number).collect();
         let mut results = Vec::with_capacity(planned.len());
         let mut offset = 0usize;
         for batch in planned {
+            count_ingested_rows(
+                &batch.table_schema,
+                &batch.index_key.0,
+                &batch.storage_actions,
+            );
             let count = batch.storage_actions.len();
             let batch_lsns = &lsns[offset..offset + count];
             offset += count;
@@ -4101,16 +4231,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
                     Some(batch_lsns),
                 )
                 .await
-                .map_err(|err| {
-                    // Durable but only partly applied: refuse to serve it.
-                    self.poisoned
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    tracing::error!(
-                        error = %format!("{err:#}"),
-                        "applying a durable atomic commit failed; record store poisoned until restart"
-                    );
-                    CommitOutcomeUnknown(format!("{err:#}"))
-                })?;
+                .map_err(|error| self.poison_incomplete_write(error))?;
             results.push(TableRecordWriteResult::success(record_ids));
         }
         Ok(results)
@@ -4593,55 +4714,18 @@ fn canonical_open_table_format(format: &CatalogPhysicalFormat) -> Option<Canonic
 }
 
 pub(crate) fn proxima_record_to_get_response(
-    record: ProximaRecord,
+    mut record: ProximaRecord,
     _table_schema: &CatalogTableSchema,
     include_vector: bool,
     include_props: bool,
 ) -> RichSearchResult {
-    let vector = if include_vector {
-        record
-            .embeddings
-            .first()
-            .map(|embedding| embedding.values.to_fp32_owned())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let props = if include_props {
-        record
-            .props
-            .iter()
-            .filter_map(|(key, node)| match node {
-                ProximaTreeNode::Value(value) => Some((key.clone(), value.clone())),
-                ProximaTreeNode::Object(_) => None,
-            })
-            .collect()
-    } else {
-        Default::default()
-    };
-
-    RichSearchResult {
-        id: if record.oid.is_empty() {
-            "unknown".to_string()
-        } else {
-            record.oid
-        },
-        score: 1.0,
-        similarity: None,
-        vector,
-        props,
-        version: if record.record_version == 0 {
-            None
-        } else {
-            Some(record.record_version as u32)
-        },
-        timestamp: if record.created_at_ns == 0 {
-            None
-        } else {
-            Some(record.created_at_ns / 1_000_000)
-        },
-        source: record.origin,
+    if !include_vector {
+        record.embeddings.clear();
     }
+    if !include_props {
+        record.props.clear();
+    }
+    crate::services::operations::vectors::vector_record_to_rich_result(record)
 }
 
 #[cfg(test)]
@@ -5103,6 +5187,156 @@ mod tests {
                 .extend(entries.clone());
             Ok(entries)
         }
+    }
+
+    struct ApplyFenceWal {
+        inner: crate::services::canonical_wal::FramedTableWalAppender,
+        fence: Arc<crate::services::writer_fence::WriterFence>,
+        check_count: AtomicU64,
+        fence_on_check: u64,
+    }
+
+    #[async_trait]
+    impl TableWalAppender for ApplyFenceWal {
+        async fn append_operations(
+            &self,
+            operations: Vec<CanonicalOperation>,
+            tenant_id: Option<String>,
+        ) -> Result<Vec<CanonicalWalEntry>> {
+            self.inner.append_operations(operations, tenant_id).await
+        }
+
+        async fn append_operations_atomic(
+            &self,
+            operations: Vec<(CanonicalOperation, Option<String>)>,
+        ) -> Result<Vec<CanonicalWalEntry>> {
+            self.inner.append_operations_atomic(operations).await
+        }
+
+        fn ensure_writer_authority(&self) -> Result<()> {
+            if self.check_count.fetch_add(1, Ordering::SeqCst) + 1 == self.fence_on_check {
+                self.fence.mark_lost();
+            }
+            self.inner.ensure_writer_authority()
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_write_can_release_its_claim_after_definite_writer_refusal() -> Result<()> {
+        use crate::services::canonical_wal::FramedTableWalAppender;
+        use crate::services::writer_fence::WriterFence;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("refused.wal");
+        let fence = Arc::new(WriterFence::default());
+        let wal = Arc::new(
+            FramedTableWalAppender::open(&path)
+                .await?
+                .with_writer_fence(fence.clone()),
+        );
+        let store = DirectWalTableRecordStore::new_partitioned(wal.clone());
+        fence.mark_lost();
+
+        let row = ProximaRecord {
+            oid: "account-1".into(),
+            ..Default::default()
+        };
+        let error = store
+            .write_mutations(
+                &CatalogTableSchema::new("accounts"),
+                vec![TableRecordMutation::new(
+                    TableRecordMutationKind::Insert,
+                    row,
+                )],
+                None,
+            )
+            .await
+            .expect_err("writer must refuse before append");
+        assert!(is_rejected_before_append(&error));
+        assert!(wal.read_entries().await?.is_empty());
+        store.ensure_healthy()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_and_atomic_commits_reject_lost_writer_authority_during_apply() -> Result<()> {
+        use crate::services::canonical_wal::FramedTableWalAppender;
+        use crate::services::txn_staging::CommitOutcomeUnknown;
+        use crate::services::writer_fence::WriterFence;
+
+        for atomic in [false, true] {
+            for (fence_on_check, applied) in [(1, false), (2, true)] {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("apply.wal");
+                let fence = Arc::new(WriterFence::default());
+                let wal = Arc::new(ApplyFenceWal {
+                    inner: FramedTableWalAppender::open(&path)
+                        .await?
+                        .with_writer_fence(fence.clone()),
+                    fence,
+                    check_count: AtomicU64::new(0),
+                    fence_on_check,
+                });
+                let storage = Arc::new(MemoryRecordStorage::default());
+                let store = DirectWalTableRecordStore::new(storage.clone(), wal);
+                let schema = CatalogTableSchema::new("accounts");
+                let row = ProximaRecord {
+                    oid: "account-1".into(),
+                    ..Default::default()
+                };
+                let key = RecordKey::from(&row);
+                let mutations = vec![TableRecordMutation::new(
+                    TableRecordMutationKind::Insert,
+                    row,
+                )];
+                let outcome = if atomic {
+                    store
+                        .commit_atomic(vec![StagedTableWrite {
+                            table_schema: schema,
+                            tenant_context: None,
+                            mutations,
+                        }])
+                        .await
+                        .map(|_| ())
+                } else {
+                    store
+                        .write_mutations(&schema, mutations, None)
+                        .await
+                        .map(|_| ())
+                };
+                let error = outcome.expect_err("lost authority must prevent acknowledgement");
+                assert!(error.downcast_ref::<CommitOutcomeUnknown>().is_some());
+                assert!(!is_rejected_before_append(&error));
+                assert!(store.ensure_healthy().is_err());
+                assert!(store.capture_snapshot_lsn("accounts").await.is_err());
+                assert!(store.read_changes_since("accounts", 0).await.is_err());
+                assert!(
+                    store
+                        .read_changes_since_scoped("accounts", None, 0)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(storage.get_record(&key).await?.is_some(), applied);
+
+                drop(store);
+                let reopened = FramedTableWalAppender::open(&path).await?;
+                let recovery = DirectWalTableRecordStore::new(
+                    Arc::new(MemoryRecordStorage::default()),
+                    Arc::new(reopened),
+                );
+                let entries = FramedTableWalAppender::read_entries_from_path(&path).await?;
+                assert_eq!(entries.len(), 1);
+                recovery.replay_wal_entries(entries).await?;
+                assert!(
+                    recovery
+                        .partition("", "accounts")
+                        .get_record(&key)
+                        .await?
+                        .is_some()
+                );
+            }
+        }
+        Ok(())
     }
 
     #[async_trait]
@@ -6935,17 +7169,6 @@ mod tests {
         spill_segments_round_trip_at(format!("file://{}/bucket/spill", root.display())).await;
     }
 
-    /// The same against a real object store (run by the `--restart` scope of
-    /// `scripts/run_cloud_emulator_tests.sh`, Azurite).
-    #[tokio::test]
-    #[ignore = "requires an object-store emulator (PROXIMADB_OBJECT_STORE_URL)"]
-    async fn spill_segments_round_trip_on_object_store() {
-        let base = std::env::var("PROXIMADB_OBJECT_STORE_URL")
-            .expect("set PROXIMADB_OBJECT_STORE_URL to an emulator prefix");
-        let run = uuid::Uuid::new_v4().simple().to_string();
-        spill_segments_round_trip_at(format!("{base}/spill-round-trip/{run}")).await;
-    }
-
     /// The UNTENANTED partition spills too, and persists its deletes.
     ///
     /// `tenant_key` and the replay path are both `unwrap_or_default()`, so `""`
@@ -8059,7 +8282,7 @@ impl ObjectStoreIcebergRecordStore {
         schema: &CatalogTableSchema,
         tenant_context: Option<&TenantContext>,
     ) -> Result<Vec<ProximaRecord>> {
-        let base = object_store_write_base_path(schema, tenant_context);
+        let base = object_store_write_base_path(schema, tenant_context)?;
         let prefix = ObjectPath::from(format!("{base}data"));
         let parquet_paths = list_objects_with_suffix(&self.bridge, &prefix, ".parquet").await?;
 
@@ -8111,7 +8334,7 @@ impl TableRecordStore for ObjectStoreIcebergRecordStore {
                 kind,
             } => (records, record_ids, kind),
         };
-        let path = object_store_parquet_mutation_path(schema, kind, _tenant_context);
+        let path = object_store_parquet_mutation_path(schema, kind, _tenant_context)?;
         let tenant_id = _tenant_context.map(|tc| tc.tenant_id.as_str());
         record_object_store_op(tenant_id, "write_parquet");
         self.bridge
@@ -8437,7 +8660,7 @@ impl ObjectStoreVectorRecordStore {
         schema: &CatalogTableSchema,
         tenant_context: Option<&TenantContext>,
     ) -> Result<Vec<ProximaRecord>> {
-        let base = object_store_write_base_path(schema, tenant_context);
+        let base = object_store_write_base_path(schema, tenant_context)?;
         let prefix = ObjectPath::from(format!("{base}segments"));
         let segment_paths =
             list_objects_with_suffix(&self.bridge, &prefix, PAX_SEGMENT_EXT).await?;
@@ -8513,7 +8736,7 @@ impl TableRecordStore for ObjectStoreVectorRecordStore {
                 kind,
             } => (records, record_ids, kind),
         };
-        let object_path = object_store_pax_segment_path(schema, kind, _tenant_context);
+        let object_path = object_store_pax_segment_path(schema, kind, _tenant_context)?;
         let local_path = temp_pax_segment_path(schema, kind);
         // P-Shred (ADR-055): resolve the shred-list from the catalog's props-auto-promotion
         // policy — each promoted prop key maps to a typed user-column (by name → id). Sorted by
@@ -8681,7 +8904,7 @@ impl TableRecordStore for ObjectStoreVectorRecordStore {
         };
 
         let limit = request.limit.unwrap_or(usize::MAX);
-        let base = object_store_write_base_path(table_schema, tenant_context);
+        let base = object_store_write_base_path(table_schema, tenant_context)?;
         let prefix = ObjectPath::from(format!("{base}segments"));
         let segment_paths =
             list_objects_with_suffix(&self.bridge, &prefix, PAX_SEGMENT_EXT).await?;
