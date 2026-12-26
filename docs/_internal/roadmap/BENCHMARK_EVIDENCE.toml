@@ -2066,7 +2066,7 @@ notes = "SIFT: quant_matrix_sift_shortlist_compacted_eval with PROXIMADB_SIFT_DA
 
 [[claims]]
 id = "pax_disk_cache_default_over_object_store"
-claim = "Disk cache with nothing configured (on by default over an object store, cache_on_write all), against the same server with the cache off: 100,000 arXiv abstract embeddings (768-d, normalized, L2), one 403.8 MB SST segment on a local MinIO, top-10, 100 queries per phase, one run. GETs per query: 3.52 after the write, 3.51 after a restart with the cache on disk, 11.38 with the cache off. MB read per query: 2.42, 2.53, 28.39. Recall@10: 0.986, 0.983, 0.988. The cache held 87.4 MB. Segment-invariants hit ratio 1.0 in both phases with the cache. With cache_on_write invariant (an earlier commit) the restart phase took 9.21 GETs per query and the cache grew to 3.96 GB."
+claim = "Disk cache with nothing configured (on by default over an object store, cache_on_write all), against the same server with the cache off: 100,000 arXiv abstract embeddings (768-d, normalized, L2), one 403.8 MB SST segment on a local MinIO, top-10, 100 queries per phase, one run. GETs per query: 3.52 after the write, 3.51 after a restart with the cache on disk, 11.38 with the cache off. MB read per query: 2.42, 2.53, 28.39. Recall@10: 0.986, 0.983, 0.988. The cache held 87.4 MB. Requests at start-up after the restart, with the replay of hot ranges on: 1. Segment-invariants hit ratio 1.0 in both phases with the cache. With cache_on_write invariant (an earlier commit) the restart phase took 9.21 GETs per query and the cache grew to 3.96 GB."
 metric = "GETs/query, bytes/query, recall@10, bytes on disk"
 status = "measured"
 asserted_in = [
@@ -2077,5 +2077,5 @@ bench_command = "scripts/bench/sift1m_get_reduction.py --binary target/release/p
 artifact = "docs/10-quality/td/TD-CACHE-9-persistent-pax-warm-tier.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2; server and MinIO on the same shared development machine: counts, bytes and recall are the claim, latency is not"
 date = "2026-12-26"
-version = "feat/disk-cache-default-on @ 31a290a0f, cargo build --release --features aws,proximadb/io-trace. The comparison with invariant: @ 0eebe34ea, same command"
-notes = "Corpus: the first 100,000 rows of the arXiv 768-d Parquet file, queries the rows after them, exact ground truth. Each phase uses its own 100 queries, so recall differs between phases by query set. Real S3 and Azure were not measured."
+version = "feat/disk-cache-default-on @ 376a59f76, cargo build --release --features aws,proximadb/io-trace. The comparison with invariant: @ 0eebe34ea, same command"
+notes = "Corpus: the first 100,000 rows of the arXiv 768-d Parquet file, queries the rows after them, exact ground truth. The phase with the cache off sets PROXIMADB_CACHE_PREFILL=0; the others leave it unset. Each phase uses its own 100 queries, so recall differs between phases by query set. Real S3 and Azure were not measured."
