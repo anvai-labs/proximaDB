@@ -1060,18 +1060,7 @@ impl PersistentByteStore {
                 .map(|(_, meta)| meta),
         };
         if let Some(meta) = meta {
-            let (class, file_len) = (meta.class as usize, meta.file_len);
-            if let Some(old) = self.inner.entries.insert(key.clone(), Arc::new(meta)) {
-                self.inner
-                    .resident_bytes
-                    .fetch_sub(old.file_len, Ordering::Relaxed);
-                self.inner.class_resident_bytes[old.class as usize]
-                    .fetch_sub(old.file_len, Ordering::Relaxed);
-            }
-            self.inner
-                .resident_bytes
-                .fetch_add(file_len, Ordering::Relaxed);
-            self.inner.class_resident_bytes[class].fetch_add(file_len, Ordering::Relaxed);
+            self.index(key.clone(), meta);
         }
         self.finish_admission(&key, guard).await
     }
@@ -1279,20 +1268,7 @@ impl PersistentByteStore {
                 }
                 match read_entry_metadata(&path) {
                     Ok((key, meta)) => {
-                        let file_len = meta.file_len;
-                        let class = meta.class;
-                        if let Some(old) = self.inner.entries.insert(key, Arc::new(meta)) {
-                            self.inner
-                                .resident_bytes
-                                .fetch_sub(old.file_len, Ordering::Relaxed);
-                            self.inner.class_resident_bytes[old.class as usize]
-                                .fetch_sub(old.file_len, Ordering::Relaxed);
-                        }
-                        self.inner
-                            .resident_bytes
-                            .fetch_add(file_len, Ordering::Relaxed);
-                        self.inner.class_resident_bytes[class as usize]
-                            .fetch_add(file_len, Ordering::Relaxed);
+                        self.index(key, meta);
                     }
                     Err(_) => {
                         let _ = std::fs::remove_file(path);
@@ -1425,6 +1401,22 @@ impl PersistentByteStore {
                 let _ = std::fs::remove_file(path);
             }
         }
+    }
+
+    /// Index `meta` and count its bytes, in place of what `key` named before.
+    fn index(&self, key: String, meta: EntryMeta) {
+        let (class, file_len) = (meta.class as usize, meta.file_len);
+        if let Some(old) = self.inner.entries.insert(key, Arc::new(meta)) {
+            self.inner
+                .resident_bytes
+                .fetch_sub(old.file_len, Ordering::Relaxed);
+            self.inner.class_resident_bytes[old.class as usize]
+                .fetch_sub(old.file_len, Ordering::Relaxed);
+        }
+        self.inner
+            .resident_bytes
+            .fetch_add(file_len, Ordering::Relaxed);
+        self.inner.class_resident_bytes[class].fetch_add(file_len, Ordering::Relaxed);
     }
 
     fn remove_indexed(&self, key: &str, delete_file: bool) -> bool {
