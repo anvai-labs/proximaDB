@@ -14,7 +14,7 @@ result unless:
 
 It measures three distinct states with fresh result/DRAM caches:
 
-1. post-write: cache_on_write=all, before restart;
+1. post-write: cache_on_write=all unless --cache-on-write, before restart;
 2. local_disk_warm: restart with the persistent local-disk tier; and
 3. object_cold: restart without the local-disk tier (diagnostic baseline).
 
@@ -2374,6 +2374,10 @@ CENTROID_DIRECTORY_GATES = (
 )
 
 
+# The disk cache the server chooses when neither its path nor its budget is set.
+SERVER_DEFAULT_LOCAL_DISK = "server-default"
+
+
 class OwnedServer:
     def __init__(
         self,
@@ -2381,7 +2385,8 @@ class OwnedServer:
         config: Path,
         server: str,
         log_path: Path,
-        local_disk_path: Path | None,
+        local_disk_path: Path | str | None,
+        cache_on_write: str = "all",
         ivf_k: int | None = None,
         n_comp: int | None = None,
         nprobe: int | None = None,
@@ -2405,6 +2410,7 @@ class OwnedServer:
         self.server = server
         self.log_path = log_path
         self.local_disk_path = local_disk_path
+        self.cache_on_write = cache_on_write
         self.ivf_k = ivf_k
         self.n_comp = n_comp
         self.nprobe = nprobe
@@ -2433,7 +2439,7 @@ class OwnedServer:
             {
                 "PROXIMADB_COUNT_FS_IO": "1",
                 "PROXIMADB_CACHE_PREFILL": "0",
-                "PROXIMADB_CACHE_ON_WRITE": "all",
+                "PROXIMADB_CACHE_ON_WRITE": self.cache_on_write,
                 "PROXIMADB_L0_COMPACTION_ENABLED": "1",
             }
         )
@@ -2587,7 +2593,10 @@ class OwnedServer:
                     "AZURE_STORAGE_ACCOUNT_NAME": "devstoreaccount1",
                 }
             )
-        if self.local_disk_path is not None:
+        if self.local_disk_path is None:
+            # Unset would mean the server's own default: on, over an object store.
+            environment["PROXIMADB_CACHE_LOCAL_DISK_MAX_GB"] = "0"
+        elif self.local_disk_path != SERVER_DEFAULT_LOCAL_DISK:
             environment["PROXIMADB_CACHE_LOCAL_DISK_PATH"] = str(self.local_disk_path)
             environment["PROXIMADB_CACHE_LOCAL_DISK_MAX_GB"] = "10"
         self.log_file = self.log_path.open("wb")
@@ -3410,6 +3419,12 @@ def main() -> int:
             "footers; the current writer emits 1 (post-collapse single layout)"
         ),
     )
+    parser.add_argument("--cache-on-write", choices=("none", "invariant", "all"), default="all")
+    parser.add_argument(
+        "--default-local-disk",
+        action="store_true",
+        help="leave the disk cache's path and budget unset, to measure the server's default",
+    )
     parser.add_argument("--post-write-max-gets", type=float, default=12.5)
     parser.add_argument("--local-warm-max-gets", type=float, default=12.5)
     parser.add_argument("--object-cold-max-gets", type=float, default=20.0)
@@ -3913,7 +3928,9 @@ def main() -> int:
         ),
     )
     server_url = f"http://127.0.0.1:{args.port}"
-    local_disk = root / "local-disk-cache"
+    local_disk = (
+        SERVER_DEFAULT_LOCAL_DISK if args.default_local_disk else root / "local-disk-cache"
+    )
     backend_profile = (
         "azure_blob_azurite"
         if args.azurite
@@ -4006,6 +4023,7 @@ def main() -> int:
                 else "local_pax_footer"
             ),
             "local_disk_path": str(local_disk),
+            "cache_on_write": args.cache_on_write,
             "range_planner": {
                 "profile": "azure",
                 # TD-TIER-1 SC0: derive from the CLI args — this block predates
@@ -4116,6 +4134,7 @@ def main() -> int:
                 server=server_url,
                 log_path=root / log_name,
                 local_disk_path=disk,
+                cache_on_write=args.cache_on_write,
                 ivf_k=args.ivf_k,
                 n_comp=args.n_comp,
                 nprobe=args.nprobe,

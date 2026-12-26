@@ -867,9 +867,9 @@ def write_config(
     # only registrations), which degrades every grant ("no persistent local
     # store is configured" — READY unreachable) and starves the idle clock
     # (read hits come only from store reads), so the reclaim sweep would
-    # release BOTH grants on age alone. The default budget (half of the free disk, at most 100 GiB) is
-    # non-zero, so the path alone arms the store. Real local disk, not
-    # tmpfs (runbook "what NOT to do").
+    # release BOTH grants on age alone. The default budget (half of the free
+    # disk, at most 100 GiB) is non-zero, so the path alone arms the store.
+    # Real local disk, not tmpfs (runbook "what NOT to do").
     cache_local_disk = root / "local-disk-cache"
     pool_lines = [
         "# TD-TIER-1 SC6 (2b): ONE shared pool for every tenant's grants.",

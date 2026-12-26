@@ -19,7 +19,7 @@
 
 D1 optional persistent L2 behind `TenantCache` (L2 hit promotes to DRAM; authoritative load writes
 through); D2 persistent control/Region-A entries behind `SegmentInvariantsCache` with default-on
-coarse metadata insertion; D3 TOML+env path/budget config (unset disables L2); D4 exact Prometheus
+coarse metadata insertion; D3 TOML+env path/budget config (unset: on over an object store since 2026-12-25, off otherwise); D4 exact Prometheus
 hit/miss/resident families with bounded `tier` labels; D5 env-gate registry + template; D6 writer
 installs byte-identical PAX regions only after final publication (`none/invariant/all` policy);
 SEARCH-3 physical GET counting corrected (filesystem `read_ranges` counts N, not 1) with bounded
