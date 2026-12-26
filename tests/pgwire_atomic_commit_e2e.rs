@@ -14,8 +14,7 @@
 //! 5. INSERT … SELECT inside an atomic transaction is refused (0A000), because
 //!    the table-write executor would bypass staging.
 //!
-//! Run with `PROXIMADB_OLTP_ATOMIC_COMMIT=0` to see 1–2 fail on the legacy
-//! replay path (that is the defect this closes).
+//! The replay is gone: these hold with `PROXIMADB_OLTP_ATOMIC_COMMIT=0` too.
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
@@ -478,6 +477,47 @@ fn implicit_unit_outcome_unknown_simple() {
 #[test]
 fn implicit_unit_outcome_unknown_extended() {
     implicit_unit_outcome_unknown_closes_the_connection(true);
+}
+
+/// The writes that do not stage and are no plain DML statement report the same,
+/// also with the gate off, its default.
+fn direct_write_outcome_unknown_is_fatal(write: impl FnOnce(&str) -> String + Send + 'static) {
+    if !fault_seam_available() {
+        return;
+    }
+    // One process per test, and no thread of this one runs yet.
+    unsafe { std::env::set_var(GATE, "0") };
+    run(async move {
+        let server = Server::start().await.expect("server");
+        let client = server.connect().await;
+        let t = labels_table(&client, "acct").await;
+        client
+            .batch_execute(&format!(
+                "INSERT INTO {t} (id, label) VALUES (1, 'a'), (2, 'b')"
+            ))
+            .await
+            .expect("rows");
+        server.arm_fault("fail_sync");
+        let mut wire = pg_wire::Wire::connect(&server.0, None).await;
+        wire.send(b'Q', &pg_wire::cstr(&write(&t))).await;
+        let messages = wire.until(b'E').await;
+        let last = messages.last().expect("the server answered");
+        assert_eq!(last.severity(), "FATAL");
+        assert_eq!(last.sqlstate(), "08007");
+        assert!(wire.at_end().await, "nothing follows the FATAL error");
+    });
+}
+
+#[test]
+fn truncate_outcome_unknown_is_fatal() {
+    direct_write_outcome_unknown_is_fatal(|t| format!("TRUNCATE {t}"));
+}
+
+#[test]
+fn explain_analyze_of_a_write_outcome_unknown_is_fatal() {
+    direct_write_outcome_unknown_is_fatal(|t| {
+        format!("EXPLAIN ANALYZE INSERT INTO {t} (id, label) VALUES (3, 'c'), (4, 'd')")
+    });
 }
 
 /// Autocommit keeps the wire contract: command tags report affected rows and a
