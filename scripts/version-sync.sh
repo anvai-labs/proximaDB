@@ -208,6 +208,21 @@ elif len(vals)==1: print(next(iter(vals)))
 else: print("<MIXED-LOCK:"+",".join(f"{v}={len(n)} crate(s)" for v,n in sorted(vals.items()))+">")' "$file" 2>/dev/null \
         || echo "<UNPARSEABLE-$file>")
       ;;
+    # The lock of a crate outside the root workspace that depends on it by path.
+    # Its own packages keep their own version, so only the crates the root lock
+    # lists as members are compared.
+    cargo_lock_path_deps)
+      out=$(python3 -c 'import sys,tomllib
+def local(path):
+    with open(path,"rb") as fh: d=tomllib.load(fh)
+    return {p["name"]:p["version"] for p in d.get("package") or [] if "source" not in p}
+members=local(sys.argv[2])
+vals={v for n,v in local(sys.argv[1]).items() if n in members}
+if not vals: print("<NO-WORKSPACE-CRATES-IN-LOCK>")
+elif len(vals)==1: print(vals.pop())
+else: print("<MIXED-LOCK:"+",".join(sorted(vals))+">")' "$file" "$REPO_ROOT/Cargo.lock" 2>/dev/null \
+        || echo "<UNPARSEABLE-$file>")
+      ;;
     # F9: a maven client manifest. Was stale at 0.2.0 and invisible, while the
     # script's header claimed "all version strings across the codebase".
     #
@@ -320,6 +335,9 @@ cmd_check() {
     # `cargo metadata --locked` runs on every PR (ci.yml) and rejects a lock that
     # disagrees with the manifests, so the lock is part of the release contract.
     "Cargo.lock:cargo_lock_members"
+    # native-reader.yml builds these with --locked.
+    "integrations/anvai-reader/Cargo.lock:cargo_lock_path_deps"
+    "integrations/anvai-reader/qualification/native-sql/Cargo.lock:cargo_lock_path_deps"
     # F9: these two were stale at 0.2.0 and unwatched. python-queue-embedded is a
     # maturin-built [project] WITH a version (unlike python-embedded, which has
     # none by design and is excluded above with its reason).
@@ -979,7 +997,7 @@ PYEOF
     python3 -c "$POM_EDIT_PY" "$REPO_ROOT/clients/java-embedded/pom.xml" "$version" write || exit 1
   fi
 
-  # 14. Cargo.lock LAST, because it is derived from every manifest edited above.
+  # 14. The Cargo.lock files LAST, because they are derived from every manifest edited above.
   #     Without this, `set` produced a tree that `check` PASSED and
   #     `cargo metadata --locked` (ci.yml, merge-blocking) REJECTED with
   #     "cannot update the lock file ... because --locked was passed" -- so the
@@ -987,15 +1005,18 @@ PYEOF
   #     cannot reach the network mid-release: every workspace member is a path
   #     dep, so re-resolving their versions needs no registry access.
   if command -v cargo >/dev/null 2>&1; then
-    if cargo update --workspace --offline --manifest-path "$REPO_ROOT/Cargo.toml" >/dev/null 2>&1; then
-      echo "  [SET]  Cargo.lock (cargo update -w --offline) -> $version"
-    else
-      echo "Error: Cargo.lock NOT refreshed (cargo update -w --offline failed)." >&2
-      echo "       Every manifest above is bumped, so the tree is INCONSISTENT:" >&2
-      echo "       cargo metadata --locked is merge-blocking and will reject it." >&2
-      echo "       Re-run cargo update -w yourself, then version-sync.sh check." >&2
-      exit 1
-    fi
+    local lock_dir
+    for lock_dir in "" "integrations/anvai-reader/" "integrations/anvai-reader/qualification/native-sql/"; do
+      if cargo update --workspace --offline --manifest-path "$REPO_ROOT/${lock_dir}Cargo.toml" >/dev/null 2>&1; then
+        echo "  [SET]  ${lock_dir}Cargo.lock (cargo update -w --offline) -> $version"
+      else
+        echo "Error: ${lock_dir}Cargo.lock NOT refreshed (cargo update -w --offline failed)." >&2
+        echo "       Every manifest above is bumped, so the tree is INCONSISTENT:" >&2
+        echo "       CI builds with --locked and will reject it." >&2
+        echo "       Re-run cargo update -w yourself, then version-sync.sh check." >&2
+        exit 1
+      fi
+    done
   else
     echo "Error: cargo not on PATH, so Cargo.lock was NOT refreshed." >&2
     echo "       The manifests above are bumped and the lock is stale." >&2
@@ -1004,6 +1025,9 @@ PYEOF
 
   echo ""
   echo "Done. Run 'bash scripts/version-sync.sh check' to verify."
+  echo "Two generated files carry the version too and are not checked here:"
+  echo "  UPDATE_OPENAPI_SPEC=1 cargo test -p proximadb --test openapi_spec_gen"
+  echo "  make gen-rust-sdk"
 }
 
 # Release gate (TD-RELTAG-1). Accepts the tag as pushed (`v0.4.1`,

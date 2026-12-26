@@ -4,6 +4,24 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-26
+
+**Upgrade:** start 0.8.0 with an empty data directory or object-store prefix and
+load the data again. Opening a 0.7.0 data directory with 0.8.0 has not been
+tested as a whole, and collections on the three removed engines cannot be
+opened. Where an entry below says what a change does to data stored before, it
+describes that change by itself.
+
+**Also in this release, merged before entries were written here (2026-12-22):**
+the VIPER, SWIFT and CEDAR engines are removed; HELIX is Experimental until
+TD-HELIX-2 and TD-HELIX-3 are fixed; SQL text is limited to 1 MiB and 32,768
+tokens per statement (`54001`); `config/cloud-object-store.toml` needs a mounted
+volume for the SQL and document WAL and three new environment variables
+(TD-RELWAL-1); the WAL's durability mode can be declared (`durability_mode`);
+REST v2 graph impact analysis is scoped to the tenant; a collection name that
+is taken answers 409; nineteen Cargo features are removed, `sql_frontend`
+among them; building from source needs Rust 1.99. `docs/release-notes/v0.8.0.md` describes them.
+
 **Fixed (SDK search filters):** the Go, Node and Rust SDKs sent a search filter
 under a key the REST search route does not read, so a filtered search returned
 unfiltered rows with no error. They now send the route's typed `filters` list,
@@ -106,9 +124,6 @@ one of the collection's own columns (`oid`, `embedding`, `tenant_id`,
 Check UPDATE and DELETE first: `WHERE tenant_id <> 'x'` now compares the
 collection's owner and can match every row. Read the field in a SELECT with
 `props->>'tenant_id'`.
-
-**Changed:** the `metadata` column of the SQL function `vector_search()` is plain
-JSON, `{"lang":"en"}`, and not `{"lang":{"String":"en"}}`.
 
 **Changed (recall, SST):** compaction ranks the cells of a segment in 64
 dimensions, where it used 10 to 14. Searches over compacted text embeddings
