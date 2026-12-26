@@ -49,7 +49,9 @@ more faults that showed only when it was full:
 Limits: a second pass over the same keys, soon after the first, counts as use, so a repeated
 scan can displace entries; a share is equal, not weighted by tier; an idle tenant's entries keep its share until the
 others stop needing room or its collections are dropped; survivor ranges still yield to
-invariants of the same owner, whatever their age. The criteria below are about the DRAM caches and
+invariants of the same owner, whatever their age; an entry larger than a share goes first, even one in
+heavy use; for a tenant that is itself named `tenants`, each collection counts as an owner.
+The criteria below are about the DRAM caches and
 stay open.
 
 == Acceptance criteria
