@@ -18,14 +18,19 @@
 //!     .lte("price", 500)
 //!     .build();
 //!
-//! // Complex filter with AND/OR
-//! let filter = FilterBuilder::new()
+//! // Complex filter with AND/OR. The REST search route takes conditions that
+//! // all have to hold, so a search refuses a filter with an OR group.
+//! let with_or = FilterBuilder::new()
 //!     .eq("status", "active")
 //!     .and()
 //!     .group(|f| f.eq("category", "tech").or().eq("category", "science"))
 //!     .build();
 //!
-//! // Use with search
+//! // Use with search: an AND-only filter
+//! let filter = FilterBuilder::new()
+//!     .eq("status", "active")
+//!     .in_list("category", vec!["tech", "science"])
+//!     .build();
 //! let results = client.collection("items")
 //!     .search()
 //!     .vector(&query)

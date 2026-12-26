@@ -332,7 +332,8 @@ export class SearchBuilder {
   }
 
   /**
-   * Add an exists filter condition
+   * Add an exists filter condition. The REST search route has no such
+   * operator: `execute` refuses a search that carries one.
    */
   filterExists(field: string): SearchBuilder {
     this.ensureFilterBuilder();

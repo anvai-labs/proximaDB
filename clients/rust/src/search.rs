@@ -330,7 +330,8 @@ impl<'a> SearchBuilder<'a> {
         self
     }
 
-    /// Add an exists filter condition
+    /// Add an exists filter condition. The REST search route has no such
+    /// operator: `execute` refuses a search that carries one.
     pub fn filter_exists(mut self, field: impl Into<String>) -> Self {
         self.ensure_filter_builder();
         if let Some(ref mut fb) = self.filter_builder {
