@@ -1412,3 +1412,140 @@ async fn sql_reads_its_own_vector_table_after_a_flush() {
     .await;
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
+
+/// A JSON value a collection acknowledged is there after a crash, whichever way it was
+/// written, and the server starts. The log could once write such a value and not read it, and
+/// then no tenant had a server. The first half runs in a process of its own that aborts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_value_of_a_collection_survives_a_crash_and_a_flush() {
+    const TENANT: &str = "proximadb";
+    const DIR: &str = "TEST_JSON_CRASH_DIR";
+    let docs = "jsoncrash_docs";
+    let shown = async |server: &TestPgServer| {
+        let client = connect_db(server, TENANT).await;
+        let sql = format!("SELECT oid, jj, j FROM {docs} ORDER BY oid");
+        let rows = pg_server::rows_null_as(&client, &sql, "SQL NULL").await;
+        let (http, base) = server.rest_client().expect("rest client");
+        let mut records = Vec::new();
+        for row in &rows {
+            let record: serde_json::Value = http
+                .get(format!(
+                    "{base}/api/v2/collections/{docs}/records/{}",
+                    row[0]
+                ))
+                .header("X-Tenant-ID", TENANT)
+                .send()
+                .await
+                .and_then(|answer| answer.error_for_status())
+                .expect("the record over REST")
+                .json()
+                .await
+                .expect("a JSON answer");
+            records.push(record["props"].clone());
+        }
+        serde_json::json!({ "sql": rows, "rest": records })
+    };
+
+    if let Ok(dir) = std::env::var(DIR) {
+        let server = TestPgServer::start_in_dir(dir.clone().into())
+            .await
+            .expect("server start");
+        let (http, base) = server.rest_client().expect("rest client");
+        let create = serde_json::json!({ "name": docs, "dimension": 2,
+            "distance_metric": "euclidean", "storage_engine": "sst" });
+        post_all(
+            &http,
+            &base,
+            TENANT,
+            [("/api/v2/collections".into(), create)],
+        )
+        .await;
+        let client = connect_db(&server, TENANT).await;
+        let large = format!(r#"{{"text":"{}"}}"#, "x".repeat(200_000));
+        for sql in [
+            format!("ALTER TABLE {docs} ADD COLUMN jj JSONB"),
+            format!("ALTER TABLE {docs} ADD COLUMN j JSON"),
+            format!(
+                "INSERT INTO {docs} (oid, embedding, jj, j) VALUES \
+                 ('values', '[1,2]', '{{\"a\":{{\"b\":[0.1,18446744073709551615]}}}}', '\"1\"'), \
+                 ('null', '[1,2]', 'null', NULL), ('large', '[1,2]', '{large}', NULL)"
+            ),
+            format!("INSERT INTO {docs} (oid, embedding) VALUES ('absent', '[1,2]')"),
+            format!("INSERT INTO {docs} (oid, embedding) VALUES ('update', '[1,2]')"),
+            format!("INSERT INTO {docs} (oid, embedding) VALUES ('upsert', '[1,2]')"),
+            format!("UPDATE {docs} SET jj = '{{\"by\":\"update\"}}' WHERE oid = 'update'"),
+            format!(
+                "INSERT INTO {docs} (oid, embedding, jj) VALUES ('upsert', '[1,2]', '[2]') \
+                 ON CONFLICT (oid) DO UPDATE SET jj = EXCLUDED.jj"
+            ),
+        ] {
+            let short = sql.chars().take(120).collect::<String>();
+            client
+                .batch_execute(&sql)
+                .await
+                .unwrap_or_else(|e| panic!("{short}: {}", pg_server::db_err(&e)));
+        }
+        let insert =
+            format!("INSERT INTO {docs} (oid, embedding, jj) VALUES ('param', '[1,2]', $1)");
+        let insert = client
+            .prepare_typed(&insert, &[tokio_postgres::types::Type::TEXT])
+            .await
+            .expect("prepare");
+        client
+            .execute(&insert, &[&r#"{"by":"param"}"#])
+            .await
+            .expect("insert a parameter");
+        let typed = serde_json::json!({ "records": [{ "id": "rest", "vector": [1.0, 2.0],
+            "props": { "jj": { "type": "jsonb", "value": { "by": ["rest"] } },
+                       "j": { "type": "json", "value": null } } }] });
+        let path = format!("/api/v2/collections/{docs}/records/batch");
+        post_all(&http, &base, TENANT, [(path, typed)]).await;
+        let written = shown(&server).await;
+        std::fs::write(format!("{dir}/written.json"), written.to_string()).expect("write");
+        std::process::abort();
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+        .args(["a_json_value_of_a_collection_survives_a_crash_and_a_flush"])
+        .args(["--exact", "--nocapture"])
+        .env(DIR, dir.path())
+        .output()
+        .expect("the first process");
+    let written = std::fs::read_to_string(dir.path().join("written.json")).unwrap_or_else(|_| {
+        panic!(
+            "the first process failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let written: serde_json::Value = serde_json::from_str(&written).expect("its answer");
+    let value = |oid: &str| {
+        let rows = written["sql"].as_array().expect("rows");
+        let row = rows.iter().find(|row| row[0] == oid);
+        row.unwrap_or_else(|| panic!("no row {oid} in {rows:?}"))[1].clone()
+    };
+    for (oid, expected) in [
+        ("values", r#"{"a":{"b":[0.1,18446744073709551615]}}"#),
+        ("update", r#"{"by":"update"}"#),
+        ("upsert", "[2]"),
+        ("param", r#"{"by":"param"}"#),
+        ("rest", r#"{"by":["rest"]}"#),
+        ("null", "null"),
+        ("absent", "SQL NULL"),
+    ] {
+        assert_eq!(value(oid), expected, "{oid}");
+    }
+
+    let server = TestPgServer::start_in_dir(dir.path().to_path_buf())
+        .await
+        .expect("the server starts on the log of the process that aborted");
+    assert_eq!(shown(&server).await, written, "after the crash");
+    server
+        .db()
+        .force_flush_tenant_collection(TENANT, docs)
+        .await
+        .expect("flush");
+    assert_eq!(shown(&server).await, written, "after the flush");
+    server.shutdown().await;
+}

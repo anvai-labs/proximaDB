@@ -22,6 +22,19 @@ REST v2 graph impact analysis is scoped to the tenant; a collection name that
 is taken answers 409; nineteen Cargo features are removed, `sql_frontend`
 among them; building from source needs Rust 1.99. `docs/release-notes/v0.8.0.md` describes them.
 
+**Fixed (a JSON value could keep the server from starting):** the vector WAL could write
+a JSON value of a collection's record and not read it back. After a stop before the next
+flush the server then exited at every start, for every tenant ("WAL recovery failed").
+0.7.0 does this for a REST record with a typed `json` or `jsonb` value
+(`{"type": "jsonb", "value": …}`). The value is now written, in every binary file, as
+one byte string that is read back as it was; every other kind of value keeps the bytes it
+had. The same fix covers the cold graph store, the unified WAL's frames, and the spill
+files of a compaction (off by default), which had the same fault. **0.8.0 writes a JSON value in this
+new form in every store** (data files, the WALs, the graph's cold store). It reads both
+forms; 0.7.0 cannot read files that 0.8.0 wrote. **A 0.7.0 WAL that already holds such a value and was not flushed cannot be
+recovered**, by 0.8.0 either: the file does not say what types the value has. One
+unreadable WAL file still stops the whole server (TD-WAL-7).
+
 **Fixed (SST search during a compaction, TD-COMPACT-13):** an approximate search
 that ran while a compaction removed its input files could return fewer rows, or
 none, without an error, and the query cache then repeated that answer. A listing

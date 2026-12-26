@@ -7087,6 +7087,7 @@ version = "0.8.0"
 dependencies = [
  "anyhow",
  "arrow-schema",
+ "bincode",
  "dashmap",
  "prost-types",
  "proximadb-kernel",

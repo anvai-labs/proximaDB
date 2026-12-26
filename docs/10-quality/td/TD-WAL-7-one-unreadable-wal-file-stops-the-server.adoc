@@ -1,0 +1,46 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-WAL-7: one collection's unreadable WAL file stops the whole server
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-26).
+| Priority | **HIGH**: every tenant is down until an operator moves the file away, and nothing says which file is safe to move.
+| Component | `src/storage/engine.rs` (the recovery loop that ends with "WAL recovery failed for N collection(s)"), `src/storage/persistence/write_ahead_log/recovery_manager.rs`.
+| Relates to | TD-WALBOOT-1 (boot cost of the same recovery), TD-NOVA-1 (another way to reach it), link:../../12-design/adr/ADR-063-objstore-native-catalog-driven-restartability.adoc[ADR-063] D3 (recovery fails closed).
+| Found | 2026-12-26, by a review of an unrelated change, with the JSON fault described below.
+|===
+
+== Problem
+
+Recovery reads every collection's WAL. When one file cannot be read, the start fails and
+the process exits. Refusing to serve that collection is right: its acknowledged writes
+would be missing. Refusing every other collection and tenant is not needed for that.
+
+== How it was reached
+
+A JSON value in a record of a collection was written to the WAL in bincode, which cannot
+read one back. On 0.7.0 a REST record with a typed value
+(`{"type": "jsonb", "value": {"a": 1}}`) was enough; before 0.8.0 was released, develop also
+reached it from SQL, with a JSON column added to a collection. After a stop without a flush
+the server exited at every start. The write side is fixed in 0.8.0: the two JSON kinds
+of `ProximaValue` have one encoding for binary formats
+(`crates/foundation/proximadb-data-model/src/document_serde.rs`), whose unit tests read
+back a value of every kind.
+
+A WAL file that already holds such a value stays unreadable: it does not say what types
+the value has.
+
+== Wanted
+
+. A collection whose WAL cannot be read is not served: reads and writes on it answer an
+  error that names the cause, and nothing deletes or truncates its WAL.
+. Every other collection is served, and the health answer and a metric show the failed one.
+. An operator can find the file from the log line, and there is a written procedure for it.
+
+== Acceptance
+
+An end-to-end test damages one collection's WAL file, starts the server, reads another
+tenant's collection, gets the error on the damaged one over REST and pgwire, and finds the
+damaged file unchanged after a further restart.

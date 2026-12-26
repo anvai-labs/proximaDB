@@ -23,5 +23,8 @@ proximadb-kernel.workspace = true
 proximadb-proto.workspace = true
 prost-types.workspace = true
 
+[dev-dependencies]
+bincode.workspace = true
+
 [lints]
 workspace = true
