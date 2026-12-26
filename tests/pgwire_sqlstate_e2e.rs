@@ -10495,6 +10495,82 @@ async fn a_typed_parameter_is_read_over_a_published_table() {
     }
 }
 
+/// SQL NULL in a JSON column is NULL whichever statement wrote it, and the JSON
+/// value `null` is a value (TD-JSONNULL-1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_null_written_to_a_json_column_is_null() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    for ty in ["JSON", "JSONB"] {
+        let (table, copy) = (unique("jn"), unique("jc"));
+        client
+            .batch_execute(&format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, j {ty});
+                 CREATE TABLE {copy} (id INT PRIMARY KEY, j {ty});
+                 INSERT INTO {table} VALUES (1, NULL), (3, '{{}}'), (4, '{{}}'), (5, 'null');
+                 INSERT INTO {table} (id) VALUES (2);
+                 UPDATE {table} SET j = NULL WHERE id = 3;
+                 INSERT INTO {table} VALUES (4, '1') ON CONFLICT (id) DO UPDATE SET j = NULL;
+                 INSERT INTO {copy} SELECT * FROM {table}"
+            ))
+            .await
+            .expect("write");
+        for table in [&table, &copy] {
+            for (condition, ids) in [
+                ("IS NULL", vec!["1", "2", "3", "4"]),
+                ("IS NOT NULL", vec!["5"]),
+            ] {
+                let sql = format!("SELECT id FROM {table} WHERE j {condition} ORDER BY id");
+                let (_, rows) = simple_answer(&client, &sql).await;
+                let found: Vec<_> = rows.iter().filter_map(|row| row[0].as_deref()).collect();
+                assert_eq!(found, ids, "{ty}: {sql}");
+            }
+            let deleted = client
+                .execute(&format!("DELETE FROM {table} WHERE j IS NOT NULL"), &[])
+                .await
+                .expect("delete");
+            assert_eq!(deleted, 1, "{ty} {table}");
+        }
+        // A column with a default takes no NULL either.
+        let required = unique("jr");
+        client
+            .batch_execute(&format!(
+                "CREATE TABLE {required} (id INT PRIMARY KEY, j {ty} NOT NULL DEFAULT '{{}}');
+                 INSERT INTO {required} (id) VALUES (1)"
+            ))
+            .await
+            .expect("table");
+        // Only a row that would take the NULL is refused.
+        client
+            .batch_execute(&format!(
+                "INSERT INTO {required} VALUES (3, '{{}}') ON CONFLICT (id) DO UPDATE SET j = NULL;
+                 INSERT INTO {required} VALUES (1, '{{}}')
+                     ON CONFLICT (id) DO UPDATE SET j = NULL WHERE false;
+                 UPDATE {required} SET j = NULL WHERE id = 999"
+            ))
+            .await
+            .expect("no row takes the NULL");
+        for write in [
+            format!("INSERT INTO {required} VALUES (2, NULL)"),
+            format!(
+                "INSERT INTO {required} VALUES (1, '{{}}') ON CONFLICT (id) DO UPDATE SET j = NULL"
+            ),
+            format!(
+                "INSERT INTO {required} VALUES (1, '{{}}') ON CONFLICT (id) DO UPDATE \
+                 SET j = CASE WHEN {required}.id = 1 THEN NULL ELSE {required}.j END"
+            ),
+            format!("UPDATE {required} SET j = NULL WHERE id = 1"),
+        ] {
+            let error = client.batch_execute(&write).await.expect_err(&write);
+            assert_eq!(
+                error.code().map(|code| code.code()),
+                Some("23502"),
+                "{write}"
+            );
+        }
+    }
+}
+
 /// Two upserts store a number or a date read from text where PostgreSQL and
 /// this server before PR #2761 refuse the statement (TD-PGWIRE-PARITY-2). The
 /// rule that refuses a text for such a column has to change this test.

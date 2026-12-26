@@ -713,17 +713,6 @@ fn test_update_assignment_validation_rejects_primary_key_change() {
 }
 
 #[test]
-fn test_update_assignment_validation_rejects_null_for_not_null_column() {
-    let err = DmlService::validate_update_assignments(
-        &[("name".to_string(), SqlValueLiteral::Null)],
-        &update_test_schema(),
-    )
-    .unwrap_err();
-
-    assert!(err.to_string().contains("cannot be NULL"));
-}
-
-#[test]
 fn test_update_assignment_validation_accepts_default_with_catalog_default() {
     DmlService::validate_update_assignments(
         &[("payload".to_string(), SqlValueLiteral::Default)],
@@ -11379,5 +11368,67 @@ fn a_literal_probes_a_key_only_by_its_one_stored_text() {
             "{:?} = {literal:?}",
             column.data_type
         );
+    }
+}
+
+/// NULL is one rule for a column of any type: the row takes it, or is refused
+/// with 23502 when the column is NOT NULL (TD-JSONNULL-1: a JSON column stored
+/// the value `null`).
+#[test]
+fn null_is_stored_or_refused_alike_for_every_column_type() {
+    use proximadb_data_model::TimeUnit::Millisecond;
+    let types = [
+        ProximaType::Boolean,
+        ProximaType::Int8,
+        ProximaType::Int16,
+        ProximaType::Int32,
+        ProximaType::Int64,
+        ProximaType::Float32,
+        ProximaType::Float64,
+        ProximaType::Decimal {
+            precision: 10,
+            scale: 2,
+        },
+        ProximaType::String,
+        ProximaType::Symbol,
+        ProximaType::Binary,
+        ProximaType::Date,
+        ProximaType::Time(Millisecond),
+        ProximaType::Timestamp(Millisecond),
+        ProximaType::TimestampTz(Millisecond),
+        ProximaType::Uuid,
+        ProximaType::Json,
+        ProximaType::Jsonb,
+        ProximaType::Array(Box::new(ProximaType::Int32)),
+        ProximaType::DenseVector {
+            element: proximadb_data_model::VectorElement::Float32,
+            dim: 2,
+        },
+    ];
+    for data_type in types {
+        for nullable in [true, false] {
+            let schema = CatalogTableSchema::new("t")
+                .with_column(CatalogColumn::new(1, "c", data_type.clone()).nullable(nullable));
+            let value = DmlService::literal_to_proxima_value_for_column(
+                "c",
+                &SqlValueLiteral::Null,
+                &schema,
+            )
+            .expect("NULL converts");
+            assert_eq!(value, ProximaValue::Null, "{data_type:?}");
+            let row = std::collections::HashMap::from([("c".to_string(), value)]);
+            let stored = CatalogRow::validate(&schema, row, &RelationalWriteProfile::oltp());
+            if nullable {
+                stored.expect("a nullable column takes NULL");
+            } else {
+                let error = stored.expect_err("NOT NULL");
+                assert_eq!(
+                    proximadb_catalog::relational::find_relational_constraint_violation(&error)
+                        .map(|violation| violation.sqlstate()),
+                    Some("23502"),
+                    "{data_type:?}: {error}"
+                );
+            }
+        }
     }
 }

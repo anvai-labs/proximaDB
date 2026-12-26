@@ -325,11 +325,14 @@ impl CatalogRow {
                     projected.insert(column.name.clone(), value.clone());
                 }
                 None if !column.nullable && column.default_value.is_none() => {
-                    return Err(anyhow!(
-                        "Missing required column '{}' for table '{}'",
-                        column.name,
-                        schema.name
-                    ));
+                    return Err(RelationalConstraintViolation::new(
+                        RelationalConstraintKind::NotNull,
+                        format!(
+                            "Missing required column '{}' for table '{}'",
+                            column.name, schema.name
+                        ),
+                    )
+                    .into());
                 }
                 None if profile.require_all_columns => {
                     return Err(anyhow!(
@@ -358,11 +361,14 @@ impl CatalogRow {
         for column in primary_key {
             match self.values.get(column) {
                 Some(ProximaValue::Null) | None => {
-                    return Err(anyhow!(
-                        "Primary key column '{}' is missing or null for table '{}'",
-                        column,
-                        schema.name
-                    ));
+                    return Err(RelationalConstraintViolation::new(
+                        RelationalConstraintKind::NotNull,
+                        format!(
+                            "Primary key column '{column}' is missing or null for table '{}'",
+                            schema.name
+                        ),
+                    )
+                    .into());
                 }
                 Some(value) => values.push(value.clone()),
             }
@@ -596,6 +602,8 @@ pub fn effective_primary_key(schema: &CatalogTableSchema) -> Vec<&str> {
     }
 }
 
+/// The one NOT NULL check of a stored row: a statement that names a NULL no row
+/// takes is no error, as in PostgreSQL.
 fn validate_column_value(
     schema: &CatalogTableSchema,
     column: &CatalogColumn,
@@ -605,11 +613,14 @@ fn validate_column_value(
         if column.nullable {
             return Ok(());
         }
-        return Err(anyhow!(
-            "Column '{}' in table '{}' is not nullable",
-            column.name,
-            schema.name
-        ));
+        return Err(RelationalConstraintViolation::new(
+            RelationalConstraintKind::NotNull,
+            format!(
+                "Column '{}' cannot be NULL for table '{}'",
+                column.name, schema.name
+            ),
+        )
+        .into());
     }
 
     if !matches_catalog_type(value, &column.data_type) {

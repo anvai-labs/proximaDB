@@ -6884,9 +6884,9 @@ impl DmlService {
             .await?;
         // PostgreSQL validates the SET expressions at plan time, before the
         // WHERE is known to match anything: a value outside the column's type
-        // is 22003 even when no row would change. NULL keeps its own
-        // nullability check below (per row); a column reference is value-ized
-        // per row as well.
+        // is 22003 even when no row would change. NULL is checked
+        // in the row that takes it; a column reference is value-ized per row
+        // as well.
         for (column, value) in &assignments {
             if matches!(value, SqlValueLiteral::Null | SqlValueLiteral::Column(_)) {
                 continue;
@@ -9421,7 +9421,7 @@ impl DmlService {
             ));
         }
 
-        Self::validate_insert_columns(columns, values, table_schema)?;
+        Self::validate_insert_columns(columns, table_schema)?;
 
         let mut row_values = HashMap::new();
         let mut created_at_ns = None;
@@ -9608,7 +9608,6 @@ impl DmlService {
 
     fn validate_insert_columns(
         columns: &[String],
-        values: &[SqlValueLiteral],
         table_schema: &CatalogTableSchema,
     ) -> Result<()> {
         for column in columns {
@@ -9622,35 +9621,6 @@ impl DmlService {
                     column,
                     table_schema.name
                 ));
-            }
-        }
-
-        for schema_column in &table_schema.columns {
-            if schema_column.nullable || schema_column.default_value.is_some() {
-                continue;
-            }
-            let Some(position) = columns
-                .iter()
-                .position(|column| column == &schema_column.name)
-            else {
-                return Err(RelationalConstraintViolation::new(
-                    RelationalConstraintKind::NotNull,
-                    format!(
-                        "Column '{}' is required for table '{}'",
-                        schema_column.name, table_schema.name
-                    ),
-                )
-                .into());
-            };
-            if values.get(position).is_some_and(Self::literal_is_null) {
-                return Err(RelationalConstraintViolation::new(
-                    RelationalConstraintKind::NotNull,
-                    format!(
-                        "Column '{}' cannot be NULL for table '{}'",
-                        schema_column.name, table_schema.name
-                    ),
-                )
-                .into());
             }
         }
 
@@ -9685,13 +9655,6 @@ impl DmlService {
                     format!("UPDATE cannot modify primary key column '{column_name}'"),
                 )
                 .into());
-            }
-            if Self::literal_is_null(value) && !column.nullable {
-                return Err(anyhow!(
-                    "Column '{}' cannot be NULL for table '{}'",
-                    column.name,
-                    table_schema.name
-                ));
             }
             if matches!(value, SqlValueLiteral::Default) && column.default_value.is_none() {
                 return Err(anyhow!("Column '{}' has no DEFAULT value", column_name));
@@ -9973,10 +9936,6 @@ impl DmlService {
         }
 
         Ok(row_values)
-    }
-
-    fn literal_is_null(value: &SqlValueLiteral) -> bool {
-        matches!(value, SqlValueLiteral::Null)
     }
 
     fn primary_key_column(table_schema: &CatalogTableSchema) -> Option<String> {
@@ -11879,6 +11838,13 @@ impl DmlService {
             return Self::literal_to_proxima_value(val);
         };
 
+        // SQL NULL, for a column of any type; whether the column takes it is
+        // `CatalogRow::validate`'s question, asked of the row to be stored. The
+        // JSON value `null` arrives as a text or a JSON.
+        if matches!(val, SqlValueLiteral::Null) {
+            return Ok(ProximaValue::Null);
+        }
+
         // A boolean for a column of another type is PostgreSQL's 42804 on
         // every write path; a string column alone takes it, as an assignment
         // cast to text.
@@ -11899,7 +11865,6 @@ impl DmlService {
         match &column.data_type {
             ProximaType::Boolean => match val {
                 SqlValueLiteral::Boolean(value) => Ok(ProximaValue::Boolean(*value)),
-                SqlValueLiteral::Null if column.nullable => Ok(ProximaValue::Null),
                 // An untyped quoted text is read by boolean's input function
                 // (`'true'`, `'1'`, `' off '`), as PostgreSQL reads it.
                 SqlValueLiteral::String(text) => match pg_boolean_input(text) {
@@ -11934,21 +11899,12 @@ impl DmlService {
                 _ => Err(anyhow!("Column '{}' expects boolean", column_name)),
             },
             ProximaType::Int8 | ProximaType::Int16 | ProximaType::Int32 | ProximaType::Int64 => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
                 Self::literal_to_column_integer(val, &column.data_type)
             }
             ProximaType::Float32 | ProximaType::Float64 => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
                 Self::literal_to_column_float(val, &column.data_type)
             }
             ProximaType::String | ProximaType::Uuid => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
                 let text = Self::literal_to_string(val)?;
                 if matches!(column.data_type, ProximaType::Uuid) {
                     Self::uuid_text(&text)
@@ -11963,7 +11919,6 @@ impl DmlService {
                     SqlValueLiteral::String(value) => serde_json::from_str(value).map_err(|e| {
                         anyhow!("Column '{}' expects valid JSON/JSONB: {}", column_name, e)
                     })?,
-                    SqlValueLiteral::Null if column.nullable => serde_json::Value::Null,
                     _ => Self::literal_to_json(val)?,
                 };
                 if column.properties.get("json_encoding").map(String::as_str) == Some("jsonb") {
@@ -11973,27 +11928,14 @@ impl DmlService {
                 }
             }
             ProximaType::DenseVector { .. } => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    Ok(ProximaValue::Null)
-                } else {
-                    Self::literal_to_vector(val).map(ProximaValue::DenseVector)
-                }
+                Self::literal_to_vector(val).map(ProximaValue::DenseVector)
             }
             ProximaType::Binary | ProximaType::BinaryVector { .. } => match val {
                 SqlValueLiteral::Binary(value) => Ok(ProximaValue::Binary(value.clone())),
-                SqlValueLiteral::Null if column.nullable => Ok(ProximaValue::Null),
                 _ => Err(anyhow!("Column '{}' expects binary", column_name)),
             },
-            ProximaType::Date => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
-                Self::literal_to_date_days(val).map(ProximaValue::Date)
-            }
+            ProximaType::Date => Self::literal_to_date_days(val).map(ProximaValue::Date),
             ProximaType::Time(_) => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
                 let milliseconds = match val {
                     SqlValueLiteral::String(text) => {
                         input_text::temporal_microseconds(&column.data_type, text)
@@ -12016,34 +11958,16 @@ impl DmlService {
                         ProximaValue::Time(value, proximadb_data_model::TimeUnit::Millisecond)
                     })
             }
-            ProximaType::Timestamp(_) => {
-                Self::literal_to_timestamp(val, &column.data_type).map(|value| {
-                    value
-                        .map(|timestamp| {
-                            ProximaValue::Timestamp(
-                                timestamp,
-                                proximadb_data_model::TimeUnit::Millisecond,
-                            )
-                        })
-                        .unwrap_or(ProximaValue::Null)
-                })
-            }
-            ProximaType::TimestampTz(_) => {
-                Self::literal_to_timestamp(val, &column.data_type).map(|value| {
-                    value
-                        .map(|timestamp| {
-                            ProximaValue::TimestampTz(
-                                timestamp,
-                                proximadb_data_model::TimeUnit::Millisecond,
-                            )
-                        })
-                        .unwrap_or(ProximaValue::Null)
+            ProximaType::Timestamp(_) | ProximaType::TimestampTz(_) => {
+                let timestamp = Self::literal_to_timestamp(val, &column.data_type)?
+                    .ok_or_else(|| anyhow!("Invalid timestamp value"))?;
+                let unit = proximadb_data_model::TimeUnit::Millisecond;
+                Ok(match column.data_type {
+                    ProximaType::Timestamp(_) => ProximaValue::Timestamp(timestamp, unit),
+                    _ => ProximaValue::TimestampTz(timestamp, unit),
                 })
             }
             ProximaType::Decimal { precision, scale } => {
-                if matches!(val, SqlValueLiteral::Null) && column.nullable {
-                    return Ok(ProximaValue::Null);
-                }
                 // Store the canonical text at the declared scale (`12.5` →
                 // `12.50` for DECIMAL(10,2)) so every read path — pgwire rows,
                 // Parquet `Decimal128`, Iceberg — agrees, and reject a value
