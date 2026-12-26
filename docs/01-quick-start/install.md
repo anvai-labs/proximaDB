@@ -368,6 +368,11 @@ SDK and SQL variants), kept in one place so the steps cannot drift apart between
 
 ## Upgrade
 
+Read the release notes of the version you install first. ProximaDB is
+pre-release software: a release can ask for an empty data directory, and
+[v0.8.0](../release-notes/v0.8.0.md) does. The steps below keep the data
+directory.
+
 ### Platform Packages
 
 Resolve `VERSION` and `BASE` as above, download the new package, then:
