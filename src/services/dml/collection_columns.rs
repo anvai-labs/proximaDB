@@ -163,7 +163,7 @@ pub(super) fn assign(
 
 fn object(value: ProximaValue) -> Result<ProximaTree> {
     match value {
-        // A NULL written to a JSON column arrives as JSON null.
+        // A JSON `null` holds no fields either.
         ProximaValue::Null
         | ProximaValue::Json(serde_json::Value::Null)
         | ProximaValue::Jsonb(serde_json::Value::Null) => Ok(ProximaTree::new()),

@@ -38,8 +38,10 @@ The one function that turns a constant into a column's value (`literal_to_proxim
 stored SQL NULL in a JSON column as the JSON value `null`. It now gives NULL for a column of any type. `INSERT`, `UPDATE`, a constant in an upsert's
 `SET` and `INSERT … SELECT` go through it.
 
-Whether the column takes the NULL is one check, of the row that is to be stored
-(`validate_column_value`, `crates/control/proximadb-catalog/src/relational.rs`), and answers 23502. The checks that the
+For `INSERT`, `UPDATE`, an upsert, `INSERT … SELECT` and `COPY`, whether the column takes the NULL
+is one check, of the row that is to be stored (`validate_column_value`,
+`crates/control/proximadb-catalog/src/relational.rs`), and answers 23502. `ON DELETE SET NULL` does
+not go through it: it stores NULL in a `NOT NULL` column. The checks that the
 statement's text went through before are gone: they refused `… DO UPDATE SET c = NULL` when no row
 conflicted.
 `a_null_written_to_a_json_column_is_null` (`tests/pgwire_sqlstate_e2e.rs`) holds the answers for JSON and

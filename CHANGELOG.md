@@ -14,9 +14,11 @@ directory if you may need the older binary. There is no switch that turns it off
 **Fixed (NULL in JSON columns, SQL):** `NULL` written to a JSON or JSONB column was stored as
 the JSON value `null`, so `IS NULL` did not find the row and `DELETE … WHERE j IS NOT NULL`
 removed it. It is NULL now. Rows written before keep the JSON `null`; `UPDATE … SET j = NULL`
-repairs one (TD-JSONNULL-1). A row that would hold NULL in a `NOT NULL` column
-is refused with 23502 on every SQL write path, and a statement whose NULL no row takes is not
-(`… ON CONFLICT … DO UPDATE SET c = NULL` without a conflict).
+repairs one (TD-JSONNULL-1). `INSERT … SELECT` of such an old value into a TEXT column stores
+the text `null`. A NULL that `INSERT`, `UPDATE`, an upsert, `INSERT … SELECT` or `COPY` would
+store in a `NOT NULL` column is refused with 23502, and a statement whose NULL no row takes is
+not (`… ON CONFLICT … DO UPDATE SET c = NULL` without a conflict). Not covered: `ON DELETE SET
+NULL`, and the keyword `DEFAULT` for a column that has no default.
 
 **Changed (REST, gRPC writes):** an open pgwire transaction holds the tables it has
 written until it ends. A REST or gRPC write to one of them waits at most 10 s, then

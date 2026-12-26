@@ -10531,11 +10531,21 @@ async fn a_null_written_to_a_json_column_is_null() {
                 .expect("delete");
             assert_eq!(deleted, 1, "{ty} {table}");
         }
+    }
+}
+
+/// NOT NULL refuses a statement only for a row that would take the NULL, whatever
+/// the column's type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn not_null_is_checked_on_the_row_that_takes_the_null() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    for (ty, value) in [("JSON", "'{}'"), ("JSONB", "'{}'"), ("INT", "7")] {
         // A column with a default takes no NULL either.
         let required = unique("jr");
         client
             .batch_execute(&format!(
-                "CREATE TABLE {required} (id INT PRIMARY KEY, j {ty} NOT NULL DEFAULT '{{}}');
+                "CREATE TABLE {required} (id INT PRIMARY KEY, j {ty} NOT NULL DEFAULT {value});
                  INSERT INTO {required} (id) VALUES (1)"
             ))
             .await
@@ -10543,8 +10553,8 @@ async fn a_null_written_to_a_json_column_is_null() {
         // Only a row that would take the NULL is refused.
         client
             .batch_execute(&format!(
-                "INSERT INTO {required} VALUES (3, '{{}}') ON CONFLICT (id) DO UPDATE SET j = NULL;
-                 INSERT INTO {required} VALUES (1, '{{}}')
+                "INSERT INTO {required} VALUES (3, {value}) ON CONFLICT (id) DO UPDATE SET j = NULL;
+                 INSERT INTO {required} VALUES (1, {value})
                      ON CONFLICT (id) DO UPDATE SET j = NULL WHERE false;
                  UPDATE {required} SET j = NULL WHERE id = 999"
             ))
@@ -10553,10 +10563,10 @@ async fn a_null_written_to_a_json_column_is_null() {
         for write in [
             format!("INSERT INTO {required} VALUES (2, NULL)"),
             format!(
-                "INSERT INTO {required} VALUES (1, '{{}}') ON CONFLICT (id) DO UPDATE SET j = NULL"
+                "INSERT INTO {required} VALUES (1, {value}) ON CONFLICT (id) DO UPDATE SET j = NULL"
             ),
             format!(
-                "INSERT INTO {required} VALUES (1, '{{}}') ON CONFLICT (id) DO UPDATE \
+                "INSERT INTO {required} VALUES (1, {value}) ON CONFLICT (id) DO UPDATE \
                  SET j = CASE WHEN {required}.id = 1 THEN NULL ELSE {required}.j END"
             ),
             format!("UPDATE {required} SET j = NULL WHERE id = 1"),

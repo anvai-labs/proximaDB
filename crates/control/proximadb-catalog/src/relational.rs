@@ -602,8 +602,9 @@ pub fn effective_primary_key(schema: &CatalogTableSchema) -> Vec<&str> {
     }
 }
 
-/// The one NOT NULL check of a stored row: a statement that names a NULL no row
-/// takes is no error, as in PostgreSQL.
+/// The NOT NULL check of a row that INSERT, UPDATE, an upsert or COPY is about to
+/// store: a statement that names a NULL no row takes is no error, as in PostgreSQL.
+/// ON DELETE SET NULL does not call it (TD-JSONNULL-1).
 fn validate_column_value(
     schema: &CatalogTableSchema,
     column: &CatalogColumn,
