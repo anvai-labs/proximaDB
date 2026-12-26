@@ -182,7 +182,7 @@ export class SearchBuilder {
   }
 
   /**
-   * Use approximate search for faster results
+   * Kept for source compatibility: without an nprobe this sends nothing.
    */
   approximate(): SearchBuilder {
     this.searchMode = SearchMode.Approximate;

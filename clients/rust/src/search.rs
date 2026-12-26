@@ -59,7 +59,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Search mode for controlling recall vs performance tradeoff
+/// Search mode. Over REST only an explicit `nprobe` reaches the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchMode {
     /// Sends nothing: the search route has no key for it.
@@ -70,7 +70,7 @@ pub enum SearchMode {
         /// Number of partitions to probe (None = auto)
         nprobe: Option<usize>,
     },
-    /// Adaptive search - auto-selects based on dataset size
+    /// Sends nothing: the search route has no threshold key.
     Adaptive {
         /// Threshold for switching to approximate
         threshold: usize,
@@ -180,7 +180,8 @@ impl<'a> SearchBuilder<'a> {
         self
     }
 
-    /// Use exact search (100% recall)
+    /// Kept for source compatibility: the search route has no key for it,
+    /// so this sends nothing.
     pub fn exact(mut self) -> Self {
         self.mode = SearchMode::Exact;
         self
@@ -749,6 +750,7 @@ mod tests {
                     {"type": "string", "value": "x"},
                     {"type": "string", "value": "y"}
                 ]},
+                "dims": {"type": "struct", "value": {"w": {"type": "int64", "value": 3}}},
                 "doc": {"type": "jsonb", "value": {"type": "t", "value": 1}},
                 "plain": "p"
             }, "vector": [1.0]}],
@@ -760,6 +762,7 @@ mod tests {
         assert_eq!(result.get_meta("tag"), Some("a"));
         assert_eq!(result.get_meta("n"), Some("2"));
         assert_eq!(result.get_meta("tags"), Some(r#"["x","y"]"#));
+        assert_eq!(result.get_meta("dims"), Some(r#"{"w":3}"#));
         // A json value keeps its own `type` and `value` keys.
         assert_eq!(result.get_meta("doc"), Some(r#"{"type":"t","value":1}"#));
         assert_eq!(result.get_meta("plain"), Some("p"));

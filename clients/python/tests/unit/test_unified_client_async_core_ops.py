@@ -274,7 +274,18 @@ async def test_search_hits_generated_endpoint():
                     "latency_ms": 1,
                     "request_id": "r1",
                     "results": [
-                        {"id": "a", "props": {"k": "v"}, "score": 0.9},
+                        # The wire shape: each field is a typed cell.
+                        {
+                            "id": "a",
+                            "props": {
+                                "k": {"type": "string", "value": "v"},
+                                "tags": {
+                                    "type": "array",
+                                    "value": [{"type": "string", "value": "x"}],
+                                },
+                            },
+                            "score": 0.9,
+                        },
                         {"id": "b", "props": {}, "score": 0.7},
                     ],
                 },
@@ -291,6 +302,7 @@ async def test_search_hits_generated_endpoint():
     assert all(isinstance(r, SearchResult) for r in results)
     assert [r.id for r in results] == ["a", "b"]
     assert results[0].rank == 1
+    assert results[0].metadata == {"k": "v", "tags": ["x"]}
     assert ("POST", "/api/v2/collections/products/search") in rec.seen
 
 

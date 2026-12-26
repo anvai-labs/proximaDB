@@ -8,7 +8,9 @@ All notable changes to ProximaDB will be documented in this file.
 under a key the REST search route does not read, so a filtered search returned
 unfiltered rows with no error. They now send the route's typed `filters` list,
 and read the results' `props`, taking the value out of each typed cell
-(`{"type": …, "value": …}`). The Python SDK no longer sends `search_hints`, and
+(`{"type": …, "value": …}`), also inside an array, map or struct value. The
+Python SDK does the same for nested values now, and in its async client, which
+returned the cells. The Python SDK no longer sends `search_hints`, and
 its deprecated v1 client no longer sends `accuracy_threshold` and
 `search_params`, on the REST route, which never read them; both warn instead.
 **Breaking (REST search):** `POST /api/v2/collections/{collection}/search` refuses
@@ -23,7 +25,8 @@ the JSON error body of the other routes, in place of 422 with plain text.
 refused in the client before any request, in place of being dropped: an OR
 group (also one combined into an AND with `and_filters` / `andFilters`, which
 used to be flattened into an AND), `not_in`, and in Node and Rust also
-`exists`, `is_null` and a filter given as an expression string. A search sends
+`exists`, `is_null` and a filter given as an expression string (Node's
+`searchVectors` takes a built `Filter` in place of a string). A search sends
 only the keys the route reads: the search mode (`exact`, `approximate`,
 `adaptive`) sends nothing except `nprobe`, and `include_metadata` and the
 timeout setters send nothing; the server ignored all of them before. In Node a

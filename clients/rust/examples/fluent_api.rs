@@ -150,7 +150,6 @@ async fn main() -> proximadb_sdk::Result<()> {
         .vector(&query)
         .top_k(5)
         .approximate_with_nprobe(5)
-        .include_metadata(true)
         .min_score(0.5)
         .execute()
         .await?;
@@ -160,7 +159,6 @@ async fn main() -> proximadb_sdk::Result<()> {
     println!("       .vector(&query)");
     println!("       .top_k(5)");
     println!("       .approximate_with_nprobe(5)");
-    println!("       .include_metadata(true)");
     println!("       .min_score(0.5)");
     println!("       .execute().await?;");
 

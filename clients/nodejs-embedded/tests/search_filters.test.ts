@@ -170,6 +170,7 @@ describe("search results", () => {
               { type: "string", value: "y" },
             ],
           },
+          dims: { type: "struct", value: { w: { type: "int64", value: 3 } } },
           doc: { type: "jsonb", value: { type: "t", value: 1 } },
         },
         vector: [1, 2],
@@ -181,6 +182,7 @@ describe("search results", () => {
           tag: "a",
           n: 2,
           tags: ["x", "y"],
+          dims: { w: 3 },
           // A json value keeps its own `type` and `value` keys.
           doc: { type: "t", value: 1 },
         },
