@@ -958,15 +958,15 @@ def test_v3_azure_settle_treats_l0_as_transient_until_training_compaction() -> N
 
 
 @pytest.mark.parametrize(
-    ("local_disk", "path", "budget"),
+    ("local_disk", "path", "budget", "on_write"),
     [
-        (None, None, "0"),
-        (Path("/cache"), "/cache", "10"),
-        (HARNESS.SERVER_DEFAULT_LOCAL_DISK, None, None),
+        (None, None, "0", "invariant"),
+        (Path("/cache"), "/cache", "10", "all"),
+        (HARNESS.SERVER_DEFAULT_LOCAL_DISK, None, None, None),
     ],
 )
 def test_the_disk_cache_is_off_explicit_or_the_servers_default(
-    tmp_path: Path, local_disk, path, budget
+    tmp_path: Path, local_disk, path, budget, on_write
 ) -> None:
     """Unset means "on" over an object store, so a phase without it says 0."""
     server = HARNESS.OwnedServer(
@@ -975,11 +975,11 @@ def test_the_disk_cache_is_off_explicit_or_the_servers_default(
         "http://127.0.0.1:5790",
         tmp_path / "server.log",
         local_disk,
-        cache_on_write="invariant",
+        cache_on_write=on_write or "server-default",
     )
     process = SimpleNamespace(poll=lambda: None)
     with (
-        patch.dict(HARNESS.os.environ, {"PROXIMADB_CACHE_LOCAL_DISK_PATH": "/shell"}),
+        patch.dict(HARNESS.os.environ, {"PROXIMADB_CACHE_LOCAL_DISK_PATH": "/shell", "PROXIMADB_CACHE_ON_WRITE": "none"}),
         patch.object(HARNESS.subprocess, "Popen", return_value=process) as popen,
         patch.object(HARNESS, "request_json", return_value={}),
     ):
@@ -988,7 +988,7 @@ def test_the_disk_cache_is_off_explicit_or_the_servers_default(
     environment = popen.call_args.kwargs["env"]
     assert environment.get("PROXIMADB_CACHE_LOCAL_DISK_PATH") == path
     assert environment.get("PROXIMADB_CACHE_LOCAL_DISK_MAX_GB") == budget
-    assert environment["PROXIMADB_CACHE_ON_WRITE"] == "invariant"
+    assert environment.get("PROXIMADB_CACHE_ON_WRITE") == on_write
 
 
 def test_server_records_explicit_sub_floor_training_override(tmp_path: Path) -> None:

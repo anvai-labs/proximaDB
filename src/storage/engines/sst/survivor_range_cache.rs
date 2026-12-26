@@ -644,12 +644,20 @@ impl SurvivorRangeCache {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::observability::io_trace::record_l2s(0, 1);
         }
+        // In DRAM only: ranges differ from query to query and overlap, so on disk
+        // they add up to many times the region. The disk holds whole regions.
         let result = self
             .inner
-            .get_or_load(exact_key, weight, || async {
+            .get_or_load_memory_only(exact_key, weight, || async {
                 Ok::<Arc<[u8]>, FilesystemError>(Arc::from(loader().await?))
             })
             .await;
+        if len == parent_len
+            && let (Ok((region, CacheReadOutcome::Loaded)), Some(store)) = (&result, &self.l2_store)
+        {
+            let key = Self::parent_key(path, parent_off, parent_len);
+            let _ = store.put(key, L2Class::Survivor, region.clone()).await;
+        }
         match &result {
             // CHANGED (TD-CACHEC-1): the real outcome, for io_trace too. A
             // concurrent fill or the exact-key L2 can serve this lookup; it
@@ -755,6 +763,24 @@ impl SurvivorRangeCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = FsResult<Vec<u8>>>,
     {
+        self.load_exact(kind, path, off, len, true, loader).await
+    }
+
+    /// [`Self::get_or_fetch`], with the choice whether a loaded range also goes
+    /// to the disk cache.
+    async fn load_exact<F, Fut>(
+        &self,
+        kind: CacheKind,
+        path: &str,
+        off: u64,
+        len: u64,
+        on_disk: bool,
+        loader: F,
+    ) -> FsResult<Arc<[u8]>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = FsResult<Vec<u8>>>,
+    {
         // TD-CACHE-3 S1: attribute the entry to the requesting tenant (ambient
         // from the per-request io_trace scope; falls back to the shared pool id
         // outside a scope). Enables per-tenant hit/miss/bytes stats and the
@@ -766,13 +792,15 @@ impl SurvivorRangeCache {
         let key = CacheKey::with_scope(scope.clone(), kind, format!("{path}:{off}:{len}"));
         // Ranges are ≤ a few MiB; cap the weight at u32::MAX defensively.
         let weight: u32 = len.try_into().unwrap_or(u32::MAX);
-        let result = self
-            .inner
-            .get_or_load(key, weight, || async {
-                let bytes = loader().await?;
-                Ok::<Arc<[u8]>, FilesystemError>(Arc::from(bytes))
-            })
-            .await;
+        let load = || async {
+            let bytes = loader().await?;
+            Ok::<Arc<[u8]>, FilesystemError>(Arc::from(bytes))
+        };
+        let result = if on_disk {
+            self.inner.get_or_load(key, weight, load).await
+        } else {
+            self.inner.get_or_load_memory_only(key, weight, load).await
+        };
         // Unchanged: this seam has never recorded a failed load.
         if let Ok((_, outcome)) = &result {
             record_lookup(&scope, *outcome);
@@ -894,7 +922,7 @@ impl SurvivorRangeCache {
         {
             return Some(bytes);
         }
-        // 4. Exact-key L2 (clustered-loop loader write-through entries).
+        // 4. Exact-key L2 (a range `get_or_fetch` wrote).
         self.peek_exact_l2(&exact_key, len).await
     }
 
@@ -949,7 +977,9 @@ impl SurvivorRangeCache {
         } else {
             CacheKind::Other
         };
-        self.get_or_fetch(kind, &entry.p, entry.o, entry.l, loader)
+        // An SQ8 range overlaps others: DRAM only, as in `get_or_fetch_in_parent`.
+        let on_disk = kind == CacheKind::Other;
+        self.load_exact(kind, &entry.p, entry.o, entry.l, on_disk, loader)
             .await
             .is_ok()
     }
@@ -1110,6 +1140,48 @@ pub(crate) mod tests {
             .expect("loader after invalidation");
         assert_eq!(bytes.as_ref(), &[99; 4]);
         assert_eq!(loads.load(Ordering::SeqCst), 1);
+    }
+
+    /// Measured before the rule: 200 queries left 4 GB of overlapping ranges of a
+    /// 404 MB segment on disk.
+    #[tokio::test]
+    async fn the_disk_holds_whole_regions_never_the_ranges_of_queries() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = Arc::new(PersistentByteStore::open(dir.path(), 1 << 20).expect("open"));
+        let cache = SurvivorRangeCache::with_resolver_and_l2(1 << 20, None, Some(store.clone()));
+        let kind = CacheKind::QuantizedCodes;
+        let fetch = |cache: Arc<SurvivorRangeCache>, off: u64, len: u64| async move {
+            let load = || async move { Ok(vec![7; len as usize]) };
+            cache
+                .get_or_fetch_in_parent(kind, "seg.pax", off, len, 100, 64, load)
+                .await
+                .expect("range")
+        };
+        let cache = Arc::new(cache);
+        fetch(cache.clone(), 100, 40).await;
+        fetch(cache.clone(), 110, 40).await;
+        let warm = WarmKey {
+            k: 0,
+            p: "seg.pax".to_string(),
+            o: 120,
+            l: 40,
+        };
+        assert!(
+            cache
+                .replay_entry(&warm, || async { Ok(vec![7; 40]) })
+                .await
+        );
+        assert_eq!(store.entry_count(), 0, "overlapping ranges stay in DRAM");
+        for off in [100, 110, 120] {
+            let resident = cache.peek_parent_residency(kind, "seg.pax", off, 40, 100, 64);
+            assert!(resident.await.is_some(), "{off} is served from DRAM");
+        }
+
+        fetch(cache.clone(), 100, 64).await;
+        assert_eq!(store.entry_count(), 1, "a whole region is stored once");
+        let restarted = SurvivorRangeCache::with_resolver_and_l2(1 << 20, None, Some(store));
+        let resident = restarted.peek_parent_residency(kind, "seg.pax", 130, 20, 100, 64);
+        assert!(resident.await.is_some(), "and serves any range of it");
     }
 
     /// TD-CACHE-3 S2 e2e (survivor level): tenant A's tier floor is pinned —
@@ -1495,8 +1567,8 @@ pub(crate) mod tests {
     /// TD-RDSTRAT-12 §3 round 4: `peek_parent_residency` must see EVERY tier
     /// `get_or_fetch_in_parent` can serve without its loader — exact L1,
     /// parent L1 (write-time seed), parent L2 (seed across a cache restart),
-    /// and exact-key L2 (clustered-loop loader write-through after an L1
-    /// eviction/restart). Dropping any probe step flips that tier to `None`
+    /// and exact-key L2 (a range [`SurvivorRangeCache::get_or_fetch`] wrote,
+    /// after an L1 eviction/restart). Dropping any probe step flips that tier to `None`
     /// and the batch planner would re-GET resident ranges.
     #[tokio::test]
     async fn peek_parent_residency_matches_get_or_fetch_in_parent_residency_tiers() {
@@ -1556,7 +1628,13 @@ pub(crate) mod tests {
             "tier parent-L2 must be visible to the peek after restart"
         );
 
-        // Tier: exact-key L2 (loader write-through; L1 empty after restart).
+        // Tier: exact-key L2 (written by `get_or_fetch`; L1 empty after restart).
+        cache3
+            .get_or_fetch(CacheKind::QuantizedCodes, "seg.pax", 256, 512, || async {
+                Ok(vec![9u8; 512])
+            })
+            .await
+            .expect("write the exact range");
         let cache4 = SurvivorRangeCache::with_resolver_and_l2(1 << 20, None, Some(store.clone()));
         assert!(
             cache4

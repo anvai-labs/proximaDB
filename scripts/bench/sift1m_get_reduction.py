@@ -2303,7 +2303,6 @@ data_directory = "{data / "sst"}"
 mmap_enabled = false
 segment_invariants_cache_mb = 256
 survivor_cache_mb = 1024
-cache_on_write = "all"
 
 {pool_section}[api]
 # TD-TIER-1 SC6: a query that stacks many object-store round
@@ -2439,7 +2438,6 @@ class OwnedServer:
             {
                 "PROXIMADB_COUNT_FS_IO": "1",
                 "PROXIMADB_CACHE_PREFILL": "0",
-                "PROXIMADB_CACHE_ON_WRITE": self.cache_on_write,
                 "PROXIMADB_L0_COMPACTION_ENABLED": "1",
             }
         )
@@ -2448,6 +2446,7 @@ class OwnedServer:
         for inherited_gate in (
             "PROXIMADB_CACHE_LOCAL_DISK_PATH",
             "PROXIMADB_CACHE_LOCAL_DISK_MAX_GB",
+            "PROXIMADB_CACHE_ON_WRITE",
             "PROXIMADB_CACHE_NVME_PATH",
             "PROXIMADB_CACHE_NVME_MAX_GB",
             "PROXIMADB_IVF_K",
@@ -2593,6 +2592,8 @@ class OwnedServer:
                     "AZURE_STORAGE_ACCOUNT_NAME": "devstoreaccount1",
                 }
             )
+        if self.cache_on_write != "server-default":
+            environment["PROXIMADB_CACHE_ON_WRITE"] = self.cache_on_write
         if self.local_disk_path is None:
             # Unset would mean the server's own default: on, over an object store.
             environment["PROXIMADB_CACHE_LOCAL_DISK_MAX_GB"] = "0"
@@ -3419,7 +3420,7 @@ def main() -> int:
             "footers; the current writer emits 1 (post-collapse single layout)"
         ),
     )
-    parser.add_argument("--cache-on-write", choices=("none", "invariant", "all"), default="all")
+    parser.add_argument("--cache-on-write", choices=("none", "invariant", "all", "server-default"), default="all")
     parser.add_argument(
         "--default-local-disk",
         action="store_true",
