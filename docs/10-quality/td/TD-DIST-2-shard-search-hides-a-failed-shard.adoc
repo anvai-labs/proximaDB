@@ -1,0 +1,35 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-DIST-2: A search over shards answers from the rest when a shard fails
+
+:status: Open
+:owner: cluster
+:created: 2026-12-27
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open: nothing is built. Due before a server route uses this search.**
+| Component | `DistributedCollectionOps::distributed_search` (`src/cluster/distributed_ops.rs`), `HmgiQueryCoordinator` (`src/index/axis/hmgi/coordinator.rs`).
+| Relates to | TD-DIST-1, TD-077, TD-SEARCH-7
+|===
+
+== Defect
+
+By reading; not reproduced.
+
+* `parallel_shard_search` and `sequential_shard_search` log a shard that failed and merge the others.
+  The caller gets a shorter answer that looks complete.
+* `shards_succeeded` counts the failed shards too: it is the number of timings, and both paths record
+  one for a failed shard.
+* `HmgiQueryCoordinator` does the same with a remote node that fails or times out, and with a local
+  partition that fails.
+
+Neither is behind the `cluster` feature (`HmgiQueryCoordinator` needs `axis`, a default). Outside their own files
+only tests construct `DistributedCollectionOps` (`tests/distributed_search_test.rs`) and
+`HmgiQueryCoordinator` (`tests/hmgi_integration_test.rs`), so no server route to them was found.
+
+== Direction
+
+The rule of a single server: a search that cannot read a part of its data fails. A retry on another
+replica comes before the error. No answer marked as partial.

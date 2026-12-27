@@ -164,30 +164,6 @@ impl UnifiedMetadataCache {
         self.evict_past_limit();
     }
 
-    /// Put a negative cache entry (file doesn't exist)
-    pub async fn put_negative(&self, key: &str, ttl: Duration) {
-        let metadata = CachedMetadata {
-            metadata: FileMetadata {
-                path: key.to_string(),
-                size: 0,
-                modified: None,
-                created: None,
-                is_directory: false,
-                permissions: None,
-                etag: None,
-                storage_class: None,
-            },
-            parquet_footer: None,
-            bloom_filter: None,
-            cached_at: Instant::now(),
-            ttl,
-            access_count: 0,
-            size_bytes: 0, // Counted by `insert`
-        };
-
-        self.insert(key.to_string(), metadata);
-    }
-
     /// Invalidate a cache entry
     pub async fn invalidate(&self, key: &str) {
         self.remove(key, |_| true);
@@ -585,17 +561,12 @@ mod tests {
             assert_eq!(cache.stats().memory_usage_bytes, kept);
 
             cache
-                .put_negative("/data/absent", Duration::from_secs(60))
-                .await;
-            cache
                 .put("/data/footer".to_string(), entry_with_footer(0))
                 .await;
             cache
                 .update_parquet_footer("/data/footer", vec![0; 500])
                 .await;
-            for key in ["/data/absent", "/data/footer"] {
-                cache.invalidate(key).await;
-            }
+            cache.invalidate("/data/footer").await;
             assert_eq!(cache.stats().memory_usage_bytes, kept);
 
             // Each is given back once: twice would pass zero, not end at it.
