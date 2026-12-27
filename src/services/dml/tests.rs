@@ -1051,6 +1051,13 @@ async fn object_store_bridge_insert_select_executes_through_datafusion_route() {
 
     assert_eq!(copy.rows_affected, 2);
     assert!(copy.message.contains("DataFusionLocal"));
+    let (catalog, facts) = dml
+        .catalog_manager
+        .resolve_table("facts")
+        .await
+        .expect("resolve");
+    let stats = catalog.get_statistics(&facts).await.unwrap_or_default();
+    assert_eq!(stats.row_count, 2, "a copy counts its rows, as INSERT does");
 
     let (_schema, mut records) = dml
         .scan_table_records("facts", None)
@@ -7380,13 +7387,11 @@ fn statistics_delta_fold_matches_the_four_helpers_it_replaced() {
 async fn commit_atomically(dml: &Arc<DmlService>, statements: Vec<DmlStatement>) {
     let unit: Vec<_> = statements
         .into_iter()
-        .map(|statement| crate::services::atomic_txn::AtomicStatement {
-            statement,
-            tenant: None,
-            table: "cost_tbl".to_string(),
+        .map(|statement| {
+            crate::services::atomic_txn::AtomicStatement::new(statement, None, "cost_tbl")
         })
         .collect();
-    crate::services::atomic_txn::execute_atomically(dml, &unit, None)
+    crate::services::atomic_txn::execute_atomically(dml, &unit)
         .await
         .expect("transaction commits");
 }
@@ -7805,6 +7810,29 @@ mod abac_relational_enforcement_tests {
             Arc::new(PlannedOnlyTableWriteExecutor::new()),
         )
         .with_abac_enforcer(Arc::new(enforcer()))
+    }
+
+    /// The source of a copy is read past the caller's policy, so a governed
+    /// caller is refused; an internal one, and any other write, is not.
+    #[test]
+    fn a_copy_is_refused_for_a_governed_caller() {
+        let dml = dml_with_enforcer();
+        let statement = |sql: &str| {
+            crate::query::sql_frontend::SqlFrontendParser::new()
+                .parse_dml(sql)
+                .expect("parse")
+                .expect("a DML statement")
+        };
+        let copy = statement("INSERT INTO b SELECT * FROM a");
+        let error = dml
+            .refuse_governed_copy(&copy, identity(Some("alice"), Some(TENANT)))
+            .expect_err("a governed copy");
+        assert_eq!(dml3_sqlstate(&error), "0A000", "{error}");
+        dml.refuse_governed_copy(&copy, identity(None, Some(TENANT)))
+            .expect("an internal copy");
+        let insert = statement("INSERT INTO b (id) VALUES (1)");
+        dml.refuse_governed_copy(&insert, identity(Some("alice"), Some(TENANT)))
+            .expect("rows the caller wrote");
     }
 
     #[test]
@@ -8290,13 +8318,68 @@ async fn transaction_fork_defers_statistics_until_commit() {
     assert_eq!(row_count().await, 2, "committed rows are counted once");
 }
 
+/// A DELETE and a TRUNCATE that wait for a table's op-lock read their rows after
+/// the wait, on the shared service every surface calls (REST and gRPC wait here;
+/// pgwire takes the lock before it calls).
+#[tokio::test]
+async fn a_delete_that_waited_for_the_table_lock_reads_its_rows_after_it() -> Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let (dml, parser) = native_table_fixture(
+        &temp_dir,
+        "CREATE TABLE waited (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));",
+    )
+    .await;
+    let run = |sql: &str| {
+        parser
+            .parse_dml(sql)
+            .map(|statement| statement.expect("DML"))
+    };
+    dml.execute(run(
+        "INSERT INTO waited (id, val) VALUES ('a', 'x'), ('b', 'x');",
+    )?)
+    .await?;
+
+    for (while_locked, truncate, deleted) in [
+        ("UPDATE waited SET val = 'kept' WHERE id = 'b';", false, 1),
+        ("INSERT INTO waited (id, val) VALUES ('c', 'x');", true, 2),
+    ] {
+        let table = [("waited".to_string(), None, TxnLockScope::Target)];
+        let tables = dml.transaction_op_lock_set(&table).await?;
+        let permits = dml.acquire_transaction_op_locks(&tables).await?;
+        let waiting = async {
+            if truncate {
+                dml.truncate_table("waited", None).await
+            } else {
+                dml.execute(run("DELETE FROM waited WHERE val = 'x';")?)
+                    .await
+            }
+        };
+        let holder = async {
+            // The DELETE has run up to the lock when this future is polled.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let result = dml
+                .holding_op_locks(tables)
+                .execute(run(while_locked)?)
+                .await;
+            drop(permits);
+            result
+        };
+        let (waited, held) = tokio::join!(waiting, holder);
+        held?;
+        assert_eq!(waited?.rows_affected, deleted, "after `{while_locked}`");
+    }
+    Ok(())
+}
+
 /// Review S4a F5: a transaction fork must RETAIN the cross-pod DML lease a
 /// statement took, not release it when the statement finishes staging — the
 /// commit task releases it only after the durable write. Without this, another
 /// pod could write between staging and commit (TD-110 S1 guarantee).
 #[tokio::test]
 async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
-    use crate::services::atomic_txn::{AtomicStatement, execute_atomically};
+    use crate::services::atomic_txn::{
+        AtomicStatement, LockWait, StagedDmlTransaction, execute_atomically,
+    };
     use crate::services::record_store::{
         CatalogRoutingTableRecordStore, DirectWalTableRecordStore,
     };
@@ -8396,6 +8479,42 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         .expect("the other pod gets the lease once it is released");
     after.release().await;
 
+    // A statement that matches no row keeps its lease until its unit ends too.
+    let dml = Arc::new(dml);
+    for sql in [
+        "UPDATE leased SET val = 'w' WHERE id = 'nobody';",
+        "DELETE FROM leased WHERE id = 'nobody';",
+    ] {
+        let zero_rows = AtomicStatement::new(
+            parser.parse_dml(sql)?.expect("a DML statement"),
+            None,
+            "leased",
+        );
+        let unit = StagedDmlTransaction::begin_lazy(&dml)
+            .map_err(|error| anyhow::anyhow!(error.message()))?;
+        let (unit, result) = unit
+            .execute(&zero_rows, LockWait::default())
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message()))?;
+        assert_eq!(result.rows_affected, 0, "{sql}");
+        // Asked of the unit, not of the other pod: a dropped guard is released
+        // in the background, so the pod could still be refused for a moment.
+        let retained = unit.read_service().retained_dml_guards.clone();
+        assert_eq!(
+            retained.map(|guards| guards.lock().len()),
+            Some(1),
+            "the lease of `{sql}` must outlive the statement"
+        );
+        unit.commit()
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message()))?;
+        let after = other_pod
+            .acquire_table_dml_lock(&table_id, None, LockIntent::Write)
+            .await?
+            .expect("the other pod gets the lease once the unit has ended");
+        after.release().await;
+    }
+
     // Volatile WAL accepts ordinary atomic units, but cannot check retained
     // generations. A lease-enabled commit must keep its guards through both
     // the coordinator and catalog router, and refuse before append here.
@@ -8409,16 +8528,12 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
         direct.clone(),
         direct,
     ));
-    let statement = [AtomicStatement {
-        statement: insert,
-        tenant: None,
-        table: "leased".to_string(),
-    }];
+    let statement = [AtomicStatement::new(insert, None, "leased")];
     let guarded = Arc::new(
         DmlService::with_record_store(manager.clone(), router.clone())
             .with_dml_lock_service(lock_service),
     );
-    let error = execute_atomically(&guarded, &statement, None)
+    let error = execute_atomically(&guarded, &statement)
         .await
         .err()
         .expect("the guarded commit must refuse the volatile WAL");
@@ -8431,10 +8546,71 @@ async fn transaction_fork_retains_dml_leases_until_released() -> Result<()> {
     assert!(volatile_wal.entries().await.is_empty());
 
     let unguarded = Arc::new(DmlService::with_record_store(manager, router));
-    execute_atomically(&unguarded, &statement, None)
+    execute_atomically(&unguarded, &statement)
         .await
         .expect("the same router and WAL accept a transaction without leases");
     assert_eq!(volatile_wal.entries().await.len(), 1);
+    Ok(())
+}
+
+/// Not every writer of the catalog takes a table's op-lock. COMMIT compares the
+/// definition it locked with the one that is there: a table that was dropped,
+/// or dropped and created again, gets none of the transaction's rows (40001).
+#[tokio::test]
+async fn commit_refuses_a_table_that_was_replaced_without_its_lock() -> Result<()> {
+    use crate::services::atomic_txn::{AtomicStatement, LockWait, StagedDmlTransaction};
+    use crate::services::record_store::DirectWalTableRecordStore;
+    use crate::services::{MemoryTableWalAppender, MemtableRecordStorage};
+
+    #[derive(Debug, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        Dropped,
+        Replaced,
+    }
+    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+    let insert = parser
+        .parse_dml("INSERT INTO swapped (id, val) VALUES ('a', 'v');")?
+        .expect("a DML statement");
+    for meanwhile in [Meanwhile::Nothing, Meanwhile::Dropped, Meanwhile::Replaced] {
+        let temp_dir = tempfile::tempdir()?;
+        let manager = native_catalog_with_table(
+            temp_dir.path(),
+            &parser,
+            "CREATE TABLE swapped (id TEXT NOT NULL, val TEXT, PRIMARY KEY (id));",
+        )
+        .await;
+        let wal = Arc::new(MemoryTableWalAppender::new());
+        let rows = Arc::new(MemtableRecordStorage::new());
+        let store = DirectWalTableRecordStore::new(rows, wal.clone());
+        let dml = Arc::new(dml_over(&manager, Arc::new(store)));
+        let begin = StagedDmlTransaction::begin_lazy(&dml);
+        let unit = begin.map_err(|error| anyhow::anyhow!(error.message()))?;
+        let statement = AtomicStatement::new(insert.clone(), None, "swapped");
+        let (unit, _) = unit
+            .execute(&statement, LockWait::default())
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message()))?;
+
+        let (catalog, table_id) = manager.resolve_table("swapped").await?;
+        let mut schema = catalog.get_table(&table_id).await?;
+        if meanwhile != Meanwhile::Nothing {
+            assert!(catalog.drop_table(&table_id, true).await?);
+        }
+        if meanwhile == Meanwhile::Replaced {
+            schema.object_id = None;
+            catalog.create_table(&table_id, schema).await?;
+        }
+        let outcome = unit.commit().await.map_err(|error| error.sqlstate("XX000"));
+        let written = wal.entries().await.len();
+        if meanwhile == Meanwhile::Nothing {
+            assert!(outcome.is_ok(), "{outcome:?}");
+            assert_eq!(written, 1);
+        } else {
+            assert_eq!(outcome.err(), Some("40001"), "{meanwhile:?}");
+            assert_eq!(written, 0, "{meanwhile:?}");
+        }
+    }
     Ok(())
 }
 
@@ -8966,24 +9142,23 @@ async fn ttl_expired_unique_holder_does_not_arbitrate() {
         .await
         .expect("resolve");
     let schema = catalog.get_table(&table_id).await.expect("schema");
-    let mut expired = dml
-        .build_mutation_record(
-            &[
-                "id".to_string(),
-                "email".to_string(),
-                "counter".to_string(),
-                "note".to_string(),
-            ],
-            &[
-                SqlValueLiteral::Integer(40),
-                SqlValueLiteral::String("ttl".to_string()),
-                SqlValueLiteral::Integer(4),
-                SqlValueLiteral::String("expired".to_string()),
-            ],
-            &schema,
-            RelationalMutationKind::Insert,
-        )
-        .expect("record");
+    let mut expired = DmlService::build_mutation_record(
+        &[
+            "id".to_string(),
+            "email".to_string(),
+            "counter".to_string(),
+            "note".to_string(),
+        ],
+        &[
+            SqlValueLiteral::Integer(40),
+            SqlValueLiteral::String("ttl".to_string()),
+            SqlValueLiteral::Integer(4),
+            SqlValueLiteral::String("expired".to_string()),
+        ],
+        &schema,
+        RelationalMutationKind::Insert,
+    )
+    .expect("record");
     expired.valid_to_ns = Some(1); // 1ns after the epoch: long expired
     let written = dml
         .record_store()
@@ -9401,9 +9576,13 @@ async fn dml3_plant(
         .expect("resolve");
     let schema = catalog.get_table(&table_id).await.expect("schema");
     let columns: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
-    let mut record = dml
-        .build_mutation_record(&columns, &values, &schema, RelationalMutationKind::Insert)
-        .expect("record");
+    let mut record = DmlService::build_mutation_record(
+        &columns,
+        &values,
+        &schema,
+        RelationalMutationKind::Insert,
+    )
+    .expect("record");
     record.valid_to_ns = Some(valid_to_ns);
     let written = dml
         .record_store()
@@ -9668,8 +9847,8 @@ async fn update_preserves_ttl_and_every_vector_column() {
 /// An update keeps everything a collection's record holds besides the assigned
 /// column. A SQL table carries the collection writer's markers too, and its row
 /// is still its declared columns only.
-#[tokio::test]
-async fn update_keeps_a_collections_record_and_not_an_adopted_tables() {
+#[test]
+fn update_keeps_a_collections_record_and_not_an_adopted_tables() {
     use proximadb_catalog::table_properties::{
         ADOPTED_TABLE_PROPERTY, COLLECTION_ID_PROPERTY, COLLECTION_PROVENANCE_PROPERTY,
         COLLECTION_PROVENANCE_VALUE,
@@ -9777,19 +9956,16 @@ async fn update_keeps_a_collections_record_and_not_an_adopted_tables() {
     assert_eq!(vectors(&both), [own, second.clone()]);
     let only_second = update(&both, &two_vectors, "embedding", ProximaValue::Null);
     assert_eq!(vectors(&only_second), [ProximaValue::Null, second.clone()]);
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let (dml, _) = dml3_counter_fixture(&temp_dir).await;
-    let inserted = dml
-        .build_mutation_record(
-            &["oid".to_string(), "image".to_string()],
-            &[
-                SqlValueLiteral::String("b".to_string()),
-                SqlValueLiteral::String("[1,2,3]".to_string()),
-            ],
-            &two_vectors,
-            RelationalMutationKind::Insert,
-        )
-        .expect("insert");
+    let inserted = DmlService::build_mutation_record(
+        &["oid".to_string(), "image".to_string()],
+        &[
+            SqlValueLiteral::String("b".to_string()),
+            SqlValueLiteral::String("[1,2,3]".to_string()),
+        ],
+        &two_vectors,
+        RelationalMutationKind::Insert,
+    )
+    .expect("insert");
     assert_eq!(vectors(&inserted), [ProximaValue::Null, second]);
 
     // The table's row names its columns; the undeclared prop is dropped.
@@ -9820,24 +9996,23 @@ async fn update_does_not_carry_undeclared_props() {
         .await
         .expect("resolve");
     let schema = catalog.get_table(&table_id).await.expect("schema");
-    let mut record = dml
-        .build_mutation_record(
-            &[
-                "id".to_string(),
-                "email".to_string(),
-                "counter".to_string(),
-                "note".to_string(),
-            ],
-            &[
-                SqlValueLiteral::Integer(60),
-                SqlValueLiteral::String("g".to_string()),
-                SqlValueLiteral::Integer(1),
-                SqlValueLiteral::String("n".to_string()),
-            ],
-            &schema,
-            RelationalMutationKind::Insert,
-        )
-        .expect("record");
+    let mut record = DmlService::build_mutation_record(
+        &[
+            "id".to_string(),
+            "email".to_string(),
+            "counter".to_string(),
+            "note".to_string(),
+        ],
+        &[
+            SqlValueLiteral::Integer(60),
+            SqlValueLiteral::String("g".to_string()),
+            SqlValueLiteral::Integer(1),
+            SqlValueLiteral::String("n".to_string()),
+        ],
+        &schema,
+        RelationalMutationKind::Insert,
+    )
+    .expect("record");
     record.props.insert(
         "secret".to_string(),
         ProximaTreeNode::Value(ProximaValue::String("dropped-value".to_string())),
@@ -11205,4 +11380,21 @@ fn a_literal_probes_a_key_only_by_its_one_stored_text() {
             column.data_type
         );
     }
+}
+
+/// The rows are durable when a live delete is published, so nothing that goes
+/// wrong in the publication may reach the commit.
+#[tokio::test]
+async fn a_failed_or_panicking_publication_does_not_reach_the_commit() {
+    let settle = |outcome: Option<bool>| {
+        DmlService::settle_live_delete_publication("t", async move {
+            match outcome.expect("a panic in the publisher") {
+                true => Ok(()),
+                false => Err(anyhow!("refused")),
+            }
+        })
+    };
+    assert!(settle(Some(true)).await);
+    assert!(!settle(Some(false)).await);
+    assert!(!settle(None).await);
 }

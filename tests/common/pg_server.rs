@@ -295,6 +295,24 @@ impl TestPgServer {
         )
     }
 
+    /// The segment files relational tables have written past
+    /// `PROXIMADB_RELATIONAL_SPILL_MAX_RESIDENT`.
+    pub fn spill_segments(&self) -> usize {
+        let mut n = 0;
+        let mut stack = vec![self.data_dir.clone()];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if entry.file_name().to_string_lossy().starts_with("spill-") {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     /// The server's temp data dir (also the single storage location's root).
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir

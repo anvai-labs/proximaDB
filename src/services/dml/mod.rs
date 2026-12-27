@@ -759,6 +759,162 @@ pub enum OnConflictTarget {
     Constraint(String),
 }
 
+/// One item of a DML `RETURNING` list. A `RETURNING` row is read off the
+/// statement's own write, so the items are the target table's columns: `*` is
+/// every column in catalog order. PostgreSQL allows any SELECT expression
+/// here; expressions are not evaluated yet (a list naming one is refused).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReturningItem {
+    /// `*` or `<target>.*`: every column of the target table, in catalog order.
+    Wildcard,
+    /// A column of the target table. `source` is the column as written; `output`
+    /// is the RowDescription name — the alias when given, else the identifier
+    /// as PostgreSQL folds it (an unquoted one lowercased).
+    Column { source: String, output: String },
+}
+
+impl ReturningItem {
+    /// Parse a `RETURNING` list; `target` is the name the statement gives its
+    /// target table — the alias when it has one, else the table name — which
+    /// the qualifier of a `target.*` or `target.col` must match.
+    pub fn parse_list(items: &[sqlparser::ast::SelectItem], target: &str) -> Result<Vec<Self>> {
+        items.iter().map(|item| Self::parse(item, target)).collect()
+    }
+
+    fn parse(item: &sqlparser::ast::SelectItem, target: &str) -> Result<Self> {
+        use sqlparser::ast::{
+            Expr as SqlExpr, Ident, ObjectNamePart, SelectItem, SelectItemQualifiedWildcardKind,
+        };
+        let target = target.rsplit('.').next().unwrap_or(target);
+        let names_target = |ident: &Ident| ident.value.eq_ignore_ascii_case(target);
+        // PostgreSQL folds an unquoted identifier to lowercase; a quoted one
+        // keeps its spelling.
+        let folded = |ident: &Ident| {
+            if ident.quote_style.is_none() {
+                ident.value.to_lowercase()
+            } else {
+                ident.value.clone()
+            }
+        };
+        // `target.col` / `col`: the qualifier, when there is one, must name
+        // the target table (PostgreSQL: 42P01, "missing FROM-clause entry").
+        let column = |parts: &[Ident], output: &dyn Fn(&Ident) -> String| -> Result<Self> {
+            let Some(last) = parts.last() else {
+                anyhow::bail!("invalid RETURNING list: {parts:?}");
+            };
+            if parts.len() > 1 && !parts[..parts.len() - 1].iter().any(names_target) {
+                return Err(missing_from_clause_entry(&parts[parts.len() - 2].value));
+            }
+            Ok(Self::Column {
+                source: last.value.clone(),
+                output: output(last),
+            })
+        };
+        match item {
+            SelectItem::Wildcard(_) => Ok(Self::Wildcard),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _)
+                if name.0.last().is_some_and(|part| match part {
+                    ObjectNamePart::Identifier(ident) => names_target(ident),
+                    _ => false,
+                }) =>
+            {
+                Ok(Self::Wildcard)
+            }
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
+                match name.0.last() {
+                    Some(ObjectNamePart::Identifier(ident)) => {
+                        Err(missing_from_clause_entry(&ident.value))
+                    }
+                    _ => Err(anyhow!("invalid RETURNING list: {name}")),
+                }
+            }
+            SelectItem::UnnamedExpr(SqlExpr::Identifier(ident)) => Ok(Self::Column {
+                source: ident.value.clone(),
+                output: folded(ident),
+            }),
+            SelectItem::UnnamedExpr(SqlExpr::CompoundIdentifier(parts)) => column(parts, &folded),
+            SelectItem::ExprWithAlias {
+                expr: SqlExpr::Identifier(ident),
+                alias,
+            } => Ok(Self::Column {
+                source: ident.value.clone(),
+                output: folded(alias),
+            }),
+            SelectItem::ExprWithAlias {
+                expr: SqlExpr::CompoundIdentifier(parts),
+                alias,
+            } => column(parts, &|_| folded(alias)),
+            other => Err(ReturningUnsupported(format!(
+                "RETURNING expressions other than column references of the target table are not supported yet ({other})"
+            ))
+            .into()),
+        }
+    }
+}
+
+/// A table's definition as a transaction found it when it took the table's
+/// lock. Not every writer of the catalog takes that lock, so COMMIT compares.
+pub struct LockedTableDefinition {
+    catalog: Arc<dyn proximadb_catalog::Catalog>,
+    table_id: TableIdentifier,
+    schema: CatalogTableSchema,
+}
+
+impl LockedTableDefinition {
+    /// Fails when the table was dropped, recreated or its columns changed:
+    /// the staged rows were built for a definition that is gone.
+    pub async fn ensure_unchanged(&self) -> Result<()> {
+        let same = self.catalog.table_exists(&self.table_id).await? && {
+            let current = self.catalog.get_table(&self.table_id).await?;
+            current.object_id == self.schema.object_id
+                && current.primary_key == self.schema.primary_key
+                && current.columns.len() == self.schema.columns.len()
+                && current
+                    .columns
+                    .iter()
+                    .zip(&self.schema.columns)
+                    .all(|(now, then)| {
+                        now.name == then.name
+                            && now.data_type == then.data_type
+                            && now.nullable == then.nullable
+                            && now.is_deleted == then.is_deleted
+                    })
+        };
+        if same {
+            return Ok(());
+        }
+        Err(
+            crate::services::txn_staging::TxnSerializationConflict(format!(
+                "table '{}' was dropped or altered during the transaction",
+                self.table_id.name
+            ))
+            .into(),
+        )
+    }
+}
+
+/// A `RETURNING` list PostgreSQL accepts and this server does not evaluate
+/// (an expression, a subquery): valid SQL, refused as a feature not supported.
+#[derive(Debug)]
+pub struct ReturningUnsupported(pub String);
+
+impl std::fmt::Display for ReturningUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReturningUnsupported {}
+
+/// The columns a `RETURNING` list describes for one table, resolved against
+/// the catalog: `*` expanded, every column looked up.
+#[derive(Debug, Clone)]
+pub struct ReturningShape {
+    pub table_schema: CatalogTableSchema,
+    /// `(RowDescription name, the catalog column it reads)`, in list order.
+    pub columns: Vec<(String, CatalogColumn)>,
+}
+
 /// TD-DML-3: what `INSERT … ON CONFLICT` does with a conflicting row.
 #[derive(Debug, Clone)]
 pub enum OnConflictAction {
@@ -881,6 +1037,7 @@ enum BoundAssignment {
 }
 
 /// TD-DML-3: an existing row read for UPDATE / DO UPDATE / arbitration.
+#[derive(Clone)]
 enum ExistingRow {
     /// The full canonical envelope — preserves the TTL, every vector column
     /// and every non-column prop across an update.
@@ -1176,6 +1333,16 @@ pub(crate) fn undefined_operator(left: &str, operator: &str, right: &str) -> any
     .into()
 }
 
+/// 42P01 for a column or `t.*` qualified with a name the statement's table does
+/// not have.
+pub(crate) fn missing_from_clause_entry(name: &str) -> anyhow::Error {
+    RelationalConstraintViolation::new(
+        RelationalConstraintKind::MissingFromClauseEntry,
+        format!("missing FROM-clause entry for table \"{name}\""),
+    )
+    .into()
+}
+
 /// 42883 for a sign before a value of a type that has none (`- date`).
 pub(crate) fn undefined_sign(sign: &str, ty: &ProximaType) -> anyhow::Error {
     RelationalConstraintViolation::new(
@@ -1249,6 +1416,12 @@ pub struct DmlResult {
     pub warnings: Vec<String>,
     /// Inserted IDs (for INSERT operations)
     pub inserted_ids: Vec<String>,
+    /// The rows a `RETURNING` clause describes, in the order the statement
+    /// touched them: the stored rows for INSERT and UPSERT, the new images
+    /// for UPDATE, the rows as they were for DELETE. Populated only by
+    /// [`DmlService::execute_scoped_returning`]; empty otherwise, so an
+    /// ordinary write never copies its rows.
+    pub returned_records: Vec<ProximaRecord>,
 }
 
 impl DmlResult {
@@ -1261,6 +1434,7 @@ impl DmlResult {
             execution_time_us: 0,
             warnings: Vec::new(),
             inserted_ids: Vec::new(),
+            returned_records: Vec::new(),
         }
     }
 
@@ -1273,6 +1447,12 @@ impl DmlResult {
     /// Set the inserted IDs for this result
     pub fn with_inserted_ids(mut self, ids: Vec<String>) -> Self {
         self.inserted_ids = ids;
+        self
+    }
+
+    /// Set the rows a `RETURNING` clause describes (see [`Self::returned_records`]).
+    pub fn with_returned_records(mut self, records: Vec<ProximaRecord>) -> Self {
+        self.returned_records = records;
         self
     }
 
@@ -1339,7 +1519,6 @@ enum RowWriteConstraintMode<'a> {
 }
 
 mod collection_columns;
-pub(crate) mod legacy_replay;
 
 /// DML Service for executing DML statements
 pub struct DmlService {
@@ -1378,6 +1557,8 @@ pub struct DmlService {
     /// queued here instead of applied, so a transaction that fails at COMMIT
     /// never moves row counts / min-max / NDV. `None` ⇒ apply immediately.
     deferred_stats: Option<Arc<parking_lot::Mutex<Vec<DeferredStatBump>>>>,
+    /// Transaction fork only: live-delete publications waiting for the commit.
+    deferred_live_deletes: Option<Arc<parking_lot::Mutex<Vec<DeferredLiveDelete>>>>,
     /// ADR-095 review (S4a) F5: in a transaction fork, the cross-pod DML lease
     /// guards a statement took are RETAINED here instead of released when the
     /// statement finishes staging. The commit task releases them only after the
@@ -1480,6 +1661,18 @@ pub struct DeferredStatBump {
     /// The tenant the write acted as; the table resolves within it.
     tenant: Option<String>,
     delta: StatisticsDelta,
+}
+
+/// The rows a transaction's DELETE statements removed from one table, to be
+/// published by [`DmlService::publish_deferred_live_deletes`] only once the
+/// commit is durable.
+#[derive(Debug, Clone)]
+pub struct DeferredLiveDelete {
+    table_id: TableIdentifier,
+    /// The name the first statement used; it resolves within `tenant`.
+    table: String,
+    tenant: Option<String>,
+    oids: Vec<String>,
 }
 
 /// ADR-025: `DmlService` is the authoritative post-snapshot delta source for the
@@ -1645,6 +1838,24 @@ async fn listed_table(
         Ok(schema) => Ok(Some(schema)),
         Err(_) if !catalog.table_exists(id).await? => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+impl TxnLockScope {
+    /// What `statement`'s locks must cover.
+    pub fn for_statement(statement: &DmlStatement) -> Self {
+        match statement {
+            DmlStatement::Delete { .. } => Self::DeleteCascade,
+            DmlStatement::Update { assignments, .. } => Self::UpdateColumns(
+                assignments
+                    .iter()
+                    .map(|(column, _)| column.clone())
+                    .collect(),
+            ),
+            // An UPSERT replaces the whole row: every column is written.
+            DmlStatement::Upsert { .. } => Self::UpdateColumns(Vec::new()),
+            _ => Self::Target,
+        }
     }
 }
 
@@ -1856,6 +2067,7 @@ impl DmlService {
             abac_enforcer: None,
             held_op_locks: None,
             deferred_stats: None,
+            deferred_live_deletes: None,
             retained_dml_guards: None,
         }
     }
@@ -1864,8 +2076,8 @@ impl DmlService {
     /// statements against `record_store` (the staging store) while the caller
     /// holds `held_op_locks`. Everything else (catalog, DML leases, ABAC) is
     /// shared. The table-write executor is kept but never reached from a fork:
-    /// INSERT … SELECT is refused inside an atomic transaction (pgwire buffer
-    /// time) and runs on the direct path in autocommit (it would bypass staging).
+    /// INSERT … SELECT is refused inside a transaction and otherwise runs
+    /// directly, through [`Self::holding_op_locks`] (it would bypass staging).
     pub fn fork_for_transaction(
         &self,
         record_store: Arc<dyn TableRecordStore>,
@@ -1882,8 +2094,44 @@ impl DmlService {
             abac_enforcer: self.abac_enforcer.clone(),
             held_op_locks: Some(Arc::new(held_op_locks)),
             deferred_stats: Some(Arc::new(parking_lot::Mutex::new(Vec::new()))),
+            deferred_live_deletes: Some(Arc::new(parking_lot::Mutex::new(Vec::new()))),
             retained_dml_guards: Some(Arc::new(parking_lot::Mutex::new(Vec::new()))),
         }
+    }
+
+    /// This service for one write that cannot stage: the same record store and
+    /// the same immediate effects, but the caller holds `held_op_locks` for the
+    /// whole write ([`crate::services::atomic_txn::LockedDirectWrite`]).
+    pub fn holding_op_locks(
+        &self,
+        held_op_locks: std::collections::HashSet<TableIdentifier>,
+    ) -> Self {
+        let mut service = self.fork_for_transaction(self.record_store.clone(), held_op_locks);
+        service.deferred_stats = None;
+        service.deferred_live_deletes = None;
+        service.retained_dml_guards = None;
+        service
+    }
+
+    /// A transaction fork ([`Self::fork_for_transaction`]) for a connection
+    /// that drives its statements one at a time: the lock set is not known at
+    /// `BEGIN`, so each statement may grow it. This is the same fork over the
+    /// same staged record store, the same deferred-statistics queue and the
+    /// same retained guards, holding `held_op_locks` instead of the set it
+    /// was forked with. `self` must be a transaction fork.
+    pub fn refork_with_held_op_locks(
+        &self,
+        held_op_locks: std::collections::HashSet<TableIdentifier>,
+    ) -> Self {
+        debug_assert!(
+            self.held_op_locks.is_some(),
+            "refork_with_held_op_locks is defined for a transaction fork only"
+        );
+        let mut fork = self.fork_for_transaction(self.record_store.clone(), held_op_locks);
+        fork.deferred_stats = self.deferred_stats.clone();
+        fork.deferred_live_deletes = self.deferred_live_deletes.clone();
+        fork.retained_dml_guards = self.retained_dml_guards.clone();
+        fork
     }
 
     /// Drain the statistics bumps this transaction fork queued (empty when not
@@ -1894,6 +2142,37 @@ impl DmlService {
             .as_ref()
             .map(|queue| std::mem::take(&mut *queue.lock()))
             .unwrap_or_default()
+    }
+
+    /// Drain the live-delete publications this transaction fork queued (empty
+    /// when not a fork). Hand them to [`Self::publish_deferred_live_deletes`]
+    /// after the commit is durable; drop them if it fails.
+    pub fn take_deferred_live_deletes(&self) -> Vec<DeferredLiveDelete> {
+        self.deferred_live_deletes
+            .as_ref()
+            .map(|queue| std::mem::take(&mut *queue.lock()))
+            .unwrap_or_default()
+    }
+
+    /// Publish what a committed transaction deleted, one successor for each
+    /// table, while the caller still holds the table locks and DML leases.
+    /// `max_lsn` is the highest LSN of the commit: its records are one WAL
+    /// group, so no other write lies between a tombstone and it.
+    pub async fn publish_deferred_live_deletes(
+        &self,
+        deletes: Vec<DeferredLiveDelete>,
+        max_lsn: Option<u64>,
+    ) {
+        for delete in deletes {
+            self.publish_live_deletes(
+                &delete.table_id,
+                &delete.table,
+                &delete.oids,
+                delete.tenant.as_deref(),
+                max_lsn,
+            )
+            .await;
+        }
     }
 
     /// Drain the DML lease guards this transaction fork retained; release them
@@ -1938,6 +2217,41 @@ impl DmlService {
     /// with it yet (TD-PGOLTP-3) — callers fail closed.
     pub fn has_conditional_key_store(&self) -> bool {
         self.conditional_key_store.is_some()
+    }
+
+    /// Whether the open transaction staged a write to this table that only
+    /// reads through this service see ([`TableRecordStore::has_staged_writes_for`]).
+    pub fn has_staged_writes_for(
+        &self,
+        table_schema: &CatalogTableSchema,
+        tenant_context: Option<&TenantContext>,
+    ) -> bool {
+        self.record_store
+            .has_staged_writes_for(table_schema, tenant_context)
+    }
+
+    /// Whether one unit can hold a write to `table_name` and to what `scope`
+    /// adds: their record stores commit atomically
+    /// ([`TableRecordStore::supports_atomic_commit_for`]), and no key claims
+    /// are kept outside the unit ([`Self::has_conditional_key_store`]). A table
+    /// that does not exist is left for the statement to report.
+    pub async fn supports_atomic_commit(
+        &self,
+        table_name: &str,
+        tenant_context: Option<&TenantContext>,
+        scope: TxnLockScope,
+    ) -> Result<bool> {
+        if self.has_conditional_key_store() {
+            return Ok(false);
+        }
+        let tables = self
+            .transaction_op_lock_set(&[(table_name.to_string(), tenant_context.cloned(), scope)])
+            .await?;
+        Ok(self
+            .locked_table_definitions(table_name, tenant_context, &tables)
+            .await?
+            .iter()
+            .all(|table| self.record_store.supports_atomic_commit_for(&table.schema)))
     }
 
     /// The op-lock set a transaction touching `tables` must hold: each table
@@ -1999,6 +2313,33 @@ impl DmlService {
         Ok(set)
     }
 
+    /// The current definition of each of `tables`, read while the caller holds
+    /// their op-locks. All of them live in the catalog `table_name` resolves in.
+    /// A table that does not exist has none: the statement reports it.
+    pub async fn locked_table_definitions(
+        &self,
+        table_name: &str,
+        tenant_context: Option<&TenantContext>,
+        tables: &std::collections::HashSet<TableIdentifier>,
+    ) -> Result<Vec<LockedTableDefinition>> {
+        let (catalog, _) = self
+            .catalog_manager
+            .resolve_table_scoped(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
+            .await?;
+        let mut definitions = Vec::with_capacity(tables.len());
+        for table_id in tables {
+            if catalog.table_exists(table_id).await? {
+                let schema = catalog.get_table(table_id).await?;
+                definitions.push(LockedTableDefinition {
+                    catalog: catalog.clone(),
+                    table_id: table_id.clone(),
+                    schema,
+                });
+            }
+        }
+        Ok(definitions)
+    }
+
     /// Acquire a transaction's whole op-lock set, in the registry's deterministic
     /// order (the same order cascade DELETE uses, so no lock-order inversion).
     pub async fn acquire_transaction_op_locks(
@@ -2022,9 +2363,10 @@ impl DmlService {
                 Self::ensure_held(held, std::slice::from_ref(table_id))?;
                 Ok(None)
             }
-            None => Ok(Some(
-                self.catalog_manager.op_locks().acquire(table_id).await?,
-            )),
+            None => {
+                let tables = vec![table_id.clone()];
+                Ok(self.wait_for_op_locks(tables).await?.pop())
+            }
         }
     }
 
@@ -2038,8 +2380,56 @@ impl DmlService {
                 Self::ensure_held(held, &tables)?;
                 Ok(Vec::new())
             }
-            None => self.catalog_manager.op_locks().acquire_sorted(tables).await,
+            None => self.wait_for_op_locks(tables).await,
         }
+    }
+
+    /// The op-locks of a write that no pgwire session bounds (REST, gRPC,
+    /// embedded). An open pgwire transaction holds its tables until it ends, so
+    /// the wait ends after [`CONNECTION_LOCK_WAIT`] with a retryable conflict,
+    /// before anything is read or written.
+    ///
+    /// [`CONNECTION_LOCK_WAIT`]: crate::services::atomic_txn::CONNECTION_LOCK_WAIT
+    async fn wait_for_op_locks(
+        &self,
+        tables: Vec<TableIdentifier>,
+    ) -> Result<Vec<tokio::sync::OwnedSemaphorePermit>> {
+        let mut names: Vec<_> = tables.iter().map(|table| table.name.clone()).collect();
+        names.sort();
+        let locks = self.catalog_manager.op_locks().acquire_sorted(tables);
+        match tokio::time::timeout(crate::services::atomic_txn::CONNECTION_LOCK_WAIT, locks).await {
+            Ok(permits) => permits,
+            Err(_) => Err(crate::core::errors::ProximaDBError::DmlLockConflict {
+                resource: format!("{} (an open transaction has written it)", names.join(", ")),
+                holder: None,
+            }
+            .into()),
+        }
+    }
+
+    /// INSERT … SELECT reads its source with a system context, so a caller
+    /// under a row or column access policy could copy what the policy hides
+    /// into a table they may read: refused (TD-INSSEL-1).
+    pub(crate) fn refuse_governed_copy(
+        &self,
+        statement: &DmlStatement,
+        caller: PortIdentity<'_>,
+    ) -> Result<()> {
+        #[cfg(feature = "abac-policy")]
+        if matches!(
+            statement,
+            DmlStatement::InsertSelect { .. } | DmlStatement::InsertOverwrite { .. }
+        ) && self.relational_abac_required(caller)
+        {
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::FeatureNotSupported,
+                "INSERT … SELECT is not supported for a caller under a row or column access policy yet (TD-INSSEL-1)",
+            )
+            .into());
+        }
+        #[cfg(not(feature = "abac-policy"))]
+        let _ = (statement, caller);
+        Ok(())
     }
 
     fn ensure_held(
@@ -2272,15 +2662,9 @@ impl DmlService {
         mutations: Vec<TableRecordMutation>,
         tenant_context: Option<&TenantContext>,
     ) -> Result<crate::services::record_store::TableRecordWriteResult> {
-        legacy_replay::begin_write(&table_schema.name)?;
-        let result = self
-            .record_store
+        self.record_store
             .write_mutations(table_schema, mutations, tenant_context)
-            .await?;
-        if result.success && !result.record_ids.is_empty() {
-            legacy_replay::record_possible_durable_write();
-        }
-        Ok(result)
+            .await
     }
 
     /// Execute a DML statement (single-tenant / unscoped).
@@ -2297,6 +2681,28 @@ impl DmlService {
         statement: DmlStatement,
         tenant_context: Option<&TenantContext>,
     ) -> Result<DmlResult> {
+        self.execute_scoped_inner(statement, tenant_context, false)
+            .await
+    }
+
+    /// [`Self::execute_scoped`] for a statement with a `RETURNING` clause: the
+    /// same execution, and the result also carries the rows the clause
+    /// describes ([`DmlResult::returned_records`]).
+    pub async fn execute_scoped_returning(
+        &self,
+        statement: DmlStatement,
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<DmlResult> {
+        self.execute_scoped_inner(statement, tenant_context, true)
+            .await
+    }
+
+    async fn execute_scoped_inner(
+        &self,
+        statement: DmlStatement,
+        tenant_context: Option<&TenantContext>,
+        capture_returned: bool,
+    ) -> Result<DmlResult> {
         let start = std::time::Instant::now();
 
         let result = match statement {
@@ -2305,22 +2711,34 @@ impl DmlService {
                 columns,
                 values,
             } => {
-                self.execute_insert(&table_name, &columns, values, tenant_context)
-                    .await?
+                self.execute_insert(
+                    &table_name,
+                    &columns,
+                    values,
+                    tenant_context,
+                    capture_returned,
+                )
+                .await?
             }
             DmlStatement::Update {
                 table_name,
                 assignments,
                 where_clause,
             } => {
-                self.execute_update(&table_name, assignments, where_clause, tenant_context)
-                    .await?
+                self.execute_update(
+                    &table_name,
+                    assignments,
+                    where_clause,
+                    tenant_context,
+                    capture_returned,
+                )
+                .await?
             }
             DmlStatement::Delete {
                 table_name,
                 where_clause,
             } => {
-                self.execute_delete(&table_name, where_clause, tenant_context)
+                self.execute_delete(&table_name, where_clause, tenant_context, capture_returned)
                     .await?
             }
             DmlStatement::Upsert {
@@ -2329,11 +2747,25 @@ impl DmlService {
                 values,
                 on_conflict,
             } => {
-                self.execute_upsert(&table_name, &columns, values, &on_conflict, tenant_context)
-                    .await?
+                self.execute_upsert(
+                    &table_name,
+                    &columns,
+                    values,
+                    &on_conflict,
+                    tenant_context,
+                    capture_returned,
+                )
+                .await?
             }
             DmlStatement::InsertSelect { plan, columns }
             | DmlStatement::InsertOverwrite { plan, columns } => {
+                if capture_returned {
+                    return Err(RelationalConstraintViolation::new(
+                        RelationalConstraintKind::FeatureNotSupported,
+                        "INSERT ... SELECT with RETURNING is not supported",
+                    )
+                    .into());
+                }
                 // TD-113 family: thread the connection tenant so the target table
                 // resolves within the tenant scope and the bulk-append writes into
                 // the tenant's partition (was `None` → cross-tenant / unscoped).
@@ -2380,36 +2812,15 @@ impl DmlService {
             table_name: table_id.name.clone(),
         };
 
-        let guard = if legacy_replay::active() {
-            // A replay deadline can drop this wait. Keep the durable lease
-            // acquisition owned through registration and guard construction.
-            // A completed guard with no waiting caller releases on drop.
-            let lock_service = lock_service.clone();
-            let tenant_id = tenant_id.to_string();
-            let namespace_id = namespace_id.clone();
-            legacy_replay::spawn_in_request_scope(async move {
-                lock_service
-                    .acquire_dml_lock_guard_with_clock(
-                        &tenant_id,
-                        Some(namespace_id.as_str()),
-                        scope,
-                        intent,
-                        Self::now_unix_ms,
-                    )
-                    .await
-            })
-            .await?
-        } else {
-            lock_service
-                .acquire_dml_lock_guard_with_clock(
-                    tenant_id,
-                    Some(namespace_id.as_str()),
-                    scope,
-                    intent,
-                    Self::now_unix_ms,
-                )
-                .await
-        };
+        let guard = lock_service
+            .acquire_dml_lock_guard_with_clock(
+                tenant_id,
+                Some(namespace_id.as_str()),
+                scope,
+                intent,
+                Self::now_unix_ms,
+            )
+            .await;
         match guard {
             Ok(g) => Ok(Some(g)),
             Err(e) => {
@@ -2606,6 +3017,56 @@ impl DmlService {
     ) -> Result<Vec<CatalogColumn>> {
         let (table_schema, _) = self.resolve_select_table(table_name, tenant).await?;
         Self::resolve_select_projection(&table_schema, projection_column_names)
+    }
+
+    /// Resolve a `RETURNING` list against `table_name`'s columns, in the
+    /// caller's tenant scope: the shape Describe reports and the rows are
+    /// projected by. A column the table does not have is an error (PostgreSQL
+    /// 42703).
+    pub async fn returning_shape(
+        &self,
+        table_name: &str,
+        items: &[ReturningItem],
+        tenant: Option<&TenantContext>,
+    ) -> Result<ReturningShape> {
+        let (table_schema, _) = self
+            .resolve_select_table(table_name, tenant.map(|t| t.tenant_id.as_str()))
+            .await?;
+        let mut columns = Vec::new();
+        for item in items {
+            match item {
+                ReturningItem::Wildcard => {
+                    for column in &table_schema.columns {
+                        columns.push((column.name.clone(), column.clone()));
+                    }
+                }
+                ReturningItem::Column { source, output } => columns.push((
+                    output.clone(),
+                    Self::resolve_select_column(&table_schema, source).cloned()?,
+                )),
+            }
+        }
+        Ok(ReturningShape {
+            table_schema,
+            columns,
+        })
+    }
+
+    /// The rows a statement wrote ([`DmlResult::returned_records`]) projected
+    /// onto a resolved `RETURNING` list, in record order.
+    pub fn project_returning(
+        records: &[ProximaRecord],
+        shape: &ReturningShape,
+    ) -> Result<Vec<Vec<ProximaValue>>> {
+        let selected: Vec<CatalogColumn> = shape
+            .columns
+            .iter()
+            .map(|(_, column)| column.clone())
+            .collect();
+        records
+            .iter()
+            .map(|record| Self::project_one_record(record, &shape.table_schema, &selected))
+            .collect()
     }
 
     /// Select current visible records for a catalog table using the same faithful
@@ -5149,6 +5610,13 @@ impl DmlService {
         target_columns: &[String],
         tenant_context: Option<&TenantContext>,
     ) -> Result<DmlResult> {
+        if !matches!(plan.source, ReadSource::CatalogTable { .. }) {
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::FeatureNotSupported,
+                "INSERT ... SELECT supports only SELECT * FROM one table",
+            )
+            .into());
+        }
         let (table_schema, target_stats) = self
             .resolve_table_metadata(
                 &plan.target.qualified_name(),
@@ -5156,6 +5624,20 @@ impl DmlService {
             )
             .await?;
         Self::ensure_writable_layout(&table_schema)?;
+        // The declared names, as INSERT resolves them.
+        let mut declared = Vec::with_capacity(target_columns.len());
+        for column in target_columns {
+            let column = Self::resolve_declared_column_name(column, &table_schema)?;
+            if declared.contains(&column) {
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::DuplicateColumn,
+                    format!("column \"{column}\" specified more than once"),
+                )
+                .into());
+            }
+            declared.push(column);
+        }
+        let target_columns = declared.as_slice();
         let (_catalog, target_table_id) = self
             .catalog_manager
             .resolve_table_scoped(
@@ -5166,6 +5648,8 @@ impl DmlService {
         let dml_lock_guard = self
             .acquire_table_dml_lock(&target_table_id, tenant_context, LockIntent::Write)
             .await?;
+        // Held from the key checks to the write, as INSERT holds it.
+        let _op_lock = self.op_lock(&target_table_id).await?;
         let source_metadata = self
             .resolve_table_write_source_metadata(
                 plan,
@@ -5269,6 +5753,7 @@ impl DmlService {
             .execute(TableWriteExecutionRequest {
                 target_schema: &table_schema,
                 source_schema,
+                target_columns,
                 routed_plan: routed,
                 tenant_context,
                 warehouse_prefix: warehouse_prefix.as_deref(),
@@ -5277,6 +5762,14 @@ impl DmlService {
 
         match execution.status {
             TableWriteExecutionStatus::Completed => {
+                // After the write: the new row count, and the corpus version
+                // that retires plans cached for the old one.
+                self.bump_row_count_stats(
+                    &plan.target.qualified_name(),
+                    tenant_context.map(|tc| tc.tenant_id.as_str()),
+                    execution.rows_written as i64,
+                )
+                .await;
                 if let Some(guard) = dml_lock_guard {
                     guard.release().await;
                 }
@@ -6262,11 +6755,7 @@ impl DmlService {
             .resolve_table_scoped(&source_table_name, tenant)
             .await?;
         if !catalog.table_exists(&table_id).await? {
-            return Err(anyhow!(
-                "Source table '{}' does not exist for table write into '{}'",
-                source_table_name,
-                plan.target.qualified_name()
-            ));
+            return Err(anyhow!("Table '{source_table_name}' does not exist"));
         }
 
         let schema = catalog.get_table(&table_id).await?;
@@ -6281,6 +6770,7 @@ impl DmlService {
         columns: &[String],
         values: Vec<Vec<SqlValueLiteral>>,
         tenant_context: Option<&TenantContext>,
+        capture_returned: bool,
     ) -> Result<DmlResult> {
         let (catalog, table_id) = self
             .resolve_existing_table(table_name, tenant_context)
@@ -6322,7 +6812,7 @@ impl DmlService {
         let mut inserted_ids = Vec::new();
 
         for row in values {
-            let record = self.build_mutation_record(
+            let record = Self::build_mutation_record(
                 columns,
                 &row,
                 &table_schema,
@@ -6355,6 +6845,9 @@ impl DmlService {
         // Insert canonical records through the table-record boundary. The current
         // implementation may adapt to legacy vector paths behind that trait.
         let num_records = records.len();
+        // RETURNING describes the rows as stored: taken before the records
+        // move into mutations, and only when a clause asks for them.
+        let returned_records = capture_returned.then(|| records.clone());
         let mutations = records
             .into_iter()
             .map(|record| TableRecordMutation::new(TableRecordMutationKind::Insert, record))
@@ -6387,12 +6880,8 @@ impl DmlService {
                 .unwrap_or_else(|| "unknown error".to_string());
             // A store-level key conflict is a duplicate primary key: keep it typed
             // so every surface reports 23505, even if a pre-check missed it.
-            if batch_result.error_code.as_deref() == Some("INSERT_CONFLICT") {
-                return Err(RelationalConstraintViolation::new(
-                    RelationalConstraintKind::Unique,
-                    format!("duplicate key value violates primary key: {detail}"),
-                )
-                .into());
+            if let Some(conflict) = batch_result.key_conflict() {
+                return Err(conflict.into());
             }
             return Err(anyhow!("Insert failed: {detail}"));
         }
@@ -6421,7 +6910,8 @@ impl DmlService {
 
         let result =
             DmlResult::success(num_records as u64, format!("Inserted {} rows", num_records))
-                .with_inserted_ids(inserted_ids);
+                .with_inserted_ids(inserted_ids)
+                .with_returned_records(returned_records.unwrap_or_default());
         self.finish_dml_guards(dml_lock_guard).await;
         Ok(result)
     }
@@ -6436,6 +6926,7 @@ impl DmlService {
         assignments: Vec<(String, SqlValueLiteral)>,
         where_clause: Option<WhereClause>,
         tenant_context: Option<&TenantContext>,
+        capture_returned: bool,
     ) -> Result<DmlResult> {
         let (catalog, table_id, table_schema) = self
             .resolve_writable_table(table_name, tenant_context)
@@ -6449,8 +6940,8 @@ impl DmlService {
             if matches!(value, SqlValueLiteral::Null | SqlValueLiteral::Column(_)) {
                 continue;
             }
-            let value = self.effective_insert_literal(column, value, &table_schema)?;
-            self.literal_to_proxima_value_for_column(column, &value, &table_schema)?;
+            let value = Self::effective_insert_literal(column, value, &table_schema)?;
+            Self::literal_to_proxima_value_for_column(column, &value, &table_schema)?;
         }
         let dml_lock_guard = self
             .acquire_table_dml_lock(&table_id, tenant_context, LockIntent::Write)
@@ -6477,6 +6968,8 @@ impl DmlService {
             return Err(anyhow!("UPDATE without WHERE clause is not allowed"));
         };
         if ids_to_update.is_empty() {
+            self.finish_dml_guards(dml_lock_guard.into_iter().chain(child_dml_locks))
+                .await;
             return Ok(DmlResult::success(0, "No rows matched WHERE clause"));
         }
         let (write_intent, write_lane_decision) = Self::route_row_dml_write_intent(
@@ -6505,12 +6998,7 @@ impl DmlService {
             };
 
             if !referencing_children.is_empty() {
-                old_rows.push(match &existing {
-                    ExistingRow::Envelope(record) => (**record).clone(),
-                    ExistingRow::Projection(projection) => {
-                        Self::rich_result_to_record(projection.clone())
-                    }
-                });
+                old_rows.push(Self::existing_row_record(existing.clone()));
             }
             records.push(self.build_updated_proxima_record(
                 existing,
@@ -6520,6 +7008,8 @@ impl DmlService {
         }
 
         if records.is_empty() {
+            self.finish_dml_guards(dml_lock_guard.into_iter().chain(child_dml_locks))
+                .await;
             return Ok(DmlResult::success(0, "No rows matched WHERE clause"));
         }
 
@@ -6565,6 +7055,8 @@ impl DmlService {
         .await?;
 
         let updated_count = records.len();
+        // RETURNING describes the NEW image of each updated row.
+        let returned_records = capture_returned.then(|| records.clone());
         let mutations = records
             .into_iter()
             .map(|record| TableRecordMutation::new(TableRecordMutationKind::Update, record))
@@ -6594,6 +7086,7 @@ impl DmlService {
             format!("Updated {} rows", updated_count),
         );
         result.warnings = warnings;
+        result.returned_records = returned_records.unwrap_or_default();
         self.finish_dml_guards(dml_lock_guard.into_iter().chain(child_dml_locks))
             .await;
         Ok(result)
@@ -6660,8 +7153,14 @@ impl DmlService {
     /// leaves the fence gap open (WAL dead, published stale) — it is logged
     /// and counted, never returned as a delete error. Synchronous phase 3
     /// (the lock-lifetime choice the slice states).
+    ///
+    /// In a transaction fork nothing is durable yet, so the rows are queued for
+    /// [`Self::publish_deferred_live_deletes`], together with what earlier
+    /// statements deleted from the table: a publication is refused when the
+    /// table changed in a row that it does not publish.
     async fn publish_live_deletes(
         &self,
+        table_id: &TableIdentifier,
         table_name: &str,
         deleted_oids: &[String],
         tenant_id: Option<&str>,
@@ -6670,21 +7169,50 @@ impl DmlService {
         if deleted_oids.is_empty() || !Self::live_delete_publisher_enabled() {
             return;
         }
-        let result = self
-            .publish_live_deletes_inner(table_name, deleted_oids, tenant_id, max_tombstone_lsn)
-            .await;
-        match result {
-            Ok(()) => {}
-            Err(e) => {
-                if let Some(counter) = LIVE_DELETE_PUBLISH_FAILURES.as_ref() {
-                    counter.inc();
-                }
-                warn!(
-                    table = %table_name,
-                    "live-delete publication refused (the WAL delete stands; the fence gap stays open until the next publication): {e:#}"
-                );
+        if let Some(queue) = &self.deferred_live_deletes {
+            let mut queue = queue.lock();
+            match queue.iter_mut().find(|queued| {
+                queued.table_id == *table_id && queued.tenant.as_deref() == tenant_id
+            }) {
+                Some(queued) => queued.oids.extend_from_slice(deleted_oids),
+                None => queue.push(DeferredLiveDelete {
+                    table_id: table_id.clone(),
+                    table: table_name.to_string(),
+                    tenant: tenant_id.map(str::to_string),
+                    oids: deleted_oids.to_vec(),
+                }),
             }
+            return;
         }
+        Self::settle_live_delete_publication(
+            table_name,
+            self.publish_live_deletes_inner(table_name, deleted_oids, tenant_id, max_tombstone_lsn),
+        )
+        .await;
+    }
+
+    /// Run a publication whose rows are already durable: an error or a panic in
+    /// it is logged and counted, and never reaches the write it follows.
+    /// Returns whether it succeeded.
+    async fn settle_live_delete_publication(
+        table_name: &str,
+        publication: impl std::future::Future<Output = anyhow::Result<()>>,
+    ) -> bool {
+        use futures::FutureExt as _;
+        let result = std::panic::AssertUnwindSafe(publication)
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("the publisher panicked")));
+        if let Err(e) = &result {
+            if let Some(counter) = LIVE_DELETE_PUBLISH_FAILURES.as_ref() {
+                counter.inc();
+            }
+            warn!(
+                table = %table_name,
+                "live-delete publication refused (the WAL delete stands; the fence gap stays open until the next publication): {e:#}"
+            );
+        }
+        result.is_ok()
     }
 
     async fn publish_live_deletes_inner(
@@ -7308,9 +7836,16 @@ impl DmlService {
         table_name: &str,
         where_clause: Option<WhereClause>,
         tenant_context: Option<&TenantContext>,
+        capture_returned: bool,
     ) -> Result<DmlResult> {
-        self.execute_delete_rows(table_name, where_clause, false, tenant_context)
-            .await
+        self.execute_delete_rows(
+            table_name,
+            where_clause,
+            false,
+            tenant_context,
+            capture_returned,
+        )
+        .await
     }
 
     /// `TRUNCATE`: delete every row of `table_name`, resolved within
@@ -7321,7 +7856,7 @@ impl DmlService {
         table_name: &str,
         tenant_context: Option<&TenantContext>,
     ) -> Result<DmlResult> {
-        self.execute_delete_rows(table_name, None, true, tenant_context)
+        self.execute_delete_rows(table_name, None, true, tenant_context, false)
             .await
     }
 
@@ -7333,54 +7868,28 @@ impl DmlService {
         where_clause: Option<WhereClause>,
         all_rows: bool,
         tenant_context: Option<&TenantContext>,
+        capture_returned: bool,
     ) -> Result<DmlResult> {
         let (catalog, table_id, table_schema) = self
             .resolve_writable_table(table_name, tenant_context)
             .await?;
+        if where_clause.is_none() && !all_rows {
+            return Err(anyhow!(
+                "DELETE without WHERE clause is not allowed. Use WHERE primary key IN (...) to delete specific rows."
+            ));
+        }
         let dml_lock_guard = self
             .acquire_table_dml_lock(&table_id, tenant_context, LockIntent::Write)
             .await?;
 
-        // Get IDs to delete based on WHERE clause
-        let ids_to_delete = if let Some(ref wc) = where_clause {
-            self.resolve_matching_ids(&table_schema, &table_id.name, wc, tenant_context)
-                .await?
-        } else if all_rows {
-            self.record_store
-                .scan_records_filtered(
-                    &table_schema,
-                    TableRecordScanRequest {
-                        filter: None,
-                        table_id: table_id.name.clone(),
-                        limit: None,
-                        include_vector: false,
-                        include_props: false,
-                    },
-                    None,
-                    tenant_context,
-                    #[cfg(feature = "abac-policy")]
-                    &ReadContext::system(SystemReadReason::Statistics, "dml truncate"),
-                )
-                .await?
-                .into_iter()
-                .map(|record| record.oid)
-                .collect()
-        } else {
-            return Err(anyhow!(
-                "DELETE without WHERE clause is not allowed. Use WHERE primary key IN (...) to delete specific rows."
-            ));
-        };
-
-        if ids_to_delete.is_empty() {
-            return Ok(DmlResult::success(0, "No rows matched WHERE clause"));
-        }
-
         // TD-110 S1: lock the transitive child set for the FULL critical section
-        // (cascade scan → child mutations → parent tombstone) so a concurrent
-        // writer cannot slip a child row in mid-flight and orphan it. Two layers:
+        // (reading the rows to delete → cascade scan → child mutations → parent
+        // tombstone). The rows are read only under the locks: a statement that
+        // waited here deletes what its WHERE matches after the writer it waited
+        // for, not what it matched before. Two layers:
         //   • in-process op-locks (`TableOpLockRegistry`, non-reentrant, blocking):
         //     serialize concurrent CONNECTIONS on a single (embedded) pod. The
-        //     durable DML lock below is pod-level + re-entrant, so without this an
+        //     durable DML locks are pod-level + re-entrant, so without this an
         //     intra-pod child INSERT during the parent DELETE could orphan.
         //   • durable DML write locks (cross-pod, non-blocking): serialize the same
         //     section across pods; a conflict surfaces as a typed `DmlLockConflict`
@@ -7403,6 +7912,48 @@ impl DmlService {
         let cascade_child_dml_locks = self
             .acquire_cascade_child_dml_locks(&child_closure, tenant_context)
             .await?;
+
+        // Get IDs to delete based on WHERE clause
+        let ids_to_delete = if let Some(ref wc) = where_clause {
+            self.resolve_matching_ids(&table_schema, &table_id.name, wc, tenant_context)
+                .await?
+        } else {
+            self.record_store
+                .scan_records_filtered(
+                    &table_schema,
+                    TableRecordScanRequest {
+                        filter: None,
+                        table_id: table_id.name.clone(),
+                        limit: None,
+                        include_vector: false,
+                        include_props: false,
+                    },
+                    None,
+                    tenant_context,
+                    #[cfg(feature = "abac-policy")]
+                    &ReadContext::system(SystemReadReason::Statistics, "dml truncate"),
+                )
+                .await?
+                .into_iter()
+                .map(|record| record.oid)
+                .collect()
+        };
+
+        if ids_to_delete.is_empty() {
+            self.finish_dml_guards(dml_lock_guard.into_iter().chain(cascade_child_dml_locks))
+                .await;
+            return Ok(DmlResult::success(0, "No rows matched WHERE clause"));
+        }
+
+        // RETURNING describes each deleted row AS IT WAS: read under the locks
+        // held above, before this statement's first write (a referential
+        // action may still change child rows, never these).
+        let returned_records = if capture_returned {
+            self.existing_row_images(&table_schema, &table_id, &ids_to_delete, tenant_context)
+                .await?
+        } else {
+            Vec::new()
+        };
 
         // TD-110: apply ON DELETE referential actions (RESTRICT/CASCADE/SET NULL)
         // BEFORE removing the parent rows — RESTRICT may abort the DELETE, and
@@ -7478,6 +8029,7 @@ impl DmlService {
         // authority and already stands). Default OFF.
         let deleted_oids: Vec<String> = ids_to_delete.to_vec();
         self.publish_live_deletes(
+            &table_id,
             table_name,
             &deleted_oids,
             tenant_context.map(|t| t.tenant_id.as_str()),
@@ -7517,10 +8069,42 @@ impl DmlService {
         let result = DmlResult::success(
             deleted_count as u64,
             format!("Deleted {} rows", deleted_count),
-        );
+        )
+        .with_returned_records(returned_records);
         self.finish_dml_guards(dml_lock_guard.into_iter().chain(cascade_child_dml_locks))
             .await;
         Ok(result)
+    }
+
+    /// The rows behind `ids` as they are stored now, in `ids` order — the
+    /// images a `DELETE … RETURNING` describes. A row that is no longer live
+    /// (dead or absent by the time it is read) is left out, as a row the
+    /// DELETE then does not delete.
+    async fn existing_row_images(
+        &self,
+        table_schema: &CatalogTableSchema,
+        table_id: &TableIdentifier,
+        ids: &[String],
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<Vec<ProximaRecord>> {
+        let mut records = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let RowState::Live(existing) = self
+                .row_state(table_schema, table_id, id, tenant_context)
+                .await?
+            {
+                records.push(Self::existing_row_record(existing));
+            }
+        }
+        Ok(records)
+    }
+
+    /// The canonical record of a live row, whichever form the store served.
+    fn existing_row_record(existing: ExistingRow) -> ProximaRecord {
+        match existing {
+            ExistingRow::Envelope(record) => *record,
+            ExistingRow::Projection(projection) => Self::rich_result_to_record(projection),
+        }
     }
 
     /// Execute `INSERT … ON CONFLICT [target] DO NOTHING | DO UPDATE` with
@@ -7542,6 +8126,7 @@ impl DmlService {
     /// CHECK / NOT NULL ran row-locally when each row was built — on the
     /// proposed row (as PostgreSQL does before arbitration) and on every
     /// post-update row.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_upsert(
         &self,
         table_name: &str,
@@ -7549,6 +8134,7 @@ impl DmlService {
         values: Vec<Vec<SqlValueLiteral>>,
         on_conflict: &OnConflictClause,
         tenant_context: Option<&TenantContext>,
+        capture_returned: bool,
     ) -> Result<DmlResult> {
         let (catalog, table_id) = self
             .resolve_existing_table(table_name, tenant_context)
@@ -7608,7 +8194,7 @@ impl DmlService {
         let mut inserted_ids = Vec::new();
 
         for row in values {
-            let (proposed, proposed_values) = self.build_mutation_record_with_values(
+            let (proposed, proposed_values) = Self::build_mutation_record_with_values(
                 columns,
                 &row,
                 &table_schema,
@@ -7710,7 +8296,7 @@ impl DmlService {
                     } => {
                         let result =
                             Self::evaluate_decimal_assignment(expression, ordinals, &eval_row)?;
-                        self.literal_to_proxima_value_for_column(
+                        Self::literal_to_proxima_value_for_column(
                             column_name,
                             &result,
                             &table_schema,
@@ -7755,6 +8341,10 @@ impl DmlService {
         // rewrites (UNIQUE probe excludes their own old values).
         let (records, kinds): (Vec<ProximaRecord>, Vec<TableRecordMutationKind>) =
             written.into_iter().unzip();
+        // RETURNING describes every row the statement wrote: a new row as
+        // stored, a DO UPDATE row as updated. (DO NOTHING writes, and so
+        // returns, nothing.)
+        let returned_records = capture_returned.then(|| records.clone());
 
         // TD-RELIDEQ-2: ON UPDATE NO ACTION for the rows being replaced — the
         // live rows at these oids. Checked BEFORE the integrity sequence below,
@@ -7846,7 +8436,8 @@ impl DmlService {
             (inserted_count + updated_count) as u64,
             format!("Inserted {inserted_count} rows, updated {updated_count} rows"),
         )
-        .with_inserted_ids(inserted_ids);
+        .with_inserted_ids(inserted_ids)
+        .with_returned_records(returned_records.unwrap_or_default());
         self.finish_dml_guards(dml_lock_guard.into_iter().chain(child_dml_locks))
             .await;
         Ok(result)
@@ -8119,7 +8710,7 @@ impl DmlService {
                 return Err(mismatch("text"));
             }
             let constant = if is_default {
-                Some(Ok(self.effective_insert_literal(
+                Some(Ok(Self::effective_insert_literal(
                     &column_name,
                     &SqlValueLiteral::Default,
                     table_schema,
@@ -8137,9 +8728,13 @@ impl DmlService {
                 {
                     return Err(mismatch(&literal_type_name(&literal)));
                 }
-                Some(Ok(literal)) => BoundAssignment::Constant(
-                    self.literal_to_proxima_value_for_column(&column_name, &literal, table_schema)?,
-                ),
+                Some(Ok(literal)) => {
+                    BoundAssignment::Constant(Self::literal_to_proxima_value_for_column(
+                        &column_name,
+                        &literal,
+                        table_schema,
+                    )?)
+                }
                 // A typed error the fold produced (22012 division by zero,
                 // 22003 out of range, 22P02 bad text): PostgreSQL's own.
                 Some(Err(error)) => return Err(error),
@@ -8366,7 +8961,7 @@ impl DmlService {
             ProximaValue::String(text)
                 if !matches!(column.data_type, ProximaType::String) =>
             {
-                self.literal_to_proxima_value_for_column(
+                Self::literal_to_proxima_value_for_column(
                     column_name,
                     &SqlValueLiteral::String(text.clone()),
                     table_schema,
@@ -8847,13 +9442,12 @@ impl DmlService {
 
     /// Build a canonical ProximaRecord from catalog schema and SQL literals.
     fn build_mutation_record(
-        &self,
         columns: &[String],
         values: &[SqlValueLiteral],
         table_schema: &CatalogTableSchema,
         mutation_kind: RelationalMutationKind,
     ) -> Result<ProximaRecord> {
-        self.build_mutation_record_with_values(columns, values, table_schema, mutation_kind)
+        Self::build_mutation_record_with_values(columns, values, table_schema, mutation_kind)
             .map(|(record, _)| record)
     }
 
@@ -8861,7 +9455,6 @@ impl DmlService {
     /// values keyed by declared column name (provided values plus DEFAULTs).
     /// TD-DML-3 uses them as the `EXCLUDED` row of `ON CONFLICT DO UPDATE`.
     fn build_mutation_record_with_values(
-        &self,
         columns: &[String],
         values: &[SqlValueLiteral],
         table_schema: &CatalogTableSchema,
@@ -8913,22 +9506,24 @@ impl DmlService {
             ));
         }
 
-        self.validate_insert_columns(columns, values, table_schema)?;
+        Self::validate_insert_columns(columns, values, table_schema)?;
 
         let mut row_values = HashMap::new();
         let mut created_at_ns = None;
 
         for (col, val) in columns.iter().zip(values.iter()) {
-            let effective_value = self.effective_insert_literal(col, val, table_schema)?;
+            let effective_value = Self::effective_insert_literal(col, val, table_schema)?;
             let proxima_value =
-                self.literal_to_proxima_value_for_column(col, &effective_value, table_schema)?;
+                Self::literal_to_proxima_value_for_column(col, &effective_value, table_schema)?;
 
             row_values.insert(col.clone(), proxima_value.clone());
 
             if col == "timestamp" {
-                created_at_ns = self
-                    .literal_to_timestamp(&effective_value, Self::column_type(col, table_schema))?
-                    .map(|timestamp_ms| timestamp_ms.saturating_mul(1_000_000));
+                created_at_ns = Self::literal_to_timestamp(
+                    &effective_value,
+                    Self::column_type(col, table_schema),
+                )?
+                .map(|timestamp_ms| timestamp_ms.saturating_mul(1_000_000));
                 continue;
             }
         }
@@ -8941,7 +9536,7 @@ impl DmlService {
                 continue;
             };
             let default_literal = Self::parse_default_literal(default_value)?;
-            let proxima_value = self.literal_to_proxima_value_for_column(
+            let proxima_value = Self::literal_to_proxima_value_for_column(
                 &column.name,
                 &default_literal,
                 table_schema,
@@ -9097,7 +9692,6 @@ impl DmlService {
     }
 
     fn validate_insert_columns(
-        &self,
         columns: &[String],
         values: &[SqlValueLiteral],
         table_schema: &CatalogTableSchema,
@@ -9124,18 +9718,24 @@ impl DmlService {
                 .iter()
                 .position(|column| column == &schema_column.name)
             else {
-                return Err(anyhow!(
-                    "Column '{}' is required for table '{}'",
-                    schema_column.name,
-                    table_schema.name
-                ));
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::NotNull,
+                    format!(
+                        "Column '{}' is required for table '{}'",
+                        schema_column.name, table_schema.name
+                    ),
+                )
+                .into());
             };
             if values.get(position).is_some_and(Self::literal_is_null) {
-                return Err(anyhow!(
-                    "Column '{}' cannot be NULL for table '{}'",
-                    schema_column.name,
-                    table_schema.name
-                ));
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::NotNull,
+                    format!(
+                        "Column '{}' cannot be NULL for table '{}'",
+                        schema_column.name, table_schema.name
+                    ),
+                )
+                .into());
             }
         }
 
@@ -9196,15 +9796,14 @@ impl DmlService {
         let mut assigned = Vec::with_capacity(assignments.len());
         let mut assigned_timestamp_ns = None;
         for (column_name, value) in assignments {
-            let effective_value =
-                self.effective_insert_literal(column_name, value, table_schema)?;
-            let proxima_value = self.literal_to_proxima_value_for_column(
+            let effective_value = Self::effective_insert_literal(column_name, value, table_schema)?;
+            let proxima_value = Self::literal_to_proxima_value_for_column(
                 column_name,
                 &effective_value,
                 table_schema,
             )?;
             if column_name == "timestamp"
-                && let Some(timestamp_ms) = self.literal_to_timestamp(
+                && let Some(timestamp_ms) = Self::literal_to_timestamp(
                     &effective_value,
                     Self::column_type(column_name, table_schema),
                 )?
@@ -9676,7 +10275,6 @@ impl DmlService {
                         &table_schema.name,
                         &pk_values,
                     )?;
-                    legacy_replay::begin_write(&table_schema.name)?;
                     match cks
                         .put_if_absent(&id, &Oid(key.to_string()), Generation(0))
                         .await?
@@ -11135,7 +11733,6 @@ impl DmlService {
     }
 
     fn effective_insert_literal(
-        &self,
         column_name: &str,
         value: &SqlValueLiteral,
         table_schema: &CatalogTableSchema,
@@ -11238,7 +11835,7 @@ impl DmlService {
     }
 
     /// Convert SqlValueLiteral to string
-    fn literal_to_string(&self, val: &SqlValueLiteral) -> Result<String> {
+    fn literal_to_string(val: &SqlValueLiteral) -> Result<String> {
         match val {
             // A NUMERIC token assigned to TEXT is rendered by the numeric
             // output function (`1e3` → `1000`, `5e-1` → `0.5`, `0e1` → `0`),
@@ -11261,7 +11858,7 @@ impl DmlService {
     /// Convert SqlValueLiteral to vector — the ONE non-finite policy:
     /// every query boundary rejects inf/NaN literals, so persisting one
     /// here writes a poison row no query can ever express.
-    fn literal_to_vector(&self, val: &SqlValueLiteral) -> Result<Vec<f32>> {
+    fn literal_to_vector(val: &SqlValueLiteral) -> Result<Vec<f32>> {
         let ensure_finite = |f: f32| {
             if f.is_finite() {
                 Ok(f)
@@ -11310,11 +11907,7 @@ impl DmlService {
     /// A literal as the milliseconds a timestamp column of `data_type` keeps
     /// (a TIMESTAMP ignores a written zone; any other type is read as an
     /// instant).
-    fn literal_to_timestamp(
-        &self,
-        val: &SqlValueLiteral,
-        data_type: &ProximaType,
-    ) -> Result<Option<i64>> {
+    fn literal_to_timestamp(val: &SqlValueLiteral, data_type: &ProximaType) -> Result<Option<i64>> {
         const INSTANT: ProximaType =
             ProximaType::TimestampTz(proximadb_data_model::TimeUnit::Millisecond);
         match val {
@@ -11359,7 +11952,6 @@ impl DmlService {
     }
 
     fn literal_to_proxima_value_for_column(
-        &self,
         column_name: &str,
         val: &SqlValueLiteral,
         table_schema: &CatalogTableSchema,
@@ -11369,7 +11961,7 @@ impl DmlService {
             .iter()
             .find(|column| column.name == column_name)
         else {
-            return self.literal_to_proxima_value(val);
+            return Self::literal_to_proxima_value(val);
         };
 
         // A boolean for a column of another type is PostgreSQL's 42804 on
@@ -11442,7 +12034,7 @@ impl DmlService {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
                     return Ok(ProximaValue::Null);
                 }
-                let text = self.literal_to_string(val)?;
+                let text = Self::literal_to_string(val)?;
                 if matches!(column.data_type, ProximaType::Uuid) {
                     Self::uuid_text(&text)
                 } else {
@@ -11457,7 +12049,7 @@ impl DmlService {
                         anyhow!("Column '{}' expects valid JSON/JSONB: {}", column_name, e)
                     })?,
                     SqlValueLiteral::Null if column.nullable => serde_json::Value::Null,
-                    _ => self.literal_to_json(val)?,
+                    _ => Self::literal_to_json(val)?,
                 };
                 if column.properties.get("json_encoding").map(String::as_str) == Some("jsonb") {
                     Ok(ProximaValue::Jsonb(json))
@@ -11469,7 +12061,7 @@ impl DmlService {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
                     Ok(ProximaValue::Null)
                 } else {
-                    self.literal_to_vector(val).map(ProximaValue::DenseVector)
+                    Self::literal_to_vector(val).map(ProximaValue::DenseVector)
                 }
             }
             ProximaType::Binary | ProximaType::BinaryVector { .. } => match val {
@@ -11481,7 +12073,7 @@ impl DmlService {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
                     return Ok(ProximaValue::Null);
                 }
-                self.literal_to_date_days(val).map(ProximaValue::Date)
+                Self::literal_to_date_days(val).map(ProximaValue::Date)
             }
             ProximaType::Time(_) => {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
@@ -11504,36 +12096,34 @@ impl DmlService {
                     _ => None,
                 };
                 milliseconds
-                    .map_or_else(|| self.literal_to_i64(val), Ok)
+                    .map_or_else(|| Self::literal_to_i64(val), Ok)
                     .map(|value| {
                         ProximaValue::Time(value, proximadb_data_model::TimeUnit::Millisecond)
                     })
             }
             ProximaType::Timestamp(_) => {
-                self.literal_to_timestamp(val, &column.data_type)
-                    .map(|value| {
-                        value
-                            .map(|timestamp| {
-                                ProximaValue::Timestamp(
-                                    timestamp,
-                                    proximadb_data_model::TimeUnit::Millisecond,
-                                )
-                            })
-                            .unwrap_or(ProximaValue::Null)
-                    })
+                Self::literal_to_timestamp(val, &column.data_type).map(|value| {
+                    value
+                        .map(|timestamp| {
+                            ProximaValue::Timestamp(
+                                timestamp,
+                                proximadb_data_model::TimeUnit::Millisecond,
+                            )
+                        })
+                        .unwrap_or(ProximaValue::Null)
+                })
             }
             ProximaType::TimestampTz(_) => {
-                self.literal_to_timestamp(val, &column.data_type)
-                    .map(|value| {
-                        value
-                            .map(|timestamp| {
-                                ProximaValue::TimestampTz(
-                                    timestamp,
-                                    proximadb_data_model::TimeUnit::Millisecond,
-                                )
-                            })
-                            .unwrap_or(ProximaValue::Null)
-                    })
+                Self::literal_to_timestamp(val, &column.data_type).map(|value| {
+                    value
+                        .map(|timestamp| {
+                            ProximaValue::TimestampTz(
+                                timestamp,
+                                proximadb_data_model::TimeUnit::Millisecond,
+                            )
+                        })
+                        .unwrap_or(ProximaValue::Null)
+                })
             }
             ProximaType::Decimal { precision, scale } => {
                 if matches!(val, SqlValueLiteral::Null) && column.nullable {
@@ -11552,7 +12142,7 @@ impl DmlService {
                     SqlValueLiteral::Float32(value) if value.is_finite() => {
                         crate::core::pg_numeric::float4_digits(*value)
                     }
-                    other => self.literal_to_string(other)?,
+                    other => Self::literal_to_string(other)?,
                 };
                 // A numeric token's form is read first, as PostgreSQL's
                 // numeric input reads it (`0e10000000000` is beyond the
@@ -11600,7 +12190,7 @@ impl DmlService {
         }
     }
 
-    fn literal_to_proxima_value(&self, val: &SqlValueLiteral) -> Result<ProximaValue> {
+    fn literal_to_proxima_value(val: &SqlValueLiteral) -> Result<ProximaValue> {
         match val {
             SqlValueLiteral::Null | SqlValueLiteral::TypedNull(_) => Ok(ProximaValue::Null),
             SqlValueLiteral::Boolean(value) => Ok(ProximaValue::Boolean(*value)),
@@ -11615,7 +12205,7 @@ impl DmlService {
             SqlValueLiteral::Json(value) => Ok(ProximaValue::Json(value.clone())),
             SqlValueLiteral::Array(values) => values
                 .iter()
-                .map(|value| self.literal_to_proxima_value(value))
+                .map(Self::literal_to_proxima_value)
                 .collect::<Result<Vec<_>>>()
                 .map(ProximaValue::Array),
             SqlValueLiteral::Function { name, .. }
@@ -12068,7 +12658,7 @@ impl DmlService {
         }
     }
 
-    fn literal_to_i64(&self, val: &SqlValueLiteral) -> Result<i64> {
+    fn literal_to_i64(val: &SqlValueLiteral) -> Result<i64> {
         match val {
             SqlValueLiteral::Integer(value) => Ok(*value),
             SqlValueLiteral::NumericText(text) => {
@@ -12102,7 +12692,7 @@ impl DmlService {
     /// real day count — rather than stuffing the string in — keeps the column a
     /// true Date32 through materialization, so DataFusion compares it correctly
     /// against `DATE '...'` predicates.
-    fn literal_to_date_days(&self, val: &SqlValueLiteral) -> Result<i32> {
+    fn literal_to_date_days(val: &SqlValueLiteral) -> Result<i32> {
         match val {
             SqlValueLiteral::Integer(value) => i32::try_from(*value).map_err(|_| {
                 RelationalConstraintViolation::new(
@@ -12120,7 +12710,7 @@ impl DmlService {
     }
 
     /// Convert SqlValueLiteral to JSON value
-    fn literal_to_json(&self, val: &SqlValueLiteral) -> Result<serde_json::Value> {
+    fn literal_to_json(val: &SqlValueLiteral) -> Result<serde_json::Value> {
         // Allow recursive calls - this is intentional for array processing
         let _ = val; // Suppress unused warning while implementation is pending
         match val {
@@ -12147,8 +12737,7 @@ impl DmlService {
             }
             SqlValueLiteral::Json(j) => Ok(j.clone()),
             SqlValueLiteral::Array(arr) => {
-                let json_arr: Result<Vec<_>> =
-                    arr.iter().map(|v| self.literal_to_json(v)).collect();
+                let json_arr: Result<Vec<_>> = arr.iter().map(Self::literal_to_json).collect();
                 Ok(serde_json::Value::Array(json_arr?))
             }
             _ => Err(anyhow!("Cannot convert to JSON")),
@@ -12211,6 +12800,7 @@ impl crate::services::ddl::TableMaterializer for DmlTableMaterializer {
 }
 
 pub(crate) mod input_text;
+pub(crate) mod insert_select;
 pub mod like_pattern;
 mod materialize_append;
 mod materialize_dv_plan;

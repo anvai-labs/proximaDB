@@ -5248,6 +5248,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.11.3",
  "snap",
+ "socket2",
  "sqlparser",
  "stacker",
  "sysinfo",

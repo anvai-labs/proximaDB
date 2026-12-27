@@ -41,26 +41,6 @@ fn cells(messages: &[SimpleQueryMessage], col: usize) -> Vec<Option<String>> {
         .collect()
 }
 
-fn spill_segments_under(dir: &std::path::Path) -> usize {
-    let mut n = 0;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("spill-"))
-            {
-                n += 1;
-            }
-        }
-    }
-    n
-}
-
 /// Create and fill `spill_t` — inserts, then updates and deletes of rows already
 /// in segments — returning the live `id -> val` it must hold.
 async fn load(client: &tokio_postgres::Client) -> std::collections::BTreeMap<i64, i64> {
@@ -117,7 +97,7 @@ async fn body() {
 
     let expected = load(&client).await;
     assert!(
-        spill_segments_under(server.data_dir()) >= 2,
+        server.spill_segments() >= 2,
         "the fixture must actually spill to segments, or this test proves nothing"
     );
     assert!(expected.len() > 10, "the table must exceed the row cap");

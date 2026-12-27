@@ -102,5 +102,8 @@ Tables in the vector store have no change feed (found by review, 2026-12-22):
 * `GET /api/v2/collections/{name}/changes` answers `unsupported_capability`. It answered an empty
   list for a REST collection, whatever had been written.
 * `[oltp] atomic_commit` (opt-in): a transaction that writes to such a table is refused.
+  _Superseded 2026-12-24 (ADR-105 §3.2 R4): with or without that setting, an explicit pgwire
+  transaction refuses such a write (`0A000`). Outside `BEGIN` it is applied at once, and a later
+  error in the same message does not undo it._
 * With the non-default `oltp-integrity` feature, a REST write takes no key claim, so a SQL INSERT of
   a key REST wrote replaces the row instead of failing with 23505. Read from the code, not run.

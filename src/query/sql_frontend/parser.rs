@@ -18,8 +18,8 @@ use std::collections::HashMap;
 // DML types for INSERT/UPDATE/DELETE
 use crate::services::dml::{
     ComparisonOperator as DmlComparisonOperator, Condition, DmlStatement, LogicalOperator,
-    OnConflictAction as DmlOnConflictAction, OnConflictClause, OnConflictTarget, SqlValueLiteral,
-    WhereClause,
+    OnConflictAction as DmlOnConflictAction, OnConflictClause, OnConflictTarget, ReturningItem,
+    SqlValueLiteral, WhereClause,
 };
 
 use crate::query::table_write_plan::{
@@ -551,11 +551,9 @@ pub(crate) fn check_qualifiers(
         _ => ControlFlow::Continue(()),
     });
     match found {
-        ControlFlow::Break(Some(name)) => Err(RelationalConstraintViolation::new(
-            RelationalConstraintKind::MissingFromClauseEntry,
-            format!("missing FROM-clause entry for table \"{name}\""),
-        )
-        .into()),
+        ControlFlow::Break(Some(name)) => {
+            Err(crate::services::dml::missing_from_clause_entry(&name))
+        }
         _ => Ok(()),
     }
 }
@@ -1555,6 +1553,12 @@ impl SqlFrontendParser {
 
     /// Parse SQL text and return a DML statement if it's INSERT/UPDATE/DELETE
     pub fn parse_dml(&self, sql: &str) -> Result<Option<DmlStatement>> {
+        self.try_convert_dml(&self.dml_statement(sql)?)
+    }
+
+    /// The one statement of `sql`, its constants as the DML conversion reads
+    /// them.
+    fn dml_statement(&self, sql: &str) -> Result<Statement> {
         let mut statement = self.only_statement(sql)?;
         // The query of an INSERT … SELECT is another engine's to read.
         let copies = matches!(&statement, Statement::Insert(insert)
@@ -1562,7 +1566,86 @@ impl SqlFrontendParser {
         if !copies {
             normalize_constants(&mut statement)?;
         }
-        self.try_convert_dml(&statement)
+        Ok(statement)
+    }
+
+    /// [`Self::parse_dml`] with the statement's `RETURNING` list: the DML
+    /// conversion keeps the write and drops the clause (nothing else consumes
+    /// it); the pgwire DML paths take both from here. `Ok(None)` for a SELECT.
+    pub fn parse_dml_with_returning(
+        &self,
+        sql: &str,
+    ) -> Result<Option<(DmlStatement, Vec<ReturningItem>)>> {
+        let statement = self.dml_statement(sql)?;
+        let Some(converted) = self.try_convert_dml(&statement)? else {
+            return Ok(None);
+        };
+        let (_, returning) = self
+            .dml_returning_target(&statement)?
+            .ok_or_else(|| anyhow!("Unsupported statement type for DML"))?;
+        Ok(Some((converted, returning)))
+    }
+
+    /// The target table and `RETURNING` list of an INSERT/UPDATE/DELETE, read
+    /// from the statement's parse tree alone — no value conversion, so Parse
+    /// can describe a statement whose VALUES still hold `$n` parameters.
+    /// `Ok(None)` for any other statement; more than one statement is an error.
+    pub fn parse_dml_returning_target(
+        &self,
+        sql: &str,
+    ) -> Result<Option<(String, Vec<ReturningItem>)>> {
+        let statements = parse_admitted(sql, &self.dialect)?;
+        let [statement] = statements.as_slice() else {
+            return Ok(None);
+        };
+        self.dml_returning_target(statement)
+    }
+
+    fn dml_returning_target(
+        &self,
+        statement: &Statement,
+    ) -> Result<Option<(String, Vec<ReturningItem>)>> {
+        use sqlparser::ast::FromTable;
+        // The target table, and the name `RETURNING` qualifies its columns by.
+        let target = |factor: &TableFactor| match factor {
+            TableFactor::Table { name, alias, .. } => {
+                let table = unquote_object_name(&name.to_string());
+                let qualifier = alias
+                    .as_ref()
+                    .map_or_else(|| table.clone(), |alias| alias.name.value.clone());
+                Some((table, qualifier))
+            }
+            _ => None,
+        };
+        let ((table, qualifier), returning): ((String, String), &Option<Vec<SelectItem>>) =
+            match statement {
+                Statement::Insert(insert) => {
+                    let table = unquote_object_name(&insert.table.to_string());
+                    ((table.clone(), table), &insert.returning)
+                }
+                Statement::Update(update) => (
+                    target(&update.table.relation)
+                        .ok_or_else(|| anyhow!("UPDATE requires a table name"))?,
+                    &update.returning,
+                ),
+                Statement::Delete(delete) => {
+                    let table = match &delete.from {
+                        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => {
+                            tables
+                                .first()
+                                .and_then(|from| target(&from.relation))
+                                .ok_or_else(|| anyhow!("DELETE requires a table name"))?
+                        }
+                    };
+                    (table, &delete.returning)
+                }
+                _ => return Ok(None),
+            };
+        let returning = match returning {
+            Some(items) if !items.is_empty() => ReturningItem::parse_list(items, &qualifier)?,
+            _ => Vec::new(),
+        };
+        Ok(Some((table, returning)))
     }
 
     /// Parse a `SELECT` statement and return its `WHERE` clause as the same

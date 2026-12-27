@@ -61,3 +61,19 @@ refuse until the next MATERIALIZE re-records the layout, even in the eligible sh
 The activation-flip decision records which direction was taken. If the reach is accepted as is
 (direction 3), the soak's Phase A pin (zero publications under interleaved inserts, asserted) is the regression baseline. Any relaxation must
 keep both views exact under the soak's mixed workload **and** show publications firing there.
+
+== In a transaction (2026-12-26)
+
+A transaction publishes what it deleted from each table once, after its commit is durable. Two
+consequences for the reach question above:
+
+* **More refusals.** The changed-set holds everything the transaction wrote to the table, so
+  `BEGIN; DELETE FROM t …; INSERT INTO t …; COMMIT` never publishes, and neither do the same two
+  statements in one simple Query message. As separate autocommit statements, the DELETE publishes first.
+* **Locks of other tables.** The publication runs under the transaction's locks, and it waits for the
+  table's publish lock, which a MATERIALIZE holds for its whole run. During a long MATERIALIZE of `a`,
+  `BEGIN; DELETE FROM a …; UPDATE b …; COMMIT` also blocks writers of `b`; they get `55P03` after their
+  lock wait. A lone DELETE has always held its own table's lock this way.
+
+Rows that a cascading DELETE removes from child tables are not published, in a transaction or outside
+one: the cascade never called the publisher.

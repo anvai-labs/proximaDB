@@ -72,10 +72,15 @@ pub struct Config {
     pub oltp: Option<OltpConfig>,
 }
 
-/// `[oltp]` (ADR-095). Default OFF (mandate #8).
+/// `[oltp]` (ADR-095). Default OFF (mandate #8). Superseded 2026-12-24 for
+/// pgwire transactions (ADR-105 §3.2 R4): they are atomic with no setting.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct OltpConfig {
     /// pgwire COMMIT is one all-or-nothing WAL group frame (TD-PGOLTP-1).
+    /// Superseded 2026-12-24 (ADR-105 §3.2 R4): that is so whatever this
+    /// says, and so is any one write of several rows to a table. It now selects
+    /// the group frame only for a writer that appends to the shared WAL itself
+    /// (a graph branch merge, a table drop).
     /// Env override: `PROXIMADB_OLTP_ATOMIC_COMMIT`.
     #[serde(default)]
     pub atomic_commit: bool,

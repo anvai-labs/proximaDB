@@ -810,6 +810,7 @@ impl QueryFacadeAdapter {
                             context
                         });
                         let explanation = if is_analyze {
+                            dml_svc.refuse_governed_copy(&statement, identity)?;
                             let table = statement.target_table_name().to_string();
                             let analyzed = dml_svc
                                 .explain_analyze_table_write(statement, analyze_tenant_ctx.as_ref())
@@ -1093,6 +1094,8 @@ pub async fn try_sql_write_dispatch(
                 | DmlStatement::InsertOverwrite { .. }
         );
         if is_write {
+            dml.refuse_governed_copy(&statement, caller)
+                .context("DML failed")?;
             let tenant_ctx =
                 tenant_id.map(crate::storage::tenant::context::TenantContext::for_tenant_id);
             let result = dml

@@ -38,7 +38,7 @@ first record visited wins, because `is_newer` requires strictly greater values.
 
 * Ordinary writes are all version 0: INSERT leaves the default; DELETE tombstones are 0; and
   UPDATE's `existing.version + 1` never fires for them, because the read side maps
-  `record_version == 0` to `version: None` (`vectors/legacy.rs`, `vector_record_to_rich_result`).
+  `record_version == 0` to `version: None` (`record_store.rs`, `proxima_record_to_get_response`).
 * So writes to the same row are ordered only by batch millisecond. Two in the same millisecond tie
   completely, and the winner is whichever batch the `HashMap` yields first.
 * That order can change when the map rehashes as unrelated batches arrive. A tied DELETE can

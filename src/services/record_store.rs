@@ -28,6 +28,7 @@ use futures::StreamExt;
 #[cfg(feature = "abac-policy")]
 use proximadb_abac::SystemReadReason;
 use proximadb_block_format::{BlockCompression, BlockMode};
+use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
 use proximadb_catalog::{
     CatalogPhysicalFormat, CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile,
 };
@@ -427,6 +428,20 @@ impl TableRecordWriteResult {
             errors: vec![error.into()],
             error_code: Some(error_code.into()),
         }
+    }
+
+    /// The 23505 for a write the store refused because it holds a row under one
+    /// of the keys; `None` for a success or any other failure.
+    pub(crate) fn key_conflict(&self) -> Option<RelationalConstraintViolation> {
+        (!self.success && self.error_code.as_deref() == Some("INSERT_CONFLICT")).then(|| {
+            RelationalConstraintViolation::new(
+                RelationalConstraintKind::Unique,
+                format!(
+                    "duplicate key value violates primary key: {}",
+                    self.errors.first().map_or("unknown error", String::as_str)
+                ),
+            )
+        })
     }
 
     fn from_batch_result(
@@ -1345,6 +1360,30 @@ pub trait TableRecordStore: Send + Sync {
         false
     }
 
+    /// Whether this store holds writes to `table_schema` that the store it reads
+    /// from does not — a transaction's staged writes, visible to reads through
+    /// this store and to no other route. Never for a plain store. A route that
+    /// cannot read through this store (the parquet-backed OLAP engine) must
+    /// refuse a query that reads such a table rather than answer without them
+    /// (ADR-095 D3).
+    fn has_staged_writes_for(
+        &self,
+        table_schema: &CatalogTableSchema,
+        tenant_context: Option<&TenantContext>,
+    ) -> bool {
+        let _ = (table_schema, tenant_context);
+        false
+    }
+
+    /// Whether [`Self::commit_atomic`] can make a unit writing `table_schema`
+    /// durable as one. False by default (the default `commit_atomic` refuses):
+    /// a store that implements it says so here, so a caller decides BEFORE
+    /// staging whether a transaction can include the table at all.
+    fn supports_atomic_commit_for(&self, table_schema: &CatalogTableSchema) -> bool {
+        let _ = table_schema;
+        false
+    }
+
     /// Capture the snapshot LSN for MATERIALIZE before it scans the table
     /// (ADR-025). The default reads the table's newest change, which is sound
     /// only when the WAL never truncates; the WAL-backed store pins history
@@ -1791,8 +1830,8 @@ pub(crate) fn build_unique_candidate_sets(
             };
             if !candidates.insert(tuple.clone()) {
                 // Typed (23505) like every other UNIQUE rejection (TD-DML-3).
-                return Err(proximadb_catalog::relational::RelationalConstraintViolation::new(
-                    proximadb_catalog::relational::RelationalConstraintKind::Unique,
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::Unique,
                     format!(
                         "duplicate key value violates unique constraint on ({}) for table '{}': ({}) appears more than once in this statement",
                         columns.join(", "),
@@ -1887,6 +1926,11 @@ impl TableRecordStore for CatalogRoutingTableRecordStore {
         self.store_for_schema(table_schema)
             .drop_table_records(table_schema, tenant_context)
             .await
+    }
+
+    fn supports_atomic_commit_for(&self, table_schema: &CatalogTableSchema) -> bool {
+        self.store_for_schema(table_schema)
+            .supports_atomic_commit_for(table_schema)
     }
 
     /// One atomic unit needs one log: delegate only when every batch routes to
@@ -2332,7 +2376,7 @@ impl TableRecordStore for RecordStorageTableRecordStore {
 
     async fn get_by_key(
         &self,
-        table_schema: &CatalogTableSchema,
+        _table_schema: &CatalogTableSchema,
         request: TableRecordGetRequest,
         _tenant_context: Option<&TenantContext>,
         #[cfg(feature = "abac-policy")] _read_context: &ReadContext,
@@ -2342,12 +2386,7 @@ impl TableRecordStore for RecordStorageTableRecordStore {
             .get_record(&RecordKey::new(request.key.clone()))
             .await?;
         Ok(record.map(|record| {
-            proxima_record_to_get_response(
-                record,
-                table_schema,
-                request.include_vector,
-                request.include_props,
-            )
+            proxima_record_to_get_response(record, request.include_vector, request.include_props)
         }))
     }
 
@@ -4022,11 +4061,20 @@ impl TableRecordStore for DirectWalTableRecordStore {
         // index i of this vec is the LSN for `storage_actions[i]`.
         // Held until the entries are applied to their partitions (TD-SEAM-12).
         let _inflight = self.reserve_inflight();
-        let wal_entries = self
-            .wal_appender
-            .append_operations(operations, tenant_id)
-            .await
-            .map_err(|error| self.classify_wal_append_error(error))?;
+        // The rows of one statement are one unit: after a crash all of them are
+        // recovered or none. A single row is one frame either way.
+        let wal_entries = if operations.len() > 1 {
+            let operations = operations
+                .into_iter()
+                .map(|operation| (operation, tenant_id.clone()))
+                .collect();
+            self.wal_appender.append_operations_atomic(operations).await
+        } else {
+            self.wal_appender
+                .append_operations(operations, tenant_id)
+                .await
+        }
+        .map_err(|error| self.classify_wal_append_error(error))?;
         count_ingested_rows(table_schema, &tenant_scope, &storage_actions);
         // Defensive, not decorative: a future appender that reorders or coalesces
         // would make the positional mapping silently wrong — and a wrong LSN here
@@ -4061,12 +4109,16 @@ impl TableRecordStore for DirectWalTableRecordStore {
         Ok(result)
     }
 
+    fn supports_atomic_commit_for(&self, _table_schema: &CatalogTableSchema) -> bool {
+        true
+    }
+
     /// ADR-095 D3 / TD-PGOLTP-1: make a whole transaction durable as ONE WAL
     /// group frame, then apply it in staged order.
     ///
     /// The staged statements were validated against base ∪ staged under the
-    /// tables' op-locks, but writers that do not take op-locks (INSERT…SELECT,
-    /// DDL, graph merge-back) can still change a key, and `RecordUpsert` has no
+    /// tables' op-locks, but writers that do not take op-locks (DDL, graph
+    /// merge-back) can still change a key, and `RecordUpsert` has no
     /// conflict semantics. So INSERT-absent / UPDATE-exists is re-checked here
     /// against current partitions, in staged order with a local overlay, BEFORE
     /// anything is durable; a mismatch aborts the whole commit (40001).
@@ -4232,7 +4284,9 @@ impl TableRecordStore for DirectWalTableRecordStore {
                 )
                 .await
                 .map_err(|error| self.poison_incomplete_write(error))?;
-            results.push(TableRecordWriteResult::success(record_ids));
+            let mut result = TableRecordWriteResult::success(record_ids);
+            result.max_lsn = batch_lsns.iter().max().copied();
+            results.push(result);
         }
         Ok(results)
     }
@@ -4714,18 +4768,46 @@ fn canonical_open_table_format(format: &CatalogPhysicalFormat) -> Option<Canonic
 }
 
 pub(crate) fn proxima_record_to_get_response(
-    mut record: ProximaRecord,
-    _table_schema: &CatalogTableSchema,
+    record: ProximaRecord,
     include_vector: bool,
     include_props: bool,
 ) -> RichSearchResult {
-    if !include_vector {
-        record.embeddings.clear();
+    let vector = if include_vector {
+        record
+            .embeddings
+            .first()
+            .map(|embedding| embedding.values.to_fp32_owned())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let props = if include_props {
+        record
+            .props
+            .into_iter()
+            .filter_map(|(key, node)| match node {
+                ProximaTreeNode::Value(value) => Some((key, value)),
+                ProximaTreeNode::Object(_) => None,
+            })
+            .collect()
+    } else {
+        Default::default()
+    };
+
+    RichSearchResult {
+        // The key the record is stored under, the empty string included: a
+        // DELETE or UPDATE writes the row this names.
+        id: record.oid,
+        score: 1.0,
+        similarity: None,
+        vector,
+        props,
+        version: (record.record_version != 0).then_some(record.record_version as u32),
+        timestamp: (record.created_at_ns != 0).then_some(record.created_at_ns / 1_000_000),
+        source: record.origin,
+        created_at_ns: record.created_at_ns,
+        updated_at_ns: record.updated_at_ns,
     }
-    if !include_props {
-        record.props.clear();
-    }
-    crate::services::operations::vectors::vector_record_to_rich_result(record)
 }
 
 #[cfg(test)]
@@ -5187,6 +5269,16 @@ mod tests {
                 .extend(entries.clone());
             Ok(entries)
         }
+
+        async fn append_operations_atomic(
+            &self,
+            operations: Vec<(CanonicalOperation, Option<String>)>,
+        ) -> Result<Vec<CanonicalWalEntry>> {
+            let tenant_id = operations.first().and_then(|(_, tenant)| tenant.clone());
+            let operations = operations.into_iter().map(|(operation, _)| operation);
+            self.append_operations(operations.collect(), tenant_id)
+                .await
+        }
     }
 
     struct ApplyFenceWal {
@@ -5219,6 +5311,50 @@ mod tests {
             }
             self.inner.ensure_writer_authority()
         }
+    }
+
+    /// A crash in the middle of one write's append leaves none of its rows, and
+    /// the rows of the writes before it, which are frames of the older version:
+    /// a log may hold both. It left the first half.
+    #[tokio::test]
+    async fn a_write_of_several_rows_torn_in_the_log_leaves_none() -> Result<()> {
+        use crate::services::canonical_wal::FramedTableWalAppender;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("torn.wal");
+        let write = |from: usize, to: usize| {
+            (from..to)
+                .map(|id| {
+                    let record = ProximaRecord {
+                        oid: format!("r{id}"),
+                        ..Default::default()
+                    };
+                    TableRecordMutation::new(TableRecordMutationKind::Insert, record)
+                })
+                .collect::<Vec<_>>()
+        };
+        let schema = CatalogTableSchema::new("accounts");
+        let (before, after) = {
+            let wal = Arc::new(FramedTableWalAppender::open(&path).await?);
+            let store = DirectWalTableRecordStore::new_partitioned(wal);
+            for id in 0..3 {
+                store
+                    .write_mutations(&schema, write(id, id + 1), None)
+                    .await?;
+            }
+            let before = std::fs::metadata(&path)?.len();
+            store.write_mutations(&schema, write(3, 103), None).await?;
+            (before, std::fs::metadata(&path)?.len())
+        };
+        let reopened = FramedTableWalAppender::open(&path).await?;
+        assert_eq!(reopened.read_entries().await?.len(), 103);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len(before + (after - before) / 2)?;
+        let reopened = FramedTableWalAppender::open(&path).await?;
+        assert_eq!(reopened.read_entries().await?.len(), 3);
+        Ok(())
     }
 
     #[tokio::test]
@@ -8368,12 +8504,7 @@ impl TableRecordStore for ObjectStoreIcebergRecordStore {
         let records = self.read_all_records(table_schema, _tenant_context).await?;
         let found = records.into_iter().find(|record| record.oid == request.key);
         Ok(found.map(|record| {
-            proxima_record_to_get_response(
-                record,
-                table_schema,
-                request.include_vector,
-                request.include_props,
-            )
+            proxima_record_to_get_response(record, request.include_vector, request.include_props)
         }))
     }
 
@@ -8842,12 +8973,7 @@ impl TableRecordStore for ObjectStoreVectorRecordStore {
         let records = self.read_all_records(table_schema, _tenant_context).await?;
         let found = records.into_iter().find(|record| record.oid == request.key);
         Ok(found.map(|record| {
-            proxima_record_to_get_response(
-                record,
-                table_schema,
-                request.include_vector,
-                request.include_props,
-            )
+            proxima_record_to_get_response(record, request.include_vector, request.include_props)
         }))
     }
 

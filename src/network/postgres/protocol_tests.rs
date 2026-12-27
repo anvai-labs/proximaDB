@@ -210,17 +210,29 @@ fn transaction_control_classification_matches_adr018_p2d() {
     assert_eq!(
         control("SET TRANSACTION READ ONLY"),
         Some(TransactionControl::SetTransaction {
-            read_only: Some(true)
+            read_only: Some(true),
+            session: false,
         })
     );
     assert_eq!(
         control("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"),
-        Some(TransactionControl::SetTransaction { read_only: None })
+        Some(TransactionControl::SetTransaction {
+            read_only: None,
+            session: false,
+        })
     );
     assert_eq!(
         control("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"),
         Some(TransactionControl::SetTransaction {
-            read_only: Some(true)
+            read_only: Some(true),
+            session: true,
+        })
+    );
+    assert_eq!(
+        control("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE"),
+        Some(TransactionControl::SetTransaction {
+            read_only: Some(false),
+            session: true,
         })
     );
 
@@ -2027,6 +2039,12 @@ fn unrouted_statements_are_errors_unless_drivers_send_them() {
         classify_unrouted_statement("values (1)"),
         U::Unsupported("values".to_string())
     );
+    assert_eq!(classify_unrouted_statement("DISCARD ALL"), U::DiscardAll);
+    assert_eq!(classify_unrouted_statement("RESET ALL"), U::Reset(None));
+    assert_eq!(
+        classify_unrouted_statement("reset Lock_Timeout;"),
+        U::Reset(Some("lock_timeout".to_string()))
+    );
     assert_eq!(classify_unrouted_statement(""), U::Empty);
     assert_eq!(classify_unrouted_statement("  ;"), U::Empty);
     assert_eq!(
@@ -2035,9 +2053,7 @@ fn unrouted_statements_are_errors_unless_drivers_send_them() {
     );
     assert_eq!(classify_unrouted_statement("show server_version"), U::Show);
     for (sql, tag) in [
-        ("DISCARD ALL", "DISCARD ALL"),
         ("discard plans", "DISCARD"),
-        ("RESET ALL", "RESET"),
         ("DEALLOCATE ALL", "DEALLOCATE ALL"),
         ("DEALLOCATE s1", "DEALLOCATE"),
         ("CLOSE ALL", "CLOSE CURSOR"),
