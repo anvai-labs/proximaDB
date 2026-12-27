@@ -734,6 +734,61 @@ mod tests {
     use crate::storage::persistence::filesystem::local::{LocalConfig, LocalFileSystem};
     use tempfile::TempDir;
 
+    /// Readers of several files share one instance (a HELIX search opens every
+    /// segment of a collection at once). The bookkeeping of one read waited for
+    /// a lock that another read held while it waited for the first one's, and
+    /// every worker of the server's runtime stopped.
+    ///
+    /// The limit is kept by the test's own thread: a timer of the runtime does
+    /// not fire once all its workers are blocked.
+    #[test]
+    fn parallel_reads_of_several_files_all_finish() {
+        let (finished, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(8)
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let read = runtime.block_on(async {
+                let (fs, dir) = test_caching_fs().await;
+                let fs = Arc::new(fs);
+                let paths: Arc<Vec<String>> = Arc::new(
+                    (0..64)
+                        .map(|n| {
+                            let file = dir.path().join(format!("L1_{n}.helix"));
+                            std::fs::write(&file, [7u8; 64]).expect("seed");
+                            file.to_string_lossy().into_owned()
+                        })
+                        .collect(),
+                );
+                let readers: Vec<_> = (0..16)
+                    .map(|reader| {
+                        let (fs, paths) = (fs.clone(), paths.clone());
+                        tokio::spawn(async move {
+                            let mut read = 0;
+                            for n in 0..400 {
+                                let path = &paths[(n * 7 + reader * 5) % paths.len()];
+                                read += fs.read_range(path, 0, 8).await.expect("read").len();
+                            }
+                            read
+                        })
+                    })
+                    .collect();
+                let mut read = 0;
+                for reader in readers {
+                    read += reader.await.expect("reader");
+                }
+                read
+            });
+            let _ = finished.send(read);
+        });
+        let read = wait
+            .recv_timeout(Duration::from_secs(60))
+            .expect("parallel reads through one caching filesystem did not finish: deadlock");
+        assert_eq!(read, 16 * 400 * 8);
+    }
+
     async fn test_caching_fs() -> (UnifiedCachingFilesystem, TempDir) {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let local = LocalFileSystem::new(LocalConfig {

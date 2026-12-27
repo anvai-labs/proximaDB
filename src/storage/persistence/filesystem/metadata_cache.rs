@@ -454,4 +454,114 @@ mod tests {
         assert!(cache.get("/data/file2").await.is_none());
         assert!(cache.get("/other/file3").await.is_some());
     }
+
+    fn entry_with_footer(bytes: usize) -> CachedMetadata {
+        CachedMetadata {
+            metadata: FileMetadata {
+                path: "/data/file".to_string(),
+                size: bytes as u64,
+                modified: None,
+                created: None,
+                is_directory: false,
+                permissions: None,
+                etag: None,
+                storage_class: None,
+            },
+            parquet_footer: Some(vec![0; bytes]),
+            bloom_filter: None,
+            cached_at: Instant::now(),
+            ttl: Duration::from_secs(300),
+            access_count: 0,
+            size_bytes: 0,
+        }
+    }
+
+    /// The entry that passes the memory limit evicts older ones. It waited for
+    /// the lock it held itself, and so did every later one.
+    #[tokio::test]
+    async fn an_entry_past_the_memory_limit_evicts_and_returns() {
+        const LIMIT: usize = 1024 * 1024;
+        let cache = UnifiedMetadataCache::new(1, 300);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for n in 0..40 {
+                cache
+                    .put(format!("/data/file{n}"), entry_with_footer(100 * 1024))
+                    .await;
+            }
+        })
+        .await
+        .expect("a put past the memory limit did not return: deadlock");
+
+        assert!(
+            cache.get("/data/file39").await.is_some(),
+            "the newest entry"
+        );
+        assert!(cache.get("/data/file0").await.is_none(), "the oldest entry");
+        let stats = cache.stats();
+        assert!(stats.evictions > 0);
+        assert!(
+            (1..=LIMIT).contains(&stats.memory_usage_bytes),
+            "{} bytes held under a limit of {LIMIT}",
+            stats.memory_usage_bytes
+        );
+    }
+
+    /// What an entry took is given back when it is replaced, expires or is
+    /// invalidated: otherwise the count only rises, and a small cache evicts.
+    #[tokio::test]
+    async fn a_replaced_or_dropped_entry_gives_its_memory_back() {
+        let cache = UnifiedMetadataCache::new(1, 300);
+        let run = async {
+            // Enough entries that a count which only rises evicts some of them.
+            for n in 0..20 {
+                cache
+                    .put(format!("/data/kept{n}"), entry_with_footer(10))
+                    .await;
+            }
+            let kept = cache.stats().memory_usage_bytes;
+            assert!(kept > 0);
+            for _ in 0..40 {
+                cache
+                    .put("/data/same".to_string(), entry_with_footer(100 * 1024))
+                    .await;
+            }
+            assert_eq!(cache.stats().evictions, 0);
+            assert!(cache.get("/data/kept0").await.is_some());
+
+            let mut expired = entry_with_footer(100 * 1024);
+            expired.ttl = Duration::from_nanos(1);
+            cache.put("/data/same".to_string(), expired).await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            assert!(cache.get("/data/same").await.is_none());
+            assert_eq!(cache.stats().memory_usage_bytes, kept);
+
+            cache
+                .put_negative("/data/absent", Duration::from_secs(60))
+                .await;
+            cache
+                .put("/data/footer".to_string(), entry_with_footer(0))
+                .await;
+            cache
+                .update_parquet_footer("/data/footer", vec![0; 500])
+                .await;
+            for key in ["/data/absent", "/data/footer"] {
+                cache.invalidate(key).await;
+            }
+            assert_eq!(cache.stats().memory_usage_bytes, kept);
+
+            // Each is given back once: twice would pass zero, not end at it.
+            for n in (0..20).chain(0..20) {
+                cache.invalidate(&format!("/data/kept{n}")).await;
+            }
+            assert_eq!(cache.stats().memory_usage_bytes, 0);
+            cache
+                .put("/data/last".to_string(), entry_with_footer(10))
+                .await;
+            cache.clear().await;
+            assert_eq!(cache.stats().memory_usage_bytes, 0);
+        };
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("a put past the memory limit did not return: deadlock");
+    }
 }
