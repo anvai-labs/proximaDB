@@ -503,6 +503,11 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 | Accepted (2026-12-23), D1–D9 as annotated
 | The ADR-096 D5.6 conflict audit, run against develop `cc34d2bd6`: the direction documents agree with each other and all documentation gates pass, but the product promises three category identities, keeps its stated difference (SQL) outside the supported corridor, and carries more surface than one team can gate. Decides: one identity with the M1 query on a context table as the proof; a read-only SQL slice as the next corridor surface; a corridor build profile, a freeze list and a work-in-progress ratchet; the canonical record WAL as the single authority; one read token with coverage-stamped projections; declared durability classes; access predicates inside candidate generation; one executor rule; named roadmap gates. Tracked by TD-SHAPE-1 and the existing TDs its §5 names.
 
+| link:ADR-106-drop-semantics-and-data-ownership.adoc[ADR-106]
+| Drop semantics and data ownership: the catalog's authority decides what a drop deletes, and the deletion is a recorded job
+| Accepted (owner, 2026-12-26); not implemented
+| Three faults seen on 2026-12-26 (a drop on object storage deleted nothing; a drop could aim at an outside location; a recorded drop may never be carried out) have one cause. D1: one function decides from `CatalogAuthorityMode` — managed data is deleted, external or federated data never, derived data always. D2: the catalog commit records a removal job that a worker retries and a restart resumes. D3: the answer says what was removed and what was left. D4: no undo window in 0.8.1.
+
 | link:ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083]
 | Consolidated catalog identity model — the composite is the SOLE canonical identity; retire the global u64
 | Accepted — Revision 2 (2026-07-30)
