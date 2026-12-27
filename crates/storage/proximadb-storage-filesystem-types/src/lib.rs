@@ -1237,20 +1237,39 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
         self.write(path, content.as_bytes(), options).await
     }
 
-    /// Remove directory and all contents recursively
+    /// Remove everything under `path`. Nothing there is success: an object
+    /// store has no directories, so there `path` names the objects below it and
+    /// is no object itself.
+    ///
+    /// Every listed entry is tried, also after a failure; the first failure is
+    /// returned.
+    /// A backend with real directories overrides this to remove those too.
     async fn remove_dir_all(&self, path: &str) -> FsResult<()> {
-        // Default implementation using list and delete
-        let entries = self.list(path).await?;
+        use futures::StreamExt;
+        const CONCURRENT_DELETES: usize = 16;
 
-        for entry in entries {
-            if entry.metadata.is_directory {
-                self.remove_dir_all(&entry.url).await?;
-            } else {
-                self.delete(&entry.url).await?;
+        let entries = match self.list(path).await {
+            Err(FilesystemError::NotFound(_)) => return Ok(()),
+            Err(FilesystemError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
             }
-        }
-
-        self.delete(path).await
+            entries => entries?,
+        };
+        let removals = entries.into_iter().map(|entry| async move {
+            let removed = if entry.metadata.is_directory {
+                self.remove_dir_all(&entry.url).await
+            } else {
+                self.delete(&entry.url).await
+            };
+            match removed {
+                Err(FilesystemError::NotFound(_)) => Ok(()),
+                removed => removed,
+            }
+        });
+        futures::stream::iter(removals)
+            .buffer_unordered(CONCURRENT_DELETES)
+            .fold(Ok(()), |first, removed| async move { first.and(removed) })
+            .await
     }
 
     /// Create a file handle for streaming operations (for large files)

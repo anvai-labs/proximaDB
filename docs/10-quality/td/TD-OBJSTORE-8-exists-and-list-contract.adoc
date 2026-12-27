@@ -1,0 +1,28 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-OBJSTORE-8: `exists` and `list` do not mean the same on an object store as on a local disk
+
+:status: Open
+:owner: storage
+:created: 2026-12-26
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open: only the drop of a collection is corrected (TD-OBJSTORE-6); the callers below are not.**
+| Component | `FileSystem::exists`, `FileSystem::list` (`crates/storage/proximadb-storage-filesystem-types`) and their callers.
+| Relates to | TD-OBJSTORE-6, TD-OBJSTORE-5, ADR-036 (flat keys)
+|===
+
+== Defect
+
+* `list` on S3 and Azure returns encoded names, which `read` and `delete` encode again. Helix
+  compaction and the catalog each work around it.
+* Other callers ask `exists` about a directory: NOVA's read by id, the deletion of a WAL backup
+  (`write_ahead_log/backup.rs`), the metrics store and the catalog's health check. By reading, a WAL
+  backup's files stay on an object store in the same way; not reproduced.
+
+== Direction
+
+One rule in the filesystem layer: `exists` answers for an object and never for a directory, and `list`
+returns names that `read` and `delete` take as they are. The two workarounds go in the same change.

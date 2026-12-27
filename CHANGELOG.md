@@ -32,6 +32,11 @@ was 100 GiB); other local-only servers are unchanged. The path in `PROXIMADB_CAC
 now locked by the server like the configured one: if it cannot be created, or another
 server holds it, the server does not start (TD-CACHE-9).
 
+**Fixed (dropped data stayed in the bucket):** dropping a collection on S3, Azure or Google
+storage answered success and deleted none of its files; 0.7.0 and 0.8.0 do this. A drop now
+deletes them. Files of collections dropped before stay until you delete the collection's
+folder; end its prefix with `/` (`1` also matches `10/...`). TD-OBJSTORE-6.
+
 ## [0.8.0] - 2026-12-26
 
 **Upgrade:** start 0.8.0 with an empty data directory or object-store prefix and

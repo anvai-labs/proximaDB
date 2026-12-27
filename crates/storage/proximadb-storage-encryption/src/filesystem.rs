@@ -379,6 +379,10 @@ impl FileSystem for EncryptedFilesystem {
         self.underlying.create_dir_all(path).await
     }
 
+    async fn remove_dir_all(&self, path: &str) -> FsResult<()> {
+        self.underlying.remove_dir_all(path).await
+    }
+
     async fn copy(&self, from: &str, to: &str) -> FsResult<()> {
         let data = self.read(from).await?;
         self.write(

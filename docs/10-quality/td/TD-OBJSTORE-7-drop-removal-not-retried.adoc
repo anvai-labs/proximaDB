@@ -1,0 +1,41 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-OBJSTORE-7: A drop can still leave files, and nothing retries it
+
+:status: Open
+:owner: storage
+:created: 2026-12-26
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open: the removal is tried once, after the catalog has answered. The drop policy waits for the owner.**
+| Component | `CollectionService::delete_resolved_collection`, `cleanup_storage_directories` (`src/services/collection/manager.rs`).
+| Relates to | TD-OBJSTORE-6, TD-OBJSTORE-8
+|===
+
+== Defect
+
+By reading; none of these was reproduced.
+
+* A drop policy: which files a drop may delete, by who owns them. It has to settle three cases that
+  the ownership check leaves as they are:
+** What ProximaDB itself wrote for a table over another system's files stays behind.
+** The published warehouse copy of a materialized table stays behind.
+** A `storage_path` that the client chose counts as ProximaDB's own. The drop deletes only the
+   directory under it that is named by the collection's id. For a path that ends in `tenants` this
+   can be the directory of a tenant with that number as its name. By reading, only in-process callers
+   can choose the path; REST v2 and gRPC v2 do not pass it on.
+* The catalog entry goes before the files. A removal that fails is logged and not tried again. A
+  flush or a compaction that is still running can write a file after the drop, and a server that stops
+  during the removal leaves the rest.
+* The catalog records the drop before it answers. A client that disconnects in between, or a catalog that
+  then fails, leaves all files: the removal does not start, and a second drop finds no collection. The
+  catalog drop and the removal belong in one task.
+* A client that disconnects during the removal ends the request, and with it the steps after the
+  removal: the cache version of the request's tenant is then not raised.
+
+== Direction
+
+A removal job that is recorded with the catalog's drop and tried again until it succeeds, and a drop
+policy that the owner decides.
