@@ -511,7 +511,7 @@ Eight points ruled by the owner on 2026-12-24 (fourth ruling).
   in the support contract; and the AsciiDoc table errors in the env-gate registry, the support
   contract and TD-QTIER-1, to be fixed in a change of their own.
 
-Six points ruled by the owner on 2026-12-26 (fifth ruling), after the first runs of each engine
+Seven points ruled by the owner on 2026-12-26 (fifth ruling), after the first runs of each engine
 on object storage and with flushed, filtered and mixed-kind data found faults in releases 0.7.0
 and 0.8.0 that no test had asked about.
 
@@ -539,6 +539,21 @@ and 0.8.0 that no test had asked about.
   holds the search checks every returned row again, with one evaluator. That guarantees no
   returned row breaks the filter or the policy; that the answer is complete stays each engine's
   duty and is held by the matrix.
+. _Release 0.8.1 waits for five faults that delete, lose or store wrong data, and for the
+  foundations and any critical fault; nothing else holds it._ The five: `INSERT … SELECT`
+  replaces a row that has the same key; a NULL written to a JSON column is stored as JSON null,
+  so `IS NULL` misses the row and a `DELETE … WHERE j IS NOT NULL` removes rows it must keep; a
+  column DEFAULT stores wrong text; `UNIQUE`, `CHECK` and `REFERENCES` written on a column are
+  accepted and dropped (for 0.8.1 such a statement is refused; enforcing them comes later); one
+  unreadable WAL file stops the server for every tenant
+  (link:../../10-quality/td/TD-WAL-7-one-unreadable-wal-file-stops-the-server.adoc[TD-WAL-7], with
+  link:../../10-quality/td/TD-WAL-8-two-servers-share-the-wal-manifest-of-the-sample-configuration.adoc[TD-WAL-8]).
+  The foundations are the conformance matrix and the changes that make its rows true: values
+  kept through a flush, the storage contract with the drop fix, and the re-check of returned
+  rows. A critical fault is one R6 names (wrong results, lost rows, a broken transaction
+  invariant) or one that stops the server or lets a policy be bypassed. A wrong value that is
+  returned but stored right, and a fault that needs a design first, ships when it is ready and
+  is named as a known issue until then.
 
 Coordination that needed no ruling, as the sessions reported it: the SQL-read slice
 (TD-SQLCOLL-1 with TD-USUB-2, TD-USUB-3 and TD-XMODAL-4) has one owner, on branch
