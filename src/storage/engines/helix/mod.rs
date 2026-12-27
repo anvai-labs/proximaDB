@@ -93,7 +93,7 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -1984,6 +1984,50 @@ impl UnifiedStorageFormat for HelixEngine {
         .await
     }
 
+    /// One listing and one read of each segment, for all of `ids`.
+    async fn point_lookup(
+        &self,
+        collection_id: &str,
+        base_path: &str,
+        ids: &[String],
+        _identity: Option<crate::core::stable_id::CollectionIdentity>,
+    ) -> Result<Vec<proximadb_records::ProximaRecord>> {
+        let data_dir = StoragePath::collection_data_path(base_path, collection_id);
+        // Resolve the backend from this collection's assigned base path.
+        let fs = self.filesystem_for_url(&data_dir, collection_id)?;
+
+        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let copies = Self::retry_after_missing_segment(|_| async {
+            // Each segment's newest copy of an id, then the newest across all of
+            // them, and only then the dead filter (TD-ENGINE-MVCC-1). Returning the
+            // first file that had the id let an older live copy win over a newer
+            // dead one listed later (review round 2).
+            let mut copies: HashMap<String, Vec<proximadb_records::ProximaRecord>> = HashMap::new();
+            for entry in Self::list_segment_directory(fs.as_ref(), &data_dir).await? {
+                if entry.name.ends_with(".helix") || entry.name.ends_with(".sstable") {
+                    let Some(path) = compaction::discovered_sstable_path(
+                        Path::new(&data_dir),
+                        Path::new(&entry.url),
+                        &self.filesystem_factory,
+                    ) else {
+                        continue;
+                    };
+                    for (id, copy) in readers::newest_copies(fs.as_ref(), &path, &wanted).await? {
+                        copies.entry(id).or_default().push(copy);
+                    }
+                }
+            }
+            Ok(copies)
+        })
+        .await?;
+
+        let now_ns = proximadb_kernel::time::now_unix_ns();
+        Ok(copies
+            .into_values()
+            .filter_map(|copies| readers::newest_live_copy(copies, now_ns))
+            .collect())
+    }
+
     async fn vector_by_id(
         &self,
         collection_id: &str,
@@ -2016,55 +2060,11 @@ impl UnifiedStorageFormat for HelixEngine {
             );
         }
 
-        // Construct data directory from base_path and collection_id
-        let data_dir = StoragePath::collection_data_path(base_path, collection_id);
-
-        // Resolve the backend from this collection's assigned base path.
-        let fs = self.filesystem_for_url(&data_dir, collection_id)?;
-
-        let copies = Self::retry_after_missing_segment(|_| async {
-            // List all SSTable files in the data directory
-            let entries = Self::list_segment_directory(fs.as_ref(), &data_dir).await?;
-
-            // Each SSTable's newest copy of the id, then the newest across all of
-            // them, and only then the dead filter (TD-ENGINE-MVCC-1). Returning the
-            // first file that had the id let an older live copy win over a newer
-            // dead one listed later (review round 2).
-            let mut copies: Vec<proximadb_records::ProximaRecord> = Vec::new();
-            for entry in entries {
-                if entry.name.ends_with(".helix") || entry.name.ends_with(".sstable") {
-                    let Some(path) = compaction::discovered_sstable_path(
-                        Path::new(&data_dir),
-                        Path::new(&entry.url),
-                        &self.filesystem_factory,
-                    ) else {
-                        continue;
-                    };
-
-                    // Load SSTable metadata
-                    let metadata = SStableMetadata {
-                        path,
-                        level: 0,
-                        hilbert_range: None,
-                        num_vectors: 0,
-                        size_bytes: 0,
-                        created_at: chrono::Utc::now(),
-                        blocks: Vec::new(),
-                        bloom_filter: None,
-                    };
-
-                    if let Some(copy) =
-                        readers::find_vector_by_id(&fs, &metadata, vector_id).await?
-                    {
-                        copies.push(copy);
-                    }
-                }
-            }
-            Ok(copies)
-        })
-        .await?;
-
-        let Some(record) = readers::newest_live_copy(copies, proximadb_kernel::time::now_unix_ns())
+        let ids = [vector_id.to_string()];
+        let Some(record) = self
+            .point_lookup(collection_id, base_path, &ids, None)
+            .await?
+            .pop()
         else {
             return Ok(None);
         };

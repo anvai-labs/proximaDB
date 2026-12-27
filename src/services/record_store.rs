@@ -2160,13 +2160,36 @@ impl TableRecordStore for VectorOpsTableRecordStore {
         mutations: Vec<TableRecordMutation>,
         tenant_context: Option<&TenantContext>,
     ) -> Result<TableRecordWriteResult> {
-        let records = mutations
-            .into_iter()
-            .map(|mutation| mutation.record)
-            .collect::<Vec<_>>();
+        let mut new_ids = std::collections::HashSet::new();
+        let mut records = Vec::with_capacity(mutations.len());
+        for TableRecordMutation { kind, record } in mutations {
+            match kind {
+                TableRecordMutationKind::Insert => {
+                    new_ids.insert(record.oid.clone());
+                }
+                // A delete arrives as the row's tombstone.
+                TableRecordMutationKind::Upsert
+                | TableRecordMutationKind::Update
+                | TableRecordMutationKind::Delete => {}
+                TableRecordMutationKind::OverwriteSnapshot
+                | TableRecordMutationKind::ReplacePartitions
+                | TableRecordMutationKind::Merge => {
+                    return Err(rejected_before_append(anyhow!(
+                        "Mutation kind {kind:?} for table '{}' requires snapshot/merge commit support",
+                        table_schema.name
+                    )));
+                }
+            }
+            records.push(record);
+        }
         let result = self
             .vector_ops
-            .insert_records_with_tenant_context(&table_schema.name, records, tenant_context)
+            .write_records_with_tenant_context(
+                &table_schema.name,
+                records,
+                &new_ids,
+                tenant_context,
+            )
             .await?;
         Ok(TableRecordWriteResult::from_batch_result(result))
     }

@@ -22,7 +22,7 @@ use crate::storage::traits::{
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use proximadb_compression::StandardCompression;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, info};
@@ -1567,9 +1567,27 @@ impl UnifiedStorageFormat for NovaEngine {
         base_path: &str,
         vector_id: &str,
     ) -> Result<Option<proximadb_records::ProximaRecord>> {
+        let ids = [vector_id.to_string()];
+        Ok(self
+            .point_lookup(collection_id, base_path, &ids, None)
+            .await?
+            .pop())
+    }
+
+    /// One listing for all of `ids`; each file's footer and id column are read once.
+    async fn point_lookup(
+        &self,
+        collection_id: &str,
+        base_path: &str,
+        ids: &[String],
+        _identity: Option<crate::core::stable_id::CollectionIdentity>,
+    ) -> Result<Vec<proximadb_records::ProximaRecord>> {
+        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
         debug!(
-            "NOVA get vector: collection={}, base_path={}, id={}",
-            collection_id, base_path, vector_id
+            "NOVA point read: collection={}, base_path={}, ids={}",
+            collection_id,
+            base_path,
+            wanted.len()
         );
 
         // Point read over this collection's flushed Parquet files. This was
@@ -1603,7 +1621,7 @@ impl UnifiedStorageFormat for NovaEngine {
         // Any other filesystem error is material: swallowing it could make an
         // older file look like the MVCC winner.
         if !unified_fs.exists(&data_dir).await? {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let entries = unified_fs.list(&data_dir).await?;
         let files: Vec<String> = entries
@@ -1615,32 +1633,29 @@ impl UnifiedStorageFormat for NovaEngine {
         // Resolve MVCC winner across ALL candidate rows in ALL files before
         // any liveness check — a delete is itself a newer version and must
         // be able to shadow an older live one (CLAUDE.md invariant 16d).
-        // (record, its position in the shared newest-copy order)
-        let mut best_match: Option<(VectorRecord, proximadb_records::VersionKey)> = None;
-
+        // (record, its position in the shared newest-copy order), by id
+        let mut newest: HashMap<String, (VectorRecord, proximadb_records::VersionKey)> =
+            HashMap::new();
         for file_path in &files {
             let file_fs = self.filesystem.get_filesystem(file_path)?;
-            scan_nova_parquet_for_id(file_fs, file_path, vector_id, &mut best_match).await?;
+            scan_nova_parquet_for_ids(file_fs, file_path, &wanted, &mut newest).await?;
         }
 
-        let Some((record, ..)) = best_match else {
-            return Ok(None);
-        };
         // `From<VectorRecord> for ProximaRecord` (conversions.rs) already
         // correctly converts the millisecond `expires_at` to `valid_to_ns`
         // (nanoseconds) via `ms_to_ns`, preserving the `Some(0)` tombstone
         // sentinel through the conversion — reuse it rather than re-deriving
         // the unit conversion here.
-        let record = proximadb_records::ProximaRecord::from(record);
-        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        if record.is_dead(now_ns) {
-            return Ok(None);
-        }
-
+        //
         // Do not use the global vector cache here: NOVA's flush path has no
         // version-aware invalidation, so an ID-only key can hide a newer MVCC
         // version or tombstone indefinitely.
-        Ok(Some(record))
+        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        Ok(newest
+            .into_values()
+            .map(|(record, _)| proximadb_records::ProximaRecord::from(record))
+            .filter(|record| !record.is_dead(now_ns))
+            .collect())
     }
 
     async fn search_vectors_unified(
@@ -2070,12 +2085,12 @@ fn build_row_selection(
     RowSelection::from(selectors)
 }
 
-/// Extract all rows matching `vector_id` from a decoded NOVA Arrow batch and
-/// fold them into `best_match` under the canonical MVCC newest-copy order.
+/// Extract the rows of `ids` from a decoded NOVA Arrow batch and
+/// fold them into `newest` under the canonical MVCC newest-copy order.
 fn extract_matching_records_from_batch(
     batch: &arrow_array::RecordBatch,
-    vector_id: &str,
-    best_match: &mut Option<(VectorRecord, proximadb_records::VersionKey)>,
+    ids: &HashSet<&str>,
+    newest: &mut HashMap<String, (VectorRecord, proximadb_records::VersionKey)>,
 ) -> Result<()> {
     use arrow_array::{
         Array, BooleanArray, Float32Array, Float64Array, Int64Array, ListArray, MapArray,
@@ -2088,7 +2103,7 @@ fn extract_matching_records_from_batch(
         .ok_or_else(|| anyhow!("Missing or invalid 'id' column"))?;
 
     for row_idx in 0..batch.num_rows() {
-        if id_array.is_null(row_idx) || id_array.value(row_idx) != vector_id {
+        if id_array.is_null(row_idx) || !ids.contains(id_array.value(row_idx)) {
             continue;
         }
         let timestamp = batch
@@ -2251,7 +2266,7 @@ fn extract_matching_records_from_batch(
         }
 
         let record = VectorRecord {
-            id: vector_id.to_string(),
+            id: id_array.value(row_idx).to_string(),
             vector,
             metadata: metadata_map,
             timestamp: Some(timestamp),
@@ -2275,12 +2290,11 @@ fn extract_matching_records_from_batch(
             tombstone: expires_at == Some(0),
             version: u64::try_from(version).unwrap_or(0),
         };
-        let is_better = match &best_match {
-            Some((_, best_key)) => key.supersedes(best_key),
-            None => true,
-        };
-        if is_better {
-            *best_match = Some((record, key));
+        if newest
+            .get(&record.id)
+            .is_none_or(|(_, best_key)| key.supersedes(best_key))
+        {
+            newest.insert(record.id.clone(), (record, key));
         }
     }
 
@@ -2290,17 +2304,17 @@ fn extract_matching_records_from_batch(
 /// Footer-first, ranged point-read over a single NOVA Parquet file:
 ///
 /// 1. Reads only the Parquet footer via [`FileSystemParquetReader`].
-/// 2. Prunes row groups whose `"id"` column statistics exclude `vector_id`.
+/// 2. Prunes row groups whose `"id"` column statistics exclude every one of `ids`.
 /// 3. Phase 1: reads only the projected `"id"` column of surviving row groups
 ///    to locate matching `(row_group, local_row)` coordinates without decoding
 ///    heavy `vector_fp32` buffers.
 /// 4. Phase 2: decodes only matching row groups and rows (via `RowSelection`)
-///    and folds them into `best_match` under the canonical MVCC order.
-async fn scan_nova_parquet_for_id(
+///    and folds them into `newest` under the canonical MVCC order.
+async fn scan_nova_parquet_for_ids(
     file_fs: Arc<dyn proximadb_storage_filesystem_types::FileSystem>,
     file_path: &str,
-    vector_id: &str,
-    best_match: &mut Option<(VectorRecord, proximadb_records::VersionKey)>,
+    ids: &HashSet<&str>,
+    newest: &mut HashMap<String, (VectorRecord, proximadb_records::VersionKey)>,
 ) -> Result<()> {
     use arrow_array::{Array, StringArray};
     use futures::StreamExt;
@@ -2312,8 +2326,7 @@ async fn scan_nova_parquet_for_id(
         );
     let metadata = reader.load_metadata(None).await.map_err(|e| {
         anyhow!(
-            "NOVA point read for '{}' could not read candidate file '{}': {}",
-            vector_id,
+            "NOVA point read could not read candidate file '{}': {}",
             file_path,
             e
         )
@@ -2338,7 +2351,10 @@ async fn scan_nova_parquet_for_id(
         .row_groups()
         .iter()
         .enumerate()
-        .filter(|(_, rg)| row_group_may_contain_id(file_metadata, rg, id_col_idx, vector_id))
+        .filter(|(_, rg)| {
+            ids.iter()
+                .any(|id| row_group_may_contain_id(file_metadata, rg, id_col_idx, id))
+        })
         .map(|(rg_idx, _)| rg_idx)
         .collect();
     if candidate_row_groups.is_empty() {
@@ -2346,13 +2362,12 @@ async fn scan_nova_parquet_for_id(
     }
 
     // Phase 1: project ONLY the "id" column over surviving row groups so heavy
-    // float vectors are never fetched for row groups that don't contain `vector_id`.
+    // float vectors are never fetched for row groups that hold none of `ids`.
     let id_builder = ParquetRecordBatchStreamBuilder::new(reader.clone())
         .await
         .map_err(|e| {
             anyhow!(
-                "NOVA point read for '{}' could not decode candidate file '{}': {}",
-                vector_id,
+                "NOVA point read could not decode candidate file '{}': {}",
                 file_path,
                 e
             )
@@ -2383,7 +2398,7 @@ async fn scan_nova_parquet_for_id(
             .ok_or_else(|| anyhow!("Missing or invalid 'id' column"))?;
         for row_idx in 0..batch.num_rows() {
             let row_pos = global_row + row_idx;
-            if !id_array.is_null(row_idx) && id_array.value(row_idx) == vector_id {
+            if !id_array.is_null(row_idx) && ids.contains(id_array.value(row_idx)) {
                 while rg_cursor < rg_ranges.len() && row_pos >= rg_ranges[rg_cursor].2 {
                     rg_cursor += 1;
                 }
@@ -2413,8 +2428,7 @@ async fn scan_nova_parquet_for_id(
         .await
         .map_err(|e| {
             anyhow!(
-                "NOVA point read for '{}' could not decode candidate file '{}': {}",
-                vector_id,
+                "NOVA point read could not decode candidate file '{}': {}",
                 file_path,
                 e
             )
@@ -2426,7 +2440,7 @@ async fn scan_nova_parquet_for_id(
 
     while let Some(batch_res) = full_stream.next().await {
         let batch = batch_res?;
-        extract_matching_records_from_batch(&batch, vector_id, best_match)?;
+        extract_matching_records_from_batch(&batch, ids, newest)?;
     }
 
     Ok(())
@@ -2597,11 +2611,18 @@ mod tests {
             Arc::new(CountingFileSystem::new(local, counters.clone()));
 
         // Case 1: target in row group 7 (vec_0145) — only footer + RG 7 should be read.
-        let mut best_match = None;
-        scan_nova_parquet_for_id(counting_fs.clone(), &path_str, "vec_0145", &mut best_match)
-            .await
-            .unwrap();
-        let (record, _) = best_match.expect("vec_0145 must be found");
+        let mut best_match = HashMap::new();
+        scan_nova_parquet_for_ids(
+            counting_fs.clone(),
+            &path_str,
+            &HashSet::from(["vec_0145"]),
+            &mut best_match,
+        )
+        .await
+        .unwrap();
+        let (record, _) = best_match
+            .remove("vec_0145")
+            .expect("vec_0145 must be found");
         assert_eq!(record.id, "vec_0145");
         assert_eq!(record.vector.len(), dim);
         assert!((record.vector[0] - (145 * dim) as f32 * 0.001).abs() < 1e-5);
@@ -2618,16 +2639,16 @@ mod tests {
 
         // Case 2: target outside every row group's [min, max] — zero column chunks read.
         counters.reset();
-        let mut missing_match = None;
-        scan_nova_parquet_for_id(
+        let mut missing_match = HashMap::new();
+        scan_nova_parquet_for_ids(
             counting_fs.clone(),
             &path_str,
-            "vec_9999",
+            &HashSet::from(["vec_9999"]),
             &mut missing_match,
         )
         .await
         .unwrap();
-        assert!(missing_match.is_none());
+        assert!(missing_match.is_empty());
         assert_eq!(counters.full_reads.load(Ordering::Relaxed), 0);
         let pruned_bytes = counters.bytes_read.load(Ordering::Relaxed);
         assert!(
@@ -2638,16 +2659,16 @@ mod tests {
         // Case 3: target inside RG 5's [min, max] ("vec_0105_absent") — Phase 1 reads
         // only the "id" column and skips Phase 2 heavy vector decode completely.
         counters.reset();
-        let mut in_range_miss = None;
-        scan_nova_parquet_for_id(
+        let mut in_range_miss = HashMap::new();
+        scan_nova_parquet_for_ids(
             counting_fs,
             &path_str,
-            "vec_0105_absent",
+            &HashSet::from(["vec_0105_absent"]),
             &mut in_range_miss,
         )
         .await
         .unwrap();
-        assert!(in_range_miss.is_none());
+        assert!(in_range_miss.is_empty());
         assert_eq!(counters.full_reads.load(Ordering::Relaxed), 0);
         let id_only_bytes = counters.bytes_read.load(Ordering::Relaxed);
         assert!(
@@ -2781,6 +2802,38 @@ mod tests {
             .unwrap()
             .expect("future-TTL record must be returned");
         assert_eq!(live.embeddings[0].values.to_fp32_owned(), vec![5.0; 8]);
+
+        // The same answers for several ids at once, one of them asked for twice.
+        let ids = [
+            "ttl_live",
+            "tombstoned_id",
+            "absent",
+            "live_updated",
+            "ttl_expired",
+            "ttl_live",
+        ]
+        .map(str::to_string);
+        let mut together: Vec<_> = engine
+            .point_lookup(collection_id, &base, &ids, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.oid,
+                    r.record_version,
+                    r.embeddings[0].values.to_fp32_owned(),
+                )
+            })
+            .collect();
+        together.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            together,
+            [
+                ("live_updated".to_string(), 2, vec![2.0; 8]),
+                ("ttl_live".to_string(), 1, vec![5.0; 8]),
+            ]
+        );
     }
 
     #[test]

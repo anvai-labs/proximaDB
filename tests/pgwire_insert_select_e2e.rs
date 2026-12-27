@@ -428,6 +428,93 @@ fn a_self_copy_reads_the_state_before_the_statement() {
     });
 }
 
+/// A copy into a table with a vector column, or into a collection, inserts: a
+/// key it holds is 23505 and the statement writes nothing. It replaced the row
+/// and answered success. A deleted key is free again.
+#[test]
+fn a_copy_replaces_no_row_that_has_a_vector() {
+    run(async {
+        let (server, mut wire) = connected().await;
+        let columns = "oid TEXT PRIMARY KEY, embedding VECTOR(2), tag TEXT";
+        let (source, table) = pair(
+            &server,
+            &mut wire,
+            columns,
+            "('a', '[1,0]', 'new'), ('n', '[1,1]', 'new')",
+            columns,
+        )
+        .await;
+        let mut targets = vec![table];
+        let (rest, url) = server.rest_client().expect("REST client");
+        for engine in ["sst", "helix", "nova"] {
+            let name = server.unique_name("is_coll");
+            let created = rest
+                .post(format!("{url}/api/v2/collections"))
+                .header("x-tenant-id", "proximadb")
+                .json(&serde_json::json!({
+                    "name": name, "dimension": 2, "distance_metric": "cosine",
+                    "storage_engine": engine,
+                }))
+                .send()
+                .await
+                .expect("create a collection");
+            assert!(created.status().is_success(), "{engine}: {created:?}");
+            exec(
+                &mut wire,
+                &format!("ALTER TABLE {name} ADD COLUMN tag TEXT"),
+            )
+            .await;
+            targets.push(name);
+        }
+        for target in &targets {
+            let all = format!("SELECT oid, tag FROM {target}");
+            let copy = format!("INSERT INTO {target} (oid, embedding, tag) SELECT * FROM {source}");
+            let first =
+                format!("INSERT INTO {target} (oid, embedding, tag) VALUES ('a', '[0,1]', 'old')");
+            exec(&mut wire, &first).await;
+            for extended in [false, true] {
+                let answer = outcome(&send(&mut wire, extended, &copy).await);
+                assert_eq!(answer, "23505", "{target}");
+                assert_eq!(lines(&mut wire, &all).await, ["a|old"], "{target}");
+            }
+            // A new row and an updated one in one statement: only the new one
+            // is an insert.
+            let upsert = format!(
+                "INSERT INTO {target} (oid, embedding, tag) VALUES ('a', '[0,1]', 'up'), \
+                 ('u', '[0,1]', 'up') ON CONFLICT (oid) DO UPDATE SET tag = EXCLUDED.tag"
+            );
+            exec(&mut wire, &upsert).await;
+            assert_eq!(lines(&mut wire, &all).await, ["a|up", "u|up"], "{target}");
+            exec(&mut wire, &format!("DELETE FROM {target} WHERE oid = 'a'")).await;
+            assert_eq!(outcome(&wire.simple(&copy).await), "INSERT 0 2", "{target}");
+            let copied = ["a|new", "n|new", "u|up"];
+            assert_eq!(lines(&mut wire, &all).await, copied, "{target}");
+
+            // The same from the engine's files: a held key among free ones, a
+            // free key after a flushed delete, and no conflict at all.
+            flush(&server, target).await;
+            assert_eq!(outcome(&wire.simple(&copy).await), "23505", "{target}");
+            assert_eq!(lines(&mut wire, &all).await, copied, "{target}");
+            exec(
+                &mut wire,
+                &format!("DELETE FROM {target} WHERE oid IN ('a', 'n')"),
+            )
+            .await;
+            flush(&server, target).await;
+            assert_eq!(outcome(&wire.simple(&copy).await), "INSERT 0 2", "{target}");
+            assert_eq!(lines(&mut wire, &all).await, copied, "{target}");
+        }
+    });
+}
+
+async fn flush(server: &TestPgServer, table: &str) {
+    server
+        .db()
+        .force_flush_tenant_collection("proximadb", table)
+        .await
+        .expect("flush");
+}
+
 /// A source other than `SELECT * FROM one_table`, and a RETURNING list, are
 /// not implemented: 0A000 and no row. (PostgreSQL runs them.) A missing source
 /// is 42P01, and an explicit transaction refuses the statement.

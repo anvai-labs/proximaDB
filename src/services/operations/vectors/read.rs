@@ -7,6 +7,7 @@
 //! inventing SST-specific fallbacks that bypass HELIX/NOVA or object-store
 //! routing.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -75,6 +76,22 @@ impl VectorReadCoordinator {
         include_vector: bool,
         include_metadata: bool,
     ) -> Result<Option<ProximaRecord>> {
+        let mut live = self
+            .live_records(collection_id, &[vector_id.to_string()])
+            .await?;
+        Ok(live
+            .remove(vector_id)
+            .map(|record| Self::project(record, include_vector, include_metadata)))
+    }
+
+    /// The live records behind `ids`, by id. An id that no record holds, or whose
+    /// newest copy is dead, is absent. The write buffer is scanned once, and
+    /// the engine is asked once for all ids that the buffer does not answer.
+    pub(crate) async fn live_records(
+        &self,
+        collection_id: &str,
+        ids: &[String],
+    ) -> Result<HashMap<String, ProximaRecord>> {
         // Writes are keyed by the catalog-owned numeric object id. Resolve a
         // caller-facing name/alias at the same boundary before consulting
         // either read tier; otherwise a just-written WAL record is invisible
@@ -84,22 +101,20 @@ impl VectorReadCoordinator {
             .resolve_collection_object_id(collection_id)
             .await?
             .to_string();
-        // The unflushed winner, tombstones included. A winner with a vector is
+        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        // The unflushed winners, tombstones included. A winner with a vector is
         // served as the newest copy. A tombstone or a row without a vector is compared with
         // the flushed copies first.
-        let unflushed = self
+        let mut newest = self
             .wal_manager
-            .search_latest_version_by_id(&collection_id, &vector_id.to_string())
+            .search_latest_versions(&collection_id, &ids.iter().map(String::as_str).collect())
             .await?;
-        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let unflushed = match unflushed {
-            Some(record) if record.has_vector() => {
-                return Ok((!record.is_dead(now_ns))
-                    .then(|| Self::project(record, include_vector, include_metadata)));
-            }
-            older_or_miss => older_or_miss,
-        };
-        let stored = {
+        let to_read: Vec<String> = ids
+            .iter()
+            .filter(|id| !newest.get(*id).is_some_and(ProximaRecord::has_vector))
+            .cloned()
+            .collect();
+        if !to_read.is_empty() {
             let collection = self.resolver.get_or_load_collection(&collection_id).await?;
             let storage_assignment = collection.storage_assignment.as_ref();
             let base_path = storage_assignment
@@ -112,34 +127,32 @@ impl VectorReadCoordinator {
                 .resolver
                 .get_engine_for_collection(&collection_id)
                 .await?;
-
-            // `point_lookup` returns EVERY flushed version of the id, unordered
+            // `point_lookup` returns EVERY flushed version of an id, unordered
             // (SST filters `read_all_records` by oid). Taking the first one
             // served a superseded version: update → flush → GET returned the
             // pre-update record.
-            freshest_version(
-                engine
-                    .point_lookup(
-                        &collection_id,
-                        base_path,
-                        &[vector_id.to_string()],
-                        identity,
-                    )
-                    .await?,
-            )
-        };
-        // The newest copy decides, the unflushed one on a tie; if it is dead, so is the row.
-        let record = match (unflushed, stored) {
-            (Some(unflushed), Some(stored))
-                if stored.version_key().supersedes(&unflushed.version_key()) =>
+            let mut versions: HashMap<String, Vec<ProximaRecord>> = HashMap::new();
+            for record in engine
+                .point_lookup(&collection_id, base_path, &to_read, identity)
+                .await?
             {
-                Some(stored)
+                versions.entry(record.oid.clone()).or_default().push(record);
             }
-            (unflushed, stored) => unflushed.or(stored),
+            for (id, versions) in versions {
+                let Some(stored) = freshest_version(versions) else {
+                    continue;
+                };
+                // The newest copy decides, the unflushed one on a tie.
+                if newest.get(&id).is_none_or(|unflushed: &ProximaRecord| {
+                    stored.version_key().supersedes(&unflushed.version_key())
+                }) {
+                    newest.insert(id, stored);
+                }
+            }
         }
-        .filter(|record| !record.is_dead(now_ns));
-
-        Ok(record.map(|record| Self::project(record, include_vector, include_metadata)))
+        // If the newest copy is dead, so is the row.
+        newest.retain(|_, record| !record.is_dead(now_ns));
+        Ok(newest)
     }
 
     /// Apply the get-by-id projection (drop the vector and/or props on request).
@@ -157,15 +170,6 @@ impl VectorReadCoordinator {
             record.props.clear();
         }
         record
-    }
-
-    /// Test whether an id exists through the exact same WAL/engine authority as
-    /// get-by-id. Insert-only conflict detection must not grow a parallel read path.
-    pub(crate) async fn contains(&self, collection_id: &str, vector_id: &str) -> Result<bool> {
-        Ok(self
-            .vector(collection_id, vector_id, false, false)
-            .await?
-            .is_some())
     }
 }
 
@@ -230,8 +234,6 @@ mod tests {
             );
         }
     }
-
-    use std::collections::HashMap;
 
     use async_trait::async_trait;
     use dashmap::DashMap;
@@ -407,6 +409,20 @@ mod tests {
             calls,
             temp_dir,
         ))
+    }
+
+    /// An engine may read all of its files for one lookup, so many ids are one.
+    #[tokio::test]
+    async fn many_ids_are_one_engine_lookup() {
+        let (coordinator, calls, _temp_dir) = create_test_coordinator().await.unwrap();
+        let ids = ["new-1", "persisted-record", "new-2"].map(str::to_string);
+
+        let live = coordinator.live_records("13", &ids).await.unwrap();
+
+        assert_eq!(live.keys().collect::<Vec<_>>(), ["persisted-record"]);
+        let calls = calls.lock().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].2, ids);
     }
 
     #[tokio::test]

@@ -377,31 +377,31 @@ impl CollectionPartition {
     }
 
     fn latest_version_by_id(&self, vector_id: &str) -> Option<ProximaRecord> {
-        // Skip if no ID provided (immutable vectors don't have IDs)
-        if vector_id.is_empty() {
-            return None;
-        }
+        self.latest_versions(&HashSet::from([vector_id]))
+            .remove(vector_id)
+    }
 
-        let mut latest: Option<(ProximaRecord, u64)> = None; // (record, batch_seq)
-
+    /// The newest unflushed version of each of `ids`, dead ones included, in one
+    /// pass over the unflushed rows. An empty id names no row.
+    fn latest_versions(&self, ids: &HashSet<&str>) -> HashMap<String, ProximaRecord> {
+        let mut latest: HashMap<&str, (&ProximaRecord, u64)> = HashMap::new(); // (record, batch_seq)
         for (batch, batch_seq) in self.wal_batches.values() {
-            for vector_record in batch.vector_records.iter() {
-                if !vector_record.oid.is_empty() && vector_record.oid == vector_id {
-                    let is_newer = match &latest {
-                        Some((existing, existing_seq)) => {
-                            Self::mvcc_is_newer(vector_record, *batch_seq, existing, *existing_seq)
-                        }
-                        None => true, // First occurrence
-                    };
-
-                    if is_newer {
-                        latest = Some((vector_record.clone(), *batch_seq));
-                    }
+            for record in batch.vector_records.iter() {
+                let id = record.oid.as_str();
+                if !id.is_empty()
+                    && ids.contains(id)
+                    && latest.get(id).is_none_or(|(existing, existing_seq)| {
+                        Self::mvcc_is_newer(record, *batch_seq, existing, *existing_seq)
+                    })
+                {
+                    latest.insert(id, (record, *batch_seq));
                 }
             }
         }
-
-        latest.map(|(record, _)| record)
+        latest
+            .into_iter()
+            .map(|(id, (record, _))| (id.to_string(), record.clone()))
+            .collect()
     }
 
     /// Clear batches up to sequence number within this collection
@@ -1091,17 +1091,18 @@ impl GlobalPartitionedMemtable {
         }
     }
 
-    /// The unflushed MVCC winner for `vector_id`, tombstones and TTL-expired
-    /// versions included. See [`CollectionPartition::latest_version_by_id`].
-    pub async fn latest_version_by_id(
+    /// The unflushed MVCC winners for `ids`, by id, tombstones and TTL-expired
+    /// versions included. See [`CollectionPartition::latest_versions`].
+    pub async fn latest_versions(
         &self,
         collection_id: &str,
-        vector_id: &str,
-    ) -> Result<Option<ProximaRecord>> {
+        ids: &HashSet<&str>,
+    ) -> Result<HashMap<String, ProximaRecord>> {
         let collections = self.collections.read().await;
         Ok(collections
             .get(collection_id)
-            .and_then(|partition| partition.latest_version_by_id(vector_id)))
+            .map(|partition| partition.latest_versions(ids))
+            .unwrap_or_default())
     }
 
     /// Get all vectors for a specific collection (MODERN - returns ProximaRecord directly)
@@ -1824,14 +1825,15 @@ mod tests {
             surviving.len()
         );
 
-        // latest_version_by_id must return the TOMBSTONE (not the live copy):
+        // latest_versions must return the TOMBSTONE (not the live copy):
         // the comparator's winner is the tombstone (later updated_at_ns), and
         // the read coordinator above applies the dead filter.
-        let by_id = memtable
-            .latest_version_by_id(collection_id, "doc_1")
+        let winner = memtable
+            .latest_versions(collection_id, &HashSet::from(["doc_1", "absent", ""]))
             .await
-            .unwrap();
-        let winner = by_id.expect("a winner must exist (the tombstone)");
+            .unwrap()
+            .remove("doc_1")
+            .expect("a winner must exist (the tombstone)");
         assert!(
             winner.valid_to_ns.is_some_and(|v| v == 0),
             "TD-MEMTABLE-MVCC-1 fm1: by-id read must return the TOMBSTONE (valid_to_ns=Some(0)), not the live copy; got valid_to_ns={:?} record_version={}",

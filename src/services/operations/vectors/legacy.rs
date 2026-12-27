@@ -46,7 +46,7 @@ use proximadb_records::conversions::sql_value_to_proxima;
 // into a collection while the schema-v2 feature flag is off.
 use proximadb_config::EmbeddingPrecisionConfig;
 use proximadb_records::validate_records_for_schema_v1;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
@@ -2949,7 +2949,27 @@ impl VectorOperationsService {
     pub async fn insert_batch_with_tenant_context(
         &self,
         collection_id: &str,
+        records: Vec<ProximaRecord>,
+        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+    ) -> Result<BatchOperationResult> {
+        self.write_records_with_tenant_context(
+            collection_id,
+            records,
+            &HashSet::new(),
+            tenant_context,
+        )
+        .await
+    }
+
+    /// Write `records` as one batch. A record whose id is in `new_ids` is an
+    /// insert: when a live record holds the id, or two records of the batch
+    /// share it, the answer is `INSERT_CONFLICT` and nothing is written. Every
+    /// other record replaces the one that has its id.
+    pub async fn write_records_with_tenant_context(
+        &self,
+        requested_collection: &str,
         mut records: Vec<ProximaRecord>,
+        new_ids: &HashSet<String>,
         tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
     ) -> Result<BatchOperationResult> {
         use crate::services::record_store::rejected_before_append;
@@ -2957,7 +2977,7 @@ impl VectorOperationsService {
         // is marked "rejected before append" — a caller may release state it
         // reserved for the write (fenced PK claims).
         let collection_id = self
-            .validate_tenant_collection_access(collection_id, tenant_context)
+            .validate_tenant_collection_access(requested_collection, tenant_context)
             .await
             .map_err(rejected_before_append)?
             .to_string();
@@ -2981,6 +3001,40 @@ impl VectorOperationsService {
             ));
         }
 
+        // Held from the check to the write, so that two inserts of one id under
+        // the same tenant context cannot both find it free. An insert without a
+        // tenant context has its own lock, and a replacing write takes none.
+        let _insert_guard = if new_ids.is_empty() {
+            None
+        } else {
+            let inserts = || records.iter().filter(|r| new_ids.contains(&r.oid));
+            if let Some(conflict) =
+                duplicate_insert_conflict_result(requested_collection, inserts())
+            {
+                return Ok(conflict);
+            }
+            let tenant_id = tenant_context.map(|t| t.tenant_id.as_str());
+            let lock = self
+                .insert_only_locks
+                .entry(insert_only_lock_key(&collection_id, tenant_id))
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone();
+            let guard = lock.lock_owned().await;
+            let ids: Vec<String> = inserts().map(|record| record.oid.clone()).collect();
+            let held = self
+                .read_coordinator()
+                .live_records(&collection_id, &ids)
+                .await
+                .map_err(rejected_before_append)?;
+            if let Some(id) = ids.iter().find(|id| held.contains_key(*id)) {
+                return Ok(insert_existing_record_conflict_result(
+                    requested_collection,
+                    id,
+                ));
+            }
+            Some(guard)
+        };
+
         self.execute_vector_batch_write(&collection_id, records, 0, tenant_context)
             .await
     }
@@ -3000,44 +3054,11 @@ impl VectorOperationsService {
     pub async fn insert_records_only_with_tenant_context(
         &self,
         collection_id: &str,
-        mut records: Vec<ProximaRecord>,
+        records: Vec<ProximaRecord>,
         tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
     ) -> Result<BatchOperationResult> {
-        let collection_id = self
-            .validate_tenant_collection_access(collection_id, tenant_context)
-            .await?
-            .to_string();
-
-        if let Some(tenant_ctx) = tenant_context {
-            ensure_tenant_on_records(&mut records, &tenant_ctx.tenant_id)?;
-        }
-
-        if let Some(conflict) = duplicate_insert_conflict_result(&collection_id, &records) {
-            return Ok(conflict);
-        }
-
-        let tenant_id = tenant_context.map(|t| t.tenant_id.as_str());
-        let lock_key = insert_only_lock_key(&collection_id, tenant_id);
-        let lock = self
-            .insert_only_locks
-            .entry(lock_key)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
-        let _guard = lock.lock().await;
-
-        for record in &records {
-            if self
-                .record_exists_unchecked(&collection_id, &record.oid)
-                .await?
-            {
-                return Ok(insert_existing_record_conflict_result(
-                    &collection_id,
-                    &record.oid,
-                ));
-            }
-        }
-
-        self.execute_vector_batch_write(&collection_id, records, 0, tenant_context)
+        let new_ids = records.iter().map(|record| record.oid.clone()).collect();
+        self.write_records_with_tenant_context(collection_id, records, &new_ids, tenant_context)
             .await
     }
 
@@ -3053,14 +3074,10 @@ impl VectorOperationsService {
             .validate_tenant_collection_access(collection_id, tenant_context)
             .await?;
 
-        self.record_exists_unchecked(&collection_object_id.to_string(), record_id)
-            .await
-    }
-
-    async fn record_exists_unchecked(&self, collection_id: &str, record_id: &str) -> Result<bool> {
-        self.read_coordinator()
-            .contains(collection_id, record_id)
-            .await
+        Ok(self
+            .vector(&collection_object_id.to_string(), record_id, false, false)
+            .await?
+            .is_some())
     }
 
     /// Return lightweight, default planning/pruning hints without executing search.
@@ -7222,7 +7239,7 @@ mod index_first_search_tests {
             },
         ];
 
-        let result = duplicate_insert_conflict_result("collection-1", &vectors)
+        let result = duplicate_insert_conflict_result("collection-1", vectors.iter())
             .expect("duplicate insert should return a conflict");
 
         assert!(!result.success);

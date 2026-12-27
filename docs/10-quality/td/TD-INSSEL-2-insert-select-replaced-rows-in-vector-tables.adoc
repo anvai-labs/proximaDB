@@ -1,0 +1,71 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-INSSEL-2: INSERT … SELECT replaced rows of a table with a vector column, and of a collection
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved** (2026-12-26).
+| Priority | **HIGH**: the statement answered success and a row was lost.
+| Component | `VectorOpsTableRecordStore::write_mutations` (`src/services/record_store.rs`), `write_records_with_tenant_context` (`src/services/operations/vectors/legacy.rs`)
+| Relates to | TD-INSSEL-1, TD-PGWIRE-COPY-1 (the insert-only write and its open cost and lock notes)
+|===
+
+== Problem
+
+`INSERT INTO b SELECT * FROM a` where `b` has a `VECTOR` column, or is a collection, and holds a key
+that `a` holds too. PostgreSQL answers 23505. Observed on 2026-12-26:
+
+[cols="2,2,3", options="header"]
+|===
+| Target | 0.7.0 | 0.8.0 candidate
+
+| SQL table with a `VECTOR` column | success; reads kept showing the old row | success; the row is replaced
+| Collection (SST, HELIX, NOVA) | refused | success; the row is replaced
+| Table without a `VECTOR` column | refused | refused
+|===
+
+`INSERT … VALUES` was refused in every case: its caller looks the key up first.
+
+== Cause
+
+The vector store took a list of mutations, each marked insert, update or delete, dropped the mark,
+and wrote every record as a replacement.
+
+== Fix
+
+The one record write of the vector service takes the ids that are new. It holds the insert lock,
+refuses the batch when two of its records share a new id or a live record holds one, and writes
+otherwise. The insert-only write (`COPY`, Arrow Flight `do_put` with insert, bulk load) and the plain
+batch write are that same write, so the insert-only write now also refuses vector precisions that the
+server is not configured for. `INSERT … ON CONFLICT` sends new and updated rows in one batch; only the
+new ones are checked. A snapshot overwrite, partition replacement or merge sent to this store is now an
+error; it was written as single rows.
+
+== Cost
+
+One write asks once for all of its new keys: one pass over the unflushed rows, and one engine lookup for
+the keys whose newest unflushed copy does not decide. SST and HELIX have no key index in that lookup:
+they list the segments and read each one whole. NOVA reads each file's footer and the `id` column of the
+row groups that may hold a key, and then the rows it found. The first version of this fix did all of that
+once for each key, as `COPY` did before it.
+
+`INSERT … SELECT` and `COPY` are one write a statement. Arrow Flight writes each record batch on its own.
+
+Observed on 2026-12-26 and 2026-12-27: `INSERT … SELECT` of 200 new rows, dimension 128, no conflict,
+into a collection whose rows are flushed. Debug build, local disk, one run each on a loaded machine:
+
+[cols="1,2,2,2,2", options="header"]
+|===
+| Engine | 5,000 held, one lookup a key | 5,000 held, now | 20,000 held, one lookup a key | 20,000 held, now
+
+| SST | 7.3 s | 0.11 s | 25.1 s | 0.39 s
+| HELIX | 9.1 s | 0.07 s | 33.5 s | 0.14 s
+| NOVA | 0.57 s | 0.03 s | 0.45 s | 0.07 s
+|===
+
+Requests to an object store were not counted.
+
+What the check still costs and does not cover is link:TD-INSSEL-3-cost-and-gaps-of-the-new-key-check.adoc[TD-INSSEL-3].
+
+Test: `a_copy_replaces_no_row_that_has_a_vector` (`tests/pgwire_insert_select_e2e.rs`).
