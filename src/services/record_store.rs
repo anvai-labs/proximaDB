@@ -4284,7 +4284,9 @@ impl TableRecordStore for DirectWalTableRecordStore {
                 )
                 .await
                 .map_err(|error| self.poison_incomplete_write(error))?;
-            results.push(TableRecordWriteResult::success(record_ids));
+            let mut result = TableRecordWriteResult::success(record_ids);
+            result.max_lsn = batch_lsns.iter().max().copied();
+            results.push(result);
         }
         Ok(results)
     }

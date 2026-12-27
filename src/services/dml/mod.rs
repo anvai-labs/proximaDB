@@ -1557,6 +1557,8 @@ pub struct DmlService {
     /// queued here instead of applied, so a transaction that fails at COMMIT
     /// never moves row counts / min-max / NDV. `None` ⇒ apply immediately.
     deferred_stats: Option<Arc<parking_lot::Mutex<Vec<DeferredStatBump>>>>,
+    /// Transaction fork only: live-delete publications waiting for the commit.
+    deferred_live_deletes: Option<Arc<parking_lot::Mutex<Vec<DeferredLiveDelete>>>>,
     /// ADR-095 review (S4a) F5: in a transaction fork, the cross-pod DML lease
     /// guards a statement took are RETAINED here instead of released when the
     /// statement finishes staging. The commit task releases them only after the
@@ -1659,6 +1661,18 @@ pub struct DeferredStatBump {
     /// The tenant the write acted as; the table resolves within it.
     tenant: Option<String>,
     delta: StatisticsDelta,
+}
+
+/// The rows a transaction's DELETE statements removed from one table, to be
+/// published by [`DmlService::publish_deferred_live_deletes`] only once the
+/// commit is durable.
+#[derive(Debug, Clone)]
+pub struct DeferredLiveDelete {
+    table_id: TableIdentifier,
+    /// The name the first statement used; it resolves within `tenant`.
+    table: String,
+    tenant: Option<String>,
+    oids: Vec<String>,
 }
 
 /// ADR-025: `DmlService` is the authoritative post-snapshot delta source for the
@@ -2053,6 +2067,7 @@ impl DmlService {
             abac_enforcer: None,
             held_op_locks: None,
             deferred_stats: None,
+            deferred_live_deletes: None,
             retained_dml_guards: None,
         }
     }
@@ -2079,6 +2094,7 @@ impl DmlService {
             abac_enforcer: self.abac_enforcer.clone(),
             held_op_locks: Some(Arc::new(held_op_locks)),
             deferred_stats: Some(Arc::new(parking_lot::Mutex::new(Vec::new()))),
+            deferred_live_deletes: Some(Arc::new(parking_lot::Mutex::new(Vec::new()))),
             retained_dml_guards: Some(Arc::new(parking_lot::Mutex::new(Vec::new()))),
         }
     }
@@ -2092,6 +2108,7 @@ impl DmlService {
     ) -> Self {
         let mut service = self.fork_for_transaction(self.record_store.clone(), held_op_locks);
         service.deferred_stats = None;
+        service.deferred_live_deletes = None;
         service.retained_dml_guards = None;
         service
     }
@@ -2112,6 +2129,7 @@ impl DmlService {
         );
         let mut fork = self.fork_for_transaction(self.record_store.clone(), held_op_locks);
         fork.deferred_stats = self.deferred_stats.clone();
+        fork.deferred_live_deletes = self.deferred_live_deletes.clone();
         fork.retained_dml_guards = self.retained_dml_guards.clone();
         fork
     }
@@ -2124,6 +2142,37 @@ impl DmlService {
             .as_ref()
             .map(|queue| std::mem::take(&mut *queue.lock()))
             .unwrap_or_default()
+    }
+
+    /// Drain the live-delete publications this transaction fork queued (empty
+    /// when not a fork). Hand them to [`Self::publish_deferred_live_deletes`]
+    /// after the commit is durable; drop them if it fails.
+    pub fn take_deferred_live_deletes(&self) -> Vec<DeferredLiveDelete> {
+        self.deferred_live_deletes
+            .as_ref()
+            .map(|queue| std::mem::take(&mut *queue.lock()))
+            .unwrap_or_default()
+    }
+
+    /// Publish what a committed transaction deleted, one successor for each
+    /// table, while the caller still holds the table locks and DML leases.
+    /// `max_lsn` is the highest LSN of the commit: its records are one WAL
+    /// group, so no other write lies between a tombstone and it.
+    pub async fn publish_deferred_live_deletes(
+        &self,
+        deletes: Vec<DeferredLiveDelete>,
+        max_lsn: Option<u64>,
+    ) {
+        for delete in deletes {
+            self.publish_live_deletes(
+                &delete.table_id,
+                &delete.table,
+                &delete.oids,
+                delete.tenant.as_deref(),
+                max_lsn,
+            )
+            .await;
+        }
     }
 
     /// Drain the DML lease guards this transaction fork retained; release them
@@ -7104,14 +7153,35 @@ impl DmlService {
     /// leaves the fence gap open (WAL dead, published stale) — it is logged
     /// and counted, never returned as a delete error. Synchronous phase 3
     /// (the lock-lifetime choice the slice states).
+    ///
+    /// In a transaction fork nothing is durable yet, so the rows are queued for
+    /// [`Self::publish_deferred_live_deletes`], together with what earlier
+    /// statements deleted from the table: a publication is refused when the
+    /// table changed in a row that it does not publish.
     async fn publish_live_deletes(
         &self,
+        table_id: &TableIdentifier,
         table_name: &str,
         deleted_oids: &[String],
         tenant_id: Option<&str>,
         max_tombstone_lsn: Option<u64>,
     ) {
         if deleted_oids.is_empty() || !Self::live_delete_publisher_enabled() {
+            return;
+        }
+        if let Some(queue) = &self.deferred_live_deletes {
+            let mut queue = queue.lock();
+            match queue.iter_mut().find(|queued| {
+                queued.table_id == *table_id && queued.tenant.as_deref() == tenant_id
+            }) {
+                Some(queued) => queued.oids.extend_from_slice(deleted_oids),
+                None => queue.push(DeferredLiveDelete {
+                    table_id: table_id.clone(),
+                    table: table_name.to_string(),
+                    tenant: tenant_id.map(str::to_string),
+                    oids: deleted_oids.to_vec(),
+                }),
+            }
             return;
         }
         let result = self
@@ -7945,6 +8015,7 @@ impl DmlService {
         // authority and already stands). Default OFF.
         let deleted_oids: Vec<String> = ids_to_delete.to_vec();
         self.publish_live_deletes(
+            &table_id,
             table_name,
             &deleted_oids,
             tenant_context.map(|t| t.tenant_id.as_str()),

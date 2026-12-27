@@ -1394,6 +1394,82 @@ async fn check_live_delete_gate1() {
     eprintln!("✓ live delete crossed the fence: both views hide the row");
 }
 
+/// A transaction publishes what it deleted once, at its COMMIT: two DELETE
+/// statements on one table give one successor that hides both rows, and a
+/// transaction that is rolled back publishes nothing.
+#[test]
+fn a_transaction_publishes_its_deletes_at_commit() {
+    if std::env::var_os("PROXIMADB_LIVE_DEL_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_transaction_publishes_its_deletes_at_commit",
+                "--nocapture",
+            ])
+            .env("PROXIMADB_LIVE_DEL_CHILD", "1")
+            .env("PROXIMADB_LIVE_DELETE_PUBLISHER", "1")
+            .status()
+            .expect("launch isolated live-delete child");
+        assert!(status.success(), "live-delete child failed: {status}");
+        return;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let server = TestPgServer::start().await.expect("server start");
+            let client = connect_pg(&server).await;
+            let puffins = |server: &TestPgServer| {
+                warehouse_file_names(server)
+                    .iter()
+                    .filter(|name| name.starts_with("dv-live-") && name.ends_with(".puffin"))
+                    .count()
+            };
+            for statement in [
+                "CREATE TABLE live_txn (k INT PRIMARY KEY, v VARCHAR)",
+                "INSERT INTO live_txn (k, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+                "ALTER TABLE live_txn MATERIALIZE",
+                "BEGIN",
+                "DELETE FROM live_txn WHERE k = 1",
+            ] {
+                client.simple_query(statement).await.expect(statement);
+            }
+            assert_eq!(puffins(&server), 0, "nothing is published before the end");
+            client.simple_query("ROLLBACK").await.expect("rollback");
+            assert_eq!(
+                puffins(&server),
+                0,
+                "a rolled-back DELETE publishes nothing"
+            );
+
+            for statement in [
+                "BEGIN",
+                "DELETE FROM live_txn WHERE k = 1",
+                "DELETE FROM live_txn WHERE k = 2",
+                "COMMIT",
+            ] {
+                client.simple_query(statement).await.expect(statement);
+            }
+            assert_eq!(puffins(&server), 1, "one successor for the transaction");
+            assert_eq!(
+                sorted_kv_rows(&client, "live_txn").await,
+                vec![(3, "c".to_string())]
+            );
+            if !external_leg_kv(
+                server.rest_port,
+                "live_txn",
+                &[("3", "c")],
+                "iceberg-live-txn",
+            )
+            .await
+            {
+                eprintln!("SKIP external leg (no reader installed locally); CI requires it");
+            }
+        });
+}
+
 /// TD-USUB-10 3c writer, gate 2 of the fence contract: the fence HOLDS across
 /// a successor — after the live delete publishes the DV snapshot, a subsequent
 /// append + re-publication carries the vectors forward; the deleted row stays

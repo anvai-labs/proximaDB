@@ -544,6 +544,7 @@ impl StagedDmlTransaction {
                 .map_err(AtomicTxnError::SerializationConflict)?;
         }
         let deferred_stats = fork.take_deferred_stats();
+        let deferred_live_deletes = fork.take_deferred_live_deletes();
         let retained_guards = fork.take_retained_dml_guards();
         drop(fork);
         let staging = Arc::try_unwrap(staging).map_err(|_| {
@@ -580,7 +581,10 @@ impl StagedDmlTransaction {
                     base.commit_atomic_with_dml_guards(batches, &retained_guards)
                         .await
                 };
-                if outcome.is_ok() {
+                if let Ok(written) = &outcome {
+                    let max_lsn = written.iter().filter_map(|batch| batch.max_lsn).max();
+                    dml.publish_deferred_live_deletes(deferred_live_deletes, max_lsn)
+                        .await;
                     dml.apply_deferred_stats(deferred_stats).await;
                 }
                 outcome.map_err(|error| classify_commit_error(error, &commit_written_tables))
