@@ -260,6 +260,11 @@ transactions as Supported.
   pool are commercial (ADR-084 D2); the mechanisms are open source. Require equivalent results
   under worker loss and fenced retry before promoting a remote route. TD-077 governs transport and failover verification, followed by replication and
   multi-node failure injection, then elastic compute modes (TD-089).
+. **One table layer over the data files**: a pinnable snapshot and manifest per table for every
+  modality, a commit sequence in every file, one Parquet dialect (NOVA merges into it), deletes
+  at the table level, and manifest entries as the unit of work that scale-out hands to a worker
+  (link:../12-design/adr/ADR-108-shared-table-layer-over-data-files.adoc[ADR-108], TD-TABLEFMT-1).
+  The requests and bytes per catalog commit are counted before the first slice.
 . **Agent memory**: write surface, framework adapters, branching, and the neutral fusion core
   (TD-101, TD-102, TD-117, TD-136, TD-137).
 . **Time-series, events and observability** graduate as projections of the canonical record

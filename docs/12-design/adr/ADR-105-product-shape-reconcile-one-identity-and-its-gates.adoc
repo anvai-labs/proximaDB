@@ -555,6 +555,20 @@ and 0.8.0 that no test had asked about.
   returned but stored right, and a fault that needs a design first, ships when it is ready and
   is named as a known issue until then.
 
+Four points ruled by the owner on 2026-12-26 (sixth ruling), on the storage formats, after a
+census of the formats on `develop`, the answers of the three working sessions and a reading of
+how other systems store each modality
+(link:ADR-108-shared-table-layer-over-data-files.adoc[ADR-108]).
+
+. _A shared table layer comes first._ Every table of every modality gets a snapshot and a
+  manifest that names its files; the file formats converge afterwards, on measurements.
+. _NOVA becomes the Parquet layout, in one dialect._ Its private writer merges into the writer
+  that spill files and warehouse tables share. PAX stays the layout for searched column groups.
+. _HELIX is decided by a measurement_ of a Hilbert sort order on PAX against it. Until then it
+  stays Experimental and frozen.
+. _The commit of a table snapshot is a record in the catalog's log._ One writer at a time; a
+  second writer is admitted only on a store with a proven compare-and-swap.
+
 Coordination that needed no ruling, as the sessions reported it: the SQL-read slice
 (TD-SQLCOLL-1 with TD-USUB-2, TD-USUB-3 and TD-XMODAL-4) has one owner, on branch
 `feat/sql-query-over-rest-collections`; exact vectorized ordering by distance in DataFusion, which
