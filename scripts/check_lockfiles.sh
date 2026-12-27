@@ -8,6 +8,10 @@
 # runs the same resolution for every lock file, without building anything.
 set -u
 root="$(git rev-parse --show-toplevel)" || exit 2
+command -v cargo >/dev/null || {
+  echo "lockfiles-check: cargo is not on PATH; nothing was checked" >&2
+  exit 2
+}
 failed=0
 count=0
 while IFS= read -r lock; do

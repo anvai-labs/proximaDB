@@ -362,6 +362,7 @@ work-commit-check: fmt-check qa-gate-summary-check deterministic-commit-contract
 	@echo "✅ work-commit-check: deterministic architecture and commit guardrails passed"
 
 # Every tracked Cargo.lock resolves with --locked (five workspaces; no build).
+.PHONY: lockfiles-check
 lockfiles-check:
 	bash scripts/check_lockfiles.sh
 
