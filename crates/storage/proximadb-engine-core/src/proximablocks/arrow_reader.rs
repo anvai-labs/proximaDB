@@ -333,7 +333,7 @@ impl ProximaBlocksArrowReader {
         self.file.read_exact(&mut block_data)?;
 
         // Deserialize block
-        ProximaDataBlock::deserialize(&block_data, None)
+        ProximaDataBlock::deserialize(&block_data)
             .context(format!("Failed to deserialize block {block_idx}"))
     }
 

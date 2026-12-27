@@ -1,0 +1,32 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-PROPS-2: a REST search shows a property of bytes as a number
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-26)
+| Priority | **P2** (proposed): the stored value is right, the answer is not.
+| Component | the conversion of a search hit to REST: `proxima_to_sql_value` and `sql_value_to_proxima` in `crates/foundation/proximadb-records/src/conversions.rs`
+| Relates to | TD-PROPS-1, TD-PROTO-2
+|===
+
+== Problem
+
+Observed on SST, NOVA and HELIX, before and after a flush: a row written with
+`{"type":"binary","value":[1,2]}` comes back from `POST /collections/{c}/search` as `{"type":"jsonb","value":1}`. SQL returns
+`[1,2]`. A millisecond timestamp comes back as `int64`.
+
+By reading: a hit goes through the v1 `SqlValue`, which has no kind for these. Bytes become `BytesValue`, and the way
+back reads them as MessagePack, where the byte `1` is the number 1.
+
+By reading, not run: a read by key or id leaves out a property that is stored as a `ProximaTreeNode::Object`
+(`proxima_record_to_get_response` in `src/services/record_store.rs`; the gRPC encoder in
+`crates/foundation/proximadb-records/src/proto_v2.rs` does the same). REST and SQL write nested objects as values, which are
+kept. The converters of documents and observability data make such nodes; whether those records reach this read is not
+traced.
+
+== Fix
+
+Carry the property from the hit to the REST answer without `SqlValue`. A record scan does that already.
+Then compare the two answers in `tests/pgwire_flush_rows_without_a_vector_e2e.rs`, which writes every kind.

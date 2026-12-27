@@ -581,11 +581,9 @@ impl SplitReader for HelixSplitReader {
                     ))
                 })?
             } else {
-                crate::storage::engines::helix::readers::decode_helix_sstable_records(&bytes)
+                crate::storage::engines::helix::readers::decode_helix_sstable_records(path, &bytes)
                     .map_err(|e| {
-                        DataFusionError::Execution(format!(
-                            "HELIX segment decode of '{path}' failed: {e}"
-                        ))
+                        DataFusionError::Execution(format!("HELIX segment decode failed: {e}"))
                     })?
             };
             all_records.extend(records);

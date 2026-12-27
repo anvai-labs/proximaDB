@@ -12,6 +12,10 @@ description = "Shared ProximaDB data model discriminator contracts"
 name = "proximadb_data_model"
 path = "src/lib.rs"
 
+[features]
+# Sample values for the tests of other crates.
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 arrow-schema = { workspace = true, default-features = false }

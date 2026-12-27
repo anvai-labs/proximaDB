@@ -136,7 +136,11 @@ impl WALVectorBatch {
                             ProximaValue::Float64(n) => n.to_string(),
                             ProximaValue::Boolean(b) => b.to_string(),
                             ProximaValue::Int64(i) => i.to_string(),
-                            _ => continue,
+                            // The text that a filter compares, for a UUID or a decimal too.
+                            other => match crate::core::search::sql_value_filter::proxima_value_to_filter_literal(other) {
+                                serde_json::Value::String(text) => text,
+                                _ => continue,
+                            },
                         }
                     }
                     _ => continue,

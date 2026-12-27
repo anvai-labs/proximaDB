@@ -64,7 +64,6 @@ pub async fn search_sstable(
     distance_compute: &Arc<proximadb_distance_kernel::engine::UnifiedDistanceCompute>,
     filter_expression: Option<&proximadb_filter_expression::FilterExpression>,
     candidate_ids: Option<&[String]>, // Optional IDs to check via bloom filter
-    collection: Option<&crate::proto::proximadb_v1::Collection>,
     prune: &crate::core::search::BlockPruneConfig,
 ) -> Result<HelixSstableResults> {
     // Check bloom filter if candidate IDs provided
@@ -93,7 +92,6 @@ pub async fn search_sstable(
         k,
         distance_metric,
         distance_compute,
-        collection,        // Pass collection for type-safe metadata deserialization
         filter_expression, // Pass FilterExpression for type-safe filtering
         prune,
     )
@@ -109,19 +107,16 @@ pub async fn search_sstable(
         id,
         distance,
         score,
-        metadata: sql_metadata,
+        metadata,
         valid_to_ns,
         key,
     } in segment_hits
     {
-        // Filter is now applied inside search_helix_sstable using type-safe SqlValue evaluation
-
-        // Metadata is already SqlValue format from search_helix_sstable
         // IMPORTANT: score field contains normalized similarity (0-1, higher = better)
         // This is used for sorting in VOS and display to users
         let mut record = OptimizedSearchRecord::new(id, score)
             .with_similarity(score)
-            .with_metadata(sql_metadata);
+            .with_proxima_metadata(metadata);
         // Carry the TTL so the service dead filter and the query cache's
         // earliest-expiry see it (TD-QCACHE-TTL-1), and the version facts so
         // the service merge resolves this copy against the WAL delta by the
@@ -228,11 +223,12 @@ pub(super) const NO_VECTOR: &str = "__proximadb_no_vector";
 /// The engine reads every HELIX block through here, so that a stand-in vector never leaves the
 /// segment. Only the raw file export reads blocks without it.
 pub(super) fn decode_block(
+    path: &str,
     data: &[u8],
-    collection: Option<&crate::proto::proximadb_v1::Collection>,
 ) -> Result<crate::storage::engines::core::formats::proximablocks::ProximaDataBlock> {
     use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
-    let mut block = ProximaDataBlock::deserialize(data, collection)?;
+    let mut block = ProximaDataBlock::deserialize(data)
+        .map_err(|error| crate::storage::engines::segment_error(path, error))?;
     for record in &mut block.records {
         if record.props.remove(NO_VECTOR).is_some() {
             record.embeddings.clear();
@@ -243,15 +239,17 @@ pub(super) fn decode_block(
 
 /// Decode every row from raw HELIX segment bytes, including dead copies.
 pub(crate) fn decode_helix_sstable_records(
+    path: &str,
     file_data: &[u8],
 ) -> Result<Vec<proximadb_records::ProximaRecord>> {
     let mut records = Vec::new();
-    for_each_block(file_data, |rows| records.extend(rows))?;
+    for_each_block(path, file_data, |rows| records.extend(rows))?;
     Ok(records)
 }
 
 /// Hand over the rows of a HELIX segment one decoded block at a time.
 fn for_each_block(
+    path: &str,
     file_data: &[u8],
     mut rows: impl FnMut(Vec<proximadb_records::ProximaRecord>),
 ) -> Result<()> {
@@ -296,7 +294,7 @@ fn for_each_block(
             .get_ref()
             .get(start..end)
             .context("truncated HELIX block")?;
-        let block = decode_block(block_data, None)?;
+        let block = decode_block(path, block_data)?;
         cursor.set_position(end as u64);
 
         rows(block.records);
@@ -314,7 +312,7 @@ pub(super) async fn read_sstable_records(
     let file_data = filesystem
         .read(path.to_str().context("invalid HELIX segment path")?)
         .await?;
-    decode_helix_sstable_records(&file_data)
+    decode_helix_sstable_records(&path.to_string_lossy(), &file_data)
 }
 
 /// The newest copy of each of `ids` in one segment, dead or alive, by id. The
@@ -326,11 +324,10 @@ pub(super) async fn newest_copies(
     path: &std::path::Path,
     ids: &HashSet<&str>,
 ) -> Result<HashMap<String, proximadb_records::ProximaRecord>> {
-    let file_data = filesystem
-        .read(path.to_str().context("invalid HELIX segment path")?)
-        .await?;
+    let path = path.to_str().context("invalid HELIX segment path")?;
+    let file_data = filesystem.read(path).await?;
     let mut newest: HashMap<String, proximadb_records::ProximaRecord> = HashMap::new();
-    for_each_block(&file_data, |rows| {
+    for_each_block(path, &file_data, |rows| {
         for record in rows {
             if ids.contains(record.oid.as_str())
                 && newest
@@ -358,7 +355,6 @@ pub async fn parallel_search(
     distance_metric: DistanceMetric,
     distance_compute: Arc<proximadb_distance_kernel::engine::UnifiedDistanceCompute>,
     filter_expression: Option<proximadb_filter_expression::FilterExpression>,
-    collection: Option<std::sync::Arc<crate::proto::proximadb_v1::Collection>>,
     block_prune: crate::core::search::BlockPruneConfig,
 ) -> Result<Vec<OptimizedSearchRecord>> {
     if sstables.is_empty() {
@@ -378,7 +374,6 @@ pub async fn parallel_search(
         let metric = distance_metric;
         let dist_compute = distance_compute.clone();
         let filter_clone = filter_expression.clone();
-        let collection_clone = collection.clone();
         let prune_config = block_prune.clone();
 
         tokio::spawn(async move {
@@ -396,8 +391,7 @@ pub async fn parallel_search(
                 &metric,
                 &dist_compute,
                 filter_clone.as_ref(),
-                None,                                          // No candidate IDs for now
-                collection_clone.as_ref().map(|c| c.as_ref()), // Pass collection for type-safe metadata
+                None, // No candidate IDs for now
                 &prune_config,
             )
             .await
@@ -480,7 +474,6 @@ mod tests {
             DistanceMetric::Cosine,
             Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
             None,
-            None,
             crate::core::search::BlockPruneConfig::default(),
         )
         .await
@@ -551,7 +544,7 @@ mod newest_live_copy_tests {
 
         // 12-byte zeroed file with num_blocks == 0 and bad magic must fail explicitly.
         let zeroed = [0u8; 12];
-        let err = decode_helix_sstable_records(&zeroed)
+        let err = decode_helix_sstable_records("a", &zeroed)
             .expect_err("bad-magic zero-block HELIX file must fail");
         assert!(
             err.to_string().contains("invalid HELIX magic"),
@@ -563,7 +556,7 @@ mod newest_live_copy_tests {
         bad_ver.extend_from_slice(&crate::storage::engines::constants::HELIX_MAGIC);
         bad_ver.extend_from_slice(&99u32.to_le_bytes());
         bad_ver.extend_from_slice(&0u32.to_le_bytes());
-        let err = decode_helix_sstable_records(&bad_ver)
+        let err = decode_helix_sstable_records("a", &bad_ver)
             .expect_err("unsupported HELIX format version must fail");
         assert!(
             err.to_string()

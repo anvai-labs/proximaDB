@@ -8,6 +8,7 @@ use tracing::{debug, info};
 
 use crate::core::search::bounded_queue::BoundedPriorityQueue;
 use crate::core::search::results::OptimizedSearchRecord;
+use crate::core::search::sql_value_filter::evaluate_filter_proxima;
 use crate::storage::persistence::filesystem::FilesystemFactory;
 use proximadb_distance_kernel::DistanceMetric;
 
@@ -308,7 +309,10 @@ impl NovaSearchOperations {
                             let key = record.version_key();
                             (local.is_newest(nova_hit_id(&record), &key)
                                 && !record.is_dead(now_ns)
-                                && record.has_vector())
+                                && record.has_vector()
+                                && filter_expression.is_none_or(|filter| {
+                                    evaluate_filter_proxima(filter, &record.props)
+                                }))
                             .then(|| (self.build_hit(record, query_vector, ctx), key))
                         })
                         .collect();

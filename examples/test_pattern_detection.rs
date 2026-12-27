@@ -172,7 +172,7 @@ fn test_pattern(pattern_name: &str, vectors: Vec<VectorRecord>) {
                 );
 
                 // Test deserialization
-                match ProximaDataBlock::deserialize(&serialized, None) {
+                match ProximaDataBlock::deserialize(&serialized) {
                     Ok(_) => {
                         println!("     ✅ Round-trip successful");
                     }

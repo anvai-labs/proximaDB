@@ -216,7 +216,10 @@ pub(crate) async fn read_selected_row_groups(
     let mut records = Vec::new();
     while let Some(batch) = stream.next().await {
         let batch = batch?;
-        records.extend(decoder.batch_to_records(batch)?);
+        let read = decoder.batch_to_records(batch);
+        records.extend(
+            read.map_err(|error| crate::storage::engines::segment_error(file_path, error))?,
+        );
     }
     Ok(Some(records))
 }

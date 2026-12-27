@@ -155,7 +155,7 @@ fn test_proximadatablock_with_proximacodec() {
         println!("Serialized size: {} bytes", serialized.len());
 
         // Deserialize
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None).unwrap();
+        let deserialized = ProximaDataBlock::deserialize(&serialized).unwrap();
         println!(
             "Deserialized block has {} records",
             deserialized.records.len()

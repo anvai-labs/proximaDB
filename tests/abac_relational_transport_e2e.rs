@@ -534,6 +534,7 @@ async fn create_live_record_fixture(
     client: &HttpClient,
     server: &TestPgServer,
     name_prefix: &str,
+    engine: &str,
 ) -> LiveRecordFixture {
     let fixture = LiveRecordFixture {
         collection: server.unique_name(name_prefix),
@@ -547,7 +548,7 @@ async fn create_live_record_fixture(
         .json(&json!({
             "name": fixture.collection,
             "dimension": 4,
-            "engine": "sst",
+            "engine": engine,
             "enable_proxima_record": true
         }))
         .send()
@@ -729,7 +730,7 @@ fn rest_records_follow_a_subject_parameterized_predicate() {
 async fn rest_records_follow_a_subject_parameterized_predicate_inner() {
     let server = start_live_server().await.expect("start live server");
     let (http, _) = server.rest_client().expect("HTTP client");
-    let fixture = create_live_record_fixture(&http, &server, "abac_subject_param").await;
+    let fixture = create_live_record_fixture(&http, &server, "abac_subject_param", "sst").await;
 
     let policy_path =
         provision_live_subject_parameterized_policy(&http, &server, 7_000_000_000).await;
@@ -772,6 +773,68 @@ async fn revoke_live_policy(client: &HttpClient, server: &TestPgServer, policy_p
         .await
         .expect("revoke record permit");
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+async fn sql_search_ids(client: &AuthenticatedSqlClient, collection: &str) -> Vec<String> {
+    let sql = format!("SELECT * FROM VECTOR_SEARCH('{collection}', '[1.0,0.0,0.0,0.0]', 10)");
+    let response = sql_response(client, &sql).await;
+    let rows = response["rows"].as_array();
+    rows.unwrap_or_else(|| panic!("no rows: {response}"))
+        .iter()
+        .map(|row| row["id"].as_str().unwrap_or("?").to_string())
+        .collect()
+}
+
+/// A row policy also holds for rows that a flush has moved to segments, on every
+/// engine and over every record search.
+#[test]
+fn a_row_policy_holds_for_flushed_rows_on_every_engine() {
+    run_with_large_stacks(a_row_policy_holds_for_flushed_rows_on_every_engine_inner());
+}
+
+async fn a_row_policy_holds_for_flushed_rows_on_every_engine_inner() {
+    let server = start_live_server().await.expect("start live server");
+    let (http, _) = server.rest_client().expect("HTTP client");
+    let mut grpc = connect_grpc(&server).await;
+    let mut flight = connect_flight(&server).await;
+    let alice = connect(&server, "alice").await;
+    provision_live_record_policy(&http, &server, 8_000_000_000).await;
+
+    let mut seen = Vec::new();
+    let mut expected = Vec::new();
+    for engine in ["sst", "helix", "nova"] {
+        let prefix = format!("abac_flushed_{engine}");
+        let fixture = create_live_record_fixture(&http, &server, &prefix, engine).await;
+        let name = &fixture.collection;
+        server
+            .db()
+            .force_flush_tenant_collection(TENANT, name)
+            .await
+            .unwrap_or_else(|error| panic!("flush {engine}: {error:#}"));
+        for (surface, ids) in [
+            (
+                "REST",
+                rest_record_search_ids(&http, &server, ALICE_KEY, name).await,
+            ),
+            (
+                "gRPC",
+                grpc_record_search_ids(&mut grpc, ALICE_KEY, name).await,
+            ),
+            (
+                "gRPC stream",
+                grpc_record_stream_ids(&mut grpc, ALICE_KEY, name).await,
+            ),
+            (
+                "Flight",
+                flight_record_search_ids(&mut flight, ALICE_KEY, name).await,
+            ),
+            ("SQL search", sql_search_ids(&alice, name).await),
+        ] {
+            seen.push((engine, surface, ids));
+            expected.push((engine, surface, vec![fixture.eng_id.to_string()]));
+        }
+    }
+    assert_eq!(seen, expected, "alice may see the rows of dept=eng only");
 }
 
 /// The root crate's debug-build server future exceeds Tokio's 2 MiB default
@@ -1117,7 +1180,7 @@ fn rest_records_follow_live_row_policy_provision_and_revoke() {
 async fn rest_records_follow_live_row_policy_provision_and_revoke_inner() {
     let server = start_live_server().await.expect("start live server");
     let (http, _) = server.rest_client().expect("HTTP client");
-    let fixture = create_live_record_fixture(&http, &server, "abac_rest_records").await;
+    let fixture = create_live_record_fixture(&http, &server, "abac_rest_records", "sst").await;
 
     assert!(
         rest_record_search_ids(&http, &server, ALICE_KEY, &fixture.collection)
@@ -1209,7 +1272,7 @@ fn grpc_records_follow_live_row_policy_provision_and_revoke() {
 async fn grpc_records_follow_live_row_policy_provision_and_revoke_inner() {
     let server = start_live_server().await.expect("start live server");
     let (http, _) = server.rest_client().expect("HTTP client");
-    let fixture = create_live_record_fixture(&http, &server, "abac_grpc_records").await;
+    let fixture = create_live_record_fixture(&http, &server, "abac_grpc_records", "sst").await;
     let mut alice = connect_grpc(&server).await;
     let mut bob = connect_grpc(&server).await;
 
@@ -1286,7 +1349,7 @@ fn flight_records_follow_live_row_policy_provision_and_revoke() {
 async fn flight_records_follow_live_row_policy_provision_and_revoke_inner() {
     let server = start_live_server().await.expect("start live server");
     let (http, _) = server.rest_client().expect("HTTP client");
-    let fixture = create_live_record_fixture(&http, &server, "abac_flight_records").await;
+    let fixture = create_live_record_fixture(&http, &server, "abac_flight_records", "sst").await;
     let mut alice = connect_flight(&server).await;
     let mut bob = connect_flight(&server).await;
 
@@ -1416,7 +1479,7 @@ fn grant_enforcement_follows_live_provision_permit_deny_revoke() {
 async fn grant_ratchet_inner() {
     let server = start_live_server().await.expect("start live server");
     let (http, _) = server.rest_client().expect("HTTP client");
-    let fixture = create_live_record_fixture(&http, &server, "authz_grant_ratchet").await;
+    let fixture = create_live_record_fixture(&http, &server, "authz_grant_ratchet", "sst").await;
 
     // ABAC is fail-closed, so an unprovisioned principal reads nothing even
     // before grants exist. Provision the POLICY layer first: grants compose as

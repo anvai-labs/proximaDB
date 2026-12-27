@@ -15,10 +15,10 @@ use std::sync::Arc;
 use tracing::{debug, info};
 
 use crate::storage::engines::core::formats::columnar::constants::{
-    FIELD_EXPIRES_AT, FIELD_ID, FIELD_IS_DELETED, FIELD_TIMESTAMP, FIELD_VECTOR_FP32, FIELD_VERSION,
+    FIELD_ID, FIELD_TIMESTAMP, FIELD_VECTOR_FP32,
 };
-use proximadb_data_model::ProximaValue;
-use proximadb_records::{EmbeddingCell, ProximaRecord, ProximaTreeNode};
+use proximadb_engine_core::parquet_write_engine::props_column;
+use proximadb_records::{EmbeddingCell, ProximaRecord};
 
 use super::columnar_query_reader::UnifiedParquetReader;
 use super::{QueryConfig, QueryStatistics};
@@ -311,185 +311,13 @@ impl ParquetReader {
             ));
         };
 
-        // Extract metadata columns - look for any columns that aren't standard columns
-        let standard_columns = [
-            FIELD_ID,
-            FIELD_TIMESTAMP,
-            FIELD_VECTOR_FP32,
-            FIELD_VERSION,
-            FIELD_EXPIRES_AT,
-            FIELD_IS_DELETED,
-            "row_group_offset",
-            "row_index",
-        ];
-
         for row in 0..num_rows {
-            let mut metadata: std::collections::HashMap<String, ProximaTreeNode> =
-                std::collections::HashMap::new();
-
-            // Check each column to see if it's a metadata column
-            for field in schema.fields() {
-                let column_name = field.name();
-
-                // Skip standard columns
-                if standard_columns.contains(&column_name.as_str()) {
-                    continue;
-                }
-
-                debug!(
-                    "🔍 DEBUG: Processing potential metadata column: {}",
-                    column_name
-                );
-
-                // Try to extract metadata value from this column
-                if let Some(column) = batch.column_by_name(column_name) {
-                    // Check if this is a Map column (for metadata stored as key-value pairs)
-                    if column_name == "extra_meta" {
-                        // Handle Map type for metadata
-                        if let Some(map_array) =
-                            column.as_any().downcast_ref::<arrow::array::MapArray>()
-                        {
-                            debug!(
-                                "🔍 DEBUG: Processing Map for row {}, is_null={}",
-                                row,
-                                map_array.is_null(row)
-                            );
-                            if !map_array.is_null(row) {
-                                let offsets = map_array.offsets();
-                                let start = offsets[row] as usize;
-                                let end = offsets[row + 1] as usize;
-                                debug!(
-                                    "🔍 DEBUG: Map offsets for row {}: start={}, end={}, entries={}",
-                                    row,
-                                    start,
-                                    end,
-                                    end - start
-                                );
-
-                                // Get the struct array that contains key-value pairs
-                                // MapArray.values() returns the flattened entries, not individual maps
-                                // We need to use the struct array directly
-                                let entries = map_array.entries();
-                                debug!("🔍 DEBUG: Map entries type: {:?}", entries.data_type());
-                                if let Some(struct_array) =
-                                    entries.as_any().downcast_ref::<arrow::array::StructArray>()
-                                {
-                                    debug!(
-                                        "🔍 DEBUG: Found StructArray with {} entries, {} columns",
-                                        struct_array.len(),
-                                        struct_array.num_columns()
-                                    );
-                                    // Get key and value arrays
-                                    if let (Some(key_array), Some(value_array)) = (
-                                        struct_array.column_by_name("key"),
-                                        struct_array.column_by_name("value"),
-                                    ) {
-                                        debug!("🔍 DEBUG: Found key and value arrays");
-                                        if let (Some(keys), Some(values)) = (
-                                            key_array
-                                                .as_any()
-                                                .downcast_ref::<arrow::array::StringArray>(),
-                                            value_array
-                                                .as_any()
-                                                .downcast_ref::<arrow::array::StringArray>(),
-                                        ) {
-                                            // Extract all key-value pairs for this row
-                                            debug!(
-                                                "🔍 DEBUG: Extracting {} entries for row {}",
-                                                end - start,
-                                                row
-                                            );
-                                            for i in start..end {
-                                                if !keys.is_null(i) && !values.is_null(i) {
-                                                    let key = keys.value(i);
-                                                    let value = values.value(i);
-                                                    debug!(
-                                                        "🔍 DEBUG: Found map metadata {}={} for row {}",
-                                                        key, value, row
-                                                    );
-                                                    metadata.insert(
-                                                        key.to_string(),
-                                                        ProximaTreeNode::Value(
-                                                            ProximaValue::String(value.to_string()),
-                                                        ),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        continue; // Skip the regular column type checks for map columns
-                    }
-
-                    // Try different types of columns for non-map metadata
-                    if let Some(string_array) =
-                        column.as_any().downcast_ref::<arrow::array::StringArray>()
-                    {
-                        // Skip null values - use is_null() method which checks the null bitmap
-                        if !string_array.is_null(row) {
-                            let value = string_array.value(row);
-                            debug!(
-                                "🔍 DEBUG: Found string metadata {}={} for row {}",
-                                column_name, value, row
-                            );
-                            metadata.insert(
-                                column_name.to_string(),
-                                ProximaTreeNode::Value(ProximaValue::String(value.to_string())),
-                            );
-                        }
-                    } else if let Some(int_array) =
-                        column.as_any().downcast_ref::<arrow::array::Int64Array>()
-                    {
-                        if !int_array.is_null(row) {
-                            let value = int_array.value(row);
-                            debug!(
-                                "🔍 DEBUG: Found int metadata {}={} for row {}",
-                                column_name, value, row
-                            );
-                            metadata.insert(
-                                column_name.to_string(),
-                                ProximaTreeNode::Value(ProximaValue::Int64(value)),
-                            );
-                        }
-                    } else if let Some(float_array) =
-                        column.as_any().downcast_ref::<arrow::array::Float64Array>()
-                    {
-                        if !float_array.is_null(row) {
-                            let value = float_array.value(row);
-                            debug!(
-                                "🔍 DEBUG: Found float metadata {}={} for row {}",
-                                column_name, value, row
-                            );
-                            metadata.insert(
-                                column_name.to_string(),
-                                ProximaTreeNode::Value(ProximaValue::Float64(value)),
-                            );
-                        }
-                    } else if let Some(bool_array) =
-                        column.as_any().downcast_ref::<arrow::array::BooleanArray>()
-                        && !bool_array.is_null(row)
-                    {
-                        let value = bool_array.value(row);
-                        debug!(
-                            "🔍 DEBUG: Found bool metadata {}={} for row {}",
-                            column_name, value, row
-                        );
-                        metadata.insert(
-                            column_name.to_string(),
-                            ProximaTreeNode::Value(ProximaValue::Boolean(value)),
-                        );
-                    }
-                }
-            }
-
             let values = vector_values[row].clone();
             let dim = values.len() as u32;
             let mut record = ProximaRecord {
                 oid: id_array.value(row).to_string(),
                 created_at_ns: timestamp_array.value(row) * 1_000_000,
-                props: metadata,
+                props: props_column::decode(&batch, row)?,
                 ..Default::default()
             };
             version_columns.stamp(&mut record, row);
@@ -497,28 +325,6 @@ impl ParquetReader {
                 record
                     .embeddings
                     .push(EmbeddingCell::new_fp32("default", "vector", dim, values));
-            }
-
-            if row < 3 || record.oid.contains("_A_") || record.oid.contains("_B_") && row < 25 {
-                debug!(
-                    "🔍 DEBUG: Created record {}: metadata keys={:?}, values={:?}",
-                    record.oid,
-                    record.props.keys().collect::<Vec<_>>(),
-                    record
-                        .props
-                        .iter()
-                        .map(|(k, v)| {
-                            let val_str = match v {
-                                ProximaTreeNode::Value(ProximaValue::String(s)) => s.clone(),
-                                ProximaTreeNode::Value(ProximaValue::Float64(f)) => f.to_string(),
-                                ProximaTreeNode::Value(ProximaValue::Boolean(b)) => b.to_string(),
-                                ProximaTreeNode::Value(ProximaValue::Int64(i)) => i.to_string(),
-                                _ => "?".to_string(),
-                            };
-                            format!("{k}={val_str}")
-                        })
-                        .collect::<Vec<_>>()
-                );
             }
 
             records.push(record);

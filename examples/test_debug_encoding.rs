@@ -71,7 +71,7 @@ fn main() -> anyhow::Result<()> {
     );
 
     info!("Deserializing block");
-    let decoded_block = ProximaDataBlock::deserialize(&encoded, None)?;
+    let decoded_block = ProximaDataBlock::deserialize(&encoded)?;
 
     info!("Comparing vectors");
     for (i, (orig, dec)) in vectors.iter().zip(decoded_block.records.iter()).enumerate() {

@@ -59,11 +59,14 @@ proximadb-proto.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 serde.workspace = true
+rmp-serde.workspace = true
 serde_json.workspace = true
 # uuid is not in workspace.dependencies (root-package-only) — inline spec.
 uuid = { version = "1.0", features = ["v4", "serde"] }
 
 [dev-dependencies]
+proximadb-data-model = { workspace = true, features = ["test-support"] }
+proximadb-records = { workspace = true, features = ["test-support"] }
 half = "2.4"
 tempfile.workspace = true
 async-trait.workspace = true

@@ -1711,7 +1711,7 @@ fn trait_dispatch_is_byte_identical_for_existing_formats() {
 
     // Legacy: router output == `ProximaDataBlock::deserialize` output.
     let via_router = read_segment_records(&legacy_bytes, &[], &[], Some("t1")).unwrap();
-    let direct = ProximaDataBlock::deserialize(&legacy_bytes, None)
+    let direct = ProximaDataBlock::deserialize(&legacy_bytes)
         .unwrap()
         .records;
     assert_eq!(via_router, direct, "legacy decode changed under dispatch");
@@ -1778,7 +1778,7 @@ fn parquet_segment_routes_to_the_parquet_reader() {
     // the new arm is doing real work rather than shadowing a path that
     // already happened to succeed.
     assert!(
-        ProximaDataBlock::deserialize(&bytes, None).is_err(),
+        ProximaDataBlock::deserialize(&bytes).is_err(),
         "legacy decoder must reject Parquet bytes — otherwise this test proves nothing"
     );
 }

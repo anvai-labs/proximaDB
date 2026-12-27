@@ -27,6 +27,8 @@ pub const FIELD_EXPIRES_AT: &str = "expires_at";
 pub const FIELD_VERSION: &str = "version";
 
 pub const FIELD_EXTRA_META: &str = "extra_meta";
+/// Every property of the row, in MessagePack.
+pub const FIELD_PROPS_MSGPACK: &str = "props_msgpack";
 pub const FIELD_SOURCE: &str = "source";
 pub const FIELD_IS_DELETED: &str = "is_deleted";
 pub const FIELD_SCHEMA_VERSION: &str = "schema_version";

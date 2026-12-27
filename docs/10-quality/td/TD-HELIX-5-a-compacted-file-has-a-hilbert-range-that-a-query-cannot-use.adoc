@@ -1,0 +1,33 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-HELIX-5: a compacted file has a Hilbert range that a query cannot use
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-26)
+| Priority | **P2** (proposed): an adaptive search above its limits can miss near rows without an error. HELIX is Experimental.
+| Component | `compact_l0_snapshot`, `hilbert_keys` and `merge_sorted_l0_files` in `src/storage/engines/helix/compaction.rs`; the file pruning in `src/storage/engines/helix/mod.rs`
+| Relates to | TD-HELIX-3, TD-HELIX-4
+|===
+
+== Problem
+
+All by reading; nothing was run. An adaptive search above its limits skips a file whose Hilbert range is far from the key of the query.
+
+* The query and the flush use the collection's saved PCA model, and at most 8 bits a dimension above 16 components. `compact_l0_snapshot`
+  trains a model of its own, which it does not save, and applies no such limit. The two kinds of key cannot be compared.
+* `sort_by_hilbert` sorts the records and not their keys, so a file gets the range of 100 keys that are not its rows'.
+  Above 16 components such a range covers nearly all keys, so a file is almost never skipped, and the second fault hides the first.
+* `merge_sorted_l0_files`, which runs when every input file has a range, invents keys by even steps between the limits of each
+  input. Its files have narrow ranges on the scale of the query, and the real key of a row can be far outside. A search can
+  already skip such a file although it holds a near row. How many rows this costs was not measured.
+
+Sorting the keys too was tried in the change for TD-PROPS-1 and taken out in its review: each file would get a
+narrow range on the wrong scale, and a search would skip most files of a large collection without an error.
+
+== Fix
+
+Give no compacted file a range, on both paths, since a search always reads a file without one; or use one saved model and one rule for the bits
+in flush, compaction and search, keep each key with its record, and measure how far a range may be skipped with files of 100 rows (TD-HELIX-4).
+Test: an adaptive search above its limits against an exact one, after a compaction.

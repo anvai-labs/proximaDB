@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-use crate::proto::proximadb_v1::VectorRecord;
 use crate::storage::engines::core::formats::columnar::{
     HybridParquetWriter, HybridWriterConfig, ParquetWriterConfig, UnifiedParquetReader,
 };
@@ -144,10 +143,7 @@ impl NovaCompactionOperations {
         // Tombstones are kept (a newest-copy tombstone must keep shadowing
         // copies in files outside this compaction set); TTL rows are kept with
         // their expiry and are hidden by the read path.
-        let unique_records: Vec<VectorRecord> = keep_newest_per_id(all_records)
-            .iter()
-            .map(VectorRecord::from)
-            .collect();
+        let unique_records = keep_newest_per_id(all_records);
 
         let entries_removed = (original_count - unique_records.len()) as u64;
         info!(
@@ -167,7 +163,7 @@ impl NovaCompactionOperations {
             .write_compacted_file(
                 params,
                 &output_path,
-                unique_records.clone(),
+                &unique_records,
                 128 * 1024 * 1024, // Default 128MB target size
             )
             .await?;
@@ -248,7 +244,7 @@ impl NovaCompactionOperations {
         &self,
         params: &CompactionParameters,
         output_path: &str,
-        records: Vec<VectorRecord>,
+        records: &[ProximaRecord],
         target_size: u64,
     ) -> Result<u64> {
         // Get dimension from collection config FIRST, then fall back to actual vectors
@@ -256,7 +252,9 @@ impl NovaCompactionOperations {
             .as_ref()
             .and_then(|collection| collection.config.as_ref())
             .map(|config| config.dimension as usize)
-            .or_else(|| records.first().map(|r| r.vector.len()))
+            .or_else(|| {
+                records.first().map(|r| r.embeddings.first().map_or(0, |e| e.values.len()))
+            })
             .ok_or_else(|| anyhow::anyhow!(
                 "Cannot determine vector dimension: no collection config and no records provided"
             ))?;
@@ -299,20 +297,18 @@ impl NovaCompactionOperations {
             max_row_group_size: 100000,
         };
 
-        // Convert to ProximaRecord for write_with_cache
-        let proxima_records: Vec<proximadb_records::ProximaRecord> = records
-            .iter()
-            .map(proximadb_records::ProximaRecord::from)
-            .collect();
-
         // Use HybridParquetWriter::write_with_cache for compaction
         let (stats, _) = HybridParquetWriter::write_with_cache(
-            &proxima_records,
+            records,
             dimension,
             hybrid_config,
             output_path,
             &self.filesystem,
-            None, // filterable_columns
+            params
+                .collection_config
+                .as_ref()
+                .and_then(|collection| collection.config.as_ref())
+                .map(|config| config.filterable_columns.clone()),
             None, // metadata_collector
         )
         .await?;
@@ -361,6 +357,88 @@ mod keep_newest_tests {
         let out = keep_newest_per_id(input);
         assert_eq!(out.len(), 1, "one copy per id");
         out.into_iter().next().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_flush_and_a_compaction_keep_every_property() -> Result<()> {
+        use crate::proto::proximadb_v1::{
+            Collection, CollectionConfig, FilterableColumnSpec, FilterableDataType,
+            StorageAssignment,
+        };
+        use crate::storage::engines::nova::operations::flush::NovaFlushOperations;
+        use crate::storage::persistence::filesystem::FilesystemConfig;
+
+        let _ = proximadb_hardware::hardware_capabilities();
+        let dir = tempfile::tempdir()?;
+        let mut props = proximadb_records::test_support::every_property();
+        // A user can choose the name of the column that holds the properties.
+        let own = proximadb_storage_common::columnar_constants::FIELD_PROPS_MSGPACK;
+        let text = proximadb_data_model::ProximaValue::String("x".into());
+        props.insert(own.into(), proximadb_records::ProximaTreeNode::Value(text));
+        let columns = props.keys().map(|name| FilterableColumnSpec {
+            name: name.clone(),
+            data_type: FilterableDataType::FilterableString as i32,
+            ..Default::default()
+        });
+        let collection = Some(Collection {
+            id: "7".into(),
+            config: Some(CollectionConfig {
+                dimension: 2,
+                filterable_columns: columns.collect(),
+                ..Default::default()
+            }),
+            storage_assignment: Some(StorageAssignment {
+                base_location: format!("file://{}", dir.path().display()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let factory = Arc::new(FilesystemFactory::create(FilesystemConfig::default()).await?);
+        let flush = NovaFlushOperations::new(factory.clone());
+        for name in ["a", "b"] {
+            let mut record = rec(name, 5, 1, None);
+            record.props = props.clone();
+            record.embeddings = vec![proximadb_records::EmbeddingCell::new_fp32(
+                "default",
+                "vector",
+                2,
+                vec![1.0, 2.0],
+            )];
+            let params = crate::storage::traits::FlushParameters {
+                collection_id: Some("7".into()),
+                collection_config: collection.clone(),
+                vector_records: vec![record],
+                ..Default::default()
+            };
+            flush.flush(&params).await?;
+        }
+        let params = CompactionParameters {
+            collection_id: Some("7".into()),
+            collection_config: collection,
+            ..Default::default()
+        };
+        let compaction = NovaCompactionOperations::new(factory);
+        let done = compaction.compact(&params).await?;
+        assert_eq!((done.input_files, done.output_files), (Some(2), Some(1)));
+
+        let mut files = Vec::new();
+        for entry in walkdir::WalkDir::new(dir.path()) {
+            let path = entry?.into_path();
+            if path.extension().is_some_and(|x| x == "parquet") {
+                files.push(format!("file://{}", path.display()));
+            }
+        }
+        assert_eq!(files.len(), 1, "{files:?}");
+        // The compacted file has the declared columns too.
+        let file = std::fs::File::open(files[0].trim_start_matches("file://"))?;
+        let schema = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?;
+        assert!(schema.schema().index_of("p0").is_ok());
+        let read = compaction.read_parquet_file(&files[0], "7").await?;
+        assert_eq!(read.len(), 2);
+        for record in read {
+            assert_eq!(record.props, props, "{}", record.oid);
+        }
+        Ok(())
     }
 
     #[test]

@@ -17,7 +17,7 @@ use proximadb_distance_kernel::DistanceMetric;
 use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
 use proximadb_filter_expression::FilterExpression;
 use proximadb_hardware_caps::HardwareCapabilities;
-use proximadb_records::{ProximaRecord, ProximaTreeNode};
+use proximadb_records::ProximaRecord;
 
 /// Parallel WAL search coordinator
 pub struct ParallelWALSearch {
@@ -434,14 +434,7 @@ impl WalSearchCandidate {
     /// Convert to OptimizedSearchRecord - preserves all source information
     fn into_search_result(self) -> OptimizedSearchRecord {
         let metadata = if self.include_metadata {
-            self.record
-                .props
-                .iter()
-                .filter_map(|(key, node)| match node {
-                    ProximaTreeNode::Value(value) => Some((key.clone(), value.clone())),
-                    ProximaTreeNode::Object(_) => None,
-                })
-                .collect()
+            proximadb_records::conversions::proxima_tree_to_value_map(&self.record.props)
         } else {
             HashMap::new()
         };
@@ -522,6 +515,33 @@ mod tests {
         let scalar_result = search.cosine_similarity_scalar(&a, &b);
 
         assert!((simd_result - scalar_result).abs() < 0.001);
+    }
+
+    /// A hit shows a nested object too.
+    #[test]
+    fn a_hit_keeps_its_nested_objects() {
+        use proximadb_data_model::ProximaValue;
+        use proximadb_records::ProximaTreeNode;
+        let mut rec = ProximaRecord::default();
+        rec.props.insert(
+            "p".to_string(),
+            ProximaTreeNode::Object(
+                [(
+                    "city".to_string(),
+                    ProximaTreeNode::Value(ProximaValue::String("Oslo".to_string())),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+        );
+        let hit = WalSearchCandidate {
+            record: rec,
+            score: 1.0,
+            include_vectors: false,
+            include_metadata: true,
+        }
+        .into_search_result();
+        assert!(hit.metadata.contains_key("p"), "{:?}", hit.metadata);
     }
 
     #[test]

@@ -6,10 +6,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-use crate::proto::proximadb_v1::VectorRecord;
 use crate::storage::persistence::filesystem::FilesystemFactory;
 use crate::storage::traits::{FlushParameters, FlushResult};
-use proximadb_records::conversions::proxima_record_to_vector;
+use proximadb_records::ProximaRecord;
 
 use crate::storage::engines::nova::nova_meta_collector::NovaMetadataCollector;
 
@@ -28,7 +27,7 @@ impl NovaFlushOperations {
     pub async fn write_nova_file_to_disk(
         &self,
         collection_id: &str,
-        records: Vec<VectorRecord>,
+        records: &[ProximaRecord],
         compression_algo: &str,
         dimension: usize,
         base_location: &str,
@@ -157,12 +156,8 @@ impl NovaFlushOperations {
         );
         debug!("📂 NOVA flush: full_path={}", full_path);
 
-        let canonical_records: Vec<proximadb_records::ProximaRecord> = records
-            .iter()
-            .map(proximadb_records::ProximaRecord::from)
-            .collect();
         let (stats, _collector) = match HybridParquetWriter::write_with_cache(
-            &canonical_records,
+            records,
             dimension,
             hybrid_config,
             &full_path,
@@ -204,8 +199,8 @@ impl NovaFlushOperations {
                 let mut row_group_vectors: Vec<Vec<Vec<f32>>> = Vec::with_capacity(counts.len());
                 let mut offset = 0usize;
                 for c in &counts {
-                    let end = (offset + c).min(canonical_records.len());
-                    let chunk: Vec<Vec<f32>> = canonical_records[offset..end]
+                    let end = (offset + c).min(records.len());
+                    let chunk: Vec<Vec<f32>> = records[offset..end]
                         .iter()
                         .map(|r| {
                             r.embeddings
@@ -306,18 +301,11 @@ impl NovaFlushOperations {
             .and_then(|c| c.config.as_ref())
             .map(|cfg| cfg.filterable_columns.clone());
 
-        // Convert ProximaRecord → VectorRecord for the columnar writer (protocol adapter boundary)
-        let vector_records_v1: Vec<VectorRecord> = params
-            .vector_records
-            .iter()
-            .map(proxima_record_to_vector)
-            .collect();
-
         // Delegate to write_nova_file_to_disk
         let (path, bytes_written, _metadata) = self
             .write_nova_file_to_disk(
                 params.collection_id.as_deref().unwrap_or("default"),
-                vector_records_v1,
+                &params.vector_records,
                 compression_algo,
                 dimension,
                 base_location,

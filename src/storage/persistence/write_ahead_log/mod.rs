@@ -2883,18 +2883,7 @@ impl WriteAheadLogManager {
             .map(|(similarity_result, bi, ri)| {
                 let vector_record = &snapshot[bi].vector_records[ri];
                 let metadata = if include_metadata {
-                    use proximadb_records::ProximaTreeNode;
-                    vector_record
-                        .props
-                        .iter()
-                        .filter_map(|(k, node)| {
-                            if let ProximaTreeNode::Value(pv) = node {
-                                Some((k.clone(), pv.clone()))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
+                    proximadb_records::conversions::proxima_tree_to_value_map(&vector_record.props)
                 } else {
                     Default::default()
                 };
@@ -2968,7 +2957,9 @@ impl WriteAheadLogManager {
     ///     absence;
     ///   - `Or` is disjunctive → requiring any single branch's value would
     ///     wrongly drop batches that satisfy another branch;
-    ///   - `Not` inverts the membership question entirely.
+    ///   - `Not` inverts the membership question entirely;
+    ///   - a field with a dot can be a path into a document, and the bloom has
+    ///     top-level keys only.
     ///
     /// Returning the prunable sub-conditions of an `And` (and dropping the
     /// non-prunable siblings) stays sound: every record in a surviving batch
@@ -2985,6 +2976,7 @@ impl WriteAheadLogManager {
                 value,
             } => value
                 .as_str()
+                .filter(|_| !field.contains('.'))
                 .map(|v| vec![(field.clone(), v.to_string())])
                 .unwrap_or_default(),
             FilterExpression::And(exprs) => exprs
@@ -4589,6 +4581,27 @@ mod freshest_unflushed_tests {
             false,
             true,
         )
+    }
+
+    /// A hit shows a nested object too.
+    #[test]
+    fn a_hit_keeps_its_nested_objects() {
+        let mut rec = rec("a", 100, 1, 3, 1.0);
+        rec.props.insert(
+            "p".to_string(),
+            ProximaTreeNode::Object(
+                [(
+                    "city".to_string(),
+                    ProximaTreeNode::Value(ProximaValue::String("Oslo".to_string())),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+        );
+        let expected = proximadb_records::conversions::proxima_tree_to_value_map(&rec.props);
+        assert!(expected.contains_key("p"));
+        let hits = score(&[batch(vec![rec], 1)], None, 10);
+        assert_eq!(hits[0].metadata, expected);
     }
 
     /// One hit per OID, and it is the FRESHEST version (an older matching

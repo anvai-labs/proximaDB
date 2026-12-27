@@ -15,7 +15,7 @@ path = "src/lib.rs"
 [features]
 default = []
 # In-memory fixtures for downstream tests; enable only in dev-dependencies.
-test-support = []
+test-support = ["proximadb-data-model/test-support"]
 
 [dependencies]
 anyhow.workspace = true

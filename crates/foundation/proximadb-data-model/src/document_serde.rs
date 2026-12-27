@@ -22,7 +22,7 @@ use crate::ProximaValue;
 
 /// Tells the byte string from what an earlier version wrote in bincode at the same place.
 /// `0xc1` is in no UTF-8 text, and MessagePack never uses it.
-const LEAD: &[u8] = b"\xc1JSON\x01";
+pub(crate) const LEAD: &[u8] = b"\xc1JSON\x01";
 
 pub fn serialize<S: Serializer>(document: &Value, to: S) -> Result<S::Ok, S::Error> {
     if to.is_human_readable() {
@@ -92,6 +92,7 @@ impl<'de> Visitor<'de> for Document {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::others;
     use std::collections::HashMap;
 
     use serde_json::json;
@@ -211,60 +212,7 @@ mod tests {
         }
     }
 
-    /// One value of every other kind. The match makes a new kind a compile error here.
-    fn others() -> Vec<ProximaValue> {
-        use ProximaValue as V;
-        let map = || HashMap::from([("k".to_string(), V::Int64(1))]);
-        let all = vec![
-            V::Boolean(true),
-            V::Int8(-1),
-            V::Int16(-2),
-            V::Int32(-3),
-            V::Int64(i64::MIN),
-            V::UInt8(1),
-            V::UInt16(2),
-            V::UInt32(3),
-            V::UInt64(u64::MAX),
-            V::Float16(0.5),
-            V::Float32(f32::MIN_POSITIVE),
-            V::Float64(0.1),
-            V::Decimal("12.30".into()),
-            V::String("text".into()),
-            V::Symbol("symbol".into()),
-            V::Binary(LEAD.to_vec()),
-            V::Date(-1),
-            V::Time(1, TimeUnit::Microsecond),
-            V::Timestamp(2, TimeUnit::Nanosecond),
-            V::TimestampTz(3, TimeUnit::Second),
-            V::Uuid([7; 16]),
-            V::ULID([8; 16]),
-            V::Array(vec![V::Int64(1), V::Null]),
-            V::Map(map()),
-            V::Struct(map()),
-            V::DenseVector(vec![1.0]),
-            V::SparseVector {
-                indices: vec![1],
-                values: vec![2.0],
-            },
-            V::BinaryVector(vec![1]),
-            V::Null,
-        ];
-        for value in &all {
-            match value {
-                V::Json(_) | V::Jsonb(_) => unreachable!("the kinds this module writes"),
-                V::Boolean(_) | V::Int8(_) | V::Int16(_) | V::Int32(_) | V::Int64(_) => {}
-                V::UInt8(_) | V::UInt16(_) | V::UInt32(_) | V::UInt64(_) => {}
-                V::Float16(_) | V::Float32(_) | V::Float64(_) | V::Decimal(_) => {}
-                V::String(_) | V::Symbol(_) | V::Binary(_) | V::Uuid(_) | V::ULID(_) => {}
-                V::Date(_) | V::Time(..) | V::Timestamp(..) | V::TimestampTz(..) => {}
-                V::Array(_) | V::Map(_) | V::Struct(_) | V::Null => {}
-                V::DenseVector(_) | V::SparseVector { .. } | V::BinaryVector(_) => {}
-            }
-        }
-        all
-    }
-
-    /// What the code before this module wrote for [`others`], in bincode and in MessagePack.
+    /// What the code before this module wrote for [`others`](crate::test_support::others), in bincode and in MessagePack.
     const EARLIER_BINCODE: &str = "1d00000000000000000000000101000000ff02000000feff03000000fdffffff0400000000000000\
         000000800500000001060000000200070000000300000008000000ffffffffffffffff0900000000\
         00003f0a000000000080000b0000009a9999999999b93f0c000000050000000000000031322e3330\

@@ -29,6 +29,8 @@ mod document_serde;
 /// canonical `Arc<str>` handles.
 pub mod interner;
 pub mod numeric_order;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 /// The order of two values, for `ORDER BY` and `WHERE`.
 pub mod value_order;
 pub use interner::StringInterner;

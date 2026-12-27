@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::proto::proximadb_v1::VectorRecord;
 use crate::storage::persistence::filesystem::FileSystem;
+use proximadb_records::ProximaRecord;
+use std::borrow::Cow;
 
 /// Hilbert key type
 ///
@@ -40,17 +41,27 @@ pub struct PCAModel {
     pub version: u32,
 }
 
+/// The vector of a row; empty for a row without one.
+pub(super) fn vector(record: &ProximaRecord) -> Cow<'_, [f32]> {
+    record
+        .embeddings
+        .first()
+        .map_or(Cow::Borrowed(&[]), |cell| cell.as_fp32_cow())
+}
+
 impl PCAModel {
     /// Train a PCA model from vector records using real SVD-based PCA
     ///
     /// This implementation uses nalgebra's SVD to compute principal components,
     /// providing true dimensionality reduction that preserves maximum variance.
-    pub fn train(records: &[VectorRecord], n_components: usize) -> Result<Self> {
+    pub fn train(records: &[ProximaRecord], n_components: usize) -> Result<Self> {
         if records.is_empty() {
             anyhow::bail!("Cannot train PCA on empty records");
         }
 
-        let original_dim = records[0].vector.len();
+        let records: Vec<_> = records.iter().map(vector).collect();
+        let records = records.as_slice();
+        let original_dim = records[0].len();
         let n_samples = records.len();
 
         // For very small datasets, use randomized projection as fallback
@@ -72,12 +83,7 @@ impl PCAModel {
         );
 
         // Step 1: Calculate mean
-        let mean: Vec<f32> = (0..original_dim)
-            .map(|j| {
-                let sum: f32 = records.iter().map(|r| r.vector[j]).sum();
-                sum / n_samples as f32
-            })
-            .collect();
+        let mean = Self::mean(records);
 
         // Step 2: Build centered data matrix and compute SVD
         // For large datasets (>10K samples), use power iteration/randomized SVD
@@ -105,7 +111,7 @@ impl PCAModel {
 
     /// Compute PCA using full SVD (for moderate-sized datasets)
     fn compute_pca_svd(
-        records: &[VectorRecord],
+        records: &[Cow<'_, [f32]>],
         mean: &[f32],
         n_components: usize,
         n_samples: usize,
@@ -116,7 +122,7 @@ impl PCAModel {
         // Build centered data matrix (n_samples x original_dim)
         let mut data = DMatrix::<f64>::zeros(n_samples, original_dim);
         for (i, record) in records.iter().enumerate() {
-            for (j, &val) in record.vector.iter().enumerate() {
+            for (j, &val) in record.iter().enumerate() {
                 data[(i, j)] = (val - mean[j]) as f64;
             }
         }
@@ -155,7 +161,7 @@ impl PCAModel {
     /// Compute PCA using power iteration (for large datasets)
     /// This is more memory-efficient for very large datasets
     fn compute_pca_power_iteration(
-        records: &[VectorRecord],
+        records: &[Cow<'_, [f32]>],
         mean: &[f32],
         n_components: usize,
         original_dim: usize,
@@ -172,13 +178,7 @@ impl PCAModel {
         // Deflation-based power iteration for multiple components
         let mut deflated_records: Vec<Vec<f32>> = records
             .iter()
-            .map(|r| {
-                r.vector
-                    .iter()
-                    .zip(mean.iter())
-                    .map(|(v, m)| v - m)
-                    .collect()
-            })
+            .map(|r| r.iter().zip(mean.iter()).map(|(v, m)| v - m).collect())
             .collect();
 
         for _comp_idx in 0..n_components {
@@ -249,18 +249,16 @@ impl PCAModel {
         Ok((components, explained_variance))
     }
 
-    /// Fallback to randomized projection for very small datasets
-    fn train_randomized_fallback(records: &[VectorRecord], n_components: usize) -> Result<Self> {
-        let original_dim = records[0].vector.len();
-        let n_samples = records.len();
+    fn mean(records: &[Cow<'_, [f32]>]) -> Vec<f32> {
+        (0..records[0].len())
+            .map(|j| records.iter().map(|r| r[j]).sum::<f32>() / records.len() as f32)
+            .collect()
+    }
 
-        // Calculate mean
-        let mean: Vec<f32> = (0..original_dim)
-            .map(|j| {
-                let sum: f32 = records.iter().map(|r| r.vector[j]).sum();
-                sum / n_samples as f32
-            })
-            .collect();
+    /// Fallback to randomized projection for very small datasets
+    fn train_randomized_fallback(records: &[Cow<'_, [f32]>], n_components: usize) -> Result<Self> {
+        let original_dim = records[0].len();
+        let mean = Self::mean(records);
 
         // Use random projection with orthogonalization for better quality
         let components = Self::random_orthogonal_projection(original_dim, n_components);
@@ -356,7 +354,7 @@ impl PCAModel {
     }
 
     /// Update model with new data (incremental PCA)
-    pub fn update(&mut self, new_records: &[VectorRecord]) -> Result<()> {
+    pub fn update(&mut self, new_records: &[ProximaRecord]) -> Result<()> {
         // Simplified: retrain from scratch
         // In production, use incremental PCA algorithms
         let new_model = Self::train(new_records, self.n_components)?;
@@ -566,7 +564,7 @@ impl QueryPatternTracker {
 }
 
 /// Sort records by Hilbert keys
-pub fn sort_by_hilbert(records: &mut [VectorRecord], hilbert_keys: &[HilbertKey]) -> Result<()> {
+pub fn sort_by_hilbert(records: &mut [ProximaRecord], hilbert_keys: &[HilbertKey]) -> Result<()> {
     if records.len() != hilbert_keys.len() {
         anyhow::bail!("Records and Hilbert keys length mismatch");
     }
@@ -577,7 +575,7 @@ pub fn sort_by_hilbert(records: &mut [VectorRecord], hilbert_keys: &[HilbertKey]
 
     // Reorder records in-place using the sorted indices
     // We need to use a temporary vector since we can't modify while iterating
-    let sorted_records: Vec<VectorRecord> = indices.iter().map(|&i| records[i].clone()).collect();
+    let sorted_records: Vec<ProximaRecord> = indices.iter().map(|&i| records[i].clone()).collect();
 
     // Copy sorted records back into the original slice
     for (i, record) in sorted_records.into_iter().enumerate() {
@@ -588,7 +586,7 @@ pub fn sort_by_hilbert(records: &mut [VectorRecord], hilbert_keys: &[HilbertKey]
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::storage::engines::helix::hilbert_curve::HilbertCurve;
 
@@ -600,30 +598,20 @@ mod tests {
         assert!(key1 < key2);
     }
 
+    pub(in crate::storage::engines::helix) fn row(id: &str, vector: Vec<f32>) -> ProximaRecord {
+        let dim = vector.len() as u32;
+        ProximaRecord {
+            oid: id.to_string(),
+            embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
+                "default", "vector", dim, vector,
+            )],
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn test_pca_model() {
-        let records = vec![
-            VectorRecord {
-                id: "1".to_string(),
-                vector: vec![1.0, 2.0, 3.0],
-                metadata: std::collections::HashMap::new(),
-                timestamp: Some(0),
-                updated_at: None,
-                expires_at: None,
-                version: Some(1),
-                source: None,
-            },
-            VectorRecord {
-                id: "2".to_string(),
-                vector: vec![4.0, 5.0, 6.0],
-                metadata: std::collections::HashMap::new(),
-                timestamp: Some(0),
-                updated_at: None,
-                expires_at: None,
-                version: Some(1),
-                source: None,
-            },
-        ];
+        let records = vec![row("1", vec![1.0, 2.0, 3.0]), row("2", vec![4.0, 5.0, 6.0])];
 
         let model = PCAModel::train(&records, 2).unwrap();
         assert_eq!(model.n_components, 2);

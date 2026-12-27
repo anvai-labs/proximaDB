@@ -4,7 +4,7 @@
 //! including support for vector columns, quantization, and metadata.
 
 use anyhow::Result;
-use arrow::datatypes::{DataType, Field, Fields, Schema};
+use arrow::datatypes::{DataType, Field, Schema};
 use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::WriterProperties;
 use std::sync::Arc;
@@ -96,6 +96,9 @@ impl ParquetSchemaBuilder {
         fields.push(Field::new(FIELD_VERSION, DataType::UInt32, true)); // optional
         fields.push(Field::new(FIELD_SOURCE, DataType::Utf8, true)); // optional
 
+        // Before the columns with names of the user: a lookup by name takes the first.
+        fields.push(Field::new(FIELD_PROPS_MSGPACK, DataType::Binary, true));
+
         // Filterable metadata columns (if specified)
         if let Some(ref columns) = self.filterable_columns {
             tracing::debug!("Building schema with {} filterable columns", columns.len());
@@ -129,24 +132,6 @@ impl ParquetSchemaBuilder {
                 ));
             }
         }
-
-        // Extra metadata (for non-filterable metadata)
-        let map_field = Field::new(
-            FIELD_EXTRA_META,
-            DataType::Map(
-                Arc::new(Field::new(
-                    "entries",
-                    DataType::Struct(Fields::from(vec![
-                        Field::new("key", DataType::Utf8, false),
-                        Field::new("value", DataType::Utf8, true),
-                    ])),
-                    false,
-                )),
-                false,
-            ),
-            true,
-        );
-        fields.push(map_field);
 
         Ok(Arc::new(Schema::new(fields)))
     }
@@ -232,7 +217,7 @@ mod tests {
         assert!(schema.field_with_name(FIELD_ID).is_ok());
         assert!(schema.field_with_name(FIELD_VECTOR_FP32).is_ok());
         assert!(schema.field_with_name("timestamp").is_ok());
-        assert!(schema.field_with_name("extra_meta").is_ok());
+        assert!(schema.field_with_name(FIELD_PROPS_MSGPACK).is_ok());
     }
 
     #[test]

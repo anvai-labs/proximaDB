@@ -196,7 +196,7 @@ fn test_data_block_zstd_compression() {
     let serialized = data_block
         .serialize_with_config(&compression_config)
         .unwrap();
-    let deserialized = ProximaDataBlock::deserialize(&serialized, None).unwrap();
+    let deserialized = ProximaDataBlock::deserialize(&serialized).unwrap();
 
     // Verify block metadata
     // Note: block_id may differ after serialization/deserialization (set by writer)

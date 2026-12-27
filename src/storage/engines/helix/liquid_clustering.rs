@@ -10,7 +10,7 @@ use tokio::sync::RwLock;
 use tracing::info;
 
 use super::clustering::{HilbertKey, LiquidClusteringConfig, QueryPatternTracker};
-use crate::proto::proximadb_v1::VectorRecord;
+use proximadb_records::ProximaRecord;
 
 /// Liquid clustering coordinator
 pub struct LiquidClusteringCoordinator {
@@ -60,9 +60,9 @@ impl LiquidClusteringCoordinator {
     /// Apply liquid clustering to reorganize data based on access patterns
     pub async fn apply_liquid_clustering(
         &self,
-        records: Vec<VectorRecord>,
+        records: Vec<ProximaRecord>,
         hilbert_keys: &[HilbertKey],
-    ) -> Result<(Vec<VectorRecord>, Vec<HilbertKey>)> {
+    ) -> Result<(Vec<ProximaRecord>, Vec<HilbertKey>)> {
         if !self.config.enabled || records.is_empty() {
             return Ok((records, hilbert_keys.to_vec()));
         }
@@ -71,7 +71,7 @@ impl LiquidClusteringCoordinator {
         let stats = self.cluster_stats.read().await;
 
         // Get access patterns for these records
-        let vector_ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+        let vector_ids: Vec<String> = records.iter().map(|r| r.oid.clone()).collect();
         let clustering_hints = tracker.get_clustering_hints(&vector_ids, &self.config);
 
         // Identify hot regions in Hilbert space
@@ -107,7 +107,7 @@ impl LiquidClusteringCoordinator {
     /// Compute cluster assignments based on access patterns
     fn compute_cluster_assignments(
         &self,
-        records: &[VectorRecord],
+        records: &[ProximaRecord],
         hilbert_keys: &[HilbertKey],
         access_scores: &HashMap<String, f32>,
         hot_regions: &[(HilbertKey, HilbertKey)],
@@ -116,7 +116,7 @@ impl LiquidClusteringCoordinator {
 
         for (i, record) in records.iter().enumerate() {
             let hilbert_key = hilbert_keys[i];
-            let access_score = access_scores.get(&record.id).copied().unwrap_or(0.0);
+            let access_score = access_scores.get(&record.oid).copied().unwrap_or(0.0);
 
             // Determine cluster based on access patterns and Hilbert location
             let cluster_id = self.determine_cluster(hilbert_key, access_score, hot_regions);
@@ -167,10 +167,10 @@ impl LiquidClusteringCoordinator {
     /// Reorganize records based on cluster assignments
     fn reorganize_by_clusters(
         &self,
-        records: Vec<VectorRecord>,
+        records: Vec<ProximaRecord>,
         hilbert_keys: &[HilbertKey],
         mut assignments: Vec<ClusterAssignment>,
-    ) -> (Vec<VectorRecord>, Vec<HilbertKey>) {
+    ) -> (Vec<ProximaRecord>, Vec<HilbertKey>) {
         // Sort assignments by cluster and priority
         assignments.sort_by(|a, b| {
             a.cluster_id.cmp(&b.cluster_id).then(
@@ -225,7 +225,7 @@ impl LiquidClusteringCoordinator {
     /// Calculate clustering quality score
     pub async fn calculate_clustering_quality(
         &self,
-        records: &[VectorRecord],
+        records: &[ProximaRecord],
         hilbert_keys: &[HilbertKey],
     ) -> f32 {
         if records.is_empty() {
@@ -245,7 +245,7 @@ impl LiquidClusteringCoordinator {
             // Check if vectors in window have similar access counts
             let access_counts: Vec<usize> = window
                 .iter()
-                .map(|r| tracker.access_counts.get(&r.id).copied().unwrap_or(0))
+                .map(|r| tracker.access_counts.get(&r.oid).copied().unwrap_or(0))
                 .collect();
 
             let mean_access = access_counts.iter().sum::<usize>() as f32 / window_size as f32;
@@ -360,6 +360,7 @@ impl LiquidClusteringMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::engines::helix::clustering::tests::row;
 
     #[tokio::test]
     async fn test_liquid_clustering() {
@@ -379,36 +380,9 @@ mod tests {
 
         // Create test records
         let records = vec![
-            VectorRecord {
-                id: "vec1".to_string(),
-                vector: vec![1.0, 2.0],
-                metadata: std::collections::HashMap::new(),
-                timestamp: Some(0i64),
-                updated_at: None,
-                expires_at: None,
-                version: None,
-                source: None,
-            },
-            VectorRecord {
-                id: "vec2".to_string(),
-                vector: vec![3.0, 4.0],
-                metadata: std::collections::HashMap::new(),
-                timestamp: Some(0i64),
-                updated_at: None,
-                expires_at: None,
-                version: None,
-                source: None,
-            },
-            VectorRecord {
-                id: "vec3".to_string(),
-                vector: vec![5.0, 6.0],
-                metadata: std::collections::HashMap::new(),
-                timestamp: Some(0i64),
-                updated_at: None,
-                expires_at: None,
-                version: None,
-                source: None,
-            },
+            row("vec1", vec![1.0, 2.0]),
+            row("vec2", vec![3.0, 4.0]),
+            row("vec3", vec![5.0, 6.0]),
         ];
 
         let hilbert_keys = vec![100, 200, 300];
@@ -429,16 +403,7 @@ mod tests {
         let query_tracker = Arc::new(RwLock::new(QueryPatternTracker::default()));
         let coordinator = LiquidClusteringCoordinator::new(config, query_tracker);
 
-        let records = vec![VectorRecord {
-            id: "vec1".to_string(),
-            vector: vec![1.0],
-            metadata: std::collections::HashMap::new(),
-            timestamp: Some(0i64),
-            updated_at: None,
-            expires_at: None,
-            version: None,
-            source: None,
-        }];
+        let records = vec![row("vec1", vec![1.0])];
 
         let hilbert_keys = vec![100];
 

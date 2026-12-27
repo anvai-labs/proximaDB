@@ -63,17 +63,29 @@ and never its own.
 **Fixed (flush, restart):** rows without a vector, and deletes, are flushed with the
 rows beside them. One INSERT with and without a vector blocked every later flush of
 its table (TD-FLUSH-9), and one unflushed DELETE on a NOVA table stopped the server
-from starting again (TD-NOVA-1). On NOVA and HELIX such a row now loses objects and
-lists in its properties at a flush, and NOVA returns its numbers and booleans as
-text, as for a row with a vector (TD-PROPS-1). The
+from starting again (TD-NOVA-1). The
 in-memory index (AXIS, opt-in) drops the deleted rows of a flush; an IVF index saved
 to disk still has them. `remove` works on
 its IVF index, and on its HNSW index no longer cuts off the older rows. A search of
 an HNSW index during an insert no longer misses the older rows.
+**Fixed (NOVA and HELIX, TD-PROPS-1):** a flush keeps every property as it was
+written. Before, both lost objects and lists and changed several other kinds, and NOVA
+returned numbers and booleans as text. **A vector search on NOVA ignored its filter for
+flushed rows** (TD-NOVA-4, also in 0.7.0); it now applies it. With the feature `abac-policy`, not in
+the releases, such a search also returned rows that a row policy forbids. NOVA can flush a table with a filterable timestamp.
+**Fixed (search before a flush):** a filter on a key inside an object (`p.city`) finds
+rows that are not flushed yet, and the hits show their nested objects.
+**Breaking (NOVA, HELIX): load the data again.** A NOVA segment written by a
+version before 0.8.1 is refused with an error that names the file, and so is a HELIX segment that holds
+a JSON value or an object. The lost values are not in those files. Load the data into a new
+collection: with such a segment a HELIX collection refuses inserts too, and a NOVA collection
+refuses an insert of an id that the segment holds. A tool that reads NOVA's
+Parquet files itself finds the properties in `props_msgpack` (MessagePack); the text
+column `extra_meta` is gone.
 **Changed (`block_format = "ArrowBlock"`, not the default):** a flush of a delete or of
 a row without a vector fails with an error that says so (TD-SST-4).
 **Changed (NOVA segment format):** the vector column of a new segment allows nulls.
-Existing segments still open. Do not open new ones with an older server: it reads
+Do not open new ones with an older server: it reads
 a row without a vector as a vector of zeros. The same holds for HELIX segments, where
 an older server shows a stand-in vector and the property `__proximadb_no_vector`.
 
