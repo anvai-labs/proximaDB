@@ -335,6 +335,27 @@ Read on 2026-12-26; labels as in the research note: stated by the source, unless
 * Durner, Leis, Neumann, VLDB 2023: cost in the same region depends on the number of requests.
 * Apache GraphAr; InfluxDB 3: a sort order plus an offset file or a cache serves graph
   analytics and time series from Parquet.
+* From a search of the local arXiv corpus on 2026-12-27, abstracts only:
+** "M2: An Analytic System with Specialized Storage Engines for Multi-Model Workloads"
+   (arXiv 2508.02508) argues against one storage engine for all models and for specialised
+   engines inside one system and one plan. This agrees with D3 (layouts by access pattern) and
+   is the paper to read in full before any step toward one file layout.
+** "WaRP: Workload-Aware Request Planning for Vector Retrieval on Object Storage"
+   (arXiv 2610.29689): small ranged reads are dominated by a fixed cost per request and billed
+   per request; it plans how probed cell ranges are grouped into requests. Relevant to the
+   ranges of D2 and to PAX's contiguous regions.
+** "Rethinking Vector Search in Databases with Local Indexes" (arXiv 2612.21906): one index per
+   row group, proposed for data lakes too. An alternative to a table-level index object, to be
+   weighed in the measurement of D6.
+** "Puffin-Backed Vector Indexes" (arXiv 2606.04196): index blobs attached to an Iceberg
+   snapshot; its figures are projected, not measured.
+** "TreeCat: Standalone Catalog Engine for Large Data Systems" (arXiv 2503.02956) argues that
+   table formats are limited as catalogs and that the catalog should be a database engine with
+   versioning. This supports the commit living in the catalog (D4).
+** "OceanBase Bacchus" (arXiv 2602.23571): an LSM tree on object storage with the log in a
+   separate replicated service. This is the shape of D7 (the log stays outside the files).
+** "GraphLake" (arXiv 2603.03705) and "GraphAr" (arXiv 2312.09577): graph analytics over
+   lakehouse tables by loading the topology only.
 * Not found: a measured comparison of one format against several across modalities; a table
   format serving key-value or graph writes directly from object storage.
 
