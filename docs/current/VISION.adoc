@@ -89,13 +89,17 @@ flowchart LR
 === Standard interfaces outside, freedom inside
 Clients use PostgreSQL wire, REST, gRPC and Arrow Flight (Flight's canonical `vector_search` is
 Supported; Flight as a general customer transport is experimental). Internals — record layout, codecs,
-caches, engines — may change freely behind those seams, and storage changes are mixed-read-safe
-and version-marked.
+caches, engines — may change freely behind those seams, and storage changes are version-marked.
+From general availability they are also mixed-read-safe; before it a break is documented and
+a reader refuses, by name, a file it cannot decode (owner, 2026-11-20; ADR-105 D9).
 
-=== Format follows modality
-Relational data lands in a Parquet-encoded layer so open tools can read it; vector and
-multimodal data use the PAX block format built for similarity search. One physical copy of
-each, with additional representations only when their cost is justified (ADR-094).
+=== Layout follows how data is read, under one table layer
+Data that is searched uses the PAX block format built for similarity search; everything else
+lands in one Parquet dialect that open tools can read. One table layer above both says which
+files make up a table at a snapshot
+(link:../12-design/adr/ADR-108-shared-table-layer-over-data-files.adoc[ADR-108], accepted in
+direction, not built). One physical copy of each, with additional representations only when
+their cost is justified (ADR-094).
 
 An application should retrieve ten authorized titles without reading ten document
 bodies. Keep native payload columns independently readable alongside vectors.
