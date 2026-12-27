@@ -1053,15 +1053,22 @@ impl ProximaFlightService {
         full: bool,
         target_segments: Option<usize>,
     ) -> Result<proximadb_storage_traits::CompactionResult> {
-        let collection_id = collection.id.clone();
-        let storage_engine = self.vector_operations_service.unified_engine();
         // TD-COMPACT-14: `full` collapses across levels toward
         // `[storage.compaction_config] full_target_segments` unless the
         // request overrides it (TD-COMPACT-15 Experiment 3).
-        storage_engine
-            .compact_collection_full(&collection.id, Some(&collection), full, target_segments)
+        self.vector_operations_service
+            .compact_on_request(&collection, full, target_segments)
             .await
-            .with_context(|| format!("Failed to compact collection '{}'", collection_id))
+            .with_context(|| format!("Failed to compact collection '{}'", collection.id))
+    }
+
+    /// Refuse a compaction that the collection's engine does not take, before
+    /// the request writes or flushes anything.
+    fn ensure_takes_compaction(
+        collection: &crate::proto::proximadb_v1::Collection,
+    ) -> Result<(), TonicStatus> {
+        crate::services::operations::vectors::ensure_takes_compaction(collection)
+            .map_err(|refused| TonicStatus::unimplemented(refused.to_string()))
     }
 
     fn insert_request_conflict_result(
@@ -1852,6 +1859,16 @@ impl FlightService for ProximaFlightService {
             &auth_context.tenant_id,
             &write_target,
         )?;
+
+        if metadata.trigger_compaction
+            && let Some(collection) = self
+                .collection_service
+                .collection_for_tenant(&write_target, Some(&auth_context.tenant_id))
+                .await
+                .map_err(|e| TonicStatus::internal(format!("Failed to get collection: {e}")))?
+        {
+            Self::ensure_takes_compaction(&collection)?;
+        }
 
         let mut batch_stream = Self::record_batch_stream(first_msg, stream);
         let mut total_rows = 0usize;
@@ -2648,6 +2665,7 @@ impl FlightService for ProximaFlightService {
                          cross-level collapse)",
                     ));
                 }
+                Self::ensure_takes_compaction(&resolved)?;
                 let compaction = self
                     .trigger_collection_compaction(resolved, full, target_segments)
                     .await
@@ -2754,6 +2772,7 @@ impl FlightService for ProximaFlightService {
                         TonicStatus::not_found(format!("Collection not found: {}", collection_id))
                     })?;
 
+                Self::ensure_takes_compaction(&resolved)?;
                 // Flush first, then compact
                 self.vector_operations_service
                     .force_flush_collection(&resolved.id)

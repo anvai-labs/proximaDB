@@ -1045,6 +1045,7 @@ pub async fn try_sql_write_dispatch(
 ) -> Result<Option<u64>> {
     use crate::query::sql_frontend::SqlFrontendParser;
     use crate::services::dml::DmlStatement;
+    use crate::services::operations::vectors;
 
     // 8 chars: the longest DDL keyword + its space ("COMPACT ") must fit in
     // the window for the prefix tests below to be able to match.
@@ -1063,7 +1064,13 @@ pub async fn try_sql_write_dispatch(
                 let result = ddl
                     .execute_scoped(statement, tenant_id)
                     .await
-                    .map_err(|e| anyhow!("DDL failed: {e}"))?;
+                    .map_err(|e| {
+                        // A refused compaction keeps its type, for its status code.
+                        if vectors::compaction_unsupported(&e).is_some() {
+                            return e;
+                        }
+                        anyhow!("DDL failed: {e}")
+                    })?;
                 return Ok(Some(result.affected_count as u64));
             }
             Ok(None) => {}

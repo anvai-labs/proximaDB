@@ -2617,6 +2617,10 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
                     None => format!("DML lock conflict on {resource}"),
                 };
                 Status::aborted(msg)
+            } else if let Some(refused) =
+                crate::services::operations::vectors::compaction_unsupported(&e)
+            {
+                Status::unimplemented(refused.to_string())
             } else if let Some(violation) =
                 proximadb_catalog::relational::find_relational_constraint_violation(&e)
             {

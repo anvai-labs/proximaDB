@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use arrow_flight::flight_service_client::FlightServiceClient;
 use serde_json::{Value, json};
 
 use super::known::{KNOWN, Kind, Known};
@@ -44,7 +45,7 @@ pub enum Store {
 
 pub struct Cell {
     pub server: TestPgServer,
-    engine: Engine,
+    pub engine: Engine,
     store: Store,
     data_url: String,
     /// What was wrong: `<stage>/<surface>` and the observation.
@@ -290,6 +291,16 @@ impl Cell {
         client.expect("connect to pgwire")
     }
 
+    /// An Arrow Flight client. Send its requests with [`as_tenant`].
+    pub async fn flight(&self) -> FlightServiceClient<tonic::transport::Channel> {
+        let channel = tonic::transport::Endpoint::from_shared(self.server.flight_url())
+            .expect("a Flight address")
+            .connect()
+            .await
+            .expect("connect to Flight");
+        FlightServiceClient::new(channel)
+    }
+
     /// The segments under the data URL. Other files of an engine do not count.
     pub async fn files(&self) -> Vec<String> {
         let segment = |name: &str| {
@@ -320,6 +331,14 @@ impl Cell {
             .filter(|url| segment(url))
             .collect()
     }
+}
+
+/// A gRPC or Flight request of the tenant.
+pub fn as_tenant<T>(message: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    let tenant = TENANT.parse().expect("tenant metadata");
+    request.metadata_mut().insert("x-tenant-id", tenant);
+    request
 }
 
 fn is_gone(error: &std::io::Error) -> bool {

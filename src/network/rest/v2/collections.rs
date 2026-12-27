@@ -3579,10 +3579,14 @@ pub async fn post_collection_compact_v2(
     }
     let result = state
         .vector_operations_service
-        .unified_engine()
-        .compact_collection_full(&collection.id, Some(&collection), full, target_segments)
+        .compact_on_request(&collection, full, target_segments)
         .await
-        .map_err(|e| ApiError::Internal(format!("compaction: {e}")))?;
+        .map_err(
+            |e| match crate::services::operations::vectors::compaction_unsupported(&e) {
+                Some(refused) => ApiError::NotImplemented(refused.to_string()),
+                None => ApiError::Internal(format!("compaction: {e}")),
+            },
+        )?;
     // Extracted once so REST, Flight and DDL report the same keys and
     // cannot drift (TD-COMPACT-15 review).
     let metrics = result.full_compaction_metrics();

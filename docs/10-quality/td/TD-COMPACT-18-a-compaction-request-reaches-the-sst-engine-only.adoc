@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open** (filed 2026-12-26)
+| Status | **Resolved** (2026-12-27; filed 2026-12-26). A compaction of the other engines on request is TD-COMPACT-19.
 | Priority | **P2** (proposed): no wrong rows, but the answer says that work was done which was not.
 | Component | `VectorOperationsService::unified_engine` and its three callers: REST (`post_collection_compact_v2`), Arrow Flight (`src/network/arrow_ipc/service.rs`), SQL `COMPACT` (`src/services/operations/vectors/legacy.rs`)
 | Relates to | TD-COMPACT-14, TD-HELIX-4
@@ -25,5 +25,13 @@ compaction was found outside tests, so its segments only grow in number.
 
 == Fix
 
-Route the request by the engine of the collection, as a flush is routed. An engine without a full compaction then
-refuses `full`, and a plain request runs its own compaction. Test: the request above, for each engine, over the three surfaces.
+`ensure_takes_compaction` refuses a collection whose engine is not SST, before the request writes or flushes anything:
+HTTP 501, SQLSTATE 0A000, gRPC and Flight `UNIMPLEMENTED`. It covers REST, `COMPACT TABLE` over pgwire and gRPC, and on Flight
+`compact_collection`, `flush_and_compact` and a put with `trigger_compaction`.
+
+SQL over REST (`/api/v2/sql`) has no `COMPACT TABLE`: it answers 400, a syntax error, for every engine, as before (observed).
+
+== Verification
+
+The question `compaction::a_request_is_done_or_refused` of the conformance matrix asks SST, NOVA and HELIX at these surfaces; its
+cells on S3 run in CI. `only_an_sst_collection_takes_a_compaction_request` goes through every engine there is.
