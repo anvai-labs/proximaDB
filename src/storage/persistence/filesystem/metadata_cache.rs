@@ -4,10 +4,10 @@
 //! into a single, efficient structure.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use tokio::sync::RwLock;
 use tracing::{debug, trace};
 
 use crate::storage::persistence::filesystem::FileMetadata;
@@ -26,8 +26,10 @@ pub struct UnifiedMetadataCache {
     /// Statistics
     stats: Arc<FsMetadataCacheStatistics>,
 
-    /// Memory tracker
-    memory_usage: Arc<RwLock<usize>>,
+    /// The `size_bytes` of every entry in `cache`. Only [`Self::insert`],
+    /// [`Self::remove`] and [`Self::replace`] change it. A plain counter: a
+    /// lock around it was waited for by the eviction that its holder had begun.
+    memory_usage: AtomicUsize,
 }
 
 /// Cached metadata entry
@@ -74,7 +76,7 @@ impl UnifiedMetadataCache {
             max_memory_mb,
             default_ttl: Duration::from_secs(default_ttl_secs),
             stats: Arc::new(FsMetadataCacheStatistics::default()),
-            memory_usage: Arc::new(RwLock::new(0)),
+            memory_usage: AtomicUsize::new(0),
         }
     }
 
@@ -87,7 +89,7 @@ impl UnifiedMetadataCache {
         if cached.cached_at.elapsed() > cached.ttl {
             trace!("Cache entry expired for {}", key);
             drop(entry);
-            self.cache.remove(key);
+            self.remove(key, |cached| cached.cached_at.elapsed() > cached.ttl);
             self.stats.record_miss();
             return None;
         }
@@ -100,26 +102,66 @@ impl UnifiedMetadataCache {
 
     /// Put metadata into cache
     pub async fn put(&self, key: String, mut metadata: CachedMetadata) {
-        // Calculate size
-        metadata.size_bytes = Self::calculate_size(&metadata);
-
-        // Check memory limit
-        let mut memory_usage = self.memory_usage.write().await;
-        if *memory_usage + metadata.size_bytes > self.max_memory_mb * 1024 * 1024 {
-            // Need to evict
-            self.evict_lru().await;
-        }
-
-        *memory_usage += metadata.size_bytes;
-        drop(memory_usage);
-
         // Set TTL if not specified
         if metadata.ttl == Duration::ZERO {
             metadata.ttl = self.default_ttl;
         }
 
-        self.cache.insert(key, Arc::new(metadata));
+        self.insert(key, metadata);
         self.stats.record_insertion();
+    }
+
+    /// The most bytes that all entries may take together.
+    fn limit(&self) -> usize {
+        self.max_memory_mb * 1024 * 1024
+    }
+
+    /// Store an entry, count its size and evict if that passes the limit. An
+    /// entry that alone is over the limit is not stored: it would only push
+    /// out all the others.
+    fn insert(&self, key: String, mut metadata: CachedMetadata) {
+        metadata.size_bytes = Self::calculate_size(&metadata);
+        if metadata.size_bytes > self.limit() {
+            self.remove(&key, |_| true);
+            return;
+        }
+        // Counted before it can be seen, so that no removal counts it first.
+        self.memory_usage
+            .fetch_add(metadata.size_bytes, Ordering::Relaxed);
+        if let Some(old) = self.cache.insert(key, Arc::new(metadata)) {
+            self.memory_usage
+                .fetch_sub(old.size_bytes, Ordering::Relaxed);
+        }
+        self.evict_past_limit();
+    }
+
+    /// Drop an entry if `condition` holds for it, and give its size back.
+    fn remove(&self, key: &str, condition: impl FnOnce(&CachedMetadata) -> bool) -> bool {
+        let removed = self.cache.remove_if(key, |_, entry| condition(entry));
+        if let Some((_, entry)) = &removed {
+            self.memory_usage
+                .fetch_sub(entry.size_bytes, Ordering::Relaxed);
+        }
+        removed.is_some()
+    }
+
+    /// Change an entry that is still there, and its size with it.
+    fn replace(&self, key: &str, change: impl FnOnce(&mut CachedMetadata)) {
+        if let Some(mut entry) = self.cache.get_mut(key) {
+            let mut metadata = (**entry).clone();
+            change(&mut metadata);
+            metadata.size_bytes = Self::calculate_size(&metadata);
+            if metadata.size_bytes > self.limit() {
+                return;
+            }
+            self.memory_usage
+                .fetch_add(metadata.size_bytes, Ordering::Relaxed);
+            self.memory_usage
+                .fetch_sub(entry.size_bytes, Ordering::Relaxed);
+            *entry = Arc::new(metadata);
+        }
+        // After the guard is gone: the eviction reads the whole map.
+        self.evict_past_limit();
     }
 
     /// Put a negative cache entry (file doesn't exist)
@@ -140,18 +182,15 @@ impl UnifiedMetadataCache {
             cached_at: Instant::now(),
             ttl,
             access_count: 0,
-            size_bytes: 64, // Small size for negative entries
+            size_bytes: 0, // Counted by `insert`
         };
 
-        self.cache.insert(key.to_string(), Arc::new(metadata));
+        self.insert(key.to_string(), metadata);
     }
 
     /// Invalidate a cache entry
     pub async fn invalidate(&self, key: &str) {
-        if let Some((_, entry)) = self.cache.remove(key) {
-            let mut memory_usage = self.memory_usage.write().await;
-            *memory_usage = memory_usage.saturating_sub(entry.size_bytes);
-        }
+        self.remove(key, |_| true);
     }
 
     /// Invalidate all entries with a given prefix
@@ -170,8 +209,11 @@ impl UnifiedMetadataCache {
 
     /// Clear all cache entries
     pub async fn clear(&self) {
-        self.cache.clear();
-        *self.memory_usage.write().await = 0;
+        self.cache.retain(|_, entry| {
+            self.memory_usage
+                .fetch_sub(entry.size_bytes, Ordering::Relaxed);
+            false
+        });
         self.stats.reset();
     }
 
@@ -189,26 +231,32 @@ impl UnifiedMetadataCache {
                 .insertions
                 .load(std::sync::atomic::Ordering::Relaxed),
             entries: self.cache.len(),
-            memory_usage_bytes: 0, // Will be updated
+            memory_usage_bytes: self.memory_usage.load(Ordering::Relaxed),
         }
     }
 
-    /// Evict least recently used entries
-    async fn evict_lru(&self) {
-        // Simple LRU eviction - find oldest entries
+    /// Evict the entries cached longest ago once the limit is passed: a tenth
+    /// of them, and more until the rest fits.
+    fn evict_past_limit(&self) {
+        let limit = self.limit();
+        if self.memory_usage.load(Ordering::Relaxed) <= limit {
+            return;
+        }
         let mut entries: Vec<(String, Instant)> = self
             .cache
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().cached_at))
             .collect();
-
         entries.sort_by_key(|(_, time)| *time);
 
-        // Evict 10% of entries
-        let evict_count = entries.len() / 10;
-        for (key, _) in entries.iter().take(evict_count) {
-            self.invalidate(key).await;
-            self.stats.record_eviction();
+        let tenth = entries.len() / 10;
+        for (evicted, (key, _)) in entries.iter().enumerate() {
+            if evicted >= tenth && self.memory_usage.load(Ordering::Relaxed) <= limit {
+                break;
+            }
+            if self.remove(key, |_| true) {
+                self.stats.record_eviction();
+            }
         }
     }
 
@@ -229,22 +277,12 @@ impl UnifiedMetadataCache {
 
     /// Update Parquet footer for an existing entry
     pub async fn update_parquet_footer(&self, key: &str, footer: Vec<u8>) {
-        if let Some(mut entry) = self.cache.get_mut(key) {
-            let mut new_metadata = (**entry).clone();
-            new_metadata.parquet_footer = Some(footer);
-            new_metadata.size_bytes = Self::calculate_size(&new_metadata);
-            *entry = Arc::new(new_metadata);
-        }
+        self.replace(key, |metadata| metadata.parquet_footer = Some(footer));
     }
 
     /// Update bloom filter for an existing entry
     pub async fn update_bloom_filter(&self, key: &str, filter: Vec<u8>) {
-        if let Some(mut entry) = self.cache.get_mut(key) {
-            let mut new_metadata = (**entry).clone();
-            new_metadata.bloom_filter = Some(filter);
-            new_metadata.size_bytes = Self::calculate_size(&new_metadata);
-            *entry = Arc::new(new_metadata);
-        }
+        self.replace(key, |metadata| metadata.bloom_filter = Some(filter));
     }
 
     /// Extract and cache Parquet metadata from file data
@@ -504,6 +542,17 @@ mod tests {
             "{} bytes held under a limit of {LIMIT}",
             stats.memory_usage_bytes
         );
+
+        // One entry over the whole limit pushes nothing out.
+        let huge = entry_with_footer(LIMIT + 1);
+        cache.put("/data/huge".to_string(), huge).await;
+        assert!(cache.get("/data/huge").await.is_none());
+        cache
+            .update_parquet_footer("/data/file39", vec![0; LIMIT + 1])
+            .await;
+        let after = cache.stats();
+        assert_eq!(after.entries, stats.entries);
+        assert_eq!(after.memory_usage_bytes, stats.memory_usage_bytes);
     }
 
     /// What an entry took is given back when it is replaced, expires or is

@@ -27,7 +27,6 @@ use super::cache_metrics::CacheMetrics;
 use super::disk_cache::DiskCacheManager;
 use super::metadata_cache::{CachedMetadata, UnifiedMetadataCache};
 use super::metadata_traits::{EngineMetadataSerializer, GenericMetadataSerializer};
-use super::prefetch_engine::PrefetchEngine;
 use super::range_optimizer::RangeOptimizer;
 
 /// Unified caching filesystem that consolidates all caching layers
@@ -46,7 +45,6 @@ pub struct UnifiedCachingFilesystem {
 
     /// Pattern tracking and learning
     access_tracker: Arc<AccessPatternTracker>,
-    prefetch_engine: Arc<PrefetchEngine>,
 
     /// Configuration
     config: Arc<UnifiedCacheConfig>,
@@ -140,7 +138,6 @@ impl UnifiedCachingFilesystem {
 
         // Create pattern tracking
         let access_tracker = Arc::new(AccessPatternTracker::new());
-        let prefetch_engine = Arc::new(PrefetchEngine::new(config.io.enable_prefetching));
 
         // Create metrics collector
         let metrics = Arc::new(CacheMetrics::new());
@@ -151,7 +148,6 @@ impl UnifiedCachingFilesystem {
             disk_cache,
             range_optimizer,
             access_tracker,
-            prefetch_engine,
             config,
             collection_id,
             engine_type,
@@ -220,16 +216,9 @@ impl UnifiedCachingFilesystem {
     }
 
     /// Record access for pattern learning
-    async fn record_access(&self, path: &str, operation: AccessOperation) {
-        self.access_tracker.record(path, operation).await;
+    fn record_access(&self, path: &str) {
+        self.access_tracker.record(path);
         self.metrics.record_access();
-
-        // Trigger prefetching if enabled
-        if self.config.io.enable_prefetching {
-            self.prefetch_engine
-                .maybe_prefetch(path, &self.access_tracker)
-                .await;
-        }
     }
 
     /// Check if path should be cached locally
@@ -270,7 +259,7 @@ impl FileSystem for UnifiedCachingFilesystem {
         let cache_key = self.cache_key(path);
 
         // Record access for pattern learning
-        self.record_access(path, AccessOperation::Read).await;
+        self.record_access(path);
 
         // Check disk cache first
         if let Some(cached_data) = self.disk_cache.get_data(path).await {
@@ -317,7 +306,7 @@ impl FileSystem for UnifiedCachingFilesystem {
         let cache_key = self.cache_key(path);
 
         // Record access
-        self.record_access(path, AccessOperation::Write).await;
+        self.record_access(path);
 
         // Invalidate caches
         self.metadata_cache.invalidate(&cache_key).await;
@@ -335,7 +324,7 @@ impl FileSystem for UnifiedCachingFilesystem {
     }
 
     async fn publish_immutable_file(&self, path: &str, data: &[u8]) -> FsResult<()> {
-        self.record_access(path, AccessOperation::Write).await;
+        self.record_access(path);
         self.metadata_cache.invalidate(&self.cache_key(path)).await;
         self.disk_cache.invalidate(path).await;
         self.underlying_fs
@@ -358,7 +347,7 @@ impl FileSystem for UnifiedCachingFilesystem {
         options: Option<FileOptions>,
     ) -> FsResult<u64> {
         let cache_key = self.cache_key(path);
-        self.record_access(path, AccessOperation::Write).await;
+        self.record_access(path);
         self.metadata_cache.invalidate(&cache_key).await;
         self.disk_cache.invalidate(path).await;
         self.underlying_fs
@@ -635,8 +624,7 @@ impl FileSystem for UnifiedCachingFilesystem {
         self.underlying_fs.range_coalesce_policy()
     }
 
-    /// Path-only entries cannot satisfy a validator. Access training would
-    /// also launch unconditioned prefetches outside the pinned read budget.
+    /// Path-only entries cannot satisfy a validator.
     async fn read_pinned_range(&self, request: super::PinnedRange<'_>) -> FsResult<bytes::Bytes> {
         self.underlying_fs.read_pinned_range(request).await
     }
@@ -645,7 +633,7 @@ impl FileSystem for UnifiedCachingFilesystem {
     /// CRITICAL: This must be in the FileSystem trait impl, not the inherent impl,
     /// otherwise the default trait implementation is used when calling through `&dyn FileSystem`.
     async fn read_range(&self, path: &str, offset: u64, length: u64) -> FsResult<Vec<u8>> {
-        self.record_access(path, AccessOperation::RangeRead).await;
+        self.record_access(path);
 
         if let Some(cached_data) = self.disk_cache.get_range(path, offset, length).await {
             self.metrics
@@ -667,14 +655,6 @@ impl FileSystem for UnifiedCachingFilesystem {
     fn supports_mmap(&self) -> bool {
         self.underlying_fs.supports_mmap()
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum AccessOperation {
-    Read,
-    Write,
-    RangeRead,
-    Metadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -783,9 +763,12 @@ mod tests {
             });
             let _ = finished.send(read);
         });
-        let read = wait
-            .recv_timeout(Duration::from_secs(60))
-            .expect("parallel reads through one caching filesystem did not finish: deadlock");
+        use std::sync::mpsc::RecvTimeoutError;
+        let read = match wait.recv_timeout(Duration::from_secs(60)) {
+            Ok(read) => read,
+            Err(RecvTimeoutError::Timeout) => panic!("the parallel reads did not finish: deadlock"),
+            Err(RecvTimeoutError::Disconnected) => panic!("a parallel read panicked"),
+        };
         assert_eq!(read, 16 * 400 * 8);
     }
 

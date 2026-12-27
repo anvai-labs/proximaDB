@@ -1,0 +1,31 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-FSCACHE-2: the file cache's access map never forgets a path
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-27 with TD-FSCACHE-1; found by reading, not measured).
+| Priority | LOW
+| Component | `src/storage/persistence/filesystem/access_tracker.rs`
+| Relates to | TD-FSCACHE-1
+|===
+
+`FsAccessPatternTracker` keeps the last accesses of every path it was ever told of, to answer
+`is_hot`. No entry is removed, also not when the file is deleted. A cache instance can live as
+long as the server: the SST engine has one for all collections, and the audit event log has one.
+Such a map grows with the number of files ever read or written through that instance, by a path
+and at most five times for each. A HELIX search makes its own instance and drops it.
+
+Before a change: count the entries of a server that runs for a day. A bound on the number of
+paths is enough; a path that is forgotten only has to be read five times again before a local
+copy is kept.
+
+Not part of this: prefetching of files that are read together. The code for it had no effect and
+was removed (TD-FSCACHE-1). If it is wanted, it needs a consumer, a limit on requests and the
+tenant's meter, and a measured trace that asks for it.
+
+== Acceptance
+
+A test writes and deletes more paths than the bound through one instance and finds the map at or
+below it; a file that is still read often stays hot.
