@@ -1,0 +1,31 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-NOVA-3: a second NOVA search path that only tests call has wrong filters
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-26)
+| Priority | **P3** (proposed): no request reaches it. It becomes a fault the day someone connects it.
+| Component | `UnifiedParquetReader::search_vectors` and its filters in `src/storage/engines/core/formats/columnar/columnar_query_engine/`; `crates/storage/proximadb-storage-common/src/text_search/metadata_filter_strategy.rs`
+| Relates to | TD-PROPS-1
+|===
+
+== Problem
+
+All by reading. A NOVA search reads its segments in `src/storage/engines/nova/operations/search.rs`. The reader has a
+search of its own, with a filter on the typed columns, and only tests call it. In that path:
+
+* the typed columns decide the answer, although they hold only the values that fit them (TD-PROPS-1);
+* a filter on a column that the file does not have lets every row pass;
+* the row groups of an `OR` are left out as if it were an `AND`;
+* text is compared with the raw bytes of a number;
+* a file that cannot be read is left out without an error.
+
+`metadata_filter_strategy.rs` filters on the column `extra_meta`, which no writer produces any more, and
+`clients/python/tests/test_parquet_interop.py` builds files with it.
+
+== Fix
+
+Decide whether NOVA should skip row groups by a typed column. If so, use the column only to leave row groups out, and let
+`evaluate_filter_proxima` on `props_msgpack` decide about each row. If not, remove the path, which needs the owner's word.

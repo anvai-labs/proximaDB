@@ -2093,33 +2093,7 @@ impl ProximaDataBlock {
                     // Set bit in presence bitmap
                     presence_bitmap[idx / 8] |= 1 << (idx % 8);
 
-                    // Serialize value WITH TYPE TAG for unambiguous deserialization
-                    // Type tags: 0x01=String, 0x02=Number(f64), 0x03=Int64, 0x04=Bool,
-                    //            0x05=JSON (Object/Array), 0x00=None/Null
-                    let (type_tag, value_bytes): (u8, Vec<u8>) = match node {
-                        ProximaTreeNode::Value(ProximaValue::String(s)) => {
-                            (0x01, s.as_bytes().to_vec())
-                        }
-                        ProximaTreeNode::Value(ProximaValue::Float64(f)) => {
-                            (0x02, f.to_le_bytes().to_vec())
-                        }
-                        ProximaTreeNode::Value(ProximaValue::Int64(i)) => {
-                            (0x03, i.to_le_bytes().to_vec())
-                        }
-                        ProximaTreeNode::Value(ProximaValue::Boolean(b)) => {
-                            (0x04, vec![if *b { 1u8 } else { 0u8 }])
-                        }
-                        ProximaTreeNode::Value(ProximaValue::Json(j)) => {
-                            let json_str = serde_json::to_string(j).unwrap_or_default();
-                            (0x05, json_str.into_bytes())
-                        }
-                        ProximaTreeNode::Object(tree) => {
-                            let json_str = serde_json::to_string(tree).unwrap_or_default();
-                            (0x05, json_str.into_bytes())
-                        }
-                        ProximaTreeNode::Value(ProximaValue::Null) => (0x00, vec![]),
-                        _ => (0x00, vec![]),
-                    };
+                    let (type_tag, value_bytes) = Self::encode_property(node)?;
                     // Write: [u32 total_len][u8 type_tag][value_bytes]
                     let total_len = 1 + value_bytes.len();
                     sparse_values.write_all(&(total_len as u32).to_le_bytes())?;
@@ -2470,169 +2444,75 @@ impl ProximaDataBlock {
         Ok(final_result)
     }
 
-    /// Helper function to deserialize metadata value using collection config for type information
-    ///
-    /// This implements the recommendation to use filterable_columns from collection config
-    /// as the source of truth for metadata types, avoiding storage overhead and type ambiguity.
-    ///
-    /// For filterable metadata: Uses type from collection config (no guessing!)
-    /// For non-filterable metadata: Uses heuristic (like Parquet's extra_meta)
-    fn deserialize_metadata_value(
-        key_name: &str,
-        val_bytes: &[u8],
-        collection_config: Option<&proximadb_proto::proximadb_v1::Collection>,
-    ) -> ProximaValue {
-        use proximadb_proto::proximadb_v1::FilterableDataType;
-
-        // Metadata values are stored with type tags: [type_tag:1][value_bytes:N]
-        // Skip the type tag byte (index 0) to get the actual payload
-        let payload = if val_bytes.len() > 1 {
-            &val_bytes[1..]
-        } else {
-            &[]
+    /// The tag of a property and its bytes. A kind has a tag of its own when its bytes alone
+    /// give the value back. Every other kind is written as SST writes it: the whole node in
+    /// MessagePack. There is no catch-all, so a new kind does not compile until it is placed.
+    fn encode_property(node: &ProximaTreeNode) -> anyhow::Result<(u8, Vec<u8>)> {
+        use ProximaValue as V;
+        let value = match node {
+            ProximaTreeNode::Value(value) => value,
+            ProximaTreeNode::Object(_) => return Ok((0x06, rmp_serde::to_vec_named(node)?)),
         };
-
-        // Try to get type from collection config for filterable columns
-        if let Some(config) = collection_config
-            && let Some(cfg) = config.config.as_ref()
-        {
-            // Check if this key is a declared filterable column
-            if let Some(col_spec) = cfg.filterable_columns.iter().find(|c| c.name == key_name) {
-                // Use declared type from config (single source of truth!)
-                // Payload excludes the type tag - read actual values from payload
-                return match col_spec.data_type() {
-                    FilterableDataType::FilterableInteger => {
-                        let i = if payload.len() >= 8 {
-                            i64::from_le_bytes(payload[..8].try_into().unwrap_or([0u8; 8]))
-                        } else {
-                            0
-                        };
-                        ProximaValue::Int64(i)
-                    }
-                    FilterableDataType::FilterableFloat => {
-                        let f = if payload.len() >= 8 {
-                            f64::from_le_bytes(payload[..8].try_into().unwrap_or([0u8; 8]))
-                        } else {
-                            0.0
-                        };
-                        ProximaValue::Float64(f)
-                    }
-                    FilterableDataType::FilterableBoolean => {
-                        ProximaValue::Boolean(payload.first().is_some_and(|&b| b != 0))
-                    }
-                    FilterableDataType::FilterableString => {
-                        let s = String::from_utf8_lossy(payload).to_string();
-                        ProximaValue::String(s)
-                    }
-                    FilterableDataType::FilterableDatetime => {
-                        let ts = if payload.len() >= 8 {
-                            i64::from_le_bytes(payload[..8].try_into().unwrap_or([0u8; 8]))
-                        } else {
-                            0
-                        };
-                        ProximaValue::Int64(ts)
-                    }
-                    _ => {
-                        // Unknown type, fall back to heuristic (which handles type tags)
-                        Self::deserialize_metadata_value_heuristic(val_bytes)
-                    }
-                };
-            }
-        }
-
-        // Not a filterable column or no config available: use heuristic
-        // The heuristic function handles type tags internally
-        Self::deserialize_metadata_value_heuristic(val_bytes)
+        Ok(match value {
+            V::Null => (0x00, Vec::new()),
+            V::String(s) => (0x01, s.as_bytes().to_vec()),
+            V::Float64(f) => (0x02, f.to_le_bytes().to_vec()),
+            V::Int64(i) => (0x03, i.to_le_bytes().to_vec()),
+            V::Boolean(b) => (0x04, vec![u8::from(*b)]),
+            V::Int8(_)
+            | V::Int16(_)
+            | V::Int32(_)
+            | V::UInt8(_)
+            | V::UInt16(_)
+            | V::UInt32(_)
+            | V::UInt64(_)
+            | V::Float16(_)
+            | V::Float32(_)
+            | V::Decimal(_)
+            | V::Symbol(_)
+            | V::Binary(_)
+            | V::Date(_)
+            | V::Time(..)
+            | V::Timestamp(..)
+            | V::TimestampTz(..)
+            | V::Uuid(_)
+            | V::ULID(_)
+            | V::Json(_)
+            | V::Jsonb(_)
+            | V::Array(_)
+            | V::Map(_)
+            | V::Struct(_)
+            | V::DenseVector(_)
+            | V::SparseVector { .. }
+            | V::BinaryVector(_) => (0x06, rmp_serde::to_vec_named(node)?),
+        })
     }
 
-    /// Type-tagged deserialization for metadata values
-    /// New format (v2): [type_tag:1][value_bytes:N]
-    /// Type tags: 0x01=String, 0x02=Number(f64), 0x03=Int64, 0x04=Bool,
-    ///            0x05=JSON (ObjectValue/ArrayValue stored as JSON string), 0x00=None
-    /// Falls back to heuristic for legacy data without type tags
-    fn deserialize_metadata_value_heuristic(val_bytes: &[u8]) -> ProximaValue {
-        if val_bytes.is_empty() {
-            return ProximaValue::Null;
-        }
-
-        // Check for type tag format (new v2 format)
-        let type_tag = val_bytes[0];
-        let payload = &val_bytes[1..];
-
-        match type_tag {
-            0x01 => {
-                // String
-                let s = String::from_utf8_lossy(payload).to_string();
-                ProximaValue::String(s)
-            }
-            0x05 => {
-                // JSON-encoded object/array — store as string (map type not yet in ProximaValue)
-                let json_str = String::from_utf8_lossy(payload).to_string();
-                ProximaValue::String(json_str)
-            }
-            0x02 if payload.len() == 8 => {
-                // Number (f64)
-                let num = f64::from_le_bytes(payload.try_into().unwrap_or([0u8; 8]));
-                ProximaValue::Float64(num)
-            }
-            0x03 if payload.len() == 8 => {
-                // Int64
-                let i = i64::from_le_bytes(payload.try_into().unwrap_or([0u8; 8]));
-                ProximaValue::Int64(i)
-            }
-            0x04 if payload.len() == 1 => {
-                // Bool
-                ProximaValue::Boolean(payload[0] != 0)
-            }
-            0x00 => {
-                // None
-                ProximaValue::Null
-            }
-            _ => {
-                // Legacy format fallback (no type tag) - use old heuristic
-                // This ensures backward compatibility with existing SST files
-                Self::deserialize_metadata_value_legacy_heuristic(val_bytes)
-            }
-        }
+    /// The property that [`Self::encode_property`] wrote. The tag alone says how to read the
+    /// bytes; the type a collection declares for a filterable column does not, because a row
+    /// can hold another one.
+    fn decode_property(bytes: &[u8]) -> anyhow::Result<ProximaTreeNode> {
+        let (tag, payload) = bytes
+            .split_first()
+            .ok_or_else(|| anyhow::anyhow!("a property without a type tag"))?;
+        Ok(ProximaTreeNode::Value(match tag {
+            0x00 => ProximaValue::Null,
+            0x01 => ProximaValue::String(String::from_utf8(payload.to_vec())?),
+            0x02 => ProximaValue::Float64(f64::from_le_bytes(payload.try_into()?)),
+            0x03 => ProximaValue::Int64(i64::from_le_bytes(payload.try_into()?)),
+            0x04 => ProximaValue::Boolean(payload == [1]),
+            // Its values are incomplete, so the block is refused rather than read as if they were not.
+            0x05 => anyhow::bail!(
+                "a JSON value or an object is kept as text: a version before 0.8.1 wrote \
+                 the segment; load the data again"
+            ),
+            0x06 => return Ok(rmp_serde::from_slice(payload)?),
+            other => anyhow::bail!("unknown property type tag {other:#04x}"),
+        }))
     }
 
-    /// Legacy heuristic for data without type tags (backward compatibility)
-    fn deserialize_metadata_value_legacy_heuristic(val_bytes: &[u8]) -> ProximaValue {
-        let val_len = val_bytes.len();
-
-        if val_len == 8 {
-            // 8 bytes: could be f64 or i64 - check if it looks like valid UTF-8 string first
-            if let Ok(s) = std::str::from_utf8(val_bytes)
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
-                // Looks like a string identifier (e.g., "inactive", "category")
-                return ProximaValue::String(s.to_string());
-            }
-            // Default to f64 for numeric data
-            let num = f64::from_le_bytes(val_bytes.try_into().unwrap_or([0u8; 8]));
-            ProximaValue::Float64(num)
-        } else if val_len == 1 && (val_bytes[0] == 0 || val_bytes[0] == 1) {
-            // Single byte with value 0 or 1: likely a bool
-            ProximaValue::Boolean(val_bytes[0] != 0)
-        } else {
-            // Everything else: treat as string
-            let s = String::from_utf8_lossy(val_bytes).to_string();
-            ProximaValue::String(s)
-        }
-    }
-
-    /// Deserialize a block with optional collection config for type-safe metadata
-    ///
-    /// The collection_config parameter enables type-safe metadata deserialization:
-    /// - Filterable columns use declared types from config (no guessing!)
-    /// - Non-filterable metadata uses heuristic (like Parquet extra_meta)
-    ///
-    /// Backward compatible: Pass None to use heuristic for all metadata
-    pub fn deserialize(
-        data: &[u8],
-        collection_config: Option<&proximadb_proto::proximadb_v1::Collection>,
-    ) -> anyhow::Result<Self> {
+    /// Read a block back.
+    pub fn deserialize(data: &[u8]) -> anyhow::Result<Self> {
         use proximadb_compression::{CompressionAlgorithm, CompressionContext, decompress};
         use std::io::Read;
 
@@ -2989,7 +2869,7 @@ impl ProximaDataBlock {
         );
 
         // Store metadata for each key (key_name -> Vec of SqlValue, one per record)
-        let mut metadata_columns: std::collections::HashMap<String, Vec<Option<ProximaValue>>> =
+        let mut metadata_columns: std::collections::HashMap<String, Vec<Option<ProximaTreeNode>>> =
             std::collections::HashMap::new();
 
         for i in 0..metadata_key_count {
@@ -3076,9 +2956,7 @@ impl ProximaDataBlock {
 
             while values_cursor.position() < values_cursor.get_ref().len() as u64 {
                 let mut val_len_bytes = [0u8; 4];
-                if values_cursor.read_exact(&mut val_len_bytes).is_err() {
-                    break; // End of data
-                }
+                values_cursor.read_exact(&mut val_len_bytes)?;
                 let val_len = u32::from_le_bytes(val_len_bytes) as usize;
 
                 if val_len == 0 {
@@ -3086,16 +2964,10 @@ impl ProximaDataBlock {
                     sparse_values.push(None);
                 } else {
                     let mut val_bytes = vec![0u8; val_len];
-                    if values_cursor.read_exact(&mut val_bytes).is_err() {
-                        break; // Corrupted data
-                    }
-
-                    // Deserialize value using collection config for type info (if available)
-                    // This uses filterable_columns from collection config as the source of truth
-                    // for type information, eliminating guesswork for declared filterable columns!
-                    let proxima_value =
-                        Self::deserialize_metadata_value(&key_name, &val_bytes, collection_config);
-                    sparse_values.push(Some(proxima_value));
+                    values_cursor.read_exact(&mut val_bytes)?;
+                    let node = Self::decode_property(&val_bytes)
+                        .map_err(|e| anyhow::anyhow!("property '{key_name}': {e}"))?;
+                    sparse_values.push(Some(node));
                 }
             }
 
@@ -3412,11 +3284,9 @@ impl ProximaDataBlock {
             for (key, values) in &metadata_columns {
                 tracing::trace!(key = %key, values_len = values.len(), record_index = i, "Checking metadata key");
                 match values.get(i) {
-                    Some(Some(proxima_value)) => {
-                        tracing::trace!(key = %key, record_index = i, value = ?proxima_value, "Adding metadata to record");
-                        record
-                            .props
-                            .insert(key.clone(), ProximaTreeNode::Value(proxima_value.clone()));
+                    Some(Some(node)) => {
+                        tracing::trace!(key = %key, record_index = i, value = ?node, "Adding metadata to record");
+                        record.props.insert(key.clone(), node.clone());
                     }
                     Some(None) => {
                         tracing::trace!(record_index = i, "Value is None");

@@ -116,7 +116,6 @@ pub mod unified_metadata_serializer {
 pub mod proximablocks_strategy_reader;
 
 use crate::core::search::SearchMode;
-use crate::proto::proximadb_v1::VectorRecord;
 use crate::services::EventLog;
 use crate::storage::common::compaction_orchestrator::FilenameCodec;
 use crate::storage::engines::constants::{ENGINE_HELIX, HELIX_FILE_EXT, HELIX_MAGIC};
@@ -1006,7 +1005,7 @@ impl HelixEngine {
     }
 
     /// Update PCA model based on current data distribution
-    async fn update_pca_model(&self, vectors: &[VectorRecord]) -> Result<()> {
+    async fn update_pca_model(&self, vectors: &[proximadb_records::ProximaRecord]) -> Result<()> {
         if vectors.is_empty() {
             return Ok(());
         }
@@ -1014,7 +1013,7 @@ impl HelixEngine {
         // Use adaptive PCA configuration to determine optimal dimensions
         use crate::storage::engines::core::formats::proximablocks::spatial_clustering::AdaptivePcaConfig;
 
-        let vector_dim = vectors[0].vector.len();
+        let vector_dim = clustering::vector(&vectors[0]).len();
         let pca_config = AdaptivePcaConfig::for_vector_dim(vector_dim);
 
         // Use adaptive dimensions but respect config maximum if set lower
@@ -1315,15 +1314,16 @@ impl UnifiedStorageFormat for HelixEngine {
                     trainable.len().min(1000)
                 );
                 // Use a sample for training to speed up
-                let training_sample: Vec<VectorRecord> = if trainable.len() > 1000 {
-                    trainable
-                        .iter()
-                        .step_by(trainable.len() / 1000)
-                        .cloned()
-                        .collect()
-                } else {
-                    trainable.to_vec()
-                };
+                let training_sample: Vec<proximadb_records::ProximaRecord> =
+                    if trainable.len() > 1000 {
+                        trainable
+                            .iter()
+                            .step_by(trainable.len() / 1000)
+                            .cloned()
+                            .collect()
+                    } else {
+                        trainable.to_vec()
+                    };
                 self.update_pca_model(&training_sample).await?;
 
                 // Persist the newly trained model
@@ -1358,7 +1358,7 @@ impl UnifiedStorageFormat for HelixEngine {
                 };
 
                 for record in &records {
-                    let reduced = model.transform(&record.vector)?;
+                    let reduced = model.transform(&clustering::vector(record))?;
                     let hilbert_key = clustering::compute_hilbert_key_with_config(&reduced, bits);
                     keys.push(hilbert_key);
                 }
@@ -1382,11 +1382,11 @@ impl UnifiedStorageFormat for HelixEngine {
         let (sorted_records, hilbert_keys_for_write, hilbert_range) =
             if let Some(keys) = hilbert_keys {
                 // Sort by Hilbert key for spatial locality
-                let mut indexed_records: Vec<(u64, VectorRecord)> =
+                let mut indexed_records: Vec<(u64, proximadb_records::ProximaRecord)> =
                     keys.into_iter().zip(records).collect();
                 indexed_records.sort_by_key(|(key, _)| *key);
 
-                let sorted: Vec<VectorRecord> = indexed_records
+                let sorted: Vec<proximadb_records::ProximaRecord> = indexed_records
                     .iter()
                     .map(|(_, record)| record.clone())
                     .collect();
@@ -1915,7 +1915,6 @@ impl UnifiedStorageFormat for HelixEngine {
                     distance_metric,
                     self.distance_compute.clone(),
                     filter_expression.cloned(),
-                    Some(ctx.collection.clone()), // Pass collection for type-safe metadata filtering
                     effective_block_prune.clone(), // Pass block prune config (force_exact for Exact mode)
                 )
                 .await?;
@@ -1943,7 +1942,6 @@ impl UnifiedStorageFormat for HelixEngine {
                         &self.distance_compute,
                         filter_expression, // Pass FilterExpression for type-safe filtering
                         None,              // No specific IDs to check
-                        Some(&*ctx.collection), // Pass collection for type-safe metadata
                         &effective_block_prune,
                     )
                     .await?;

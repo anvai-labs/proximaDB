@@ -10,10 +10,11 @@ use crate::storage::persistence::filesystem::{FileSystem, FilesystemError, Files
 use anyhow::Result;
 use arrow::datatypes::Schema;
 use arrow::record_batch::RecordBatch;
-use proximadb_data_model::ProximaValue;
 use proximadb_distance_kernel::DistanceMetric;
 use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
-use proximadb_records::{EmbeddingCell, ProximaRecord, ProximaTree, ProximaTreeNode};
+use proximadb_engine_core::parquet_write_engine::props_column;
+use proximadb_records::{EmbeddingCell, ProximaRecord, ProximaTree};
+use proximadb_storage_common::columnar_constants::FIELD_PROPS_MSGPACK;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -288,8 +289,11 @@ impl UnifiedParquetReader {
 
             // Create ParquetReader with filesystem integration
             let mut reader = ParquetReader::new(query_config.clone());
-            let records = reader.read_all_with_filesystem(&path, fs).await?;
-            all_records.extend(records);
+            let records = reader.read_all_with_filesystem(&path, fs).await;
+            all_records.extend(
+                records
+                    .map_err(|error| crate::storage::engines::segment_error(file_path, error))?,
+            );
 
             if let Some(limit) = limit
                 && all_records.len() >= limit
@@ -583,14 +587,7 @@ impl UnifiedParquetReader {
                         .first()
                         .map(|e| Arc::new(e.values.to_fp32_owned()));
                     let metadata = if needs_metadata {
-                        record
-                            .props
-                            .into_iter()
-                            .filter_map(|(key, node)| match node {
-                                ProximaTreeNode::Value(value) => Some((key, value)),
-                                _ => None,
-                            })
-                            .collect()
+                        proximadb_records::conversions::proxima_tree_to_value_map(&record.props)
                     } else {
                         Default::default()
                     };
@@ -977,7 +974,7 @@ impl UnifiedParquetReader {
             if let Ok(idx) = schema.index_of("metadata") {
                 projection.push(idx);
             }
-            if let Ok(idx) = schema.index_of("extra_meta") {
+            if let Ok(idx) = schema.index_of(FIELD_PROPS_MSGPACK) {
                 projection.push(idx);
             }
 
@@ -1007,7 +1004,7 @@ impl UnifiedParquetReader {
                         | "expires_at"
                         | "version"
                         | "source"
-                        | "extra_meta"
+                        | FIELD_PROPS_MSGPACK
                         | "metadata"
                 ) {
                     continue;
@@ -1325,7 +1322,9 @@ impl UnifiedParquetReader {
             let timestamp = timestamp_array.map(|a| a.value(row_idx));
 
             let props = if needs_metadata {
-                self.extract_metadata_for_row(batch, row_idx)
+                proximadb_records::conversions::proxima_tree_to_value_map(&props_column::decode(
+                    batch, row_idx,
+                )?)
             } else {
                 Default::default()
             };
@@ -1346,118 +1345,6 @@ impl UnifiedParquetReader {
         }
 
         Ok(())
-    }
-
-    /// Extract metadata for a single row from a RecordBatch.
-    /// Only called for rows that pass the threshold/top-k check (lazy materialization).
-    fn extract_metadata_for_row(
-        &self,
-        batch: &arrow::record_batch::RecordBatch,
-        row_idx: usize,
-    ) -> HashMap<String, proximadb_data_model::ProximaValue> {
-        use arrow::array::Array;
-        use arrow_array::{Float32Array, Float64Array, Int64Array, StringArray};
-        use proximadb_data_model::ProximaValue;
-
-        let mut metadata: HashMap<String, ProximaValue> = HashMap::new();
-        let schema = batch.schema();
-
-        // Reserved column names that are not metadata
-        let reserved = [
-            "id",
-            "vector",
-            "vector_fp32",
-            "q_binary",
-            "q_int8",
-            "qp_int8_scale",
-            "qp_int8_min",
-            "qp_int8_max",
-            "q_pq4",
-            "q_pq8",
-            "q_pq16",
-            "q_pq32",
-            "timestamp",
-            "updated_at",
-            "expires_at",
-            "version",
-            "source",
-            "extra_meta",
-            "metadata",
-            "row_group_offset",
-            "row_index",
-        ];
-
-        for (col_idx, field) in schema.fields().iter().enumerate() {
-            let name = field.name();
-            if reserved.contains(&name.as_str()) {
-                continue;
-            }
-
-            let col = batch.column(col_idx);
-
-            // Convert Arrow column value to ProximaValue based on type
-            let sql_value = match field.data_type() {
-                arrow::datatypes::DataType::Utf8 => {
-                    if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
-                        if !col.is_null(row_idx) {
-                            Some(proximadb_data_model::ProximaValue::String(
-                                arr.value(row_idx).to_string(),
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-                arrow::datatypes::DataType::Int64 => {
-                    if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
-                        if !col.is_null(row_idx) {
-                            Some(proximadb_data_model::ProximaValue::Int64(
-                                arr.value(row_idx),
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-                arrow::datatypes::DataType::Float32 => {
-                    if let Some(arr) = col.as_any().downcast_ref::<Float32Array>() {
-                        if !col.is_null(row_idx) {
-                            Some(proximadb_data_model::ProximaValue::Float64(
-                                arr.value(row_idx) as f64,
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-                arrow::datatypes::DataType::Float64 => {
-                    if let Some(arr) = col.as_any().downcast_ref::<Float64Array>() {
-                        if !col.is_null(row_idx) {
-                            Some(proximadb_data_model::ProximaValue::Float64(
-                                arr.value(row_idx),
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-
-            if let Some(pv) = sql_value {
-                metadata.insert(name.clone(), pv);
-            }
-        }
-
-        metadata
     }
 
     /// Select row groups based on filter expression statistics pruning.
@@ -1686,7 +1573,7 @@ impl UnifiedParquetReader {
             if let Ok(idx) = schema.index_of("metadata") {
                 projection.push(idx);
             }
-            if let Ok(idx) = schema.index_of("extra_meta") {
+            if let Ok(idx) = schema.index_of(FIELD_PROPS_MSGPACK) {
                 projection.push(idx);
             }
 
@@ -1712,7 +1599,7 @@ impl UnifiedParquetReader {
                         | "expires_at"
                         | "version"
                         | "source"
-                        | "extra_meta"
+                        | FIELD_PROPS_MSGPACK
                         | "metadata"
                 ) {
                     continue;
@@ -1785,9 +1672,7 @@ impl UnifiedParquetReader {
         needs_vectors: bool,
         needs_metadata: bool,
     ) -> Result<Vec<ProximaRecord>> {
-        use arrow_array::{
-            BinaryArray, FixedSizeListArray, Int64Array, ListArray, MapArray, StringArray,
-        };
+        use arrow_array::{BinaryArray, FixedSizeListArray, Int64Array, ListArray, StringArray};
 
         // Check if we have quantized vectors for pre-filtering
         let has_binary = batch
@@ -1937,144 +1822,7 @@ impl UnifiedParquetReader {
             };
 
             let props = if needs_metadata {
-                // Extract metadata from typed filterable columns first (preserving types),
-                // then from "extra_meta" Map column (as strings)
-                let mut props_map: ProximaTree = HashMap::new();
-
-                use arrow_array::{
-                    Array as ArrowArrayTrait, BooleanArray, Float64Array, Int64Array,
-                };
-
-                // First, extract from typed filterable columns (if any exist in the schema)
-                // Common filterable columns: category, price, enabled, etc.
-                // We'll check the batch schema for any non-standard columns that aren't
-                // our reserved fields (id, vector, timestamp, etc.)
-                let schema = batch.schema();
-                for field in schema.fields() {
-                    let field_name = field.name();
-
-                    // Skip reserved columns
-                    if matches!(
-                        field_name.as_str(),
-                        "id" | "row_group_offset"
-                            | "row_index"
-                            | "vector"
-                            | "vector_fp32"
-                            | "q_binary"
-                            | "q_int8"
-                            | "qp_int8_scale"
-                            | "qp_int8_min"
-                            | "qp_int8_max"
-                            | "q_pq4"
-                            | "q_pq8"
-                            | "q_pq16"
-                            | "q_pq32"
-                            | "timestamp"
-                            | "updated_at"
-                            | "expires_at"
-                            | "version"
-                            | "source"
-                            | "extra_meta"
-                    ) {
-                        continue;
-                    }
-
-                    // This is a filterable column - extract with proper type
-                    if let Some(col) = batch.column_by_name(field_name) {
-                        use arrow::datatypes::DataType;
-                        match field.data_type() {
-                            DataType::Utf8 => {
-                                if let Some(str_array) = col.as_any().downcast_ref::<StringArray>()
-                                    && !ArrowArrayTrait::is_null(str_array, row_idx)
-                                {
-                                    props_map.insert(
-                                        field_name.clone(),
-                                        ProximaTreeNode::Value(ProximaValue::String(
-                                            str_array.value(row_idx).to_string(),
-                                        )),
-                                    );
-                                }
-                            }
-                            DataType::Int64 => {
-                                if let Some(int_array) = col.as_any().downcast_ref::<Int64Array>()
-                                    && !ArrowArrayTrait::is_null(int_array, row_idx)
-                                {
-                                    props_map.insert(
-                                        field_name.clone(),
-                                        ProximaTreeNode::Value(ProximaValue::Int64(
-                                            int_array.value(row_idx),
-                                        )),
-                                    );
-                                }
-                            }
-                            DataType::Float64 => {
-                                if let Some(float_array) =
-                                    col.as_any().downcast_ref::<Float64Array>()
-                                    && !ArrowArrayTrait::is_null(float_array, row_idx)
-                                {
-                                    props_map.insert(
-                                        field_name.clone(),
-                                        ProximaTreeNode::Value(ProximaValue::Float64(
-                                            float_array.value(row_idx),
-                                        )),
-                                    );
-                                }
-                            }
-                            DataType::Boolean => {
-                                if let Some(bool_array) =
-                                    col.as_any().downcast_ref::<BooleanArray>()
-                                    && !ArrowArrayTrait::is_null(bool_array, row_idx)
-                                {
-                                    props_map.insert(
-                                        field_name.clone(),
-                                        ProximaTreeNode::Value(ProximaValue::Boolean(
-                                            bool_array.value(row_idx),
-                                        )),
-                                    );
-                                }
-                            }
-                            _ => {
-                                // Unsupported type - skip
-                            }
-                        }
-                    }
-                }
-
-                // Then, extract from "extra_meta" Map column if present (non-filterable metadata)
-                if let Some(map_col) = batch.column_by_name("extra_meta")
-                    && let Some(map_array) = map_col.as_any().downcast_ref::<MapArray>()
-                {
-                    use arrow_array::Array;
-
-                    if !map_array.is_null(row_idx) {
-                        let map_value = map_array.value(row_idx);
-
-                        // Map is stored as a struct array with "key" and "value" fields
-                        if let Some(struct_array) = map_value
-                            .as_any()
-                            .downcast_ref::<arrow_array::StructArray>()
-                            && let Some(keys) = struct_array
-                                .column_by_name("key")
-                                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                            && let Some(values) = struct_array
-                                .column_by_name("value")
-                                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                        {
-                            for i in 0..keys.len() {
-                                if !keys.is_null(i) && !values.is_null(i) {
-                                    let key = keys.value(i).to_string();
-                                    let value = values.value(i).to_string();
-                                    // Only insert if not already present from typed columns
-                                    props_map.entry(key).or_insert(ProximaTreeNode::Value(
-                                        ProximaValue::String(value),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                props_map
+                props_column::decode(batch, row_idx)?
             } else {
                 ProximaTree::new()
             };

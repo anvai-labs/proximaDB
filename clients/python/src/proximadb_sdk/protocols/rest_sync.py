@@ -692,7 +692,7 @@ class ProximaDBClient:
             warnings.warn(
                 f"Collection '{name}' specifies {len(config.filterable_metadata_fields)} filterable metadata fields. "
                 f"Only the first 16 will be used for Parquet optimization. Additional metadata can still be "
-                f"inserted via vector operations (stored in extra_meta).",
+                f"inserted via vector operations.",
                 UserWarning,
             )
 

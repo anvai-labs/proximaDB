@@ -81,7 +81,7 @@ fn main() {
             println!("   Compression ratio: {:.2}x", ratio_no_compression);
 
             // Test round-trip deserialization
-            match ProximaDataBlock::deserialize(&encoded_no_compression, None) {
+            match ProximaDataBlock::deserialize(&encoded_no_compression) {
                 Ok(decoded_block) => {
                     println!("   ✅ Round-trip deserialization successful");
                     println!("   📊 Decoded {} vectors", decoded_block.records.len());
@@ -111,7 +111,7 @@ fn main() {
             println!("   Compression ratio: {:.2}x", ratio_with_compression);
 
             // Test round-trip deserialization
-            match ProximaDataBlock::deserialize(&encoded_with_compression, None) {
+            match ProximaDataBlock::deserialize(&encoded_with_compression) {
                 Ok(decoded_block) => {
                     println!("   ✅ Round-trip deserialization successful");
                     println!("   📊 Decoded {} vectors", decoded_block.records.len());

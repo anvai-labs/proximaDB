@@ -4,11 +4,9 @@
 use crate::core::search::{DataFreshnessTier, SearchMode};
 use crate::proto::proximadb_v1::VectorRecord;
 // Import column constants from columnar module
-use crate::storage::engines::core::formats::columnar::constants::QUANTIZATION_COLUMNS;
 use crate::storage::engines::core::formats::columnar::{
-    FIELD_COLLECTION_ID, FIELD_EXPIRES_AT, FIELD_EXTRA_META, FIELD_ID, FIELD_IS_DELETED,
-    FIELD_ROW_GROUP_OFFSET, FIELD_ROW_INDEX, FIELD_SCHEMA_VERSION, FIELD_SOURCE, FIELD_TIMESTAMP,
-    FIELD_UPDATED_AT, FIELD_VECTOR_FP32, FIELD_VERSION,
+    FIELD_EXPIRES_AT, FIELD_ID, FIELD_SOURCE, FIELD_TIMESTAMP, FIELD_UPDATED_AT, FIELD_VECTOR_FP32,
+    FIELD_VERSION,
 };
 use crate::storage::engines::core::ops::{
     UniversalOptimizationStrategy, UniversalPerformanceOptimizer, UniversallyOptimized,
@@ -22,6 +20,7 @@ use crate::storage::traits::{
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use proximadb_compression::StandardCompression;
+use proximadb_engine_core::parquet_write_engine::props_column;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -1634,26 +1633,25 @@ impl UnifiedStorageFormat for NovaEngine {
         // any liveness check — a delete is itself a newer version and must
         // be able to shadow an older live one (CLAUDE.md invariant 16d).
         // (record, its position in the shared newest-copy order), by id
-        let mut newest: HashMap<String, (VectorRecord, proximadb_records::VersionKey)> =
-            HashMap::new();
+        let mut newest: HashMap<
+            String,
+            (
+                proximadb_records::ProximaRecord,
+                proximadb_records::VersionKey,
+            ),
+        > = HashMap::new();
         for file_path in &files {
             let file_fs = self.filesystem.get_filesystem(file_path)?;
             scan_nova_parquet_for_ids(file_fs, file_path, &wanted, &mut newest).await?;
         }
 
-        // `From<VectorRecord> for ProximaRecord` (conversions.rs) already
-        // correctly converts the millisecond `expires_at` to `valid_to_ns`
-        // (nanoseconds) via `ms_to_ns`, preserving the `Some(0)` tombstone
-        // sentinel through the conversion — reuse it rather than re-deriving
-        // the unit conversion here.
-        //
         // Do not use the global vector cache here: NOVA's flush path has no
         // version-aware invalidation, so an ID-only key can hide a newer MVCC
         // version or tombstone indefinitely.
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         Ok(newest
             .into_values()
-            .map(|(record, _)| proximadb_records::ProximaRecord::from(record))
+            .map(|(record, _)| record)
             .filter(|record| !record.is_dead(now_ns))
             .collect())
     }
@@ -2085,22 +2083,29 @@ fn build_row_selection(
     RowSelection::from(selectors)
 }
 
+fn id_column(batch: &arrow_array::RecordBatch) -> Result<&arrow_array::StringArray> {
+    batch
+        .column_by_name(FIELD_ID)
+        .and_then(|column| arrow_array::Array::as_any(column).downcast_ref())
+        .ok_or_else(|| anyhow!("Missing or invalid 'id' column"))
+}
+
 /// Extract the rows of `ids` from a decoded NOVA Arrow batch and
 /// fold them into `newest` under the canonical MVCC newest-copy order.
 fn extract_matching_records_from_batch(
     batch: &arrow_array::RecordBatch,
     ids: &HashSet<&str>,
-    newest: &mut HashMap<String, (VectorRecord, proximadb_records::VersionKey)>,
+    newest: &mut HashMap<
+        String,
+        (
+            proximadb_records::ProximaRecord,
+            proximadb_records::VersionKey,
+        ),
+    >,
 ) -> Result<()> {
-    use arrow_array::{
-        Array, BooleanArray, Float32Array, Float64Array, Int64Array, ListArray, MapArray,
-        StringArray, StructArray, UInt32Array,
-    };
+    use arrow_array::{Array, Float32Array, Int64Array, StringArray, UInt32Array};
 
-    let id_array = batch
-        .column_by_name(FIELD_ID)
-        .and_then(|col| col.as_any().downcast_ref::<StringArray>())
-        .ok_or_else(|| anyhow!("Missing or invalid 'id' column"))?;
+    let id_array = id_column(batch)?;
 
     for row_idx in 0..batch.num_rows() {
         if id_array.is_null(row_idx) || !ids.contains(id_array.value(row_idx)) {
@@ -2159,122 +2164,17 @@ fn extract_matching_records_from_batch(
             .filter(|a| !a.is_null(row_idx))
             .map(|a| a.value(row_idx).to_string());
 
-        let mut metadata_map: HashMap<String, crate::proto::proximadb_v1::SqlValue> =
-            HashMap::new();
-        if let Some(extra_meta_col) = batch.column_by_name(FIELD_EXTRA_META) {
-            let (struct_array, range) = if let Some(map_array) =
-                extra_meta_col.as_any().downcast_ref::<MapArray>()
-                && !map_array.is_null(row_idx)
-            {
-                let start = map_array.value_offsets()[row_idx] as usize;
-                let end = map_array.value_offsets()[row_idx + 1] as usize;
-                (Some(map_array.entries().clone()), start..end)
-            } else if let Some(list_array) = extra_meta_col.as_any().downcast_ref::<ListArray>()
-                && !list_array.is_null(row_idx)
-            {
-                let values = list_array.value(row_idx);
-                let len = values.len();
-                (
-                    values.as_any().downcast_ref::<StructArray>().cloned(),
-                    0..len,
-                )
-            } else {
-                (None, 0..0)
-            };
-
-            if let Some(struct_array) = struct_array
-                && let (Some(key_array), Some(value_array)) = (
-                    struct_array
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<StringArray>(),
-                    struct_array
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<StringArray>(),
-                )
-            {
-                for kv_idx in range {
-                    if !struct_array.is_null(kv_idx)
-                        && !key_array.is_null(kv_idx)
-                        && !value_array.is_null(kv_idx)
-                    {
-                        metadata_map.insert(
-                            key_array.value(kv_idx).to_string(),
-                            crate::proto::proximadb_v1::SqlValue {
-                                value: Some(
-                                    crate::proto::proximadb_v1::sql_value::Value::StringValue(
-                                        value_array.value(kv_idx).to_string(),
-                                    ),
-                                ),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        for field in batch.schema().fields() {
-            let field_name = field.name();
-            let is_system_field = matches!(
-                field_name.as_str(),
-                FIELD_ID
-                    | FIELD_COLLECTION_ID
-                    | FIELD_ROW_GROUP_OFFSET
-                    | FIELD_ROW_INDEX
-                    | FIELD_VECTOR_FP32
-                    | FIELD_TIMESTAMP
-                    | "created_at"
-                    | FIELD_UPDATED_AT
-                    | FIELD_VERSION
-                    | FIELD_EXPIRES_AT
-                    | FIELD_SOURCE
-                    | FIELD_EXTRA_META
-                    | FIELD_IS_DELETED
-                    | FIELD_SCHEMA_VERSION
-            ) || QUANTIZATION_COLUMNS.contains(&field_name.as_str());
-            if !is_system_field
-                && let Some(column) = batch.column_by_name(field_name)
-                && !column.is_null(row_idx)
-            {
-                use crate::proto::proximadb_v1::sql_value::Value;
-                let value = match field.data_type() {
-                    arrow_schema::DataType::Utf8 => column
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .map(|a| Value::StringValue(a.value(row_idx).to_string())),
-                    arrow_schema::DataType::Int64 => column
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .map(|a| Value::Int64Value(a.value(row_idx))),
-                    arrow_schema::DataType::Float64 => column
-                        .as_any()
-                        .downcast_ref::<Float64Array>()
-                        .map(|a| Value::NumberValue(a.value(row_idx))),
-                    arrow_schema::DataType::Boolean => column
-                        .as_any()
-                        .downcast_ref::<BooleanArray>()
-                        .map(|a| Value::BoolValue(a.value(row_idx))),
-                    _ => None,
-                };
-                if let Some(value) = value {
-                    metadata_map.insert(
-                        field_name.to_string(),
-                        crate::proto::proximadb_v1::SqlValue { value: Some(value) },
-                    );
-                }
-            }
-        }
-
-        let record = VectorRecord {
+        let mut record = proximadb_records::ProximaRecord::from(VectorRecord {
             id: id_array.value(row_idx).to_string(),
             vector,
-            metadata: metadata_map,
+            metadata: HashMap::new(),
             timestamp: Some(timestamp),
             updated_at: Some(updated_at),
             expires_at,
             version: Some(version as u32),
             source,
-        };
+        });
+        record.props = props_column::decode(batch, row_idx)?;
 
         // The shared newest-copy order (TD-ENGINE-MVCC-1 /
         // TD-MVCC-ORDER-1), the same one search uses. This was
@@ -2291,10 +2191,10 @@ fn extract_matching_records_from_batch(
             version: u64::try_from(version).unwrap_or(0),
         };
         if newest
-            .get(&record.id)
+            .get(&record.oid)
             .is_none_or(|(_, best_key)| key.supersedes(best_key))
         {
-            newest.insert(record.id.clone(), (record, key));
+            newest.insert(record.oid.clone(), (record, key));
         }
     }
 
@@ -2314,9 +2214,15 @@ async fn scan_nova_parquet_for_ids(
     file_fs: Arc<dyn proximadb_storage_filesystem_types::FileSystem>,
     file_path: &str,
     ids: &HashSet<&str>,
-    newest: &mut HashMap<String, (VectorRecord, proximadb_records::VersionKey)>,
+    newest: &mut HashMap<
+        String,
+        (
+            proximadb_records::ProximaRecord,
+            proximadb_records::VersionKey,
+        ),
+    >,
 ) -> Result<()> {
-    use arrow_array::{Array, StringArray};
+    use arrow_array::Array;
     use futures::StreamExt;
     use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
 
@@ -2392,10 +2298,7 @@ async fn scan_nova_parquet_for_ids(
 
     while let Some(batch_res) = id_stream.next().await {
         let batch = batch_res?;
-        let id_array = batch
-            .column_by_name(FIELD_ID)
-            .and_then(|col| col.as_any().downcast_ref::<StringArray>())
-            .ok_or_else(|| anyhow!("Missing or invalid 'id' column"))?;
+        let id_array = id_column(&batch)?;
         for row_idx in 0..batch.num_rows() {
             let row_pos = global_row + row_idx;
             if !id_array.is_null(row_idx) && ids.contains(id_array.value(row_idx)) {
@@ -2440,7 +2343,8 @@ async fn scan_nova_parquet_for_ids(
 
     while let Some(batch_res) = full_stream.next().await {
         let batch = batch_res?;
-        extract_matching_records_from_batch(&batch, ids, newest)?;
+        extract_matching_records_from_batch(&batch, ids, newest)
+            .map_err(|error| crate::storage::engines::segment_error(file_path, error))?;
     }
 
     Ok(())
@@ -2449,6 +2353,143 @@ async fn scan_nova_parquet_for_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every property is read back as it was written, by every reader of a NOVA segment, with
+    /// each key as plain property and as filterable column of each type.
+    #[tokio::test]
+    async fn every_reader_returns_every_property() {
+        use crate::proto::proximadb_v1::{FilterableColumnSpec, FilterableDataType as Declared};
+        use crate::storage::engines::core::formats::columnar;
+        use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
+        use proximadb_records::{EmbeddingCell, ProximaRecord, ProximaTree};
+
+        let _ = proximadb_hardware::hardware_capabilities();
+        let props = proximadb_records::test_support::every_property();
+        let row = |id: &str, vector: Option<f32>, props: &ProximaTree| ProximaRecord {
+            oid: id.to_string(),
+            origin: Some("import".to_string()),
+            created_at_ns: 5_000_000,
+            updated_at_ns: 7_000_000,
+            embeddings: vector
+                .map(|x| EmbeddingCell::new_fp32("default", "vector", 2, vec![x, 1.0]))
+                .into_iter()
+                .collect(),
+            props: props.clone(),
+            ..Default::default()
+        };
+        let rows = [
+            row("full", Some(1.0), &props),
+            row("no-vector", None, &props),
+            row("no-properties", Some(2.0), &ProximaTree::new()),
+        ];
+        let factory = FilesystemFactory::create(FilesystemConfig::default()).await;
+        let factory = Arc::new(factory.unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        for declared in [
+            None,
+            Some(Declared::FilterableString),
+            Some(Declared::FilterableInteger),
+            Some(Declared::FilterableFloat),
+            Some(Declared::FilterableBoolean),
+            Some(Declared::FilterableDatetime),
+        ] {
+            let columns = declared.map(|declared| {
+                let column = |name: &String| FilterableColumnSpec {
+                    name: name.clone(),
+                    data_type: declared as i32,
+                    ..Default::default()
+                };
+                props.keys().map(column).collect::<Vec<_>>()
+            });
+            let path = format!("{}/{declared:?}.parquet", dir.path().display());
+            let mut writer = columnar::StreamingParquetWriter::with_filesystem_factory(
+                &path,
+                2,
+                Default::default(),
+                columns.as_deref(),
+                factory.clone(),
+                columnar::hybrid_writer::root_quantization_engine(),
+            )
+            .unwrap();
+            writer.write_batch(&rows).await.unwrap();
+            std::fs::write(&path, writer.finalize().await.unwrap().1).unwrap();
+
+            let same = |reader: &str, id: &str, read: &ProximaTree| {
+                let wrote = &rows.iter().find(|r| r.oid == id).unwrap().props;
+                let mut wrong: Vec<_> = wrote
+                    .iter()
+                    .filter(|(key, node)| read.get(*key) != Some(*node))
+                    .map(|(key, node)| format!("{key}: {node:.60?}, read {:.60?}", read.get(key)))
+                    .collect();
+                let more = read.iter().filter(|(key, _)| !wrote.contains_key(*key));
+                wrong.extend(more.map(|(key, node)| format!("{key}: only read, {node:.60?}")));
+                wrong.sort();
+                assert!(wrong.is_empty(), "{reader}, {declared:?}, {id}: {wrong:#?}");
+            };
+
+            let fs = factory.get_filesystem("file://").unwrap();
+            let ids = rows.iter().map(|row| row.oid.as_str()).collect();
+            let mut found = HashMap::new();
+            scan_nova_parquet_for_ids(fs, &path, &ids, &mut found)
+                .await
+                .unwrap();
+            assert_eq!(found.len(), rows.len());
+            for (id, (record, _)) in &found {
+                same("by id", id, &record.props);
+            }
+            let ranged = super::super::nova_ranged_reader::read_selected_row_groups(&path, &[0]);
+            let ranged = ranged.await.unwrap().unwrap();
+            assert_eq!(ranged.len(), rows.len());
+            for read in &ranged {
+                same("ranged", &read.oid, &read.props);
+            }
+            let cached = crate::storage::persistence::filesystem::UnifiedCachingFilesystem::new(
+                factory.get_filesystem("file://").unwrap(),
+                "c".to_string(),
+                "test".to_string(),
+            );
+            let reader = columnar::UnifiedParquetReader::new(
+                vec![path.clone()],
+                2,
+                factory.clone(),
+                Arc::new(cached),
+                "c".to_string(),
+                "test".to_string(),
+            )
+            .unwrap();
+            let read = reader.read_all_records(0, None).await.unwrap();
+            assert_eq!(read.len(), rows.len());
+            for read in &read {
+                same("scan", &read.oid, &read.props);
+            }
+
+            // A segment of an earlier release has lost properties, so every reader refuses it.
+            let batches = std::fs::File::open(&path).unwrap();
+            let batches =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(batches);
+            let mut old = batches.unwrap().build().unwrap().next().unwrap().unwrap();
+            let at = old.schema().index_of("props_msgpack").unwrap();
+            old.remove_column(at);
+            let file = std::fs::File::create(&path).unwrap();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(file, old.schema(), None).unwrap();
+            writer.write(&old).unwrap();
+            writer.close().unwrap();
+            let fs = factory.get_filesystem("file://").unwrap();
+            let ids = HashSet::from(["full"]);
+            let by_id = scan_nova_parquet_for_ids(fs, &path, &ids, &mut HashMap::new()).await;
+            let ranged = super::super::nova_ranged_reader::read_selected_row_groups(&path, &[0]);
+            for error in [
+                by_id.unwrap_err(),
+                ranged.await.unwrap_err(),
+                reader.read_all_records(0, None).await.unwrap_err(),
+            ] {
+                let error = error.to_string();
+                assert!(error.contains("load the data again"), "{error}");
+                assert!(error.contains(&path), "{error}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_nova_engine_creation() {
@@ -2520,6 +2561,7 @@ mod tests {
         use arrow_schema::{DataType, Field, Schema};
         use parquet::arrow::ArrowWriter;
         use parquet::file::properties::{EnabledStatistics, WriterProperties};
+        use proximadb_storage_common::columnar_constants::FIELD_PROPS_MSGPACK;
 
         let schema = Arc::new(Schema::new(vec![
             Field::new(FIELD_ID, DataType::Utf8, false),
@@ -2532,6 +2574,7 @@ mod tests {
             Field::new(FIELD_UPDATED_AT, DataType::Int64, false),
             Field::new(FIELD_VERSION, DataType::UInt32, false),
             Field::new(FIELD_EXPIRES_AT, DataType::Int64, true),
+            Field::new(FIELD_PROPS_MSGPACK, DataType::Binary, true),
         ]));
 
         let props = WriterProperties::builder()
@@ -2566,6 +2609,7 @@ mod tests {
                     Arc::new(updated_ats),
                     Arc::new(versions),
                     Arc::new(expires_ats),
+                    Arc::new(arrow_array::BinaryArray::new_null(chunk.len())),
                 ],
             )
             .unwrap();
@@ -2623,9 +2667,10 @@ mod tests {
         let (record, _) = best_match
             .remove("vec_0145")
             .expect("vec_0145 must be found");
-        assert_eq!(record.id, "vec_0145");
-        assert_eq!(record.vector.len(), dim);
-        assert!((record.vector[0] - (145 * dim) as f32 * 0.001).abs() < 1e-5);
+        assert_eq!(record.oid, "vec_0145");
+        let vector = record.embeddings[0].values.to_fp32_owned();
+        assert_eq!(vector.len(), dim);
+        assert!((vector[0] - (145 * dim) as f32 * 0.001).abs() < 1e-5);
         assert_eq!(
             counters.full_reads.load(Ordering::Relaxed),
             0,

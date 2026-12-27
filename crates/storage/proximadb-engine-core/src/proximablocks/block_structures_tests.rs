@@ -88,8 +88,8 @@ fn test_grouped_vector_encoding() {
     let serialized = block_auto
         .serialize()
         .expect("Auto strategy block should serialize");
-    let deserialized = ProximaDataBlock::deserialize(&serialized, None)
-        .expect("Auto strategy block should deserialize");
+    let deserialized =
+        ProximaDataBlock::deserialize(&serialized).expect("Auto strategy block should deserialize");
 
     // Verify records match
     assert_eq!(deserialized.records.len(), vector_count);
@@ -116,7 +116,7 @@ fn test_grouped_vector_encoding() {
     let serialized_grouped = block_grouped
         .serialize()
         .expect("Grouped block should serialize");
-    let deserialized_grouped = ProximaDataBlock::deserialize(&serialized_grouped, None)
+    let deserialized_grouped = ProximaDataBlock::deserialize(&serialized_grouped)
         .expect("Grouped block should deserialize");
 
     assert_eq!(deserialized_grouped.records.len(), vector_count);
@@ -198,7 +198,7 @@ fn test_grouped_field_compression_constant_pattern() {
     );
 
     // Verify round-trip
-    let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+    let deserialized = ProximaDataBlock::deserialize(&serialized)
         .expect("Constant pattern block should deserialize");
     assert_eq!(deserialized.records.len(), count);
 
@@ -275,7 +275,7 @@ fn test_grouped_field_compression_random_pattern() {
     );
 
     // Verify round-trip - handle potential error gracefully
-    match ProximaDataBlock::deserialize(&serialized, None) {
+    match ProximaDataBlock::deserialize(&serialized) {
         Ok(deserialized) => {
             assert_eq!(
                 deserialized.records.len(),
@@ -386,7 +386,7 @@ fn test_grouped_field_compression_mixed_pattern() {
     );
 
     // Verify round-trip - handle potential error gracefully
-    match ProximaDataBlock::deserialize(&serialized, None) {
+    match ProximaDataBlock::deserialize(&serialized) {
         Ok(deserialized) => {
             assert_eq!(deserialized.records.len(), count);
 
@@ -429,6 +429,60 @@ fn test_grouped_field_compression_mixed_pattern() {
                 e
             );
         }
+    }
+}
+
+/// Every property a record can hold, one per key, nested objects included.
+fn written_and_read(props: proximadb_records::ProximaTree) -> proximadb_records::ProximaTree {
+    let mut record = proximadb_records::ProximaRecord {
+        oid: "a".to_string(),
+        props,
+        ..Default::default()
+    };
+    record
+        .embeddings
+        .push(proximadb_records::EmbeddingCell::new_fp32(
+            "default",
+            "vector",
+            2,
+            vec![1.0, 2.0],
+        ));
+    let block = ProximaDataBlock::new(vec![record], BlockCompressionConfig::default());
+    let bytes = block.serialize().expect("write");
+    let mut read = ProximaDataBlock::deserialize(&bytes).expect("read");
+    read.records.remove(0).props
+}
+
+#[test]
+fn a_block_keeps_every_property() {
+    let written = proximadb_records::test_support::every_property();
+    let read = written_and_read(written.clone());
+    assert_eq!(read.len(), written.len());
+    let mut lost: Vec<_> = written
+        .iter()
+        .filter(|(key, node)| read.get(*key) != Some(*node))
+        .map(|(key, node)| format!("{key}: wrote {node:.90?}, read {:.90?}", read[key]))
+        .collect();
+    lost.sort();
+    assert!(lost.is_empty(), "{} lost:\n{}", lost.len(), lost.join("\n"));
+}
+
+/// Bytes that no version wrote are an error, not a guess at their type.
+#[test]
+fn a_property_of_an_unknown_kind_is_refused() {
+    for bytes in [
+        &[][..],
+        &[0x07, 1],
+        &[0x03, 1],
+        // The text that versions before 0.8.1 kept of an object.
+        b"\x05{}",
+        &[0x06, 0xc1],
+        &[0x01, 0xff],
+    ] {
+        assert!(
+            ProximaDataBlock::decode_property(bytes).is_err(),
+            "{bytes:?}"
+        );
     }
 }
 
@@ -543,7 +597,7 @@ fn test_serialize_with_bloom_sync() {
     );
 
     // Verify block can be deserialized
-    let deserialized_block = ProximaDataBlock::deserialize(&serialized_block, None);
+    let deserialized_block = ProximaDataBlock::deserialize(&serialized_block);
     if let Err(e) = &deserialized_block {
         panic!("Deserialization failed: {}", e);
     }
@@ -716,7 +770,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Transpose field encoded block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Transpose field encoded block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -736,7 +790,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Transpose field encoded normalized block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Transpose field encoded normalized block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -758,7 +812,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Transpose field encoded sparse block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Transpose field encoded sparse block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0);
@@ -780,7 +834,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Transpose field block compressed block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Transpose field block compressed block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -800,7 +854,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Transpose field block compressed high dim block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Transpose field block compressed high dim block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -820,7 +874,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Transpose field constant values block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Transpose field constant values block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0);
@@ -846,7 +900,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Grouped field encoded compressed block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Grouped field encoded compressed block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -866,7 +920,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Grouped field encoded 256d block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Grouped field encoded 256d block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -886,7 +940,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Grouped field encoded non-aligned block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Grouped field encoded non-aligned block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -908,7 +962,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Grouped field block compressed block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Grouped field block compressed block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -928,7 +982,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Grouped field block compressed 1536d block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Grouped field block compressed 1536d block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -948,7 +1002,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Grouped field single group block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Grouped field single group block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -974,7 +1028,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Full vector block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Full vector block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -997,7 +1051,7 @@ mod encoding_strategy_tests {
         let transpose_serialized = transpose_block
             .serialize()
             .expect("Transpose block should serialize for comparison");
-        let transpose_deserialized = ProximaDataBlock::deserialize(&transpose_serialized, None)
+        let transpose_deserialized = ProximaDataBlock::deserialize(&transpose_serialized)
             .expect("Transpose block should deserialize for comparison");
 
         let grouped_config = BlockCompressionConfig {
@@ -1008,7 +1062,7 @@ mod encoding_strategy_tests {
         let grouped_serialized = grouped_block
             .serialize()
             .expect("Grouped block should serialize for comparison");
-        let grouped_deserialized = ProximaDataBlock::deserialize(&grouped_serialized, None)
+        let grouped_deserialized = ProximaDataBlock::deserialize(&grouped_serialized)
             .expect("Grouped block should deserialize for comparison");
 
         // Both should decode to identical results
@@ -1117,7 +1171,7 @@ mod encoding_strategy_tests {
             let serialized = block
                 .serialize()
                 .expect("Single vector block should serialize");
-            let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+            let deserialized = ProximaDataBlock::deserialize(&serialized)
                 .expect("Single vector block should deserialize");
 
             verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -1142,7 +1196,7 @@ mod encoding_strategy_tests {
             let serialized = block
                 .serialize()
                 .expect("Small dimension block should serialize");
-            let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+            let deserialized = ProximaDataBlock::deserialize(&serialized)
                 .expect("Small dimension block should deserialize");
 
             verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -1163,7 +1217,7 @@ mod encoding_strategy_tests {
         let serialized = block
             .serialize()
             .expect("Large batch block should serialize");
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+        let deserialized = ProximaDataBlock::deserialize(&serialized)
             .expect("Large batch block should deserialize");
 
         verify_roundtrip(&vectors, &deserialized.records, 0.0001);
@@ -1189,7 +1243,7 @@ mod encoding_strategy_tests {
             let serialized = block
                 .serialize()
                 .expect("Lossless encoding block should serialize");
-            let deserialized = ProximaDataBlock::deserialize(&serialized, None)
+            let deserialized = ProximaDataBlock::deserialize(&serialized)
                 .expect("Lossless encoding block should deserialize");
 
             // Use very tight tolerance to verify lossless encoding

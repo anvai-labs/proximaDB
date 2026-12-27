@@ -1100,7 +1100,7 @@ impl ArrowFileExportHandler {
             let block_data = &data[offset + 4..offset + 4 + block_len];
 
             // Try to deserialize the block
-            if let Ok(block) = ProximaDataBlock::deserialize(block_data, None) {
+            if let Ok(block) = ProximaDataBlock::deserialize(block_data) {
                 num_blocks += 1;
                 total_records += block.records.len() as u64;
 
@@ -1273,7 +1273,7 @@ impl ArrowFileExportHandler {
             let block_data = &data[offset + 4..offset + 4 + block_len];
 
             // Try to deserialize the block
-            if let Ok(block) = ProximaDataBlock::deserialize(block_data, None) {
+            if let Ok(block) = ProximaDataBlock::deserialize(block_data) {
                 // Get dimension from first non-empty vector
                 if dimension == 0
                     && let Some(first_record) = block.records.first()
@@ -1459,7 +1459,7 @@ impl ArrowFileExportHandler {
 
             let block_data = &data[offset + 4..offset + 4 + block_len];
 
-            if let Ok(block) = ProximaDataBlock::deserialize(block_data, None) {
+            if let Ok(block) = ProximaDataBlock::deserialize(block_data) {
                 num_blocks += 1;
                 total_records += block.records.len() as u64;
 

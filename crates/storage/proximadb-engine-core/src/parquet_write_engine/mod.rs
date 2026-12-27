@@ -6,6 +6,7 @@
 pub mod batch_writer;
 pub mod bloom_filter_builder;
 pub use crate::implicit_id_generator;
+pub mod props_column;
 pub mod schema_builder;
 pub mod streaming_writer;
 pub mod writer_config;

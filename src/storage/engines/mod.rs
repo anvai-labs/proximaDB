@@ -158,3 +158,10 @@ pub struct InsertResult {
     pub duration_micros: i64,
     pub bytes_written: i64,
 }
+
+/// Names the segment that could not be read, in the message itself: many callers print only that.
+/// The cause stays in the chain, because a missing file is looked for there.
+pub(crate) fn segment_error(path: &str, error: anyhow::Error) -> anyhow::Error {
+    let message = format!("segment {path}: {error:#}");
+    error.context(message)
+}

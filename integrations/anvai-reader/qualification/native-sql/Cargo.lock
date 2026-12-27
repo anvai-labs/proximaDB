@@ -5723,6 +5723,7 @@ dependencies = [
  "proximadb-storage-filesystem-types",
  "proximadb-storage-ports",
  "rayon",
+ "rmp-serde",
  "serde",
  "serde_json",
  "tokio",

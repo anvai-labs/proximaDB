@@ -748,6 +748,7 @@ metal = { version = "0.27", optional = true }  # Metal GPU acceleration for Appl
 # Build dependencies
 # Development dependencies
 [dev-dependencies]
+proximadb-data-model = { path = "crates/foundation/proximadb-data-model", features = ["test-support"] }
 proximadb-records = { path = "crates/foundation/proximadb-records", features = ["test-support"] }
 # ADR-100: the in-process fake provider for the provider-request meter tests.
 proximadb-object-store = { path = "crates/storage/proximadb-object-store", features = ["fake-provider"] }

@@ -892,7 +892,7 @@ mod block_utils {
 // Remove unnecessary wrapper functions - callers should use ProximaDataBlock methods directly
 // ProximaDataBlock::serialize()
 // ProximaDataBlock::serialize_with_config()
-// ProximaDataBlock::deserialize(, None)
+// ProximaDataBlock::deserialize()
 
 // Old deserialization helper functions removed - now handled by ProximaDataBlock internally
 // ProximaDataBlock handles all serialization/deserialization with compression support
@@ -1394,7 +1394,7 @@ mod compression_tests_unified {
             );
 
             // Deserialize and verify data integrity
-            let deserialized = ProximaDataBlock::deserialize(&serialized, None).unwrap();
+            let deserialized = ProximaDataBlock::deserialize(&serialized).unwrap();
             assert_eq!(deserialized.records.len(), 2);
             assert_eq!(deserialized.records[0].oid, "test1");
             assert_eq!(deserialized.records[1].oid, "test2");
@@ -1460,7 +1460,7 @@ mod compression_tests_unified {
             );
 
             // Verify decompression integrity
-            let deserialized = ProximaDataBlock::deserialize(&compressed, None).unwrap();
+            let deserialized = ProximaDataBlock::deserialize(&compressed).unwrap();
             let values = deserialized.records[0]
                 .embeddings
                 .first()
@@ -1550,7 +1550,7 @@ mod compression_tests_unified {
 
         // Deserialize all blocks and verify
         for (i, (serialized, original_algorithm)) in serialized_blocks.iter().enumerate() {
-            let deserialized = ProximaDataBlock::deserialize(serialized, None).unwrap();
+            let deserialized = ProximaDataBlock::deserialize(serialized).unwrap();
             assert_eq!(deserialized.block_id, 0);
             assert_eq!(deserialized.records[0].oid, format!("test_{}", i));
             assert_eq!(deserialized.compression_algorithm, *original_algorithm);
@@ -2293,7 +2293,7 @@ mod compression_tests {
         );
 
         // Deserialize and verify
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None).unwrap();
+        let deserialized = ProximaDataBlock::deserialize(&serialized).unwrap();
         eprintln!("Deserialized block_id: {}", deserialized.block_id);
         eprintln!("Deserialized records.len(): {}", deserialized.records.len());
         for (i, record) in deserialized.records.iter().enumerate() {
@@ -2339,7 +2339,7 @@ mod compression_tests {
         assert_eq!(serialized[0], MARKER_ZSTD);
 
         // Deserialize and verify
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None).unwrap();
+        let deserialized = ProximaDataBlock::deserialize(&serialized).unwrap();
         assert_eq!(deserialized.block_id, 0);
         assert_eq!(deserialized.records.len(), 3);
         assert_eq!(deserialized.records[0].oid, "test1");
@@ -2371,7 +2371,7 @@ mod compression_tests {
         assert_eq!(serialized[0], MARKER_LZ4);
 
         // Deserialize and verify
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None).unwrap();
+        let deserialized = ProximaDataBlock::deserialize(&serialized).unwrap();
         assert_eq!(deserialized.block_id, 0);
         assert_eq!(deserialized.records.len(), 2);
     }
@@ -2399,7 +2399,7 @@ mod compression_tests {
         assert_eq!(serialized[0], MARKER_SNAPPY);
 
         // Deserialize and verify
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None).unwrap();
+        let deserialized = ProximaDataBlock::deserialize(&serialized).unwrap();
         assert_eq!(deserialized.block_id, 0);
         assert_eq!(deserialized.records.len(), 1);
     }
@@ -2431,7 +2431,7 @@ mod compression_tests {
         assert_eq!(serialized[0], MARKER_GZIP);
 
         // Deserialize and verify
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None).unwrap();
+        let deserialized = ProximaDataBlock::deserialize(&serialized).unwrap();
         assert_eq!(deserialized.block_id, 0);
         assert_eq!(deserialized.records.len(), 2);
     }
@@ -2460,7 +2460,7 @@ mod compression_tests {
         assert_eq!(serialized[0], MARKER_BROTLI);
 
         // Deserialize and verify
-        let deserialized = ProximaDataBlock::deserialize(&serialized, None).unwrap();
+        let deserialized = ProximaDataBlock::deserialize(&serialized).unwrap();
         assert_eq!(deserialized.block_id, 0);
         assert_eq!(deserialized.records.len(), 1);
     }
@@ -2513,7 +2513,7 @@ mod compression_tests {
             );
 
             // Deserialize and verify
-            let deserialized = ProximaDataBlock::deserialize(&serialized, None).unwrap();
+            let deserialized = ProximaDataBlock::deserialize(&serialized).unwrap();
             assert_eq!(deserialized.block_id, 0);
             assert_eq!(deserialized.records.len(), 2);
             assert_eq!(deserialized.records[0].oid, "test1");
@@ -2614,7 +2614,7 @@ mod compression_tests {
 
         // Deserialize all blocks and verify
         for (i, serialized) in serialized_blocks.iter().enumerate() {
-            let deserialized = ProximaDataBlock::deserialize(serialized, None).unwrap();
+            let deserialized = ProximaDataBlock::deserialize(serialized).unwrap();
             assert_eq!(deserialized.block_id, 0);
             assert_eq!(deserialized.records[0].oid, format!("test_{}", i));
         }

@@ -82,7 +82,7 @@ impl RecordReader for ProximaBlocksRecordReader {
     ) -> Result<Vec<ProximaRecord>> {
         // The legacy block is self-describing — it carries its own column names,
         // embeddings and tenant — so the catalog-derived context is unused.
-        Ok(ProximaDataBlock::deserialize(bytes, None)?.records)
+        Ok(ProximaDataBlock::deserialize(bytes)?.records)
     }
 }
 

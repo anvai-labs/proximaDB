@@ -18,9 +18,10 @@ use crate::storage::engines::core::formats::proximablocks::block_structures::{
     BlockCompressionConfig, ProximaBlockMetadata, ProximaDataBlock, QuantizationStatistics,
 };
 
+use super::clustering::vector;
 use crate::core::compression::CompressionAlgorithm;
-use crate::proto::proximadb_v1::VectorRecord;
 use crate::storage::engines::constants::HELIX_MAGIC;
+use proximadb_records::ProximaRecord;
 
 // ProximaDataBlock now uses ProximaCodec internally
 use crate::storage::engines::core::formats::proximablocks::engine_profile::EngineProfile;
@@ -52,7 +53,7 @@ impl HelixSIMDWriter {
     /// Now uses ProximaDataBlock's internal SIMD encoding
     pub async fn create_simd_block(
         &self,
-        records: &[VectorRecord],
+        records: &[ProximaRecord],
         hilbert_keys: Option<&[u64]>,
         block_id: u32,
     ) -> Result<(ProximaDataBlock, HelixBlockMetadata)> {
@@ -84,12 +85,8 @@ impl HelixSIMDWriter {
 
         // Create Proxima block with HELIX engine profile
         // The block will internally apply SIMD encoding based on the layout
-        let canonical_records: Vec<proximadb_records::ProximaRecord> = records
-            .iter()
-            .map(proximadb_records::ProximaRecord::from)
-            .collect();
         let mut block = ProximaDataBlock::new_with_engine_profile(
-            canonical_records,
+            records.to_vec(),
             compression_config,
             EngineProfile::Helix,
         );
@@ -99,7 +96,7 @@ impl HelixSIMDWriter {
         // them (TD-HELIX-3).
         use crate::storage::engines::core::formats::proximablocks::block_structures::QuantizedSection;
 
-        let vectors: Vec<Vec<f32>> = records.iter().map(|r| r.vector.clone()).collect();
+        let vectors: Vec<Vec<f32>> = records.iter().map(|r| vector(r).into_owned()).collect();
         if !vectors.is_empty() && !vectors[0].is_empty() {
             let dimension = vectors[0].len();
 
@@ -200,7 +197,7 @@ impl HelixSIMDWriter {
 
         // Get compression ratio from the block's encoded data
         let compression_ratio = if let Some(ref encoded) = block.encoded_vectors {
-            let original_size = records.len() * records.first().map_or(0, |r| r.vector.len()) * 4;
+            let original_size = records.len() * records.first().map_or(0, |r| vector(r).len()) * 4;
             let encoded_size: usize = encoded.iter().map(|d| d.len()).sum();
             (encoded_size * 100)
                 .checked_div(original_size)
@@ -422,7 +419,7 @@ pub async fn write_helix_sstable(
         crate::storage::persistence::filesystem::caching_filesystem::UnifiedCachingFilesystem,
     >,
     path: &Path,
-    records: &[VectorRecord],
+    records: &[ProximaRecord],
     block_size: usize,
     magic: [u8; 4],
     hilbert_keys: Option<&[u64]>,
@@ -438,7 +435,7 @@ pub async fn write_helix_sstable(
     );
 
     // Initialize SIMD writer with spatial optimization
-    let dimension = records[0].vector.len();
+    let dimension = vector(&records[0]).len();
     let curve_size = hilbert_curve_size.unwrap_or(256);
     let simd_writer = HelixSIMDWriter::new(dimension, records.len(), curve_size)?;
 
@@ -502,7 +499,7 @@ pub async fn write_helix_sstable(
 
         // Update bloom filter
         for record in chunk {
-            global_bloom.insert(record.id.as_bytes());
+            global_bloom.insert(record.oid.as_bytes());
         }
 
         // Serialize the SIMD-optimized block
@@ -818,7 +815,6 @@ pub async fn search_helix_sstable(
     k: usize,
     distance_metric: &proximadb_distance_kernel::DistanceMetric,
     distance_compute: &Arc<proximadb_distance_kernel::engine::UnifiedDistanceCompute>,
-    collection: Option<&crate::proto::proximadb_v1::Collection>,
     filter_expression: Option<&proximadb_filter_expression::FilterExpression>,
     prune: &crate::core::search::BlockPruneConfig,
 ) -> Result<HelixSegmentScan> {
@@ -879,7 +875,7 @@ pub async fn search_helix_sstable(
         let block_data = &chunk_data[4..4 + exact_size as usize];
 
         // Deserialize block with collection config for type-safe metadata
-        let block = super::readers::decode_block(block_data, collection)?;
+        let block = super::readers::decode_block(path_str, block_data)?;
 
         // Search within block
         for record in &block.records {
@@ -894,34 +890,30 @@ pub async fn search_helix_sstable(
             if record.is_dead(now_ns) || !record.has_vector() {
                 continue;
             }
-            let wire_record = crate::proto::proximadb_v1::VectorRecord::from(record);
-            // Apply type-safe filter if present
-            if let Some(filter_expr) = filter_expression {
-                let matches = crate::core::search::sql_value_filter::evaluate_filter(
-                    filter_expr,
-                    &wire_record.metadata,
-                );
-                if !matches {
-                    continue; // Skip records that don't match filter
-                }
+            if filter_expression.is_some_and(|filter| {
+                !crate::core::search::sql_value_filter::evaluate_filter_proxima(
+                    filter,
+                    &record.props,
+                )
+            }) {
+                continue;
             }
 
             // The request's metric, not the engine's default one.
             let ranked = proximadb_distance_kernel::engine::SimilarityResult::new(
                 distance_compute.distance_with_metric(
                     query_vector,
-                    &wire_record.vector,
+                    &vector(record),
                     distance_metric,
                 ),
                 *distance_metric,
             );
 
-            // Return SqlValue metadata (type-safe)
             results.push(HelixSegmentHit {
-                id: wire_record.id,
+                id: record.oid.clone(),
                 distance: ranked.distance,
                 score: ranked.normalized_score,
-                metadata: wire_record.metadata,
+                metadata: proximadb_records::conversions::proxima_tree_to_value_map(&record.props),
                 valid_to_ns: record.valid_to_ns,
                 key,
             });
@@ -952,7 +944,7 @@ pub struct HelixSegmentHit {
     pub distance: f32,
     /// Normalized similarity in 0..=1, on the scale the WAL delta is scored on.
     pub score: f32,
-    pub metadata: std::collections::HashMap<String, crate::proto::proximadb_v1::SqlValue>,
+    pub metadata: std::collections::HashMap<String, proximadb_data_model::ProximaValue>,
     pub valid_to_ns: Option<i64>,
     /// This copy's position in the shared newest-copy order.
     pub key: proximadb_records::VersionKey,
@@ -1036,7 +1028,7 @@ fn select_blocks_by_centroid(
 
 /// Extract block metadata for HELIX
 pub fn extract_helix_metadata(
-    records: &[VectorRecord],
+    records: &[ProximaRecord],
     block_size: usize,
     hilbert_keys: Option<&[u64]>,
 ) -> Vec<HelixBlockMetadata> {
@@ -1051,7 +1043,7 @@ pub fn extract_helix_metadata(
                 compressed_size: 0, // Will be set during compression
                 timestamp: chunk
                     .iter()
-                    .map(|r| r.timestamp.unwrap_or(0))
+                    .map(|r| r.created_at_ns / 1_000_000)
                     .max()
                     .unwrap_or(0),
                 compaction_level: 0,
@@ -1085,7 +1077,10 @@ pub fn extract_helix_metadata(
                 proxima_metadata: base_metadata,
                 hilbert_range,
                 block_centroid: compute_centroid(
-                    &chunk.iter().map(|r| r.vector.clone()).collect::<Vec<_>>(),
+                    &chunk
+                        .iter()
+                        .map(|r| vector(r).into_owned())
+                        .collect::<Vec<_>>(),
                 ),
                 pca_stats: None,
                 clustering_hints: None,

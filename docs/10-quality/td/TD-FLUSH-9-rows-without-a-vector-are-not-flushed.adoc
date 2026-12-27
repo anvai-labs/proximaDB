@@ -35,7 +35,7 @@ A flush takes every batch whole, as recovery already did, and each engine stores
 
 Vector search skips these rows. Reads by key, scans and SQL return them, before a flush, after it, and
 after a restart in a new process: `tests/pgwire_flush_rows_without_a_vector_e2e.rs`, on each engine. That test has
-text properties only; NOVA and HELIX do not keep every other value (TD-PROPS-1). It runs on local disk: on object
+every kind of property (TD-PROPS-1). It runs on local disk: on object
 storage, NOVA does not find a flushed row by its key (see the limits).
 
 The in-memory index (AXIS, opt-in) drops such a row before the log lets go of the delete. Without that, the
@@ -53,8 +53,6 @@ The Arrow block writer refuses a row without a vector (TD-SST-4).
 * NOVA with its data on object storage: after a flush, a read, UPDATE or DELETE by id does not find the row, without
   an error (release notes of 0.8.0; seen on MinIO). Rows with a vector had that before; rows without one now have it
   too. The fix gets its own TD and PR.
-* NOVA and HELIX: a flush loses objects and lists in the properties of a row, and NOVA returns numbers and booleans
-  as text and null as an empty string (TD-PROPS-1). Rows with a vector had that before; rows without one now have it too.
 * NOVA and HELIX: a search after many deletes near the query can return fewer rows than asked for, or none
   (TD-SEARCH-DEAD-OVERFETCH-1). That was so while the deletes were in the log; it is now also so after the
   flush, until a compaction merges the segments. By reading.

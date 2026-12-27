@@ -1,0 +1,30 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-NOVA-4: a NOVA search ignored its filter for flushed rows
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Fixed** 2026-12-26 (filed the same day)
+| Priority | **P1** (proposed): wrong rows without an error, and in a build with `abac-policy` rows that a policy forbids.
+| Component | `src/storage/engines/nova/operations/search.rs`
+| Relates to | TD-PROPS-1, TD-NOVA-3
+|===
+
+== Problem
+
+Observed on release 0.7.0 and on the 0.8.0 candidate (never released): four rows on NOVA, two of them match the filter. Before a flush a REST vector
+search returns the two. After it the search returns all four, and with `top_k` 1 only a row that does not match. SST and HELIX are right.
+On the 0.8.0 candidate `/records/scan`, a SQL `WHERE`, and a SQL `WHERE` with `ORDER BY embedding <-> ...` are right too.
+
+A row policy reaches the search as such a filter. Observed on `c37a591d6` with the feature `abac-policy`: a principal who may
+see `dept=eng` only also got the flushed row of `dept=hr`, over REST, gRPC, the gRPC stream and Arrow Flight. With only
+the fix switched off, SQL `VECTOR_SEARCH` returned it too, and gRPC and Flight ignored a client's own filter. The feature
+is off by default, and the release workflow does not build it. The run did not cover tenants: their rows are in separate paths, not behind a filter.
+
+By reading: the search used the filter only to choose its path, and never compared a row with it.
+
+== Fix
+
+The search applies `evaluate_filter_proxima` to the newest copy of each row, before it cuts to `top_k`.
+Tests: `nova_keeps_every_property` and `a_row_policy_holds_for_flushed_rows_on_every_engine`.

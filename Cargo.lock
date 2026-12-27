@@ -7283,6 +7283,7 @@ dependencies = [
  "proximadb-storage-ports",
  "rand 0.8.8",
  "rayon",
+ "rmp-serde",
  "serde",
  "serde_json",
  "tempfile",

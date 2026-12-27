@@ -10,7 +10,6 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
-use crate::proto::proximadb_v1::VectorRecord;
 use crate::storage::common::compaction_orchestrator::FilenameCodec;
 use crate::storage::persistence::filesystem::{
     FileSystem, FilesystemFactory, caching_filesystem::UnifiedCachingFilesystem,
@@ -117,17 +116,7 @@ impl LeveledCompactor {
 
         // Compute Hilbert keys using configured bits per dimension
         let hilbert_keys: Vec<HilbertKey> = if let Some(ref model) = pca_model {
-            all_records
-                .iter()
-                .map(|record| {
-                    model
-                        .project_and_compute_hilbert_with_config(
-                            &record.vector,
-                            self.config.hilbert_bits_per_dimension,
-                        )
-                        .unwrap_or(0)
-                })
-                .collect()
+            self.hilbert_keys(model, &all_records)
         } else {
             // No PCA, use simple hash
             all_records
@@ -140,74 +129,9 @@ impl LeveledCompactor {
         // Sort records by Hilbert key
         sort_by_hilbert(&mut all_records, &hilbert_keys)?;
 
-        // Split into L1 files (target size based on config)
-        let target_file_size = 100; // vectors per file
-        let mut bytes_written = 0u64;
-        let mut new_l1_files = Vec::new();
-
-        for (chunk_idx, chunk) in all_records.chunks(target_file_size).enumerate() {
-            let filename = self.filename_codec.generate(1, "helix");
-            let file_path = sstable_path(&self.data_dir, &filename);
-
-            // Get Hilbert keys for this chunk
-            let chunk_start = chunk_idx * target_file_size;
-            let chunk_end = std::cmp::min(chunk_start + chunk.len(), hilbert_keys.len());
-            let chunk_keys = &hilbert_keys[chunk_start..chunk_end];
-
-            // Write L1 file with clustering
-            let bytes = write_helix_sstable(
-                &self.filesystem,
-                &file_path,
-                chunk,
-                self.config.proxima_block_size,
-                crate::storage::engines::constants::HELIX_MAGIC,
-                Some(chunk_keys),
-                Some(256), // Default Hilbert curve size
-            )
+        let (new_l1_files, bytes_written) = self
+            .write_level(1, 100, &all_records, &hilbert_keys)
             .await?;
-
-            bytes_written += bytes;
-
-            // Generate bloom filter for chunk IDs
-            let bloom_filter = if !chunk.is_empty() {
-                use crate::core::bloom::{BloomFilterConfig, factory::BloomFilterFactory};
-
-                let bloom_config = BloomFilterConfig::for_sstable(chunk.len());
-                let mut bloom = BloomFilterFactory::create(&bloom_config);
-
-                for record in chunk {
-                    bloom.insert(record.id.as_bytes());
-                }
-
-                bloom.serialize().ok()
-            } else {
-                None
-            };
-
-            // Create metadata
-            let metadata = SStableMetadata {
-                path: file_path,
-                level: 1,
-                hilbert_range: Some((
-                    *chunk_keys.iter().min().unwrap_or(&0),
-                    *chunk_keys.iter().max().unwrap_or(&0),
-                )),
-                num_vectors: chunk.len(),
-                size_bytes: bytes,
-                created_at: chrono::Utc::now(),
-                blocks: extract_helix_metadata(
-                    chunk,
-                    self.config.proxima_block_size,
-                    Some(chunk_keys),
-                )
-                .into_iter()
-                .map(|h| h.proxima_metadata)
-                .collect(),
-                bloom_filter,
-            };
-
-            new_l1_files.push(metadata);
-        }
 
         // Update levels
         {
@@ -334,71 +258,8 @@ impl LeveledCompactor {
             all_records.len()
         );
 
-        // Write merged L1 files
-        let target_file_size = 100; // vectors per file
-        let mut bytes_written = 0u64;
-        let mut new_l1_files = Vec::new();
-
-        for (chunk_idx, chunk) in all_records.chunks(target_file_size).enumerate() {
-            let filename = self.filename_codec.generate(1, "helix");
-            let file_path = sstable_path(&self.data_dir, &filename);
-
-            let chunk_start = chunk_idx * target_file_size;
-            let chunk_end = std::cmp::min(chunk_start + chunk.len(), all_keys.len());
-            let chunk_keys = &all_keys[chunk_start..chunk_end];
-
-            let bytes = write_helix_sstable(
-                &self.filesystem,
-                &file_path,
-                chunk,
-                self.config.proxima_block_size,
-                crate::storage::engines::constants::HELIX_MAGIC,
-                Some(chunk_keys),
-                Some(256), // Default Hilbert curve size
-            )
-            .await?;
-
-            bytes_written += bytes;
-
-            // Generate bloom filter for chunk IDs
-            let bloom_filter = if !chunk.is_empty() {
-                use crate::core::bloom::{BloomFilterConfig, factory::BloomFilterFactory};
-
-                let bloom_config = BloomFilterConfig::for_sstable(chunk.len());
-                let mut bloom = BloomFilterFactory::create(&bloom_config);
-
-                for record in chunk {
-                    bloom.insert(record.id.as_bytes());
-                }
-
-                bloom.serialize().ok()
-            } else {
-                None
-            };
-
-            let metadata = SStableMetadata {
-                path: file_path,
-                level: 1,
-                hilbert_range: Some((
-                    *chunk_keys.iter().min().unwrap_or(&0),
-                    *chunk_keys.iter().max().unwrap_or(&0),
-                )),
-                num_vectors: chunk.len(),
-                size_bytes: bytes,
-                created_at: chrono::Utc::now(),
-                blocks: extract_helix_metadata(
-                    chunk,
-                    self.config.proxima_block_size,
-                    Some(chunk_keys),
-                )
-                .into_iter()
-                .map(|h| h.proxima_metadata)
-                .collect(),
-                bloom_filter,
-            };
-
-            new_l1_files.push(metadata);
-        }
+        let (new_l1_files, bytes_written) =
+            self.write_level(1, 100, &all_records, &all_keys).await?;
 
         // Update levels
         let num_l1_files = new_l1_files.len();
@@ -497,17 +358,7 @@ impl LeveledCompactor {
 
         // Re-cluster with PCA if model is available using configured bits
         let mut hilbert_keys: Vec<HilbertKey> = if let Some(ref model) = *pca_model.read().await {
-            all_records
-                .iter()
-                .map(|record| {
-                    model
-                        .project_and_compute_hilbert_with_config(
-                            &record.vector,
-                            self.config.hilbert_bits_per_dimension,
-                        )
-                        .unwrap_or(0)
-                })
-                .collect()
+            self.hilbert_keys(model, &all_records)
         } else {
             vec![0; all_records.len()]
         };
@@ -524,79 +375,10 @@ impl LeveledCompactor {
         // Sort by Hilbert key
         sort_by_hilbert(&mut all_records, &hilbert_keys)?;
 
-        // Write new files at next level
-        let mut bytes_written = 0u64;
-        let mut new_files = Vec::new();
-        let target_file_size = 200 * (level + 1); // Larger files at higher levels
-
-        for (chunk_idx, chunk) in all_records.chunks(target_file_size).enumerate() {
-            let filename = self.filename_codec.generate((level + 1) as u32, "helix");
-            let file_path = sstable_path(&self.data_dir, &filename);
-
-            // Get Hilbert keys for this chunk
-            let chunk_start = chunk_idx * target_file_size;
-            let chunk_end = std::cmp::min(chunk_start + chunk.len(), hilbert_keys.len());
-            let chunk_keys = &hilbert_keys[chunk_start..chunk_end];
-
-            // Write file
-            let bytes = write_helix_sstable(
-                &self.filesystem,
-                &file_path,
-                chunk,
-                self.config.proxima_block_size,
-                crate::storage::engines::constants::HELIX_MAGIC,
-                Some(chunk_keys),
-                Some(256), // Default Hilbert curve size
-            )
+        // Larger files at higher levels
+        let (new_files, bytes_written) = self
+            .write_level(level + 1, 200 * (level + 1), &all_records, &hilbert_keys)
             .await?;
-
-            bytes_written += bytes;
-
-            // Generate bloom filter for chunk IDs
-            let bloom_filter = if !chunk.is_empty() {
-                use crate::core::bloom::{BloomFilterConfig, factory::BloomFilterFactory};
-
-                let bloom_config = BloomFilterConfig::for_sstable(chunk.len());
-                let mut bloom = BloomFilterFactory::create(&bloom_config);
-
-                for record in chunk {
-                    bloom.insert(record.id.as_bytes());
-                }
-
-                bloom.serialize().ok()
-            } else {
-                None
-            };
-
-            // Create metadata
-            let metadata = SStableMetadata {
-                path: file_path,
-                level: level + 1,
-                hilbert_range: if !chunk_keys.is_empty() {
-                    // Safe min/max - we already checked chunk_keys is not empty
-                    match (chunk_keys.iter().min(), chunk_keys.iter().max()) {
-                        (Some(&min), Some(&max)) => Some((min, max)),
-                        _ => None, // Should not happen but handle gracefully
-                    }
-                } else {
-                    None
-                },
-                num_vectors: chunk.len(),
-                size_bytes: bytes,
-                created_at: chrono::Utc::now(),
-                blocks: extract_helix_metadata(
-                    chunk,
-                    self.config.proxima_block_size,
-                    Some(chunk_keys),
-                )
-                .into_iter()
-                .map(|h| h.proxima_metadata)
-                .collect(),
-                bloom_filter,
-            };
-
-            new_files.push(metadata);
-        }
 
         // Update levels
         {
@@ -665,12 +447,79 @@ impl LeveledCompactor {
         Ok(files_to_compact)
     }
 
+    fn hilbert_keys(&self, model: &PCAModel, records: &[ProximaRecord]) -> Vec<HilbertKey> {
+        let bits = self.config.hilbert_bits_per_dimension;
+        records
+            .iter()
+            .map(|record| {
+                model
+                    .project_and_compute_hilbert_with_config(
+                        &super::clustering::vector(record),
+                        bits,
+                    )
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    /// Write `records` to files of `level`, `per_file` in each; `keys` give the range of each file (TD-HELIX-5).
+    /// Returns the files and their size in bytes.
+    async fn write_level(
+        &self,
+        level: usize,
+        per_file: usize,
+        records: &[ProximaRecord],
+        keys: &[HilbertKey],
+    ) -> Result<(Vec<SStableMetadata>, u64)> {
+        use crate::core::bloom::{BloomFilterConfig, factory::BloomFilterFactory};
+
+        anyhow::ensure!(records.len() == keys.len(), "one Hilbert key per record");
+        let mut files = Vec::new();
+        let mut bytes_written = 0u64;
+        for (chunk, keys) in records.chunks(per_file).zip(keys.chunks(per_file)) {
+            let filename = self.filename_codec.generate(level as u32, "helix");
+            let path = sstable_path(&self.data_dir, &filename);
+            let block_size = self.config.proxima_block_size;
+            let size_bytes = write_helix_sstable(
+                &self.filesystem,
+                &path,
+                chunk,
+                block_size,
+                crate::storage::engines::constants::HELIX_MAGIC,
+                Some(keys),
+                Some(256), // Default Hilbert curve size
+            )
+            .await?;
+            bytes_written += size_bytes;
+
+            let mut bloom =
+                BloomFilterFactory::create(&BloomFilterConfig::for_sstable(chunk.len()));
+            for record in chunk {
+                bloom.insert(record.oid.as_bytes());
+            }
+            files.push(SStableMetadata {
+                path,
+                level,
+                hilbert_range: keys.iter().min().copied().zip(keys.iter().max().copied()),
+                num_vectors: chunk.len(),
+                size_bytes,
+                created_at: chrono::Utc::now(),
+                blocks: extract_helix_metadata(chunk, block_size, Some(keys))
+                    .into_iter()
+                    .map(|h| h.proxima_metadata)
+                    .collect(),
+                bloom_filter: bloom.serialize().ok(),
+            });
+        }
+        Ok((files, bytes_written))
+    }
+
     /// Apply liquid clustering based on query patterns
     async fn apply_liquid_clustering(
         &self,
-        records: Vec<VectorRecord>,
+        records: Vec<ProximaRecord>,
         hilbert_keys: Vec<HilbertKey>,
-    ) -> Result<(Vec<VectorRecord>, Vec<HilbertKey>)> {
+    ) -> Result<(Vec<ProximaRecord>, Vec<HilbertKey>)> {
         // Create liquid clustering coordinator
         let coordinator = LiquidClusteringCoordinator::new(
             self.liquid_config.clone(),
@@ -720,7 +569,7 @@ impl LeveledCompactor {
     async fn read_sstables_resolved(
         &self,
         paths: &[&PathBuf],
-    ) -> Result<(Vec<VectorRecord>, Vec<bool>)> {
+    ) -> Result<(Vec<ProximaRecord>, Vec<bool>)> {
         let mut all = Vec::new();
         for path in paths {
             let scope = collection_scope(path, &self.factory);
@@ -793,8 +642,9 @@ impl LeveledCompactor {
 pub(super) fn materialize_for_write(
     scoped: Vec<(String, ProximaRecord)>,
     shadowed: &HashMap<String, Vec<f32>>,
-) -> (Vec<VectorRecord>, Vec<bool>) {
-    use crate::proto::proximadb_v1::{SqlValue, sql_value::Value};
+) -> (Vec<ProximaRecord>, Vec<bool>) {
+    use proximadb_data_model::ProximaValue;
+    use proximadb_records::{EmbeddingCell, ProximaTreeNode};
 
     // Deadness on the canonical `valid_to_ns` (16a), before conversion.
     let now_ns = proximadb_kernel::time::now_unix_ns();
@@ -809,25 +659,28 @@ pub(super) fn materialize_for_write(
     // (review round 5, LOW-3).
     let mut unusable = Vec::with_capacity(scoped.len());
     let mut out = Vec::with_capacity(scoped.len());
-    for (scoped_id, record) in &scoped {
+    for (scoped_id, mut record) in scoped {
         let dead = proximadb_records::is_record_dead(record.valid_to_ns, now_ns);
-        let mut row = VectorRecord::from(record);
-        if row.vector.is_empty() {
+        unusable.push(dead || !record.has_vector());
+        let vector = if record.has_vector() {
+            super::clustering::vector(&record).into_owned()
+        } else {
             // Prefer the vector of the copy this row shadows (review round
             // 2, M-d): Hilbert keys, block centroids and SSTable ranges are computed
             // from it, so the row lands where the shadowed copy lives and
             // pruning cannot read one without the other. Zero only when no copy of
             // the id is in this input.
-            let borrowed = shadowed.get(scoped_id).cloned();
-            row.vector = borrowed.unwrap_or_else(|| vec![0.0; dimension]);
-            let mark = SqlValue {
-                value: Some(Value::BoolValue(true)),
-            };
-            row.metadata
+            let mark = ProximaTreeNode::Value(ProximaValue::Boolean(true));
+            record
+                .props
                 .insert(super::readers::NO_VECTOR.to_string(), mark);
-        }
-        unusable.push(dead || !record.has_vector());
-        out.push(row);
+            let borrowed = shadowed.get(&scoped_id).cloned();
+            borrowed.unwrap_or_else(|| vec![0.0; dimension])
+        };
+        // A block holds one 32-bit vector a row.
+        let dim = vector.len() as u32;
+        record.embeddings = vec![EmbeddingCell::new_fp32("default", "vector", dim, vector)];
+        out.push(record);
     }
     (out, unusable)
 }
@@ -1119,9 +972,9 @@ fn scoped_id(scope: &str, oid: &str) -> String {
 /// (TD-ENGINE-MVCC-1) carry an all-zero vector or a vector nobody will
 /// read again; they must not shape the model. Borrows when nothing is dead.
 pub(super) fn pca_training_records<'a>(
-    records: &'a [VectorRecord],
+    records: &'a [ProximaRecord],
     dead: &[bool],
-) -> std::borrow::Cow<'a, [VectorRecord]> {
+) -> std::borrow::Cow<'a, [ProximaRecord]> {
     if !dead.iter().any(|&d| d) {
         std::borrow::Cow::Borrowed(records)
     } else {
@@ -1173,25 +1026,39 @@ mod tests {
 
     const DIM: usize = 8;
 
-    fn vrec(id: &str, ms: i64, version: u32, expires_at: Option<i64>, live: bool) -> VectorRecord {
-        let mut vector = vec![0.0_f32; DIM];
-        vector[0] = 1.0;
-        VectorRecord {
-            id: id.to_string(),
-            // A tombstone carries no vector (as flush writes it).
-            vector: if live { vector } else { Vec::new() },
-            metadata: HashMap::new(),
-            timestamp: Some(ms),
-            updated_at: Some(ms),
-            expires_at,
-            version: Some(version),
-            source: None,
-        }
+    fn set_vector(record: &mut ProximaRecord, vector: Vec<f32>) {
+        let dim = vector.len() as u32;
+        let cell = proximadb_records::EmbeddingCell::new_fp32("default", "vector", dim, vector);
+        record.embeddings = vec![cell];
     }
 
-    fn pad(name: &str, i: usize) -> VectorRecord {
+    fn vector(record: &ProximaRecord) -> Vec<f32> {
+        super::super::clustering::vector(record).into_owned()
+    }
+
+    fn vrec(id: &str, ms: i64, version: u32, expires_at: Option<i64>, live: bool) -> ProximaRecord {
+        let mut vector = vec![0.0_f32; DIM];
+        vector[0] = 1.0;
+        let mut record = ProximaRecord {
+            oid: id.to_string(),
+            created_at_ns: ms * 1_000_000,
+            updated_at_ns: ms * 1_000_000,
+            valid_to_ns: expires_at.map(|ms| ms * 1_000_000),
+            record_version: version.into(),
+            ..Default::default()
+        };
+        // A tombstone carries no vector.
+        if live {
+            set_vector(&mut record, vector);
+        }
+        record
+    }
+
+    fn pad(name: &str, i: usize) -> ProximaRecord {
         let mut v = vrec(&format!("{name}_{i}"), 500, 1, None, true);
-        v.vector[DIM - 1] = 1.0 + i as f32;
+        let mut values = vector(&v);
+        values[DIM - 1] = 1.0 + i as f32;
+        set_vector(&mut v, values);
         v
     }
 
@@ -1227,7 +1094,7 @@ mod tests {
         filesystem: &Arc<UnifiedCachingFilesystem>,
         dir: &std::path::Path,
         name: &str,
-        records: &[VectorRecord],
+        records: &[ProximaRecord],
         sorted: bool,
     ) -> SStableMetadata {
         let path = dir.join(name);
@@ -1275,7 +1142,7 @@ mod tests {
     async fn compact_l0(
         sorted: bool,
         root: &str,
-        l0: Vec<(&str, &str, Vec<VectorRecord>)>,
+        l0: Vec<(&str, &str, Vec<ProximaRecord>)>,
     ) -> Outcome {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let base = tmp.path().to_path_buf();
@@ -1401,7 +1268,7 @@ mod tests {
         );
     }
 
-    fn deads() -> [(&'static str, VectorRecord); 2] {
+    fn deads() -> [(&'static str, ProximaRecord); 2] {
         [
             // v2: newer, TTL already expired (1 ms after the epoch).
             ("expired", vrec("victim", 2_000, 2, Some(1), true)),
@@ -1409,7 +1276,7 @@ mod tests {
         ]
     }
 
-    fn pads(name: &str, n: usize) -> Vec<VectorRecord> {
+    fn pads(name: &str, n: usize) -> Vec<ProximaRecord> {
         (0..n).map(|i| pad(name, i)).collect()
     }
 
@@ -1420,7 +1287,7 @@ mod tests {
         // L1, outside the input) and v1 must be gone.
         for sorted in [true, false] {
             for (what, dead) in deads() {
-                let tombstone = dead.vector.is_empty();
+                let tombstone = !dead.has_vector();
                 let mut f0 = vec![vrec("victim", 1_000, 1, None, true)];
                 f0.extend(pads("a", 3));
                 let mut f1 = vec![dead];
@@ -1455,6 +1322,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_compaction_keeps_every_property() {
+        let props = proximadb_records::test_support::every_property();
+        for sorted in [true, false] {
+            let files = ["a", "b", "c", "d"].map(|name| {
+                let mut rows = pads(name, 3);
+                rows.iter_mut().for_each(|row| row.props = props.clone());
+                ("coll", name, rows)
+            });
+            let out = compact_l0(sorted, "coll", files.into()).await;
+            assert_eq!(out.rows.len(), 12);
+            for (_, row) in &out.rows {
+                assert_eq!(row.props, props, "{}, sorted={sorted}", row.oid);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_block_that_cannot_be_read_names_its_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (compactor, fs) = compactor_in(dir.path()).await;
+        let file = l0_file(&fs, dir.path(), "a.helix", &pads("a", 2), false).await;
+        let mut bytes = std::fs::read(&file.path)?;
+        // The first byte of the first block, after the file's start and the block's size.
+        bytes[16] = 0xff;
+        let broken = dir.path().join("broken.helix");
+        std::fs::write(&broken, bytes)?;
+        let error = compactor.read_sstable(&broken).await;
+        let error = error.map(|rows| rows.len()).unwrap_err().to_string();
+        assert!(error.contains("broken.helix: "), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn resolution_never_lets_one_collection_supersede_another() {
         // Round 4 HIGH-1 (defence in depth): compaction no longer mixes
         // collections (TD-HELIX-COMPACT-SCOPE-1), but the resolver itself must
@@ -1483,7 +1383,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("resolve: {e}"));
             let now = proximadb_kernel::time::now_unix_ns();
-            let shared: Vec<_> = out.iter().filter(|r| r.id == "shared").collect();
+            let shared: Vec<_> = out.iter().filter(|r| r.oid == "shared").collect();
             assert_eq!(
                 shared.len(),
                 2,
@@ -1492,7 +1392,7 @@ mod tests {
             assert!(
                 shared
                     .iter()
-                    .any(|r| r.expires_at.is_none() && !r.vector.iter().all(|v| *v == 0.0)),
+                    .any(|r| r.valid_to_ns.is_none() && !vector(r).iter().all(|v| *v == 0.0)),
                 "[sorted={sorted}] collection B's LIVE 'shared' must survive A's tombstone"
             );
             let _ = now;
@@ -1528,11 +1428,13 @@ mod tests {
         // A live record sharing an id with a dead one (another collection)
         // must still train: the mask is positional, not keyed on the id.
         let mut same_id = vrec("dead", 1, 1, None, true);
-        same_id.vector[1] = 0.5;
+        let mut values = vector(&same_id);
+        values[1] = 0.5;
+        set_vector(&mut same_id, values);
         let records = vec![live, dead, same_id];
         let trainable = pca_training_records(&records, &[false, true, false]);
         assert_eq!(trainable.len(), 2);
-        assert!(trainable.iter().all(|r| r.expires_at != Some(0)));
+        assert!(trainable.iter().all(|r| r.valid_to_ns != Some(0)));
         assert!(matches!(
             pca_training_records(&records, &[false, false, false]),
             std::borrow::Cow::Borrowed(_)
@@ -1541,14 +1443,11 @@ mod tests {
 
     #[test]
     fn tombstone_winner_takes_the_shadowed_copys_vector_within_its_collection() {
-        let scoped = |scope: &str, r: VectorRecord| {
-            let r = proximadb_records::ProximaRecord::from(r);
-            (super::scoped_id(scope, &r.oid), r)
-        };
+        let scoped = |scope: &str, r: ProximaRecord| (super::scoped_id(scope, &r.oid), r);
         let mut v1 = vrec("victim", 1_000, 1, None, true);
-        v1.vector = vec![0.5; DIM];
+        set_vector(&mut v1, vec![0.5; DIM]);
         let mut other_coll = vrec("victim", 1_500, 1, None, true);
-        other_coll.vector = vec![0.9; DIM];
+        set_vector(&mut other_coll, vec![0.9; DIM]);
         let input = vec![
             scoped("A", v1),
             scoped("A", vrec("victim", 2_000, 0, Some(0), false)),
@@ -1560,15 +1459,15 @@ mod tests {
         let (out, _) = materialize_for_write(resolved, &shadowed);
         let tomb = out
             .iter()
-            .find(|r| r.id == "victim" && r.expires_at == Some(0))
+            .find(|r| r.oid == "victim" && r.valid_to_ns == Some(0))
             .unwrap_or_else(|| panic!("tombstone kept"));
         assert_eq!(
-            tomb.vector,
+            vector(tomb),
             vec![0.5; DIM],
             "borrows its OWN collection's shadowed vector"
         );
         assert_eq!(
-            out.iter().filter(|r| r.id == "victim").count(),
+            out.iter().filter(|r| r.oid == "victim").count(),
             2,
             "B's live copy untouched"
         );
@@ -1577,9 +1476,11 @@ mod tests {
     /// TD-FLUSH-9: an update that takes the vector away is a live row with a borrowed vector.
     #[test]
     fn a_live_row_without_a_vector_borrows_it_and_does_not_train() {
-        let scoped = |mut r: VectorRecord| {
-            r.vector.iter_mut().for_each(|v| *v *= 0.5);
-            let r = proximadb_records::ProximaRecord::from(r);
+        let scoped = |mut r: ProximaRecord| {
+            if r.has_vector() {
+                let half = vector(&r).iter().map(|v| v * 0.5).collect();
+                set_vector(&mut r, half);
+            }
             (r.oid.clone(), r)
         };
         let input = vec![
@@ -1592,14 +1493,10 @@ mod tests {
         let resolved =
             proximadb_records::keep_newest_by(input, |p| p.0.as_str(), |p| p.1.version_key());
         let (out, unusable) = materialize_for_write(resolved, &shadowed);
-        let at = out.iter().position(|r| r.id == "row");
+        let at = out.iter().position(|r| r.oid == "row");
         let at = at.unwrap_or_else(|| panic!("the row is kept"));
-        assert_eq!(out[at].vector, borrowed);
-        assert!(
-            out[at]
-                .metadata
-                .contains_key(super::super::readers::NO_VECTOR)
-        );
+        assert_eq!(vector(&out[at]), borrowed);
+        assert!(out[at].props.contains_key(super::super::readers::NO_VECTOR));
         assert!(
             unusable[at],
             "a borrowed vector does not train the PCA model"
@@ -1615,7 +1512,7 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let (compactor, fs) = compactor_in(dir.path()).await;
             let live = pads("row", 4);
-            let mut deleted = proximadb_records::ProximaRecord::from(live[0].clone());
+            let mut deleted = live[0].clone();
             deleted.embeddings.clear();
             deleted.valid_to_ns = Some(0);
             deleted.updated_at_ns += 1_000_000;
@@ -1637,9 +1534,9 @@ mod tests {
             let (mut rows, mut gone) = (0, None);
             for file in &merged {
                 let bytes = tokio::fs::read(&file.path).await?;
-                for row in super::super::readers::decode_helix_sstable_records(&bytes)? {
+                for row in super::super::readers::decode_helix_sstable_records("a", &bytes)? {
                     rows += 1;
-                    if row.oid == live[0].id {
+                    if row.oid == live[0].oid {
                         gone = Some(row);
                     }
                 }
@@ -1915,14 +1812,8 @@ mod tests {
         tokio::fs::create_dir_all(&data).await?;
         tokio::fs::create_dir_all(&sibling).await?;
         let (_, filesystem) = compactor_in(&data).await;
-        let record = VectorRecord {
-            id: "record".into(),
-            vector: vec![1.0, 2.0],
-            timestamp: Some(500),
-            updated_at: Some(500),
-            version: Some(1),
-            ..Default::default()
-        };
+        let mut record = vrec("record", 500, 1, None, true);
+        set_vector(&mut record, vec![1.0, 2.0]);
         let first = l0_file(
             &filesystem,
             &data,
@@ -1946,18 +1837,9 @@ mod tests {
         assert_eq!(first_copy.len(), 1);
         assert_eq!(second_copy.len(), 1);
         assert_eq!(first_copy[0].version_key(), second_copy[0].version_key());
-        let prior_l1 = l0_file(
-            &filesystem,
-            &data,
-            "L1_existing.helix",
-            &[VectorRecord {
-                id: "previous".into(),
-                vector: vec![-1.0, -2.0],
-                ..record.clone()
-            }],
-            false,
-        )
-        .await;
+        let mut previous = vrec("previous", 500, 1, None, true);
+        set_vector(&mut previous, vec![-1.0, -2.0]);
+        let prior_l1 = l0_file(&filesystem, &data, "L1_existing.helix", &[previous], false).await;
         let other = l0_file(&filesystem, &sibling, "L0_other.helix", &[record], false).await;
 
         let engine = super::super::HelixEngine::new_with_orchestrator_and_filesystem(
@@ -2199,7 +2081,7 @@ mod tests {
                         Arc::new(SearchParams {
                             search_mode: mode,
                             top_k: Some(1),
-                            ..SearchParams::single_vector(record.vector)
+                            ..SearchParams::single_vector(vector(&record))
                         }),
                         Arc::new(Collection {
                             id: "test_collection".to_string(),
@@ -2524,7 +2406,7 @@ mod tests {
         let victims: Vec<usize> = out
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.id == "victim")
+            .filter(|(_, r)| r.oid == "victim")
             .map(|(i, _)| i)
             .collect();
         assert_eq!(victims.len(), 1, "one collection, one newest copy");

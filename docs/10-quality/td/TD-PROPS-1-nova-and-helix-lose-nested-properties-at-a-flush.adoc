@@ -5,10 +5,10 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | Open (filed 2026-12-26)
-| Priority | **P1** (proposed): a value that was accepted is gone after a flush, without an error. SST, the default engine, is not affected.
+| Status | **Fixed** 2026-12-26 (filed the same day)
+| Priority | **P1** (proposed): a value that was accepted is gone after a flush, without an error. SST, the default engine, was not affected.
 | Component | NOVA: `crates/storage/proximadb-engine-core/src/parquet_write_engine/streaming_writer.rs` (the `extra_meta` writer), `src/storage/engines/core/formats/columnar/columnar_query_engine/columnar_query_reader.rs`. HELIX: `crates/storage/proximadb-engine-core/src/proximablocks/block_structures.rs` (the property columns of a block).
-| Relates to | TD-FLUSH-9
+| Relates to | TD-FLUSH-9, TD-NOVA-4
 |===
 
 == Who it is for, and the rule it rests on
@@ -45,7 +45,37 @@ On HELIX a `Json` or `Object` value is written as JSON text, and the reader retu
 Both writers have the same code in v0.7.0, by reading. Only SQL writes were run. Properties declared as filterable
 columns have their own typed columns and were not tried.
 
+== Found while fixing it
+
+A server test that writes every kind of property showed more (observed, unless marked):
+
+* **A NOVA search ignored its filter once the rows were flushed.** It returned rows that do not match, and with a small `top_k` only those (TD-NOVA-4).
+* NOVA and HELIX changed most other kinds too: a UUID, a ULID and bytes became a number, and a large unsigned integer became text.
+  The cause was not the file format alone: flush, clustering and compaction carried each row as the v1
+  `VectorRecord`, which has no place for these kinds (by reading; the values are right since they do not).
+* A HELIX search compared the filter with those changed values.
+* A search with a filter on a key inside an object (`p.city`) missed rows that were not flushed yet, on every engine.
+* NOVA could not flush a table with a filterable timestamp column.
+
 == Fix
 
-Not started. Store the type with the value on both engines, and use one conversion for both. Test: the values of the
-table above, with and without a vector, before and after a flush and after a restart, on every engine.
+* NOVA: the column `props_msgpack` holds all properties of a row, in the form that SST uses. The typed columns
+  hold only values that fit them exactly, and no reader takes a property from them.
+  Size, measured on 20,000 rows with 384 dimensions, against the old text column: with 3 short properties 4.8 bytes a row more
+  (256 kB against 160 kB for the column, 0.2% of the file); with 8 properties and a text of 200 characters 4.8 bytes a row more (8% of the
+  column, 0.1% of the file). The vectors were random.
+* HELIX: every kind without a tag of its own is written in the same form, under a new tag.
+* Both carry the canonical record, with every property, from the log to the segment and through a compaction. A segment still
+  holds one embedding a row, and no labels or refs. Both filter as the other engines do.
+* The Bloom filter of a log batch is not asked about a key with a dot.
+* **Segments of a version before 0.8.1:** a NOVA segment, and a HELIX block with a JSON value or an object in it, is refused. The
+  error names the file and the release that can read it. Their properties are incomplete, and before 1.0 there is no migration.
+
+Tests: `sst_`, `helix_` and `nova_keeps_every_property` compare SQL, search and ten filters before a flush, after it, after a
+second one with a compaction request, and after a restart. Each engine has a test of a compaction with every kind of value.
+
+== Limits
+
+* A compaction request merges only SST (TD-COMPACT-18), so NOVA's and HELIX's compaction are tested at the engine.
+* A REST search shows some kinds wrongly, on every engine (TD-PROPS-2).
+* A second search path of NOVA, which only tests call, still has faults (TD-NOVA-3).

@@ -232,3 +232,19 @@ mod tests {
         Ok(())
     }
 }
+
+/// A property of every kind, also inside an object.
+#[cfg(feature = "test-support")]
+pub fn every_property() -> crate::ProximaTree {
+    use crate::{ProximaTree, ProximaTreeNode};
+    let mut props: ProximaTree = proximadb_data_model::test_support::every_kind()
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| (format!("p{i}"), ProximaTreeNode::Value(value)))
+        .collect();
+    let inner = ProximaTreeNode::Object(props.clone());
+    let nested = ProximaTree::from([("inner".to_string(), inner)]);
+    props.insert("nested".into(), ProximaTreeNode::Object(nested));
+    props.insert("empty".into(), ProximaTreeNode::Object(ProximaTree::new()));
+    props
+}

@@ -356,10 +356,8 @@ impl SharedSstFormatReader {
         // For now, try to deserialize as a single block
         // Deferred: Implement multi-block file format
         let blocks = if let Ok(single_block) =
-            crate::proximablocks::block_structures::ProximaDataBlock::deserialize(
-                data.as_slice(),
-                None,
-            ) {
+            crate::proximablocks::block_structures::ProximaDataBlock::deserialize(data.as_slice())
+        {
             vec![single_block]
         } else {
             // If single block fails, assume empty or corrupted file
@@ -386,10 +384,8 @@ impl SharedSstFormatReader {
         // Deserialize blocks
         // Deferred: Implement multi-block file format
         let all_blocks = if let Ok(single_block) =
-            crate::proximablocks::block_structures::ProximaDataBlock::deserialize(
-                data.as_slice(),
-                None,
-            ) {
+            crate::proximablocks::block_structures::ProximaDataBlock::deserialize(data.as_slice())
+        {
             vec![single_block]
         } else {
             Vec::new()
@@ -430,10 +426,8 @@ impl SharedSstFormatReader {
         // Deserialize blocks
         // Deferred: Implement multi-block file format
         let blocks = if let Ok(single_block) =
-            crate::proximablocks::block_structures::ProximaDataBlock::deserialize(
-                data.as_slice(),
-                None,
-            ) {
+            crate::proximablocks::block_structures::ProximaDataBlock::deserialize(data.as_slice())
+        {
             vec![single_block]
         } else {
             Vec::new()
@@ -454,10 +448,8 @@ impl SharedSstFormatReader {
 
         // Deserialize and filter blocks by range
         let all_blocks = if let Ok(single_block) =
-            crate::proximablocks::block_structures::ProximaDataBlock::deserialize(
-                data.as_slice(),
-                None,
-            ) {
+            crate::proximablocks::block_structures::ProximaDataBlock::deserialize(data.as_slice())
+        {
             vec![single_block]
         } else {
             Vec::new()
@@ -487,10 +479,8 @@ impl SharedSstFormatReader {
 
         // Deserialize all blocks
         let all_blocks = if let Ok(single_block) =
-            crate::proximablocks::block_structures::ProximaDataBlock::deserialize(
-                data.as_slice(),
-                None,
-            ) {
+            crate::proximablocks::block_structures::ProximaDataBlock::deserialize(data.as_slice())
+        {
             vec![single_block]
         } else {
             Vec::new()
@@ -517,10 +507,8 @@ impl SharedSstFormatReader {
 
         // Deserialize all blocks
         let all_blocks = if let Ok(single_block) =
-            crate::proximablocks::block_structures::ProximaDataBlock::deserialize(
-                data.as_slice(),
-                None,
-            ) {
+            crate::proximablocks::block_structures::ProximaDataBlock::deserialize(data.as_slice())
+        {
             vec![single_block]
         } else {
             Vec::new()
