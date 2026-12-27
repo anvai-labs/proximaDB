@@ -2077,5 +2077,5 @@ bench_command = "scripts/bench/sift1m_get_reduction.py --binary target/release/p
 artifact = "docs/10-quality/td/TD-CACHE-9-persistent-pax-warm-tier.adoc"
 hardware = "Apple M1 Max, 64 GB, macOS 26.2; server and MinIO on the same shared development machine: counts, bytes and recall are the claim, latency is not"
 date = "2026-12-26"
-version = "feat/disk-cache-default-on @ 9290e71bc, cargo build --release --features aws,proximadb/io-trace. The comparison with invariant: @ 0eebe34ea (a commit from before a rebase, not in the history of develop), same command"
+version = "feat/disk-cache-default-on @ 9290e71bc, cargo build --release --features aws,proximadb/io-trace. The comparison with invariant: @ 0eebe34ea, same command. Both commits are from before a rebase, not in the history of develop; neither contains #2820 (rows without a vector in a segment)"
 notes = "Corpus: the first 100,000 rows of the arXiv 768-d Parquet file, queries the rows after them, exact ground truth. The phase with the cache off sets PROXIMADB_CACHE_PREFILL=0; the others leave it unset. Each phase uses its own 100 queries, so recall differs between phases by query set. Real S3 and Azure were not measured."

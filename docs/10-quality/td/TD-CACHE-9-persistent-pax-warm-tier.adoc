@@ -130,7 +130,8 @@ the engine, the root lease and cold backup agree. `cache_on_write` unset is then
 
 === Measured with nothing configured (2026-12-26)
 
-100,000 arXiv abstract embeddings (768-d), one 403.8 MB segment on a local MinIO, 100 queries per phase, commit `9290e71bc`:
+100,000 arXiv abstract embeddings (768-d), one 403.8 MB segment on a local MinIO, 100 queries per phase, commit `9290e71bc` (from before a rebase, without #2820; not in the history of
+`develop`):
 
 [options="header"]
 |===
