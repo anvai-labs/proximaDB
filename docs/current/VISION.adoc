@@ -94,11 +94,11 @@ From general availability they are also mixed-read-safe; before it a break is do
 a reader refuses, by name, a file it cannot decode (owner, 2026-11-20; ADR-105 D9).
 
 === Layout follows how data is read, under one table layer
-Data that is searched uses the PAX block format built for similarity search; everything else
-lands in one Parquet dialect that open tools can read. One table layer above both says which
-files make up a table at a snapshot
+Data that is searched uses the PAX block format built for similarity search; relational rows
+land in Parquet that open tools can read. The target
 (link:../12-design/adr/ADR-108-shared-table-layer-over-data-files.adoc[ADR-108], accepted in
-direction, not built). One physical copy of each, with additional representations only when
+direction, not built) is one Parquet dialect for everything that is not searched, and one
+table layer above both layouts that says which files make up a table at a snapshot. One physical copy of each, with additional representations only when
 their cost is justified (ADR-094).
 
 An application should retrieve ten authorized titles without reading ten document

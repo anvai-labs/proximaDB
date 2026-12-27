@@ -19,21 +19,23 @@
 
 Every engine on the hot path finds its files by listing a directory. A reader cannot pin a
 version, a worker holding one file cannot tell which of its rows are superseded, deletes have
-five representations, the files carry no commit sequence, and there are three Parquet dialects.
+five representations, the files carry no commit sequence, and there are two Parquet dialects where one would do.
 The facts and their sources are in ADR-108 §1.
 
 == Work
 
 The slices of ADR-108 §6, each preceded by the numbers of ADR-108 §5:
 
-. Requests and bytes per catalog commit at 10, 1,000 and 10,000 collections, and a commit that
-  writes a delta (owner of the count: the storage session, after its exists/list contract).
+Before the first slice: requests and bytes per catalog commit at 10, 1,000 and 10,000
+collections, and a commit that writes a delta (the count belongs to the storage area, after its
+exists/list contract).
+
 . Commit sequence in every flushed file; nanoseconds as the only unit of a row's end of life.
 . Manifest and snapshot for SST, with a step that adopts existing files.
 . One Parquet dialect; NOVA merged into the shared writer; spill files under the manifest.
 . Table-level deletes for every layout.
 . Manifest entries as units of work.
-. HELIX against a Hilbert sort order on PAX, measured.
+. PAX with its cells, PAX with a Hilbert sort order, and HELIX, measured at equal recall.
 
 == Done when
 

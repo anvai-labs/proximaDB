@@ -17,15 +17,14 @@
 
 == 1. Problem
 
-Three faults, each seen in a run on 2026-12-26, have one cause: nothing in the system says who
+Three faults have one cause. The first was seen in runs on 2026-12-26, the second in the test of its fix, and the third was found by reading the code and has not been reproduced: nothing in the system says who
 owns a table's data when the table is dropped, and the removal of the data is a best-effort step
 after the catalog entry is already gone.
 
 * **A drop on object storage deleted nothing and answered success.** The clean-up asked whether
   the collection's folder exists; an object store has no folders, so the answer was "no" and the
-  files were taken as already removed (release 0.7.0 and the 0.8.0 candidate, SST and NOVA, MinIO). The fix of
-  that fault is a separate change; it makes the delete effective, which is what makes the next
-  two matter.
+  files were taken as already removed (release 0.7.0 and the 0.8.0 candidate, SST and NOVA, MinIO). That fault
+  is fixed (#2827); the fix makes the delete effective, which is what makes the next two matter.
 * **A drop could delete data ProximaDB does not own.** A table whose data an outside source owns
   (`CatalogAuthorityMode::ExternalAuthoritative`, `FederatedRead`) can have a backing collection.
   Its first storage layout is the outside location, so the clean-up aimed at
@@ -39,7 +38,7 @@ after the catalog entry is already gone.
 
 The catalog already records who owns the data (`CatalogAuthorityMode`, crate
 `proximadb-catalog-schema`), and the Iceberg REST drop already carries the standard `purgeRequested`
-flag. The collection drop consults neither.
+flag. Since #2827 the collection drop consults the authority of the first storage layout only, which D1 replaces by one decision over the whole table, and it does not consult `purgeRequested`.
 
 == 2. Decision
 
@@ -122,7 +121,7 @@ considered together with backups, not here.
 == 3. Consequences
 
 * A drop on object storage costs one catalog commit in the request path, as today, and no listing
-  or delete request; those move to the worker. The request no longer waits for the store.
+  or delete request; those move to the worker. The request no longer waits for listing and delete requests; on an object-store catalog it still waits for the confirmed publication of its commit (D2).
 * The storage a dropped table held is credited to its tenant when the job finishes, with the
   tenant recorded on the job; the worker never runs without one (co-design rule 3).
 * For an external table, anything ProximaDB itself wrote (a backing collection's segments, a
@@ -152,8 +151,8 @@ Each row is a cell of the conformance matrix, red before the change that impleme
 
 == 5. What exists today
 
-* The fix of the first fault (a drop deletes the files on object storage, and only under roots
-  the catalog says ProximaDB owns) is a separate change and does not implement D2: the window
+* The fix of the first fault (#2827: a drop deletes the files on object storage, and only under
+  roots the catalog says ProximaDB owns) is merged and does not implement D2: the window
   between the catalog commit and the removal stays open until this ADR is implemented.
 * `CatalogAuthorityMode` and the Iceberg REST `purgeRequested` flag exist. The single function of
   D1, the removal job of D2 and the answer of D3 do not.

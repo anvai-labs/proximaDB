@@ -14,6 +14,8 @@
 |Tracked under|TD-USUB-1 … TD-USUB-10
 |===
 
+NOTE: Amended by link:ADR-108-shared-table-layer-over-data-files.adoc[ADR-108] (accepted in direction 2026-12-26, not implemented): D1's "landing format chosen by modality" becomes "the layout of a column group is chosen by how it is read", under one table layer. One physical copy per table still holds.
+
 == Context
 
 ProximaDB's design documents describe a *dual* path — PAX for vectors, Parquet for

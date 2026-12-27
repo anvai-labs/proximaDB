@@ -10,7 +10,7 @@
 | Status | **Accepted in direction (owner, 2026-12-26)**: four choices, §2. Not implemented. The numbers §5 asks for are collected before the first slice is built; a number that contradicts a decision reopens that decision.
 | Gate | G2 for slices 1 and 2 on SST (the corridor's query needs a read token that holds while a compaction runs); G3 (evidence on real object stores) for the rest: the layer is justified by request counts, delete correctness and readers that work from a unit of work, each shown by a trace or a test on an object store.
 | Deciders | Vijaykumar Singh
-| Amends | link:ADR-098-metadata-spine.adoc[ADR-098] S10 ("never per-file or per-segment lists") and D2 (the PXCD directory "never authoritative"); link:ADR-094-unified-storage-substrate-and-compute-seam.adoc[ADR-094] D1 (landing format chosen by modality); link:ADR-063-objstore-native-catalog-driven-restartability.adoc[ADR-063] D4 (a directory listing is the authority for the files of a collection). The amended sentences are quoted in §3.
+| Amends | link:ADR-098-metadata-spine.adoc[ADR-098] S10 ("never per-file or per-segment lists") and D2 (the PXCD directory "never authoritative"); link:ADR-094-unified-storage-substrate-and-compute-seam.adoc[ADR-094] D1 (landing format chosen by modality); link:ADR-063-objstore-native-catalog-driven-restartability.adoc[ADR-063] D4 (a directory listing is the authority for the files of a collection); for NOVA and HELIX the sentence of link:ADR-026-pax-canonical-vector-path.adoc[ADR-026] (Proposed) on not retiring them; one heading of `docs/current/VISION.adoc`. The amended sentences are quoted in §3.
 | Keeps | link:ADR-099-unified-iceberg-projection.adoc[ADR-099] (Iceberg is the cold store and the interoperability seam; D5's bake-off decides further convergence); link:ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052]; link:ADR-036-azure-objectstore-orientation.adoc[ADR-036] (flat keys, tier per object); the PAX v3 rule that a native PAX file is never listed as an Iceberg data file.
 | Relates to | link:ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] D4, D5 and the ruling of 2026-12-26 on formats; link:ADR-106-drop-semantics-and-data-ownership.adoc[ADR-106] (the removal job); link:ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103] (units of work for remote workers); link:ADR-042-canonical-segment-statistics-contract.adoc[ADR-042] (one statistics contract).
 | Tracked under | link:../../10-quality/td/TD-TABLEFMT-1-shared-table-layer.adoc[TD-TABLEFMT-1]
@@ -33,8 +33,8 @@ the files that says which files make up the table.
 | Time series | Arrow files per day, local disk only | A map in memory
 |===
 
-Source: a census of `develop` at `f61739d2e` by reading, and the answers of the three working
-sessions (2026-12-26). Nothing in this section was measured for this ADR; the measured figures
+Source: a census of `develop` at `f61739d2e` by reading, and the answers of the owners of the storage, engine and SQL
+areas (2026-12-26). Nothing in this section was measured for this ADR; the measured figures
 it cites come from the TDs named beside them.
 
 What follows from the missing layer:
@@ -47,16 +47,18 @@ What follows from the missing layer:
   out of a worker's list.
 * **Deletes have five representations** (`valid_to_ns` in nanoseconds, NOVA's `expires_at` in
   milliseconds, a Roaring sidecar for SST behind a non-default feature, Iceberg deletion
-  vectors, a synthesized row in spill files), statistics have eight, properties six.
+  vectors, a synthesized row in spill files); statistics and properties are likewise kept in several forms (the counts of the census: eight and six).
 * **The files carry no commit sequence**, only times. Two commits can share a time and clocks
   go back, so a snapshot read or a commit across tables cannot rest on them.
-* **Three Parquet dialects**: spill and warehouse share one writer and policy; NOVA has its own
+* **Two Parquet dialects where one would do**: spill and warehouse share one writer and policy; NOVA has its own
   writer, its own vector type, and a schema that cannot hold a full `ProximaRecord` (no tenant,
   no validity interval, no labels, no edge fields, one embedding).
 
-Read cost: a cold first query on ten SST segments was 46 GET and 1 LIST, of which the
-collection-level metadata was 1 LIST and 1 GET (TD-PAXMETA-1); in the steady state a query cost
-5.25 GET. So about 40 of the 46 are paid only when cold, about four per segment. What they read
+Read cost: on Azurite on 2026-11-20 a cold first query on ten SST segments was 46 GET and
+1 LIST, of which the collection-level metadata was 1 LIST and 1 GET; a later run of the same
+shape on an S3 endpoint needed 12 requests cold with the directory and 31 without it; in the
+steady state a query cost 5.25 GET in both (all TD-PAXMETA-1). So most of a cold query's
+requests are paid only when cold, several per segment. What they read
 was not recorded; they probably include header and footer reads per segment, which the ranges
 of D2 would save. The read saving of this layer is therefore not known, and §5 counts it.
 
@@ -136,7 +138,7 @@ only as far as the data WAL still holds them. What a file says about itself (row
 statistics) still wins over a copy of it in the manifest, as ADR-098 D2 has it; which files
 belong to the table is decided by the manifest alone.
 
-Three rules of the record itself, carried over from the flush fix for properties (TD-PROPS-1):
+Three rules of the record itself, stated here; the fix of TD-PROPS-1 is their first use:
 the file rebuilds the exact record with the type of each value, a typed column that is not
 exact is never the only copy, and typed columns are copies
 that may only prune; one record type (`ProximaRecord`) from the WAL to the file; a reader
@@ -167,7 +169,7 @@ writes a new column group and rewrites nothing; the price is a join by row id wh
 fetched, and it is counted in §5. Today PAX's footer can count several embeddings, but the
 compaction spill and the exact polish refuse or skip more than one.
 
-ADR-094 D1 changes from "the landing format is chosen by modality" to "the layout of a column
+ADR-094 D1 changes from "with the landing format chosen by modality" to "the layout of a column
 group is chosen by how it is read". One physical copy per table still holds.
 
 === D4 — The commit point is the catalog's log, one writer at a time
@@ -188,7 +190,7 @@ each table it covers and the highest sequence each covers.
   commit is atomic whatever the object store does. A second writer, or a takeover by another
   process, needs a real compare-and-swap on the object store. The server proves it by a probe
   at start (create-only twice on one key) and refuses a second writer without it. A store that
-  accepts the header and ignores it, as Garage v1.1.0 did in one test, runs with one writer.
+  accepts the header and ignores it, as Garage v1.1.0 did in one test on 2026-12-26 (not in the evidence ledger; the probe repeats it), runs with one writer.
 * **What one commit writes** is a delta, not the whole catalog snapshot. Today a commit of an
   object-store catalog uploads a whole snapshot, whose size grows with the number of
   collections, and all collections share one commit lock. A flush that paid that would be
@@ -203,13 +205,11 @@ each table it covers and the highest sequence each covers.
   of one does not fail the others. This is part of the record's format from the first slice.
   Whether and how long to wait in order to group flushes is a policy, set from the numbers.
 * **On an object-store catalog a delta is one new object per commit** with a periodic full
-  snapshot, and a start reads the chain; objects cannot be appended to. Which of the two is the
-  commit point — the local log or the published object — decides what is lost when the local
-  disk is lost, and ADR-063 requires a restart from the object store alone. The rule here is
-  the one of ADR-106 D2: a commit counts when its publication is confirmed; until then the WAL
-  batches stay and the files stay invisible. A deployment that accepts the local log as the
-  commit point states the loss it accepts. This is settled with the numbers of §5, before the
-  first slice.
+  snapshot, and a start reads the chain; objects cannot be appended to. There the commit counts
+  when its publication is confirmed, as in ADR-106 D2 and as ADR-063 requires for a restart
+  from the object store alone; until then the WAL batches stay and the files stay invisible.
+  The local log is the commit point only for a catalog that is kept on local disk. What §5
+  settles is the cost of that rule, not the rule.
 * **The probe tests the operation that is used**: create-only (`If-None-Match`) where slots are
   created, replace-if-unchanged (`If-Match`) where a head is replaced.
 * **A pinned snapshot holds for a stated time.** A reader's pin has a lease; a file that no
@@ -242,7 +242,7 @@ compared at equal recall@10 (0.90, 0.95, 0.99) against an exact f32 baseline, af
 after a compaction, on at least one million rows of a real embedding set beside a synthetic
 one, with and without a selective filter, on an object store. HELIX is measured in a working
 state: either its two compaction faults (TD-HELIX-4, and the unreliable ranges after a
-compaction) are fixed first, which the freeze then allows, or it is measured on flushed files
+compaction, whose TD is filed with the engine area's next change) are fixed first, which the freeze then allows, or it is measured on flushed files
 only and the report says so. The margin HELIX must win by to stay is written down before the
 run. The engine is retired only on that result and the owner's word. The same holds for moving graph adjacency and time series onto the
 two layouts: graph analytics and time series fit a sort order plus an index object by the
@@ -253,7 +253,7 @@ evidence in §7; a transactional graph may not. ADR-099 D5 stays the rule for re
 The WAL, the memtable and the caches. They are versioned against a snapshot by commit sequence
 and are not table files. ADR-105 D5's read token (catalog snapshot, LSN) becomes: the table
 snapshots named by one catalog record, plus a sequence in each log concerned. The manifest is
-what answers D5's "every provider reports the LSN it covers". No evidence found supports serving
+what answers D5's "Every scan provider (S5) and every index projection (S7) reports the LSN it covers". No evidence found supports serving
 latency-critical point writes from immutable files on object storage.
 
 == 3. The sentences this amends
@@ -266,7 +266,7 @@ latency-critical point writes from immutable files on object storage.
   into the manifest and its models and centroids become an index object the manifest names; the
   listing no longer overrules either.
 * ADR-098: "no storage-format pivot is warranted". Kept: no file format is replaced here.
-* ADR-063 D4: the listing is the authority for the files of a collection. Changed by D1,
+* ADR-063 D4: "LIST is the discovery authority; manifests are caches". Changed by D1,
   together with the line in ADR-098's header that calls that rule "mode-independent".
 * ADR-094 D1: changed as stated in D3.
 * `docs/current/VISION.adoc`, "Format follows modality": reworded in the same change to
@@ -285,7 +285,7 @@ is not affected. The rule is in the agent rule seeds (`docs/agent-rules/`).
 
 . Requests and bytes per commit of an object-store catalog at 10, 1,000 and 10,000 collections,
   today and with a delta record; the commits per second one account can make.
-. Requests per flush today and with a manifest (recorded today: 3 PUT, 2 LIST, 3 GET, 1 DELETE
+. Requests per flush today and with a manifest (reported on 2026-12-26, not in the ledger, to be measured again here: 3 PUT, 2 LIST, 3 GET, 1 DELETE
   for a first small flush on the fake S3 provider).
 . Requests and bytes per flush to find the older copy of each row it writes, at 10, 100 and
   1,000 files, for new ids and for updates, with and without a key index. PAX has an optional
@@ -298,7 +298,7 @@ is not affected. The rule is in the agent rule seeds (`docs/agent-rules/`).
 . Size of a manifest at 10, 100 and 1,000 files, and the requests of a cold first query with
   it, split by what each request reads (listing, directory, header, footer, data).
 . Cold search requests with the delete pointer in the manifest against today's lookup of newer
-  copies (recorded today on local disk, 4 segments: 17 without the lookup, 20 with it, 31 when
+  copies (reported on 2026-12-26 on local disk, not in the ledger, to be measured again here; 4 segments: 17 without the lookup, 20 with it, 31 when
   write times overlap), and beside it the cost that moves to the write path: each flushed id is
   looked up in the older files to set their delete pointers.
 
@@ -309,12 +309,12 @@ is not affected. The rule is in the agent rule seeds (`docs/agent-rules/`).
 . Manifest and snapshot for SST: PXCD's file facts move into the manifest and its models and
   centroids become an index object the manifest names; the catalog record is the
   commit, one step adopts the files already there. Flush, compaction, recovery and drop commit
-  through it. (The earlier attempt, #2589, was reverted over publication order and ownership
-  between two servers: D4 answers both.)
+  through it. (TD-SEAM-14 records, for the direct SST publication of #2589, the open questions of
+  publication order and of ownership between two servers; D4 answers both.)
 . One Parquet dialect: the shared writer extended to the full record, then NOVA merged into it; spill files
   under the manifest.
 . Deletes at the table level: deletion vectors named by the manifest for every layout.
-. Manifest entries as units of work (ADR-103's first remote route).
+. Manifest entries as units of work (work under ADR-103).
 . The measurements of D6.
 
 **Order against the corridor.** None of this is part of release 0.8.1, and the layer does not
@@ -345,7 +345,7 @@ Read on 2026-12-26; labels as in the research note: stated by the source, unless
 * Durner, Leis, Neumann, VLDB 2023: cost in the same region depends on the number of requests.
 * Apache GraphAr; InfluxDB 3: a sort order plus an offset file or a cache serves graph
   analytics and time series from Parquet.
-* From a search of the local arXiv corpus on 2026-12-27, abstracts only:
+* From a search of the local arXiv corpus on 2026-12-26, abstracts only:
 ** "M2: An Analytic System with Specialized Storage Engines for Multi-Model Workloads"
    (arXiv 2508.02508) argues against one storage engine for all models and for specialised
    engines inside one system and one plan. This agrees with D3 (layouts by access pattern) and

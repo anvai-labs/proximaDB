@@ -3,7 +3,7 @@
 = ADR-105: Product-shape reconcile — one identity, a SQL-read corridor, and the gates that keep scope behind it
 :toc: left
 :toclevels: 2
-:last-updated: 2026-12-27
+:last-updated: 2026-12-26
 
 [cols="1,3"]
 |===
@@ -512,13 +512,14 @@ Eight points ruled by the owner on 2026-12-24 (fourth ruling).
   contract and TD-QTIER-1, to be fixed in a change of their own.
 
 Seven points ruled by the owner on 2026-12-26 (fifth ruling), after the first runs of each engine
-on object storage and with flushed, filtered and mixed-kind data found faults in releases 0.7.0
-and 0.8.0 that no test had asked about.
+on object storage and with flushed, filtered and mixed-kind data found faults in release 0.7.0
+and in the 0.8.0 candidate that no test had asked about.
 
 . _NOVA is demoted to Experimental._ In runs on that day a NOVA vector search ignored its filter
   for flushed rows, a read by id found nothing on object storage, a flush lost property values
   (link:../../10-quality/td/TD-PROPS-1-nova-and-helix-lose-nested-properties-at-a-flush.adoc[TD-PROPS-1]),
-  and a compaction request did nothing and answered success. A wrong result is not a Beta gap,
+  and a compaction request did nothing and answered success. The technical-debt entries of
+  the other three are filed with their fixes. A wrong result is not a Beta gap,
   as for HELIX in the fourth ruling. The factory still builds it.
 . _From release 0.8.1 an engine's tier is derived from one conformance matrix, not ruled case by
   case._ One parameterised suite asks the same questions of every engine, on local disk and on an
@@ -530,7 +531,7 @@ and 0.8.0 that no test had asked about.
   `qa` as it is. Three faults found after its notes were closed are fixed in 0.8.1 and named in
   its notes: `INSERT … SELECT` replaces a row that has the same key; a drop on object storage
   leaves the data files; the NOVA filter fault above. (First ruled as "ships from `qa`
-  unchanged with the three faults named"; changed by the owner on 2026-12-27.)
+  unchanged with the three faults named"; changed by the owner on 2026-12-26.)
 . _A fault that lets a row policy be bypassed in a build with the optional `abac-policy` feature
   is disclosed together with its fix_, not by a private advisory first: no released program
   contains that feature.
@@ -558,7 +559,7 @@ and 0.8.0 that no test had asked about.
   is named as a known issue until then.
 
 Four points ruled by the owner on 2026-12-26 (sixth ruling), on the storage formats, after a
-census of the formats on `develop`, the answers of the three working sessions and a reading of
+census of the formats on `develop`, the answers of the owners of the storage, engine and SQL areas and a reading of
 how other systems store each modality
 (link:ADR-108-shared-table-layer-over-data-files.adoc[ADR-108]).
 
@@ -566,12 +567,13 @@ how other systems store each modality
   manifest that names its files; the file formats converge afterwards, on measurements.
 . _NOVA becomes the Parquet layout, in one dialect._ Its private writer merges into the writer
   that spill files and warehouse tables share. PAX stays the layout for searched column groups.
-. _HELIX is decided by a measurement_ of a Hilbert sort order on PAX against it. Until then it
-  stays Experimental and frozen.
+. _HELIX is decided by a measurement_ of three arms: PAX with its cells, PAX with a Hilbert sort
+  order, and HELIX. Until then it stays Experimental and frozen.
 . _The commit of a table snapshot is a record in the catalog's log._ One writer at a time; a
-  second writer is admitted only on a store with a proven compare-and-swap.
+  second writer is admitted only on a store with a proven compare-and-swap. For a catalog kept
+  on an object store the commit counts when its publication is confirmed.
 
-Ruled with it on 2026-12-27: _after 0.8.1 the corridor comes first._ The four open rows of D2
+Ruled with it: _after 0.8.1 the corridor comes first._ The four open rows of D2
 and the corridor statement precede the table layer; beside them run only ADR-108's counts and
 its first two slices for SST, which that statement needs. Release 0.8.1 does not wait for the
 corridor statement to pass.
