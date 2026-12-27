@@ -957,50 +957,102 @@ def test_v3_azure_settle_treats_l0_as_transient_until_training_compaction() -> N
     )
 
 
-def test_server_records_explicit_sub_floor_training_override(tmp_path: Path) -> None:
-    process = SimpleNamespace(poll=lambda: None)
+def started_environment(tmp_path: Path, inherited=None, local_disk=None, **options) -> dict:
+    """The environment a server is started with, given the shell's."""
     server = HARNESS.OwnedServer(
         tmp_path / "proximadb-server",
         tmp_path / "benchmark.toml",
         "http://127.0.0.1:5790",
         tmp_path / "server.log",
-        None,
-        training_compaction_min_mb=1,
+        local_disk,
+        **options,
     )
-
+    process = SimpleNamespace(poll=lambda: None)
     with (
-        patch.dict(
-            HARNESS.os.environ,
-            {"PROXIMADB_TRAINING_COMPACTION_MIN_MB": "99"},
-        ),
+        patch.dict(HARNESS.os.environ, inherited or {}),
         patch.object(HARNESS.subprocess, "Popen", return_value=process) as popen,
         patch.object(HARNESS, "request_json", return_value={}),
     ):
         server.start()
+    return popen.call_args.kwargs["env"]
 
-    environment = popen.call_args.kwargs["env"]
+
+@pytest.mark.parametrize(
+    ("local_disk", "path", "budget", "on_write", "prefill"),
+    [
+        (None, None, "0", "invariant", "0"),
+        (Path("/cache"), "/cache", "10", "all", "0"),
+        (HARNESS.SERVER_DEFAULT_LOCAL_DISK, None, None, None, None),
+    ],
+)
+def test_the_disk_cache_is_off_explicit_or_the_servers_default(
+    tmp_path: Path, local_disk, path, budget, on_write, prefill
+) -> None:
+    """Unset means "on" over an object store, so a phase without it says 0. The
+    server's default includes loading the hot ranges again after a restart."""
+    environment = started_environment(
+        tmp_path,
+        {
+            "PROXIMADB_CACHE_LOCAL_DISK_PATH": "/shell",
+            "PROXIMADB_CACHE_ON_WRITE": "none",
+            "PROXIMADB_CACHE_PREFILL": "0",
+        },
+        local_disk,
+        cache_on_write=on_write or "server-default",
+    )
+    assert environment.get("PROXIMADB_CACHE_LOCAL_DISK_PATH") == path
+    assert environment.get("PROXIMADB_CACHE_LOCAL_DISK_MAX_GB") == budget
+    assert environment.get("PROXIMADB_CACHE_ON_WRITE") == on_write
+    assert environment.get("PROXIMADB_CACHE_PREFILL") == prefill
+
+
+@pytest.mark.parametrize(
+    ("line", "ranges", "segments"),
+    [
+        ("restart cache warming complete \x1b[3mtargets\x1b[0m=2 ranges=758 segments=1", 758, 1),
+        ("cache warming disabled (PROXIMADB_CACHE_PREFILL=0)", 0, 0),
+    ],
+)
+def test_the_start_is_measured_when_the_hot_ranges_are_loaded(
+    tmp_path: Path, line, ranges, segments
+) -> None:
+    log = tmp_path / "server.log"
+    log.write_text("starting\n")
+    server = HARNESS.OwnedServer(
+        tmp_path / "proximadb-server", tmp_path / "c.toml", "http://127.0.0.1:5790", log, None
+    )
+    text = (
+        'proximadb_object_store_provider_requests_total{tenant_id="_operator"} 5\n'
+        'proximadb_object_store_provider_requests_total{tenant_id="default"} 2\n'
+        "proximadb_object_store_requests_total 1\n"
+    )
+    # The line appears while it waits.
+    with (
+        patch.object(HARNESS.time, "sleep", side_effect=lambda _: log.write_text(line)),
+        patch.object(HARNESS, "scrape_text", return_value=text),
+    ):
+        assert server.startup() == {
+            "provider_requests": 7,
+            "ranges_loaded": ranges,
+            "segments_fetched": segments,
+        }
+
+
+def test_server_records_explicit_sub_floor_training_override(tmp_path: Path) -> None:
+    environment = started_environment(
+        tmp_path,
+        {"PROXIMADB_TRAINING_COMPACTION_MIN_MB": "99"},
+        training_compaction_min_mb=1,
+    )
     assert environment["PROXIMADB_TRAINING_COMPACTION_MIN_MB"] == "1"
 
 
 def test_server_records_explicit_query_range_policy(tmp_path: Path) -> None:
-    process = SimpleNamespace(poll=lambda: None)
-    server = HARNESS.OwnedServer(
-        tmp_path / "proximadb-server",
-        tmp_path / "benchmark.toml",
-        "http://127.0.0.1:5790",
-        tmp_path / "server.log",
-        None,
+    environment = started_environment(
+        tmp_path,
         coalesce_gap_bytes=1024 * 1024,
         coalesce_range_bytes=16 * 1024 * 1024,
     )
-
-    with (
-        patch.object(HARNESS.subprocess, "Popen", return_value=process) as popen,
-        patch.object(HARNESS, "request_json", return_value={}),
-    ):
-        server.start()
-
-    environment = popen.call_args.kwargs["env"]
     assert environment["PROXIMADB_PAX_VECTOR_COALESCE_GAP"] == "1048576"
     assert environment["PROXIMADB_PAX_COALESCE_GAP"] == "1048576"
     assert environment["PROXIMADB_PAX_VECTOR_COALESCE_RANGE"] == "16777216"
@@ -1008,38 +1060,16 @@ def test_server_records_explicit_query_range_policy(tmp_path: Path) -> None:
 
 
 def test_server_adaptive_range_policy_removes_inherited_overrides(tmp_path: Path) -> None:
-    process = SimpleNamespace(poll=lambda: None)
-    server = HARNESS.OwnedServer(
-        tmp_path / "proximadb-server",
-        tmp_path / "benchmark.toml",
-        "http://127.0.0.1:5790",
-        tmp_path / "server.log",
-        None,
-        adaptive_read_strategy=True,
-    )
-
-    inherited = {
-        "PROXIMADB_STORAGE_READ_STRATEGY_CHOOSER": "0",
-        "PROXIMADB_PAX_VECTOR_COALESCE_GAP": "7",
-        "PROXIMADB_PAX_VECTOR_COALESCE_RANGE": "8",
-        "PROXIMADB_PAX_COALESCE_GAP": "9",
-        "PROXIMADB_PAX_COALESCE_RANGE": "10",
-    }
-    with (
-        patch.dict(HARNESS.os.environ, inherited),
-        patch.object(HARNESS.subprocess, "Popen", return_value=process) as popen,
-        patch.object(HARNESS, "request_json", return_value={}),
-    ):
-        server.start()
-
-    environment = popen.call_args.kwargs["env"]
-    assert environment["PROXIMADB_STORAGE_READ_STRATEGY_CHOOSER"] == "1"
-    for name in (
+    ranges = (
         "PROXIMADB_PAX_VECTOR_COALESCE_GAP",
         "PROXIMADB_PAX_VECTOR_COALESCE_RANGE",
         "PROXIMADB_PAX_COALESCE_GAP",
         "PROXIMADB_PAX_COALESCE_RANGE",
-    ):
+    )
+    inherited = {"PROXIMADB_STORAGE_READ_STRATEGY_CHOOSER": "0", **dict.fromkeys(ranges, "7")}
+    environment = started_environment(tmp_path, inherited, adaptive_read_strategy=True)
+    assert environment["PROXIMADB_STORAGE_READ_STRATEGY_CHOOSER"] == "1"
+    for name in ranges:
         assert name not in environment
 
 

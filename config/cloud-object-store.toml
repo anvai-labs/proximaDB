@@ -49,6 +49,8 @@ data_directory = "${PROXIMADB_OBJECT_STORE_URL}/collections"
 block_size_kb = 4096
 mmap_enabled = false
 prefetch_enabled = true
+# Disk cache in GiB under data_dir/pax-cache; 0 = off. Unset: half of the free disk, at most 100.
+# cache_local_disk_max_gb = 20
 
 [storage.filesystem_config]
 enable_write_strategy_cache = true

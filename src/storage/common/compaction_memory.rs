@@ -122,13 +122,28 @@ fn scratch_budget_bytes(config: &CompactionConfig, available_bytes: u64) -> u64 
     budget
 }
 
-/// Return live free bytes on the filesystem that owns `path`.
+/// Free bytes an unprivileged process can still write on the filesystem that
+/// owns `path`; `None` when the path is missing, so admission fails closed.
 ///
-/// The spill directory is created during compaction-manager construction, so
-/// admission can fail closed when it is missing. Longest-prefix selection is
-/// required for nested mounts (for example, a managed disk mounted below the
-/// container root); using the root filesystem's free bytes would otherwise
-/// admit work the scratch volume cannot hold.
+/// The filesystem is asked directly. A list of mounts can leave network and RAM
+/// disks out, and the answer would then be another disk's free space.
+#[cfg(unix)]
+pub fn available_scratch_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and `stat` is writable for its size.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: a zero return means the call filled `stat`.
+    let stat = unsafe { stat.assume_init() };
+    #[allow(clippy::unnecessary_cast)] // the fields' widths differ by platform
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+/// Free bytes on the disk with the longest mount point above `path`.
+#[cfg(not(unix))]
 pub fn available_scratch_bytes(path: &std::path::Path) -> Option<u64> {
     let canonical = path.canonicalize().ok()?;
     let disks = sysinfo::Disks::new_with_refreshed_list();

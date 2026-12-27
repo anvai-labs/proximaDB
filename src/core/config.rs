@@ -890,6 +890,7 @@ impl Default for StorageConfig {
             prune_mode: None,
             mmap_enabled: true,
             sst_config: Some(SstConfig::default()),
+            default_cache_local_disk_path: None,
             cache_size_mb: 512,
             bloom_filter_config: Some(BloomFilterConfig::default()),
             compaction_config: CompactionConfig::default(),
@@ -942,6 +943,10 @@ pub struct CoreStorageConfig {
     pub mmap_enabled: bool,
     /// SST (Sorted String Table) engine configuration
     pub sst_config: Option<SstConfig>,
+    /// Where the disk cache goes when no path is configured: `pax-cache` under
+    /// the data directory in force. Set by the server, never read from a file.
+    #[serde(skip)]
+    pub default_cache_local_disk_path: Option<String>,
     /// Per-collection cache-policy server defaults (TD-COMPACT-2b).
     /// Overrides the built-in defaults; per-collection properties override
     /// these. Resolution: collection property > server default > advisor >
@@ -1001,7 +1006,44 @@ use proximadb_storage_common::iops_budget::{
     IopsBudget, clear_location_budgets, register_location_budget,
 };
 
+/// The directory the disk cache makes under its path. It alone is the cache's:
+/// the path may be a shared directory.
+pub const LOCAL_DISK_CACHE_DIR: &str = "pax-warm-tier-v1";
+
 impl StorageConfig {
+    /// Settle the disk cache's path and budget; no path means no cache. The
+    /// environment wins over the file. With no path from either, the cache is on
+    /// when a storage location is on an object store, where every read that
+    /// misses costs a request.
+    fn resolve_local_disk_cache(&self, sst: &mut SstConfig, env: impl Fn(&str) -> Option<String>) {
+        let on_object_store = self.storage_locations.iter().any(|location| {
+            crate::storage::persistence::write_ahead_log::config::is_object_store_url(&location.url)
+        });
+        let default = self.default_cache_local_disk_path.clone();
+        sst.cache_local_disk_path = env("PROXIMADB_CACHE_LOCAL_DISK_PATH")
+            .filter(|path| !path.trim().is_empty())
+            .or(sst.cache_local_disk_path.take())
+            .or(default.filter(|_| on_object_store))
+            .filter(|path| {
+                let local = !path.contains("://");
+                if !local {
+                    tracing::warn!(%path, "disk cache off: its path must be a local path, not a URL");
+                }
+                local
+            });
+        let budget = env("PROXIMADB_CACHE_LOCAL_DISK_MAX_GB").and_then(|value| {
+            let gb = value.trim().parse().ok();
+            if gb.is_none() {
+                tracing::warn!(%value, "PROXIMADB_CACHE_LOCAL_DISK_MAX_GB ignored: not a whole number");
+            }
+            gb
+        });
+        sst.cache_local_disk_max_gb = budget.or(sst.cache_local_disk_max_gb);
+        if sst.cache_local_disk_max_gb == Some(0) {
+            sst.cache_local_disk_path = None;
+        }
+    }
+
     /// Resolve the SST configuration that every runtime SST instance must use.
     ///
     /// `storage.compaction_config` is the common operator-facing policy.
@@ -1010,6 +1052,7 @@ impl StorageConfig {
     /// from silently falling back to code defaults while another honors TOML.
     pub fn effective_sst_config(&self) -> SstConfig {
         let mut config = self.sst_config.clone().unwrap_or_default();
+        self.resolve_local_disk_cache(&mut config, |name| std::env::var(name).ok());
         // Field-level merge for EVERY field via
         // `CompactionConfig::merge_section_over` — the section states its
         // knobs, the top level supplies whatever the section leaves
@@ -1616,17 +1659,20 @@ pub struct SstConfig {
     /// cache. 0 disables (resolver lazy-loaded on each delete — no in-memory
     /// cache). Env override: `PROXIMADB_OID_RESOLVER_CACHE_MB`.
     pub oid_resolver_cache_mb: u64,
-    /// Optional shared persistent cache root on a local filesystem.
-    /// `None` keeps the historical DRAM-only path. Fast SSD/NVMe media is
+    /// Shared persistent cache root on a local filesystem. When unset, the
+    /// server uses `{data_dir}/pax-cache` if a storage location is on an object
+    /// store, and no disk cache otherwise. Fast SSD/NVMe media is
     /// recommended for latency, but the cache is correct on any local disk.
     /// Env override: `PROXIMADB_CACHE_LOCAL_DISK_PATH`.
     #[serde(default)]
     pub cache_local_disk_path: Option<String>,
-    /// Shared persistent cache budget in GiB. Env override:
-    /// `PROXIMADB_CACHE_LOCAL_DISK_MAX_GB`.
-    #[serde(default = "default_cache_local_disk_max_gb")]
-    pub cache_local_disk_max_gb: u64,
-    /// Post-publication write-time cache population policy. Env override:
+    /// Shared persistent cache budget in GiB; `0` switches the cache off. When
+    /// unset: half of the disk space that is free or held by the cache, at most
+    /// 100 GiB. Env override: `PROXIMADB_CACHE_LOCAL_DISK_MAX_GB`.
+    #[serde(default)]
+    pub cache_local_disk_max_gb: Option<u64>,
+    /// What a flush or compaction puts in the cache. Unset: `all` with a disk
+    /// cache, else `invariant`. Env override:
     /// `PROXIMADB_CACHE_ON_WRITE`.
     #[serde(default)]
     pub cache_on_write: CacheOnWritePolicy,
@@ -1915,10 +1961,12 @@ fn default_probe_cap_mb() -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheOnWritePolicy {
+    /// Not configured: `all` when the disk cache is on, else `invariant`.
+    #[default]
+    Auto,
     /// Preserve lazy read-through behavior.
     None,
     /// Seed control metadata and Region A.
-    #[default]
     Invariant,
     /// Seed invariant data plus the complete SQ8 Region B parent range.
     All,
@@ -1934,8 +1982,18 @@ impl CacheOnWritePolicy {
         }
     }
 
+    /// Settle an unset policy once the disk cache has opened, or has not. Reads
+    /// put only whole regions on disk, and a write has them at hand.
+    pub fn settled(self, disk_cache: bool) -> Self {
+        match self {
+            Self::Auto if disk_cache => Self::All,
+            Self::Auto => Self::Invariant,
+            set => set,
+        }
+    }
+
     pub fn includes_invariants(self) -> bool {
-        matches!(self, Self::Invariant | Self::All)
+        matches!(self, Self::Auto | Self::Invariant | Self::All)
     }
 
     pub fn includes_survivors(self) -> bool {
@@ -2073,10 +2131,6 @@ fn default_l0_stop_trigger() -> u32 {
     10
 }
 
-fn default_cache_local_disk_max_gb() -> u64 {
-    100
-}
-
 fn default_background_thread_count() -> u32 {
     std::thread::available_parallelism()
         .map(|n| n.get() as u32 / 2)
@@ -2104,7 +2158,7 @@ impl Default for SstConfig {
             survivor_cache_mb: 1024,
             oid_resolver_cache_mb: 64,
             cache_local_disk_path: None,
-            cache_local_disk_max_gb: default_cache_local_disk_max_gb(),
+            cache_local_disk_max_gb: None,
             cache_on_write: CacheOnWritePolicy::default(),
             max_files_per_level: 10,
             level_size_multiplier: 10.0,
@@ -2422,6 +2476,72 @@ mod sst_config_validation_tests {
             ..SstConfig::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn the_disk_cache_is_on_by_default_only_over_an_object_store() {
+        // (location, file: path and budget, environment: path and budget) => in force
+        type Settings<'a> = (Option<&'a str>, Option<u64>);
+        let resolve = |url: &str, file: Settings, env: Settings| {
+            let storage = StorageConfig {
+                storage_locations: vec![super::StorageLocation {
+                    url: url.to_string(),
+                    ..Default::default()
+                }],
+                default_cache_local_disk_path: Some("/data/pax-cache".to_string()),
+                ..Default::default()
+            };
+            let mut sst = SstConfig {
+                cache_local_disk_path: file.0.map(str::to_string),
+                cache_local_disk_max_gb: file.1,
+                ..Default::default()
+            };
+            storage.resolve_local_disk_cache(&mut sst, |name| match name {
+                "PROXIMADB_CACHE_LOCAL_DISK_PATH" => env.0.map(str::to_string),
+                _ => env.1.map(|gb| gb.to_string()),
+            });
+            (sst.cache_local_disk_path, sst.cache_local_disk_max_gb)
+        };
+        let unset = (None, None);
+        let on = |path: &str, gb| (Some(path.to_string()), gb);
+        for url in ["s3://b/p", "az://c/p", "gs://b"] {
+            assert_eq!(
+                resolve(url, unset, unset),
+                on("/data/pax-cache", None),
+                "{url}"
+            );
+        }
+        for url in ["file:///data/x", "./data"] {
+            assert_eq!(resolve(url, unset, unset), (None, None), "{url}");
+        }
+        let s3 = "s3://b";
+        assert_eq!(resolve(s3, (Some("/fast"), None), unset), on("/fast", None));
+        assert_eq!(
+            resolve("./data", (Some("/fast"), None), unset),
+            on("/fast", None)
+        );
+        assert_eq!(
+            resolve(s3, (Some("/fast"), Some(7)), (Some("/env"), Some(9))),
+            on("/env", Some(9))
+        );
+        assert_eq!(resolve(s3, unset, (Some("file:///env"), None)).0, None);
+        // Zero is off from either source, and the environment can undo it.
+        assert_eq!(resolve(s3, (Some("/fast"), Some(0)), unset).0, None);
+        assert_eq!(resolve(s3, unset, (None, Some(0))).0, None);
+        assert_eq!(
+            resolve(s3, (None, Some(0)), (None, Some(50))),
+            on("/data/pax-cache", Some(50))
+        );
+    }
+
+    #[test]
+    fn a_write_fills_the_disk_cache_only_when_there_is_one() {
+        use super::CacheOnWritePolicy::{All, Auto, Invariant, None};
+        assert_eq!(Auto.settled(true), All);
+        assert_eq!(Auto.settled(false), Invariant);
+        for set in [None, Invariant, All] {
+            assert_eq!([set.settled(true), set.settled(false)], [set, set]);
+        }
     }
 
     #[test]

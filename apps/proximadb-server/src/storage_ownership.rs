@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use proximadb::core::Config;
+use proximadb::core::config::LOCAL_DISK_CACHE_DIR;
 use proximadb_runtime_common::{AccessMode, FileLockSet};
 
 /// Holds all root locks for the server lifetime. Partial acquisition is safe:
@@ -27,11 +28,12 @@ impl StorageOwnershipLease {
 
     /// Like [`Self::acquire`], but for a process that must not invent state:
     /// every local root must already exist (cold backup of a stopped server).
-    /// A missing root is an error, never silently created-and-locked empty.
+    /// A missing root is an error, never silently created-and-locked empty;
+    /// except a cache, which holds nothing to back up.
     pub(crate) fn acquire_existing(config: &Config) -> anyhow::Result<Self> {
         for (role, root) in root_plan(config).local {
             anyhow::ensure!(
-                root.is_dir(),
+                root.is_dir() || role == RootRole::SstCache,
                 "configured {role:?} root {} does not exist; nothing to back up there \
                  (wrong --config / --data-dir, or the server never ran with this config?)",
                 root.display()
@@ -77,9 +79,9 @@ impl RootPlan {
     }
 }
 
-/// Pure: enumerates roots without touching the filesystem. The ownership lease
-/// and cold backup both derive from this one list, so they can never disagree
-/// about what the server owns.
+/// Enumerates roots; reads the filesystem only to see whether an unused default
+/// cache exists. The ownership lease and cold backup both derive from this one
+/// list, so they can never disagree about what the server owns.
 pub(crate) fn root_plan(config: &Config) -> RootPlan {
     let mut plan = RootPlan {
         local: vec![(RootRole::DataDir, config.server.data_dir.clone())],
@@ -104,9 +106,20 @@ pub(crate) fn root_plan(config: &Config) -> RootPlan {
     }
     if let Some(sst) = config.storage.sst_config.as_ref() {
         push_root(&mut plan, RootRole::SstData, &sst.data_directory);
-        if let Some(path) = sst.cache_local_disk_path.as_deref() {
-            push_root(&mut plan, RootRole::SstCache, path);
-        }
+    }
+    // The cache as the engine resolves it (default, file or environment), and
+    // what an unused one left at the default place: backup would copy it as data.
+    let cache_dir = |path: &str| std::path::Path::new(path).join(LOCAL_DISK_CACHE_DIR);
+    let default = config.storage.default_cache_local_disk_path.as_deref();
+    let left_behind = default.map(cache_dir).filter(|dir| dir.is_dir());
+    let in_force = config.storage.effective_sst_config().cache_local_disk_path;
+    for dir in in_force
+        .as_deref()
+        .map(cache_dir)
+        .into_iter()
+        .chain(left_behind)
+    {
+        plan.local.push((RootRole::SstCache, dir));
     }
     plan
 }
@@ -171,6 +184,27 @@ mod tests {
         second.storage.storage_locations[0].url = format!("file://{}", shared.display());
         let _lease = StorageOwnershipLease::acquire(&first).expect("first owner");
         assert!(StorageOwnershipLease::acquire(&second).is_err());
+    }
+
+    /// Two servers that share only the disk cache: each would delete the other's
+    /// files. The cache's own directory is what is locked, not the path above it.
+    #[test]
+    fn a_shared_disk_cache_has_one_owner() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let with_cache = |name: &str, cache: &str| {
+            let mut config = local_config(&temp.path().join(name));
+            config.storage.sst_config = Some(proximadb::core::config::SstConfig {
+                data_directory: temp.path().join(name).join("sst").display().to_string(),
+                cache_local_disk_path: Some(temp.path().join(cache).display().to_string()),
+                ..Default::default()
+            });
+            config
+        };
+        let first = StorageOwnershipLease::acquire(&with_cache("first", "nvme")).expect("first");
+        assert!(StorageOwnershipLease::acquire(&with_cache("second", "nvme")).is_err());
+        StorageOwnershipLease::acquire(&with_cache("second", "nvme/second")).expect("its own");
+        drop(first);
+        StorageOwnershipLease::acquire(&with_cache("second", "nvme")).expect("released");
     }
 
     #[test]

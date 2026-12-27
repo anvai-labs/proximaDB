@@ -14,7 +14,7 @@ result unless:
 
 It measures three distinct states with fresh result/DRAM caches:
 
-1. post-write: cache_on_write=all, before restart;
+1. post-write: cache_on_write=all unless --cache-on-write, before restart;
 2. local_disk_warm: restart with the persistent local-disk tier; and
 3. object_cold: restart without the local-disk tier (diagnostic baseline).
 
@@ -57,6 +57,7 @@ METRICS = (
     "proximadb_object_store_bytes_read_total",
     # TD-PAXDIR-1 D7: GET + LIST + HEAD, the P5b gate's request count.
     "proximadb_object_store_requests_total",
+    "proximadb_object_store_provider_requests_total",
     "proximadb_survivor_cache_hits",
     "proximadb_survivor_cache_misses",
     "proximadb_survivor_cache_bytes",
@@ -2303,7 +2304,6 @@ data_directory = "{data / "sst"}"
 mmap_enabled = false
 segment_invariants_cache_mb = 256
 survivor_cache_mb = 1024
-cache_on_write = "all"
 
 {pool_section}[api]
 # TD-TIER-1 SC6: a query that stacks many object-store round
@@ -2374,6 +2374,10 @@ CENTROID_DIRECTORY_GATES = (
 )
 
 
+# The disk cache the server chooses when neither its path nor its budget is set.
+SERVER_DEFAULT_LOCAL_DISK = "server-default"
+
+
 class OwnedServer:
     def __init__(
         self,
@@ -2381,7 +2385,8 @@ class OwnedServer:
         config: Path,
         server: str,
         log_path: Path,
-        local_disk_path: Path | None,
+        local_disk_path: Path | str | None,
+        cache_on_write: str = "all",
         ivf_k: int | None = None,
         n_comp: int | None = None,
         nprobe: int | None = None,
@@ -2405,6 +2410,7 @@ class OwnedServer:
         self.server = server
         self.log_path = log_path
         self.local_disk_path = local_disk_path
+        self.cache_on_write = cache_on_write
         self.ivf_k = ivf_k
         self.n_comp = n_comp
         self.nprobe = nprobe
@@ -2432,8 +2438,8 @@ class OwnedServer:
         environment.update(
             {
                 "PROXIMADB_COUNT_FS_IO": "1",
-                "PROXIMADB_CACHE_PREFILL": "0",
-                "PROXIMADB_CACHE_ON_WRITE": "all",
+                # `startup` waits for INFO lines of the server.
+                "RUST_LOG": "info",
                 "PROXIMADB_L0_COMPACTION_ENABLED": "1",
             }
         )
@@ -2442,6 +2448,8 @@ class OwnedServer:
         for inherited_gate in (
             "PROXIMADB_CACHE_LOCAL_DISK_PATH",
             "PROXIMADB_CACHE_LOCAL_DISK_MAX_GB",
+            "PROXIMADB_CACHE_ON_WRITE",
+            "PROXIMADB_CACHE_PREFILL",
             "PROXIMADB_CACHE_NVME_PATH",
             "PROXIMADB_CACHE_NVME_MAX_GB",
             "PROXIMADB_IVF_K",
@@ -2587,7 +2595,16 @@ class OwnedServer:
                     "AZURE_STORAGE_ACCOUNT_NAME": "devstoreaccount1",
                 }
             )
-        if self.local_disk_path is not None:
+        if self.cache_on_write != "server-default":
+            environment["PROXIMADB_CACHE_ON_WRITE"] = self.cache_on_write
+        if self.local_disk_path != SERVER_DEFAULT_LOCAL_DISK:
+            # A restart loads the hot ranges again, which blurs a cold phase. It
+            # belongs to the server's default and stays on when that is measured.
+            environment["PROXIMADB_CACHE_PREFILL"] = "0"
+        if self.local_disk_path is None:
+            # Unset would mean the server's own default: on, over an object store.
+            environment["PROXIMADB_CACHE_LOCAL_DISK_MAX_GB"] = "0"
+        elif self.local_disk_path != SERVER_DEFAULT_LOCAL_DISK:
             environment["PROXIMADB_CACHE_LOCAL_DISK_PATH"] = str(self.local_disk_path)
             environment["PROXIMADB_CACHE_LOCAL_DISK_MAX_GB"] = "10"
         self.log_file = self.log_path.open("wb")
@@ -2611,6 +2628,28 @@ class OwnedServer:
             except (OSError, urllib.error.URLError, json.JSONDecodeError):
                 time.sleep(1)
         raise RuntimeError(f"server did not become live; see {self.log_path}")
+
+    def startup(self, timeout: float = 300) -> dict[str, float]:
+        """What the start took from the object store, once the server has loaded its
+        hot ranges again (or said that it does not): the provider's requests,
+        background work included, and the ranges and segments of that load."""
+        deadline = time.monotonic() + timeout
+        while True:
+            log = re.sub(r"\x1b\[[0-9;]*m", "", self.log_path.read_text(errors="replace"))
+            done = re.search(r"restart cache warming complete.*?ranges=(\d+) segments=(\d+)", log)
+            if done or "cache warming disabled (PROXIMADB_CACHE_PREFILL=0)" in log:
+                break
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"no end of the restart warming in {self.log_path}")
+            time.sleep(1)
+        time.sleep(3)  # scopes post their requests when they end
+        name = "proximadb_object_store_provider_requests_total"
+        ranges, segments = map(int, done.groups()) if done else (0, 0)
+        return {
+            "provider_requests": scrape(self.server)[name],
+            "ranges_loaded": ranges,
+            "segments_fetched": segments,
+        }
 
     def stop(self) -> None:
         if self.process is None:
@@ -3410,6 +3449,12 @@ def main() -> int:
             "footers; the current writer emits 1 (post-collapse single layout)"
         ),
     )
+    parser.add_argument("--cache-on-write", choices=("none", "invariant", "all", "server-default"), default="all")
+    parser.add_argument(
+        "--default-local-disk",
+        action="store_true",
+        help="leave the disk cache's path and budget unset, to measure the server's default",
+    )
     parser.add_argument("--post-write-max-gets", type=float, default=12.5)
     parser.add_argument("--local-warm-max-gets", type=float, default=12.5)
     parser.add_argument("--object-cold-max-gets", type=float, default=20.0)
@@ -3913,7 +3958,9 @@ def main() -> int:
         ),
     )
     server_url = f"http://127.0.0.1:{args.port}"
-    local_disk = root / "local-disk-cache"
+    local_disk = (
+        SERVER_DEFAULT_LOCAL_DISK if args.default_local_disk else root / "local-disk-cache"
+    )
     backend_profile = (
         "azure_blob_azurite"
         if args.azurite
@@ -4006,6 +4053,7 @@ def main() -> int:
                 else "local_pax_footer"
             ),
             "local_disk_path": str(local_disk),
+            "cache_on_write": args.cache_on_write,
             "range_planner": {
                 "profile": "azure",
                 # TD-TIER-1 SC0: derive from the CLI args — this block predates
@@ -4116,6 +4164,7 @@ def main() -> int:
                 server=server_url,
                 log_path=root / log_name,
                 local_disk_path=disk,
+                cache_on_write=args.cache_on_write,
                 ivf_k=args.ivf_k,
                 n_comp=args.n_comp,
                 nprobe=args.nprobe,
@@ -4406,7 +4455,10 @@ def main() -> int:
                 "ready_status": status,
                 "waited_for": "storage_class_status.state == READY",
             }
+        startup = active.startup() if args.default_local_disk else None
         local_warm = phase_sweep("local_disk_warm", args.queries)
+        local_warm["startup"] = startup
+        print(f"local_disk_warm: start-up {startup}")
         result["phases"]["local_disk_warm"] = local_warm
         failures.extend(
             gate_failures(
@@ -4424,7 +4476,10 @@ def main() -> int:
         active = spawn_server("server-object-cold.log", None)
         active.start()
         active_pid = active.process.pid if active.process is not None else None
+        startup = active.startup()
         object_cold = phase_sweep("object_cold", args.queries * 2)
+        object_cold["startup"] = startup
+        print(f"object_cold: start-up {startup}")
         result["phases"]["object_cold"] = object_cold
         failures.extend(
             gate_failures(

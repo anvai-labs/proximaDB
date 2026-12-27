@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use proximadb_block_format::{BlockCompression, BlockMode, RankMetric, VectorQuant, col_id};
-use proximadb_cache::{CacheKind, L2CacheStats, L2Class, PersistentByteStore};
+use proximadb_cache::{CacheKind, L2CacheStats, L2Class, PersistentByteStore, canonical_location};
 use proximadb_records::ProximaRecord;
 use proximadb_storage_common::pax_block::{
     PaxSegmentScanner, PaxSegmentWriter, SEGMENT_MAGIC, ScanPredicate, SegmentMeta,
@@ -3118,6 +3118,15 @@ pub struct SegmentInvariants {
     pub rabitq_header_bytes: Option<Arc<[u8]>>,
 }
 
+impl SegmentInvariants {
+    /// Offset and length of the segment's quantized vectors (Region B).
+    pub fn sq8_region(&self) -> Option<(u64, u64)> {
+        use proximadb_storage_common::segment_layout::SegmentHeaderPrefix;
+        let header = SegmentHeaderPrefix::parse(&self.header_bytes).ok()?;
+        Some((header.sq8_off, header.sq8_len))
+    }
+}
+
 /// Per-segment invariants cache, **byte-budgeted** (ADR-065 cache-co-design #35).
 /// The old entry-count cap was wrong for Region A entries (~24 MB each → 64
 /// entries = 1.5 GB unbounded). The cache caps **total bytes** (dominated by
@@ -3317,11 +3326,11 @@ impl SegmentInvariantsCache {
     }
 
     fn l2_control_key(path: &str) -> String {
-        format!("invariants/control/{path}")
+        format!("invariants/control/{}", canonical_location(path))
     }
 
     fn l2_region_key(path: &str) -> String {
-        format!("invariants/region-a/{path}")
+        format!("invariants/region-a/{}", canonical_location(path))
     }
 
     /// DRAM lookup followed by persistent-L2 promotion.
@@ -3515,6 +3524,8 @@ impl SegmentInvariantsCache {
     /// entry + optional Region-A companion) and stamp recency. Takes only
     /// shard READ locks (TD-CACHE-2 S2a).
     pub fn get(&self, path: &str) -> Option<Arc<SegmentInvariants>> {
+        // One name per segment, whichever spelling a flush or LIST gave it.
+        let path = &canonical_location(path);
         let Some(control) = self.get_entry(path) else {
             // Control anchor gone: a resident Region-A companion is an orphan
             // (nothing can recompose it) — self-heal by freeing its bytes.
@@ -3556,6 +3567,7 @@ impl SegmentInvariantsCache {
     /// minimum, then confirms-and-removes under that shard's WRITE lock — no
     /// lock is held across shards, and a racing removal simply retries.
     pub fn put(&self, path: String, inv: Arc<SegmentInvariants>) {
+        let path = canonical_location(&path);
         // TD-CACHE-2 S2b: split Region A into its own entry (tier
         // InvariantIndex) so eviction operates per class; the control entry
         // (tier SearchControl/InvariantMeta) keeps everything else.
@@ -3646,14 +3658,15 @@ impl SegmentInvariantsCache {
     /// Call [`Self::invalidate_all`] when the backing immutable segment has
     /// been retired and persistent entries must be removed as well.
     pub fn invalidate(&self, path: &str) {
+        let path = &canonical_location(path);
         self.invalidate_entry(path);
         self.invalidate_entry(&Self::region_entry_key(path));
     }
 
     /// Remove both DRAM and persistent entries for a retired segment.
     ///
-    /// The persistent sweep shares the store's publication mutex, so an
-    /// invalidation racing a cache seed cannot leave a persistent-only entry.
+    /// A seed still being written is not seen here:
+    /// [`PersistentByteStore::retire`], which every retirement calls, drops it.
     pub async fn invalidate_all(&self, path: &str) {
         self.invalidate(path);
         if let Some(store) = &self.l2_store {
@@ -3672,7 +3685,7 @@ impl SegmentInvariantsCache {
     /// segments are immutable, but a deleted collection must not retain dead
     /// DRAM/local-disk capacity until ordinary eviction.
     pub async fn invalidate_prefix_all(&self, path_prefix: &str) -> usize {
-        let prefix = format!("{}/", path_prefix.trim_end_matches('/'));
+        let prefix = canonical_location(&format!("{}/", path_prefix.trim_end_matches('/')));
         let mut removed = 0;
         for shard in &self.shards {
             let Ok(mut entries) = shard.write() else {
@@ -3859,21 +3872,23 @@ pub async fn install_pax_cache_seed_from_local_file(
 ///
 /// Best-effort: any error leaves the cache unchanged (first query pays the
 /// legacy path). A non-coalesced/legacy segment (no `PXH1` prefix) is skipped.
+/// Returns whether it fetched them, and the offset and length of the segment's
+/// quantized vectors (Region B).
 pub async fn prefetch_segment_invariants(
     fs: &dyn proximadb_storage_filesystem_types::FileSystem,
     path: &str,
     cache: &SegmentInvariantsCache,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<(bool, Option<(u64, u64)>)> {
     use proximadb_storage_common::segment_layout::SegmentHeaderPrefix;
-    if cache.get(path).is_some() {
-        return Ok(false); // already warm
+    if let Some(known) = cache.get_or_promote(path).await.value() {
+        return Ok((false, known.sq8_region())); // already warm, or on the local disk
     }
     let size = fs
         .object_size_resident(path)
         .await
         .map_err(|e| anyhow::anyhow!("prefetch stat {path}: {e}"))?;
     if size < (SEG_HEADER_PREFIX_LEN as u64 + SEGMENT_MAGIC.len() as u64) {
-        return Ok(false);
+        return Ok((false, None));
     }
     let read_len = (SEG_HEADER_PREFIX_LEN as u64).min(size);
     let header_bytes = fs
@@ -3881,7 +3896,7 @@ pub async fn prefetch_segment_invariants(
         .await
         .map_err(|e| anyhow::anyhow!("prefetch header {path}: {e}"))?;
     let Ok(header) = SegmentHeaderPrefix::parse(&header_bytes) else {
-        return Ok(false); // legacy/non-coalesced segment — nothing to warm
+        return Ok((false, None)); // legacy/non-coalesced segment — nothing to warm
     };
     let footer_bytes = fs
         .read_range_resident(path, header.footer_off, header.footer_len)
@@ -3909,7 +3924,7 @@ pub async fn prefetch_segment_invariants(
             }),
         )
         .await;
-    Ok(true)
+    Ok((true, Some((header.sq8_off, header.sq8_len))))
 }
 
 /// ADR-062 / TD-RDSTRAT-6 **scan-then-rerank** over a coalesced-RaBitQ segment
@@ -6297,14 +6312,19 @@ pub async fn rabitq_search_segment_coalesced_allowed(
         // `IopsBudget`-sized chunks and wave them. This DELIBERATELY trades
         // +N−1 billed GETs for ceil(N/width)×RTT latency (TD-RDSTRAT-8
         // GET-economy vs RTT-economy; the default-OFF gate keeps the
-        // GET-economical baseline untouched). Accepted cache trade: per-chunk
-        // loaders populate exact-key L1/L2 entries — the search-path parent L2
-        // entry never forms; warm serving flows through per-chunk exact tiers
-        // (equal total bytes, finer LRU granularity, demanded-chunk reads),
-        // and write-time parent seeding still serves via peek step 3.
+        // GET-economical baseline untouched). The chunks are
+        // cached one by one in DRAM; the assembled region goes to disk whole.
         let wave_split_active = matches!(wave_split_threshold_mb(), Some(threshold_mb) if
             header.sq8_len >= threshold_mb.saturating_mul(1024 * 1024));
-        if wave_split_active {
+        // A cached region needs no request, so there is nothing to split.
+        let region_resident = match survivor_cache {
+            Some(sc) if wave_split_active => {
+                sc.is_region_resident(path, header.sq8_off, header.sq8_len)
+                    .await
+            }
+            _ => false,
+        };
+        if wave_split_active && !region_resident {
             let chunk = iop_target;
             let split_ranges = plan_wave_split_ranges(header.sq8_off, header.sq8_len, chunk);
             let mut chunk_bytes: Vec<Option<Vec<u8>>> = vec![None; split_ranges.len()];
@@ -6349,7 +6369,7 @@ pub async fn rabitq_search_segment_coalesced_allowed(
                 "Region-B whole-region fallback wave-split"
             );
             // Feed each chunk through the SAME parent seam (W1) so per-chunk
-            // exact L1/L2 entries, hot-key tracking and counters behave
+            // DRAM entries, hot-key tracking and counters behave
             // exactly like the clustered path's ranges.
             let mut region_buf = vec![0u8; header.sq8_len as usize];
             for (range, slot) in split_ranges.iter().zip(chunk_bytes.iter_mut()) {
@@ -6382,6 +6402,11 @@ pub async fn rabitq_search_segment_coalesced_allowed(
                 } else {
                     region_buf[rel..rel + chunk_len].copy_from_slice(&pre);
                 }
+            }
+            if let Some(sc) = survivor_cache {
+                let region = || Arc::from(region_buf.as_slice());
+                sc.store_region(path, header.sq8_off, header.sq8_len, region)
+                    .await;
             }
             let region = coalesced_sq8::Sq8Region::from_bytes(&region_buf)?;
             for &g in &survivors {

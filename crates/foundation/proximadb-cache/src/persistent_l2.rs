@@ -80,6 +80,29 @@ struct EntryMeta {
     touch: AtomicU64,
 }
 
+impl EntryMeta {
+    fn new(
+        path: &Path,
+        (value_offset, value_len, file_len): (u64, u64, u64),
+        value_crc: u32,
+        chunk_crcs: Vec<u32>,
+        class: L2Class,
+    ) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            value_offset,
+            value_len,
+            file_len,
+            value_crc,
+            chunk_crcs: Arc::from(chunk_crcs),
+            class,
+            protected: AtomicBool::new(false),
+            pin_group: std::sync::Mutex::new(None),
+            touch: AtomicU64::new(1),
+        }
+    }
+}
+
 /// Test-only callback run on each selected eviction victim.
 #[cfg(test)]
 type EvictHook = Box<dyn Fn(&PersistentByteStore, &str) + Send + Sync>;
@@ -100,7 +123,7 @@ struct StoreInner {
     /// collection's pins consume every grant's share). The std mutex ALSO
     /// serializes every pin and unpin (review B5: concurrent same-key
     /// protects double-charged `protected_bytes`), so protection is
-    /// synchronous and callable from inside `put` (which holds `mutation`)
+    /// synchronous and callable from the end of `put` (which holds `mutation`)
     /// and from the sync residency bridge. Lock order: `mutation` →
     /// `protection`, never the reverse; no guard is held across an await.
     protection: std::sync::Mutex<ProtectionPolicy>,
@@ -140,6 +163,23 @@ struct StoreInner {
     /// ([`PersistentByteStore::retire`]): a write that finishes afterwards is
     /// dropped again, whichever writer it came from.
     retired: std::sync::Mutex<RetiredLocations>,
+    /// Final paths of the entries being written: one write per key at a time.
+    staging: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+}
+
+/// An entry file on its way in. Dropping it ends the write: the temporary file is
+/// removed (after a publication there is none) and the key can be written again.
+struct StagedFile {
+    store: PersistentByteStore,
+    temp_path: PathBuf,
+    final_path: PathBuf,
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.temp_path);
+        self.store.staging().remove(&self.final_path);
+    }
 }
 
 /// Names who a cached location belongs to, for the fair share of the disk under
@@ -305,6 +345,7 @@ impl PersistentByteStore {
             #[cfg(test)]
             evict_scans: AtomicU64::new(0),
             retired: std::sync::Mutex::default(),
+            staging: std::sync::Mutex::default(),
         });
         let store = Self { inner };
         store.rebuild_index()?;
@@ -987,6 +1028,9 @@ impl PersistentByteStore {
         class: L2Class,
         value: Arc<[u8]>,
     ) -> std::io::Result<()> {
+        if value.len() as u64 > self.inner.max_bytes {
+            return Ok(()); // it could not stay
+        }
         self.admit(key.into(), move |temp, path, key| {
             write_entry_file(temp, path, key, class, &value)
         })
@@ -1009,6 +1053,9 @@ impl PersistentByteStore {
         offset: u64,
         len: u64,
     ) -> std::io::Result<()> {
+        if len > self.inner.max_bytes {
+            return Ok(()); // it could not stay
+        }
         let source = source.as_ref().to_path_buf();
         self.admit(key.into(), move |temp, path, key| {
             write_entry_file_range(temp, path, key, class, &source, offset, len)
@@ -1016,11 +1063,14 @@ impl PersistentByteStore {
         .await
     }
 
-    /// Take `key` in unless it is resident: `write` (temporary path, final path,
-    /// key) makes its file, or returns `None` when a file is already there.
+    /// Take `key` in unless it is resident or being written: `write` (temporary
+    /// path, final path, key) makes its file.
+    ///
+    /// The file is written without the `mutation` lock, because a large one takes
+    /// seconds and reads that store a range wait for that lock.
     async fn admit<W>(&self, key: String, write: W) -> std::io::Result<()>
     where
-        W: FnOnce(&Path, &Path, &str) -> std::io::Result<Option<EntryMeta>> + Send + 'static,
+        W: FnOnce(&Path, &Path, &str) -> std::io::Result<EntryMeta> + Send + 'static,
     {
         if key.len() > MAX_KEY_BYTES {
             return Err(std::io::Error::new(
@@ -1028,41 +1078,55 @@ impl PersistentByteStore {
                 "persistent cache key exceeds 16 MiB",
             ));
         }
-        let guard = Arc::clone(&self.inner.mutation).lock_owned().await;
-        if let Some(existing) = self.inner.entries.get(&key) {
-            existing.touch.store(self.next_tick(), Ordering::Relaxed);
-            drop(existing);
-            // A re-put of a resident key retries a pin that was skipped
-            // earlier (budget exhausted then, maybe not now).
-            self.protect_on_admit(&key);
-            return Ok(());
-        }
         let final_path = self.entry_path(&key);
-        let temp_path = final_path.with_extension(format!(
-            "tmp-{}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let (key_for_write, final_for_write) = (key.clone(), final_path.clone());
-        let written = tokio::task::spawn_blocking(move || {
-            write(&temp_path, &final_for_write, &key_for_write)
+        let staged = {
+            let _guard = self.inner.mutation.lock().await;
+            if self.refresh_resident(&key) || !self.staging().insert(final_path.clone()) {
+                return Ok(());
+            }
+            StagedFile {
+                store: self.clone(),
+                temp_path: final_path.with_extension(format!(
+                    "tmp-{}-{}",
+                    std::process::id(),
+                    TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                )),
+                final_path,
+            }
+        };
+        let key_for_write = key.clone();
+        // The task owns the staged file: a caller that goes away leaves nothing.
+        let (staged, meta) = tokio::task::spawn_blocking(move || {
+            let meta = write(&staged.temp_path, &staged.final_path, &key_for_write)?;
+            Ok::<_, std::io::Error>((staged, meta))
         })
         .await
         .map_err(join_error)??;
 
-        // Without a new file, a prior process already published this key.
-        let meta = match written {
-            Some(meta) => Some(meta),
-            None if self.inner.entries.contains_key(&key) => None,
-            None => read_entry_metadata(&final_path)
-                .ok()
-                .filter(|(stored_key, _)| *stored_key == key)
-                .map(|(_, meta)| meta),
-        };
-        if let Some(meta) = meta {
-            self.index(key.clone(), meta);
-        }
+        let guard = Arc::clone(&self.inner.mutation).lock_owned().await;
+        std::fs::rename(&staged.temp_path, &staged.final_path)?;
+        drop(staged);
+        self.index(key.clone(), meta);
         self.finish_admission(&key, guard).await
+    }
+
+    /// Whether `key` is resident; if so it counts as used now, and a pin that was
+    /// skipped earlier (budget exhausted then, maybe not now) is tried again.
+    fn refresh_resident(&self, key: &str) -> bool {
+        let Some(existing) = self.inner.entries.get(key) else {
+            return false;
+        };
+        existing.touch.store(self.next_tick(), Ordering::Relaxed);
+        drop(existing);
+        self.protect_on_admit(key);
+        true
+    }
+
+    fn staging(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<PathBuf>> {
+        self.inner
+            .staging
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Read and checksum-verify a complete value.
@@ -1148,9 +1212,8 @@ impl PersistentByteStore {
 
     /// Remove every indexed entry whose logical key matches `predicate`.
     ///
-    /// The mutation lock serializes the sweep with atomic publication so a
-    /// compaction cannot leave behind a persistent-only entry that was not
-    /// resident in the DRAM tier at invalidation time.
+    /// An entry still being written is not seen: for bytes that are gone for
+    /// good, call [`Self::retire`], which drops it when it arrives.
     pub async fn remove_where(&self, predicate: impl Fn(&str) -> bool) -> usize {
         let _guard = self.inner.mutation.lock().await;
         let victims: Vec<String> = self
@@ -1453,10 +1516,7 @@ fn write_entry_file(
     key: &str,
     class: L2Class,
     value: &[u8],
-) -> std::io::Result<Option<EntryMeta>> {
-    if final_path.exists() {
-        return Ok(None);
-    }
+) -> std::io::Result<EntryMeta> {
     let mut checksum = Crc32::new();
     checksum.update(value);
     let value_crc = checksum.finalize();
@@ -1482,40 +1542,28 @@ fn write_entry_file(
     })?;
     let value_len = value.len() as u64;
     let mut file = create_private_file(temp_path)?;
-    let result = (|| {
-        file.write_all(MAGIC)?;
-        file.write_all(&[class as u8])?;
-        file.write_all(&key_len.to_le_bytes())?;
-        file.write_all(&value_len.to_le_bytes())?;
-        file.write_all(&value_crc.to_le_bytes())?;
-        file.write_all(&chunk_count.to_le_bytes())?;
-        file.write_all(key.as_bytes())?;
-        for crc in &chunk_crcs {
-            file.write_all(&crc.to_le_bytes())?;
-        }
-        file.write_all(value)?;
-        file.sync_all()?;
-        std::fs::rename(temp_path, final_path)?;
-        let crc_table_len = u64::from(chunk_count) * 4;
-        let value_offset = HEADER_LEN + key.len() as u64 + crc_table_len;
-        let file_len = value_offset + value_len;
-        Ok(Some(EntryMeta {
-            path: final_path.to_path_buf(),
-            value_offset,
-            value_len,
-            file_len,
-            value_crc,
-            chunk_crcs: Arc::from(chunk_crcs),
-            class,
-            protected: AtomicBool::new(false),
-            pin_group: std::sync::Mutex::new(None),
-            touch: AtomicU64::new(1),
-        }))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temp_path);
+    file.write_all(MAGIC)?;
+    file.write_all(&[class as u8])?;
+    file.write_all(&key_len.to_le_bytes())?;
+    file.write_all(&value_len.to_le_bytes())?;
+    file.write_all(&value_crc.to_le_bytes())?;
+    file.write_all(&chunk_count.to_le_bytes())?;
+    file.write_all(key.as_bytes())?;
+    for crc in &chunk_crcs {
+        file.write_all(&crc.to_le_bytes())?;
     }
-    result
+    file.write_all(value)?;
+    file.sync_all()?;
+    let crc_table_len = u64::from(chunk_count) * 4;
+    let value_offset = HEADER_LEN + key.len() as u64 + crc_table_len;
+    let file_len = value_offset + value_len;
+    Ok(EntryMeta::new(
+        final_path,
+        (value_offset, value_len, file_len),
+        value_crc,
+        chunk_crcs,
+        class,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1527,10 +1575,7 @@ fn write_entry_file_range(
     source_path: &Path,
     source_offset: u64,
     value_len: u64,
-) -> std::io::Result<Option<EntryMeta>> {
-    if final_path.exists() {
-        return Ok(None);
-    }
+) -> std::io::Result<EntryMeta> {
     let source_end = source_offset.checked_add(value_len).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1580,61 +1625,49 @@ fn write_entry_file_range(
         )
     })?;
     let mut output = create_private_file(temp_path)?;
-    let result = (|| {
-        output.write_all(MAGIC)?;
-        output.write_all(&[class as u8])?;
-        output.write_all(&key_len.to_le_bytes())?;
-        output.write_all(&value_len.to_le_bytes())?;
-        output.write_all(&0u32.to_le_bytes())?;
-        output.write_all(&chunk_count.to_le_bytes())?;
-        output.write_all(key.as_bytes())?;
-        output.seek(SeekFrom::Start(value_offset))?;
+    output.write_all(MAGIC)?;
+    output.write_all(&[class as u8])?;
+    output.write_all(&key_len.to_le_bytes())?;
+    output.write_all(&value_len.to_le_bytes())?;
+    output.write_all(&0u32.to_le_bytes())?;
+    output.write_all(&chunk_count.to_le_bytes())?;
+    output.write_all(key.as_bytes())?;
+    output.seek(SeekFrom::Start(value_offset))?;
 
-        let mut value_checksum = Crc32::new();
-        let mut chunk_crcs = Vec::with_capacity(chunk_count as usize);
-        let mut remaining = value_len;
-        let mut buffer = vec![0u8; CHECKSUM_CHUNK_BYTES as usize];
-        while remaining > 0 {
-            let take = usize::try_from(remaining.min(CHECKSUM_CHUNK_BYTES)).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "persistent cache chunk length exceeds usize",
-                )
-            })?;
-            source.read_exact(&mut buffer[..take])?;
-            value_checksum.update(&buffer[..take]);
-            let mut chunk_checksum = Crc32::new();
-            chunk_checksum.update(&buffer[..take]);
-            chunk_crcs.push(chunk_checksum.finalize());
-            output.write_all(&buffer[..take])?;
-            remaining -= take as u64;
-        }
-        let value_crc = value_checksum.finalize();
-        output.seek(SeekFrom::Start(21))?;
-        output.write_all(&value_crc.to_le_bytes())?;
-        output.seek(SeekFrom::Start(HEADER_LEN + key.len() as u64))?;
-        for crc in &chunk_crcs {
-            output.write_all(&crc.to_le_bytes())?;
-        }
-        output.sync_all()?;
-        std::fs::rename(temp_path, final_path)?;
-        Ok(Some(EntryMeta {
-            path: final_path.to_path_buf(),
-            value_offset,
-            value_len,
-            file_len,
-            value_crc,
-            chunk_crcs: Arc::from(chunk_crcs),
-            class,
-            protected: AtomicBool::new(false),
-            pin_group: std::sync::Mutex::new(None),
-            touch: AtomicU64::new(1),
-        }))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temp_path);
+    let mut value_checksum = Crc32::new();
+    let mut chunk_crcs = Vec::with_capacity(chunk_count as usize);
+    let mut remaining = value_len;
+    let mut buffer = vec![0u8; CHECKSUM_CHUNK_BYTES as usize];
+    while remaining > 0 {
+        let take = usize::try_from(remaining.min(CHECKSUM_CHUNK_BYTES)).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "persistent cache chunk length exceeds usize",
+            )
+        })?;
+        source.read_exact(&mut buffer[..take])?;
+        value_checksum.update(&buffer[..take]);
+        let mut chunk_checksum = Crc32::new();
+        chunk_checksum.update(&buffer[..take]);
+        chunk_crcs.push(chunk_checksum.finalize());
+        output.write_all(&buffer[..take])?;
+        remaining -= take as u64;
     }
-    result
+    let value_crc = value_checksum.finalize();
+    output.seek(SeekFrom::Start(21))?;
+    output.write_all(&value_crc.to_le_bytes())?;
+    output.seek(SeekFrom::Start(HEADER_LEN + key.len() as u64))?;
+    for crc in &chunk_crcs {
+        output.write_all(&crc.to_le_bytes())?;
+    }
+    output.sync_all()?;
+    Ok(EntryMeta::new(
+        final_path,
+        (value_offset, value_len, file_len),
+        value_crc,
+        chunk_crcs,
+        class,
+    ))
 }
 
 fn read_entry_metadata(path: &Path) -> std::io::Result<(String, EntryMeta)> {
@@ -1724,18 +1757,13 @@ fn read_entry_metadata(path: &Path) -> std::io::Result<(String, EntryMeta)> {
     let value_offset = HEADER_LEN + key_len as u64 + crc_table_len;
     Ok((
         key,
-        EntryMeta {
-            path: path.to_path_buf(),
-            value_offset,
-            value_len,
-            file_len: actual_len,
+        EntryMeta::new(
+            path,
+            (value_offset, value_len, actual_len),
             value_crc,
-            chunk_crcs: Arc::from(chunk_crcs),
+            chunk_crcs,
             class,
-            protected: AtomicBool::new(false),
-            pin_group: std::sync::Mutex::new(None),
-            touch: AtomicU64::new(1),
-        },
+        ),
     ))
 }
 
@@ -2154,6 +2182,8 @@ fn join_error(error: tokio::task::JoinError) -> std::io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{
         CHECKSUM_CHUNK_BYTES, L2Class, PersistentByteStore, ProtectionGroup, canonical_location,
         object_key, stored_len,
@@ -2462,6 +2492,106 @@ mod tests {
             1,
             "one for the excess, one for the batch"
         );
+    }
+
+    /// A write whose temporary file is complete and which then waits for the
+    /// sender: its task, the temporary file and the sender.
+    async fn held_write(
+        store: &PersistentByteStore,
+        key: &'static str,
+        value: &Arc<[u8]>,
+    ) -> (
+        tokio::task::JoinHandle<std::io::Result<()>>,
+        std::path::PathBuf,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (began, begins) = std::sync::mpsc::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let (writer, value) = (store.clone(), value.clone());
+        let task = tokio::spawn(async move {
+            let write = move |temp: &Path, path: &Path, key: &str| {
+                let meta = super::write_entry_file(temp, path, key, L2Class::Survivor, &value);
+                let _ = began.send(temp.to_path_buf());
+                let _ = wait.recv();
+                meta
+            };
+            writer.admit(key.to_string(), write).await
+        });
+        let temp = tokio::task::spawn_blocking(move || begins.recv().expect("write begins"));
+        (task, temp.await.expect("join"), go_on)
+    }
+
+    /// Writing a large region takes seconds; other writes and their readers go on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_write_does_not_hold_up_the_others() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = PersistentByteStore::open(dir.path(), 1 << 20).expect("open");
+        let value: Arc<[u8]> = Arc::from(vec![1u8; 1024]);
+        let (slow, temp, go_on) = held_write(&store, "slow", &value).await;
+        let others = async {
+            store.put("other", L2Class::Survivor, value.clone()).await?;
+            store.put("slow", L2Class::Survivor, value.clone()).await
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), others)
+            .await
+            .expect("no waiting for the slow write")
+            .expect("put");
+        assert!(store.entry_len("other").is_some());
+        assert!(store.entry_len("slow").is_none(), "one write per key");
+        assert!(temp.exists());
+
+        go_on.send(()).expect("resume");
+        slow.await.expect("join").expect("slow put");
+        assert_eq!(store.get("slow").await.expect("read"), Some(value));
+        assert!(!temp.exists());
+    }
+
+    #[tokio::test]
+    async fn a_value_larger_than_the_whole_budget_is_not_written() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = PersistentByteStore::open(dir.path(), 1024).expect("open");
+        let absent = dir.path().join("absent");
+        let put = |len| store.put_file_range("k", L2Class::Survivor, &absent, 0, len);
+        put(1025).await.expect("the source is not even opened");
+        put(1024).await.expect_err("the source is opened");
+    }
+
+    /// A write that fails, or whose caller goes away, leaves no file behind and
+    /// does not keep its key from being written again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unfinished_write_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = PersistentByteStore::open(dir.path(), 1 << 20).expect("open");
+        let value: Arc<[u8]> = Arc::from(vec![1u8; 1024]);
+        let failing = |temp: &Path, _: &Path, _: &str| {
+            std::fs::write(temp, b"part")?;
+            Err(std::io::Error::other("disk full"))
+        };
+        store
+            .admit("k".to_string(), failing)
+            .await
+            .expect_err("the write failed");
+
+        let (slow, _, go_on) = held_write(&store, "k", &value).await;
+        slow.abort();
+        assert!(slow.await.expect_err("aborted").is_cancelled());
+        go_on.send(()).expect("resume");
+        while !store.staging().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let files = |dir: &Path| {
+            let shards = std::fs::read_dir(dir).expect("shards").flatten();
+            shards
+                .filter(|shard| shard.path().is_dir())
+                .map(|shard| std::fs::read_dir(shard.path()).expect("shard").count())
+                .sum::<usize>()
+        };
+        assert_eq!(files(&store.inner.base), 0);
+        store
+            .put("k", L2Class::Survivor, value.clone())
+            .await
+            .expect("written again");
+        assert_eq!(store.get("k").await.expect("read"), Some(value));
     }
 
     #[test]
@@ -2871,10 +3001,11 @@ mod tests {
             assert!(store.protect(&format!("pin-{i}")).await.expect("protect"));
         }
 
-        // An over-budget newcomer: only it is evictable, so it evicts itself
-        // and eviction terminates rather than touching any pin.
+        // A newcomer that fits the store but not beside the pins: only it is
+        // evictable, so it evicts itself and eviction terminates rather than
+        // touching any pin.
         store
-            .put("newcomer", L2Class::Survivor, payload(32 * 1024))
+            .put("newcomer", L2Class::Survivor, payload(12 * 1024))
             .await
             .expect("put completes (self-evicting)");
 

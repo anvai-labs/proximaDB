@@ -430,6 +430,163 @@ pub struct SstEngine {
     pub(crate) flush_sort_invocations: std::sync::atomic::AtomicU64,
 }
 
+/// The process's one disk cache, opened by the first engine; `None` when it is
+/// off or cannot be opened.
+fn shared_local_disk_store(
+    config: &SstConfig,
+    filesystem: &Arc<FilesystemFactory>,
+) -> Option<Arc<proximadb_cache::PersistentByteStore>> {
+    static SHARED_LOCAL_DISK_STORE: std::sync::OnceLock<
+        Option<Arc<proximadb_cache::PersistentByteStore>>,
+    > = std::sync::OnceLock::new();
+    SHARED_LOCAL_DISK_STORE
+        .get_or_init(|| {
+            config.cache_local_disk_path.clone().and_then(|path| {
+                let root =
+                    std::path::PathBuf::from(path).join(crate::core::config::LOCAL_DISK_CACHE_DIR);
+                let max_bytes = match config.cache_local_disk_max_gb {
+                    Some(max_gb) => max_gb.saturating_mul(1024 * 1024 * 1024),
+                    None => default_local_disk_budget(&root),
+                };
+                if max_bytes == 0 {
+                    tracing::warn!(
+                        "persistent PAX cache disabled: no free space, or it cannot be read \
+                         (set cache_local_disk_max_gb)"
+                    );
+                    return None;
+                }
+                match proximadb_cache::PersistentByteStore::open_shared(
+                    root,
+                    max_bytes,
+                    crate::storage::trait_components::path_resolver::storage_owner,
+                ) {
+                    Ok(store) => {
+                        // TD-TIER-1 SC4-1: register this singleton as the
+                        // process residency store — the reservation
+                        // registry's budget bridge then arms its protection
+                        // budget (a late registration picks up the current
+                        // cell, so construction order does not matter).
+                        // First registration wins: a second engine
+                        // construction in-process keeps the original.
+                        if proximadb_cache::register_process_store(Arc::new(store.clone())) {
+                            // TD-TIER-1 SC4-4: grants restored at startup
+                            // registered their groups before this store
+                            // existed — backfill what they cover now.
+                            crate::storage::engines::sst::segment_io::spawn_warm_prefixes(
+                                filesystem.clone(),
+                                proximadb_cache::process_protection_prefixes(),
+                            );
+                        } else {
+                            tracing::debug!(
+                                "TD-TIER-1 SC4-1: a persistent store was already \
+                                 registered for this process; keeping the original"
+                            );
+                        }
+                        Some(Arc::new(store))
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "persistent PAX cache disabled: unable to open local-disk tier: {error}"
+                        );
+                        None
+                    }
+                }
+            })
+        })
+        .clone()
+}
+
+/// The disk cache's budget when none is configured; zero when its disk cannot
+/// be read.
+fn default_local_disk_budget(root: &std::path::Path) -> u64 {
+    let existing = root.ancestors().find(|path| path.exists());
+    let free =
+        existing.and_then(crate::storage::common::compaction_memory::available_scratch_bytes);
+    free.map_or(0, |free| share_of_disk(root, free))
+}
+
+/// Half of the space the cache could have, at most 100 GiB. What it holds counts
+/// as free, or it would shrink at every start.
+fn share_of_disk(root: &std::path::Path, free: u64) -> u64 {
+    (free.saturating_add(bytes_below(root)) / 2).min(100 << 30)
+}
+
+/// Bytes of the files in the directories directly below `root`.
+fn bytes_below(root: &std::path::Path) -> u64 {
+    let entries = |path: &std::path::Path| {
+        std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+    };
+    entries(root)
+        .flat_map(|shard| entries(&shard.path()))
+        .filter_map(|file| file.metadata().ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|file| file.len())
+        .sum()
+}
+
+#[cfg(test)]
+mod local_disk_budget_tests {
+    use super::*;
+
+    #[test]
+    fn the_budget_is_half_of_the_space_and_steady_across_restarts() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("not/yet/there");
+        assert!(default_local_disk_budget(&root) > 0, "read from its parent");
+        assert_eq!(share_of_disk(&root, 40 * GIB), 20 * GIB);
+        assert_eq!(share_of_disk(&root, 900 * GIB), 100 * GIB);
+        assert_eq!(share_of_disk(&root, 0), 0);
+
+        std::fs::create_dir_all(root.join("shard_00")).unwrap();
+        for entry in ["a.pxl2", "b.pxl2"] {
+            // Sparse: it has a size and takes no space.
+            let file = std::fs::File::create(root.join("shard_00").join(entry)).unwrap();
+            file.set_len(10 * GIB).unwrap();
+        }
+        assert_eq!(share_of_disk(&root, 20 * GIB), 20 * GIB, "after it filled");
+    }
+}
+
+#[cfg(test)]
+mod local_disk_cache_tests {
+    use super::*;
+    use crate::core::config::{CacheOnWritePolicy, LOCAL_DISK_CACHE_DIR};
+
+    /// The write policy of an engine whose disk cache is configured at `path`.
+    async fn policy_with_cache_at(path: &std::path::Path) -> CacheOnWritePolicy {
+        let config = SstConfig {
+            cache_local_disk_path: Some(path.display().to_string()),
+            ..SstConfig::default()
+        };
+        let filesystem = FilesystemFactory::create_default().await.unwrap();
+        let distance = Arc::new(UnifiedDistanceCompute::default());
+        let engine = SstEngine::new_with_config(config, Arc::new(filesystem), distance).await;
+        engine.unwrap().config().cache_on_write
+    }
+
+    // The store is one per process: each case has its own test process.
+    #[tokio::test]
+    async fn an_open_disk_cache_is_filled_by_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = policy_with_cache_at(dir.path()).await;
+        assert_eq!(policy, CacheOnWritePolicy::All);
+        assert!(dir.path().join(LOCAL_DISK_CACHE_DIR).is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_disk_cache_that_cannot_open_does_not_fill_memory_instead() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"").unwrap();
+        let policy = policy_with_cache_at(&file).await;
+        assert_eq!(policy, CacheOnWritePolicy::Invariant);
+    }
+}
+
 impl SstEngine {
     /// Create a new SST engine instance (stateless)
     ///
@@ -450,11 +607,15 @@ impl SstEngine {
     /// This method allows for custom configuration of the SST engine components.
     /// Used internally and for testing with specific configurations.
     pub async fn new_with_config(
-        config: SstConfig,
+        mut config: SstConfig,
         filesystem: Arc<FilesystemFactory>,
         distance_compute: Arc<UnifiedDistanceCompute>,
     ) -> Result<Self> {
         info!("🌲 Creating SST storage engine (collection-agnostic singleton)");
+
+        // Before anything takes a copy of the settings.
+        let local_disk_store = shared_local_disk_store(&config, &filesystem);
+        config.cache_on_write = config.cache_on_write.settled(local_disk_store.is_some());
 
         // Create atomic coordinator for safe operations
         let atomic_coordinator = Arc::new(
@@ -594,74 +755,6 @@ impl SstEngine {
         crate::storage::engines::sst::segment_format::init_coarse_probe_settings(
             config.coarse_probe.as_ref(),
         );
-
-        static SHARED_LOCAL_DISK_STORE: std::sync::OnceLock<
-            Option<Arc<proximadb_cache::PersistentByteStore>>,
-        > = std::sync::OnceLock::new();
-        let local_disk_store = SHARED_LOCAL_DISK_STORE
-            .get_or_init(|| {
-                let path = std::env::var("PROXIMADB_CACHE_LOCAL_DISK_PATH")
-                    .ok()
-                    .filter(|path| !path.trim().is_empty())
-                    .or_else(|| config.cache_local_disk_path.clone());
-                let max_gb = std::env::var("PROXIMADB_CACHE_LOCAL_DISK_MAX_GB")
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(config.cache_local_disk_max_gb);
-                path.and_then(|path| {
-                    if path.contains("://") {
-                        tracing::warn!(
-                            "persistent PAX cache disabled: local-disk path must be a filesystem path"
-                        );
-                        return None;
-                    }
-                    if max_gb == 0 {
-                        tracing::warn!(
-                            "persistent PAX cache disabled: local-disk budget is zero GiB"
-                        );
-                        return None;
-                    }
-                    let root = std::path::PathBuf::from(path).join("pax-warm-tier-v1");
-                    let max_bytes = max_gb.saturating_mul(1024 * 1024 * 1024);
-                    match proximadb_cache::PersistentByteStore::open_shared(
-                        root,
-                        max_bytes,
-                        crate::storage::trait_components::path_resolver::storage_owner,
-                    ) {
-                        Ok(store) => {
-                            // TD-TIER-1 SC4-1: register this singleton as the
-                            // process residency store — the reservation
-                            // registry's budget bridge then arms its protection
-                            // budget (a late registration picks up the current
-                            // cell, so construction order does not matter).
-                            // First registration wins: a second engine
-                            // construction in-process keeps the original.
-                            if proximadb_cache::register_process_store(Arc::new(store.clone())) {
-                                // TD-TIER-1 SC4-4: grants restored at startup
-                                // registered their groups before this store
-                                // existed — backfill what they cover now.
-                                crate::storage::engines::sst::segment_io::spawn_warm_prefixes(
-                                    filesystem.clone(),
-                                    proximadb_cache::process_protection_prefixes(),
-                                );
-                            } else {
-                                tracing::debug!(
-                                    "TD-TIER-1 SC4-1: a persistent store was already \
-                                     registered for this process; keeping the original"
-                                );
-                            }
-                            Some(Arc::new(store))
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                "persistent PAX cache disabled: unable to open local-disk tier: {error}"
-                            );
-                            None
-                        }
-                    }
-                })
-            })
-            .clone();
 
         static SHARED_INVARIANTS_CACHE: std::sync::OnceLock<
             Option<Arc<crate::storage::engines::sst::segment_format::SegmentInvariantsCache>>,

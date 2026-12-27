@@ -21,6 +21,17 @@ Existing segments still open. Do not open new ones with an older server: it read
 a row without a vector as a vector of zeros. The same holds for HELIX segments, where
 an older server shows a stand-in vector and the property `__proximadb_no_vector`.
 
+**Changed (default):** the SST engine's local disk cache is on when a storage location
+is on S3, Azure or Google storage. It lives in `pax-cache` under the data directory and
+uses half of the free disk, at most 100 GiB. With a disk cache, a flush or merge now
+also stores the segment's quantized vectors there (`cache_on_write`, unset), and queries
+no longer add overlapping copies of them; with `cache_on_write` set to `invariant` or
+`none` they reach the disk only when a query reads all of a segment's. `cache_local_disk_max_gb = 0` in
+`[storage.sst_config]` switches it off. A cache with a configured path and no budget gets the same budget (it
+was 100 GiB); other local-only servers are unchanged. The path in `PROXIMADB_CACHE_LOCAL_DISK_PATH` is
+now locked by the server like the configured one: if it cannot be created, or another
+server holds it, the server does not start (TD-CACHE-9).
+
 ## [0.8.0] - 2026-12-26
 
 **Upgrade:** start 0.8.0 with an empty data directory or object-store prefix and

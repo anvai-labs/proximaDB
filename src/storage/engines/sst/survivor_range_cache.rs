@@ -45,7 +45,7 @@ use std::sync::Arc;
 
 use proximadb_cache::{
     CacheBudget, CacheKey, CacheKind, CacheReadOutcome, CacheScope, L2CacheStats, L2Class,
-    L2ValueStore, PersistentArcBytesL2, PersistentByteStore, TenantCache,
+    L2ValueStore, PersistentArcBytesL2, PersistentByteStore, TenantCache, canonical_location,
 };
 use proximadb_storage_filesystem_types::{FilesystemError, FsResult};
 
@@ -492,8 +492,14 @@ impl SurvivorRangeCache {
         }
     }
 
+    /// A range's name. A flush names its segment as configured (`adls://`), LIST
+    /// as the back-end does (`az://`): both must find the same bytes.
+    fn range_key(path: &str, off: u64, len: u64) -> String {
+        format!("{}:{off}:{len}", canonical_location(path))
+    }
+
     fn parent_key(path: &str, off: u64, len: u64) -> String {
-        format!("survivor-parent/{path}:{off}:{len}")
+        format!("survivor-parent/{}", Self::range_key(path, off, len))
     }
 
     fn track_hot_key(&self, scope: &CacheScope, kind: CacheKind, path: &str, off: u64, len: u64) {
@@ -524,7 +530,7 @@ impl SurvivorRangeCache {
     /// parent key lets any request tenant read exact subranges after restart.
     pub async fn seed_parent_region(&self, path: &str, off: u64, bytes: Arc<[u8]>) -> FsResult<()> {
         let len = bytes.len() as u64;
-        let key = CacheKey::shared(CacheKind::QuantizedCodes, format!("{path}:{off}:{len}"));
+        let key = CacheKey::shared(CacheKind::QuantizedCodes, Self::range_key(path, off, len));
         let weight = bytes.len().try_into().unwrap_or(u32::MAX);
         // Persist the complete region only under the range-aware parent key.
         // The exact-key TenantCache adapter would otherwise duplicate the
@@ -595,11 +601,11 @@ impl SurvivorRangeCache {
         }
         let scope = request_cache_scope();
         self.track_hot_key(&scope, kind, path, off, len);
-        let exact_key = CacheKey::with_scope(scope.clone(), kind, format!("{path}:{off}:{len}"));
+        let exact_key = CacheKey::with_scope(scope.clone(), kind, Self::range_key(path, off, len));
         let weight = len.try_into().unwrap_or(u32::MAX);
         let parent_key = CacheKey::shared(
             CacheKind::QuantizedCodes,
-            format!("{path}:{parent_off}:{parent_len}"),
+            Self::range_key(path, parent_off, parent_len),
         );
         let Ok(start) = usize::try_from(relative_off) else {
             return self.get_or_fetch(kind, path, off, len, loader).await;
@@ -644,12 +650,20 @@ impl SurvivorRangeCache {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::observability::io_trace::record_l2s(0, 1);
         }
+        // In DRAM only: ranges differ from query to query and overlap, so on disk
+        // they add up to many times the region. The disk holds whole regions.
         let result = self
             .inner
-            .get_or_load(exact_key, weight, || async {
+            .get_or_load_memory_only(exact_key, weight, || async {
                 Ok::<Arc<[u8]>, FilesystemError>(Arc::from(loader().await?))
             })
             .await;
+        if len == parent_len
+            && let Ok((region, CacheReadOutcome::Loaded)) = &result
+        {
+            self.store_region(path, parent_off, len, || region.clone())
+                .await;
+        }
         match &result {
             // CHANGED (TD-CACHEC-1): the real outcome, for io_trace too. A
             // concurrent fill or the exact-key L2 can serve this lookup; it
@@ -660,6 +674,34 @@ impl SurvivorRangeCache {
         }
         self.sync_prometheus();
         result.map(|(value, _)| value)
+    }
+
+    /// Put the whole region a query read on disk, unless it is there.
+    pub async fn store_region(
+        &self,
+        path: &str,
+        off: u64,
+        len: u64,
+        region: impl FnOnce() -> Arc<[u8]>,
+    ) {
+        let key = Self::parent_key(path, off, len);
+        if let Some(store) = &self.l2_store
+            && store.entry_len(&key).is_none()
+        {
+            // The disk is optional: the query has its bytes.
+            let _ = store.put(key, L2Class::Survivor, region()).await;
+        }
+    }
+
+    /// Whether the whole region is cached, without reading it.
+    pub async fn is_region_resident(&self, path: &str, off: u64, len: u64) -> bool {
+        let key = CacheKey::shared(CacheKind::QuantizedCodes, Self::range_key(path, off, len));
+        self.inner.peek_memory(&key).await.is_some()
+            || self.l2_store.as_ref().is_some_and(|store| {
+                store
+                    .touch_entry_len(&Self::parent_key(path, off, len))
+                    .is_some()
+            })
     }
 
     pub fn l2_stats(&self) -> L2CacheStats {
@@ -681,6 +723,7 @@ impl SurvivorRangeCache {
     /// tenants, all kinds — the file is gone). Called by compaction after it
     /// deletes an input file; keys are `{path}:{off}:{len}`.
     pub async fn purge_path(&self, path: &str) -> usize {
+        let path = canonical_location(path);
         let prefix = format!("{path}:");
         let mut removed = self
             .inner
@@ -700,7 +743,7 @@ impl SurvivorRangeCache {
         }
         if let Ok(mut hot) = self.hot_keys.lock() {
             for keys in hot.values_mut() {
-                keys.retain(|key, _| key.p != path);
+                keys.retain(|key, _| canonical_location(&key.p) != path);
             }
             hot.retain(|_, keys| !keys.is_empty());
         }
@@ -710,22 +753,24 @@ impl SurvivorRangeCache {
     /// Remove every range below a retired collection directory while
     /// preserving sibling collections that merely share a textual prefix.
     pub async fn purge_prefix(&self, path_prefix: &str) -> usize {
-        let prefix = format!("{}/", path_prefix.trim_end_matches('/'));
+        let prefix = canonical_location(&format!("{}/", path_prefix.trim_end_matches('/')));
         let mut removed = self
             .inner
             .purge_where(|key| key.key.starts_with(&prefix))
             .await;
         if let Some(store) = &self.l2_store {
+            let parent_prefix = format!("survivor-parent/{prefix}");
+            let exact_marker = format!(":{prefix}");
             removed += store
                 .remove_where(|key| {
-                    (key.starts_with("survivor-parent/") || key.starts_with("survivor-exact/"))
-                        && key.contains(&prefix)
+                    key.starts_with(&parent_prefix)
+                        || (key.starts_with("survivor-exact/") && key.contains(&exact_marker))
                 })
                 .await;
         }
         if let Ok(mut hot) = self.hot_keys.lock() {
             for keys in hot.values_mut() {
-                keys.retain(|key, _| !key.p.starts_with(&prefix));
+                keys.retain(|key, _| !canonical_location(&key.p).starts_with(&prefix));
             }
             hot.retain(|_, keys| !keys.is_empty());
         }
@@ -755,6 +800,24 @@ impl SurvivorRangeCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = FsResult<Vec<u8>>>,
     {
+        self.load_exact(kind, path, off, len, true, loader).await
+    }
+
+    /// [`Self::get_or_fetch`], with the choice whether a loaded range also goes
+    /// to the disk cache.
+    async fn load_exact<F, Fut>(
+        &self,
+        kind: CacheKind,
+        path: &str,
+        off: u64,
+        len: u64,
+        on_disk: bool,
+        loader: F,
+    ) -> FsResult<Arc<[u8]>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = FsResult<Vec<u8>>>,
+    {
         // TD-CACHE-3 S1: attribute the entry to the requesting tenant (ambient
         // from the per-request io_trace scope; falls back to the shared pool id
         // outside a scope). Enables per-tenant hit/miss/bytes stats and the
@@ -763,16 +826,18 @@ impl SurvivorRangeCache {
         // TD-CACHE-1 S2: count this range toward the tenant's warm set (the
         // shutdown manifest's source). Bounded map; low-hit half pruned at cap.
         self.track_hot_key(&scope, kind, path, off, len);
-        let key = CacheKey::with_scope(scope.clone(), kind, format!("{path}:{off}:{len}"));
+        let key = CacheKey::with_scope(scope.clone(), kind, Self::range_key(path, off, len));
         // Ranges are ≤ a few MiB; cap the weight at u32::MAX defensively.
         let weight: u32 = len.try_into().unwrap_or(u32::MAX);
-        let result = self
-            .inner
-            .get_or_load(key, weight, || async {
-                let bytes = loader().await?;
-                Ok::<Arc<[u8]>, FilesystemError>(Arc::from(bytes))
-            })
-            .await;
+        let load = || async {
+            let bytes = loader().await?;
+            Ok::<Arc<[u8]>, FilesystemError>(Arc::from(bytes))
+        };
+        let result = if on_disk {
+            self.inner.get_or_load(key, weight, load).await
+        } else {
+            self.inner.get_or_load_memory_only(key, weight, load).await
+        };
         // Unchanged: this seam has never recorded a failed load.
         if let Ok((_, outcome)) = &result {
             record_lookup(&scope, *outcome);
@@ -803,7 +868,7 @@ impl SurvivorRangeCache {
     /// fail-safe the DRAM race already had.
     pub async fn is_exact_resident(&self, kind: CacheKind, path: &str, off: u64, len: u64) -> bool {
         let scope = request_cache_scope();
-        let key = CacheKey::with_scope(scope, kind, format!("{path}:{off}:{len}"));
+        let key = CacheKey::with_scope(scope, kind, Self::range_key(path, off, len));
         if self.inner.peek_memory(&key).await.is_some() {
             return true;
         }
@@ -831,9 +896,8 @@ impl SurvivorRangeCache {
     /// 1. exact-range L1 (the `{path}:{off}:{len}` scoped key);
     /// 2. parent-region L1 slice (the write-time seed key);
     /// 3. parent-key L2 range (`survivor-parent/…`, covering seeds);
-    /// 4. **exact-key L2** (`persistent_key(L2_EXACT_NAMESPACE)`) — the
-    ///    clustered-loop loaders persist under exact keys via `get_or_load`'s
-    ///    write-through; without this step a RAM-only peek classifies
+    /// 4. **exact-key L2** (`persistent_key(L2_EXACT_NAMESPACE)`) — a range
+    ///    [`Self::get_or_fetch`] wrote; without this step a RAM-only peek classifies
     ///    L1-evicted-but-L2-resident ranges as cold and re-GETs them from the
     ///    object store (a warm-phase billing regression). Probed through the
     ///    RAW `PersistentByteStore` (never the traced wrapper) so no io_trace
@@ -852,7 +916,7 @@ impl SurvivorRangeCache {
     ) -> Option<Arc<[u8]>> {
         let scope = request_cache_scope();
         // 1. Exact-range L1 (same key get_or_fetch_in_parent builds).
-        let exact_key = CacheKey::with_scope(scope.clone(), kind, format!("{path}:{off}:{len}"));
+        let exact_key = CacheKey::with_scope(scope.clone(), kind, Self::range_key(path, off, len));
         if let Some(bytes) = self.inner.peek_memory(&exact_key).await {
             return Some(bytes);
         }
@@ -867,7 +931,7 @@ impl SurvivorRangeCache {
         }
         let parent_key = CacheKey::shared(
             CacheKind::QuantizedCodes,
-            format!("{path}:{parent_off}:{parent_len}"),
+            Self::range_key(path, parent_off, parent_len),
         );
         let Ok(start) = usize::try_from(relative_off) else {
             return self.peek_exact_l2(&exact_key, len).await;
@@ -894,7 +958,7 @@ impl SurvivorRangeCache {
         {
             return Some(bytes);
         }
-        // 4. Exact-key L2 (clustered-loop loader write-through entries).
+        // 4. Exact-key L2 (a range `get_or_fetch` wrote).
         self.peek_exact_l2(&exact_key, len).await
     }
 
@@ -938,8 +1002,15 @@ impl SurvivorRangeCache {
     /// TD-CACHE-1 S2: replay a warm entry — a coalesced read-through load of
     /// the range so post-restart queries hit DRAM. The caller supplies the
     /// loader (a ranged GET); a missing/compacted-away segment simply errors
-    /// into a skip. Returns whether the entry loaded.
-    pub async fn replay_entry<F, Fut>(&self, entry: &WarmKey, loader: F) -> bool
+    /// into a skip. `region` is the offset and length of the segment's quantized
+    /// vectors: a range of them comes from the disk when the region is there.
+    /// Returns whether the entry loaded.
+    pub async fn replay_entry<F, Fut>(
+        &self,
+        entry: &WarmKey,
+        region: Option<(u64, u64)>,
+        loader: F,
+    ) -> bool
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = FsResult<Vec<u8>>>,
@@ -949,9 +1020,19 @@ impl SurvivorRangeCache {
         } else {
             CacheKind::Other
         };
-        self.get_or_fetch(kind, &entry.p, entry.o, entry.l, loader)
-            .await
-            .is_ok()
+        let (path, off, len) = (&entry.p, entry.o, entry.l);
+        match region {
+            Some((region_off, region_len)) if kind == CacheKind::QuantizedCodes => {
+                self.get_or_fetch_in_parent(kind, path, off, len, region_off, region_len, loader)
+                    .await
+            }
+            // An SQ8 range overlaps others: DRAM only.
+            _ => {
+                let on_disk = kind == CacheKind::Other;
+                self.load_exact(kind, path, off, len, on_disk, loader).await
+            }
+        }
+        .is_ok()
     }
 
     /// TD-METRICS-1: mirror the `TenantCache` hit/miss/bytes atomics into the
@@ -1110,6 +1191,91 @@ pub(crate) mod tests {
             .expect("loader after invalidation");
         assert_eq!(bytes.as_ref(), &[99; 4]);
         assert_eq!(loads.load(Ordering::SeqCst), 1);
+    }
+
+    /// A flush names its segment `adls://`, LIST names it `az://`.
+    #[tokio::test]
+    async fn a_segment_is_one_entry_under_every_spelling_of_its_location() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = Arc::new(PersistentByteStore::open(dir.path(), 1 << 20).expect("open"));
+        let resident = |store: &Arc<PersistentByteStore>| {
+            let cache =
+                SurvivorRangeCache::with_resolver_and_l2(1 << 20, None, Some(store.clone()));
+            async move {
+                let kind = CacheKind::QuantizedCodes;
+                let bytes = cache.peek_parent_residency(kind, "az://c/t/7/a.pax", 8, 8, 0, 64);
+                bytes.await.is_some()
+            }
+        };
+        let cache = SurvivorRangeCache::with_resolver_and_l2(1 << 20, None, Some(store.clone()));
+        for purge_all in [false, true] {
+            let region = Arc::from(vec![7; 64]);
+            cache
+                .seed_parent_region("adls://c/t/7/a.pax", 0, region)
+                .await
+                .expect("seed");
+            assert!(resident(&store).await);
+            let removed = if purge_all {
+                cache.purge_prefix("abfs://c/t/7").await
+            } else {
+                cache.purge_path("azure://c/t/7/a.pax").await
+            };
+            assert_eq!(removed, 2, "the copy in DRAM and the one on disk");
+            assert!(!resident(&store).await);
+        }
+    }
+
+    /// Measured before the rule: 200 queries left 4 GB of overlapping ranges of a
+    /// 404 MB segment on disk.
+    #[tokio::test]
+    async fn the_disk_holds_whole_regions_never_the_ranges_of_queries() {
+        let dir = tempfile::tempdir().expect("test tempdir");
+        let store = Arc::new(PersistentByteStore::open(dir.path(), 1 << 20).expect("open"));
+        let cache = SurvivorRangeCache::with_resolver_and_l2(1 << 20, None, Some(store.clone()));
+        let kind = CacheKind::QuantizedCodes;
+        let fetch = |cache: Arc<SurvivorRangeCache>, off: u64, len: u64| async move {
+            let load = || async move { Ok(vec![7; len as usize]) };
+            cache
+                .get_or_fetch_in_parent(kind, "seg.pax", off, len, 100, 64, load)
+                .await
+                .expect("range")
+        };
+        let cache = Arc::new(cache);
+        fetch(cache.clone(), 100, 40).await;
+        fetch(cache.clone(), 110, 40).await;
+        let warm = WarmKey {
+            k: 0,
+            p: "seg.pax".to_string(),
+            o: 120,
+            l: 40,
+        };
+        assert!(
+            cache
+                .replay_entry(&warm, Some((100, 64)), || async { Ok(vec![7; 40]) })
+                .await
+        );
+        assert_eq!(store.entry_count(), 0, "overlapping ranges stay in DRAM");
+        for off in [100, 110, 120] {
+            let resident = cache.peek_parent_residency(kind, "seg.pax", off, 40, 100, 64);
+            assert!(resident.await.is_some(), "{off} is served from DRAM");
+        }
+
+        for (off, len) in [(100, 32), (132, 32)] {
+            fetch(cache.clone(), off, len).await;
+        }
+        assert_eq!(store.entry_count(), 0, "nor a region read in parts");
+        assert!(!cache.is_region_resident("seg.pax", 100, 64).await);
+        cache
+            .store_region("seg.pax", 100, 64, || Arc::from(vec![7; 64]))
+            .await;
+        assert!(cache.is_region_resident("seg.pax", 100, 64).await);
+        assert_eq!(store.entry_count(), 1, "until its reader has all of it");
+        cache.purge_path("seg.pax").await;
+        fetch(cache.clone(), 100, 64).await;
+        assert_eq!(store.entry_count(), 1, "a whole region is stored once");
+        let restarted = SurvivorRangeCache::with_resolver_and_l2(1 << 20, None, Some(store));
+        let resident = restarted.peek_parent_residency(kind, "seg.pax", 130, 20, 100, 64);
+        assert!(resident.await.is_some(), "and serves any range of it");
     }
 
     /// TD-CACHE-3 S2 e2e (survivor level): tenant A's tier floor is pinned —
@@ -1342,14 +1508,14 @@ pub(crate) mod tests {
         let entry = keys[0].clone();
         assert!(
             fresh
-                .replay_entry(&entry, || async { Ok(vec![9u8; 8]) })
+                .replay_entry(&entry, None, || async { Ok(vec![9u8; 8]) })
                 .await
         );
         let loaded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let l2 = loaded.clone();
         assert!(
             fresh
-                .replay_entry(&entry, move || {
+                .replay_entry(&entry, None, move || {
                     let l = l2.clone();
                     async move {
                         l.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1495,8 +1661,8 @@ pub(crate) mod tests {
     /// TD-RDSTRAT-12 §3 round 4: `peek_parent_residency` must see EVERY tier
     /// `get_or_fetch_in_parent` can serve without its loader — exact L1,
     /// parent L1 (write-time seed), parent L2 (seed across a cache restart),
-    /// and exact-key L2 (clustered-loop loader write-through after an L1
-    /// eviction/restart). Dropping any probe step flips that tier to `None`
+    /// and exact-key L2 (a range [`SurvivorRangeCache::get_or_fetch`] wrote,
+    /// after an L1 eviction/restart). Dropping any probe step flips that tier to `None`
     /// and the batch planner would re-GET resident ranges.
     #[tokio::test]
     async fn peek_parent_residency_matches_get_or_fetch_in_parent_residency_tiers() {
@@ -1556,7 +1722,13 @@ pub(crate) mod tests {
             "tier parent-L2 must be visible to the peek after restart"
         );
 
-        // Tier: exact-key L2 (loader write-through; L1 empty after restart).
+        // Tier: exact-key L2 (written by `get_or_fetch`; L1 empty after restart).
+        cache3
+            .get_or_fetch(CacheKind::QuantizedCodes, "seg.pax", 256, 512, || async {
+                Ok(vec![9u8; 512])
+            })
+            .await
+            .expect("write the exact range");
         let cache4 = SurvivorRangeCache::with_resolver_and_l2(1 << 20, None, Some(store.clone()));
         assert!(
             cache4
