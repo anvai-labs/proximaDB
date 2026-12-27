@@ -598,11 +598,13 @@ def _find_removed_engine_misclassifications(
 def check_stated_tiers(p: Path, rules: DerivedRules, root: Path = ROOT) -> list[str]:
     """Rule 3c: a page that states a tier for an engine states the contract's tier."""
     try:
-        text = p.read_text(encoding="utf-8", errors="replace")
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as exc:
         return [f"{rel(p, root)}: could not read: {exc}"]
-    lines = text.splitlines()
-    rel_p = rel(p, root)
+    return stated_tier_violations(rel(p, root), lines, rules)
+
+
+def stated_tier_violations(rel_p: str, lines: list[str], rules: DerivedRules) -> list[str]:
     violations: list[str] = []
     for eng, tier in rules.tiered_engines.items():
         for line_no, stated in _find_stated_tier_mismatches(lines, eng, tier):
@@ -637,7 +639,7 @@ def check_file(p: Path, rules: DerivedRules, root: Path = ROOT) -> list[str]:
     lines = text.splitlines()
     rel_p = rel(p, root)
     violations: list[str] = []
-    violations.extend(check_stated_tiers(p, rules, root=root))
+    violations.extend(stated_tier_violations(rel_p, lines, rules))
 
     # Rule 1: retired graph engines only in allow-listed files.
     if rules.retired_re is not None and Path(rel_p) not in RETIRED_ALLOW:
