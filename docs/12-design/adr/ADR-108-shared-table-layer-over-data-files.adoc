@@ -87,9 +87,9 @@ object, not in catalog records.
 Per file:
 
 * key, size, ETag, file layout (`pax`, `parquet`, …) and its version;
-* row count; the lowest and highest **commit sequence** of the rows in it;
-* a **row-id base**, so a row has one coordinate (file, position) that deletes, indexes and
-  column groups all use;
+* row count; the lowest and highest **commit sequence** of the rows in it, derived from the
+  rows (see below);
+* the range of **row ids** it holds;
 * statistics by the one contract of ADR-042 (bounds, null counts, sort order), enough to prune
   the file without opening it, and the byte ranges a reader needs first (for PAX the regions,
   for Parquet the footer) so that the first request to the file is a data request;
@@ -112,8 +112,33 @@ the manifest names; they are not copied into the manifest. Today each flush rewr
 centroid directory and its ingest bytes grew about quadratically with the number of flushes
 (TD-PAXMETA-1); a manifest that held centroids would inherit that on every commit.
 
+**Commit sequence, per row.** Every row carries the sequence of the commit that made it, as a
+system column; a file in which all rows share one may state it once in the entry. A compaction
+keeps it. The range per file only prunes: after a compaction has merged files, ranges overlap
+and the newer of two copies can be told only by the row's own sequence. It is the sequence of
+the whole commit: all rows of a transaction's group frame carry the group's last sequence, and
+a snapshot covers whole groups only, so no snapshot shows half a transaction.
+
+**A sequence is valid in one named log.** Today the SQL WAL and the vector write buffer count
+separately and their numbers cannot be compared. A manifest names the log its sequences belong
+to. One sequence across modalities needs one log (CLAUDE.md mandate 18, TD-WAL-2, ADR-105 D4)
+and is not delivered by this layer.
+
+**Row id.** A row has a stable row id, a value and not an offset, so that re-clustering one
+column group does not rewrite the others. A column group that is not stored in row-id order
+stores the ids. A deletion vector is per file, by position in that file.
+
+**The manifest object describes itself**: its snapshot id, its parent, its log and the highest
+sequence it covers. If the catalog's log is lost, a rebuild takes the newest manifest per table
+whose parent chain is whole; files that no such manifest names cannot be told apart from
+orphans and compacted inputs by a listing, and rows committed after that manifest are recovered
+only as far as the data WAL still holds them. What a file says about itself (rows, extents,
+statistics) still wins over a copy of it in the manifest, as ADR-098 D2 has it; which files
+belong to the table is decided by the manifest alone.
+
 Three rules of the record itself, carried over from the flush fix for properties (TD-PROPS-1):
-the stored tree is the truth and keeps the type of each value, and typed columns are copies
+the file rebuilds the exact record with the type of each value, a typed column that is not
+exact is never the only copy, and typed columns are copies
 that may only prune; one record type (`ProximaRecord`) from the WAL to the file; a reader
 refuses a file it cannot decode, by name.
 
@@ -127,15 +152,20 @@ tombstones and expiry (CLAUDE.md mandate 16); a unit in milliseconds is not writ
   extents, because that sets the number and size of ranged reads, and the disk cache depends on
   a query reading the same region each time (TD-CACHE-9).
 * **Parquet, one dialect**, for everything else: the writer and policy that spill files and
-  warehouse tables already share (`proxima_arrow`, `ParquetWritePolicy`), holding the full
-  record.
+  warehouse tables already share (`proxima_arrow`, `ParquetWritePolicy`), extended to hold the
+  full record. Today it has no column for labels, edge fields, actor, origin or the record
+  version; they are added before NOVA is merged, or the merge swaps one gap for another.
 
-NOVA's private writer, sidecar and readers merge into that one dialect. NOVA stops being an
+NOVA's private writer, its `nova_meta` statistics and its readers merge into that one dialect;
+its quantized columns are dropped, since a searched column group is a PAX group. NOVA stops being an
 engine with a format of its own and becomes the Parquet layout under the shared layer. Until
 that is done NOVA stays Experimental and its writer receives fixes only.
 
-A table may have column groups in both layouts, aligned on the row id. Adding an embedding to a
-table then writes a new column group and rewrites nothing.
+A table may have column groups in both layouts, joined by the row id. A second PAX group for
+another embedding has its own cell order, so it stores the row ids. Adding an embedding then
+writes a new column group and rewrites nothing; the price is a join by row id when a row is
+fetched, and it is counted in §5. Today PAX's footer can count several embeddings, but the
+compaction spill and the exact polish refuse or skip more than one.
 
 ADR-094 D1 changes from "the landing format is chosen by modality" to "the layout of a column
 group is chosen by how it is read". One physical copy per table still holds.
@@ -149,7 +179,9 @@ each table it covers and the highest sequence each covers.
   committed by its group frame in the data WAL; its rows reach files at a flush.
 * **Order:** files durable, then the catalog record, then the data WAL may be truncated up to
   the sequence the record covers. A crash between the first two leaves files that no snapshot
-  names (orphans, removed by ADR-106's job) and a WAL that still holds the rows.
+  names and a WAL that still holds the rows. Such orphans are removed by ADR-106's job, which
+  never removes a file of a commit still in progress: a flush records its intent before it
+  writes, and a file is an orphan only when its intent has ended without a commit.
 * While the catalog cannot confirm a record, the WAL batches stay and the files stay invisible,
   with the three states of ADR-106 D2.
 * **One writer.** With one writer process and the catalog's log on a local durable volume the
@@ -202,28 +234,38 @@ are the starting types; one of them remains (CLAUDE.md mandate 19).
 
 === D6 — HELIX and any further file convergence are decided by measurement
 
-HELIX stays Experimental and frozen. A Hilbert sort order on PAX is measured against HELIX
-(recall, requests, bytes per query on an object store). The engine is retired only on that
-result and the owner's word. The same holds for moving graph adjacency and time series onto the
+HELIX stays Experimental and frozen. Three arms are measured on the same rows: PAX with its
+cells (the incumbent), PAX with a Hilbert sort order, and HELIX. Requests, bytes and latency are
+compared at equal recall@10 (0.90, 0.95, 0.99) against an exact f32 baseline, after a flush and
+after a compaction, on at least one million rows of a real embedding set beside a synthetic
+one, with and without a selective filter, on an object store. HELIX is measured in a working
+state: either its two compaction faults (TD-HELIX-4, and the unreliable ranges after a
+compaction) are fixed first, which the freeze then allows, or it is measured on flushed files
+only and the report says so. The margin HELIX must win by to stay is written down before the
+run. The engine is retired only on that result and the owner's word. The same holds for moving graph adjacency and time series onto the
 two layouts: graph analytics and time series fit a sort order plus an index object by the
 evidence in §7; a transactional graph may not. ADR-099 D5 stays the rule for reopening.
 
 === D7 — What stays outside the layer
 
 The WAL, the memtable and the caches. They are versioned against a snapshot by commit sequence
-(ADR-105 D5's read token) and are not table files. No evidence found supports serving
+and are not table files. ADR-105 D5's read token (catalog snapshot, LSN) becomes: the table
+snapshots named by one catalog record, plus a sequence in each log concerned. The manifest is
+what answers D5's "every provider reports the LSN it covers". No evidence found supports serving
 latency-critical point writes from immutable files on object storage.
 
 == 3. The sentences this amends
 
 * ADR-098 S10: "The catalog holds identity, schema, layouts, statistics summaries and pointers
-  — **never per-file or per-segment lists**". Kept as written for catalog records. Added: the
-  pointer for a table refers to a manifest object that holds the file list.
+  — **never per-file or per-segment lists**". Kept as written for catalog records, and its
+  continuation "it grows with tables, not with data" stays true. Added: the pointer for a table
+  refers to a manifest object that holds the file list.
 * ADR-098 D2: the PXCD directory is "never authoritative". Changed: its per-file facts move
   into the manifest and its models and centroids become an index object the manifest names; the
   listing no longer overrules either.
 * ADR-098: "no storage-format pivot is warranted". Kept: no file format is replaced here.
-* ADR-063 D4: the listing is the authority for the files of a collection. Changed by D1.
+* ADR-063 D4: the listing is the authority for the files of a collection. Changed by D1,
+  together with the line in ADR-098's header that calls that rule "mode-independent".
 * ADR-094 D1: changed as stated in D3.
 * ADR-026 (Proposed): "Do NOT retire NOVA/VIPER/HELIX". For NOVA superseded by D3 (its format,
   not its users: a NOVA collection becomes a Parquet-layout table); for HELIX by D6.
@@ -241,6 +283,11 @@ is not affected. The rule is in the agent rule seeds (`docs/agent-rules/`).
   today and with a delta record; the commits per second one account can make.
 . Requests per flush today and with a manifest (recorded today: 3 PUT, 2 LIST, 3 GET, 1 DELETE
   for a first small flush on the fake S3 provider).
+. Requests and bytes per flush to find the older copy of each row it writes, at 10, 100 and
+  1,000 files, for new ids and for updates, with and without a key index. PAX has an optional
+  id-to-position region; Parquet and HELIX files have none. This number can move the writing of
+  the delete pointer from the flush to the compaction.
+. The cost of fetching a row whose column groups are joined by row id.
 . Size of a manifest at 10, 100 and 1,000 files, and the requests of a cold first query with
   it, split by what each request reads (listing, directory, header, footer, data).
 . Cold search requests with the delete pointer in the manifest against today's lookup of newer
@@ -250,13 +297,14 @@ is not affected. The rule is in the agent rule seeds (`docs/agent-rules/`).
 
 == 6. Slices, in order
 
-. Commit sequence in every flushed file and in spill files; no unit but nanoseconds.
+. Commit sequence, of the whole commit, per row in every flushed file and spill file, kept by
+  compaction; no unit but nanoseconds.
 . Manifest and snapshot for SST: PXCD's file facts move into the manifest and its models and
   centroids become an index object the manifest names; the catalog record is the
   commit, one step adopts the files already there. Flush, compaction, recovery and drop commit
   through it. (The earlier attempt, #2589, was reverted over publication order and ownership
   between two servers: D4 answers both.)
-. One Parquet dialect: NOVA merged into the shared writer with the full record; spill files
+. One Parquet dialect: the shared writer extended to the full record, then NOVA merged into it; spill files
   under the manifest.
 . Deletes at the table level: deletion vectors named by the manifest for every layout.
 . Manifest entries as units of work (ADR-103's first remote route).
