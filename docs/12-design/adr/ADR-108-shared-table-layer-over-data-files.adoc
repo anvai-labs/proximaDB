@@ -288,7 +288,10 @@ is not affected. The rule is in the agent rule seeds (`docs/agent-rules/`).
 . Requests and bytes per flush to find the older copy of each row it writes, at 10, 100 and
   1,000 files, for new ids and for updates, with and without a key index. PAX has an optional
   id-to-position region; Parquet and HELIX files have none. This number can move the writing of
-  the delete pointer from the flush to the compaction.
+  the delete pointer from the flush to the compaction. If it does, D5 changes in the same step:
+  a file is marked as having unmarked older copies, a table with such a file is not offered to
+  the remote route unless the unit carries the ids that later files supersede in it, and the
+  local search keeps today's lookup of newer copies.
 . The cost of fetching a row whose column groups are joined by row id.
 . Size of a manifest at 10, 100 and 1,000 files, and the requests of a cold first query with
   it, split by what each request reads (listing, directory, header, footer, data).
