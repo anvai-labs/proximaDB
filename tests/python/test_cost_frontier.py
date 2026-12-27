@@ -1,0 +1,294 @@
+"""Contracts of the settings grid and of the frontier computed from it."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+BENCH = Path(__file__).resolve().parents[2] / "scripts" / "bench"
+
+
+def load(name: str):
+    spec = importlib.util.spec_from_file_location(name, BENCH / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+HARNESS = load("sift1m_get_reduction")
+FRONTIER = load("cost_frontier")
+TOLERANCE = {"usd_per_million_queries": 0.03, "recall": 0.002, "p95_ms": 0.05}
+
+
+def grid_point(settings: dict, *, recall: float, p95: float, cpu, kinds: dict) -> dict:
+    return {
+        "phase": "grid-000-cold",
+        "state": "cold",
+        "top_k": 10,
+        "settings": settings,
+        "query_count": 100,
+        "queries_path": "q",
+        "groundtruth": "t",
+        "recall_at_k": recall,
+        "latency_ms": {"p50": p95 / 2, "p95": p95},
+        "bytes_per_query": 1e6,
+        "startup": {"requests_by_kind": {"list_page": 2}},
+        "server_process": {"cpu_seconds": cpu},
+        "provider": {"requests_by_kind": kinds},
+    }
+
+
+def write_run(path: Path, grid: list[dict], binary: str = "one") -> Path:
+    run = {
+        "status": "pass",
+        "binary": {"sha256": binary},
+        "machine": {"cpu_model": "m", "cpus": 4},
+        "probe_policy": {"search_filters_override": None},
+        "dataset": {
+            "base": "/d/a.fvecs",
+            "measured_rows": 9,
+            "query_count": 100,
+            "queries_path": "q",
+            "groundtruth": "t",
+        },
+        "filesystem_profile": {"storage_url": "s3://bucket/prefix"},
+        "grid": grid,
+    }
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(run))
+    return path
+
+
+def frontier(*arguments: str) -> int:
+    with patch.object(sys, "argv", ["cost_frontier", *arguments]):
+        return FRONTIER.main()
+
+
+def test_provider_usage_is_the_difference_by_kind_over_all_owners() -> None:
+    name = "proximadb_object_store_provider_requests_total"
+    before = f'{name}{{tenant_id="a",kind="put",status="2xx"}} 2\n'
+    after = (
+        f'{name}{{tenant_id="a",kind="put",status="2xx"}} 5\n'
+        f'{name}{{kind="put",tenant_id="_operator",status="5xx"}} 1\n'
+        f'{name}{{tenant_id="a",kind="get",status="2xx"}} 7\n'
+        'proximadb_object_store_provider_bytes_total{direction="in",tier=""} 9\n'
+    )
+    assert HARNESS.provider_usage(before, after) == {
+        "requests_by_kind": {"get": 7.0, "put": 4.0},
+        "requests_by_status": {"2xx": 10.0, "5xx": 1.0},
+        "requests_by_reason": {},
+        "bytes_by_direction": {"in": 9.0},
+    }
+    assert HARNESS.provider_usage(after, after)["requests_by_kind"] == {}
+
+
+def test_each_stage_holds_only_its_own_work() -> None:
+    def scraped(puts: int, flushes: int) -> dict:
+        text = (
+            f'proximadb_object_store_provider_requests_total{{kind="put"}} {puts}\n'
+            f'proximadb_wal_flush_total{{result="success"}} {flushes}\n'
+        )
+        return {**HARNESS.parse_prometheus(text), "_text": text}
+
+    ledger = HARNESS.StageLedger("http://server", 1)
+    with (
+        patch.object(HARNESS, "scrape", side_effect=[scraped(3, 0), scraped(11, 2)]),
+        patch.object(ledger, "_cpu_seconds", side_effect=[1.5, 4.0]),
+    ):
+        ledger.mark("start")
+        ledger.mark("load")
+    assert ledger.stages["start"]["requests_by_kind"] == {"put": 3.0}
+    assert ledger.stages["load"]["requests_by_kind"] == {"put": 8.0}
+    assert ledger.stages["load"]["flushes_by_result"] == {"success": 2}
+    assert [stage["cpu_seconds"] for stage in ledger.stages.values()] == [1.5, 2.5]
+
+
+def test_the_grid_is_every_combination_and_leaves_defaults_out_of_the_request() -> None:
+    grid = HARNESS.query_grid("default,8", "default,20", "10,100", "warm,cold")
+    assert len(grid) == 16
+    assert grid[0] == {"state": "warm", "top_k": 10, "settings": {}}
+    assert grid[3]["settings"] == {"nprobe": 8, "shortlist_multiplier": 20}
+    for wrong in (
+        ("0", "1", "10", "warm"),
+        ("8,8", "1", "10", "warm"),
+        ("8", "1", "10", "hot"),
+    ):
+        with pytest.raises(SystemExit):
+            HARNESS.query_grid(*wrong)
+
+
+def test_the_request_carries_the_settings_of_its_point() -> None:
+    bodies = []
+
+    def request(_url, *, method, body, timeout):
+        bodies.append(body)
+        return {"results": [{"id": "v1"}]}
+
+    metrics = dict.fromkeys(HARNESS.METRICS, 0.0)
+    with (
+        patch.object(HARNESS, "read_vectors", return_value=[[0.5]]),
+        patch.object(HARNESS, "read_truth_ids", return_value=[[1]]),
+        patch.object(HARNESS, "scrape", return_value=metrics),
+        patch.object(HARNESS, "request_json", side_effect=request),
+    ):
+        HARNESS.run_query_sweep(
+            "http://s",
+            "1",
+            Path("q"),
+            Path("t"),
+            0,
+            1,
+            1,
+            "p",
+            request_settings={"nprobe": 8},
+        )
+    assert bodies == [{"vector": [0.5], "top_k": 1, "nprobe": 8}]
+
+
+def test_a_warm_point_starts_from_the_snapshot_not_from_the_point_before(
+    tmp_path: Path,
+) -> None:
+    snapshot, cache = tmp_path / "snapshot", tmp_path / "cache"
+    snapshot.mkdir()
+    (snapshot / "kept").write_text("1")
+    cache.mkdir()
+    (cache / "left-by-the-last-point").write_text("2")
+    HARNESS.restore_directory(snapshot, cache)
+    assert [entry.name for entry in cache.iterdir()] == ["kept"]
+
+
+def test_requests_are_priced_by_class_and_an_unknown_kind_as_a_write() -> None:
+    kinds = {"get_range": 1e6, "head": 1e6, "put": 1e6, "delete": 1e6, "new_kind": 1e6}
+    assert FRONTIER.request_usd(kinds, 0.4, 5.0) == pytest.approx(0.4 * 2 + 5.0 * 2)
+
+
+def row(cost: float, recall: float, p95: float, **more) -> dict:
+    return {
+        "usd_per_million_queries": cost,
+        "recall": recall,
+        "p95_ms": p95,
+        **dict.fromkeys(FRONTIER.COMPARED_WITHIN, "same"),
+        "run": f"{cost}",
+        "nprobe": None,
+        "shortlist_multiplier": None,
+        **more,
+    }
+
+
+def test_a_gap_inside_the_tolerance_neither_beats_nor_protects() -> None:
+    base = row(10, 0.98, 100)
+    assert FRONTIER.dominates(row(5, 0.98, 100), base, TOLERANCE)
+    # Half the cost, and slower or less exact by noise only.
+    assert FRONTIER.dominates(row(5, 0.98, 100.1), base, TOLERANCE)
+    assert FRONTIER.dominates(row(5, 0.9799, 100), base, TOLERANCE)
+    assert not FRONTIER.dominates(row(9.9, 0.98, 100), base, TOLERANCE)
+    # A trade: cheaper, and really less exact or slower.
+    assert not FRONTIER.dominates(row(5, 0.97, 100), base, TOLERANCE)
+    assert not FRONTIER.dominates(row(5, 0.98, 110), base, TOLERANCE)
+
+
+def test_points_that_beat_each_other_in_a_circle_leave_one() -> None:
+    a, b, c = row(104, 0.983, 93), row(102, 0.980, 90), row(100, 0.9815, 96)
+    for better, worse in ((a, b), (b, c), (c, a)):
+        assert FRONTIER.dominates(better, worse, TOLERANCE)
+        assert not FRONTIER.dominates(worse, better, TOLERANCE)
+    FRONTIER.mark_frontier([a, b, c], TOLERANCE)
+    assert [point["dominated_by"] is None for point in (a, b, c)] == [
+        False,
+        True,
+        False,
+    ]
+
+
+def test_small_gaps_do_not_add_up_to_drop_the_most_exact_point() -> None:
+    chain = [row(10, 0.983, 100), row(9, 0.9815, 100), row(8, 0.980, 100)]
+    FRONTIER.mark_frontier(chain, TOLERANCE)
+    assert [point["dominated_by"] is None for point in chain] == [True, False, True]
+    ladder = [row(10 - step, 0.99 - 0.0015 * step, 100) for step in range(6)]
+    kept = FRONTIER.frontier_of(ladder, TOLERANCE)
+    assert max(point["recall"] for point in kept) >= 0.99 - TOLERANCE["recall"]
+    for point in ladder:
+        assert any(point is o or FRONTIER.dominates(o, point, TOLERANCE) for o in kept)
+
+
+def test_points_of_another_store_state_or_query_set_are_not_compared() -> None:
+    for name in FRONTIER.COMPARED_WITHIN:
+        rows = [row(5, 0.98, 100), row(10, 0.98, 100, **{name: "other"})]
+        FRONTIER.mark_frontier(rows, TOLERANCE)
+        assert [point["dominated_by"] for point in rows] == [None, None], name
+
+
+def test_the_table_prices_the_points_and_names_the_run_that_beats_one(
+    tmp_path: Path, capsys
+) -> None:
+    default = write_run(
+        tmp_path / "default" / "result.json",
+        [grid_point({}, recall=0.98, p95=100, cpu=1.0, kinds={"get": 200})],
+    )
+    tuned = write_run(
+        tmp_path / "tuned" / "result.json",
+        [grid_point({"nprobe": 8}, recall=0.98, p95=90, cpu=0.5, kinds={"get": 100})],
+    )
+    out = tmp_path / "rows.json"
+    prices = ("--vcpu-hour", "0.036", "--utilization", "0.5", "--json", str(out))
+    assert frontier(str(default), str(tuned), *prices) == 0
+    cheap, dear = json.loads(out.read_text())
+    # 100 queries: 2 GETs and 10 ms of CPU each.
+    assert dear["usd_requests"] == pytest.approx(0.8)
+    assert dear["usd_compute"] == pytest.approx(0.2)
+    assert dear["dominated_by"] == "tuned: nprobe 8 / shortlist default"
+    assert cheap["dominated_by"] is None
+    assert "frontier" in capsys.readouterr().out
+
+    write_run(
+        tuned, [grid_point({}, recall=1, p95=1, cpu=1.0, kinds={"get": 1})], "two"
+    )
+    with pytest.raises(SystemExit, match="different server"):
+        frontier(str(default), str(tuned), *prices)
+
+
+def test_runs_under_different_cpu_limits_are_not_compared() -> None:
+    def limited(text: str) -> dict:
+        def read(path: Path, *_args, **_kwargs) -> str:
+            if path.name == "cpu.max":
+                return text
+            raise OSError
+
+        with patch.object(Path, "read_text", read):
+            return HARNESS.machine()
+
+    machines = [limited("1200000 100000\n"), limited("max 100000\n")]
+    runs = [
+        {"run": f"{n}", "server_and_machine": ("one", json.dumps(machine))}
+        for n, machine in enumerate(machines)
+    ]
+    with pytest.raises(SystemExit, match="CPU limits"):
+        FRONTIER.require_comparable(runs)
+
+
+def test_a_point_without_cpu_time_or_request_counts_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "run" / "result.json"
+    prices = ("--vcpu-hour", "1", "--utilization", "1")
+    write_run(path, [grid_point({}, recall=1, p95=1, cpu=None, kinds={"get": 1})])
+    with pytest.raises(SystemExit, match="no CPU time"):
+        frontier(str(path), *prices)
+    uncounted = grid_point({}, recall=1, p95=1, cpu=1.0, kinds={})
+    write_run(path, [uncounted])
+    assert frontier(str(path), *prices) == 0  # all from the disk cache
+    uncounted["startup"] = {"requests_by_kind": {}}
+    write_run(path, [uncounted])
+    with pytest.raises(SystemExit, match="no provider requests"):
+        frontier(str(path), *prices)
+
+
+def test_small_collections_share_no_row_and_leave_none_out() -> None:
+    bed = load("small_collections_bed")
+    ranges = [bed.row_range(c, r, 2, 5) for c in range(3) for r in range(2)]
+    assert sorted(row for rows in ranges for row in rows) == list(range(30))
+    assert bed.exact_neighbours([[0.0], [5.0], [1.0]], [0.9], 2) == {0, 2}

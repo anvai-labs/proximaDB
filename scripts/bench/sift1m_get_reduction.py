@@ -33,6 +33,7 @@ import math
 import os
 import platform
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -292,6 +293,25 @@ def compute_profile(machine: str | None = None) -> dict:
                 "crates/horizontal/proximadb-codec/src/baseline/functions/sq8.rs"
             ),
         },
+    }
+
+
+def machine() -> dict:
+    """What latency and CPU time depend on: the CPU model, the host's CPU count and
+    the container's limit on it (cgroup v2, None without one). No host name."""
+    try:
+        models = re.findall(r"^model name\s*:\s*(.+)$", Path("/proc/cpuinfo").read_text(), re.M)
+    except OSError:  # not Linux
+        models = []
+    try:
+        cpu_limit = Path("/sys/fs/cgroup/cpu.max").read_text().strip()
+    except OSError:
+        cpu_limit = None
+    return {
+        "cpu_model": models[0] if models else platform.processor(),
+        "cpus": os.cpu_count(),
+        "cpu_limit": cpu_limit,
+        "platform": platform.platform(terse=True),
     }
 
 
@@ -1582,6 +1602,87 @@ def labelled_metric(
     return None
 
 
+def labelled_totals(text: str, name: str, label: str) -> dict[str, float]:
+    """One counter's samples summed per value of ``label``."""
+    totals: dict[str, float] = {}
+    label_pattern = re.compile(rf'[{{,]{re.escape(label)}="([^"]*)"')
+    for line in text.splitlines():
+        if not line.startswith(name + "{"):
+            continue
+        token, _, raw_value = line.rpartition(" ")
+        if match := label_pattern.search(token):
+            key = match.group(1)
+            totals[key] = totals.get(key, 0.0) + float(raw_value)
+    return totals
+
+
+def labelled_delta(before_text: str, after_text: str, name: str, label: str) -> dict:
+    """How far one counter moved per value of ``label``; values that stood still are out."""
+    before = labelled_totals(before_text, name, label)
+    after = labelled_totals(after_text, name, label)
+    return {
+        value: total - before.get(value, 0.0)
+        for value, total in sorted(after.items())
+        if total != before.get(value, 0.0)
+    }
+
+
+def provider_usage(before_text: str, after_text: str) -> dict[str, dict[str, float]]:
+    """What the server sent to the object store between two scrapes, as counted at
+    its HTTP client (ADR-100): requests by kind, uploads and retries included, and
+    bytes by direction. Empty on a local file:// bed, which has no such client."""
+    usage = {}
+    for key, name, label in (
+        ("requests_by_kind", "proximadb_object_store_provider_requests_total", "kind"),
+        ("requests_by_status", "proximadb_object_store_provider_requests_total", "status"),
+        ("requests_by_reason", "proximadb_object_store_provider_requests_total", "reason"),
+        ("bytes_by_direction", "proximadb_object_store_provider_bytes_total", "direction"),
+    ):
+        usage[key] = labelled_delta(before_text, after_text, name, label)
+    return usage
+
+
+class StageLedger:
+    """What each stage of the ingest server cost: provider requests and bytes,
+    flushes by outcome, compactions and CPU, from one mark to the next."""
+
+    COUNTERS = {
+        "compactions": "proximadb_compactions_total",
+        "compaction_bytes_read": "proximadb_compaction_bytes_read_total",
+        "compaction_bytes_written": "proximadb_compaction_bytes_written_total",
+    }
+
+    def __init__(self, server: str, pid: int):
+        self._server = server
+        self._pid = pid
+        self._before: dict = {"_text": "", "_present": []}
+        self._cpu = 0.0
+        self.stages: dict[str, dict] = {}
+
+    def _cpu_seconds(self) -> float | None:
+        try:
+            ticks = _parse_proc_stat_cpu_ticks(Path(f"/proc/{self._pid}/stat").read_text())
+        except OSError:  # no /proc: not Linux
+            return None
+        return None if ticks is None else ticks / os.sysconf("SC_CLK_TCK")
+
+    def mark(self, stage: str) -> None:
+        after = scrape(self._server)
+        cpu = self._cpu_seconds()
+        self.stages[stage] = {
+            **provider_usage(self._before["_text"], after["_text"]),
+            "flushes_by_result": labelled_delta(
+                self._before["_text"], after["_text"], "proximadb_wal_flush_total", "result"
+            ),
+            **{
+                key: metric_delta(self._before, after, name)
+                for key, name in self.COUNTERS.items()
+            },
+            "cpu_seconds": None if cpu is None else round(cpu - self._cpu, 3),
+        }
+        self._before, self._cpu = after, cpu or 0.0
+
+
 # TD-PAXDIR-1 D7: the server's per-query wave histogram (design §4.1).
 WAVES_HISTOGRAM = "proximadb_pax_query_waves"
 
@@ -1891,6 +1992,7 @@ def run_query_sweep(
     concurrency: int = 1,
     server_pid: int | None = None,
     search_filters: list[dict] | None = None,
+    request_settings: dict[str, int] | None = None,
 ) -> dict:
     if concurrency <= 0:
         raise RuntimeError("query concurrency must be positive")
@@ -1918,7 +2020,7 @@ def run_query_sweep(
             peak_in_flight = max(peak_in_flight, in_flight)
         try:
             started = time.perf_counter()
-            body = {"vector": query, "top_k": top_k}
+            body = {"vector": query, "top_k": top_k, **(request_settings or {})}
             if search_filters:
                 # TD-TIER-1 E1 filter arm: the typed-filter clause is the
                 # ONLY difference from the unfiltered phases — the probe
@@ -2104,6 +2206,7 @@ def run_query_sweep(
         "tier_split": tier_split(before, after, query_count),
         "stage_f": stage_f_summary(before, after, query_count),
         "request_cost": request_cost,
+        "provider": provider_usage(before.get("_text", ""), after.get("_text", "")),
         "survivor": {
             "hits": survivor_hits,
             "misses": survivor_misses,
@@ -2397,13 +2500,14 @@ class OwnedServer:
         azure_emulator: bool = False,
         s3_endpoint: str | None = None,
         s3_region: str = "us-east-1",
-        coalesce_gap_bytes: int = AZURE_COALESCE_GAP_BYTES,
-        coalesce_range_bytes: int = AZURE_COALESCE_RANGE_BYTES,
+        coalesce_gap_bytes: int | None = AZURE_COALESCE_GAP_BYTES,
+        coalesce_range_bytes: int | None = AZURE_COALESCE_RANGE_BYTES,
         adaptive_read_strategy: bool = False,
         read_ranges_inflight: int = 0,
         read_ranges_wave_split_mb: int = 0,
         rank_degree: int = 0,
         centroid_directory: str = "default",
+        replay_hot_ranges: bool = True,
     ):
         self.binary = binary
         self.config = config
@@ -2421,7 +2525,12 @@ class OwnedServer:
         self.azure_emulator = azure_emulator
         self.s3_endpoint = s3_endpoint
         self.s3_region = s3_region
-        if coalesce_gap_bytes < 0 or coalesce_range_bytes <= 0:
+        # None for both leaves the server its own values for its storage backend.
+        if (coalesce_gap_bytes is None) != (coalesce_range_bytes is None):
+            raise RuntimeError("set the coalescing gap and range together, or neither")
+        if coalesce_gap_bytes is not None and (
+            coalesce_gap_bytes < 0 or coalesce_range_bytes <= 0
+        ):
             raise RuntimeError("coalescing gap must be non-negative and range positive")
         self.coalesce_gap_bytes = coalesce_gap_bytes
         self.coalesce_range_bytes = coalesce_range_bytes
@@ -2430,6 +2539,7 @@ class OwnedServer:
         self.read_ranges_wave_split_mb = read_ranges_wave_split_mb
         self.rank_degree = rank_degree
         self.centroid_directory = centroid_directory
+        self.replay_hot_ranges = replay_hot_ranges
         self.process: subprocess.Popen | None = None
         self.log_file = None
 
@@ -2539,18 +2649,19 @@ class OwnedServer:
                 )
             # Keep the planner fixed across local and Azure profiles so
             # backend choice does not silently change controlled sweeps.
-            environment.update(
-                {
-                    "PROXIMADB_PAX_VECTOR_COALESCE_GAP": str(
-                        self.coalesce_gap_bytes
-                    ),
-                    "PROXIMADB_PAX_VECTOR_COALESCE_RANGE": str(
-                        self.coalesce_range_bytes
-                    ),
-                    "PROXIMADB_PAX_COALESCE_GAP": str(self.coalesce_gap_bytes),
-                    "PROXIMADB_PAX_COALESCE_RANGE": str(self.coalesce_range_bytes),
-                }
-            )
+            if self.coalesce_gap_bytes is not None:
+                environment.update(
+                    {
+                        "PROXIMADB_PAX_VECTOR_COALESCE_GAP": str(
+                            self.coalesce_gap_bytes
+                        ),
+                        "PROXIMADB_PAX_VECTOR_COALESCE_RANGE": str(
+                            self.coalesce_range_bytes
+                        ),
+                        "PROXIMADB_PAX_COALESCE_GAP": str(self.coalesce_gap_bytes),
+                        "PROXIMADB_PAX_COALESCE_RANGE": str(self.coalesce_range_bytes),
+                    }
+                )
         if self.ivf_k is not None:
             environment["PROXIMADB_IVF_K"] = str(self.ivf_k)
         if self.n_comp is not None:
@@ -2597,7 +2708,7 @@ class OwnedServer:
             )
         if self.cache_on_write != "server-default":
             environment["PROXIMADB_CACHE_ON_WRITE"] = self.cache_on_write
-        if self.local_disk_path != SERVER_DEFAULT_LOCAL_DISK:
+        if self.local_disk_path != SERVER_DEFAULT_LOCAL_DISK or not self.replay_hot_ranges:
             # A restart loads the hot ranges again, which blurs a cold phase. It
             # belongs to the server's default and stays on when that is measured.
             environment["PROXIMADB_CACHE_PREFILL"] = "0"
@@ -2645,8 +2756,10 @@ class OwnedServer:
         time.sleep(3)  # scopes post their requests when they end
         name = "proximadb_object_store_provider_requests_total"
         ranges, segments = map(int, done.groups()) if done else (0, 0)
+        kinds = labelled_totals(scrape_text(self.server), name, "kind")
         return {
-            "provider_requests": scrape(self.server)[name],
+            "provider_requests": sum(kinds.values()),
+            "requests_by_kind": kinds,
             "ranges_loaded": ranges,
             "segments_fetched": segments,
         }
@@ -3095,6 +3208,52 @@ def ingest(
     )
 
 
+def query_grid(nprobes: str, shortlists: str, top_ks: str, states: str) -> list[dict]:
+    """The points of ``--grid-*``: every combination, in the order given.
+    ``default`` leaves the setting out of the request."""
+
+    def values(raw: str, flag: str, default_allowed: bool = True) -> list[int | None]:
+        parsed: list[int | None] = []
+        for item in (part.strip() for part in raw.split(",")):
+            if item == "default" and default_allowed:
+                parsed.append(None)
+            elif item.isdigit() and int(item) > 0:
+                parsed.append(int(item))
+            else:
+                raise SystemExit(f"{flag}: {item!r} is not a positive number")
+        if len(set(parsed)) != len(parsed):
+            raise SystemExit(f"{flag} names a value twice")
+        return parsed
+
+    state_names = [part.strip() for part in states.split(",")]
+    if not set(state_names) <= {"warm", "cold"} or len(set(state_names)) != len(state_names):
+        raise SystemExit("--grid-states takes warm, cold or both")
+    probes = values(nprobes, "--grid-nprobe")
+    multipliers = values(shortlists, "--grid-shortlist")
+    return [
+        {
+            "state": state,
+            "top_k": top_k,
+            "settings": {
+                key: value
+                for key, value in (("nprobe", nprobe), ("shortlist_multiplier", multiplier))
+                if value is not None
+            },
+        }
+        for state in state_names
+        for top_k in values(top_ks, "--grid-top-k", default_allowed=False)
+        for nprobe in probes
+        for multiplier in multipliers
+    ]
+
+
+def restore_directory(snapshot: Path, target: Path) -> None:
+    """Make ``target`` a copy of ``snapshot``."""
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(snapshot, target)
+
+
 def require_empty_directory(path: Path) -> None:
     if path.exists() and any(path.iterdir()):
         raise RuntimeError(f"{path} is not empty; use a fresh benchmark root")
@@ -3394,12 +3553,42 @@ def main() -> int:
         ),
     )
     parser.add_argument("--top-k", type=int, default=10)
+    parser.add_argument(
+        "--grid-nprobe",
+        help=(
+            "after the three phases, measure every combination of the --grid-* "
+            "lists as request settings, for example default,8,16,32; each point "
+            "starts a fresh server and uses the queries of the last phase. For the "
+            "server's own load behaviour add --flush-interval-secs 300 and "
+            "--write-buffer-mb 8192: this harness has other defaults"
+        ),
+    )
+    parser.add_argument(
+        "--grid-shortlist",
+        help="the shortlist_multiplier values of the grid, for example default,10,20",
+    )
+    parser.add_argument("--grid-top-k", help="the grid's top_k values; 10 when not given")
+    parser.add_argument(
+        "--grid-states",
+        help=(
+            "warm: the disk cache as the ingest server left it, restored for each "
+            "point, and empty memory caches; cold: no disk cache. Both when not given"
+        ),
+    )
     parser.add_argument("--settle-timeout-secs", type=int, default=1_200)
     parser.add_argument(
         "--read-ranges-inflight",
         type=int,
         default=0,
         help="Arm PROXIMADB_READ_RANGES_INFLIGHT (bounded-concurrent wave width); 0 keeps the sequential default",
+    )
+    parser.add_argument(
+        "--default-coalescing",
+        action="store_true",
+        help=(
+            "leave the read coalescing gap and range unset, to measure the server's "
+            "own values for its storage backend; result.json then records null"
+        ),
     )
     parser.add_argument(
         "--coalesce-gap-mb",
@@ -3600,6 +3789,21 @@ def main() -> int:
     args = parser.parse_args()
     if args.skip_ingest and not args.collection_id:
         raise SystemExit("--skip-ingest requires --collection-id")
+    grid = (
+        query_grid(
+            args.grid_nprobe or "default",
+            args.grid_shortlist or "default",
+            args.grid_top_k or "10",
+            args.grid_states or "warm,cold",
+        )
+        if args.grid_nprobe or args.grid_shortlist or args.grid_top_k or args.grid_states
+        else []
+    )
+    if args.default_coalescing and any(
+        getattr(args, name) != parser.get_default(name)
+        for name in ("coalesce_gap_mb", "coalesce_range_mb")
+    ):
+        raise SystemExit("--default-coalescing excludes --coalesce-gap-mb and --coalesce-range-mb")
     # An ABSENT override DEFAULTS to --max-segments rather than erroring:
     # requiring it killed every previously valid invocation, including the
     # reproduce command TD-COMPACT-15 documents for this PR's own evidence
@@ -3889,11 +4093,18 @@ def main() -> int:
         )
     if query_dimension != base_dimension:
         raise RuntimeError("base/query dimensions differ")
-    if args.top_k > truth_width:
-        raise RuntimeError(
-            f"top_k={args.top_k} exceeds ground-truth width {truth_width}"
-        )
+    widest = max([args.top_k, *(point["top_k"] for point in grid)])
+    if widest > truth_width:
+        raise RuntimeError(f"top_k={widest} exceeds ground-truth width {truth_width}")
 
+    coalesce_gap_bytes, coalesce_range_bytes = (
+        (None, None)
+        if args.default_coalescing
+        else (
+            int(args.coalesce_gap_mb * 1024 * 1024),
+            int(args.coalesce_range_mb * 1024 * 1024),
+        )
+    )
     root = args.root.resolve()
     require_empty_directory(root)
     spill_directory = (
@@ -4059,8 +4270,8 @@ def main() -> int:
                 # TD-TIER-1 SC0: derive from the CLI args — this block predates
                 # the exposed cap/gap and downstream extracts read it; leaving
                 # the constants here would record a stale planner in sweep arms.
-                "max_gap_bytes": int(args.coalesce_gap_mb * 1024 * 1024),
-                "max_range_bytes": int(args.coalesce_range_mb * 1024 * 1024),
+                "max_gap_bytes": coalesce_gap_bytes,
+                "max_range_bytes": coalesce_range_bytes,
             },
             "note": filesystem_note,
         },
@@ -4112,6 +4323,7 @@ def main() -> int:
             ),
         },
         "compute_profile": compute_profile(),
+        "machine": machine(),
         "compaction_memory_policy": {
             "memory_amplification_factor": 12.0,
             "memory_budget_fraction": 0.25,
@@ -4132,8 +4344,8 @@ def main() -> int:
         },
         "coalescing": {
             # TD-TIER-1 SC0: the cap/gap are experiment inputs, not constants.
-            "gap_bytes": int(args.coalesce_gap_mb * 1024 * 1024),
-            "range_cap_bytes": int(args.coalesce_range_mb * 1024 * 1024),
+            "gap_bytes": coalesce_gap_bytes,
+            "range_cap_bytes": coalesce_range_bytes,
         },
         "thresholds": {
             "post_write_max_gets_per_query": args.post_write_max_gets,
@@ -4157,7 +4369,7 @@ def main() -> int:
     try:
         # The three phase servers differ only in log name and disk tier; one
         # builder keeps them identical (dup-ratchet).
-        def spawn_server(log_name: str, disk) -> OwnedServer:
+        def spawn_server(log_name: str, disk, **options) -> OwnedServer:
             return OwnedServer(
                 binary=binary,
                 config=config,
@@ -4180,13 +4392,17 @@ def main() -> int:
                 read_ranges_wave_split_mb=args.read_ranges_wave_split_mb,
                 adaptive_read_strategy=args.adaptive_read_strategy,
                 centroid_directory=args.centroid_directory,
-                coalesce_gap_bytes=int(args.coalesce_gap_mb * 1024 * 1024),
-                coalesce_range_bytes=int(args.coalesce_range_mb * 1024 * 1024),
+                coalesce_gap_bytes=coalesce_gap_bytes,
+                coalesce_range_bytes=coalesce_range_bytes,
+                **options,
             )
 
         active = spawn_server("server-ingest.log", local_disk)
         active.start()
         active_pid = active.process.pid if active.process is not None else None
+        stage_ledger = StageLedger(server_url, active_pid)
+        stage_ledger.mark("start")
+        result["stages"] = stage_ledger.stages
         if args.compaction_spill:
             if active.process is None:
                 raise RuntimeError("spill resource sampling requires a live server")
@@ -4277,6 +4493,8 @@ def main() -> int:
                 "explicit_compaction": explicit_compaction,
             }
         geometry = settle(pre_compact_max_segments)
+        # The load, its flushes and the compactions the server chose to run.
+        stage_ledger.mark("settle" if args.skip_ingest else "load")
         if args.compact_full_before_measure:
             # TD-COMPACT-15 S=1: collapse the settled bed with COMPACT FULL
             # (#2339) and re-settle so every arm below measures the SAME
@@ -4303,6 +4521,7 @@ def main() -> int:
             )
             # The two are equal (enforced at parse time), so settle on the one.
             geometry = settle(args.max_segments)
+            stage_ledger.mark("compact_full")
             result["compact_full_before_measure"] = {
                 "before": before,
                 "action": action,
@@ -4383,7 +4602,7 @@ def main() -> int:
         }
         # The three phase sweeps share every argument except the window and
         # name; one closure keeps them from drifting apart (dup-ratchet).
-        def phase_sweep(phase: str, start: int):
+        def phase_sweep(phase: str, start: int, top_k=args.top_k, settings=None):
             filters = None
             if args.search_filters:
                 field, op, raw_value = args.search_filters.split(":", 2)
@@ -4400,12 +4619,13 @@ def main() -> int:
                 groundtruth_path,
                 start,
                 args.queries,
-                args.top_k,
+                top_k,
                 phase,
                 args.query_format,
                 args.groundtruth_format,
                 server_pid=active_pid,
                 search_filters=filters,
+                request_settings=settings,
             )
 
         post_write = phase_sweep("post_write", 0)
@@ -4421,6 +4641,18 @@ def main() -> int:
             )
         )
         active.stop()
+        # Every warm point starts from the cache as it is here, before any query of
+        # the grid's window. The server also keeps a list of hot ranges in the object
+        # store at each stop, and reads them back at the next start: grid points run
+        # without that, or each would start with what the one before had read.
+        cache_directory = (
+            root / "data" / "pax-cache" if args.default_local_disk else Path(local_disk)
+        )
+        cache_snapshot = root / "disk-cache-snapshot"
+        if any(point["state"] == "warm" for point in grid):
+            if not cache_directory.is_dir():
+                raise RuntimeError(f"no disk cache to start warm points from: {cache_directory}")
+            restore_directory(cache_directory, cache_snapshot)
 
         active = spawn_server("server-local-disk-warm.log", local_disk)
         active.start()
@@ -4499,8 +4731,29 @@ def main() -> int:
             failures.append(attribution_failure)
         if failures:
             result["gate_failures"] = failures
-            raise RuntimeError("; ".join(failures))
-        result["status"] = "pass"
+            # The gates are for the three phases at their own settings. A grid is
+            # there to measure settings that miss them as well.
+            if not grid:
+                raise RuntimeError("; ".join(failures))
+        active.stop()
+        result["grid"] = []
+        for number, point in enumerate(grid):
+            warm = point["state"] == "warm"
+            if warm:
+                restore_directory(cache_snapshot, cache_directory)
+            label = f"grid-{number:03d}-{point['state']}"
+            active = spawn_server(
+                f"server-{label}.log", local_disk if warm else None, replay_hot_ranges=False
+            )
+            active.start()
+            active_pid = active.process.pid if active.process is not None else None
+            startup = active.startup()
+            measured = phase_sweep(
+                label, args.queries * 2, point["top_k"], point["settings"]
+            )
+            active.stop()
+            result["grid"].append({**point, **measured, "startup": startup})
+        result["status"] = "measured" if failures else "pass"
     except Exception as error:
         result["status"] = "fail"
         result["error"] = str(error)
