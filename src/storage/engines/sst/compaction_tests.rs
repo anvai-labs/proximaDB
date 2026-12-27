@@ -2377,20 +2377,89 @@ async fn tier_probe_read_error_aborts_and_keeps_exact_inputs() -> anyhow::Result
     Ok(())
 }
 
+use crate::storage::persistence::filesystem::test_object_store::TestObjectStore;
+
+async fn compaction_on_test_store(store: Arc<TestObjectStore>) -> anyhow::Result<Compaction> {
+    use crate::storage::persistence::filesystem::FilesystemFactory;
+
+    let mut fs = FilesystemFactory::create(Default::default()).await?;
+    fs.register_test_backend("s3", store);
+    let mut compaction = Compaction::new(SstConfig::default()).await?;
+    compaction.filesystem_factory = Arc::new(fs);
+    Ok(compaction)
+}
+
+#[tokio::test]
+#[serial]
+async fn full_compaction_reports_the_snapshot_that_met_its_target() -> anyhow::Result<()> {
+    use crate::storage::persistence::filesystem::test_object_store::RequestKind;
+    use std::path::Path;
+    use std::time::Duration;
+
+    let directory = "s3://bucket/full-compaction/data";
+    let store = TestObjectStore::new();
+    store.put_unrecorded(
+        &format!("{directory}/L0_20250814T143052_02c4c503d66cf2d6.pax"),
+        vec![1],
+    );
+    let peer = store.clone();
+    store.after_next_list(move || async move {
+        peer.put_unrecorded(
+            &format!("{directory}/L0_20250814T143053_02c4c503d66cf2d7.pax"),
+            vec![2],
+        );
+    });
+
+    let compaction = compaction_on_test_store(store.clone()).await?;
+    let full = |target| {
+        compaction.compact_collection_full(
+            1,
+            Path::new(directory),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(1),
+            &[],
+            Some(target),
+        )
+    };
+    let list_count = || {
+        store
+            .requests()
+            .iter()
+            .filter(|request| request.kind == RequestKind::List)
+            .count()
+    };
+
+    let at_one = full(1).await?;
+    assert_eq!(list_count(), 1, "a terminal decision needs one listing");
+    assert_eq!(at_one.segments_before, 1);
+    assert_eq!(at_one.segments_after, 1);
+    assert_eq!(at_one.segments_compactable_after, 1);
+    assert_eq!(at_one.passes_executed, 0);
+    assert_eq!(at_one.stop_reason, None);
+    assert!(at_one.reached_target);
+
+    let at_two = full(2).await?;
+    assert_eq!(list_count(), 2, "each request takes a fresh listing");
+    assert_eq!(at_two.segments_before, 2);
+    assert_eq!(at_two.segments_after, 2);
+    assert_eq!(at_two.segments_compactable_after, 2);
+    assert_eq!(at_two.passes_executed, 0);
+    assert!(at_two.reached_target);
+    Ok(())
+}
+
 #[tokio::test]
 #[serial]
 async fn ownerless_compaction_skips_publication_before_listing() -> anyhow::Result<()> {
     use crate::observability::io_trace::with_collection_scope;
-    use crate::storage::persistence::filesystem::FilesystemFactory;
-    use crate::storage::persistence::filesystem::test_object_store::{
-        RequestKind, TestObjectStore,
-    };
+    use crate::storage::persistence::filesystem::test_object_store::RequestKind;
 
     let store = TestObjectStore::new();
-    let mut fs = FilesystemFactory::create(Default::default()).await?;
-    fs.register_test_backend("s3", store.clone());
-    let mut compaction = Compaction::new(SstConfig::default()).await?;
-    compaction.filesystem_factory = Arc::new(fs);
+    let compaction = compaction_on_test_store(store.clone()).await?;
     let output = std::path::Path::new("s3://bucket/segments/test.pax");
     let publish = || compaction.refresh_centroid_directory(output);
     with_collection_scope(None, "bg:compaction", publish()).await;
