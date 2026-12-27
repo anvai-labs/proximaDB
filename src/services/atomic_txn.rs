@@ -663,46 +663,114 @@ async fn invalidate_cache_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::MemtableRecordStorage;
+    use crate::services::canonical_wal::MemoryTableWalAppender;
+    use crate::services::record_store::{
+        DirectWalTableRecordStore, TableRecordMutation, TableRecordMutationKind, TableRecordStore,
+        TableWalAppender,
+    };
+    use async_trait::async_trait;
+    use proximadb_catalog::CatalogTableSchema;
+    use proximadb_records::ProximaRecord;
+    use proximadb_storage_common::{CanonicalOperation, CanonicalWalEntry};
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Copy)]
+    enum AppendOutcome {
+        Durable,
+        Indeterminate,
+        PanicAfterAppend,
+        Refused,
+    }
+
+    /// Holds a commit's append until `resume`, ends it with `outcome`, and
+    /// notes whose billing scope it ran in; the append counts as one read.
+    struct PausedWal {
+        inner: MemoryTableWalAppender,
+        entered: Notify,
+        resume: Notify,
+        outcome: AppendOutcome,
+        owner: parking_lot::Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl TableWalAppender for PausedWal {
+        async fn append_operations(
+            &self,
+            _: Vec<CanonicalOperation>,
+            _: Option<String>,
+        ) -> anyhow::Result<Vec<CanonicalWalEntry>> {
+            anyhow::bail!("a transaction appends its operations as one group")
+        }
+
+        async fn append_operations_atomic(
+            &self,
+            operations: Vec<(CanonicalOperation, Option<String>)>,
+        ) -> anyhow::Result<Vec<CanonicalWalEntry>> {
+            self.entered.notify_one();
+            self.resume.notified().await;
+            io_trace::record_range_gets(1);
+            *self.owner.lock() =
+                io_trace::current_handle().map(|trace| format!("{:?}", trace.provider_owner()));
+            if matches!(self.outcome, AppendOutcome::Refused) {
+                return Err(WalAppenderPoisoned.into());
+            }
+            let entries = self.inner.append_operations_atomic(operations).await?;
+            match self.outcome {
+                AppendOutcome::Indeterminate => {
+                    return Err(WalAppendIndeterminate("test acknowledgement lost".into()).into());
+                }
+                AppendOutcome::PanicAfterAppend => panic!("test appender panic after append"),
+                AppendOutcome::Durable | AppendOutcome::Refused => {}
+            }
+            Ok(entries)
+        }
+    }
+
+    /// A transaction over a [`PausedWal`] with one row staged for each tenant.
+    async fn staged_rows(
+        outcome: AppendOutcome,
+        tenants: &[&str],
+    ) -> anyhow::Result<(Arc<PausedWal>, StagedDmlTransaction)> {
+        let wal = Arc::new(PausedWal {
+            outcome,
+            inner: MemoryTableWalAppender::new(),
+            entered: Notify::new(),
+            resume: Notify::new(),
+            owner: Default::default(),
+        });
+        let store = Arc::new(DirectWalTableRecordStore::new(
+            Arc::new(MemtableRecordStorage::new()),
+            wal.clone(),
+        ));
+        let dml = Arc::new(DmlService::with_record_store(
+            Arc::new(crate::catalog::CatalogManager::new()),
+            store,
+        ));
+        let txn = StagedDmlTransaction::begin_lazy(&dml).expect("begin transaction");
+        for tenant in tenants {
+            txn.staging
+                .write_mutations(
+                    &CatalogTableSchema::new("orders"),
+                    vec![TableRecordMutation::new(
+                        TableRecordMutationKind::Insert,
+                        ProximaRecord {
+                            oid: "one".to_string(),
+                            ..Default::default()
+                        },
+                    )],
+                    Some(&TenantContext::for_tenant_id(*tenant)),
+                )
+                .await?;
+        }
+        Ok((wal, txn))
+    }
 
     /// The object-store requests of a commit belong to the tenant whose rows it
     /// writes, also when the caller is in no billing scope (the end of a Sync
     /// group) and although the commit runs in its own task.
     #[tokio::test]
     async fn a_commit_is_billed_to_the_tenant_whose_rows_it_writes() -> anyhow::Result<()> {
-        use crate::services::MemtableRecordStorage;
-        use crate::services::canonical_wal::MemoryTableWalAppender;
-        use crate::services::record_store::{
-            DirectWalTableRecordStore, TableRecordMutation, TableRecordMutationKind,
-            TableRecordStore, TableWalAppender,
-        };
-        use proximadb_storage_common::{CanonicalOperation, CanonicalWalEntry};
-
-        struct OwnerOfTheAppend {
-            inner: MemoryTableWalAppender,
-            owner: parking_lot::Mutex<Option<String>>,
-        }
-
-        #[async_trait::async_trait]
-        impl TableWalAppender for OwnerOfTheAppend {
-            async fn append_operations(
-                &self,
-                operations: Vec<CanonicalOperation>,
-                tenant_id: Option<String>,
-            ) -> anyhow::Result<Vec<CanonicalWalEntry>> {
-                self.inner.append_operations(operations, tenant_id).await
-            }
-
-            async fn append_operations_atomic(
-                &self,
-                operations: Vec<(CanonicalOperation, Option<String>)>,
-            ) -> anyhow::Result<Vec<CanonicalWalEntry>> {
-                io_trace::record_range_gets(1);
-                *self.owner.lock() =
-                    io_trace::current_handle().map(|trace| format!("{:?}", trace.provider_owner()));
-                self.inner.append_operations_atomic(operations).await
-            }
-        }
-
         crate::metrics::consumption_metrics::install_billing_observer();
         let gets = |tenant: &str| {
             crate::metrics::consumption_metrics::OBJECT_STORE_GETS_TOTAL
@@ -717,34 +785,8 @@ mod tests {
                 0.0,
             ),
         ] {
-            let wal = Arc::new(OwnerOfTheAppend {
-                inner: MemoryTableWalAppender::new(),
-                owner: Default::default(),
-            });
-            let store = Arc::new(DirectWalTableRecordStore::new(
-                Arc::new(MemtableRecordStorage::new()),
-                wal.clone(),
-            ));
-            let dml = Arc::new(DmlService::with_record_store(
-                Arc::new(crate::catalog::CatalogManager::new()),
-                store,
-            ));
-            let txn = StagedDmlTransaction::begin_lazy(&dml).expect("begin transaction");
-            for tenant in tenants {
-                txn.staging
-                    .write_mutations(
-                        &proximadb_catalog::CatalogTableSchema::new("orders"),
-                        vec![TableRecordMutation::new(
-                            TableRecordMutationKind::Insert,
-                            proximadb_records::ProximaRecord {
-                                oid: "1".to_string(),
-                                ..Default::default()
-                            },
-                        )],
-                        Some(&TenantContext::for_tenant_id(*tenant)),
-                    )
-                    .await?;
-            }
+            let (wal, txn) = staged_rows(AppendOutcome::Durable, tenants).await?;
+            wal.resume.notify_one();
             txn.commit().await.expect("commit");
             let owner = wal.owner.lock().clone().unwrap_or_default();
             assert!(owner.contains(expected), "{tenants:?} billed to {owner:?}");
@@ -757,65 +799,6 @@ mod tests {
     async fn detached_commit_invalidates_only_affected_tenants() -> anyhow::Result<()> {
         use crate::core::search::VectorFreshnessMode;
         use crate::query::cache::{CacheableResult, QueryKey, QueryResultCache, StructuralKey};
-        use crate::services::MemtableRecordStorage;
-        use crate::services::canonical_wal::MemoryTableWalAppender;
-        use crate::services::record_store::{
-            DirectWalTableRecordStore, TableRecordMutation, TableRecordMutationKind,
-            TableRecordStore, TableWalAppender,
-        };
-        use async_trait::async_trait;
-        use proximadb_catalog::CatalogTableSchema;
-        use proximadb_records::ProximaRecord;
-        use proximadb_storage_common::{CanonicalOperation, CanonicalWalEntry};
-        use tokio::sync::Notify;
-
-        #[derive(Clone, Copy)]
-        enum AppendOutcome {
-            Durable,
-            Indeterminate,
-            PanicAfterAppend,
-            Refused,
-        }
-
-        struct PausedWal {
-            inner: MemoryTableWalAppender,
-            entered: Notify,
-            resume: Notify,
-            outcome: AppendOutcome,
-        }
-
-        #[async_trait]
-        impl TableWalAppender for PausedWal {
-            async fn append_operations(
-                &self,
-                operations: Vec<CanonicalOperation>,
-                tenant_id: Option<String>,
-            ) -> anyhow::Result<Vec<CanonicalWalEntry>> {
-                self.inner.append_operations(operations, tenant_id).await
-            }
-
-            async fn append_operations_atomic(
-                &self,
-                operations: Vec<(CanonicalOperation, Option<String>)>,
-            ) -> anyhow::Result<Vec<CanonicalWalEntry>> {
-                self.entered.notify_one();
-                self.resume.notified().await;
-                if matches!(self.outcome, AppendOutcome::Refused) {
-                    return Err(WalAppenderPoisoned.into());
-                }
-                let entries = self.inner.append_operations_atomic(operations).await?;
-                match self.outcome {
-                    AppendOutcome::Indeterminate => {
-                        return Err(
-                            WalAppendIndeterminate("test acknowledgement lost".into()).into()
-                        );
-                    }
-                    AppendOutcome::PanicAfterAppend => panic!("test appender panic after append"),
-                    AppendOutcome::Durable | AppendOutcome::Refused => {}
-                }
-                Ok(entries)
-            }
-        }
 
         #[derive(Clone)]
         struct CachedRows;
@@ -843,40 +826,11 @@ mod tests {
                 cache.insert_fresh(key.clone(), CachedRows, vec!["orders".to_string()], Some(1))?;
             }
 
-            let wal = Arc::new(PausedWal {
-                outcome,
-                inner: MemoryTableWalAppender::new(),
-                entered: Notify::new(),
-                resume: Notify::new(),
-            });
-            let store = Arc::new(DirectWalTableRecordStore::new(
-                Arc::new(MemtableRecordStorage::new()),
-                wal.clone(),
-            ));
-            let dml = Arc::new(DmlService::with_record_store(
-                Arc::new(crate::catalog::CatalogManager::new()),
-                store,
-            ));
-            let mut txn = StagedDmlTransaction::begin_lazy(&dml).expect("begin transaction");
+            let (wal, mut txn) =
+                staged_rows(outcome, &[&writer.tenant, &other_writer.tenant]).await?;
             txn.cache = Some(Arc::new(
                 CacheInvalidationCoordinator::empty().with_result_cache(cache.clone()),
             ));
-            for key in [&writer, &other_writer] {
-                let tenant = TenantContext::for_tenant_id(&key.tenant);
-                txn.staging
-                    .write_mutations(
-                        &CatalogTableSchema::new("orders"),
-                        vec![TableRecordMutation::new(
-                            TableRecordMutationKind::Insert,
-                            ProximaRecord {
-                                oid: "one".to_string(),
-                                ..Default::default()
-                            },
-                        )],
-                        Some(&tenant),
-                    )
-                    .await?;
-            }
 
             let caller = tokio::spawn(txn.commit());
             tokio::time::timeout(Duration::from_secs(5), wal.entered.notified()).await?;

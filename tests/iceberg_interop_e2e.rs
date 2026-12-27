@@ -1300,21 +1300,12 @@ async fn check_v3_default_publication() {
     eprintln!("✓ v3-default first publication: v3 + row lineage + external read-back");
 }
 
-/// TD-USUB-10 3c writer, gate 1 of the visibility fence contract
-/// (docs/12-design/PUBLICATION_WAL_VISIBILITY_FENCE_2026_10_27.adoc): a live
-/// DELETE over pgwire crosses the fence — the row is hidden from pgwire (the
-/// phase-2 leg: the WAL hides it regardless) AND from an external reader (the
-/// fence-specific leg: the DV-carrying successor snapshot served bare). The
-/// publisher is default-OFF; this test arms it in an isolated child.
-#[test]
-fn live_delete_publishes_and_both_views_hide_the_row() {
+/// Runs `check` with the live-delete publisher armed. The publisher reads its
+/// environment variable once per process, so `test` runs again in a child.
+fn with_live_delete_publisher(test: &str, check: impl std::future::Future<Output = ()>) {
     if std::env::var_os("PROXIMADB_LIVE_DEL_CHILD").is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "live_delete_publishes_and_both_views_hide_the_row",
-                "--nocapture",
-            ])
+            .args(["--exact", test, "--nocapture"])
             .env("PROXIMADB_LIVE_DEL_CHILD", "1")
             .env("PROXIMADB_LIVE_DELETE_PUBLISHER", "1")
             .status()
@@ -1327,7 +1318,21 @@ fn live_delete_publishes_and_both_views_hide_the_row() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(check_live_delete_gate1());
+        .block_on(check);
+}
+
+/// TD-USUB-10 3c writer, gate 1 of the visibility fence contract
+/// (docs/12-design/PUBLICATION_WAL_VISIBILITY_FENCE_2026_10_27.adoc): a live
+/// DELETE over pgwire crosses the fence — the row is hidden from pgwire (the
+/// phase-2 leg: the WAL hides it regardless) AND from an external reader (the
+/// fence-specific leg: the DV-carrying successor snapshot served bare). The
+/// publisher is default-OFF; this test arms it in an isolated child.
+#[test]
+fn live_delete_publishes_and_both_views_hide_the_row() {
+    with_live_delete_publisher(
+        "live_delete_publishes_and_both_views_hide_the_row",
+        check_live_delete_gate1(),
+    );
 }
 
 async fn check_live_delete_gate1() {
@@ -1399,75 +1404,61 @@ async fn check_live_delete_gate1() {
 /// transaction that is rolled back publishes nothing.
 #[test]
 fn a_transaction_publishes_its_deletes_at_commit() {
-    if std::env::var_os("PROXIMADB_LIVE_DEL_CHILD").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "a_transaction_publishes_its_deletes_at_commit",
-                "--nocapture",
-            ])
-            .env("PROXIMADB_LIVE_DEL_CHILD", "1")
-            .env("PROXIMADB_LIVE_DELETE_PUBLISHER", "1")
-            .status()
-            .expect("launch isolated live-delete child");
-        assert!(status.success(), "live-delete child failed: {status}");
-        return;
-    }
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let server = TestPgServer::start().await.expect("server start");
-            let client = connect_pg(&server).await;
-            let puffins = |server: &TestPgServer| {
-                warehouse_file_names(server)
-                    .iter()
-                    .filter(|name| name.starts_with("dv-live-") && name.ends_with(".puffin"))
-                    .count()
-            };
-            for statement in [
-                "CREATE TABLE live_txn (k INT PRIMARY KEY, v VARCHAR)",
-                "INSERT INTO live_txn (k, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
-                "ALTER TABLE live_txn MATERIALIZE",
-                "BEGIN",
-                "DELETE FROM live_txn WHERE k = 1",
-            ] {
-                client.simple_query(statement).await.expect(statement);
-            }
-            assert_eq!(puffins(&server), 0, "nothing is published before the end");
-            client.simple_query("ROLLBACK").await.expect("rollback");
-            assert_eq!(
-                puffins(&server),
-                0,
-                "a rolled-back DELETE publishes nothing"
-            );
+    with_live_delete_publisher(
+        "a_transaction_publishes_its_deletes_at_commit",
+        check_transaction_publishes_at_commit(),
+    );
+}
 
-            for statement in [
-                "BEGIN",
-                "DELETE FROM live_txn WHERE k = 1",
-                "DELETE FROM live_txn WHERE k = 2",
-                "COMMIT",
-            ] {
-                client.simple_query(statement).await.expect(statement);
-            }
-            assert_eq!(puffins(&server), 1, "one successor for the transaction");
-            assert_eq!(
-                sorted_kv_rows(&client, "live_txn").await,
-                vec![(3, "c".to_string())]
-            );
-            if !external_leg_kv(
-                server.rest_port,
-                "live_txn",
-                &[("3", "c")],
-                "iceberg-live-txn",
-            )
-            .await
-            {
-                eprintln!("SKIP external leg (no reader installed locally); CI requires it");
-            }
-        });
+async fn check_transaction_publishes_at_commit() {
+    let server = TestPgServer::start().await.expect("server start");
+    let client = connect_pg(&server).await;
+    let puffins = |server: &TestPgServer| {
+        warehouse_file_names(server)
+            .iter()
+            .filter(|name| name.starts_with("dv-live-") && name.ends_with(".puffin"))
+            .count()
+    };
+    for statement in [
+        "CREATE TABLE live_txn (k INT PRIMARY KEY, v VARCHAR)",
+        "INSERT INTO live_txn (k, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        "ALTER TABLE live_txn MATERIALIZE",
+        "BEGIN",
+        "DELETE FROM live_txn WHERE k = 1",
+    ] {
+        client.simple_query(statement).await.expect(statement);
+    }
+    assert_eq!(puffins(&server), 0, "nothing is published before the end");
+    client.simple_query("ROLLBACK").await.expect("rollback");
+    assert_eq!(
+        puffins(&server),
+        0,
+        "a rolled-back DELETE publishes nothing"
+    );
+
+    for statement in [
+        "BEGIN",
+        "DELETE FROM live_txn WHERE k = 1",
+        "DELETE FROM live_txn WHERE k = 2",
+        "COMMIT",
+    ] {
+        client.simple_query(statement).await.expect(statement);
+    }
+    assert_eq!(puffins(&server), 1, "one successor for the transaction");
+    assert_eq!(
+        sorted_kv_rows(&client, "live_txn").await,
+        vec![(3, "c".to_string())]
+    );
+    if !external_leg_kv(
+        server.rest_port,
+        "live_txn",
+        &[("3", "c")],
+        "iceberg-live-txn",
+    )
+    .await
+    {
+        eprintln!("SKIP external leg (no reader installed locally); CI requires it");
+    }
 }
 
 /// TD-USUB-10 3c writer, gate 2 of the fence contract: the fence HOLDS across
@@ -1476,26 +1467,10 @@ fn a_transaction_publishes_its_deletes_at_commit() {
 /// hidden in the newest snapshot (guarantee 1: no resurrection).
 #[test]
 fn live_delete_survives_a_successor_publication() {
-    if std::env::var_os("PROXIMADB_LIVE_DEL2_CHILD").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "live_delete_survives_a_successor_publication",
-                "--nocapture",
-            ])
-            .env("PROXIMADB_LIVE_DEL2_CHILD", "1")
-            .env("PROXIMADB_LIVE_DELETE_PUBLISHER", "1")
-            .status()
-            .expect("launch isolated live-delete-2 child");
-        assert!(status.success(), "live-delete-2 child failed: {status}");
-        return;
-    }
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(check_live_delete_gate2());
+    with_live_delete_publisher(
+        "live_delete_survives_a_successor_publication",
+        check_live_delete_gate2(),
+    );
 }
 
 async fn check_live_delete_gate2() {
