@@ -89,7 +89,9 @@ replaces this one reads the snapshot. Three states follow, and each has one rule
 
 * _Not recorded._ The table is in place; the client gets the error.
 * _Recorded here, publication not confirmed._ The worker deletes nothing. The client gets an
-  error that says the drop is pending and not yet visible to other servers. The publication is
+  error that says the drop is pending and not yet visible to other servers: REST 503 with
+  `Retry-After`, pgwire SQLSTATE `40003` (statement completion unknown; not `57P03`, which a
+  driver or pool can take for a failed connection). A retry is safe. The publication is
   retried; if this server is replaced first, the table is still there with all its data, and the
   drop is simply not done.
 * _Published._ The request answers with success; the worker may delete. A disconnect, a storage
