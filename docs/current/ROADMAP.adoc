@@ -63,6 +63,15 @@ the check after a deploy.
 Release 0.8.1 (faults that lose, delete or store wrong data) comes before step A and does not
 wait for any step. M1 is passed at D1; D2 is the governed claim.
 
+Each step also has a cost record, taken from the query-scoped I/O trace on an S3-compatible
+store and entered in `BENCHMARK_EVIDENCE.toml` before the step counts as passed: requests,
+bytes read, bytes returned and latency for the statement, cold and warm; the storage it needs
+in GB-month; and the metered units it bills (KSU, KRU, KOU). A step passes only when its warm
+cost is not above the previous step's by more than the work it adds explains, and M1 is not
+claimed as economical until the full statement has been compared, on the same data, with the
+same question answered by a vector store plus a relational database joined in the application.
+No sentence says "cheaper" before that comparison is in the ledger.
+
 Order of work (ADR-105 D2): the next surface to enter the corridor is read-only SQL, so these
 four rows come before the remaining OLTP rows, in this order. This list is the work order;
 the order of rows inside a gate's table is not, and a gate does not have to close before
