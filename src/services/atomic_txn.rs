@@ -28,6 +28,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 
+use crate::observability::io_trace;
 use crate::query::cache::invalidation_coordinator::CacheInvalidationCoordinator;
 use crate::query::cache::olap::{enabled_olap_cache_coordinator, invalidate_olap_dependency};
 use crate::services::canonical_wal::{WalAppendIndeterminate, WalAppenderPoisoned};
@@ -554,6 +555,16 @@ impl StagedDmlTransaction {
         })?;
         let base = staging.base();
         let batches = staging.into_batches();
+        // The commit runs in its own task, which the statement's billing scope
+        // does not reach: it opens one for the tenant whose rows it writes. A
+        // connection acts for one tenant; a unit of several is the operator's.
+        let mut tenants = batches
+            .iter()
+            .map(|batch| batch.tenant_context.as_ref().map(|t| t.tenant_id.clone()));
+        let owner = tenants
+            .next()
+            .flatten()
+            .filter(|first| tenants.all(|tenant| tenant.as_ref() == Some(first)));
         let mut written_tables = Vec::new();
         for batch in &batches {
             if cache.is_some() {
@@ -588,6 +599,12 @@ impl StagedDmlTransaction {
                     dml.apply_deferred_stats(deferred_stats).await;
                 }
                 outcome.map_err(|error| classify_commit_error(error, &commit_written_tables))
+            };
+            // The commit is the tenant's own work, not background work: its scope
+            // feeds the read meters as well as the provider-request ledger.
+            let operation = match owner {
+                Some(tenant) => io_trace::instrument(Some(tenant), "dml.commit", operation).boxed(),
+                None => io_trace::with_collection_scope(None, "dml.commit", operation),
             };
             // If append, apply, or statistics unwinds, durable state may have
             // changed. This task must still run invalidation for its targets.
@@ -646,6 +663,95 @@ async fn invalidate_cache_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The object-store requests of a commit belong to the tenant whose rows it
+    /// writes, also when the caller is in no billing scope (the end of a Sync
+    /// group) and although the commit runs in its own task.
+    #[tokio::test]
+    async fn a_commit_is_billed_to_the_tenant_whose_rows_it_writes() -> anyhow::Result<()> {
+        use crate::services::MemtableRecordStorage;
+        use crate::services::canonical_wal::MemoryTableWalAppender;
+        use crate::services::record_store::{
+            DirectWalTableRecordStore, TableRecordMutation, TableRecordMutationKind,
+            TableRecordStore, TableWalAppender,
+        };
+        use proximadb_storage_common::{CanonicalOperation, CanonicalWalEntry};
+
+        struct OwnerOfTheAppend {
+            inner: MemoryTableWalAppender,
+            owner: parking_lot::Mutex<Option<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl TableWalAppender for OwnerOfTheAppend {
+            async fn append_operations(
+                &self,
+                operations: Vec<CanonicalOperation>,
+                tenant_id: Option<String>,
+            ) -> anyhow::Result<Vec<CanonicalWalEntry>> {
+                self.inner.append_operations(operations, tenant_id).await
+            }
+
+            async fn append_operations_atomic(
+                &self,
+                operations: Vec<(CanonicalOperation, Option<String>)>,
+            ) -> anyhow::Result<Vec<CanonicalWalEntry>> {
+                io_trace::record_range_gets(1);
+                *self.owner.lock() =
+                    io_trace::current_handle().map(|trace| format!("{:?}", trace.provider_owner()));
+                self.inner.append_operations_atomic(operations).await
+            }
+        }
+
+        crate::metrics::consumption_metrics::install_billing_observer();
+        let gets = |tenant: &str| {
+            crate::metrics::consumption_metrics::OBJECT_STORE_GETS_TOTAL
+                .with_label_values(&[tenant])
+                .get()
+        };
+        for (tenants, expected, metered) in [
+            (&["commit-owner"][..], "commit-owner", 1.0),
+            (
+                &["commit-owner-a", "commit-owner-b"][..],
+                "ownerless_collection",
+                0.0,
+            ),
+        ] {
+            let wal = Arc::new(OwnerOfTheAppend {
+                inner: MemoryTableWalAppender::new(),
+                owner: Default::default(),
+            });
+            let store = Arc::new(DirectWalTableRecordStore::new(
+                Arc::new(MemtableRecordStorage::new()),
+                wal.clone(),
+            ));
+            let dml = Arc::new(DmlService::with_record_store(
+                Arc::new(crate::catalog::CatalogManager::new()),
+                store,
+            ));
+            let txn = StagedDmlTransaction::begin_lazy(&dml).expect("begin transaction");
+            for tenant in tenants {
+                txn.staging
+                    .write_mutations(
+                        &proximadb_catalog::CatalogTableSchema::new("orders"),
+                        vec![TableRecordMutation::new(
+                            TableRecordMutationKind::Insert,
+                            proximadb_records::ProximaRecord {
+                                oid: "1".to_string(),
+                                ..Default::default()
+                            },
+                        )],
+                        Some(&TenantContext::for_tenant_id(*tenant)),
+                    )
+                    .await?;
+            }
+            txn.commit().await.expect("commit");
+            let owner = wal.owner.lock().clone().unwrap_or_default();
+            assert!(owner.contains(expected), "{tenants:?} billed to {owner:?}");
+            assert_eq!(gets(tenants[0]), metered, "reads metered for {tenants:?}");
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn detached_commit_invalidates_only_affected_tenants() -> anyhow::Result<()> {

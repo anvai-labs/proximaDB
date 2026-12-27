@@ -11381,3 +11381,20 @@ fn a_literal_probes_a_key_only_by_its_one_stored_text() {
         );
     }
 }
+
+/// The rows are durable when a live delete is published, so nothing that goes
+/// wrong in the publication may reach the commit.
+#[tokio::test]
+async fn a_failed_or_panicking_publication_does_not_reach_the_commit() {
+    let settle = |outcome: Option<bool>| {
+        DmlService::settle_live_delete_publication("t", async move {
+            match outcome.expect("a panic in the publisher") {
+                true => Ok(()),
+                false => Err(anyhow!("refused")),
+            }
+        })
+    };
+    assert!(settle(Some(true)).await);
+    assert!(!settle(Some(false)).await);
+    assert!(!settle(None).await);
+}

@@ -7184,21 +7184,35 @@ impl DmlService {
             }
             return;
         }
-        let result = self
-            .publish_live_deletes_inner(table_name, deleted_oids, tenant_id, max_tombstone_lsn)
-            .await;
-        match result {
-            Ok(()) => {}
-            Err(e) => {
-                if let Some(counter) = LIVE_DELETE_PUBLISH_FAILURES.as_ref() {
-                    counter.inc();
-                }
-                warn!(
-                    table = %table_name,
-                    "live-delete publication refused (the WAL delete stands; the fence gap stays open until the next publication): {e:#}"
-                );
+        Self::settle_live_delete_publication(
+            table_name,
+            self.publish_live_deletes_inner(table_name, deleted_oids, tenant_id, max_tombstone_lsn),
+        )
+        .await;
+    }
+
+    /// Run a publication whose rows are already durable: an error or a panic in
+    /// it is logged and counted, and never reaches the write it follows.
+    /// Returns whether it succeeded.
+    async fn settle_live_delete_publication(
+        table_name: &str,
+        publication: impl std::future::Future<Output = anyhow::Result<()>>,
+    ) -> bool {
+        use futures::FutureExt as _;
+        let result = std::panic::AssertUnwindSafe(publication)
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("the publisher panicked")));
+        if let Err(e) = &result {
+            if let Some(counter) = LIVE_DELETE_PUBLISH_FAILURES.as_ref() {
+                counter.inc();
             }
+            warn!(
+                table = %table_name,
+                "live-delete publication refused (the WAL delete stands; the fence gap stays open until the next publication): {e:#}"
+            );
         }
+        result.is_ok()
     }
 
     async fn publish_live_deletes_inner(
