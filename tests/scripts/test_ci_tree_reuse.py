@@ -70,6 +70,7 @@ JOB_NAMES = [
     "Rust Integration Tests (authz e2e)",
     "Rust Integration Tests (query)",
     "Rust Integration Tests (pgwire accuracy)",
+    "Rust Integration Tests (conformance)",
     "Rust Integration Tests (graph)",
     "Rust Integration Tests (cluster and API)",
     "Rust Integration Tests (burn-down)",

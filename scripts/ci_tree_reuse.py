@@ -158,6 +158,7 @@ GROUPS: tuple[Group, ...] = (
         "rust-integration-test-pgwire-accuracy",
         exact=("Rust Integration Tests (pgwire accuracy)",),
     ),
+    Group("rust-integration-test-conformance", exact=("Rust Integration Tests (conformance)",)),
     Group("rust-integration-test-graph", exact=("Rust Integration Tests (graph)",)),
     Group("rust-integration-test-cluster-api", exact=("Rust Integration Tests (cluster and API)",)),
     Group("rust-integration-test-burndown", exact=("Rust Integration Tests (burn-down)",)),

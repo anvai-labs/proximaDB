@@ -7,7 +7,7 @@
 # `make cloud-emulator-test` (local). Single source of truth so every CI path is
 # exactly the locally-runnable path.
 #
-# Usage: run_cloud_emulator_tests.sh [--fast|--all|--restart|--qa|--mlflow-s3|--nightly|--sift-get-counts]
+# Usage: run_cloud_emulator_tests.sh [--fast|--all|--restart|--qa|--mlflow-s3|--nightly|--sift-get-counts|--conformance]
 #   --fast : run ONLY the cheap object-store tier tests (~3-5 min — compiles just
 #            the small object-store crate, no main-crate compile, no OOM risk).
 #            Used by the develop early-detection job so a tier regression is caught
@@ -31,6 +31,9 @@
 #            emulator latency is not evidence and is not reported. Needs
 #            PROXIMADB_SIFT_DATASET_DIR. Summary lines are appended (JSON lines)
 #            to $SIFT_GET_COUNTS_OUT (default target/sift-get-counts.jsonl).
+#   --conformance : the conformance matrix (tests/conformance_e2e.rs): the cells on
+#            local disk, then the ignored ones on the S3 emulator. One line per
+#            cell goes to $CONFORMANCE_REPORT (default target/conformance.txt).
 #
 # Requires: Docker, Cargo, and the Azure CLI. --all, --qa, and --restart
 # also use cargo-nextest. The scopes that start S3 and GCS also use the AWS CLI and curl.
@@ -69,7 +72,8 @@ for arg in "$@"; do
     --mlflow-s3) SCOPE="mlflow-s3" ;;
     --nightly) SCOPE="nightly" ;;
     --sift-get-counts) SCOPE="sift-get-counts" ;;
-    *) echo "::error::unknown argument: $arg"; echo "usage: $0 [--fast|--all|--restart|--qa|--mlflow-s3|--nightly|--sift-get-counts]"; exit 2 ;;
+    --conformance) SCOPE="conformance" ;;
+    *) echo "::error::unknown argument: $arg"; echo "usage: $0 [--fast|--all|--restart|--qa|--mlflow-s3|--nightly|--sift-get-counts|--conformance]"; exit 2 ;;
   esac
 done
 echo "==> Scope: $SCOPE"
@@ -288,6 +292,70 @@ start_azurite() {
     azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck >/dev/null
 }
 
+# SERVICES=s3 is an ALLOW-LIST, not a startup-cost tweak: a service left out is
+# REFUSED, not lazily started. Verified — with this set, `sts get-caller-identity`
+# fails with "Service 'sts' is not enabled. Please check your 'SERVICES'
+# configuration variable." Nothing here needs STS (the credentials are static),
+# but a future need for STS/KMS will surface as an opaque failure rather than a
+# slow start, so add it here rather than debugging the symptom.
+#
+# Deliberately NOT EAGER_SERVICE_LOADING: it defers the edge port opening, and
+# readiness is established by `wait_s3` below — an actual S3 call.
+start_s3() {
+  docker run -d --name s3-emulator -p "127.0.0.1:$S3_EMULATOR_PORT:$S3_EMULATOR_PORT" \
+    -e SERVICES=s3 \
+    -e AWS_ACCESS_KEY_ID="$S3_ACCESS_KEY" -e AWS_SECRET_ACCESS_KEY="$S3_SECRET_KEY" \
+    "$S3_EMULATOR_IMAGE" >/dev/null
+}
+
+# Readiness is an ACTUAL S3 CALL, not `/_localstack/health`. Measured locally:
+# the health endpoint can return 200 while S3 still answers `NoSuchBucket` for a
+# bucket that was just created, and in one run S3 was already serving before the
+# health endpoint ever answered. Gating on it produced exactly the flake this
+# check exists to prevent, so the gate is the operation the suite depends on.
+wait_s3() {
+  local error
+  for _ in $(seq 1 60); do
+    if error="$(s3_aws s3api list-buckets 2>&1 >/dev/null)"; then echo "  s3-emulator serving"; return 0; fi
+    sleep 2
+  done
+  # The CLI itself may be what is broken: say what it said.
+  echo "::error::s3-emulator never answered an S3 request: $error"; diagnose s3-emulator; return 1
+}
+
+if [ "$SCOPE" = "conformance" ]; then
+  # nextest, not `cargo test`: the servers of one process share the write buffer,
+  # so each cell needs a process of its own. Two at a time.
+  conformance() {
+    cargo nextest run --features aws --test conformance_e2e "$@"
+  }
+  # Build first: the compile peak never shares memory with the emulator.
+  conformance --no-run
+  RUN=(--test-threads 2 --retries 0 --no-fail-fast --no-tests fail)
+  REPORT="${CONFORMANCE_REPORT:-$ROOT_DIR/target/conformance.txt}"
+  mkdir -p "$(dirname "$REPORT")"; : > "$REPORT"
+  export CONFORMANCE_REPORT="$REPORT"
+
+  echo "==> Starting the S3 emulator (Docker)"
+  cleanup
+  start_s3
+  wait_port "$S3_EMULATOR_PORT" s3-emulator 60
+  wait_s3
+  create_s3_bucket
+  # Both columns run even when the first one fails. A cell that panics fails the
+  # run and has no line in the report.
+  status=0
+  conformance "${RUN[@]}" || status=$?
+  CONFORMANCE_S3_URL="s3://$CONTAINER_BUCKET/conformance-$$" \
+    AWS_ENDPOINT="http://127.0.0.1:$S3_EMULATOR_PORT" AWS_ALLOW_HTTP=true \
+    AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false AWS_REGION=us-east-1 \
+    AWS_ACCESS_KEY_ID="$S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$S3_SECRET_KEY" \
+    conformance "${RUN[@]}" --run-ignored only || status=$?
+  echo "==> Cells by column and verdict"
+  awk '{ n[$1 " " $3]++ } END { for (k in n) print n[k], k }' "$REPORT" | sort -k2
+  exit "$status"
+fi
+
 if [ "$SCOPE" = "sift-get-counts" ]; then
   # TD-PAXMETA-1: Azurite only (no LocalStack / fake-gcs pulls). Build FIRST,
   # before any container exists, so the compile peak (CARGO_BUILD_JOBS=1 —
@@ -346,19 +414,7 @@ fi
 echo "==> Starting emulators (Docker)"
 cleanup
 start_azurite
-# SERVICES=s3 is an ALLOW-LIST, not a startup-cost tweak: a service left out is
-# REFUSED, not lazily started. Verified — with this set, `sts get-caller-identity`
-# fails with "Service 'sts' is not enabled. Please check your 'SERVICES'
-# configuration variable." Nothing here needs STS (the credentials are static),
-# but a future need for STS/KMS will surface as an opaque failure rather than a
-# slow start, so add it here rather than debugging the symptom.
-#
-# Deliberately NOT EAGER_SERVICE_LOADING: it defers the edge port opening, and
-# readiness is established by `wait_s3` below — an actual S3 call.
-docker run -d --name s3-emulator -p "127.0.0.1:$S3_EMULATOR_PORT:$S3_EMULATOR_PORT" \
-  -e SERVICES=s3 \
-  -e AWS_ACCESS_KEY_ID="$S3_ACCESS_KEY" -e AWS_SECRET_ACCESS_KEY="$S3_SECRET_KEY" \
-  "$S3_EMULATOR_IMAGE" >/dev/null
+start_s3
 # fake-gcs listens on PORT 80 (host + container), not 4443: the 1.x SDK's HTTP
 # client sends a Host header WITHOUT the port (asserted by google-cloud-gax-
 # internal's own tests), fake-gcs echoes that Host verbatim into the resumable
@@ -373,18 +429,6 @@ echo "==> Waiting for emulators"
 wait_port 10000 azurite
 wait_port "$S3_EMULATOR_PORT" s3-emulator 60
 wait_port 80 fake-gcs
-# Readiness is an ACTUAL S3 CALL, not `/_localstack/health`. Measured locally:
-# the health endpoint can return 200 while S3 still answers `NoSuchBucket` for a
-# bucket that was just created, and in one run S3 was already serving before the
-# health endpoint ever answered. Gating on it produced exactly the flake this
-# check exists to prevent, so the gate is the operation the suite depends on.
-wait_s3() {
-  for _ in $(seq 1 60); do
-    if s3_aws s3api list-buckets >/dev/null 2>&1; then echo "  s3-emulator serving"; return 0; fi
-    sleep 2
-  done
-  echo "::error::s3-emulator never answered an S3 request"; diagnose s3-emulator; return 1
-}
 wait_s3
 
 echo "==> Creating bucket/container '$CONTAINER_BUCKET'"

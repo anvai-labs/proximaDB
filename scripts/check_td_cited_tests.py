@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 ProximaDB
 # SPDX-License-Identifier: Apache-2.0
-"""Fail when a TD's Tests section cites a test function that does not exist.
+"""Fail when a TD's Tests section cites a test function that does not exist, or
+when the conformance suite names a TD that does not exist.
 
 Why this guard exists: on PR #1957 a TD cited a renamed test THREE times across
 six review rounds. Each time a human (or an adversarial reviewer) found it by
@@ -32,6 +33,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TD_DIR = ROOT / "docs" / "10-quality" / "td"
+KNOWN_FAULTS = ROOT / "tests" / "conformance" / "known.rs"
 
 IDENT = re.compile(r"`([a-z][a-z0-9_]*)`")
 HISTORICAL = re.compile(
@@ -78,6 +80,12 @@ def tests_section(text: str) -> list[tuple[int, str]]:
     return out
 
 
+def unknown_tds(source: str, files: list[str]) -> list[str]:
+    """The quoted TD ids in `source` that have no file."""
+    cited = sorted(set(re.findall(r'"(TD-[A-Z0-9-]*\d+)"', source)))
+    return [t for t in cited if not any(re.match(rf"{t}[-.]", f) for f in files)]
+
+
 def main() -> int:
     if not (ROOT / "src").is_dir():
         print("check_td_cited_tests: no src/; skipping", file=sys.stderr)
@@ -100,6 +108,11 @@ def main() -> int:
                         "which does not occur anywhere in the Rust sources "
                         "(renamed or deleted?)"
                     )
+
+    if KNOWN_FAULTS.is_file():
+        files = [td.name for td in TD_DIR.glob("TD-*.adoc")]
+        for td in unknown_tds(KNOWN_FAULTS.read_text(encoding="utf-8"), files):
+            errors.append(f"{KNOWN_FAULTS.relative_to(ROOT)}: names {td}, which has no file")
 
     for e in errors:
         print(f"ERROR: {e}")

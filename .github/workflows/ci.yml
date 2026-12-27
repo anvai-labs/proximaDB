@@ -214,6 +214,7 @@ jobs:
       # its job block, its filter, this job outside the filter bodies, the
       # workflow header) —
       # the precise form of "a gate must see a change to itself". TD-CITIER-1.
+      conformance_changes: ${{ steps.filter.outputs.conformance_changes == 'true' || steps.selfdef.outputs.conformance_changes == 'true' }}
       mlflow_changes: ${{ steps.filter.outputs.mlflow_changes == 'true' || steps.selfdef.outputs.mlflow_changes == 'true' }}
       frozen_surface_changes: ${{ steps.filter.outputs.frozen_surface_changes == 'true' || steps.selfdef.outputs.frozen_surface_changes == 'true' }}
       openapi_code_changes: ${{ steps.filter.outputs.openapi_code_changes == 'true' || steps.selfdef.outputs.openapi_code_changes == 'true' }}
@@ -706,6 +707,9 @@ jobs:
               - 'rust-toolchain*'
               - '.cargo/**'
               - '.config/nextest.toml'
+            # Beside `compile`, which covers the Rust sources and tests.
+            conformance_changes:
+              - 'scripts/run_cloud_emulator_tests.sh'
             # MLflow real-client conformance (mlflow-conformance). The MLflow wire
             # and UI are a frozen surface (ADR-105 D3): the job runs at qa->main,
             # and on a pull request only when the surface's OWN paths change, so
@@ -921,10 +925,11 @@ jobs:
               --job openapi-spec-drift=openapi_code_changes \
               --job feature-matrix-enterprise-catalogs=enterprise_catalogs_changes \
               --job rust-integration-test-query=query_changes \
+              --job rust-integration-test-conformance=conformance_changes \
               --job rust-build=rust_build_changes \
               --job rust-compile=compile)"; then
             echo "::warning::ci_job_definition_changed.py failed; running every path-scoped suite"
-            verdicts="$(printf '%s=true\n' object_store_restart_changes mlflow_changes frozen_surface_changes openapi_code_changes enterprise_catalogs_changes query_changes rust_build_changes compile)"
+            verdicts="$(printf '%s=true\n' object_store_restart_changes mlflow_changes frozen_surface_changes openapi_code_changes enterprise_catalogs_changes query_changes conformance_changes rust_build_changes compile)"
           fi
           echo "$verdicts" | tee -a "$GITHUB_OUTPUT"
 
@@ -3652,6 +3657,39 @@ jobs:
             fi
           done
 
+  # The questions the engines must answer alike, on a local disk and on S3's emulator
+  # (tests/conformance). Any change that compiles can break a cell, so the job follows
+  # the compile filter.
+  rust-integration-test-conformance:
+    name: Rust Integration Tests (conformance)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    needs: [changes]
+    if: |
+      !inputs.skip_tests &&
+      needs.changes.outputs.test_tier == 'true' &&
+      (needs.changes.outputs.compile == 'true' ||
+       needs.changes.outputs.conformance_changes == 'true') &&
+      !contains(needs.changes.outputs.reused, ',rust-integration-test-conformance,')
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust-setup
+        with:
+          shared-key: "dev-test"
+          save-if: false
+          add-job-id-key: false
+          apt-packages: 'libssl-dev pkg-config protobuf-compiler'
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+      - name: Log in to Docker Hub (raises the pull rate limit)
+        continue-on-error: true
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Run tests/conformance_e2e.rs on local disk and S3
+        run: bash scripts/run_cloud_emulator_tests.sh --conformance
+
   rust-integration-test-graph:
     name: Rust Integration Tests (graph)
     runs-on: ubuntu-24.04
@@ -4987,6 +5025,7 @@ jobs:
       - rust-integration-test-authz
       - rust-integration-test-query
       - rust-integration-test-pgwire-accuracy
+      - rust-integration-test-conformance
       - rust-integration-test-graph
       - rust-integration-test-cluster-api
       - rust-integration-test-frozen
