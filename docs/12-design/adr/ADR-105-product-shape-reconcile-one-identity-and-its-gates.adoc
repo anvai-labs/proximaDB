@@ -3,7 +3,7 @@
 = ADR-105: Product-shape reconcile — one identity, a SQL-read corridor, and the gates that keep scope behind it
 :toc: left
 :toclevels: 2
-:last-updated: 2026-12-26
+:last-updated: 2026-12-27
 
 [cols="1,3"]
 |===
@@ -526,9 +526,11 @@ and 0.8.0 that no test had asked about.
   compaction. An engine is Beta only when every cell of its row passes; a cell it cannot pass is
   listed with its TD, never skipped. A fix is first a failing cell on `develop`, named in the
   change that makes it pass.
-. _Release 0.8.0 ships from `qa` unchanged._ Three faults found after its notes were closed are
-  named in its published description and fixed in 0.8.1: `INSERT … SELECT` replaces a row that
-  has the same key; a drop on object storage leaves the data files; the NOVA filter fault above.
+. _Release 0.8.0 is not tagged or published; the next release is 0.8.1._ The candidate stays in
+  `qa` as it is. Three faults found after its notes were closed are fixed in 0.8.1 and named in
+  its notes: `INSERT … SELECT` replaces a row that has the same key; a drop on object storage
+  leaves the data files; the NOVA filter fault above. (First ruled as "ships from `qa`
+  unchanged with the three faults named"; changed by the owner on 2026-12-27.)
 . _A fault that lets a row policy be bypassed in a build with the optional `abac-policy` feature
   is disclosed together with its fix_, not by a private advisory first: no released program
   contains that feature.
@@ -536,7 +538,7 @@ and 0.8.0 that no test had asked about.
   (link:ADR-106-drop-semantics-and-data-ownership.adoc[ADR-106]). No window for undoing a drop in
   0.8.1.
 . _A filter or a row policy pushed down to an engine is never the enforcement._ The place that
-  holds the search checks every returned row again, with one evaluator. That guarantees no
+  holds the search checks every returned row again, through one function. That guarantees no
   returned row breaks the filter or the policy; that the answer is complete stays each engine's
   duty and is held by the matrix.
 . _Release 0.8.1 waits for five faults that delete, lose or store wrong data, and for the
@@ -568,6 +570,11 @@ how other systems store each modality
   stays Experimental and frozen.
 . _The commit of a table snapshot is a record in the catalog's log._ One writer at a time; a
   second writer is admitted only on a store with a proven compare-and-swap.
+
+Ruled with it on 2026-12-27: _after 0.8.1 the corridor comes first._ The four open rows of D2
+and the corridor statement precede the table layer; beside them run only ADR-108's counts and
+its first two slices for SST, which that statement needs. Release 0.8.1 does not wait for the
+corridor statement to pass.
 
 Coordination that needed no ruling, as the sessions reported it: the SQL-read slice
 (TD-SQLCOLL-1 with TD-USUB-2, TD-USUB-3 and TD-XMODAL-4) has one owner, on branch

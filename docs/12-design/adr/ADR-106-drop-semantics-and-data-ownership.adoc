@@ -23,7 +23,7 @@ after the catalog entry is already gone.
 
 * **A drop on object storage deleted nothing and answered success.** The clean-up asked whether
   the collection's folder exists; an object store has no folders, so the answer was "no" and the
-  files were taken as already removed (releases 0.7.0 and 0.8.0, SST and NOVA, MinIO). The fix of
+  files were taken as already removed (release 0.7.0 and the 0.8.0 candidate, SST and NOVA, MinIO). The fix of
   that fault is a separate change; it makes the delete effective, which is what makes the next
   two matter.
 * **A drop could delete data ProximaDB does not own.** A table whose data an outside source owns

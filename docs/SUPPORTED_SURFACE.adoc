@@ -567,7 +567,7 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 | NOVA
 | Experimental
 | `Nova` variant, factory-reachable, ungated. Columnar analytics engine with hierarchical statistics and integrated quantization.
-| Demoted from Beta by the owner on 2026-12-26 (ADR-105 §3.2, fifth ruling). Seen in runs on that day, in releases 0.7.0 and 0.8.0: a vector search ignores its filter for rows that have been flushed; a read by id finds nothing on object storage; a flush loses property values that are not plain text (TD-PROPS-1); a compaction request does nothing and answers success. Fixed since 0.8.0: the server did not start after an unflushed delete (TD-NOVA-1). No recall figure is claimed. It returns to Beta when every cell of its row in the engine conformance matrix passes on local disk and on an S3-compatible store.
+| Demoted from Beta by the owner on 2026-12-26 (ADR-105 §3.2, fifth ruling). Seen in runs on that day, in release 0.7.0 and in the 0.8.0 candidate: a vector search ignores its filter for rows that have been flushed; a read by id finds nothing on object storage; a flush loses property values that are not plain text (TD-PROPS-1); a compaction request does nothing and answers success. Fixed since 0.8.0: the server did not start after an unflushed delete (TD-NOVA-1). No recall figure is claimed. It returns to Beta when every cell of its row in the engine conformance matrix passes on local disk and on an S3-compatible store.
 
 | TST (TimeSeries)
 | Beta
