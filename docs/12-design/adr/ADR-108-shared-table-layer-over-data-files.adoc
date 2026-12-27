@@ -138,7 +138,7 @@ only as far as the data WAL still holds them. What a file says about itself (row
 statistics) still wins over a copy of it in the manifest, as ADR-098 D2 has it; which files
 belong to the table is decided by the manifest alone.
 
-Three rules of the record itself, stated here; the fix of TD-PROPS-1 is their first use:
+Three rules of the record itself, stated here; the fix of TD-PROPS-1 will be their first use:
 the file rebuilds the exact record with the type of each value, a typed column that is not
 exact is never the only copy, and typed columns are copies
 that may only prune; one record type (`ProximaRecord`) from the WAL to the file; a reader
@@ -224,7 +224,7 @@ catalog is then the bottleneck for commits per account; the bound is stated with
 === D5 — A manifest entry is the unit of work
 
 A remote worker is handed: snapshot id, the manifest entries (file key, size, ETag, ranges,
-delete pointer, index location), the query, the caller's tenant and policy, and the read time.
+delete pointer), the table's index objects that cover them, the query, the caller's tenant and policy, and the read time.
 It needs no listing and no other file to decide which flushed rows are live, because the delete
 pointer says which copies a later file superseded. That covers the flushed state only. An
 update or delete still in the WAL supersedes a row in a file too, and the host cannot repair a

@@ -61,9 +61,9 @@ the check after a deploy.
 |===
 
 Release 0.8.1 (faults that lose, delete or store wrong data) comes before step A and does not
-wait for any step. The steps do not change the order of work below: the four rows have
-different owners and proceed side by side, and a step is counted when the rows it needs are
-done. D1 is the first form that is demonstrated, with tenant isolation as its governance; each
+wait for any step. The steps do not change the order of work below. Row 4 (the published
+image) does not depend on rows 1 to 3 and may be done first, so step A can be counted before B
+and C; a step is counted when the rows it needs are done. D1 is the first form that is demonstrated, with tenant isolation as its governance; each
 tenant alone is the single-tenant corridor of ADR-105 D2, and the second tenant is the isolation
 check. M1, which is defined as governed, is passed at D2.
 
