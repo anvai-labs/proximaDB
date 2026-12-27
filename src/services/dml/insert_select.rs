@@ -197,9 +197,6 @@ fn assigned_literal(value: ProximaValue, target: &ProximaType) -> Result<SqlValu
             let micros = micros(value, unit)?;
             temporal_literal(&ProximaType::TimestampTz(unit), micros, target)?
         }
-        // How a JSON column stores SQL NULL.
-        ProximaValue::Json(serde_json::Value::Null)
-        | ProximaValue::Jsonb(serde_json::Value::Null) => SqlValueLiteral::Null,
         ProximaValue::Json(value) | ProximaValue::Jsonb(value) => match target {
             ProximaType::String => SqlValueLiteral::String(value.to_string()),
             _ => SqlValueLiteral::Json(value),
@@ -403,10 +400,16 @@ mod tests {
                 ProximaType::Date,
                 Err("42804".to_string()),
             ),
-            // SQL NULL, as a JSON column stores it, is not the text `null`.
+            // The JSON value `null` is a value; SQL NULL is none.
             (
                 ProximaType::Json,
                 ProximaValue::Json(serde_json::Value::Null),
+                ProximaType::String,
+                Ok(ProximaValue::String("null".into())),
+            ),
+            (
+                ProximaType::Json,
+                ProximaValue::Null,
                 ProximaType::String,
                 Ok(ProximaValue::Null),
             ),

@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-12-24).** Reproduced; the cause is not looked at.
+| Status | **Resolved** (filed 2026-12-24, fixed 2026-12-26). Rows written before the fix are not repaired.
 | Priority | **HIGH.** A `DELETE` removes rows it must keep.
 | Component | the SQL write path of a JSON or JSONB column (`src/services/dml/mod.rs`)
 | Relates to | link:TD-PGWIRE-PARITY-2-constant-select-differences-from-postgresql.adoc[TD-PGWIRE-PARITY-2]
@@ -31,6 +31,25 @@ INSERT INTO jn (id) VALUES (2);
 
 A column the `INSERT` leaves out is a real NULL. The review saw the same after
 `UPDATE … SET j = NULL` and an upsert's `SET j = NULL`, and `count(j)` counts the row.
+
+== Fix
+
+The one function that turns a constant into a column's value (`literal_to_proxima_value_for_column`)
+stored SQL NULL in a JSON column as the JSON value `null`. It now gives NULL for a column of any type. `INSERT`, `UPDATE`, a constant in an upsert's
+`SET` and `INSERT … SELECT` go through it.
+
+For `INSERT`, `UPDATE`, an upsert, `INSERT … SELECT` and `COPY`, whether the column takes the NULL
+is checked in one place, on the row that is to be stored (`CatalogRow::validate`,
+`crates/control/proximadb-catalog/src/relational.rs`), and answers 23502. `ON DELETE SET NULL` does
+not go through it: it stores NULL in a `NOT NULL` column. The checks that the
+statement's text went through before are gone: they refused `… DO UPDATE SET c = NULL` when no row
+conflicted.
+`a_null_written_to_a_json_column_is_null` (`tests/pgwire_sqlstate_e2e.rs`) holds the answers for JSON and
+JSONB.
+
+A row that an earlier build wrote keeps its JSON `null`: a reader cannot tell it from one that was meant.
+`UPDATE … SET j = NULL` on such a row makes it NULL. In a `NOT NULL` column, which took an explicit NULL
+before, it is refused, and the row needs a value.
 
 == Acceptance
 

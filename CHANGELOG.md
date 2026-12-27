@@ -11,6 +11,16 @@ REST and gRPC too. A binary from before group frames (v0.4.1 and older) cannot r
 Rolling back across this change is unsupported: before upgrading, keep a copy of the data
 directory if you may need the older binary. There is no switch that turns it off.
 
+**Fixed (NULL in JSON columns, SQL):** `NULL` written to a JSON or JSONB column was stored
+as the JSON value `null`, so `IS NULL` did not find the row and `DELETE … WHERE j IS NOT
+NULL` removed it. It is NULL now. Rows written before keep the JSON `null`; `UPDATE … SET j
+= NULL` repairs one, or a value if the column is `NOT NULL` (TD-JSONNULL-1). `INSERT …
+SELECT` of such an old value into a TEXT column stores the text `null`. A NULL that
+`INSERT`, `UPDATE`, an upsert, `INSERT … SELECT` or `COPY` would store in a `NOT NULL`
+column is refused with 23502. A NULL in `UPDATE … SET` or `DO UPDATE SET` that no row takes
+is not (`… ON CONFLICT … DO UPDATE SET c = NULL` without a conflict). Not covered: `ON
+DELETE SET NULL`, and the keyword `DEFAULT` for a column that has no default.
+
 **Changed (REST, gRPC writes):** an open pgwire transaction holds the tables it has
 written until it ends. A REST or gRPC write to one of them waits at most 10 s, then
 gets the retryable lock conflict (HTTP 409, gRPC `ABORTED`) and writes nothing.
@@ -47,8 +57,7 @@ copy them again (TD-INSSEL-1).
 with `RETURNING`, or by a caller under a row or column access policy, is refused
 with `0A000`; the first said `XX000`, the second
 returned no rows. An `INSERT` that leaves a `NOT NULL` column without a default empty is
-`23502`, not `XX000`. A NULL in a JSON or JSONB column is copied as the JSON value
-`null`, as `INSERT … VALUES` writes it (TD-JSONNULL-1).
+`23502`, not `XX000`.
 
 **Fixed (lost rows):** `INSERT … SELECT` into a table with a `VECTOR` column, or into an
 SST, HELIX or NOVA collection, replaced the row that has a copied row's key and answered success. It is now
