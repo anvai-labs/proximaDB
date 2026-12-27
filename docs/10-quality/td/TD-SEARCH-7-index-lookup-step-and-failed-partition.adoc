@@ -1,0 +1,45 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SEARCH-7: The planned index step can end or replace a search, and the index hides a failed partition
+
+:status: Open
+:owner: query
+:created: 2026-12-27
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open. A change to `execute_unified_plan` that leaves the step out when the request has a filter is under way (not merged on 2026-12-27); the rest is not started.**
+| Component | `ExecutionStep::IndexLookup` in `execute_unified_plan` and `execute_index_lookup` (`src/services/operations/vectors/legacy.rs`), `HmgiRouter::search_partitions` (`src/index/axis/hmgi/router.rs`).
+| Relates to | TD-SEARCH-5, TD-DIST-2
+|===
+
+== Defect
+
+By reading, except where a run is named.
+
+* The optimizer puts an `IndexLookup` before the search when the collection has an enabled index config and
+  its recorded `vector_count` is 1,000 or more.
+** The rows of the step are dropped when the search after it finds any. The work is wasted.
+** When the search finds none, the rows of the step are the answer. The step has no filter
+   (`filter: None`), and nothing after it applies the request's filter.
+** An error in the step ends the search, although the search after it does not need the step.
+* Nothing on the server writes `vector_count`, so it stays 0 for a collection that a server created. A
+  data directory that the embedded binding filled brings its count along. In a run of
+  2026-12-27 (server built from e89125483, SST and HELIX, 2,000 rows, HNSW config, before and after a
+  flush) the optimizer skipped the step in all 12 searches with "dataset too small (0 vectors)". The
+  embedded binding does write the count; not run there.
+* `search_partitions` logs a partition that failed and merges the others. The answer is then short and
+  looks complete. It takes rows with two or more values of `_modality` and an index that is dropped
+  while the search runs. SST compares the index's segment coverage after the answer and searches the
+  segments; HELIX, NOVA, RAPTOR and the ORION store take any answer that is not empty.
+
+== Direction
+
+The rows of the step are never the answer when the search after it ran, and its failure does not end
+the plan. Then let
+`search_partitions` return the error: every other caller searches the data itself on an error. In that
+order, because an error from the index would end the search in the step above.
+
+Before `vector_count` is ever written on the server, the step must be fixed: a filter that matches no
+row would then return rows that do not match.

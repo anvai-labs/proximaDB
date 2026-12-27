@@ -29,6 +29,9 @@ By reading; none of these was reproduced.
 * The catalog entry goes before the files. A removal that fails is logged and not tried again. A
   flush or a compaction that is still running can write a file after the drop, and a server that stops
   during the removal leaves the rest.
+* `CollectionService::delete_resolved_collection` answers success also when the removal failed: the
+  failure is only logged. The answer that ADR-106 D3 asks for comes with the job of D2, not as a
+  field before it.
 * The catalog records the drop before it answers. A client that disconnects in between, or a catalog that
   then fails, leaves all files: the removal does not start, and a second drop finds no collection. The
   catalog drop and the removal belong in one task.
