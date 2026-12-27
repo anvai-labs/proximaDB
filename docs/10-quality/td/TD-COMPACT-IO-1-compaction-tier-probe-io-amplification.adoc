@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open.** Cheap mitigations are in place (see <<shipped>>); the structural fix is not done.
+| Status | **Implemented for input metadata (2026-12-26).** RawF32 spill admission retains its early tier validation.
 | Priority | MEDIUM. This is a dimensional cost (I/O round trips and transient memory) on every vector compaction. It does not affect correctness.
 | Component | `src/storage/engines/sst/segment_format.rs` (`pax_compaction_input_tiers`, `probe_pax_input_tiers`, `read_coalesced_segment_footer`); `src/storage/engines/sst/compaction.rs` (the three PAX write sites and `read_all_records_from_file_unified`); `crates/storage/proximadb-storage-encryption/src/filesystem.rs` (`EncryptedFilesystem::read_range`).
 | Relates to | TD-READFID-2 (introduced the port-based tier probe), TD-READFID-1, TD-COMPACT-2 (compaction memory amplification), the co-design mandate (I/O round trips are the dominant cost term).
@@ -28,6 +28,35 @@ TD-READFID-2 made compaction read each input's vector-tier declarations (exact-f
 * **The coalesced probe takes 2 ranged reads, down from 3 (plus a HEAD).** It reads the fixed-size header prefix, which mirrors the footer extent, then the footer body. This is the same pattern `pax_filtered_row_allow` uses. Test: `object_store_inputs_resolve_through_the_port_footer_first` asserts 0 whole and 2 ranged reads.
 * **One whole read answers both questions.** A block-layout input pays one fallback read for both tier and rerank, not two.
 
-== Fix direction
+== Original fix direction
 
 Derive the tier declarations from the bytes the merge already reads. `read_all_records_from_file_unified` can return each input's `(exact, rerank_quant)` next to its records, computed from the same buffer with `pax_segment_has_exact_vector_authority` / `pax_segment_rerank_quant`. That leaves zero extra round trips for every layout and every backend, encrypted included. Also make the exactness predicate borrow (`PaxSegmentScanner` over `&[u8]` or `Bytes`) so it stops copying the segment. The spill executor can record the same two facts while its MVCC reader streams each input. Verify with a per-compaction io_trace (bytes and range_gets per input) before and after, per the trace-before-tune mandate.
+
+== Compaction input metadata (2026-12-26)
+
+The in-memory merge reads each PAX input through the filesystem port. The
+borrowed decoder supplies the input length, vector-tier facts, the first block's
+schema fingerprint, and the footer's shred fields while rebuilding records.
+Each input releases its body after decoding. The writer retains the first shred
+map and first defined rerank quant in input order, the exact-tier intersection,
+and the consensus of nonzero fingerprints. A conflicting fingerprint resolves
+through the existing catalog lookup. Invalid PAX input stops the merge before
+publication and retirement.
+
+The RaBitQ spill path obtains the same facts while reading its existing header,
+footer, and block ranges. It retains the accumulated metadata and releases each
+footer and block after use. Catalog schema remains the first choice for the
+spill writer. The RawF32 admission check remains early because a lossy input
+must decline that mode before spilling. The bounded reader still rejects
+coalesced exact-tier projection and multiple embedding columns. The legacy
+whole-file fallback processes one input at a time.
+
+In the paired MinIO fixture, three input HEADs and 21 input ranged GETs
+dropped to zero. Both runs made three whole input GETs, reported 2,619,675
+input bytes, collapsed three segments to one, and returned identical ordered
+query IDs. The scoped provider counter matched the wire log. See
+link:../../_internal/status/SST_COMPACTION_INPUT_REQUESTS_2026_12_26.adoc[the pre-rebase request receipt]. Evidence ledger
+registration is pending the combined run on the rebased tree.
+
+Publication LIST reuse and conditional WAL-manifest creation need separate
+proofs of snapshot visibility and concurrent status-update behavior.

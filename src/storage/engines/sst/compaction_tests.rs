@@ -2293,27 +2293,21 @@ async fn spill_declines_a_raw_f32_collection_with_lossy_inputs() -> anyhow::Resu
     Ok(())
 }
 
-/// TD-READFID-2 review (data loss): a transient read error in the tier probe
-/// used to be classified as "not exact" — compaction then wrote a TIERLESS
-/// output and deleted the inputs, the only copies of the exact f32 values.
-/// The probe error must abort the compaction and keep the inputs.
+/// TD-COMPACT-IO-1: the first successful read of each PAX input supplies all
+/// metadata for the merge. A redundant input read hits the injected fault.
 #[tokio::test]
 #[serial]
-async fn tier_probe_read_error_aborts_and_keeps_exact_inputs() -> anyhow::Result<()> {
+async fn canonical_compaction_uses_each_exact_input_body_once() -> anyhow::Result<()> {
     use crate::storage::engines::sst::segment_format::write_pax_segment_full_with_layout;
     use proximadb_block_format::VectorQuant;
-    // Armed before the factory is built, and SCOPED to this test's own temp
-    // dir: under the plain `cargo test --lib` runner every test shares one
-    // process, so an unscoped read-fault would inject failures into every
-    // concurrent test's `.pax` reads.
-    unsafe { std::env::set_var("PROXIMADB_TEST_FS_READ_FAIL_AFTER_FIRST", "1") };
     let dir = tempfile::tempdir()?;
-    // The temp dir only exists here — point the fault scope at it now.
+    // Scope the fault before arming it so concurrent tests never see it.
     unsafe {
         std::env::set_var(
             "PROXIMADB_TEST_FS_READ_FAIL_SCOPE",
             dir.path().display().to_string(),
-        )
+        );
+        std::env::set_var("PROXIMADB_TEST_FS_READ_FAIL_AFTER_FIRST", "1");
     }
     let inputs = [
         dir.path().join("segment_L0_a.pax"),
@@ -2360,20 +2354,19 @@ async fn tier_probe_read_error_aborts_and_keeps_exact_inputs() -> anyhow::Result
     let result = compaction
         .perform_compaction_enhanced(&task, &config, None, None)
         .await;
-    assert!(
-        inputs.iter().all(|input| input.exists()),
-        "a probe I/O error must never retire the exact inputs (result: {:?})",
-        result.as_ref().map(|_| ())
-    );
-    assert!(
-        !output.exists(),
-        "no lossy output may be published after a probe I/O error"
-    );
-    assert!(result.is_err(), "the compaction must abort");
     unsafe {
-        std::env::remove_var("PROXIMADB_TEST_FS_READ_FAIL_SCOPE");
         std::env::remove_var("PROXIMADB_TEST_FS_READ_FAIL_AFTER_FIRST");
+        std::env::remove_var("PROXIMADB_TEST_FS_READ_FAIL_SCOPE");
     }
+    let stats = result?;
+    assert_eq!(stats.base_stats.files_merged, inputs.len() as u64);
+    assert!(inputs.iter().all(|input| !input.exists()));
+    let bytes = std::fs::read(output)?;
+    assert!(
+        crate::storage::engines::sst::segment_format::pax_segment_has_exact_vector_authority(
+            &bytes
+        )
+    );
     Ok(())
 }
 

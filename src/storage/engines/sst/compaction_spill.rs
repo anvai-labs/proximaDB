@@ -1,5 +1,9 @@
 //! Deterministic, bounded local-scratch primitives for canonical compaction.
 
+use super::compaction_input::CompactionInputMetadata;
+use proximadb_storage_common::pax_block::{
+    PaxCompactionInputFacts, read_pax_segment_for_compaction,
+};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -681,7 +685,7 @@ impl RangedInputStats {
 /// legacy file is resident at a time. This fallback is observable and is not a
 /// claim of bounded memory for obsolete formats.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn resolve_external_mvcc_from_segments(
+pub(super) async fn resolve_external_mvcc_from_segments(
     source: &dyn CompactionRangeSource,
     input_paths: &[String],
     scratch_root: &Path,
@@ -693,7 +697,11 @@ pub(crate) async fn resolve_external_mvcc_from_segments(
     user_column_keys: &[String],
     tenant_ctx: Option<&str>,
     deleted_positions: &[HashSet<u32>],
-) -> Result<(ExternalMvccOutput, RangedInputStats)> {
+) -> Result<(
+    ExternalMvccOutput,
+    RangedInputStats,
+    CompactionInputMetadata,
+)> {
     let mut builder = ExternalMvccBuilder::new(
         scratch_root,
         max_run_buffer_bytes,
@@ -707,6 +715,7 @@ pub(crate) async fn resolve_external_mvcc_from_segments(
         ..RangedInputStats::default()
     };
 
+    let mut input_metadata = CompactionInputMetadata::default();
     for (input_index, path) in input_paths.iter().enumerate() {
         let deleted_rows = deleted_positions.get(input_index);
         let size = source.size(path).await?;
@@ -717,9 +726,9 @@ pub(crate) async fn resolve_external_mvcc_from_segments(
         let prefix = source.read_range(path, 0, prefix_len).await?;
         stats.observe_range(prefix_len);
 
-        match SegmentHeaderPrefix::parse(&prefix) {
+        let facts = match SegmentHeaderPrefix::parse(&prefix) {
             Ok(header) => {
-                read_coalesced_segment_into_builder(
+                let facts = read_coalesced_segment_into_builder(
                     source,
                     path,
                     size,
@@ -734,15 +743,31 @@ pub(crate) async fn resolve_external_mvcc_from_segments(
                 )
                 .await?;
                 stats.coalesced_files = stats.coalesced_files.saturating_add(1);
+                Some(facts)
             }
             Err(_) => {
                 let bytes = source.read_all(path).await?;
-                let records = crate::storage::engines::sst::segment_format::read_segment_records(
-                    &bytes,
-                    embedding_model_ids,
-                    user_column_keys,
-                    tenant_ctx,
-                )?;
+                let (records, facts) = if bytes.starts_with(&proximadb_block_format::BLOCK_MAGIC)
+                    || proximadb_storage_common::segment_layout::is_coalesced_segment(&bytes)
+                {
+                    let (records, facts) = read_pax_segment_for_compaction(
+                        &bytes,
+                        embedding_model_ids,
+                        user_column_keys,
+                        tenant_ctx,
+                    )?;
+                    (records, Some(facts))
+                } else {
+                    (
+                        crate::storage::engines::sst::segment_format::read_segment_records(
+                            &bytes,
+                            embedding_model_ids,
+                            user_column_keys,
+                            tenant_ctx,
+                        )?,
+                        None,
+                    )
+                };
                 stats.legacy_whole_file_fallbacks =
                     stats.legacy_whole_file_fallbacks.saturating_add(1);
                 for (row, record) in records.into_iter().enumerate() {
@@ -754,11 +779,13 @@ pub(crate) async fn resolve_external_mvcc_from_segments(
                     builder.push(SpillRecord::new(ordinal, record))?;
                     ordinal = ordinal.saturating_add(1);
                 }
+                facts
             }
-        }
+        };
+        input_metadata.observe(Path::new(path), facts);
     }
 
-    Ok((builder.finish()?, stats))
+    Ok((builder.finish()?, stats, input_metadata))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -774,7 +801,7 @@ async fn read_coalesced_segment_into_builder(
     ordinal: &mut u64,
     builder: &mut ExternalMvccBuilder,
     stats: &mut RangedInputStats,
-) -> Result<()> {
+) -> Result<PaxCompactionInputFacts> {
     validate_extent("footer", header.footer_off, header.footer_len, segment_size)?;
     let footer_bytes = source
         .read_range(path, header.footer_off, header.footer_len)
@@ -847,7 +874,8 @@ async fn read_coalesced_segment_into_builder(
     };
 
     let mut global_row = 0usize;
-    for block in &footer.blocks {
+    let mut fingerprint = 0;
+    for (block_index, block) in footer.blocks.iter().enumerate() {
         validate_extent(
             "Region D block",
             block.offset,
@@ -860,6 +888,9 @@ async fn read_coalesced_segment_into_builder(
         stats.block_range_reads = stats.block_range_reads.saturating_add(1);
         stats.observe_range(block.size as u64);
         let reader = PaxBlockReader::open(&block_bytes)?;
+        if block_index == 0 {
+            fingerprint = reader.header().schema_fingerprint;
+        }
         let mut records = FlatRow::from_block_reader(&reader)?
             .into_iter()
             .map(|flat| flat.into_record(embedding_model_ids, user_column_keys, tenant_ctx))
@@ -927,7 +958,7 @@ async fn read_coalesced_segment_into_builder(
             footer.row_count
         )));
     }
-    Ok(())
+    Ok(PaxCompactionInputFacts::from_footer(footer, fingerprint))
 }
 
 fn validate_extent(name: &str, offset: u64, length: u64, segment_size: u64) -> Result<()> {
@@ -2099,13 +2130,16 @@ mod tests {
             BlockMode::Pax,
             BlockCompression::Lz4,
             "collection",
-            0,
+            73,
             1,
             Some(512),
         )
         .with_quant(VectorQuant::RaBitQ)
         .with_rerank_quant(VectorQuant::Sq8)
-        .with_coalesced_rabitq(true);
+        .with_coalesced_rabitq(true)
+        .with_shred_columns(vec![proximadb_block_format::ShredColumn::untyped(
+            "tag", 300,
+        )]);
         for record in &records {
             writer.add_record(record).expect("add record");
         }
@@ -2119,7 +2153,7 @@ mod tests {
         let scratch = tempfile::tempdir().expect("scratch tempdir");
         let deleted = HashSet::from([0u32]);
 
-        let (output, input_stats) = resolve_external_mvcc_from_segments(
+        let (output, input_stats, metadata) = resolve_external_mvcc_from_segments(
             &source,
             &["az://container/input.pax".to_string()],
             scratch.path(),
@@ -2161,7 +2195,23 @@ mod tests {
             0,
             "coalesced compaction must never whole-object decode"
         );
-        assert!(source.range_reads.load(AtomicOrdering::Relaxed) > 4);
+        assert_eq!(
+            source.range_reads.load(AtomicOrdering::Relaxed),
+            3 + input_stats.block_range_reads + input_stats.sq8_range_reads,
+            "one header, one footer, one validity bitmap, then the row data",
+        );
+        assert!(metadata.tiers(true).carries_vectors);
+        assert!(!metadata.tiers(true).f32_tier);
+        assert_eq!(
+            metadata
+                .schema_fingerprint("spill-metadata-fixture", false)
+                .await,
+            73
+        );
+        assert_eq!(
+            metadata.shred_columns,
+            [proximadb_block_format::ShredColumn::untyped("tag", 300)]
+        );
         assert!(input_stats.largest_range_bytes < bytes.len() as u64);
     }
 

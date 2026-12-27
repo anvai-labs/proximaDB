@@ -221,6 +221,7 @@
 // bloom_filter now in core module for unified implementation
 use crate::core::bloom as bloom_filter;
 pub mod compaction;
+mod compaction_input;
 pub(crate) mod compaction_spill;
 pub use proximadb_sst_engine::decompression_cache; // extracted TD-DECOMP-82
 pub use proximadb_sst_engine::error; // extracted TD-DECOMP-82

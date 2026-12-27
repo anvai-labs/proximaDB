@@ -1453,6 +1453,23 @@ impl SegmentFooterIndex {
         })
     }
 
+    /// Read a coalesced footer after checking both copies of its extent.
+    pub fn locate_checked_in_segment(segment: &[u8], header: &SegmentHeaderPrefix) -> Result<Self> {
+        let tail = segment
+            .last_chunk::<SEG_TAIL_LEN>()
+            .ok_or_else(|| anyhow::anyhow!("missing PAX trailer"))?;
+        let footer_len = u64::from_le_bytes(tail[..8].try_into()?);
+        let footer_end = segment.len() - SEG_TAIL_LEN;
+        anyhow::ensure!(
+            &tail[8..] == SEGMENT_MAGIC
+                && footer_len == header.footer_len
+                && footer_len > 0
+                && header.footer_off.checked_add(footer_len) == Some(footer_end as u64),
+            "inconsistent PAX footer extent"
+        );
+        Self::parse(&segment[usize::try_from(header.footer_off)?..footer_end])
+    }
+
     /// Locate + parse the footer-index from a full segment buffer (the tail
     /// `[footer_len u64][SEGMENT_MAGIC 8B]` gives the extent). Returns
     /// `Ok(None)` when the buffer is not a coalesced segment (no valid tail) —
@@ -1465,12 +1482,12 @@ impl SegmentFooterIndex {
         if &tail[8..] != SEGMENT_MAGIC {
             return Ok(None);
         }
-        let footer_len = u64::from_le_bytes(tail[..8].try_into()?) as usize;
-        if SEG_TAIL_LEN + footer_len > segment.len() {
-            bail!("coalesced footer-index length overruns segment");
-        }
-        let body =
-            &segment[segment.len() - SEG_TAIL_LEN - footer_len..segment.len() - SEG_TAIL_LEN];
+        let footer_len = usize::try_from(u64::from_le_bytes(tail[..8].try_into()?))?;
+        let footer_end = segment.len() - SEG_TAIL_LEN;
+        let footer_start = footer_end
+            .checked_sub(footer_len)
+            .ok_or_else(|| anyhow::anyhow!("coalesced footer-index length overruns segment"))?;
+        let body = &segment[footer_start..footer_end];
         Ok(Some(Self::parse(body)?))
     }
 }

@@ -6938,7 +6938,7 @@ fn pax_segment_stamps_catalog_schema_fingerprint_and_preserves_legacy_zero_fallb
 }
 
 #[tokio::test]
-async fn compaction_fingerprint_resolution_uses_bounded_reads_and_never_stamps_stale_on_conflict() {
+async fn compaction_fingerprint_resolution_preserves_agreement_and_rejects_stale_conflicts() {
     let tmp = tempfile::tempdir().unwrap();
     let records: Vec<ProximaRecord> = (0..12)
         .map(|i| {
@@ -6986,48 +6986,41 @@ async fn compaction_fingerprint_resolution_uses_bounded_reads_and_never_stamps_s
         .unwrap();
     }
 
-    let factory = std::sync::Arc::new(
-        crate::storage::persistence::filesystem::FilesystemFactory::create(Default::default())
-            .await
-            .unwrap(),
-    );
-    let port: std::sync::Arc<dyn proximadb_storage_ports::FilesystemPort> = factory;
-
-    // Bounded ranged header probe reads each segment's exact fingerprint.
-    assert_eq!(
-        read_pax_schema_fingerprint_bounded(&port, seg_a1.to_str().unwrap())
-            .await
-            .unwrap(),
-        fp_a
-    );
-    assert_eq!(
-        read_pax_schema_fingerprint_bounded(&port, seg_b.to_str().unwrap())
-            .await
-            .unwrap(),
-        fp_b
-    );
-
-    // Unanimous inputs preserve fp_a.
-    assert_eq!(
-        resolve_compaction_schema_fingerprint_bounded(
-            &port,
-            &[seg_a1.clone(), seg_a2.clone()],
-            "nonexistent_collection_for_test",
+    let mut metadata =
+        crate::storage::engines::sst::compaction_input::CompactionInputMetadata::default();
+    for path in [seg_a1, seg_a2] {
+        let bytes = std::fs::read(&path).unwrap();
+        let (_, facts) = proximadb_storage_common::pax_block::read_pax_segment_for_compaction(
+            &bytes,
+            &[],
+            &[],
+            None,
         )
-        .await,
+        .unwrap();
+        assert_eq!(facts.schema_fingerprint, fp_a);
+        metadata.observe(&path, Some(facts));
+    }
+    assert_eq!(
+        metadata
+            .schema_fingerprint("nonexistent_collection_for_test", true)
+            .await,
         fp_a
     );
-
-    // Conflicting evolved inputs [fp_a, fp_b] MUST NOT stamp stale fp_a (falls back to 0).
-    let conflicted = resolve_compaction_schema_fingerprint_bounded(
-        &port,
-        &[seg_a1, seg_b],
-        "nonexistent_collection_for_test",
+    let bytes = std::fs::read(&seg_b).unwrap();
+    let (_, facts) = proximadb_storage_common::pax_block::read_pax_segment_for_compaction(
+        &bytes,
+        &[],
+        &[],
+        None,
     )
-    .await;
+    .unwrap();
+    assert_eq!(facts.schema_fingerprint, fp_b);
+    metadata.observe(&seg_b, Some(facts));
     assert_eq!(
-        conflicted, 0,
-        "conflicting evolved inputs must not stamp stale fp_a"
+        metadata
+            .schema_fingerprint("nonexistent_collection_for_test", false)
+            .await,
+        0,
     );
 }
 
