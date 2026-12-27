@@ -120,7 +120,7 @@ creates that omit the engine also get SST (TD-ENGSEL-1); HELIX is an explicit op
 | Locality-ordered high-dimensional embeddings (measure recall first)
 | `storage_engine="helix"`
 
-| NOVA (Beta)
+| NOVA (Experimental)
 | Mixed read/write workloads
 | `storage_engine="nova"`
 |===

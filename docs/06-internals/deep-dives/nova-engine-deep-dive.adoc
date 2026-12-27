@@ -131,22 +131,22 @@ flowchart TB
 
     subgraph S2["Stage 2: Binary Filter"]
         B -->|Hamming distance| C[5K candidates]
-        note2["1 bit/dim<br/>Cost: 5ns/vector"]
+        note2["1 bit/dim<br/>Bitwise popcount"]
     end
 
     subgraph S3["Stage 3: INT8 Ranking"]
         C -->|SIMD L2| D[500 candidates]
-        note3["8 bits/dim<br/>Cost: 50ns/vector"]
+        note3["8 bits/dim<br/>SIMD scalar kernel"]
     end
 
     subgraph S4["Stage 4: PQ8 Scoring"]
         D -->|Lookup tables| E[50 candidates]
-        note4["32 subquantizers<br/>Cost: 100ns/vector"]
+        note4["32 subquantizers<br/>Table lookup"]
     end
 
     subgraph S5["Stage 5: FP32 Rerank"]
         E -->|Full precision| F[Top-K Results]
-        note5["32 bits/dim<br/>Cost: 500ns/vector"]
+        note5["32 bits/dim<br/>Exact distance"]
     end
 
     style S1 fill:#e6f3ff,stroke:#4a90e2
@@ -157,16 +157,16 @@ flowchart TB
 ----
 
 |===
-| Stage | Input | Output | Time | Data Read
+| Stage | Input (illustrative) | Output (illustrative) | Operation | Data Read
 
-| Zone Map | 1,000,000 | 100,000 | 10ms | Metadata only
-| Binary | 100,000 | 5,000 | 50ms | 96 bytes/vec
-| INT8 | 5,000 | 500 | 30ms | 768 bytes/vec
-| PQ8 | 500 | 50 | 20ms | 32 bytes/vec
-| FP32 | 50 | 10 | 10ms | 3KB/vec
+| Zone Map | 1,000,000 | 100,000 | Min/max bounds check | Metadata only
+| Binary | 100,000 | 5,000 | Bitwise Hamming scan | 96 bytes/vec (768d)
+| INT8 | 5,000 | 500 | SIMD scalar distance | 768 bytes/vec (768d)
+| PQ8 | 500 | 50 | Lookup-table scoring | 32 bytes/vec
+| FP32 | 50 | 10 | Full-precision rerank | 3KB/vec (768d)
 |===
 
-**Total**: 120ms for 1M vectors → **208x speedup** vs full scan
+Each stage shrinks the candidate set before reading wider representations. For measured NOVA latency and throughput, see `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml` (`vector_search_latency`, `ingest_throughput`).
 
 == Engine Differentiation
 
@@ -178,20 +178,20 @@ flowchart TB
 graph LR
     subgraph NOVA["NOVA: Mixed"]
         N1[Zone maps + Quantization]
-        N2[Write: 75K ops/sec]
-        N3[Read: 120ms selective]
+        N2[Write: Batched columnar]
+        N3[Read: Selective pruning]
     end
 
     subgraph NOVA_AN["NOVA: Analytics"]
         V1[Columnar + Statistics]
-        V2[Write: 50K ops/sec]
-        V3[Read: 180ms batch]
+        V2[Write: Bulk append]
+        V3[Read: Columnar scan]
     end
 
     subgraph SST["SST: Real-time"]
         S1[Bloom + Zone maps]
-        S2[Write: 100K ops/sec]
-        S3[Read: 100ms point]
+        S2[Write: Sequential WAL/LSM]
+        S3[Read: Quantized cascade]
     end
 
     Q1["Mixed read/write?"] --> NOVA

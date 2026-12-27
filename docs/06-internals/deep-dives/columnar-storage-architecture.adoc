@@ -230,36 +230,11 @@ pub enum ColumnarQuantizationLevel {
 
 == Performance Characteristics
 
-=== NOVA Engine Performance
+Measured latency, throughput, I/O, and recall figures are published only from dated entries in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml` (summarized in link:../../10-quality/benchmarks/BENCHMARKS.adoc[BENCHMARKS.adoc]). Qualitatively, the columnar layout aims to reduce I/O and distance-compute work via:
 
-**Compression Ratios**:
-- **Text Data**: 70-90% compression with dictionary encoding
-- **Numerical Data**: 50-80% compression with delta encoding
-- **Vector Data**: 60-85% compression with quantization
-
-**Query Performance**:
-- **Column Scans**: 10-50x faster than row-based storage
-- **Filtered Queries**: 5-20x improvement with predicate pushdown
-- **Aggregations**: 20-100x faster for analytical workloads
-
-=== NOVA Engine Performance
-
-**Progressive Search Benefits**:
-- **Initial Filtering**: 90-99% data elimination in coarse stages
-- **Memory Efficiency**: 10-50x reduction in memory usage
-- **Latency**: Sub-millisecond response for progressive results
-
-**Quantization Performance**:
-- **Binary Search**: 15-30x faster than full precision
-- **INT8 Search**: 8-15x faster with minimal accuracy loss
-- **PQ Search**: 5-10x faster with tunable accuracy
-
-=== HELIX Engine Performance
-
-**Spatial Query Optimization**:
-- **Range Queries**: 5-20x faster with Hilbert clustering
-- **Nearest Neighbor**: 3-10x improvement for spatial data
-- **Cache Performance**: 50-90% cache hit rate improvement
+* **Columnar encoding (NOVA)**: Dictionary, delta, and quantized column encodings with column pruning and predicate pushdown.
+* **Progressive candidate filtering**: Coarse-to-fine filtering avoids reading full-precision vectors for pruned candidates.
+* **Spatial clustering (HELIX, Experimental)**: Hilbert-curve ordering groups nearby vectors in storage blocks to improve locality during range and nearest-neighbor scans.
 
 == Configuration
 

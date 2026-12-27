@@ -92,19 +92,19 @@ stateDiagram-v2
 flowchart TB
     subgraph STAGE1["Stage 1: Bloom Filter (O(1) per file)"]
         A[1000 SST Files] --> B{Bloom Filter<br/>+ Zone Maps}
-        B -->|Definite No Match| X1[900 files skipped<br/>Cost: 100ns each]
+        B -->|Definite No Match| X1[900 files skipped<br/>O(1) bit check]
         B -->|Possible Match| C[100 files remain]
     end
 
     subgraph STAGE2["Stage 2: Index Entry (O(log n) per file)"]
         C --> D{Block Index<br/>Metadata Ranges}
-        D -->|Range Mismatch| X2[80 files skipped<br/>Cost: 1µs each]
+        D -->|Range Mismatch| X2[80 files skipped<br/>O(log n) bounds check]
         D -->|Range Overlap| E[20 files, 5K blocks]
     end
 
     subgraph STAGE3["Stage 3: Row Filter (O(m) per block)"]
         E --> F{Metadata<br/>Predicate Eval}
-        F -->|Filter Fails| X3[4500 vectors skipped<br/>Cost: 10ns each]
+        F -->|Filter Fails| X3[4500 vectors skipped<br/>SIMD predicate eval]
         F -->|Filter Passes| G[500 candidates]
     end
 
@@ -122,14 +122,14 @@ flowchart TB
 **Why three stages?**
 
 |===
-| Stage | Cost | Eliminates | Key Data Structure
+| Stage | Complexity | Purpose | Key Data Structure
 
-| **Bloom Filter** | O(1), ~100ns | 90% of files | Probabilistic bit array (1% FPR)
-| **Index Entry** | O(log n), ~1µs | 80% of blocks | Zone maps (min/max per column)
-| **Row Filter** | O(m), ~10µs | 90% of vectors | SIMD predicate evaluation
+| **Bloom Filter** | O(1) per file | Reject non-matching files before opening | Probabilistic bit array (1% FPR)
+| **Index Entry** | O(log n) | Prune non-overlapping blocks | Zone maps (min/max per column)
+| **Row Filter** | O(m) | Evaluate remaining row predicates | SIMD predicate evaluation
 |===
 
-Total: **99.9% elimination before distance computation**
+Each stage eliminates non-matching candidates before vector distance computation. Measured SST recall, latency, and I/O figures are in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml` and link:../../10-quality/benchmarks/BENCHMARKS.adoc[BENCHMARKS.adoc].
 
 == Engine Differentiation
 
@@ -180,13 +180,13 @@ graph LR
 | Choose SST When | Rationale
 
 | **High write throughput needed**
-| LSM-tree achieves 100K+ writes/sec via sequential I/O
+| LSM-tree appends sequentially to WAL and memtable before flushing immutable segments
 
 | **Real-time query requirements**
-| Three-stage filtering provides <1ms p99 latency
+| Three-stage filtering and quantized cascade (see `BENCHMARK_EVIDENCE.toml` for measured SST latency and recall)
 
 | **Metadata filtering is selective**
-| Bloom filters + zone maps eliminate 99% before scan
+| Bloom filters and zone maps prune non-matching files and blocks before vector scans
 
 | **Mixed insert/query workload**
 | Designed for concurrent writes and reads
@@ -209,9 +209,9 @@ graph LR
 | **HELIX**
 | Hilbert curves preserve locality
 
-| Ultra-low latency (<10µs), small datasets
-| **SWIFT**
-| In-memory three-tier hierarchy
+| Small cache-resident datasets (historical SWIFT target)
+| **SST** (SWIFT removed in #2764)
+| Use SST with warm-tier caching; SWIFT was deleted in #2764
 
 | Read-mostly workloads
 | **NOVA**

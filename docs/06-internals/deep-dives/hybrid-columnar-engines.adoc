@@ -14,7 +14,7 @@ For up-to-date REST/Graph endpoints and example requests, refer to:
 [WARNING]
 ====
 **Engine inventory out of date (reviewed 2026-12-22, ADR-105).** This page describes six storage
-engines. Today SST is the only Supported engine, NOVA is Beta, HELIX and RAPTOR are experimental,
+engines. Today SST is the only Supported engine, NOVA, HELIX and RAPTOR are experimental,
 and VIPER and SWIFT are removed. The authoritative inventory is the Storage Engine Matrix in
 link:../../SUPPORTED_SURFACE.adoc[the support contract]; read the sections below as design history
 for the removed engines.
@@ -29,7 +29,7 @@ ProximaDB's intelligent storage engines automatically optimize for your specific
 **Business Benefits:**
 - **Zero Configuration**: No manual tuning or complex setup required
 - **Automatic Optimization**: System adapts as your application evolves
-- **Cost Efficiency**: Intelligent compression reduces storage costs by 4-32x
+- **Cost Efficiency**: Quantized and columnar encodings reduce storage footprint (see `BENCHMARK_EVIDENCE.toml` for measured bytes/row)
 - **Predictable Performance**: Consistent response times regardless of data size
 - **Future-Proof**: Add new workloads without redesigning your architecture
 
@@ -70,12 +70,12 @@ flowchart TD
         P["🔄 RAPTOR Engine<br/><small>Adaptive patterns</small>"]
     end
 
-    subgraph RESULTS["📊 Business Outcomes"]
+    subgraph RESULTS["📊 Design Goals"]
         direction TB
-        Q["⏱️ Consistent Speed<br/><small>Sub-ms response times</small>"]
-        R["💾 Storage Savings<br/><small>4-32x compression</small>"]
-        S["📈 High Throughput<br/><small>Millions of operations</small>"]
-        T["🔧 Zero Maintenance<br/><small>Self-optimizing</small>"]
+        Q["⏱️ Low Latency<br/><small>Pruned candidate scans</small>"]
+        R["💾 Storage Efficiency<br/><small>Quantized + columnar layout</small>"]
+        S["📈 Scalable Throughput<br/><small>Batched WAL + compaction</small>"]
+        T["🔧 Predictable Operations<br/><small>Trace-driven routing</small>"]
     end
 
     A --> G
@@ -346,22 +346,11 @@ impl ThreeStageFilter {
 - Size-tiered compaction for read optimization
 - Adaptive strategy selection based on workload patterns
 
-=== Performance Characteristics
+=== Design Characteristics
 
-**Write Performance**:
-- **Sustained Write Throughput**: 50K-100K vectors/second
-- **Batch Insert Optimization**: 10x improvement for batch operations
-- **Memory Efficiency**: <100MB memory usage for 1M vector buffer
-
-**Read Performance**:
-- **Point Queries**: Sub-millisecond latency for indexed lookups
-- **Range Queries**: 5-20x improvement with three-stage filtering
-- **Concurrent Reads**: Linear scaling up to CPU core count
-
-**Storage Efficiency**:
-- **Compression**: 60-80% reduction with quantization
-- **Space Amplification**: 1.2-1.5x due to LSM tree structure
-- **Bloom Filter Overhead**: <2% of total storage
+* **Write path**: Append-only WAL + memtable batching for sequential flush I/O; background compaction trades write amplification for read bounds.
+* **Read path**: Three-stage filtering (bloom filters, zone maps, quantized cascade) avoids reading unpruned full-precision vectors.
+* **Measured figures**: See link:../../10-quality/benchmarks/BENCHMARKS.adoc[BENCHMARKS.adoc] and `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml` (`vector_search_latency`, `ingest_throughput`, and the quantization matrix).
 
 == SWIFT Engine: High-Speed Hybrid Columnar Storage
 
@@ -421,17 +410,12 @@ impl FastLanesEncoder {
 - **L2 Cache**: Decompressed vector data and bloom filters
 - **L3 Cache**: Index structures and zone maps
 
-=== Performance Characteristics
+=== Historical Design Goals (SWIFT — Removed)
 
-**Latency Optimization**:
-- **Sub-100μs Queries**: Optimized for real-time applications
-- **Memory Access**: <3 cache misses per vector lookup
-- **CPU Efficiency**: Vectorized operations using SIMD instructions
+NOTE: SWIFT was removed on 2026-12-22 (#2764, ADR-096 §3). Unmeasured performance claims from the original design note were removed; see `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml` for measured results on active engines.
 
-**Throughput Capabilities**:
-- **Read Throughput**: 200K-500K queries/second
-- **Write Throughput**: 80K-150K inserts/second
-- **Concurrent Operations**: Lock-free data structures for parallelism
+* **Cache alignment**: 64-byte aligned structures and SIMD distance kernels aimed at small, cache-resident working sets.
+* **Concurrency**: Lock-free read structures over immutable tiers.
 
 == RAPTOR Engine: Matrix Trinity Architecture
 
@@ -584,24 +568,12 @@ pub struct MatrixTrinityLayout {
 }
 ```
 
-=== Performance Characteristics
+=== Design Characteristics (RAPTOR — Experimental)
 
-**Matrix Trinity Performance**:
-- **Search Complexity**: O(√n) compared to O(log n) for HNSW
-- **Memory Efficiency**: 50-80% reduction vs. traditional graph indexes
-- **Cache Performance**: 90%+ L3 cache hit rate with optimized P² matrices
-- **Parallel Efficiency**: Perfect parallelism for K² centroid selection
+NOTE: RAPTOR is Experimental and feature-gated behind `experimental-engines`; no measured figures are published in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 
-**Search Performance**:
-- **K² Navigation**: <1μs for centroid selection (up to 1024 centroids)
-- **P×K Filtering**: <100μs for rowgroup ranking
-- **P² Exact Search**: <1ms for intra-rowgroup nearest neighbors
-- **Total Search Latency**: 1-5ms for 10M+ vector collections
-
-**Storage Efficiency**:
-- **Matrix Compression**: 70-90% compression ratio with quantization
-- **Space Overhead**: <10% for all matrices combined
-- **I/O Optimization**: Single read for K² matrix, parallel reads for P² matrices
+* **Matrix Trinity structure**: Precomputed centroid-to-centroid (K²), vector-to-centroid (P×K), and intra-rowgroup (P²) distance tables trade storage/build cost for direct distance lookup.
+* **Parallelism**: Independent centroid and rowgroup scoring enables parallel execution across partitions.
 
 == Unified Storage Engine Interface
 
@@ -740,25 +712,7 @@ block_size_optimization = true        # Optimize block sizes for cache
 
 == Performance Benchmarking
 
-=== Comparative Performance
-
-**Write Performance Comparison**:
-```
-Engine    | Writes/sec | Latency (p99) | Memory Usage
-----------|------------|---------------|-------------
-SST       | 75K        | 5ms          | 120MB
-SWIFT     | 120K       | 0.8ms        | 180MB
-RAPTOR    | 90K        | 3ms          | 150MB
-```
-
-**Read Performance Comparison**:
-```
-Engine    | Reads/sec  | Latency (p50) | Cache Hit Rate
-----------|------------|---------------|---------------
-SST       | 150K       | 1.2ms        | 85%
-SWIFT     | 400K       | 0.1ms        | 95%
-RAPTOR    | 250K       | 0.8ms        | 90%
-```
+Measured engine numbers are published only in link:../../10-quality/benchmarks/BENCHMARKS.adoc[BENCHMARKS.adoc] from dated entries in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`. Unmeasured comparison tables previously on this page were removed per ADR-105 D9.4.
 
 === Benchmarking Commands
 
@@ -908,10 +862,8 @@ impl RowEngineMonitor {
    - Workloads with frequent updates and deletes
    - Applications requiring strong consistency guarantees
 
-2. **Choose SWIFT for**:
-   - Ultra-low latency requirements (<1ms)
-   - High-frequency trading applications
-   - Real-time recommendation systems
+2. **SWIFT (Removed, #2764)**:
+   - Formerly targeted small, cache-resident datasets; use SST (Supported default) instead.
 
 3. **Choose RAPTOR for**:
    - Dynamic workloads with changing patterns
@@ -935,39 +887,6 @@ impl RowEngineMonitor {
    - Regular backup and recovery testing
    - Capacity planning based on growth projections
 
-== Why ProximaDB Storage Engines Work Better
+== Summary
 
-**The Challenge with Traditional Databases:**
-Most vector databases force you to choose a single storage approach, leading to compromises. Either you get fast writes but slow analytics, or great compression but poor real-time performance.
-
-**ProximaDB's Solution:**
-Instead of making you choose, we automatically select the optimal storage engine for each collection based on your actual usage patterns. As your workload evolves, the system adapts.
-
-**Real Business Impact:**
-
-[cols="2,3,2", options="header"]
-|===
-|Customer Scenario |ProximaDB Advantage |Result
-
-|**E-commerce Startup**
-|Auto-selected NOVA engine for mixed product/order workloads
-|50% faster queries, 60% storage savings
-
-|**Content Platform**
-|SST engine for real-time user feeds, NOVA for analytics
-|Sub-millisecond user experience, instant insights
-
-|**Computer Vision Company**
-|HELIX engine automatically optimized for image similarity
-|10x faster spatial queries, 70% compression
-
-|**AI Research Lab**
-|RAPTOR engine adapts to experimental workloads
-|Zero configuration overhead, consistent performance
-|===
-
-**The Bottom Line:**
-With ProximaDB, you get the performance benefits of specialized storage engines without the complexity. Your applications run faster, cost less to operate, and scale predictably - all without manual tuning or architectural decisions.
-
-**Ready to Experience the Difference?**
-Start with our 60-second quickstart and see automatic optimization in action.
+For current engine support tiers see link:../../SUPPORTED_SURFACE.adoc[docs/SUPPORTED_SURFACE.adoc]; for measured benchmark evidence see link:../../10-quality/benchmarks/BENCHMARKS.adoc[BENCHMARKS.adoc] and `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.

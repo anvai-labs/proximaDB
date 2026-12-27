@@ -29,7 +29,7 @@ superseded copy can be returned (TD-HELIX-3) and TD-HELIX-2 is open; it returns 
 are fixed.
 
 | **NOVA**
-| Beta
+| Experimental
 | Mixed read/write workloads with progressive columnar layout.
 
 | **VIPER**
@@ -63,7 +63,7 @@ flowchart TD
     B -->|No: vector / context search| SST["SST (Supported)<br/>pass engine=sst"]
     SST --> C{Measured a need SST does not meet?}
     C -->|High-dim locality| HELIX["HELIX (Experimental)<br/>check recall first"]
-    C -->|Mixed read/write layout| NOVA["NOVA (Beta)"]
+    C -->|Mixed read/write layout| NOVA["NOVA (Experimental)"]
     C -->|No| SST2[Stay on SST]
     style SST fill:#4a90e2,color:#fff
     style SST2 fill:#4a90e2,color:#fff
@@ -97,7 +97,7 @@ client.create_collection(
 
 Only after measuring SST on your own data with the
 link:../02-guides/vector-index-selection-and-benchmarking.md[index selection and benchmarking guide].
-NOVA is Beta and HELIX is Experimental: compare recall and per-query I/O against SST before switching.
+NOVA and HELIX are Experimental: compare recall and per-query I/O against SST before switching.
 
 === Experimental Engine (RAPTOR) and the removed SWIFT engine
 

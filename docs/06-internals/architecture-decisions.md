@@ -182,23 +182,22 @@ let view2 = GraphView { graph: Arc::clone(&graph) };
 
 ### ADR-006: Product Quantization for Vectors
 
-**Status**: Accepted
+**Status**: Superseded for default vector storage (see `docs/SUPPORTED_SURFACE.adoc`: the default SST cascade is RaBitQ 1-bit scan + SQ8 rerank; PQ is experimental and measured separately in `BENCHMARK_EVIDENCE.toml` entry `quant_pq8_recall_sift100000`)
 
 **Context**: Large vector datasets need memory reduction.
 
-**Decision**: Product Quantization (PQ) as default compression.
+**Decision**: Implement Product Quantization (PQ) alongside binary (RaBitQ) and scalar (SQ8) quantization codecs.
 
 **Rationale**:
-- **High compression**: 32x reduction
-- **Good accuracy**: 95-98% recall
-- **Fast encode/decode**: Table lookup
+- **Compact codes**: Fixed-byte codebook indices per subquantizer
+- **Fast scoring**: Asymmetric lookup-table distance accumulation
+- **Measured recall caveat**: On SIFT 100K (PQ8, 8 subquantizers, 8 bytes/vector), `quant_pq8_recall_sift100000` measured 0.440 recall@10 against exact top-10, so PQ is not the default cascade
 
 **Trade-offs**:
-- ✅ Significant memory savings
-- ✅ Good accuracy retention
-- ✅ Fast operations
-- ❌ One-time training overhead
-- ❌ Slight accuracy loss
+- ✅ Compact code representation
+- ✅ Fast lookup-table scoring
+- ❌ One-time codebook training overhead
+- ❌ Lower standalone recall than the default RaBitQ + SQ8 cascade
 
 **Implementation**: `src/compute/quantization/`
 

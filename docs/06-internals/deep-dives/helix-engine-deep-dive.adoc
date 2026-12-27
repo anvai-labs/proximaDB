@@ -58,10 +58,10 @@ flowchart LR
 | **Locality Quality** | 0.95 (excellent) | 0.82 (good)
 | **Worst-case jumps** | Bounded to neighbors | Can jump diagonally
 | **Range queries** | Connected regions | May have gaps
-| **Computation** | 2x slower | Fast bit interleaving
+| **Computation** | Higher constant factor (state transitions) | Fast bit interleaving
 |===
 
-HELIX chooses Hilbert over Z-order because **locality quality is paramount** - the 2x computation cost is negligible compared to I/O savings from better pruning.
+HELIX chooses Hilbert over Z-order because **locality quality is paramount** — the extra curve-encoding arithmetic is small compared to I/O savings from better pruning.
 
 === Core Design Decisions
 

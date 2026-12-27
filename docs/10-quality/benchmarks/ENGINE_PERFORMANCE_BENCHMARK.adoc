@@ -24,7 +24,7 @@ make benchmark-vector
 
 * **SST**: best for streaming ingestion and balanced read/write
 * **HELIX**: best for clustered vectors and read-heavy workloads
-* **NOVA** (Beta): mixed read/write layout
+* **NOVA** (Experimental): mixed read/write layout
 * **RAPTOR**: experimental and feature-gated. SWIFT was removed (#2764).
 
 == Notes

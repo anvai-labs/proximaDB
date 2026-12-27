@@ -50,10 +50,10 @@ traversal. These projections are rebuildable from canonical records.
 
 === Performance Characteristics
 
-* 1M+ edges/second traversal target
-* <1us node lookup target
-* <100 bytes/node memory overhead target
+* CSR adjacency layout gives O(1) offset lookup and cache-friendly sequential neighbor scans
+* Compact per-node offset storage over contiguous adjacency arrays
 * projection WAL/snapshot support as a compatibility recovery buffer
+* Measured performance figures are tracked only in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml` (none are published for ORION yet)
 
 === Configuration
 
