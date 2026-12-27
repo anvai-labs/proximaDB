@@ -369,7 +369,10 @@ impl GlobalManifestService {
         }
 
         // Check if file already exists (status update for existing entry)
-        let file_exists = fs.exists(&segment_url).await.unwrap_or(false);
+        let file_exists = fs
+            .exists(&segment_url)
+            .await
+            .context("cannot tell whether the manifest segment exists")?;
 
         if file_exists {
             // File exists - this is a status update
@@ -1222,6 +1225,39 @@ mod manifest_status_tests {
             &entry(WalEntryStatus::Flushed),
             &entry(WalEntryStatus::Active)
         ));
+    }
+
+    /// A manifest that may be there is not written over: the lines of both
+    /// writes are in it, or the second write fails and the first line stays.
+    #[tokio::test]
+    async fn a_failed_existence_check_does_not_replace_a_manifest() {
+        use crate::storage::persistence::filesystem::object_store_fs::test_support::factory_over_a_fake_bucket;
+
+        let (fake, factory) = factory_over_a_fake_bucket().await;
+        let service = GlobalManifestService::new(
+            GlobalManifestServiceConfig::default(),
+            factory,
+            "s3://b/wal".to_string(),
+        )
+        .await
+        .expect("service");
+        let url = manifest_segment_url("s3://b/wal", 7, 7);
+        let lines = async || {
+            let fs = service.filesystem_factory.get_filesystem(&url).expect("fs");
+            let content = fs.read(&url).await.expect("read the manifest");
+            content.iter().filter(|byte| **byte == b'\n').count()
+        };
+
+        let active = [entry(WalEntryStatus::Active)];
+        service.write_segment(&active).await.expect("first write");
+        assert_eq!(lines().await, 1);
+        let flushed = [entry(WalEntryStatus::Flushed)];
+        fake.fail_next(1, 403);
+        let refused = service.write_segment(&flushed).await;
+        assert!(refused.is_err(), "{} line(s) left", lines().await);
+        assert_eq!(lines().await, 1);
+        service.write_segment(&flushed).await.expect("write again");
+        assert_eq!(lines().await, 2);
     }
 }
 

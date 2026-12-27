@@ -303,6 +303,54 @@ pub(super) fn local_path_identity(url: &str, root: Option<&std::path::Path>) -> 
 }
 
 impl LocalFileSystem {
+    /// Fill a file under a staging name and rename it to `path`: a reader finds
+    /// all of it, or what was there before.
+    async fn publish(
+        &self,
+        path: &Path,
+        fill: impl AsyncFnOnce(&Path) -> std::io::Result<()>,
+    ) -> FsResult<()> {
+        let parent = path.parent().ok_or_else(|| {
+            FilesystemError::InvalidOperation(format!(
+                "Missing parent directory in {}",
+                path.display()
+            ))
+        })?;
+        // Keep in-flight files outside the directory scanned by segment readers.
+        let staging_dir = parent.join("___temp");
+        let staged = staging_dir.join(format!("{}.tmp", proximadb_kernel::uuid::Uuid::new_v4()));
+        fs::create_dir_all(staging_dir)
+            .await
+            .map_err(FilesystemError::Io)?;
+        let published: std::io::Result<()> = async {
+            fill(&staged).await?;
+            #[cfg(unix)]
+            if let Some(permissions) = self.config.default_permissions {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&staged, std::fs::Permissions::from_mode(permissions)).await?;
+            }
+            if self.config.sync_enabled {
+                fs::File::open(&staged).await?.sync_all().await?;
+            }
+            fs::rename(&staged, path).await
+        }
+        .await;
+        if let Err(error) = published {
+            if let Err(cleanup_error) = fs::remove_file(&staged).await
+                && cleanup_error.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(path = %staged.display(), %cleanup_error, "Failed to remove staged file");
+            }
+            return Err(FilesystemError::Io(error));
+        }
+        // A mapping of what was there before shows the old bytes.
+        self.invalidate_mmap_cache(&path.to_path_buf());
+        if self.config.sync_enabled {
+            sync_new_entries(path, self.config.root_dir.as_deref(), false).await?;
+        }
+        Ok(())
+    }
+
     /// Extract path from URL for stateless operations (uses centralized utility)
     fn resolve_path(&self, url: &str) -> FsResult<String> {
         resolve_local_path(url, self.config.root_dir.as_deref())
@@ -924,13 +972,6 @@ impl FileSystem for LocalFileSystem {
 
     async fn publish_immutable_file(&self, path: &str, data: &[u8]) -> FsResult<()> {
         let resolved_path = PathBuf::from(self.resolve_path(path)?);
-        let parent = resolved_path.parent().ok_or_else(|| {
-            FilesystemError::InvalidOperation(format!("Missing parent directory in {path}"))
-        })?;
-        // Keep in-flight files outside the directory scanned by segment readers.
-        let staging_dir = parent.join("___temp");
-        let staged_path =
-            staging_dir.join(format!("{}.tmp", proximadb_kernel::uuid::Uuid::new_v4()));
         // Encrypt data if encryption is enabled
         let data_to_write = if let Some(ref encryption) = self.encryption_layer {
             match encryption.encrypt_file(path, data) {
@@ -945,45 +986,10 @@ impl FileSystem for LocalFileSystem {
         } else {
             data.to_vec()
         };
-
-        fs::create_dir_all(staging_dir)
-            .await
-            .map_err(FilesystemError::Io)?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged_path)
-            .await
-            .map_err(FilesystemError::Io)?;
-        let publish: std::io::Result<()> = async {
-            file.write_all(&data_to_write).await?;
-            file.flush().await?;
-
-            #[cfg(unix)]
-            if let Some(permissions) = self.config.default_permissions {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(permissions))
-                    .await?;
-            }
-            if self.config.sync_enabled {
-                file.sync_all().await?;
-            }
-            drop(file);
-            fs::rename(&staged_path, &resolved_path).await
-        }
-        .await;
-        if let Err(error) = publish {
-            if let Err(cleanup_error) = fs::remove_file(&staged_path).await
-                && cleanup_error.kind() != std::io::ErrorKind::NotFound
-            {
-                warn!(path = %staged_path.display(), %cleanup_error, "Failed to remove staged file");
-            }
-            return Err(FilesystemError::Io(error));
-        }
-        if self.config.sync_enabled {
-            sync_new_entries(&resolved_path, self.config.root_dir.as_deref(), false).await?;
-        }
-        Ok(())
+        self.publish(&resolved_path, async |staged| {
+            fs::write(staged, data_to_write).await
+        })
+        .await
     }
 
     async fn write_if_absent(
@@ -1100,9 +1106,11 @@ impl FileSystem for LocalFileSystem {
 
     async fn exists(&self, path: &str) -> FsResult<bool> {
         super::traced_request(super::TracedOp::Head, async move {
-            fs::try_exists(self.resolve_path(path)?)
-                .await
-                .map_err(FilesystemError::Io)
+            match fs::metadata(self.resolve_path(path)?).await {
+                Ok(found) => Ok(found.is_file()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(FilesystemError::Io(error)),
+            }
         })
         .await
     }
@@ -1325,11 +1333,12 @@ impl FileSystem for LocalFileSystem {
                 .map_err(FilesystemError::Io)?;
         }
 
-        fs::copy(&from_path, &to_path)
-            .await
-            .map_err(FilesystemError::Io)?;
-
-        Ok(())
+        // Straight onto the final name, a reader that lists it meanwhile would
+        // read half a file.
+        self.publish(&to_path, async |staged| {
+            fs::copy(&from_path, staged).await.map(|_| ())
+        })
+        .await
     }
 
     async fn move_file(&self, from: &str, to: &str) -> FsResult<()> {
@@ -1641,6 +1650,35 @@ mod tests {
         // The URL should be properly formatted without duplications
         assert!(entry_url.contains("test_metadata/current/test.txt"));
         assert!(!entry_url.contains("test_metadata/test_metadata_info"));
+    }
+
+    /// A copy replaces the destination and does not write into it, so nobody
+    /// reads half a file: what had the old file open still has the old bytes, and
+    /// the next read has the new ones.
+    #[tokio::test]
+    async fn a_copy_never_writes_into_the_destination() {
+        let dir = TempDir::new().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        // Large enough for a read to map the file.
+        let content = |byte: u8| vec![byte; MIN_MMAP_SIZE as usize + 1];
+        std::fs::write(path("source"), content(2)).unwrap();
+        std::fs::write(path("segment"), content(1)).unwrap();
+        std::fs::hard_link(path("segment"), path("held by a reader")).unwrap();
+
+        let fs = LocalFileSystem::new(LocalConfig::default()).await.unwrap();
+        let url = |name: &str| format!("file://{}", path(name).display());
+        let first = async || fs.read_range(&url("segment"), 0, 1).await.unwrap()[0];
+        assert_eq!(first().await, 1);
+        fs.copy(&url("source"), &url("segment")).await.unwrap();
+
+        assert_eq!(first().await, 2, "the old file is still mapped");
+        assert!(std::fs::read(path("segment")).unwrap() == content(2));
+        assert!(std::fs::read(path("held by a reader")).unwrap() == content(1));
+        let missing = fs.copy(&url("nothing"), &url("segment")).await;
+        assert!(missing.is_err());
+        assert!(std::fs::read(path("segment")).unwrap() == content(2));
+        let staged = std::fs::read_dir(path("___temp")).unwrap().count();
+        assert_eq!(staged, 0, "a staged file is left");
     }
 
     /// ADR-030 / TD-158: the leaf `read_range` feeds the per-query I/O accumulator.
@@ -2049,18 +2087,13 @@ mod tests {
         let exists_result = fs.exists(&non_existent_dir_url).await.unwrap();
         assert!(!exists_result, "Non-existent directory should return false");
 
-        // Test 4: Create a directory and test it exists
+        // Test 4: A directory is not an object, as on an object store
         let test_dir_url = format!("{}/test_exists_dir", base_url);
 
-        // Clean up any existing directory first
-        if fs.exists(&test_dir_url).await.unwrap_or(false) {
-            debug!("Cleaning up existing directory: {}", test_dir_url);
-            let _ = fs.delete(&test_dir_url).await;
-        }
-
+        fs.remove_dir_all(&test_dir_url).await.unwrap();
         fs.create_dir(&test_dir_url).await.unwrap();
         let exists_result = fs.exists(&test_dir_url).await.unwrap();
-        assert!(exists_result, "Created directory should exist");
+        assert!(!exists_result, "a directory is not an object");
 
         // Test 5: Test with nested path
         let nested_file_url = format!("{}/test_exists_dir/nested_file.txt", base_url);

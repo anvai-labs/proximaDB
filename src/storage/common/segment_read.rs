@@ -13,6 +13,24 @@ pub(crate) async fn list_segments(fs: &dyn FileSystem, url: &str) -> anyhow::Res
     }
 }
 
+/// One spelling per place in an object store: an alias of the scheme is folded (not
+/// `s3a`, which no filesystem is registered for), and on S3 and Azure the key is spelled as the store holds it, where a run of slashes is
+/// one slash. GCS keeps the key as it was given.
+pub(crate) fn stored_location(url: &str) -> String {
+    let canonical = proximadb_cache::canonical_location(url);
+    let parts = canonical.split_once("://").and_then(|(scheme, location)| {
+        let (bucket, key) = location.split_once('/')?;
+        matches!(scheme, "s3" | "az").then_some((scheme, bucket, key))
+    });
+    match parts {
+        Some((scheme, bucket, key)) => {
+            let key = object_store::path::Path::from(key);
+            format!("{scheme}://{bucket}/{key}")
+        }
+        None => canonical,
+    }
+}
+
 /// Run a read that lists segments and then opens them. Compaction publishes its
 /// output before it deletes its inputs, so a read that listed an input and then
 /// misses it starts again from a fresh listing. A second miss reaches the caller.

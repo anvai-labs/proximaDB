@@ -24,10 +24,13 @@ ProximaDB provides native Arrow Flight support for exporting data to analytics t
 
 |Parquet
 |`.parquet`
-|NOVA
+|NOVA (listed, not exported)
 |===
 
-All formats are accessible via Arrow Flight on the multiplexed port 5678.
+Arrow and SST files are accessible via Arrow Flight on the multiplexed port 5678.
+
+The export refuses a Parquet file of a NOVA collection (`FAILED_PRECONDITION`): such a file can hold rows
+that a later file deleted or replaced. Read a NOVA collection with a scan instead.
 
 == Quick Start
 
@@ -434,7 +437,7 @@ If you see "Format not supported" errors:
 
 1. Check that the file exists and has a valid extension
 2. Ensure the ProximaDB server is running with Arrow Flight enabled
-3. Verify the collection uses an exportable engine (SST or NOVA)
+3. Verify the collection uses an exportable engine (SST; the files of a NOVA collection are refused)
 
 === Large File Timeouts
 
@@ -515,14 +518,14 @@ Benchmark results for 1000 vectors with 128 dimensions:
 |1646.9
 |10.6
 |10.8
-|Direct
+|No, use a scan
 
 |NOVA/Parquet
 |*22.5*
 |*260.9*
 |12.4
 |*4.9*
-|Direct
+|No, use a scan
 |===
 
 _* indicates best performance for that metric_
@@ -552,7 +555,7 @@ _* indicates best performance for that metric_
 
 === External Tool Compatibility
 
-All formats are now accessible via Arrow Flight:
+How each tool reads the files of a collection:
 
 [cols="2,1,1,1"]
 |===
@@ -568,15 +571,10 @@ All formats are now accessible via Arrow Flight:
 |via Flight
 |via Flight
 
-|Nova/Parquet (.parquet)
-|Direct
-|Direct
-|Direct
-
 |NOVA/Parquet (.parquet)
-|Direct
-|Direct
-|Direct
+|No, use a scan
+|No, use a scan
+|No, use a scan
 |===
 
 === Use Case Recommendations

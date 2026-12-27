@@ -996,12 +996,8 @@ impl HybridParquetWriter {
         // 2. Upload to cloud (if s3://, azure://, etc)
         // 3. Populate disk cache automatically
         // 4. Future reads will hit cache, avoiding cloud costs
-        let write_options = crate::storage::persistence::filesystem::FileOptions {
-            create_dirs: true,
-            overwrite: true,
-            ..Default::default()
-        };
-        fs.write(final_url, &data, Some(write_options)).await?;
+        // A search that lists the directory meanwhile finds the whole file or none.
+        fs.publish_immutable_file(final_url, &data).await?;
 
         debug!(
             "HybridParquetWriter: Wrote {} records to {} with disk cache",
@@ -1033,6 +1029,43 @@ mod tests {
     use super::*;
     use proximadb_records::EmbeddingCell;
     use tempfile::tempdir;
+
+    /// The file gets its name when it is complete: what has the old one open, here
+    /// a second name of it, does not see it change.
+    #[tokio::test]
+    async fn a_finished_file_is_published_in_one_step() {
+        use crate::storage::persistence::filesystem::FilesystemFactory;
+
+        let dir = tempdir().expect("temp dir");
+        let segment = dir.path().join("nova.parquet");
+        let held = dir.path().join("held by a reader");
+        std::fs::write(&segment, b"old").expect("write");
+        std::fs::hard_link(&segment, &held).expect("link");
+        let mut record = ProximaRecord {
+            oid: "a".to_string(),
+            ..Default::default()
+        };
+        let vector = EmbeddingCell::new_fp32("default", "vector", 2, vec![1.0, 0.0]);
+        record.embeddings.push(vector);
+        let factory = FilesystemFactory::create(Default::default())
+            .await
+            .expect("filesystem factory");
+        let url = format!("file://{}", segment.display());
+        HybridParquetWriter::write_with_cache(
+            &[record],
+            2,
+            HybridWriterConfig::default(),
+            &url,
+            &factory,
+            None,
+            None,
+        )
+        .await
+        .expect("write the file");
+        let written = std::fs::read(&segment).expect("read");
+        assert!(written.starts_with(b"PAR1") && written.ends_with(b"PAR1"));
+        assert_eq!(std::fs::read(&held).expect("read"), b"old");
+    }
 
     #[tokio::test]
     async fn test_hybrid_writer_streaming_mode() {

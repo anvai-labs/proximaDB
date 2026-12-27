@@ -925,12 +925,9 @@ impl StorageEngine {
                 match fs.create_dir_all(&dir_url).await {
                     Ok(_) => tracing::debug!("Created directory: {}", dir_url),
                     Err(e) => {
-                        // Check if already exists
-                        if !fs.exists(&dir_url).await.unwrap_or(false) {
-                            return Err(crate::core::StorageError::DiskIO(std::io::Error::other(
-                                format!("Failed to create directory {}: {}", dir_url, e),
-                            )));
-                        }
+                        return Err(crate::core::StorageError::DiskIO(std::io::Error::other(
+                            format!("Failed to create directory {}: {}", dir_url, e),
+                        )));
                     }
                 }
             }

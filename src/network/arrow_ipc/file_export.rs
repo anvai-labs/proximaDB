@@ -14,9 +14,9 @@
 //! |--------|-----------|---------|----------------|
 //! | ArrowBlock | `.arrow` | SST, HELIX | Direct |
 //! | ProximaBlocks | `.sst` | SST (default) | via Flight (on-the-fly conversion) |
-//! | Parquet | `.parquet` | Nova | Direct |
+//! | Parquet | `.parquet` | Nova | listed, not exported ([`ParquetExportRefused`]) |
 //!
-//! All formats are streamed as Arrow RecordBatches via Flight, providing a unified interface.
+//! The other formats are streamed as Arrow RecordBatches via Flight, providing a unified interface.
 //!
 //! ## Performance Benchmarks (1000 vectors, 128 dimensions)
 //!
@@ -40,9 +40,8 @@
 //! INSTALL arrow;
 //! LOAD arrow;
 //!
-//! -- Query .arrow or .parquet files directly
+//! -- Query .arrow files directly
 //! SELECT * FROM arrow_scan('grpc://localhost:5680', 'my_collection/data/block_0.arrow');
-//! SELECT * FROM arrow_scan('grpc://localhost:5680', 'my_collection/data/nova_vectors.parquet');
 //! ```
 //!
 //! ## Usage with Polars
@@ -328,6 +327,31 @@ pub struct SstArrowCacheStats {
     pub total_batches: usize,
     /// Total number of records across all cached batches
     pub total_records: usize,
+}
+
+/// Why a NOVA segment is not exported: a row deleted or replaced by a later
+/// file is still in the older one, and one file does not show that.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "A Parquet segment of a NOVA collection cannot be exported: it can hold deleted or replaced rows. Read the collection with a scan instead"
+)]
+pub struct ParquetExportRefused;
+
+/// The file belongs to the collection, and its rows cannot be read.
+#[derive(Debug, thiserror::Error)]
+#[error("The export file cannot be read")]
+pub struct ExportFileUnreadable;
+
+/// What a client is told about a failed export. Nothing is said about a file
+/// outside the collection; a refusal and a damaged file are not "not found".
+pub fn export_status(error: &anyhow::Error) -> tonic::Status {
+    if error.is::<ParquetExportRefused>() {
+        tonic::Status::failed_precondition(ParquetExportRefused.to_string())
+    } else if error.is::<ExportFileUnreadable>() {
+        tonic::Status::internal(ExportFileUnreadable.to_string())
+    } else {
+        tonic::Status::not_found("Export file is unavailable")
+    }
 }
 
 /// Supported file formats for export
@@ -769,7 +793,13 @@ impl ArrowFileExportHandler {
         let authorized_path = authorized_path
             .to_str()
             .context("requested export file path is not valid UTF-8")?;
-        self.read_arrow_file(authorized_path)
+        self.read_arrow_file(authorized_path).map_err(|error| {
+            if error.is::<ParquetExportRefused>() {
+                error
+            } else {
+                error.context(ExportFileUnreadable)
+            }
+        })
     }
 
     /// List available .arrow and .parquet files for a collection
@@ -1130,17 +1160,15 @@ impl ArrowFileExportHandler {
         Ok((num_blocks, total_records, dimension))
     }
 
-    /// Read RecordBatches from an Arrow, Parquet, or SST file
-    ///
-    /// Automatically detects file format based on extension and uses the
-    /// appropriate reader (Arrow IPC, Parquet, or ProximaBlocks SST).
+    /// Read RecordBatches from an Arrow or SST file, by its extension. A
+    /// Parquet file is refused ([`ParquetExportRefused`]).
     fn read_arrow_file(&self, file_path: &str) -> Result<Vec<RecordBatch>> {
         let format = ExportFileFormat::from_path(file_path)
             .ok_or_else(|| anyhow::anyhow!("Unsupported file format: {}", file_path))?;
 
         match format {
             ExportFileFormat::Arrow => self.read_arrow_ipc_file(file_path),
-            ExportFileFormat::Parquet => self.read_parquet_file(file_path),
+            ExportFileFormat::Parquet => Err(ParquetExportRefused.into()),
             ExportFileFormat::Sst => self.read_sst_file(file_path),
         }
     }
@@ -1166,30 +1194,12 @@ impl ArrowFileExportHandler {
         let file = fs::File::open(path).context("Failed to open Arrow file")?;
         let reader = IpcFileReader::try_new(file, None).context("Failed to create IPC reader")?;
 
-        let batches: Vec<RecordBatch> = reader.filter_map(|r| r.ok()).collect();
+        let batches = reader
+            .collect::<std::result::Result<Vec<RecordBatch>, _>>()
+            .context("Failed to read a batch of the Arrow file")?;
 
         info!(
             "Read {} batches from Arrow IPC file: {}",
-            batches.len(),
-            file_path
-        );
-
-        Ok(batches)
-    }
-
-    /// Read RecordBatches from a Parquet file (Nova)
-    fn read_parquet_file(&self, file_path: &str) -> Result<Vec<RecordBatch>> {
-        let file = fs::File::open(file_path).context("Failed to open Parquet file")?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-            .context("Failed to create Parquet reader builder")?;
-
-        // Build the reader with default batch size
-        let reader = builder.build().context("Failed to build Parquet reader")?;
-
-        let batches: Vec<RecordBatch> = reader.filter_map(|r| r.ok()).collect();
-
-        info!(
-            "Read {} batches from Parquet file: {}",
             batches.len(),
             file_path
         );
@@ -1616,6 +1626,70 @@ mod tests {
             handler
                 .resolve_collection_file(&collection("owned"), link.to_str().unwrap())
                 .is_err()
+        );
+    }
+
+    /// A handler, and `file` of the collection "owned" with these bytes.
+    fn owned_file(name: &str, bytes: &[u8]) -> (tempfile::TempDir, ArrowFileExportHandler, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owned").join("data");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join(name);
+        fs::write(&file, bytes).unwrap();
+        let handler =
+            ArrowFileExportHandler::new(vec![format!("file://{}", temp.path().display())]);
+        (temp, handler, file.to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn a_parquet_file_is_refused_with_the_reason() {
+        let (_temp, handler, file) = owned_file("segment.parquet", b"fixture");
+        let error = handler
+            .read_collection_file(&collection("owned"), &file)
+            .unwrap_err();
+        assert!(error.to_string().contains("cannot be exported"), "{error}");
+        assert_eq!(
+            export_status(&error).code(),
+            tonic::Code::FailedPrecondition
+        );
+    }
+
+    #[test]
+    fn an_arrow_file_with_an_unreadable_batch_is_an_error() {
+        use arrow_array::{ArrayRef, Int64Array};
+
+        let written = |batches: usize| {
+            let column: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+            let batch = RecordBatch::try_from_iter([("n", column)]).unwrap();
+            let mut writer =
+                arrow_ipc::writer::FileWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+            for _ in 0..batches {
+                writer.write(&batch).unwrap();
+            }
+            writer.into_inner().unwrap()
+        };
+        let one = written(1);
+        let mut two = written(2);
+        let (_temp, handler, file) = owned_file("segment.arrow", &two);
+        let read = || handler.read_collection_file(&collection("owned"), &file);
+        assert_eq!(read().unwrap().len(), 2);
+
+        // The second batch starts where a file of one batch has its end marker
+        // (8 bytes) and its footer (its length stands before the last 6 bytes).
+        let length = &one[one.len() - 10..one.len() - 6];
+        let footer = i32::from_le_bytes(length.try_into().unwrap()) as usize;
+        let second = one.len() - 10 - footer - 8;
+        two[second + 8..second + 72].fill(0);
+        fs::write(&file, &two).unwrap();
+        let error = match read() {
+            Ok(batches) => panic!("{} batch(es) served", batches.len()),
+            Err(error) => error,
+        };
+        assert_eq!(export_status(&error).code(), tonic::Code::Internal);
+        let missing = handler.read_collection_file(&collection("owned"), "/nowhere.arrow");
+        assert_eq!(
+            export_status(&missing.unwrap_err()).code(),
+            tonic::Code::NotFound
         );
     }
 

@@ -1490,28 +1490,20 @@ impl NativeCatalog {
         }
     }
 
-    /// Recursively delete everything under a key prefix (best-effort).
+    /// Delete everything under a directory.
     async fn io_remove_prefix(&self, rel: &str) -> Result<()> {
         match &self.fs {
             None => {
                 fs::remove_dir_all(self.local_path(rel)).await?;
                 Ok(())
             }
-            Some(fs) => {
-                let prefix = self.fs_url(rel);
-                // Object stores delete per-key; enumerate and remove each.
-                if let Ok(entries) = fs.list(&prefix).await {
-                    for entry in entries {
-                        let _ = fs.delete(&entry.url).await;
-                    }
-                }
-                Ok(())
-            }
+            Some(fs) => Ok(fs.remove_dir_all(&self.fs_url(rel)).await?),
         }
     }
 
-    /// Object-store list entries use canonical schemes. S3 and Azure also
-    /// encode the key through `object_store::path::Path`; GCS uses it verbatim.
+    /// The one spelling of an object-store directory: list entries use
+    /// canonical schemes, and S3 and Azure fold empty segments of the key
+    /// through `object_store::path::Path`; GCS uses it verbatim.
     /// Local listings are already direct and may resolve a relative root.
     fn object_listing_parent(url: &str) -> Option<String> {
         let (scheme, path) = url.split_once("://")?;
@@ -1562,31 +1554,16 @@ impl NativeCatalog {
                 // `name`. Keep only direct children of the requested directory.
                 let parent = Self::object_listing_parent(&url);
                 for entry in entries {
-                    if let Some(expected) = &parent
-                        && !entry
-                            .url
-                            .rsplit_once('/')
-                            .is_some_and(|(dir, _)| dir == url || dir == expected)
+                    if parent.is_some()
+                        && !entry.url.rsplit_once('/').is_some_and(|(dir, _)| {
+                            dir == url || Self::object_listing_parent(dir) == parent
+                        })
                     {
                         continue;
                     }
                     let mut name = entry.name;
                     if entry.metadata.is_directory || !name.ends_with(".json") {
                         continue;
-                    }
-                    // S3 and Azure list the encoded object key. Undo exactly
-                    // one layer before get_table encodes the logical name again.
-                    // GCS and local listings already contain the raw name.
-                    if entry.url.starts_with("s3://") || entry.url.starts_with("az://") {
-                        use object_store::path::Path;
-                        let decoded = Path::from_url_path(&name)
-                            .map_err(|e| anyhow!("invalid catalog object name '{name}': {e}"))?;
-                        anyhow::ensure!(
-                            decoded.parts_count() == 1
-                                && Path::from(decoded.as_ref()).as_ref() == name,
-                            "noncanonical catalog object name '{name}'"
-                        );
-                        name = decoded.into();
                     }
                     name.truncate(name.len() - ".json".len());
                     stems.push(name);
@@ -1596,11 +1573,12 @@ impl NativeCatalog {
         Ok(stems)
     }
 
-    /// Backend reachability check for health reporting.
+    /// Backend reachability check for health reporting. An object store that
+    /// answers is reachable, whatever the answer; it has no root directory.
     async fn io_healthy(&self) -> bool {
         match &self.fs {
             None => fs::metadata(&self.base_path).await.is_ok(),
-            Some(fs) => fs.exists(&self.config.storage_url).await.unwrap_or(true),
+            Some(fs) => fs.exists(&self.fs_url("health")).await.is_ok(),
         }
     }
 
@@ -3824,18 +3802,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_listing_rejects_noncanonical_encoded_names() -> Result<()> {
-        // Inject raw provider basenames that cannot come from a single
-        // catalog key. They must neither alias another table nor disappear.
-        for name in ["sales%2F1", "sales%31", "sales%FF"] {
-            let fs: Arc<dyn FileSystem> = Arc::new(MemFs::default());
-            let cat = open_listing_store(&("s3://bucket/catalog".into(), Some(fs))).await?;
-            let id = TableIdentifier::new(vec!["default".into()], name);
-            cat.io_write(&NativeCatalog::table_metadata_rel(&id), b"{}")
-                .await?;
-            let error = cat.list_tables(&id.namespace).await.unwrap_err();
-            assert!(error.to_string().contains(name), "{error}");
-        }
+    async fn health_of_an_object_store_catalog_is_whether_the_store_answers() -> Result<()> {
+        let fs = Arc::new(MemFs::with_recursive_listing("s3"));
+        let store: Arc<dyn FileSystem> = fs.clone();
+        let cat = open_listing_store(&("s3://bucket/catalog".into(), Some(store))).await?;
+        assert!(cat.health_check().await?.is_healthy);
+        fs.fail_next_io(cat.fs_url("health"), IoFault::Read);
+        assert!(!cat.health_check().await?.is_healthy);
         Ok(())
     }
 

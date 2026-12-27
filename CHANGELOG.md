@@ -4,6 +4,9 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Known limit:** on an S3-compatible store that does not enforce conditional writes, such
+as Garage v1.1.0, let only one server write to a table. See the supported surface.
+
 **Breaking (WAL on disk, pgwire transactions):** a pgwire transaction, explicit or implicit,
 that holds more than one operation writes one WAL group frame, even with
 `[oltp] atomic_commit = false`. So does any one write of several rows to a SQL table, over
@@ -65,6 +68,11 @@ refused with `23505` and writes nothing, like `INSERT … VALUES`. The 0.8.0 can
 lost the row in both cases; 0.7.0 refused the copy into a collection. Rows already replaced cannot be
 recovered (TD-INSSEL-2).
 
+**Fixed (NOVA on S3, Azure or GCS, lost rows):** a read by id of a flushed row answered 404, and an
+`INSERT` of a key that such a row has replaced the row and answered success. The read
+finds the row now, and the `INSERT` is refused with `23505`. Observed on an S3 emulator. Rows
+already replaced cannot be recovered (TD-OBJSTORE-8).
+
 **Fixed (wrong row changed):** a `DELETE` or `UPDATE` of the row whose `TEXT` primary
 key is the empty string changed the row whose key is `unknown`, if there was one,
 and never its own.
@@ -110,9 +118,24 @@ now locked by the server like the configured one: if it cannot be created, or an
 server holds it, the server does not start (TD-CACHE-9).
 
 **Fixed (dropped data stayed in the bucket):** dropping a collection on S3, Azure or Google
-storage answered success and deleted none of its files; 0.7.0 and 0.8.0 do this. A drop now
-deletes them. Files of collections dropped before stay until you delete the collection's
+storage answered success and deleted none of its files; release 0.7.0 and the 0.8.0 candidate
+do this. A drop over REST now deletes them. Files of collections dropped before stay until you delete the collection's
 folder; end its prefix with `/` (`1` also matches `10/...`). TD-OBJSTORE-6.
+
+**Changed (Arrow Flight file export):** a ticket for a Parquet file of a NOVA collection is
+refused with `FAILED_PRECONDITION`: the file can hold deleted or replaced rows.
+Read the collection with a scan instead. An Arrow file with a batch that cannot be read is
+now an error; the export used to leave that batch out.
+**Fixed (WAL manifest):** when the server cannot tell whether a manifest segment exists, it
+returns an error. It used to take the segment for missing and write over it without its
+earlier entries.
+**Fixed (local disk, half-written segments):** a flush or a compaction of SST and NOVA gives a finished
+segment its name in one step, as HELIX does. It used to write into a file of that name, so a
+search at that moment could read half a segment.
+**Changed (SST, a segment that cannot be read):** a search that reads it now fails with an error that
+names the segment. An approximate search left out its rows and answered success, and hits
+whose properties could not be read came back without them. The counter
+`proximadb_sst_unreadable_segment_searches_total` counts these failures.
 
 ## [0.8.0] - 2026-12-26
 

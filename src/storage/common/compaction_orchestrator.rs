@@ -792,31 +792,12 @@ impl StagingDetector {
             return false;
         }
         if data_dir.contains("://") && !data_dir.starts_with("file://") {
-            let expected_parent = data_dir.strip_suffix('/').unwrap_or(data_dir);
+            use crate::storage::common::segment_read::stored_location;
+            let directory = data_dir.strip_suffix('/').unwrap_or(data_dir);
             return entry
                 .url
                 .rsplit_once('/')
-                .is_some_and(|(actual_parent, _)| {
-                    if actual_parent == expected_parent {
-                        return true;
-                    }
-                    let actual = proximadb_cache::canonical_location(actual_parent);
-                    let expected = proximadb_cache::canonical_location(expected_parent);
-                    if actual == expected {
-                        return true;
-                    }
-                    // S3 and Azure publish object_store key spellings in LIST.
-                    // GCS exposes its raw key and preserves percent and slash bytes.
-                    let Some((scheme @ ("s3" | "az"), location)) = expected.split_once("://")
-                    else {
-                        return false;
-                    };
-                    let Some((bucket, prefix)) = location.split_once('/') else {
-                        return false;
-                    };
-                    let key = object_store::path::Path::from(prefix);
-                    actual == format!("{scheme}://{bucket}/{key}")
-                });
+                .is_some_and(|(parent, _)| stored_location(parent) == stored_location(directory));
         }
         !self.is_staging_path_under(data_dir, &entry.url)
     }
@@ -1473,14 +1454,15 @@ mod tests {
     }
 
     #[test]
-    fn published_file_matches_provider_listing_encoding() {
+    fn a_published_file_is_known_by_the_name_that_a_listing_returns() {
         let detector = StagingDetector;
         for (requested, listed) in [
             (
                 "s3://bucket/base//collection/data",
                 "s3://bucket/base/collection/data",
             ),
-            ("adls://bucket/percent%/data", "az://bucket/percent%25/data"),
+            ("adls://bucket/percent%/data", "az://bucket/percent%/data"),
+            ("s3://bucket/acme~1//7/data/", "s3://bucket/acme~1/7/data"),
             ("gcs://bucket/percent%/data", "gs://bucket/percent%/data"),
         ] {
             let entry = |parent: &str| proximadb_storage_filesystem_types::DirEntry {

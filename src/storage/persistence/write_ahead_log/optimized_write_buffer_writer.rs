@@ -387,10 +387,7 @@ impl OptimizedWriteBufferWriter {
 
         // Ensure directory exists (with caching)
         if Self::should_check_directory(&assignment.logs_dir, directory_cache).await {
-            if !filesystem.exists(&assignment.logs_dir).await? {
-                filesystem.create_dir_all(&assignment.logs_dir).await?;
-                debug!("📁 Created WAL logs directory: {}", assignment.logs_dir);
-            }
+            filesystem.create_dir_all(&assignment.logs_dir).await?;
             // Update cache
             directory_cache
                 .write()

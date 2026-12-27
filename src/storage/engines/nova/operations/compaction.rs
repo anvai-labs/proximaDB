@@ -54,28 +54,8 @@ impl NovaCompactionOperations {
 
         // List parquet files in the data directory
         let fs = self.filesystem.get_filesystem(&data_path)?;
-        let entries = match fs.list(&data_path).await {
-            Ok(e) => e,
-            Err(err) => {
-                debug!(
-                    "🔄 NOVA compaction: Directory {} does not exist or is empty: {}",
-                    data_path, err
-                );
-                return Ok(CompactionResult {
-                    success: true,
-                    collections_affected: vec![collection_id.to_string()],
-                    entries_processed: Some(0),
-                    entries_removed: Some(0),
-                    bytes_read: Some(0),
-                    bytes_written: Some(0),
-                    input_files: Some(0),
-                    output_files: Some(0),
-                    duration_ms: Some(start.elapsed().as_millis() as u64),
-                    completed_at: chrono::Utc::now(),
-                    engine_metrics: HashMap::new(),
-                });
-            }
-        };
+        let entries =
+            crate::storage::common::segment_read::list_segments(fs.as_ref(), &data_path).await?;
 
         let input_files: Vec<String> = entries
             .into_iter()

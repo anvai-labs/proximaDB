@@ -54,6 +54,17 @@ const PART_BYTES: usize = 8 * 1024 * 1024;
 /// Parts uploading at once.
 const PARTS_IN_FLIGHT: usize = 4;
 
+/// The key a caller wrote `location` under: every operation encodes the key it
+/// is given, so a listing must not return an encoded one. A key that another
+/// writer stored unencoded has no such name and is returned as it is.
+fn written_key(location: &ObjPath) -> String {
+    let stored = location.as_ref();
+    match percent_encoding::percent_decode_str(stored).decode_utf8() {
+        Ok(key) if ObjPath::from(key.as_ref()) == *location => key.into_owned(),
+        _ => stored.to_string(),
+    }
+}
+
 /// What one cloud back-end contributes to the shared implementation.
 pub(crate) struct ObjectStoreBackendSpec {
     /// Accepted path prefixes, e.g. `["s3://", "s3a://"]`.
@@ -801,7 +812,7 @@ where
             let mut entries = Vec::new();
             while let Some(meta) = stream.next().await {
                 let meta = meta.map_err(|e| super::object_store_errors::denied(&ctx, e))?;
-                let key = meta.location.to_string();
+                let key = written_key(&meta.location);
                 let name = key.rsplit('/').next().unwrap_or(&key).to_string();
                 let url = format!("{scheme}://{bucket}/{key}");
                 entries.push(DirEntry {
@@ -886,6 +897,21 @@ pub(crate) mod test_support {
         })
     }
 
+    /// A factory whose `s3://b` is the bucket of the returned provider.
+    pub(crate) async fn factory_over_a_fake_bucket() -> (
+        proximadb_object_store::fake_provider::FakeProvider,
+        Arc<crate::storage::persistence::filesystem::FilesystemFactory>,
+    ) {
+        let fake = proximadb_object_store::fake_provider::FakeProvider::new();
+        let fs = over_store(crate::testing::fake_provider_store("b", &fake, None));
+        let mut factory =
+            crate::storage::persistence::filesystem::FilesystemFactory::create(Default::default())
+                .await
+                .expect("a filesystem factory");
+        factory.register_test_backend("s3", Arc::new(fs));
+        (fake, Arc::new(factory))
+    }
+
     /// A listing that fails part way is an error, and what it had returned is
     /// deleted. A path without a key is refused: it would be the whole bucket.
     #[tokio::test]
@@ -906,6 +932,34 @@ pub(crate) mod test_support {
         assert!(fake.object("/b/dir/2").is_some());
         fs.remove_dir_all("s3://b/dir").await.unwrap();
         assert!(fake.object("/b/dir/2").is_none());
+    }
+
+    /// What a listing returns can be read, asked for and deleted as it is, also
+    /// when the object key has to encode a character of the name.
+    #[tokio::test]
+    async fn a_listed_name_is_the_name_it_was_written_under() {
+        let fs = over_store(Arc::new(object_store::memory::InMemory::new()));
+        for name in ["a.pax", "müller~1 100%.pax", "a%20b#c.pax"] {
+            let url = format!("s3://b/tenants/acme~1/{name}");
+            fs.write(&url, name.as_bytes(), None).await.unwrap();
+
+            let listed = fs.list("s3://b/tenants/acme~1").await.unwrap();
+            assert_eq!(listed.len(), 1, "{name}");
+            assert_eq!(listed[0].name, name);
+            assert_eq!(listed[0].url, url);
+            assert_eq!(listed[0].metadata.path, url);
+            assert!(fs.exists(&listed[0].url).await.unwrap(), "{name}");
+            assert_eq!(fs.read(&listed[0].url).await.unwrap(), name.as_bytes());
+            fs.delete(&listed[0].url).await.unwrap();
+            assert!(fs.list("s3://b/tenants").await.unwrap().is_empty());
+        }
+
+        // Written by someone else, unencoded: no name here reaches them, and
+        // they do not take the name of another object.
+        for (stored, listed) in [("t/a~1", "t/a~1"), ("t/a%31", "t/a%31")] {
+            let key = ObjPath::parse(stored).unwrap();
+            assert_eq!(written_key(&key), listed);
+        }
     }
 
     /// A local file up to one part is one PUT on the wire; a larger one is a

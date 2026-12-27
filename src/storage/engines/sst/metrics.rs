@@ -107,6 +107,11 @@ lazy_static! {
         "proximadb_pax_deferred_winners_agg_total",
         "Merged winners rehydrated on the deferred path (O1)",
     );
+    /// Searches that failed because a listed segment could not be read.
+    pub static ref UNREADABLE_SEGMENT_SEARCHES: IntCounter = counter(
+        "proximadb_sst_unreadable_segment_searches_total",
+        "SST searches that failed because a listed segment could not be read",
+    );
     pub static ref PAX_DEFERRED_REHYDRATE_RETRIES: IntCounter = counter(
         "proximadb_pax_deferred_rehydrate_retries_agg_total",
         "Vector searches re-run on the per-segment path because the deferred resolve failed: a merged winner that could not be rehydrated, or an exact final polish that could not read its rows (O1, ADR-104 D7)",

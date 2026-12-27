@@ -208,7 +208,7 @@ fn graph_flight_err(e: anyhow::Error) -> FlightError {
 ///
 /// - **Vector Search** (DoGet): Execute vector similarity search
 /// - **Vector Insert** (DoPut): Bulk insert vectors via Arrow IPC
-/// - **File Export** (DoGet with arrow_file ticket): Stream .arrow or .parquet files directly
+/// - **File Export** (DoGet with arrow_file ticket): Stream .arrow files directly; a .parquet file is refused
 /// - **List Files** (GetFlightInfo): List available .arrow and .parquet files in a collection
 ///
 /// ## Supported File Formats
@@ -1695,7 +1695,7 @@ impl FlightService for ProximaFlightService {
                 .await
                 .map_err(|error| {
                     warn!(%collection_id, %error, "Arrow file export rejected");
-                    TonicStatus::not_found("Export file is unavailable")
+                    super::file_export::export_status(&error)
                 })?;
 
             // Convert batches to FlightData stream with compression

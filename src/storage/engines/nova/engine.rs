@@ -1615,14 +1615,11 @@ impl UnifiedStorageFormat for NovaEngine {
             ),
         );
 
-        use proximadb_storage_filesystem_types::FileSystem as _;
-        // A missing data directory means the collection has not flushed yet.
-        // Any other filesystem error is material: swallowing it could make an
-        // older file look like the MVCC winner.
-        if !unified_fs.exists(&data_dir).await? {
-            return Ok(Vec::new());
-        }
-        let entries = unified_fs.list(&data_dir).await?;
+        // A failure is material: swallowing it could make an older file look
+        // like the MVCC winner.
+        let entries =
+            crate::storage::common::segment_read::list_segments(unified_fs.as_ref(), &data_dir)
+                .await?;
         let files: Vec<String> = entries
             .into_iter()
             .filter(|e| !e.metadata.is_directory && e.name.ends_with(".parquet"))
@@ -2879,6 +2876,105 @@ mod tests {
                 ("ttl_live".to_string(), 1, vec![5.0; 8]),
             ]
         );
+    }
+
+    /// An object store has no directories, so whether one exists says nothing
+    /// about the files below it.
+    #[tokio::test]
+    async fn vector_by_id_finds_a_flushed_row_on_an_object_store() {
+        use crate::storage::persistence::filesystem::object_store_fs::test_support::over_store;
+        use crate::storage::persistence::filesystem::{FileSystem, FilesystemFactory};
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let row = NovaTestRow {
+            id: "flushed".into(),
+            vector: vec![1.0; 8],
+            timestamp_ms: 1_000,
+            updated_at_ms: 1_000,
+            version: 1,
+            expires_at_ms: None,
+        };
+        write_nova_parquet_with_row_groups(tmp.path(), &[row], 2);
+
+        let fs = over_store(Arc::new(object_store::memory::InMemory::new()));
+        let base = "s3://bucket/tenants/müller~1";
+        let segment = std::fs::read(tmp.path()).unwrap();
+        fs.write(&format!("{base}/7/data/seg.parquet"), &segment, None)
+            .await
+            .unwrap();
+        let mut factory = FilesystemFactory::create(Default::default()).await.unwrap();
+        factory.register_test_backend("s3", Arc::new(fs));
+        let mut engine = NovaEngine::new().await.unwrap();
+        engine.filesystem = Arc::new(factory);
+
+        let found = engine.vector_by_id("7", base, "flushed").await.unwrap();
+        assert_eq!(found.expect("the flushed row").record_version, 1);
+        let other = engine.vector_by_id("7", base, "other").await.unwrap();
+        assert!(other.is_none());
+        let unflushed = engine.vector_by_id("8", base, "flushed").await.unwrap();
+        assert!(unflushed.is_none());
+    }
+
+    /// A directory that cannot be listed is not an empty one: neither a search
+    /// nor a compaction may answer as if there were no segments.
+    #[tokio::test]
+    async fn a_failed_listing_is_an_error_and_a_missing_directory_is_empty() {
+        use crate::core::search::SearchParams;
+        use crate::proto::proximadb_v1::{Collection, CollectionConfig, StorageAssignment};
+        use crate::storage::persistence::filesystem::object_store_fs::test_support::factory_over_a_fake_bucket;
+        use crate::storage::traits::{CompactionParameters, StorageQueryContext};
+
+        let (fake, filesystem) = factory_over_a_fake_bucket().await;
+        let mut engine = NovaEngine::new().await.unwrap();
+        engine.filesystem = filesystem.clone();
+        engine.search_ops = Arc::new(NovaSearchOperations::new(
+            filesystem.clone(),
+            DistanceMetric::Cosine,
+        ));
+        engine.compaction_ops = Arc::new(NovaCompactionOperations::new(filesystem));
+        let collection = Collection {
+            id: "7".to_string(),
+            config: Some(CollectionConfig::default()),
+            storage_assignment: Some(StorageAssignment {
+                base_location: "s3://b/tenants/1".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ctx = StorageQueryContext::new(
+            Arc::new(SearchParams {
+                top_k: Some(1),
+                ..SearchParams::single_vector(vec![1.0, 0.0])
+            }),
+            Arc::new(collection.clone()),
+        );
+        let compaction = CompactionParameters {
+            collection_id: Some("7".to_string()),
+            collection_config: Some(collection),
+            ..Default::default()
+        };
+
+        assert!(
+            engine
+                .search_vectors_unified(&ctx)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        engine.compaction_ops.compact(&compaction).await.unwrap();
+
+        fake.fail_next(1, 403);
+        assert!(engine.search_vectors_unified(&ctx).await.is_err());
+        fake.fail_next(1, 403);
+        assert!(engine.compaction_ops.compact(&compaction).await.is_err());
+
+        // An input that cannot be read stops a compaction before it deletes any.
+        let inputs = ["a", "b"].map(|f| format!("/b/tenants/1/7/data/{f}.parquet"));
+        for input in &inputs {
+            fake.seed(input, "not a parquet file");
+        }
+        assert!(engine.compaction_ops.compact(&compaction).await.is_err());
+        assert!(inputs.iter().all(|input| fake.object(input).is_some()));
     }
 
     #[test]
