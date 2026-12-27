@@ -214,7 +214,9 @@ each table it covers and the highest sequence each covers.
   created, replace-if-unchanged (`If-Match`) where a head is replaced.
 * **A pinned snapshot holds for a stated time.** A reader's pin has a lease; a file that no
   snapshot within a lease names may be removed by the job of ADR-106. The length of the lease
-  is a setting with a default chosen from the longest admitted statement.
+  is a setting with a default chosen from the longest admitted statement. A reader that holds
+  a pin past its lease gets a typed error naming the snapshot, never a missing file or a short
+  answer.
 
 Commits across several tables are possible because one record names several snapshots. The
 catalog is then the bottleneck for commits per account; the bound is stated with the numbers.
