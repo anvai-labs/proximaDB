@@ -51,6 +51,10 @@ cache could block every worker of the server: it answered nothing more and did n
 SIGTERM. Seen on one search of a HELIX collection with 28 segments; by reading, SST and
 NOVA searches are not exposed. A file cache that reached its metadata limit (409 MiB by default) hung as well.
 
+**Fixed (NOVA reads by id):** a read by id failed when a compaction removed a file while it
+ran; it now lists the files again. It also no longer asks the store for the size of every
+listed file, only to discard the answers.
+
 **Fixed (missing rows, wrong data):** over pgwire, the rows `INSERT INTO b SELECT *
 FROM a` copied were found by key only: a scan or a count of `b` left them out.
 They are now rows of `b`. Values go to `b`'s columns by position (it was by name,

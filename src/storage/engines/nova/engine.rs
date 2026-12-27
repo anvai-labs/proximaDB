@@ -1573,7 +1573,8 @@ impl UnifiedStorageFormat for NovaEngine {
             .pop())
     }
 
-    /// One listing for all of `ids`; each file's footer and id column are read once.
+    /// One listing for all of `ids`, and a second if a compaction removes a listed
+    /// file meanwhile; each file's footer and id column are read once per listing.
     async fn point_lookup(
         &self,
         collection_id: &str,
@@ -1604,53 +1605,10 @@ impl UnifiedStorageFormat for NovaEngine {
         // candidates mid-scan rather than resolving MVCC first, so a
         // tombstone can lose to a stale live version instead of shadowing it.
         let data_dir = format!("{}/{}/data", base_path, collection_id);
-        // Same plumbing the search path uses: base filesystem from the
-        // factory + the collection-scoped UnifiedCachingFilesystem wrapper.
-        let fs = self.filesystem.get_filesystem(&data_dir)?;
-        let unified_fs = Arc::new(
-            crate::storage::persistence::filesystem::caching_filesystem::UnifiedCachingFilesystem::new(
-                fs,
-                collection_id.to_string(),
-                crate::storage::engines::ENGINE_NOVA.to_string(),
-            ),
-        );
-
-        // A failure is material: swallowing it could make an older file look
-        // like the MVCC winner.
-        let entries =
-            crate::storage::common::segment_read::list_segments(unified_fs.as_ref(), &data_dir)
-                .await?;
-        let files: Vec<String> = entries
-            .into_iter()
-            .filter(|e| !e.metadata.is_directory && e.name.ends_with(".parquet"))
-            .map(|e| format!("{}/{}", data_dir, e.name))
-            .collect();
-
-        // Resolve MVCC winner across ALL candidate rows in ALL files before
-        // any liveness check — a delete is itself a newer version and must
-        // be able to shadow an older live one (CLAUDE.md invariant 16d).
-        // (record, its position in the shared newest-copy order), by id
-        let mut newest: HashMap<
-            String,
-            (
-                proximadb_records::ProximaRecord,
-                proximadb_records::VersionKey,
-            ),
-        > = HashMap::new();
-        for file_path in &files {
-            let file_fs = self.filesystem.get_filesystem(file_path)?;
-            scan_nova_parquet_for_ids(file_fs, file_path, &wanted, &mut newest).await?;
-        }
-
-        // Do not use the global vector cache here: NOVA's flush path has no
-        // version-aware invalidation, so an ID-only key can hide a newer MVCC
-        // version or tombstone indefinitely.
-        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        Ok(newest
-            .into_values()
-            .map(|(record, _)| record)
-            .filter(|record| !record.is_dead(now_ns))
-            .collect())
+        crate::storage::common::segment_read::retry_missing_segment(|| {
+            self.lookup_in_listed_files(&data_dir, &wanted)
+        })
+        .await
     }
 
     async fn search_vectors_unified(
@@ -2196,6 +2154,67 @@ fn extract_matching_records_from_batch(
     }
 
     Ok(())
+}
+
+impl NovaEngine {
+    /// The live rows of `wanted` in the files that `data_dir` lists now. A listed
+    /// file that is gone is a `FilesystemError::NotFound`.
+    async fn lookup_in_listed_files(
+        &self,
+        data_dir: &str,
+        wanted: &HashSet<&str>,
+    ) -> Result<Vec<proximadb_records::ProximaRecord>> {
+        let fs = self.filesystem.get_filesystem(data_dir)?;
+        // A failure is material: swallowing it could make an older file look
+        // like the MVCC winner.
+        let entries =
+            crate::storage::common::segment_read::list_segments(fs.as_ref(), data_dir).await?;
+        let files: Vec<String> = entries
+            .into_iter()
+            .filter(|e| !e.metadata.is_directory && e.name.ends_with(".parquet"))
+            .map(|e| format!("{}/{}", data_dir, e.name))
+            .collect();
+
+        // Resolve MVCC winner across ALL candidate rows in ALL files before
+        // any liveness check — a delete is itself a newer version and must
+        // be able to shadow an older live one (CLAUDE.md invariant 16d).
+        // (record, its position in the shared newest-copy order), by id
+        let mut newest: HashMap<
+            String,
+            (
+                proximadb_records::ProximaRecord,
+                proximadb_records::VersionKey,
+            ),
+        > = HashMap::new();
+        for file_path in &files {
+            let file_fs = self.filesystem.get_filesystem(file_path)?;
+            let scanned =
+                scan_nova_parquet_for_ids(file_fs.clone(), file_path, wanted, &mut newest).await;
+            if let Err(error) = scanned {
+                // The Parquet reader does not keep the kind of an error at every
+                // step, so the store is asked whether the file is gone.
+                if matches!(file_fs.exists(file_path).await, Ok(false)) {
+                    return Err(
+                        crate::storage::persistence::filesystem::FilesystemError::NotFound(
+                            file_path.clone(),
+                        )
+                        .into(),
+                    );
+                }
+                return Err(error);
+            }
+        }
+
+        // Do not use the global vector cache here: NOVA's flush path has no
+        // version-aware invalidation, so an ID-only key can hide a newer MVCC
+        // version or tombstone indefinitely.
+        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        Ok(newest
+            .into_values()
+            .map(|(record, _)| record)
+            .filter(|record| !record.is_dead(now_ns))
+            .collect())
+    }
 }
 
 /// Footer-first, ranged point-read over a single NOVA Parquet file:
@@ -2878,13 +2897,8 @@ mod tests {
         );
     }
 
-    /// An object store has no directories, so whether one exists says nothing
-    /// about the files below it.
-    #[tokio::test]
-    async fn vector_by_id_finds_a_flushed_row_on_an_object_store() {
-        use crate::storage::persistence::filesystem::object_store_fs::test_support::over_store;
-        use crate::storage::persistence::filesystem::{FileSystem, FilesystemFactory};
-
+    /// The bytes of a segment that holds one row, `flushed`.
+    fn one_row_segment() -> Vec<u8> {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let row = NovaTestRow {
             id: "flushed".into(),
@@ -2895,13 +2909,25 @@ mod tests {
             expires_at_ms: None,
         };
         write_nova_parquet_with_row_groups(tmp.path(), &[row], 2);
+        std::fs::read(tmp.path()).unwrap()
+    }
+
+    /// An object store has no directories, so whether one exists says nothing
+    /// about the files below it.
+    #[tokio::test]
+    async fn vector_by_id_finds_a_flushed_row_on_an_object_store() {
+        use crate::storage::persistence::filesystem::object_store_fs::test_support::over_store;
+        use crate::storage::persistence::filesystem::{FileSystem, FilesystemFactory};
 
         let fs = over_store(Arc::new(object_store::memory::InMemory::new()));
         let base = "s3://bucket/tenants/müller~1";
-        let segment = std::fs::read(tmp.path()).unwrap();
-        fs.write(&format!("{base}/7/data/seg.parquet"), &segment, None)
-            .await
-            .unwrap();
+        fs.write(
+            &format!("{base}/7/data/seg.parquet"),
+            &one_row_segment(),
+            None,
+        )
+        .await
+        .unwrap();
         let mut factory = FilesystemFactory::create(Default::default()).await.unwrap();
         factory.register_test_backend("s3", Arc::new(fs));
         let mut engine = NovaEngine::new().await.unwrap();
@@ -2913,6 +2939,44 @@ mod tests {
         assert!(other.is_none());
         let unflushed = engine.vector_by_id("8", base, "flushed").await.unwrap();
         assert!(unflushed.is_none());
+    }
+
+    /// A compaction may remove a listed file at any step of the read. The read
+    /// then lists again; a file that is there and cannot be read stays an error.
+    #[tokio::test]
+    async fn vector_by_id_lists_again_when_a_listed_file_is_gone() {
+        use crate::storage::persistence::filesystem::object_store_fs::test_support::factory_over_a_fake_bucket;
+
+        let (fake, filesystem) = factory_over_a_fake_bucket().await;
+        fake.seed("/b/tenants/1/7/data/seg.parquet", one_row_segment());
+        let mut engine = NovaEngine::new().await.unwrap();
+        engine.filesystem = filesystem;
+        let read = || engine.vector_by_id("7", "s3://b/tenants/1", "flushed");
+
+        assert!(read().await.unwrap().is_some());
+        let received = fake.received();
+        let requests = received.len() as u32;
+        assert!(requests > 3, "{received:?}");
+        for served in 1..requests {
+            // Gone for the read and for the question whether it is gone.
+            fake.fail_after(served, 2, 404);
+            let found = read().await;
+            assert!(
+                matches!(found, Ok(Some(_))),
+                "gone after {served} requests: {found:?}"
+            );
+        }
+
+        fake.fail_after(1, 20, 404);
+        assert!(
+            read().await.is_err(),
+            "a second listing that fails is an error, not an empty answer"
+        );
+        fake.fail_after(1, 1, 403);
+        assert!(
+            read().await.is_err(),
+            "a refused read is not a missing file"
+        );
     }
 
     /// A directory that cannot be listed is not an empty one: neither a search

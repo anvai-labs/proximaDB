@@ -671,16 +671,9 @@ impl SpillRecordStorage {
     /// in an identifier). A mismatch would have skipped **our own** segments,
     /// which is silent loss.
     ///
-    /// Nor is membership probed with `exists`, which is unreliable in BOTH
-    /// directions. False negative: every backend collapses a transport failure
-    /// into `Ok(false)` (`aws_s3`/`azure_blob`/`gcs_store` are
-    /// `Ok(head(..).is_ok())`, and `std::path::Path::exists` is false on
-    /// `EACCES`/`EIO` too), so one throttled HEAD would read as "not ours" — and
-    /// because discovery is a `OnceCell`, that answer would stick for the
-    /// store's lifetime. False positive: `UnifiedCachingFilesystem::exists`
-    /// returns `Ok(true)` on any metadata-cache hit, and `put_negative` inserts
-    /// an ordinary entry, so a path confirmed ABSENT reads back as PRESENT for
-    /// the next 60s. An oracle that errs both ways cannot decide membership.
+    /// Nor is membership probed with `exists`: that is one more request for each
+    /// object, to learn what the listing has already said, and a caching wrapper
+    /// may answer it from an old entry.
     async fn list_partition_objects(&self) -> Result<Vec<PartitionObject>> {
         let prefix = self.base_path.trim_end_matches('/').to_string();
         // Trailing delimiter: see property 2 above.

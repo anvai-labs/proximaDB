@@ -419,17 +419,9 @@ impl FileSystem for UnifiedCachingFilesystem {
             return Ok(true); // If we have metadata, file exists
         }
 
-        // Check underlying filesystem
-        let exists = self.underlying_fs.exists(path).await?;
-
-        // Cache negative results too (with shorter TTL)
-        if !exists {
-            self.metadata_cache
-                .put_negative(&cache_key, Duration::from_secs(60))
-                .await;
-        }
-
-        Ok(exists)
+        // "Not there" is never kept: the file may be written a moment later
+        // through another instance, which cannot tell this one.
+        self.underlying_fs.exists(path).await
     }
 
     async fn metadata(&self, path: &str) -> FsResult<FileMetadata> {
@@ -770,6 +762,22 @@ mod tests {
             Err(RecvTimeoutError::Disconnected) => panic!("a parallel read panicked"),
         };
         assert_eq!(read, 16 * 400 * 8);
+    }
+
+    /// A path that was once found absent stays a question to the store.
+    #[tokio::test]
+    async fn an_absent_file_is_asked_for_again() {
+        let (fs, dir) = test_caching_fs().await;
+        let file = dir.path().join("late.pax");
+        let path = file.to_string_lossy().into_owned();
+        for _ in 0..2 {
+            assert!(!fs.exists(&path).await.unwrap());
+            assert!(fs.metadata(&path).await.is_err());
+        }
+        // Written by someone else.
+        std::fs::write(&file, [7u8; 64]).unwrap();
+        assert!(fs.exists(&path).await.unwrap());
+        assert_eq!(fs.metadata(&path).await.unwrap().size, 64);
     }
 
     async fn test_caching_fs() -> (UnifiedCachingFilesystem, TempDir) {
