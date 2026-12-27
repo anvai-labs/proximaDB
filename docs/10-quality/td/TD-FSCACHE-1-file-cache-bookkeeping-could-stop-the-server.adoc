@@ -1,0 +1,58 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-FSCACHE-1: the file cache's bookkeeping could stop the whole server
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved (2026-12-27).** Both hangs are fixed. What is left is not a hang: TD-FSCACHE-2.
+| Priority | HIGH: the server answered nothing any more and did not end on SIGTERM.
+| Component | `src/storage/persistence/filesystem/` (`access_tracker.rs`, `metadata_cache.rs`, `caching_filesystem.rs`)
+| Affected | Release 0.7.0 and the 0.8.0 candidate carry the same code. Every store: local disk, S3, Azure, GCS.
+|===
+
+== What happened
+
+*Parallel reads (observed 2026-12-27, once, on develop `9272593c4`).* One vector search on
+a HELIX collection of 28 segments never answered. All ten workers of the async runtime were
+blocked, so no other request was answered either, and SIGTERM did not end the process in 90 s.
+Eight workers waited in `record` for a write lock of the access map; two held read locks of
+that map in `get_correlated_files` and waited for further ones behind the writers.
+
+`UnifiedCachingFilesystem` noted each read and write, then looked for files that are read
+together, to prefetch them. That search kept one guard of the map while it walked the
+whole map. A HELIX search reads all segments of its collection at once through one instance, so
+one search is enough. By reading, SST and NOVA searches do not read several files at once
+through one instance. The event log, time series and RAPTOR were not examined.
+
+The same search sorted the files by counters that other reads were changing. Rust's sort panics
+when its order changes under it; a review saw that in 5 of 15 runs of a model of the old code.
+In HELIX it would fail the search instead of hanging it (inferred, not seen).
+
+*A full metadata cache (found by reading, shown by a test).* `UnifiedMetadataCache::put` held
+the lock of the memory count while it evicted, and the eviction waited for that lock. The
+first entry past the limit (409 MiB by default, for each instance) hung as soon as the cache held
+ten entries, and every later one with it.
+The count also only rose: an entry that was replaced or had expired did not give its size back.
+
+== What changed
+
+* The search for files read together is gone, with the queue it filled. Nothing ever took a
+  file from that queue: `process_queue` had no caller outside its own test. So prefetching by
+  correlation never took effect, and nothing is lost but the walk over the map on each access.
+* The cache setting `enable_prefetching` keeps its other meaning: a listing reads the metadata of the
+  listed files ahead.
+* An access takes one short lock of one map entry, never across an `.await`, and keeps the last
+  five times of a file instead of all of the last five minutes. A file whose five accesses are
+  older than that is no longer hot; before, only its next access noticed.
+* The memory count is a plain counter that insert, replace and remove keep right. The eviction
+  runs with no lock held. When several tasks pass the limit at once, each evicts a tenth. An entry
+  that alone is over the limit is not kept.
+
+Tests: `parallel_reads_of_several_files_all_finish`,
+`an_entry_past_the_memory_limit_evicts_and_returns`,
+`a_replaced_or_dropped_entry_gives_its_memory_back`. The first two failed at a time limit of their
+own on the old code; the third holds the count.
+
+Read for the same shape and found free of it: `range_optimizer.rs`, `cache_metrics.rs`,
+`object_store_fs.rs`, `disk_cache.rs`. Other modules that use `DashMap` were not read.

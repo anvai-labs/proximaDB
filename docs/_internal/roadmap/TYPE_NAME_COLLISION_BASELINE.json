@@ -1,6 +1,5 @@
 {
   "definitions": {
-    "AccessFrequency": 1,
     "AccessPattern": 2,
     "AccessTracker": 1,
     "AccessType": 3,
@@ -73,7 +72,6 @@
     "ClusterAssignment": 1,
     "ClusterManager": 1,
     "CohereClient": 1,
-    "CollectionAccessPattern": 1,
     "CollectionOperation": 1,
     "CollectionPermissions": 1,
     "Column": 1,

@@ -46,6 +46,11 @@ sends `DISCARD ALL` must set `proximadb.write.tenant_id` again.
 write lane counts text, binary and nested property values. It charged 96 bytes for each,
 whatever its length, so collections with long text now flush earlier.
 
+**Fixed (server hang, TD-FSCACHE-1):** reads of several files at once through the file
+cache could block every worker of the server: it answered nothing more and did not end on
+SIGTERM. Seen on one search of a HELIX collection with 28 segments; by reading, SST and
+NOVA searches are not exposed. A file cache that reached its metadata limit (409 MiB by default) hung as well.
+
 **Fixed (missing rows, wrong data):** over pgwire, the rows `INSERT INTO b SELECT *
 FROM a` copied were found by key only: a scan or a count of `b` left them out.
 They are now rows of `b`. Values go to `b`'s columns by position (it was by name,
