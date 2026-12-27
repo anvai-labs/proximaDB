@@ -2638,17 +2638,16 @@ impl WriteAheadLogManager {
         wal_behavior.vector_by_id(collection_id, vector_id).await
     }
 
-    /// The unflushed MVCC winner for an id, tombstones and TTL-expired versions
-    /// included. A by-id read that falls back to flushed storage on a miss must
-    /// use this, so an unflushed delete is not mistaken for "not in the WAL".
-    pub async fn search_latest_version_by_id(
+    /// The unflushed MVCC winners for `ids`, by id, tombstones and TTL-expired
+    /// versions included. A by-id read that falls back to flushed storage on a miss
+    /// must use this, so an unflushed delete is not mistaken for "not in the WAL".
+    pub async fn search_latest_versions(
         &self,
         collection_id: &str,
-        vector_id: &VectorId,
-    ) -> Result<Option<proximadb_records::ProximaRecord>> {
-        let wal_behavior = self.default_wal_behavior();
-        wal_behavior
-            .latest_version_by_id(collection_id, vector_id)
+        ids: &std::collections::HashSet<&str>,
+    ) -> Result<std::collections::HashMap<String, proximadb_records::ProximaRecord>> {
+        self.default_wal_behavior()
+            .latest_versions(collection_id, ids)
             .await
     }
 

@@ -1,0 +1,31 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-INSSEL-3: what the new-key check of a vector table or collection still costs and does not cover
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-27).
+| Priority | **MEDIUM**: a one-row `INSERT` into a collection of 20,000 flushed rows took 0.7 s on SST and 0.3 s on HELIX (debug build, local disk, one run).
+| Component | `live_records` (`src/services/operations/vectors/read.rs`), `row_state` and `find_conflict_holder` (`src/services/dml/mod.rs`), `point_lookup` of SST and HELIX
+| Relates to | TD-INSSEL-2 (the check), TD-PGWIRE-COPY-1 (the lock)
+|===
+
+== Open
+
+* `INSERT … VALUES` also looks each key up on its own before the write, when the table declares a primary
+  key or has a column named `id` or `record_id`. `INSERT … ON CONFLICT` does the same for each row.
+* One pass over all flushed data for a one-row insert is too much for a large collection on SST and
+  HELIX. It needs a key index or per-segment key bounds in the lookup.
+* The check covers SST, HELIX and NOVA. The time-series engine's lookup by key finds no flushed row, and
+  the experimental RAPTOR engine reads a failed listing as "no files": there a held key counts as free.
+* Two inserts of one key can both succeed when one has a tenant context and the other has none, and a
+  replacing write between the check and the write is overwritten (TD-PGWIRE-COPY-1).
+
+== Acceptance
+
+* A one-row insert reads no segment whose keys cannot hold the row's key: a test counts the reads on SST
+  and HELIX.
+* An insert of n rows with `VALUES` or `ON CONFLICT` makes one lookup, not n.
+* A flushed key is refused on every engine that accepts writes, or the engine is documented as not
+  enforcing keys.

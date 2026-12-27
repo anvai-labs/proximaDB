@@ -60,9 +60,9 @@ pub(crate) fn tombstone_records_for_ids(record_ids: &[String], now_ns: i64) -> V
 
 /// Detect a record id appearing more than once within a single insert request
 /// (an in-batch duplicate is an immediate insert conflict). Pure helper.
-pub(crate) fn duplicate_insert_conflict_result(
+pub(crate) fn duplicate_insert_conflict_result<'a>(
     collection_id: &str,
-    records: &[ProximaRecord],
+    records: impl Iterator<Item = &'a ProximaRecord>,
 ) -> Option<BatchOperationResult> {
     let mut seen_ids = HashSet::new();
     for record in records {

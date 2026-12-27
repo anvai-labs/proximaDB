@@ -8,7 +8,7 @@
 //! - Specialized serialization strategies
 
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::RwLock;
@@ -860,16 +860,14 @@ impl WALBehaviorWrapper {
         self.inner.vector_by_id(collection_id, vector_id).await
     }
 
-    /// The unflushed MVCC winner for an id, tombstones included (distinguishes
-    /// "deleted here" from "not here").
-    pub async fn latest_version_by_id(
+    /// The unflushed MVCC winners for `ids`, by id, tombstones included
+    /// (distinguishes "deleted here" from "not here").
+    pub async fn latest_versions(
         &self,
         collection_id: &str,
-        vector_id: &str,
-    ) -> Result<Option<ProximaRecord>> {
-        self.inner
-            .latest_version_by_id(collection_id, vector_id)
-            .await
+        ids: &HashSet<&str>,
+    ) -> Result<HashMap<String, ProximaRecord>> {
+        self.inner.latest_versions(collection_id, ids).await
     }
 
     /// Clear flushed entries for a specific collection

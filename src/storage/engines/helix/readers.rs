@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use futures::future::join_all;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, info, trace};
 
@@ -245,6 +245,16 @@ pub(super) fn decode_block(
 pub(crate) fn decode_helix_sstable_records(
     file_data: &[u8],
 ) -> Result<Vec<proximadb_records::ProximaRecord>> {
+    let mut records = Vec::new();
+    for_each_block(file_data, |rows| records.extend(rows))?;
+    Ok(records)
+}
+
+/// Hand over the rows of a HELIX segment one decoded block at a time.
+fn for_each_block(
+    file_data: &[u8],
+    mut rows: impl FnMut(Vec<proximadb_records::ProximaRecord>),
+) -> Result<()> {
     if file_data.len() < 12 {
         anyhow::bail!(
             "HELIX segment too short ({} bytes, need at least 12)",
@@ -271,8 +281,6 @@ pub(crate) fn decode_helix_sstable_records(
     std::io::Read::read_exact(&mut cursor, &mut num_blocks_bytes)?;
     let num_blocks = u32::from_le_bytes(num_blocks_bytes);
 
-    let mut records = Vec::new();
-
     // Read blocks
     for _ in 0..num_blocks {
         // Read block size
@@ -291,10 +299,10 @@ pub(crate) fn decode_helix_sstable_records(
         let block = decode_block(block_data, None)?;
         cursor.set_position(end as u64);
 
-        records.extend(block.records);
+        rows(block.records);
     }
 
-    Ok(records)
+    Ok(())
 }
 
 /// Read every row from a HELIX segment, including dead copies.
@@ -309,65 +317,30 @@ pub(super) async fn read_sstable_records(
     decode_helix_sstable_records(&file_data)
 }
 
-/// Find a specific vector by ID
-pub async fn find_vector_by_id(
-    filesystem: &Arc<
-        crate::storage::persistence::filesystem::caching_filesystem::UnifiedCachingFilesystem,
-    >,
-    sstable: &SStableMetadata,
-    vector_id: &str,
-) -> Result<Option<proximadb_records::ProximaRecord>> {
-    // Check bloom filter if available
-    if let Some(ref _bloom_data) = sstable.bloom_filter {
-        // Deserialize and check bloom filter
-        // If not present, return early
-        // (Implementation would use actual bloom filter)
-    }
-
-    // Read file data
-    let file_data = filesystem.read(&sstable.path.to_string_lossy()).await?;
-    let mut cursor = std::io::Cursor::new(file_data);
-
-    // Skip magic and version
-    cursor.set_position(8);
-
-    // Read number of blocks
-    let mut num_blocks_bytes = [0u8; 4];
-    std::io::Read::read_exact(&mut cursor, &mut num_blocks_bytes)?;
-    let num_blocks = u32::from_le_bytes(num_blocks_bytes);
-
-    let mut newest: Option<proximadb_records::ProximaRecord> = None;
-    // Read blocks
-    for _ in 0..num_blocks {
-        // Read block size
-        let mut size_bytes = [0u8; 4];
-        std::io::Read::read_exact(&mut cursor, &mut size_bytes)?;
-        let block_size = u32::from_le_bytes(size_bytes) as usize;
-
-        // Read block data
-        let mut block_data = vec![0u8; block_size];
-        std::io::Read::read_exact(&mut cursor, &mut block_data)?;
-
-        // Deserialize block
-        let block = decode_block(&block_data, None)?;
-
-        // Keep this file's NEWEST copy of the id, dead or alive: the caller
-        // resolves across every SSTable and only then applies the dead filter
-        // (TD-ENGINE-MVCC-1). Returning `None` for a dead copy here let the
-        // caller fall through to an older live copy in another file.
-        for record in block.records {
-            if record.oid == vector_id
+/// The newest copy of each of `ids` in one segment, dead or alive, by id. The
+/// caller resolves across every segment and only then applies the dead filter
+/// (TD-ENGINE-MVCC-1): leaving out a dead copy here let it fall through to an
+/// older live copy in another file.
+pub(super) async fn newest_copies(
+    filesystem: &dyn FileSystem,
+    path: &std::path::Path,
+    ids: &HashSet<&str>,
+) -> Result<HashMap<String, proximadb_records::ProximaRecord>> {
+    let file_data = filesystem
+        .read(path.to_str().context("invalid HELIX segment path")?)
+        .await?;
+    let mut newest: HashMap<String, proximadb_records::ProximaRecord> = HashMap::new();
+    for_each_block(&file_data, |rows| {
+        for record in rows {
+            if ids.contains(record.oid.as_str())
                 && newest
-                    .as_ref()
-                    .is_none_or(|n: &proximadb_records::ProximaRecord| {
-                        record.version_key().supersedes(&n.version_key())
-                    })
+                    .get(&record.oid)
+                    .is_none_or(|n| record.version_key().supersedes(&n.version_key()))
             {
-                newest = Some(record);
+                newest.insert(record.oid.clone(), record);
             }
         }
-    }
-
+    })?;
     Ok(newest)
 }
 
