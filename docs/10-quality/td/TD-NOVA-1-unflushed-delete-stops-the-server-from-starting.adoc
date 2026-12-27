@@ -6,7 +6,7 @@
 |===
 | Field | Value
 | Status | **Resolved** (filed 2026-12-24, fixed 2026-12-25)
-| Priority | **P1** (owner, 2026-12-24): the server does not start, so none of its tables can be read. NOVA is Beta.
+| Priority | **P1** (owner, 2026-12-24): the server does not start, so none of its tables can be read. NOVA was Beta then; Experimental since 2026-12-26 (ADR-105 §3.2).
 | Component | `crates/storage/proximadb-engine-core/src/parquet_write_engine/streaming_writer.rs`, `src/storage/persistence/write_ahead_log/recovery_manager.rs`
 | Relates to | TD-SST-1, TD-FLUSH-9
 |===

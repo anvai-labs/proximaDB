@@ -585,6 +585,12 @@ is part of TD-XMODAL-4's plan and has no branch, waits while that branch is open
 before #2755; and the open rows of TD-PGOLTP-4 and TD-PGOLTP-9 are to be marked as inside or
 beyond PG-OLTP-1 (§3.1), not deleted.
 
+Correction of that record (2026-12-27): #2793 on that branch was the engine area's work, handed
+to the SQL area on 2026-12-25. The slice is now split by layer: SQL lowering and the scalar
+`vector_distance` with the SQL area, execution (the search operator, top-k that uses the
+predicate, the exact or approximate choice) with the engine area, and the native table provider
+and its default with the storage area.
+
 == 4. Related work
 
 From abstracts in the local arXiv corpus; full texts were not read.

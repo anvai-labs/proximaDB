@@ -270,7 +270,7 @@ class SupportContractParserTests(unittest.TestCase):
         c = support_contract.parse_support_contract()
         self.assertTrue(c.has_authority_hierarchy)
         self.assertEqual(c.supported_storage_engines(), ["SST"])
-        self.assertIn("NOVA", c.beta_storage_engines())
+        self.assertIn("NOVA", c.experimental_storage_engines())
         self.assertIn("HELIX", c.experimental_storage_engines())
         self.assertIn("RAPTOR", c.experimental_storage_engines())
         self.assertIn("SWIFT", c.removed_storage_engines())

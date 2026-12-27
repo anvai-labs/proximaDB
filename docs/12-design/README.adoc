@@ -70,7 +70,7 @@ ADR governs):
 
 | 3
 | link:adr/ADR-094-unified-storage-substrate-and-compute-seam.adoc[ADR-094]
-| Unified storage substrate: format follows modality (relational -> Parquet Layer A; vector/doc -> PAX); companion spec link:PAX_V3_UNIFIED_SUBSTRATE_SPEC_2026_09.adoc[PAX v3 Unified Substrate].
+| Unified storage substrate: format follows modality (relational -> Parquet Layer A; vector/doc -> PAX) — amended by link:adr/ADR-108-shared-table-layer-over-data-files.adoc[ADR-108] to "layout follows access", under one table layer; companion spec link:PAX_V3_UNIFIED_SUBSTRATE_SPEC_2026_09.adoc[PAX v3 Unified Substrate].
 
 | 4
 | link:adr/ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052], link:adr/ADR-054-native-execution-engine-progressive-cutover.adoc[ADR-054], link:adr/ADR-097-foundational-seams-single-logical-ir.adoc[ADR-097]

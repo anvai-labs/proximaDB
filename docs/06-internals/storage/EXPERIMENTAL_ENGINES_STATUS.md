@@ -38,7 +38,7 @@ before removal and is kept as history only.
 4. No tenant isolation enforcement
 5. Inefficient metadata serialization
 
-**Recommended Use**: None - use SST (supported) or NOVA (Beta)
+**Recommended Use**: None - use SST (supported)
 
 ### RAPTOR (Row-Aligned Predicated Tensor Optimized Repository)
 
@@ -63,18 +63,18 @@ before removal and is kept as history only.
 4. Limited matrix compression
 5. Experimental clustering algorithms
 
-**Recommended Use**: None - use SST (supported) or NOVA (Beta)
+**Recommended Use**: None - use SST (supported)
 
 ## Alternatives
 
 ### For Hierarchical Use Cases (SWIFT alternative):
 - **SST**: Sorted String Table with efficient range queries
-- **NOVA** (Beta): Columnar analytics with zone maps and predicate pushdown
+- **NOVA** (Experimental): Columnar analytics with zone maps and predicate pushdown
 - **Custom application-level hierarchy**: Build hierarchy using multiple collections
 
 ### For Adaptive Workloads (RAPTOR alternative):
 - **SST**: the supported default; start here
-- **NOVA** (Beta): compare recall and per-query I/O against SST on your own data first
+- **NOVA** (Experimental): compare recall and per-query I/O against SST on your own data first
 
 ## Migration Guide
 
@@ -154,7 +154,7 @@ If you want to help complete these engines:
 
 ### For Users:
 1. **Do not use** SWIFT or RAPTOR in production
-2. **Use** SST (supported) or NOVA (Beta) instead
+2. **Use** SST (supported) instead
 3. **Monitor** this document for completion status updates
 4. **Test** production engines for your specific workload
 

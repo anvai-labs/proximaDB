@@ -38,7 +38,7 @@ flowchart TB
   subgraph Storage["Storage spine"]
     WAL["WAL<br/>(durable volume for the tail)"]
     MEM["Memtable"]
-    LAYER["Format follows modality<br/>relational → Parquet layer<br/>vector / multimodal → PAX"]
+    LAYER["Layout follows access<br/>searched column groups → PAX<br/>everything else → Parquet"]
   end
   OBJ[("Object storage<br/>data/{tenant}/{namespace}/…")]
   PSQL --> PG

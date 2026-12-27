@@ -326,7 +326,7 @@ does not acquire a support tier merely by appearing in the repository.
 
 === Beta
 
-* **NOVA** - 🟡 Beta alternate vector engine.
+* **NOVA** - ⚠️ Experimental alternate vector engine.
 * **ORION graph operations** - 🟡 Beta; ORION is a rebuildable projection,
   and graph creation/DDL is REST-only.
 * **Federated SQL** - 🟡 Beta; full PostgreSQL/OLTP/HTAP parity is not

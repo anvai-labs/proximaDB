@@ -24,7 +24,7 @@ flowchart TB
     MEM[Memtables]
     CACHE[Block Cache]
 
-    subgraph Engines["Vector engines<br/>(SST Supported; NOVA Beta; HELIX Experimental)"]
+    subgraph Engines["Vector engines<br/>(SST Supported; NOVA and HELIX Experimental)"]
       SST[SST]
       HELIX[HELIX]
       NOVA[NOVA]

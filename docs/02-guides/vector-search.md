@@ -305,7 +305,7 @@ for i, v in zip(ids, vectors):
 | Real-time ingest | SST |
 | Spatial / locality queries | HELIX (Experimental) |
 | Analytical SQL | Relational table + `MATERIALIZE` (DataFusion), not a vector engine |
-| Mixed read/write | NOVA (Beta) |
+| Mixed read/write | NOVA (Experimental) |
 
 > **RAPTOR is experimental** (off by default behind the `experimental-engines`
 > cargo feature) and is not supported — don't target it for production. SWIFT was removed (#2764). For small or

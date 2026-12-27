@@ -33,7 +33,9 @@ exists/list contract).
 . Commit sequence in every flushed file; nanoseconds as the only unit of a row's end of life.
 . Manifest and snapshot for SST, with a step that adopts existing files.
 . One Parquet dialect; NOVA merged into the shared writer; spill files under the manifest.
-. Table-level deletes for every layout.
+. Table-level deletes for every layout. Done only when the separate decisions about a superseded
+  copy in search, compaction, the file export and the SQL scan are deleted; the record's own
+  dead-row predicate stays at every read boundary.
 . Manifest entries as units of work.
 . PAX with its cells, PAX with a Hilbert sort order, and HELIX, measured at equal recall.
 
