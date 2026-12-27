@@ -92,6 +92,21 @@ else: print("")' "$file" 2>/dev/null || echo "<UNPARSEABLE-$file>")
     yaml_version)
       out=$(grep '^version:' "$file" | sed 's/.*: *\(.*\)/\1/' | tr -d '\r')
       ;;
+    # `info.version` of the OpenAPI spec. The spec is GENERATED (utoipa takes the
+    # crate version), so `set` does not write it: after a bump it stays at the
+    # old version until the spec is regenerated, and this entry is what makes
+    # `check` say so. Read inside the top-level `info:` block only; the schemas
+    # further down have `version` properties of their own.
+    openapi_info_version)
+      out=$(awk '/^info:/{f=1;next} /^[^ #]/{f=0} f && /^  version:/{print $2; exit}' "$file" | tr -d '"\r')
+      [ -n "$out" ] || out="<MISSING-info.version>"
+      ;;
+    # The `/// Version: X.Y.Z` doc line progenitor writes on the generated Rust
+    # client from the spec above. Generated as well, so `set` leaves it alone.
+    rust_genrest_version)
+      out=$(grep -m1 -E '^/// Version: ' "$file" | sed 's/^\/\/\/ Version: *//' | tr -d '\r')
+      [ -n "$out" ] || out="<MISSING-genrest-Version-line>"
+      ;;
     yaml_appversion)
       out=$(grep '^appVersion:' "$file" | sed 's/.*"\(.*\)".*/\1/' | head -1 | tr -d '\r')
       ;;
@@ -353,6 +368,11 @@ cmd_check() {
     # Filed as TD-HELMDUP-1.
     "clients/python-queue-embedded/pyproject.toml:pyproject"
     "clients/java-embedded/pom.xml:maven_pom"
+    # Generated from the crate version, not written by `set`: a bump that skips
+    # the two regeneration steps `set` prints leaves these behind, and before
+    # these entries `check` passed anyway (seen while cutting 0.8.0).
+    "docs/openapi/proximadb-openapi.yaml:openapi_info_version"
+    "clients/rust/src/genrest.rs:rust_genrest_version"
   )
 
   for entry in "${files[@]}"; do
@@ -1025,7 +1045,7 @@ PYEOF
 
   echo ""
   echo "Done. Run 'bash scripts/version-sync.sh check' to verify."
-  echo "Two generated files carry the version too and are not checked here:"
+  echo "Two generated files carry the version too and are not written by 'set'; 'check' fails until you regenerate them:"
   echo "  UPDATE_OPENAPI_SPEC=1 cargo test -p proximadb --test openapi_spec_gen"
   echo "  make gen-rust-sdk"
 }

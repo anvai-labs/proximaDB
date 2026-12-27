@@ -35,6 +35,28 @@ breaks publishing until the owner re-registers on npmjs.com / pypi.org.
 
 ## Cutting a release
 
+### Before the bump
+
+Two rules, both paid for while cutting 0.8.0, where the first runs of the
+engines against an S3-compatible store were made on release day and found
+several faults in one morning (the release was held twice, and known limits
+were added to the notes after the bump):
+
+- **Run every engine on object storage.** Before the bump PR is opened, the
+  end-to-end tests of every engine that the release offers (create, read by id,
+  scan, search, `UPDATE` and `DELETE` over SQL and REST, flush, restart,
+  compaction) have passed on local disk **and** on an S3-compatible store, and
+  a row holding a value of every kind has been written, flushed, read back
+  after a restart and compared. Until CI has a lane for this, run it by hand
+  and name the runs in the bump PR.
+- **The list closes at the bump.** What goes into the release is fixed when the
+  bump PR merges. A fault found later goes into the next patch release, with
+  one line in the published release description, unless it is on the default
+  engine and loses data or returns a wrong answer, or it stops the server. Only
+  the owner reopens the list.
+
+### The steps
+
 1. **Bump every manifest in one PR** (to `develop`, promoted per the
    [promotion procedure](PROMOTION_PROCEDURE.adoc)):
 
@@ -42,6 +64,11 @@ breaks publishing until the owner re-registers on npmjs.com / pypi.org.
    bash scripts/version-sync.sh set X.Y.Z     # all manifests + lockfiles (cargo update -w --offline)
    bash scripts/version-sync.sh check-tag vX.Y.Z
    ```
+
+   `set` does not write the two generated files that carry the version, the
+   OpenAPI spec (`info.version`) and the generated Rust client. Regenerate
+   them with the two commands `set` prints; `check` and `check-tag` fail until
+   they agree.
 
    Pick a version unused on **every** registry: check crates.io, npm and both
    PyPI projects. A version consumed on any one of them (even by a failed or
@@ -52,6 +79,12 @@ breaks publishing until the owner re-registers on npmjs.com / pypi.org.
    (G1 to G4, `docs/current/ROADMAP.adoc`), or says "closes no gate". The
    GitHub release body that `release.yml` generates is install instructions
    only and does not replace this line.
+
+   A sentence in the notes or the CHANGELOG about behaviour rests on a run of
+   the path a user takes (pgwire, REST), not on a test of an inner function,
+   and says which it was. A known limit cites a TD only if that TD is filed on
+   `develop`: `make doc-references-check` fails a PR whose notes name, outside
+   inline code, a TD that is not filed.
 
 2. **Dry-run before tagging** (no publishing):
 

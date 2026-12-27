@@ -44,6 +44,31 @@ INFRA_LOG_RE = re.compile(
 # ends: shutdown line, "Process completed with exit code 143.", "Cleaning up
 # orphan processes" -- the signature is third from last.
 INFRA_TAIL_LINES = 5
+# Lines the runner itself appends after a job ends, however it ended: a job that
+# declares outputs gets "Evaluate and set job outputs" and one "Set output
+# '<name>'" line per output, directly before the final "Cleaning up orphan
+# processes". They say nothing about how the job died and are not counted in the
+# tail: "Detect Changes" (job 160815609243) has 15 outputs, so its shutdown line
+# was 18th from the end and the rerun never started. Only that one trailing
+# block is left out -- the same text printed by a step earlier in the log counts
+# as ordinary lines, so it cannot pull an early line into the tail.
+RUNNER_EPILOGUE_RE = re.compile(
+    r"^(?:\d{4}-\d\d-\d\dT[\d:.]+Z )?(?:Evaluate and set job outputs|Set output '[^']*')\s*$"
+)
+RUNNER_LAST_LINE_RE = re.compile(r"Cleaning up orphan processes\s*$")
+
+
+def _tail_without_runner_epilogue(log_text: str) -> list[str]:
+    """The last INFRA_TAIL_LINES non-empty lines, the runner's output block left out."""
+    lines = [line for line in log_text.splitlines() if line.strip()]
+    last: list[str] = []
+    if lines and RUNNER_LAST_LINE_RE.search(lines[-1]):
+        last = [lines.pop()]
+    while lines and RUNNER_EPILOGUE_RE.search(lines[-1]):
+        lines.pop()
+    return (lines + last)[-INFRA_TAIL_LINES:]
+
+
 # Annotations can carry the lost-communication text directly.
 INFRA_ANNOTATION_RE = re.compile(
     r"The runner has received a shutdown signal|lost communication with the server"
@@ -60,7 +85,7 @@ AGGREGATOR_JOBS = frozenset({"CI Success"})
 def job_is_infra_kill(log_text: str | None, annotations: list[str]) -> bool:
     """True when this failed job was killed by runner infrastructure."""
     if log_text is not None:
-        tail = [line for line in log_text.splitlines() if line.strip()][-INFRA_TAIL_LINES:]
+        tail = _tail_without_runner_epilogue(log_text)
         if any(INFRA_LOG_RE.search(line) for line in tail):
             return True
     if any(INFRA_ANNOTATION_RE.search(a or "") for a in annotations):
