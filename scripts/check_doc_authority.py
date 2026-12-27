@@ -171,30 +171,38 @@ STATED_TIER_WORDS = {
     "beta": "beta",
     "experimental": "experimental",
 }
-_TIER_ALT = r"(Supported|supported|[Pp]roduction[- ][Rr]eady|Beta|beta|Experimental|experimental)"
-# A clause that reports history ("demoted from Beta", "was Beta then") states no
-# current tier.
-HISTORY_RE = re.compile(
-    r"\b(?:demoted|formerly|previously|was|were|until|since|before|then|used to|no longer|"
-    r"return(?:s|ed)?|becomes?|promot\w+|if|when|once)\b",
+_TIER_ALT = r"(Supported|supported|[Pp]roduction[- ][Rr]eady|Beta|BETA|beta|Experimental|experimental)"
+# Words that turn a statement into history. Before the statement they count only
+# inside the same comma-separated part ("HELIX was demoted, NOVA is Beta" still
+# states NOVA's tier); after it, "Beta until ..." and "Beta -> Experimental" do.
+HISTORY_BEFORE_RE = re.compile(
+    r"\b(?:demoted|formerly|previously|was|were|used to|no longer|shipped|released)\b",
     re.IGNORECASE,
+)
+HISTORY_AFTER_RE = re.compile(r"^\s*(?:until\b|before\b|then\b|→|->|=>)", re.IGNORECASE)
+# The tier word must end the statement: "SST (experimental PQ region ...)" and
+# "SST beta features" say something about a feature, not the engine's tier.
+_TIER_END = (
+    r"(?=\s*(?:[();,|.\"\]<:]|$|(?:[a-z-]+\s+){0,3}engine\b|tier\b|storage\b|and\b|—|–|-\s))"
 )
 
 
-SUPPORTED_VERB_RE = re.compile(r"\s+(?:by|on|in|for|only|with|via|through)\b")
-
-
 def _stated_tier_patterns(eng: str) -> list[re.Pattern[str]]:
-    name = rf"(?<![A-Za-z0-9_-]){EMPH}{re.escape(eng)}{EMPH}(?:\s+(?:engine|collection))?{EMPH}"
+    name = (
+        rf"(?<![A-Za-z0-9_-]){EMPH}(?i:{re.escape(eng)}){EMPH}"
+        rf"(?:\s+(?:storage\s+)?(?:engine|collection))?{EMPH}"
+    )
     badge = rf"(?:{STATUS_BADGE}\s*)?"
-    tail = r"(?![A-Za-z-])"
     return [
         # "NOVA (Beta)", "NOVA - Beta", "NOVA: Beta", "NOVA Beta;", "| NOVA | Beta"
-        re.compile(rf"{name}\s*(?:\(|-|—|–|:|\||,)?\s*{badge}{EMPH}{_TIER_ALT}{tail}"),
-        # "NOVA is Beta", "NOVA is a Beta engine", "NOVA and HELIX are Experimental"
+        re.compile(rf"{name}\s*(?:\(|-|—|–|:|\|)?\s*{badge}{EMPH}{_TIER_ALT}{EMPH}{_TIER_END}"),
+        # "(HELIX, Experimental)"
+        re.compile(rf"\(\s*{name}\s*,\s*{badge}{EMPH}{_TIER_ALT}{EMPH}\s*\)"),
+        # "NOVA is Beta", "NOVA is now a Beta engine", "NOVA and HELIX are Experimental"
         re.compile(
-            rf"{name}(?:\s*(?:,|and|&)\s*{EMPH}[A-Z][A-Z0-9]+{EMPH})*\s+(?:is|are)\s+"
-            rf"(?:an?\s+|the\s+)?{badge}{EMPH}{_TIER_ALT}{tail}"
+            rf"{name}(?:\s*(?:,|and|&)\s*{EMPH}[A-Z][A-Z0-9]+{EMPH})*\s+(?:is|are|remains?)\s+"
+            rf"(?:now\s+|currently\s+|still\s+|in\s+)?(?:an?\s+|the\s+)?"
+            rf"{badge}{EMPH}{_TIER_ALT}(?![A-Za-z-])"
         ),
     ]
 
@@ -202,21 +210,19 @@ def _stated_tier_patterns(eng: str) -> list[re.Pattern[str]]:
 def _find_stated_tier_mismatches(
     lines: list[str], eng: str, tier: str
 ) -> list[tuple[int, str]]:
-    """Lines where a page states a tier for `eng` other than the contract's `tier`."""
+    """Lines where a page states a tier for `eng` other than the contract's `tier`.
+
+    Every line is read, diagram and code blocks included: a diagram label states
+    a tier as plainly as a sentence does.
+    """
     patterns = _stated_tier_patterns(eng)
     out: list[tuple[int, str]] = []
     cell_only = re.compile(
-        rf"^\|\s*{EMPH}{re.escape(eng)}{EMPH}(?:\s+(?:engine|collection))?{EMPH}\s*$"
+        rf"^\|\s*{EMPH}(?i:{re.escape(eng)}){EMPH}(?:\s+(?:engine|collection))?{EMPH}\s*$"
     )
     tier_cell = re.compile(rf"^\|\s*(?:{STATUS_BADGE}\s*)?{EMPH}{_TIER_ALT}(?![A-Za-z-])")
-    in_literal = False
     for i, line in enumerate(lines):
         st = line.strip()
-        if st.startswith("```") or st in ("----", "...."):
-            in_literal = not in_literal
-            continue
-        if in_literal:
-            continue
         stated: str | None = None
         # AsciiDoc row written one cell per line: "| NOVA" then "| Beta".
         if cell_only.match(st) and i + 1 < len(lines):
@@ -227,13 +233,18 @@ def _find_stated_tier_mismatches(
             for clause in CLAUSE_SPLIT_RE.split(line):
                 for rx in patterns:
                     m = rx.search(clause)
-                    # History is judged on the statement itself and the words
-                    # leading into it, not on the whole sentence: "NOVA is Beta
-                    # (demoted ...)" still states a tier.
-                    if not m or HISTORY_RE.search(clause[max(0, m.start() - 30) : m.end()]):
+                    if not m:
                         continue
-                    # "NOVA is supported by the SDK" uses the verb, not the tier.
-                    if m.group(1) == "supported" and SUPPORTED_VERB_RE.match(clause[m.end() :]):
+                    lead = clause[: m.start()].rsplit(",", 1)[-1][-40:]
+                    if HISTORY_BEFORE_RE.search(lead) or HISTORY_BEFORE_RE.search(m.group(0)):
+                        continue
+                    if HISTORY_AFTER_RE.match(clause[m.end() :].lstrip(")* _`")):
+                        continue
+                    # Lowercase "supported" is the verb ("is supported by ...",
+                    # "are supported.") unless a tier noun follows.
+                    if m.group(1) == "supported" and not re.match(
+                        r"\s*(?:engine|tier|storage)\b", clause[m.end() :]
+                    ):
                         continue
                     stated = m.group(1)
                     break

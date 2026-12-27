@@ -772,6 +772,12 @@ VIPER was retired (ADR-093 stage 3).
             ("docs/04-operations/index.md", "| Mixed layout | NOVA collection | Beta; measure first |\n"),
             ("docs/10-quality/benchmarks/P.md", "SST is Supported; NOVA is Beta; RAPTOR is experimental.\n"),
             ("docs/10-quality/benchmarks/P.md", "NOVA is Beta in this benchmark.\n"),
+            # Diagram labels state a tier too (both forms were live once).
+            ("docs/05-concepts/e.adoc", "[mermaid]\n----\nC --> NOVA[\"NOVA (Beta)\"]\n----\nexperimental\n"),
+            ("docs/01-quick-start/e.md", "```mermaid\nsubgraph E[\"(SST Supported; NOVA Beta; HELIX Experimental)\"]\n```\n"),
+            ("docs/02-guides/e.md", "HELIX was demoted, NOVA is Beta. RAPTOR is experimental.\n"),
+            ("docs/02-guides/e.md", "NOVA is now Beta. RAPTOR is experimental.\n"),
+            ("docs/02-guides/e.md", "The NOVA storage engine remains Beta; experimental engines exist.\n"),
         ]
         for doc_rel, text in wrong:
             v = self._check_doc_text(
@@ -794,6 +800,13 @@ VIPER was retired (ADR-093 stage 3).
             "NOVA was Beta then; Experimental since 2026-12-26.\n",
             "NOVA (Experimental; demoted from Beta on 2026-12-26).\n",
             "NOVA is supported by the Python SDK as an experimental engine.\n",
+            "HELIX and NOVA are supported as explicit opt-ins (experimental).\n",
+            "NOVA (Beta until 2026-12-26, now Experimental).\n",
+            "NOVA: Beta → Experimental (2026-12-26).\n",
+            "Release 0.7.0 shipped NOVA (Beta); it is experimental now.\n",
+            "NOVA (experimental zone-map pruning is off by default).\n",
+            "NOVA: experimental quantization options exist.\n",
+            "Unlike NOVA, Beta surfaces carry no SLA; experimental ones neither.\n",
         ]
         for text in right:
             v = self._check_doc_text(
