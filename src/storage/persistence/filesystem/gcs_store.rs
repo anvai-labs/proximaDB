@@ -395,6 +395,8 @@ impl GcsFileSystem {
         max_results: Option<i32>,
     ) -> FsResult<Vec<DirEntry>> {
         let (bucket, prefix) = Self::parse(path)?;
+        // The service matches a raw prefix: `1` would also list `10/...`.
+        let prefix = format!("{}/", prefix.trim_end_matches('/'));
         let mut entries = Vec::new();
         let mut page_token: Option<String> = None;
 

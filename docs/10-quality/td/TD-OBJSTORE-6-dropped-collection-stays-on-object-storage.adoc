@@ -1,0 +1,73 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-OBJSTORE-6: Dropping a collection on an object store deleted none of its files
+
+:status: Resolved
+:owner: storage
+:created: 2026-12-26
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved (2026-12-26): a drop deletes the collection's objects. What is left has its own entries: TD-OBJSTORE-7 (removals that never start or fail, and which files a drop may delete) and TD-OBJSTORE-8 (`exists` and `list` on an object store).**
+| Component | `CollectionService::cleanup_storage_directories` (`src/services/collection/manager.rs`), `FileSystem::remove_dir_all` (`crates/storage/proximadb-storage-filesystem-types`), `GcsFileSystem::list_paginated`.
+| Relates to | TD-PATH-2, TD-OBJSTORE-4, TD-OBJSTORE-7, TD-OBJSTORE-8, ADR-036 (flat keys), ADR-063 D5
+|===
+
+== Defect
+
+A drop asked `exists(<collection directory>)` before it deleted. A flat key space has no
+directories, so S3, Azure and Google storage answer no, and the drop took the directory for
+"already cleaned up". The API answered 200 and the log said "Cleaned up 3 storage components". The
+objects stayed in the bucket.
+
+Seen on a local MinIO over REST, one collection of 20 rows per engine, files before the drop, after
+it, and 40 s after a restart:
+
+[options="header"]
+|===
+| Server | SST | NOVA
+| 0.7.0 (released binary) | 1, 1, 1 | 2, 2, 2
+| build at `9290e71bc`, whose drop code is that of 0.8.0 | 2, 2, 2 | 2, 2, 2
+|===
+
+On local disk nothing was left after the drop. By reading, nothing else deletes the files later.
+Objects of collections dropped before this fix stay until an operator deletes them; the prefix must
+end in `/`, because `1` also matches `10/...`.
+
+== Fix
+
+* The drop removes the directory without asking first.
+* `FileSystem::remove_dir_all` deletes every object below the path and nothing else. It used to end
+  with a delete of the path itself, which is no object. Nothing there is success. After a file that
+  cannot be deleted it goes on, and it returns the first failure. When a listing fails part way, S3 and
+  Azure delete what it had returned.
+* S3 and Azure delete the locations their listing returned, in bulk requests. Passing the listed URLs
+  to `delete` encoded them a second time: for a tenant such as `müller` or `acme~1` the drop would
+  have deleted nothing and reported success.
+* The files are deleted in a task of their own, billed to the collection's owner. It starts as soon as
+  the catalog has answered; a client that disconnects after that does not leave files behind.
+* `GcsFileSystem::list` ends its prefix with `/`, as the `object_store` crate does for the others. It
+  sent the path as it was, so removing collection `1` would have removed `10` too.
+* A collection without an id is refused: its directory would be that of every collection.
+* Files are deleted only when the catalog says ProximaDB owns the location: the authority of the
+  table's first storage layout. When that layout is over another system's files, it keeps their
+  location also when a collection backs the table (`install_backing_storage`), so the drop was aimed at
+  `<their location>/<collection id>`. Such a drop now removes the catalog entry only.
+
+Tests: `drop_deletes_the_objects_of_one_collection`, `drop_deletes_only_files_proximadb_owns` and
+`an_abandoned_drop_still_deletes_the_files` (the service over an in-memory object store),
+`removing_a_directory_reports_a_failed_listing`, and
+`contract_prefix_removal` in `tests/objstore_backend_contract_test.rs` (each cloud back-end over its
+emulator, for a tenant named `müller~1`). The contract tests run when `develop` goes to `qa`, not on a
+pull request into `develop`; no earlier test covers the prefix rule for Google storage.
+
+Run on 2026-12-26 against MinIO, Azurite and fake-gcs-server: all pass. With the fix undone part by
+part, the drop deleted a file of the other system's table, the files of `müller~1` stayed on MinIO and
+Azurite, and the GCS listing of `1` returned the object of `10`. The external and the materialized
+table were made by setting the layout in the catalog, not through their commands.
+
+== Not covered
+
+* Real S3, Azure and Google storage were not run.
+* TD-OBJSTORE-7 and TD-OBJSTORE-8 hold what this change leaves open.

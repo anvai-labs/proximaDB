@@ -718,6 +718,43 @@ where
         Ok(())
     }
 
+    /// Deletes the locations the listing returns, in the store's bulk requests.
+    /// Their URLs would not do: a location is already encoded, and `delete`
+    /// encodes the key it is given once more. When the listing fails part way,
+    /// what it had returned is deleted and the failure is reported.
+    async fn remove_dir_all(&self, path: &str) -> FsResult<()> {
+        let (bucket, prefix) = self.split(path)?;
+        let prefix = ObjPath::from(prefix);
+        if prefix.as_ref().is_empty() {
+            return Err(FilesystemError::InvalidOperation(format!(
+                "refusing to delete a whole bucket: {path}"
+            )));
+        }
+        let store = self.store_for(&bucket)?;
+        let failure = |step: &str, e| {
+            let ctx = format!("{} {step}", self.provider);
+            super::object_store_errors::object_error(&ctx, path, e)
+        };
+
+        let mut found = Vec::new();
+        let listing = async {
+            let mut listed = store.list(Some(&prefix));
+            while let Some(meta) = listed.next().await {
+                found.push(Ok(meta.map_err(|e| failure("list", e))?.location));
+            }
+            Ok(())
+        };
+        let mut first_failure = super::traced_request(super::TracedOp::List, listing).await;
+        let mut removals = store.delete_stream(futures::stream::iter(found).boxed());
+        while let Some(removed) = removals.next().await {
+            match removed {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => first_failure = first_failure.and(Err(failure("delete", e))),
+            }
+        }
+        first_failure
+    }
+
     async fn exists(&self, path: &str) -> FsResult<bool> {
         let fs = self;
         let ctx = format!("{} head", fs.provider);
@@ -847,6 +884,28 @@ pub(crate) mod test_support {
             copies_objects: true,
             build_store: Box::new(move |_| Ok(store.clone())),
         })
+    }
+
+    /// A listing that fails part way is an error, and what it had returned is
+    /// deleted. A path without a key is refused: it would be the whole bucket.
+    #[tokio::test]
+    async fn removing_a_directory_reports_a_failed_listing() {
+        use proximadb_object_store::fake_provider::FakeProvider;
+
+        let fake = FakeProvider::new().with_list_page_size(1);
+        let fs = over_store(crate::testing::fake_provider_store("b", &fake, None));
+        for key in ["/b/dir/1", "/b/dir/2"] {
+            fake.seed(key, "x");
+        }
+        fake.fail_after(1, 1, 403);
+        assert!(fs.remove_dir_all("s3://b/dir").await.is_err());
+        assert!(fake.object("/b/dir/1").is_none(), "listed before the error");
+        assert!(fake.object("/b/dir/2").is_some());
+
+        assert!(fs.remove_dir_all("s3://b//").await.is_err());
+        assert!(fake.object("/b/dir/2").is_some());
+        fs.remove_dir_all("s3://b/dir").await.unwrap();
+        assert!(fake.object("/b/dir/2").is_none());
     }
 
     /// A local file up to one part is one PUT on the wire; a larger one is a

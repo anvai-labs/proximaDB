@@ -50,6 +50,44 @@ async fn test_encrypted_filesystem_round_trip() {
     assert_eq!(fs.read_range(&logical_path, 1, 6).await.unwrap(), b"ecret-");
 }
 
+/// Removing a directory through a wrapper removes the directory itself, not
+/// only the files below it.
+#[tokio::test]
+async fn removing_a_directory_leaves_nothing_of_it() {
+    use proximadb_storage_filesystem_types::{
+        counting::{CountingFileSystem, GetCounters},
+        faults::FaultInjectingFileSystem,
+    };
+    let temp_dir = TempDir::new().unwrap();
+    let local: Arc<dyn FileSystem> =
+        Arc::new(LocalFileSystem::new(LocalConfig::default()).await.unwrap());
+    let encrypted = EncryptedFilesystem::new(local.clone(), test_key_manager(9), true);
+    let counters = Arc::new(GetCounters::default());
+    let wrappers: [Arc<dyn FileSystem>; 3] = [
+        Arc::new(encrypted),
+        Arc::new(CountingFileSystem::new(local.clone(), counters)),
+        Arc::new(FaultInjectingFileSystem::new(local.clone())),
+    ];
+    for (index, fs) in wrappers.iter().enumerate() {
+        let directory = temp_dir.path().join("1");
+        std::fs::create_dir_all(directory.join("data")).unwrap();
+        let url = directory.to_str().unwrap();
+        let file = format!("{url}/data/a.pax");
+        fs.write(&file, b"x", None).await.unwrap();
+
+        fs.remove_dir_all(url).await.unwrap();
+        assert!(!directory.exists(), "wrapper {index}");
+        fs.remove_dir_all(url).await.expect("nothing left");
+    }
+
+    // A path that cannot be looked up is no removed directory.
+    let file = temp_dir.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let below = file.join("1");
+    let removed = local.remove_dir_all(below.to_str().unwrap()).await;
+    assert!(removed.is_err());
+}
+
 /// TD-OBJSTORE-4 S2/S3: the encryption decorator MUST delegate `write_if_absent`
 /// to the backend's atomic conditional-create — not emulate it with an overwriting
 /// `write`. The recovery commit primitive rests on this: a wrapper that clobbered

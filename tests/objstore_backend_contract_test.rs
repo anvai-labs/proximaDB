@@ -108,6 +108,37 @@ async fn contract_prefix_semantics(base: &str) {
     let _ = fs.delete(&key).await;
 }
 
+/// A prefix names a directory: `1` is not `10`. Listing and removing it reaches
+/// every object below it and none beside it; removing nothing is success.
+async fn contract_prefix_removal(base: &str) {
+    let run = format!("{base}/contract/{}", uuid::Uuid::new_v4().simple());
+    let factory = factory().await;
+    let fs = factory.get_filesystem(&run).expect("backend for prefix");
+    // `ü` and `~` are encoded in the keys of S3 and Azure.
+    let kept = ["müller~1/10/data/a.pax", "other/1/data/a.pax"];
+    let removed = ["müller~1/1/data/a.pax", "müller~1/1/data/nested/b~.pax"];
+    for key in kept.iter().chain(&removed) {
+        let key = format!("{run}/{key}");
+        fs.write(&key, b"x", None).await.expect("PUT object");
+    }
+    let listed = fs.list(&format!("{run}/müller~1/1")).await.expect("LIST");
+    assert_eq!(listed.len(), removed.len(), "{listed:?}");
+    for attempt in ["with objects", "with nothing left"] {
+        fs.remove_dir_all(&format!("{run}/müller~1/1"))
+            .await
+            .unwrap_or_else(|error| panic!("removal {attempt}: {error}"));
+    }
+    for key in removed {
+        let found = fs.exists(&format!("{run}/{key}")).await.expect("HEAD");
+        assert!(!found, "{key} is removed");
+    }
+    for key in kept {
+        let found = fs.exists(&format!("{run}/{key}")).await.expect("HEAD");
+        assert!(found, "{key} is kept");
+    }
+    fs.remove_dir_all(&run).await.expect("clean up");
+}
+
 /// Publish enough bytes to require multiple multipart chunks, then prove the
 /// object visible through the production backend is byte-for-byte identical.
 async fn contract_local_file_multipart_publish(base: &str) {
@@ -148,6 +179,7 @@ async fn azure_prefix_list_and_exists_contract() {
         return;
     }
     contract_prefix_semantics("az://proximadb-test").await;
+    contract_prefix_removal("az://proximadb-test").await;
 }
 
 #[tokio::test]
@@ -168,6 +200,7 @@ async fn s3_prefix_list_and_exists_contract() {
         return;
     }
     contract_prefix_semantics("s3://proximadb-test").await;
+    contract_prefix_removal("s3://proximadb-test").await;
 }
 
 #[tokio::test]
@@ -191,6 +224,7 @@ async fn gcs_prefix_list_and_exists_contract_best_effort() {
         return;
     }
     contract_prefix_semantics("gs://proximadb-test").await;
+    contract_prefix_removal("gs://proximadb-test").await;
 }
 
 #[tokio::test]

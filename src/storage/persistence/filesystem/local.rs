@@ -1089,6 +1089,15 @@ impl FileSystem for LocalFileSystem {
         }
     }
 
+    async fn remove_dir_all(&self, path: &str) -> FsResult<()> {
+        // Not `delete`'s own check, which takes an unreadable path for a missing one.
+        let found = fs::try_exists(self.resolve_path(path)?).await;
+        if !found.map_err(FilesystemError::Io)? {
+            return Ok(());
+        }
+        self.delete(path).await
+    }
+
     async fn exists(&self, path: &str) -> FsResult<bool> {
         super::traced_request(super::TracedOp::Head, async move {
             fs::try_exists(self.resolve_path(path)?)

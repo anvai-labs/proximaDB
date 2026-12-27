@@ -2525,42 +2525,28 @@ impl CollectionService {
                 let _rmw = COLLECTION_CONFIG_RMW.lock().await;
                 self.drop_collection_catalog_asset(&record).await
             };
-            if let Err(e) = dropped {
-                return Ok(CollectionServiceResponse::error(
-                    format!("CATALOG_DELETE_FAILED: {}", e),
-                    start_time.elapsed().as_micros() as i64,
-                ));
-            }
+            let owns_storage = match dropped {
+                Ok(owns_storage) => owns_storage,
+                Err(e) => {
+                    return Ok(CollectionServiceResponse::error(
+                        format!("CATALOG_DELETE_FAILED: {}", e),
+                        start_time.elapsed().as_micros() as i64,
+                    ));
+                }
+            };
+
+            // The catalog removal above verified this exact record. Storage
+            // cleanup needs its assignment even when the name is taken again.
+            // Started before anything is awaited: a client that disconnects
+            // from here on does not leave the files behind.
+            let cleanup = self.cleanup_storage_directories(
+                collection_name.as_deref().unwrap_or(collection_identifier),
+                owns_storage.then_some(&record),
+            );
 
             if let Some(name) = collection_name.as_deref() {
                 Self::bump_corpus_versions(Self::DEFAULT_VERSION_TENANT, name).await;
             }
-            // The catalog removal above verified this exact record. Storage
-            // cleanup needs its assignment even when the name is taken again.
-            let cleanup_results = self
-                .cleanup_storage_directories(
-                    collection_name.as_deref().unwrap_or(collection_identifier),
-                    &record,
-                )
-                .await;
-            match cleanup_results {
-                Ok(cleaned_components) => {
-                    info!(
-                        "🧹 Cleaned up {} storage components for collection {}",
-                        cleaned_components,
-                        collection_name.as_deref().unwrap_or("<unnamed>")
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        "⚠️ Some storage cleanup failed for collection {}: {}",
-                        collection_name.as_deref().unwrap_or("<unnamed>"),
-                        e
-                    );
-                    // The catalog has already committed the deletion.
-                }
-            }
-
             // TD-TIER-1 SC3-2 (review SF3): release the reservation HERE —
             // keyed by the record THIS delete actually removed, so every
             // caller (the tenant-aware wrapper, the embedded bindings) is
@@ -2583,6 +2569,25 @@ impl CollectionService {
                 registry
                     .release_for_collection(Self::DEFAULT_VERSION_TENANT, &collection_uuid, now)
                     .await;
+            }
+
+            let cleanup_results = cleanup.await;
+            match cleanup_results {
+                Ok(cleaned_components) => {
+                    info!(
+                        "🧹 Cleaned up {} storage components for collection {}",
+                        cleaned_components,
+                        collection_name.as_deref().unwrap_or("<unnamed>")
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        "⚠️ Some storage cleanup failed for collection {}: {}",
+                        collection_name.as_deref().unwrap_or("<unnamed>"),
+                        e
+                    );
+                    // The catalog has already committed the deletion.
+                }
             }
 
             let deleted = true;
@@ -3763,109 +3768,98 @@ impl CollectionService {
         Ok(created_components)
     }
 
-    /// Clean up storage directories for a deleted collection
-    async fn cleanup_storage_directories(
+    /// Delete the files of a collection that is out of the catalog; `None` when
+    /// its location is another system's. The removal starts with this call, in a
+    /// task of its own: nothing else deletes these files, so it must not end
+    /// with a caller that goes away. The returned future waits for it.
+    fn cleanup_storage_directories(
+        &self,
+        collection_name: &str,
+        collection: Option<&Collection>,
+    ) -> impl std::future::Future<Output = Result<usize>> + use<> {
+        let removal = match collection {
+            Some(collection) => self.start_storage_removal(collection_name, collection),
+            None => {
+                info!("{collection_name} is over another system's files: none is deleted");
+                Ok(None)
+            }
+        };
+        async move {
+            let Some(removal) = removal? else {
+                return Ok(0);
+            };
+            let failures = removal
+                .await
+                .context("the removal of the collection's files stopped")?;
+            anyhow::ensure!(
+                failures.is_empty(),
+                "Failed to delete collection directory: {}",
+                failures.join("; ")
+            );
+            Ok(3) // All components deleted
+        }
+    }
+
+    /// The task answers with the roots it could not delete.
+    fn start_storage_removal(
         &self,
         collection_name: &str,
         collection: &Collection,
-    ) -> Result<usize> {
-        let collection_uuid = collection.id.as_str();
-        info!(
-            "🧹 Cleaning up storage directories for collection {} (UUID: {})",
-            collection_name, collection_uuid
+    ) -> Result<Option<tokio::task::JoinHandle<Vec<String>>>> {
+        // Without an id the root would be the directory of every collection.
+        anyhow::ensure!(
+            !collection.id.trim_matches('/').is_empty(),
+            "collection {collection_name} has no id: its storage is not deleted"
         );
-
-        let mut cleaned_components = 0;
-
-        if let Some(ref assignment) = collection.storage_assignment {
-            let base_location = &assignment.base_location;
-            // Every root the collection's storage may live under: the legacy
-            // `{base}/{uuid}` and, when the assignment records a typed
-            // identity, `{base}/accounts/{a}/{n}/{c}`. Dropping only the
-            // legacy root left a typed collection's segments in place.
-            let roots = collection_storage_roots(
-                base_location,
-                collection_uuid,
-                crate::storage::trait_components::path_resolver::typed_identity_from_storage_assignment(
-                    Some(assignment),
-                ),
-            );
-
-            match self.filesystem_factory.get_filesystem(base_location) {
-                Ok(filesystem) => {
-                    // Every root is attempted (a failure on one never skips
-                    // the others). The local cache entries of every root go,
-                    // also when the remote delete failed: the collection is
-                    // out of the catalog, so nothing reads them again.
-                    let mut gone: Vec<&String> = Vec::new();
-                    let mut failures: Vec<String> = Vec::new();
-                    for collection_dir in &roots {
-                        match filesystem.exists(collection_dir).await {
-                            Ok(true) => match filesystem.remove_dir_all(collection_dir).await {
-                                Ok(_) => {
-                                    info!("✅ Deleted collection directory: {}", collection_dir);
-                                    gone.push(collection_dir);
-                                }
-                                Err(e) => {
-                                    error!(
-                                        "❌ Failed to delete collection directory {}: {}",
-                                        collection_dir, e
-                                    );
-                                    failures.push(format!("{collection_dir}: {e}"));
-                                }
-                            },
-                            Ok(false) => {
-                                debug!(
-                                    "📂 Collection directory {} does not exist (already cleaned up)",
-                                    collection_dir
-                                );
-                                gone.push(collection_dir);
-                            }
-                            Err(e) => warn!(
-                                "⚠️ Failed to check existence of collection directory {}: {}",
-                                collection_dir, e
-                            ),
-                        }
-                    }
-                    for collection_dir in &roots {
-                        let purged = crate::storage::engines::sst::core::purge_warm_tier_prefix(
-                            collection_dir,
-                        )
-                        .await;
-                        if purged > 0 {
-                            debug!(
-                                collection_dir = collection_dir.as_str(),
-                                purged,
-                                "Reclaimed retired collection entries from the PAX warm tier"
-                            );
-                        }
-                    }
-                    if !failures.is_empty() {
-                        return Err(anyhow::anyhow!(
-                            "Failed to delete collection directory: {}",
-                            failures.join("; ")
-                        ));
-                    }
-                    if gone.len() == roots.len() {
-                        cleaned_components = 3; // All components deleted
+        let Some(assignment) = &collection.storage_assignment else {
+            debug!("📂 No storage assignment found for collection {collection_name}");
+            return Ok(None);
+        };
+        let filesystem = self
+            .filesystem_factory
+            .get_filesystem(&assignment.base_location)?;
+        // Every root the collection's storage may live under: the legacy
+        // `{base}/{uuid}` and, when the assignment records a typed
+        // identity, `{base}/accounts/{a}/{n}/{c}`. Dropping only the
+        // legacy root left a typed collection's segments in place.
+        let roots = collection_storage_roots(
+            &assignment.base_location,
+            &collection.id,
+            crate::storage::trait_components::path_resolver::typed_identity_from_storage_assignment(
+                Some(assignment),
+            ),
+        );
+        // Every root is attempted (a failure on one never skips the others). The
+        // local cache entries of every root go, also when the remote delete
+        // failed: the collection is out of the catalog, so nothing reads them.
+        let removal = async move {
+            let mut failures = Vec::new();
+            for root in &roots {
+                // No `exists` first: on an object store a directory is no
+                // object, so the answer is always no.
+                match filesystem.remove_dir_all(root).await {
+                    Ok(()) => info!("✅ Deleted collection directory: {root}"),
+                    Err(e) => {
+                        error!("❌ Failed to delete collection directory {root}: {e}");
+                        failures.push(format!("{root}: {e}"));
                     }
                 }
-                Err(e) => {
-                    warn!("⚠️ Failed to get filesystem for {}: {}", base_location, e);
+                let purged = crate::storage::engines::sst::core::purge_warm_tier_prefix(root).await;
+                if purged > 0 {
+                    debug!(root, purged, "Reclaimed entries from the PAX warm tier");
                 }
             }
-        } else {
-            debug!(
-                "📂 No storage assignment found for collection {} (may not have been created)",
-                collection_name
-            );
-        }
-
-        info!(
-            "🧹 Cleaned up {} storage components for collection {}",
-            cleaned_components, collection_name
-        );
-        Ok(cleaned_components)
+            failures
+        };
+        let owner = proximadb_tenant::effective_owner(collection);
+        Ok(Some(tokio::spawn(async move {
+            crate::observability::io_trace::with_collection_scope(
+                owner.as_deref(),
+                "bg:drop",
+                removal,
+            )
+            .await
+        })))
     }
 
     async fn upsert_collection_catalog_asset(
@@ -4163,13 +4157,16 @@ impl CollectionService {
         Ok(())
     }
 
-    async fn drop_collection_catalog_asset(&self, collection: &Collection) -> Result<()> {
+    /// Answers whether the recorded location is ProximaDB's own storage. It is
+    /// not for a table whose first layout is over files that another system
+    /// owns: that layout keeps their location, also when a collection backs it.
+    async fn drop_collection_catalog_asset(&self, collection: &Collection) -> Result<bool> {
         let Some(catalog_manager) = &self.catalog_manager else {
-            return Ok(());
+            return Ok(true);
         };
 
         if collection.config.is_none() {
-            return Ok(());
+            return Ok(true);
         }
 
         let catalog = catalog_manager.default_catalog().await?;
@@ -4185,7 +4182,10 @@ impl CollectionService {
             catalog.drop_table(&identifier, false).await?,
             "collection no longer exists"
         );
-        Ok(())
+        Ok(current
+            .storage_layouts
+            .first()
+            .is_none_or(|layout| layout.authority.is_proxima_authoritative()))
     }
 
     async fn list_collections_from_catalog(&self) -> Result<Vec<Collection>> {
@@ -9109,7 +9109,7 @@ mod tests {
         std::fs::create_dir_all(typed_root.join("data")).context("typed dirs")?;
         std::fs::write(typed_root.join("data/L0_x.pax"), b"segment").context("segment")?;
 
-        svc.cleanup_storage_directories("typed_drop", &record)
+        svc.cleanup_storage_directories("typed_drop", Some(&record))
             .await
             .context("cleanup")?;
         assert!(
@@ -9119,6 +9119,243 @@ mod tests {
         );
         let legacy_root = std::path::PathBuf::from(roots[0].trim_start_matches("file://"));
         assert!(!legacy_root.exists(), "legacy root must be deleted");
+        Ok(())
+    }
+
+    /// Dropping a collection on an object store deletes its objects, and none of
+    /// a collection whose id starts with the same digits, or of another tenant.
+    #[tokio::test]
+    async fn drop_deletes_the_objects_of_one_collection() -> Result<()> {
+        use crate::storage::persistence::filesystem::object_store_fs::test_support::over_store;
+        use object_store::ObjectStoreExt;
+
+        const BASE: &str = "s3://bucket/collections/tenants/acme";
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let (_temp_dir, mut svc) = catalog_backed_service_with_local_data().await?;
+        Arc::get_mut(&mut svc.filesystem_factory)
+            .context("unique filesystem factory")?
+            .register_test_backend("s3", Arc::new(over_store(store.clone())));
+        let kept = [
+            "collections/tenants/acme/10/data/L0_a.pax",
+            "collections/tenants/other/1/data/L0_a.pax",
+            "collections/1/data/L0_a.pax",
+        ];
+        let dropped = [
+            "collections/tenants/acme/1/data/L0_a.pax",
+            "collections/tenants/acme/1/data/nested/part.pax",
+            "collections/tenants/acme/1/wal/1.bcwal",
+        ];
+        for key in kept.iter().chain(&dropped) {
+            store.put(&(*key).into(), "x".into()).await?;
+        }
+        let mut record = Collection {
+            id: "1".to_string(),
+            storage_assignment: Some(crate::proto::proximadb_v1::StorageAssignment {
+                base_location: BASE.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let left = || async {
+            use futures::TryStreamExt;
+            let listed = object_store::ObjectStore::list(store.as_ref(), None);
+            let mut keys: Vec<String> = listed
+                .map_ok(|meta| meta.location.to_string())
+                .try_collect()
+                .await?;
+            keys.sort();
+            anyhow::Ok(keys)
+        };
+        let mut expected = kept.map(str::to_string).to_vec();
+        expected.sort();
+
+        assert_eq!(
+            svc.cleanup_storage_directories("one", Some(&record))
+                .await?,
+            3
+        );
+        assert_eq!(left().await?, expected);
+        // Again, with nothing there.
+        assert_eq!(
+            svc.cleanup_storage_directories("one", Some(&record))
+                .await?,
+            3
+        );
+        record.id = String::new();
+        let refused = svc
+            .cleanup_storage_directories("no id", Some(&record))
+            .await;
+        assert!(refused.is_err(), "no id, no delete");
+        assert_eq!(left().await?, expected);
+        Ok(())
+    }
+
+    /// A caller that goes away at once does not stop the removal, a name that
+    /// object keys must encode is removed too, and the requests are billed to
+    /// the collection's owner.
+    #[tokio::test]
+    async fn an_abandoned_drop_still_deletes_the_files() -> Result<()> {
+        use crate::storage::persistence::filesystem::object_store_fs::test_support::over_store;
+        use crate::storage::persistence::filesystem::{FileSystem, FsResult};
+        use futures::StreamExt;
+        use object_store::{ObjectStore, ObjectStoreExt};
+
+        #[derive(Debug)]
+        struct Billed {
+            inner: Arc<dyn FileSystem>,
+            owner: tokio::sync::mpsc::UnboundedSender<Option<String>>,
+        }
+        proximadb_storage_filesystem_types::forward_filesystem_impl! {
+            impl FileSystem for Billed => inner;
+            forward [
+                as_any, filesystem_type, write, append, delete, exists, metadata, list,
+                create_dir, create_dir_all, copy, move_file, sync, open_file,
+            ];
+            {
+                async fn read(&self, path: &str) -> FsResult<Vec<u8>> {
+                    self.inner.read(path).await
+                }
+                async fn remove_dir_all(&self, path: &str) -> FsResult<()> {
+                    let trace = crate::observability::io_trace::current_handle();
+                    let owner = trace.as_ref().and_then(|trace| trace.provider_owner());
+                    let _ = self.owner.send(owner.map(|owner| owner.as_str().to_string()));
+                    self.inner.remove_dir_all(path).await
+                }
+            }
+        }
+
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let (owner, mut owners) = tokio::sync::mpsc::unbounded_channel();
+        let (_temp_dir, mut svc) = catalog_backed_service_with_local_data().await?;
+        let inner = Arc::new(over_store(store.clone()));
+        Arc::get_mut(&mut svc.filesystem_factory)
+            .context("unique filesystem factory")?
+            .register_test_backend("s3", Arc::new(Billed { inner, owner }));
+        let mut named = CollectionConfig::default();
+        proximadb_tenant::stamp_collection_owner(&mut named, "acme");
+        let free_text = CollectionConfig {
+            owner: Some("the search team".to_string()),
+            ..Default::default()
+        };
+        for (config, billed) in [
+            (named, "acme"),
+            (CollectionConfig::default(), "default_tenant"),
+            (free_text, "default_tenant"),
+        ] {
+            let key = "tenants/müller~1/7/data/a.pax";
+            store.put(&key.into(), "x".into()).await?;
+            let record = Collection {
+                id: "7".to_string(),
+                config: Some(config),
+                storage_assignment: Some(crate::proto::proximadb_v1::StorageAssignment {
+                    base_location: "s3://bucket/tenants/müller~1".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            drop(svc.cleanup_storage_directories("abandoned", Some(&record)));
+
+            assert_eq!(owners.recv().await.flatten().as_deref(), Some(billed));
+            let mut waits = 0;
+            while store.list(None).next().await.is_some() {
+                waits += 1;
+                anyhow::ensure!(waits < 100, "{billed}: the file is still there");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// What a drop deletes, by who owns the files: a table over another
+    /// system's files loses its catalog entry only, and a table with a published
+    /// warehouse copy loses the collection's own files, not that copy.
+    #[tokio::test]
+    async fn drop_deletes_only_files_proximadb_owns() -> Result<()> {
+        use crate::storage::persistence::filesystem::object_store_fs::test_support::over_store;
+        use object_store::ObjectStoreExt;
+        use proximadb_catalog::{CatalogPhysicalFormat, CatalogStorageLayout};
+
+        let (mut svc, manager, _temp_dir) =
+            catalog_service(Some(proximadb_tenant::TenantDeploymentMode::MultiTenant)).await?;
+        let store = Arc::new(object_store::memory::InMemory::new());
+        Arc::get_mut(&mut svc.filesystem_factory)
+            .context("unique filesystem factory")?
+            .register_test_backend("s3", Arc::new(over_store(store.clone())));
+        svc.storage_config.storage_locations = vec![crate::core::config::StorageLocation {
+            url: "s3://bucket/own".to_string(),
+            ..Default::default()
+        }];
+        let ctx = crate::storage::tenant::TenantContext::for_tenant_id("acme");
+        let catalog = manager.default_catalog().await?;
+        let ddl = crate::services::DdlService::new(manager.clone());
+
+        for (name, external) in [("lake_events", true), ("published", false)] {
+            let statement = crate::query::sql_frontend::SqlFrontendParser::new()
+                .parse_ddl(&format!(
+                    "CREATE TABLE {name} (id TEXT PRIMARY KEY, embedding VECTOR(128))"
+                ))?
+                .context("a DDL statement")?;
+            ddl.execute_scoped(statement, Some("acme")).await?;
+            let key = TableIdentifier::new(vec!["acme".to_string(), "default".to_string()], name);
+            let foreign = format!("lake/{name}");
+            let mut layout = CatalogStorageLayout::federated_read(
+                "second",
+                CatalogPhysicalFormat::Parquet,
+                format!("s3://bucket/{foreign}"),
+            );
+            if external {
+                catalog
+                    .set_storage_layouts(&key, vec![layout.clone()])
+                    .await?;
+                // Without a backing collection there is nothing to drop here.
+                let missing = svc
+                    .delete_collection_with_tenant_context(name, Some(&ctx))
+                    .await?;
+                assert_eq!(missing.error_code.as_deref(), Some("COLLECTION_NOT_FOUND"));
+                assert!(catalog.table_exists(&key).await?);
+            }
+            let created =
+                <CollectionService as proximadb_runtime::CollectionPort>::create_collection(
+                    &svc,
+                    collection_config(name),
+                    Some("acme"),
+                )
+                .await?;
+            let id = created.id;
+            let base = created
+                .storage_assignment
+                .context("a storage assignment")?
+                .base_location;
+            let own = base
+                .strip_prefix("s3://bucket/own")
+                .context("the configured location")?;
+            let own = format!("own{own}/{id}/data/L0_a.pax");
+            if !external {
+                layout.authority = proximadb_catalog::CatalogAuthorityMode::ProjectionPublication;
+                let mut layouts = catalog.get_table(&key).await?.storage_layouts;
+                layouts.push(layout);
+                catalog.set_storage_layouts(&key, layouts).await?;
+            }
+            let kept = [
+                format!("{foreign}/a.parquet"),
+                format!("{foreign}/{id}/b.parquet"),
+            ];
+            for file in kept.iter().chain([&own]) {
+                store.put(&file.as_str().into(), "x".into()).await?;
+            }
+
+            let dropped = svc
+                .delete_collection_with_tenant_context(name, Some(&ctx))
+                .await?;
+            assert!(dropped.success, "{name}: {:?}", dropped.error_code);
+            assert!(!catalog.table_exists(&key).await?, "{name}");
+            for file in &kept {
+                let found = store.head(&file.as_str().into()).await;
+                assert!(found.is_ok(), "{name}: the drop deleted {file}");
+            }
+            let own = store.head(&own.as_str().into()).await;
+            assert_eq!(own.is_ok(), external, "{name}: the collection's own file");
+        }
         Ok(())
     }
 

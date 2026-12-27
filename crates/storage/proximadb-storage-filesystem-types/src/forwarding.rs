@@ -227,6 +227,13 @@ macro_rules! forward_filesystem_impl {
             }
         ], [$($rest),*]);
     };
+    (@munch $ty:ty, $inner:ident, [$($acc:tt)*], [remove_dir_all $(, $rest:ident)*]) => {
+        $crate::forward_filesystem_impl!(@munch $ty, $inner, [$($acc)*
+            async fn remove_dir_all(&self, path: &str) -> $crate::FsResult<()> {
+                self.$inner.remove_dir_all(path).await
+            }
+        ], [$($rest),*]);
+    };
     (@munch $ty:ty, $inner:ident, [$($acc:tt)*], [copy $(, $rest:ident)*]) => {
         $crate::forward_filesystem_impl!(@munch $ty, $inner, [$($acc)*
             async fn copy(&self, from: &str, to: &str) -> $crate::FsResult<()> {
