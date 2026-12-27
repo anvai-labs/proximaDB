@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""The efficient frontier of cost against quality and speed, from measured points.
+
+Reads ``result.json`` files that ``sift1m_get_reduction.py`` wrote with a
+``--grid-*`` list: one run per operator setting, named by its directory. Prices
+every grid point and marks the ones that another point beats: it is no worse in
+cost, recall and p95 latency, and better in at least one of them. A gap inside
+the tolerance counts as equal, both ways. Only points of the same corpus,
+queries, filter, store, ``top_k`` and cache state are compared; runs of different
+server binaries, CPU models, CPU counts or CPU limits are refused.
+
+Counts, bytes, CPU seconds and recall are measured. The dollars are those
+quantities times the list prices given on the command line: an estimate, not a
+bill. Latency ranks points measured on one machine and store against each other;
+an emulator's latency is not a cloud's, and a warm point may read its disk cache
+from the operating system's memory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from urllib.parse import urlparse
+
+# The provider bills a request by its class. An unknown kind is priced as a
+# write, so that it is seen and not hidden. So is a bulk delete: S3's price page
+# calls DELETE free and does not say whether that covers this POST.
+READ_KINDS = {"get", "get_range", "head"}
+FREE_KINDS = {"delete", "multipart_abort", "credential"}
+AXES = ("usd_per_million_queries", "recall", "p95_ms")
+COMPARED_WITHIN = ("corpus", "rows", "workload", "store", "state", "top_k")
+
+
+def request_usd(
+    by_kind: dict[str, float], read_price: float, write_price: float
+) -> float:
+    """Dollars for the requests; prices are per million."""
+    reads = sum(count for kind, count in by_kind.items() if kind in READ_KINDS)
+    writes = sum(
+        count for kind, count in by_kind.items() if kind not in READ_KINDS | FREE_KINDS
+    )
+    return (reads * read_price + writes * write_price) / 1e6
+
+
+def price_point(point: dict, run: dict, prices: argparse.Namespace) -> dict:
+    """One grid point as a row of the table."""
+    queries = point["query_count"]
+    cpu = point["server_process"].get("cpu_seconds")
+    if cpu is None:
+        raise SystemExit(
+            f"{run['path']}: {point['phase']} has no CPU time (it needs Linux's /proc); "
+            "a cost without it would rank the points wrongly"
+        )
+    kinds = point["provider"]["requests_by_kind"]
+    if not kinds and not point["startup"]["requests_by_kind"]:
+        # A server on an object store lists it at the start, so this one either
+        # had no object store or does not count: zero dollars would be made up.
+        raise SystemExit(
+            f"{run['path']}: {point['phase']} counted no provider requests"
+        )
+    scale = 1e6 / queries
+    requests = scale * request_usd(kinds, prices.read_price, prices.write_price)
+    compute = scale * cpu * prices.vcpu_hour / 3600 / prices.utilization
+    return {
+        **{key: run[key] for key in ("run", "corpus", "rows", "workload", "store")},
+        "state": point["state"],
+        "top_k": point["top_k"],
+        "nprobe": point["settings"].get("nprobe"),
+        "shortlist_multiplier": point["settings"].get("shortlist_multiplier"),
+        "recall": point["recall_at_k"],
+        "p50_ms": point["latency_ms"]["p50"],
+        "p95_ms": point["latency_ms"]["p95"],
+        "reads_per_query": sum(kinds.get(kind, 0) for kind in READ_KINDS) / queries,
+        "mb_per_query": point["bytes_per_query"] / 1e6,
+        "cpu_ms_per_query": 1000 * cpu / queries,
+        "usd_requests": requests,
+        "usd_compute": compute,
+        "usd_per_million_queries": requests + compute,
+    }
+
+
+def dominates(a: dict, b: dict, tolerance: dict[str, float]) -> bool:
+    """Whether ``a`` makes ``b`` pointless. Cost and latency are compared by
+    ratio, recall by difference; a gap inside the tolerance counts as equal."""
+    cost, recall, p95 = AXES
+
+    def beats(x: dict, y: dict) -> tuple[bool, ...]:
+        return (
+            x[cost] < y[cost] * (1 - tolerance[cost]),
+            x[recall] > y[recall] + tolerance[recall],
+            x[p95] < y[p95] * (1 - tolerance[p95]),
+        )
+
+    return any(beats(a, b)) and not any(beats(b, a))
+
+
+def frontier_of(group: list[dict], tolerance: dict[str, float]) -> list[dict]:
+    """The points to keep, cheapest first. No kept point beats another.
+
+    With a tolerance, "beats" is not transitive: small gaps add up along a chain,
+    and points can beat each other in a circle. So points are taken out one at a
+    time, the dearest first, and a point whose beater went as well comes back
+    unless a kept point beats it, or it beats a kept one.
+    """
+    kept = sorted(group, key=lambda row: row[AXES[0]])
+    removed = []
+    for row in reversed(list(kept)):
+        if any(dominates(other, row, tolerance) for other in kept if other is not row):
+            kept = [other for other in kept if other is not row]
+            removed.append(row)
+    for row in reversed(removed):
+        if not any(
+            dominates(other, row, tolerance) or dominates(row, other, tolerance)
+            for other in kept
+        ):
+            kept.append(row)
+    return sorted(kept, key=lambda row: row[AXES[0]])
+
+
+def mark_frontier(rows: list[dict], tolerance: dict[str, float]) -> None:
+    """Set ``dominated_by`` on every row: None on the frontier, else the cheapest
+    frontier point that beats it. A point of a circle may have none; it says so."""
+    groups: dict[tuple, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(tuple(row[name] for name in COMPARED_WITHIN), []).append(row)
+    for group in groups.values():
+        kept = frontier_of(group, tolerance)
+        for row in group:
+            row["dominated_by"] = None
+            if not any(other is row for other in kept):
+                row["dominated_by"] = next(
+                    (settings_label(o) for o in kept if dominates(o, row, tolerance)),
+                    "points that beat each other within the noise",
+                )
+
+
+def settings_label(row: dict) -> str:
+    return "{}: nprobe {} / shortlist {}".format(
+        row["run"], row["nprobe"] or "default", row["shortlist_multiplier"] or "default"
+    )
+
+
+def load_run(path: Path) -> dict:
+    result = json.loads(path.read_text())
+    if result.get("status") not in ("pass", "measured") or not result.get("grid"):
+        raise SystemExit(f"{path}: not a finished run with a grid")
+    return {
+        "path": path,
+        "run": path.resolve().parent.name,
+        "corpus": result["dataset"]["base"],
+        "rows": result["dataset"]["measured_rows"],
+        # The memory caches fill during a point, so the number of queries counts too.
+        "workload": json.dumps(
+            [
+                result["dataset"]["query_count"],
+                result["dataset"]["queries_path"],
+                result["dataset"]["groundtruth"],
+                result["probe_policy"]["search_filters_override"],
+            ]
+        ),
+        "store": urlparse(result["filesystem_profile"]["storage_url"]).scheme,
+        "server_and_machine": (
+            result["binary"]["sha256"],
+            json.dumps(result["machine"], sort_keys=True),
+        ),
+        "grid": result["grid"],
+    }
+
+
+def require_comparable(runs: list[dict]) -> None:
+    if len({run["server_and_machine"] for run in runs}) > 1:
+        raise SystemExit(
+            "the runs are of different server binaries, CPU types or CPU limits"
+        )
+    if len({run["run"] for run in runs}) != len(runs):
+        raise SystemExit("two runs have the same directory name")
+
+
+def table(rows: list[dict]) -> str:
+    lines = [
+        "| corpus | rows | state | k | settings | recall | p50 ms | p95 ms | reads | MB "
+        "| CPU ms | $/M requests | $/M compute | $/M | beaten by |",
+        "|" + "---|" * 15,
+    ]
+    for row in rows:
+        lines.append(
+            "| {name} | {rows} | {state} | {top_k} | {label} | {recall:.4f} "
+            "| {p50_ms:.1f} | {p95_ms:.1f} | {reads_per_query:.2f} | {mb_per_query:.2f} "
+            "| {cpu_ms_per_query:.2f} | {usd_requests:.2f} | {usd_compute:.2f} "
+            "| {usd_per_million_queries:.2f} | {beaten} |".format(
+                **row,
+                name=Path(row["corpus"]).stem,
+                label=settings_label(row),
+                beaten=row["dominated_by"] or "frontier",
+            )
+        )
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("results", type=Path, nargs="+", help="result.json files")
+    parser.add_argument(
+        "--read-price", type=float, default=0.40, help="$ per million GET/HEAD"
+    )
+    parser.add_argument(
+        "--write-price",
+        type=float,
+        default=5.00,
+        help="$ per million PUT/COPY/POST/LIST",
+    )
+    parser.add_argument(
+        "--vcpu-hour", type=float, required=True, help="$ per vCPU hour"
+    )
+    parser.add_argument(
+        "--utilization",
+        type=float,
+        required=True,
+        help="average share of the paid CPU that serves queries, 0 to 1",
+    )
+    parser.add_argument("--cost-tolerance", type=float, default=0.03)
+    parser.add_argument("--recall-tolerance", type=float, default=0.002)
+    parser.add_argument("--latency-tolerance", type=float, default=0.05)
+    parser.add_argument("--json", type=Path, help="also write the rows here")
+    args = parser.parse_args()
+    if not 0 < args.utilization <= 1:
+        raise SystemExit("--utilization must be above 0 and at most 1")
+    runs = [load_run(path) for path in args.results]
+    require_comparable(runs)
+    rows = [price_point(point, run, args) for run in runs for point in run["grid"]]
+    mark_frontier(
+        rows,
+        dict(
+            zip(
+                AXES,
+                (args.cost_tolerance, args.recall_tolerance, args.latency_tolerance),
+                strict=True,
+            )
+        ),
+    )
+    rows.sort(key=lambda row: tuple(row[name] for name in (*COMPARED_WITHIN, AXES[0])))
+    print(table(rows))
+    if args.json:
+        args.json.write_text(json.dumps(rows, indent=2) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

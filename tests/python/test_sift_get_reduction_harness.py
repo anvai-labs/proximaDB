@@ -1022,8 +1022,8 @@ def test_the_start_is_measured_when_the_hot_ranges_are_loaded(
         tmp_path / "proximadb-server", tmp_path / "c.toml", "http://127.0.0.1:5790", log, None
     )
     text = (
-        'proximadb_object_store_provider_requests_total{tenant_id="_operator"} 5\n'
-        'proximadb_object_store_provider_requests_total{tenant_id="default"} 2\n'
+        'proximadb_object_store_provider_requests_total{tenant_id="_operator",kind="list_page"} 5\n'
+        'proximadb_object_store_provider_requests_total{tenant_id="default",kind="get"} 2\n'
         "proximadb_object_store_requests_total 1\n"
     )
     # The line appears while it waits.
@@ -1033,9 +1033,21 @@ def test_the_start_is_measured_when_the_hot_ranges_are_loaded(
     ):
         assert server.startup() == {
             "provider_requests": 7,
+            "requests_by_kind": {"list_page": 5, "get": 2},
             "ranges_loaded": ranges,
             "segments_fetched": segments,
         }
+
+
+def test_a_grid_point_keeps_the_disk_cache_and_does_not_replay_hot_ranges(tmp_path: Path) -> None:
+    environment = started_environment(
+        tmp_path,
+        local_disk=HARNESS.SERVER_DEFAULT_LOCAL_DISK,
+        cache_on_write="server-default",
+        replay_hot_ranges=False,
+    )
+    assert environment["PROXIMADB_CACHE_PREFILL"] == "0"
+    assert "PROXIMADB_CACHE_LOCAL_DISK_MAX_GB" not in environment
 
 
 def test_server_records_explicit_sub_floor_training_override(tmp_path: Path) -> None:
@@ -1057,6 +1069,18 @@ def test_server_records_explicit_query_range_policy(tmp_path: Path) -> None:
     assert environment["PROXIMADB_PAX_COALESCE_GAP"] == "1048576"
     assert environment["PROXIMADB_PAX_VECTOR_COALESCE_RANGE"] == "16777216"
     assert environment["PROXIMADB_PAX_COALESCE_RANGE"] == "16777216"
+
+
+def test_the_server_keeps_its_own_range_policy_when_none_is_given(tmp_path: Path) -> None:
+    environment = started_environment(
+        tmp_path,
+        {"PROXIMADB_PAX_COALESCE_GAP": "7"},
+        coalesce_gap_bytes=None,
+        coalesce_range_bytes=None,
+    )
+    assert not [name for name in environment if "COALESCE" in name]
+    with pytest.raises(RuntimeError, match="or neither"):
+        started_environment(tmp_path, coalesce_gap_bytes=None)
 
 
 def test_server_adaptive_range_policy_removes_inherited_overrides(tmp_path: Path) -> None:
