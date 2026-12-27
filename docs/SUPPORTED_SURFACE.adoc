@@ -95,6 +95,12 @@ enter the MVP promise until their listed security, recovery, conformance, and ev
 The quickstart uses local storage. S3, Azure, and GCS are co-design/evidence targets and remain Beta
 for the MVP until the same correctness, crash/restart, bounded-memory, and economic suite passes on
 each backend.
+
+S3-compatible stores: let only one server write to a table unless the store enforces conditional
+writes (`If-None-Match`, `If-Match`). On a store that ignores them, a second server can overwrite a
+commit, and no error is returned. ProximaDB does not detect such a store yet (TD-OBJSTORE-9). Garage
+v1.1.0 ignored `If-None-Match` in our test on 2026-12-25; we have not tested every store.
+
 Metadata filters in the smoke are query correctness boundaries, not authorization evidence.
 Multi-tenant ABAC remains Beta until stable tenant IDs are total, missing IDs fail closed, and the
 cross-surface REST/gRPC/Flight/pgwire admit/deny matrix passes.

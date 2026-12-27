@@ -9,12 +9,14 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open: only the drop of a collection is corrected (TD-OBJSTORE-6); the callers below are not.**
+| Status | **Partly fixed. The contract and the callers under "Defect" are corrected; what is under "Left" is open.**
 | Component | `FileSystem::exists`, `FileSystem::list` (`crates/storage/proximadb-storage-filesystem-types`) and their callers.
 | Relates to | TD-OBJSTORE-6, TD-OBJSTORE-5, ADR-036 (flat keys)
 |===
 
 == Defect
+
+What was wrong before the correction:
 
 * `list` on S3 and Azure returns encoded names, which `read` and `delete` encode again. Helix
   compaction and the catalog each work around it.
@@ -23,8 +25,38 @@
   backup's files stay on an object store in the same way; not reproduced.
 * Observed on 2026-12-27 on S3's emulator: a read by id of a flushed row of a NOVA collection answers 404,
   by reading, because the read asks `exists` about the directory.
+* The same day, the same cause: an `INSERT` over SQL of a key that a flushed row of a NOVA collection on
+  S3 has answers success and replaces the row; its other properties are lost. Test:
+  `insert::a_held_key_is_refused` in `tests/conformance/insert.rs`.
 
-== Direction
+== Rule
 
-One rule in the filesystem layer: `exists` answers for an object and never for a directory, and `list`
-returns names that `read` and `delete` take as they are. The two workarounds go in the same change.
+`exists` answers for an object and never for a directory. `list` returns names that `read` and
+`delete` take as they are. A failed check or an unreadable file is an error, never "absent" and never
+an empty answer. The two workarounds are gone.
+
+== Left
+
+Found by reading, not reproduced:
+
+* A failed listing still counts as "nothing there" when the WAL files of a collection are listed
+  (`wal_operations.rs`), and when a SQL scan looks for its segments
+  (`native_engine.rs::discover_native_pax_segments`).
+* A NOVA read by id that meets a compaction fails, where a NOVA search lists again.
+* The older SST block readers skip a block that they cannot decode.
+* `UnifiedCachingFilesystem::exists` answers yes for a path that its cache holds as absent.
+* Callers that count a failed listing or check as "nothing there": the WAL manifest when it is loaded
+  (`manifest/service.rs`; the server then starts with an empty manifest), `schema/registry.rs`, ORION's
+  `latest_snapshot_path` (`persistence.rs`; recovery then replays the whole log), the target check of
+  `tiering/executor.rs` (it logs a warning), the file list and the statistics of an SST collection
+  (`sst/collections.rs`, `sst/trait_impl.rs`), the check for a stored IVF index
+  (`index/axis/management/manager.rs`, twice), `nova/hierarchical_cache.rs`, the removal of a deletion
+  vector (`deletion_vector_store.rs`: after a failed delete, a failed check counts as "gone"), the
+  listing of centroid directories (`centroid_directory_publisher.rs`), the cleanup of the WAL manifest
+  (`manifest/service.rs`), and `transaction_coordinator.rs`.
+* A key that another program wrote with a percent escape that this layer would not write, such as
+  `sales%31.json` in the catalog's directory on S3 or Azure, is listed as it is stored. A read of that
+  name misses it. The catalog refused such a listing before; it cannot tell the two apart by name.
+* `load_all_snapshots` (`metrics/store.rs`) and `discover_collections` (`recovery_manager.rs`) look for
+  directories, which an object store does not list. Neither has a caller in the server.
+* The WAL backup (`write_ahead_log/backup.rs`) is corrected; no part of the server calls it yet.

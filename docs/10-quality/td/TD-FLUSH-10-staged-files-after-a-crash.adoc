@@ -1,0 +1,37 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-FLUSH-10: a crash leaves staged files on a local disk, and some writers still write in place
+
+:status: Open
+:owner: storage
+:created: 2026-12-27
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.** All of it was found by reading; nothing was reproduced.
+| Component | `LocalFileSystem::publish` (`src/storage/persistence/filesystem/local.rs`), `TransactionCoordinator::cleanup_orphaned_operations`.
+| Relates to | TD-FLUSH-6, TD-OBJSTORE-8
+|===
+
+== Defect
+
+A finished file is filled as `<directory>/___temp/<uuid>.tmp` and renamed. A crash before the rename leaves
+the `.tmp` file, which can be as large as a segment. No reader takes it for a segment, and nothing removes it:
+`cleanup_orphaned_operations` does not know the directory, and only a test calls it, so the other staging
+directories have the same gap. The storage walk and the cold backup do not skip it.
+
+These still write into the final name on a local disk:
+
+* `EncryptedFilesystem::copy`: it reads the file and writes it. Encryption at rest is opt-in.
+* A copy from another store to a local disk (`copy_atomic_with_options`). The tier migration takes a file that is
+  there for a finished copy and deletes the source, so a crash in the middle and a retry can lose the
+  segment.
+* `LocalFileSystem::write` itself; a writer of a file that others list uses `publish_immutable_file`. These
+  use a plain write: `SstableWriter::write_pax_segment` (`sst/writer.rs`; tier data movement and AXIS storage call it), and
+  the bounds file beside a NOVA segment (`nova/engine.rs`, `nova/operations/flush.rs`).
+
+== Direction
+
+One sweep at the start of the server removes staged files that are older than the process. The two copies use the
+same publication as a copy inside a local disk.

@@ -88,6 +88,7 @@ impl FileSystem for MemFs {
         Ok(())
     }
     async fn exists(&self, path: &str) -> proximadb_storage_filesystem_types::FsResult<bool> {
+        self.check_io(path, IoFault::Read)?;
         Ok(self.files.lock().contains_key(path))
     }
     async fn create_dir_all(
@@ -115,7 +116,11 @@ impl FileSystem for MemFs {
                     .split_once("://")
                     .ok_or_else(|| FilesystemError::InvalidPath(key.clone()))?;
                 match scheme {
-                    "s3" | "az" => format!("{scheme}://{}", object_store::path::Path::from(path)),
+                    // These two fold empty segments of the key.
+                    "s3" | "az" => {
+                        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+                        format!("{scheme}://{}", parts.join("/"))
+                    }
                     _ => format!("{scheme}://{path}"),
                 }
             } else {

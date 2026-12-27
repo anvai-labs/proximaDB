@@ -2,29 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 = TD-SST-6: a search of an SST collection takes a segment it cannot read for an empty one
 
-:status: Open
+:status: Resolved
 :owner: storage
 :created: 2026-12-27
 
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open.**
+| Status | **Resolved.** The search fails with an error that names the segment.
 | Component | Approximate search of SST (`src/storage/engines/sst/search/mod.rs`).
 | Relates to | TD-OBJSTORE-8 (the same confusion of "unknown" with "absent")
 |===
 
 == Defect
 
-Observed on a local disk: the segment of a collection is cut in half and the server starts again. A search
+Observed on a local disk before the correction: the segment of a collection is cut in half and the server starts again. A search
 answers 200 with no rows, twice. A scan and a read by id answer with an error. NOVA and HELIX
 answer all three with an error.
 
-== Direction
+== Fix
 
 A listed segment that cannot be read fails the search, in every search mode. When the segment is gone,
-because a compaction replaced it, the search starts over.
-
-== Done when
-
-The row of this entry is gone from `tests/conformance/known.rs`.
+because a compaction replaced it, the search starts over. Test: `damage::half_a_file` in
+`tests/conformance/damage.rs`.

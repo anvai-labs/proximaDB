@@ -117,7 +117,7 @@ def example_list_files(collection_id: str = "embeddings"):
 
     ProximaDB stores data in different formats depending on the storage engine:
     - ArrowBlock (.arrow): Native Arrow IPC format from SST engine
-    - Parquet (.parquet): Columnar format from Nova/VIPER engines
+    - Parquet (.parquet): Columnar format from the NOVA engine (listed, not exported)
     - ProximaBlocks (.sst): Native SST format (converted on-the-fly)
 
     Args:

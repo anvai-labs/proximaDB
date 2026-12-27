@@ -1,0 +1,50 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-OBJSTORE-9: whether a store honours a conditional write is taken from its name
+
+:status: Open
+:owner: storage
+:created: 2026-12-27
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open: nothing is built. Due before the shared table layer commits through a store (#2829).**
+| Component | `ProximaObjectStore::supports_conditional_replace`, `put_if_absent` (`crates/storage/proximadb-object-store`) and their callers.
+| Relates to | #2829 (the shared table layer and its commit), TD-WAL-8 (the WAL manifest), TD-OBJSTORE-7
+|===
+
+== Defect
+
+* `supports_conditional_replace` answers `true` for every store of the type `AmazonS3` unless an
+  environment variable switches it off. An S3-compatible server gets the same answer as S3.
+* `put_if_absent` asks nothing. Garage v1.1.0 ignored `If-None-Match` in a test on 2026-12-25: the
+  second write succeeded and replaced the object. On such a store a create-only write is an
+  overwrite. By reading, two servers that commit the same version then both believe that they won, and
+  one commit is lost without an error; not reproduced.
+* By reading, the Iceberg manifest head and the object-store key store rely on `put_if_absent`. Not
+  reproduced for them.
+
+== Direction
+
+One check in the object-store layer, by observation: when a store is opened, write a small object
+under a reserved system prefix twice with the condition that is going to be used, `If-None-Match`
+for a create-only write and `If-Match` for a replaced head. The two are separate answers. A store
+that accepts the second write does not support the operation, and a failed check is an error, not an
+answer. The WAL manifest and the catalog commit both use it.
+
+Rules:
+
+. A create-only PUT is used only where a probe of that operation shows that the store enforces it.
+. Otherwise the caller uses the existing fallback (HEAD, unique keys), and only where a test shows that
+  the deployment fence and the write path keep the manifest.
+. A configuration that needs a guarantee which the store cannot give (a second writer, a conditional
+  head) is refused at start, with a typed error that names the store and the missing guarantee.
+
+The refusal at start comes with the probe, after 0.8.1, except where TD-WAL-8 already refuses a second
+deployment. For 0.8.1 the limit is stated in `docs/SUPPORTED_SURFACE.adoc`.
+
+== Done when
+
+The check runs against S3's emulator, Azurite, the Google emulator, MinIO and Garage in the emulator
+lane, `put_if_absent` cannot be called on a store that failed it, and the name list is deleted.

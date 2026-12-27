@@ -4,10 +4,12 @@ ProximaDB Arrow Export Client
 High-level Python wrapper for accessing ProximaDB data via Arrow Flight.
 Enables zero-copy data export to PyArrow, Polars, DuckDB, and pandas.
 
-Supports all storage formats:
+Exports the files of SST collections:
 - ArrowBlock (.arrow) - Arrow IPC format from SST engine
 - ProximaBlocks (.sst) - Native SST format (converted on-the-fly)
-- Parquet (.parquet) - From the Nova engine
+
+Parquet files of NOVA collections are listed, and the server refuses to export
+them: they can hold deleted or replaced rows. Read such a collection with a scan.
 
 Copyright 2025 ProximaDB Contributors
 Licensed under the Apache License, Version 2.0
@@ -360,6 +362,8 @@ class ArrowExportClient:
         """
         Read all files from a collection into a single table.
 
+        The server refuses the files of a NOVA collection: read it with a scan.
+
         Args:
             collection_id: Collection name or ID
             format_filter: Only read files of this format
@@ -587,6 +591,8 @@ def read_proximadb_collection(
 ) -> "pa.Table":
     """
     One-liner to read an entire collection into PyArrow.
+
+    The server refuses the files of a NOVA collection: read it with a scan.
 
     Example:
         >>> table = read_proximadb_collection("embeddings")

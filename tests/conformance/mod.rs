@@ -20,6 +20,7 @@ mod damage;
 mod export;
 mod filters;
 mod harness;
+mod insert;
 mod known;
 mod lifecycle;
 mod m1;

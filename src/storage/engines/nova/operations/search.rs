@@ -155,16 +155,8 @@ impl NovaSearchOperations {
         let fs = self.filesystem.get_filesystem(&data_path)?;
 
         // List files in the data directory
-        let entries = match fs.list(&data_path).await {
-            Ok(e) => e,
-            Err(err) => {
-                debug!(
-                    "📂 NOVA search: Failed to list directory {}: {}",
-                    data_path, err
-                );
-                return Ok(Vec::new());
-            }
-        };
+        let entries =
+            crate::storage::common::segment_read::list_segments(fs.as_ref(), &data_path).await?;
 
         debug!(
             "📂 NOVA search: Listed {} entries in {}",

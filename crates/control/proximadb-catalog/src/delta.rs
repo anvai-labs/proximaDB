@@ -903,19 +903,9 @@ impl Catalog for DeltaCatalog {
             if purge {
                 // Delete table data and logs
                 if let Some(fs_backend) = &self.filesystem {
-                    // Object store: enumerate the table prefix and delete
-                    // each object (best-effort, mirroring the local
-                    // `remove_dir_all`'s ignored errors).
                     let prefix = self.object_url(&Self::table_rel(identifier));
-                    match fs_backend.list(&prefix).await {
-                        Ok(entries) => {
-                            for entry in entries {
-                                if let Err(e) = fs_backend.delete(&entry.url).await {
-                                    warn!("purging delta table object {}: {e}", entry.url);
-                                }
-                            }
-                        }
-                        Err(e) => warn!("listing delta table prefix {prefix} for purge: {e}"),
+                    if let Err(e) = fs_backend.remove_dir_all(&prefix).await {
+                        warn!("purging delta table {prefix}: {e}");
                     }
                 } else {
                     let data_path = self.table_data_path(identifier);

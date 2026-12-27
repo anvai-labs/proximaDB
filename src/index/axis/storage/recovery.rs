@@ -508,40 +508,33 @@ impl IndexRecoveryManager {
         if self.config.enable_delta_reconstruction {
             let delta_path = format!("axis/checkpoints/{}/deltas/", collection_id);
 
-            if self
-                .filesystem
-                .exists(&delta_path)
-                .await
-                .map_err(|e| SerializationError::Io(std::io::Error::other(e)))?
-            {
-                let deltas = self.load_deltas(&delta_path).await?;
+            let deltas = Self::load_deltas(&self.filesystem, &delta_path).await?;
 
-                if !deltas.is_empty() {
-                    info!("Applying {} deltas to checkpoint", deltas.len());
+            if !deltas.is_empty() {
+                info!("Applying {} deltas to checkpoint", deltas.len());
 
-                    // Create delta manager and apply deltas
-                    let mut delta_manager = DeltaManager::new(10);
-                    delta_manager.set_checkpoint(checkpoint.clone());
+                // Create delta manager and apply deltas
+                let mut delta_manager = DeltaManager::new(10);
+                delta_manager.set_checkpoint(checkpoint.clone());
 
-                    for delta in deltas {
-                        for op in delta.operations {
-                            delta_manager.add_delta(op);
-                        }
+                for delta in deltas {
+                    for op in delta.operations {
+                        delta_manager.add_delta(op);
                     }
+                }
 
-                    // Get reconstructed state
-                    if let Some(reconstructed) = delta_manager.reconstruct_current_state()? {
-                        // Use reconstructed state
-                        let index_type = self.detect_index_type(&reconstructed)?;
-                        self.load_index_to_memory(collection_id, reconstructed, index_type)
-                            .await?;
+                // Get reconstructed state
+                if let Some(reconstructed) = delta_manager.reconstruct_current_state()? {
+                    // Use reconstructed state
+                    let index_type = self.detect_index_type(&reconstructed)?;
+                    self.load_index_to_memory(collection_id, reconstructed, index_type)
+                        .await?;
 
-                        // Store delta manager for future updates
-                        self.delta_managers
-                            .insert(collection_id.to_string(), delta_manager);
+                    // Store delta manager for future updates
+                    self.delta_managers
+                        .insert(collection_id.to_string(), delta_manager);
 
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
             }
         }
@@ -555,20 +548,22 @@ impl IndexRecoveryManager {
     }
 
     /// Load deltas from storage
-    async fn load_deltas(&self, delta_path: &str) -> Result<Vec<IndexDelta>, SerializationError> {
+    async fn load_deltas(
+        filesystem: &FilesystemFactory,
+        delta_path: &str,
+    ) -> Result<Vec<IndexDelta>, SerializationError> {
         let mut deltas = Vec::new();
 
-        // List all delta files
-        let entries = self
-            .filesystem
-            .list(delta_path)
-            .await
-            .map_err(|e| SerializationError::Io(std::io::Error::other(e)))?;
+        // List all delta files; without a directory there are none.
+        let entries = match filesystem.list(delta_path).await {
+            Ok(entries) => entries,
+            Err(error) if error.is_not_found() => return Ok(deltas),
+            Err(error) => return Err(SerializationError::Io(std::io::Error::other(error))),
+        };
 
         for entry in entries {
             if entry.name.ends_with(".delta") {
-                let delta_data = self
-                    .filesystem
+                let delta_data = filesystem
                     .read(&entry.url)
                     .await
                     .map_err(|e| SerializationError::Io(std::io::Error::other(e)))?;
@@ -778,5 +773,34 @@ mod tests {
             }
             _ => panic!("Expected InProgress status"),
         }
+    }
+
+    /// A checkpoint without a delta directory has no deltas; the deltas of one
+    /// that has it are found by listing, and a damaged one is an error.
+    #[tokio::test]
+    async fn deltas_are_found_by_listing_their_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = FilesystemFactory::create(Default::default()).await.unwrap();
+        let url = format!("file://{}/deltas/", dir.path().display());
+        let load = || IndexRecoveryManager::load_deltas(&factory, &url);
+        assert!(load().await.unwrap().is_empty());
+
+        let delta = |timestamp| IndexDelta {
+            base_checkpoint_id: "base".into(),
+            delta_id: format!("{timestamp}"),
+            timestamp,
+            operations: Vec::new(),
+        };
+        let deltas = dir.path().join("deltas");
+        std::fs::create_dir(&deltas).unwrap();
+        for (file, timestamp) in [("a.delta", 2), ("b.delta", 1)] {
+            let bytes = bincode::serialize(&delta(timestamp)).unwrap();
+            std::fs::write(deltas.join(file), bytes).unwrap();
+        }
+        let times: Vec<_> = load().await.unwrap().iter().map(|d| d.timestamp).collect();
+        assert_eq!(times, [1, 2]);
+
+        std::fs::write(deltas.join("c.delta"), b"x").unwrap();
+        assert!(load().await.is_err());
     }
 }

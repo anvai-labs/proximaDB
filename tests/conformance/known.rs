@@ -49,9 +49,9 @@ pub const KNOWN: &[Known] = &[
     Known {
         cells: &["export::no_deleted_row::nova_local"],
         at: &["flushed/flight", "restarted/flight"],
-        kind: Kind::Red,
+        kind: Kind::Unsupported,
         td: "TD-NOVA-2",
-        seen: r#"got Ok(["eng1", "eng2", "hr1", "hr2", "hr2"])"#,
+        seen: r#"got Err("FailedPrecondition: A Parquet segment of a NOVA collection cannot be exported"#,
     },
     // By reading: the export knows neither the files of these engines nor an
     // object store. Its answer is the same for every reason, so these cells show
@@ -92,51 +92,6 @@ pub const KNOWN: &[Known] = &[
         kind: Kind::Unsupported,
         td: "TD-XMODAL-4",
         seen: "[0A000] pgvector operator JOINs must use vector_search",
-    },
-    Known {
-        cells: &["read::every_kind_of_property::nova_s3"],
-        at: &[
-            "flushed/text",
-            "flushed/number",
-            "flushed/flag",
-            "flushed/list",
-            "flushed/object",
-            "restarted/text",
-            "restarted/number",
-            "restarted/flag",
-            "restarted/list",
-            "restarted/object",
-        ],
-        kind: Kind::Red,
-        td: "TD-OBJSTORE-8",
-        seen: r#"got "404""#,
-    },
-    Known {
-        cells: &["read::by_id::nova_s3"],
-        at: &["flushed/rest eng1", "restarted/rest eng1"],
-        kind: Kind::Red,
-        td: "TD-OBJSTORE-8",
-        seen: r#"got "404""#,
-    },
-    // The rows are flushed before its first stage; only a delete is not. While this row
-    // stands, a 404 for a deleted row proves nothing here.
-    Known {
-        cells: &["export::no_deleted_row::nova_s3"],
-        at: &[
-            "unflushed/rest eng1",
-            "flushed/rest eng1",
-            "restarted/rest eng1",
-        ],
-        kind: Kind::Red,
-        td: "TD-OBJSTORE-8",
-        seen: r#"got "404""#,
-    },
-    Known {
-        cells: &["damage::half_a_file::sst_local"],
-        at: &["restarted/search first", "restarted/search again"],
-        kind: Kind::Red,
-        td: "TD-SST-6",
-        seen: r#"200: {\"results\":[]"#,
     },
 ];
 

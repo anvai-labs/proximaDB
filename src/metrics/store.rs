@@ -341,20 +341,19 @@ impl MetricsPersistenceLayer {
         // Also check partitions for collections not in cache
         for partition in 0..self.config.collection_partitions {
             let partition_path = format!("{}/partition_{}", self.base_path, partition);
-            if self.filesystem_factory.exists(&partition_path).await? {
-                let entries = self.filesystem_factory.list(&partition_path).await?;
-                for entry in entries {
-                    if entry.name.starts_with("collection_")
-                        && entry.name.ends_with(".json")
-                        && let Some(id) = entry
-                            .name
-                            .strip_prefix("collection_")
-                            .and_then(|s| s.strip_suffix(".json"))
-                    {
-                        let collection_id = id.to_string();
-                        if !collection_id.is_empty() && !collections.contains(&collection_id) {
-                            collections.push(collection_id);
-                        }
+            let entries = match self.filesystem_factory.list(&partition_path).await {
+                Err(error) if error.is_not_found() => continue,
+                listed => listed?,
+            };
+            for entry in entries {
+                if let Some(id) = entry
+                    .name
+                    .strip_prefix("collection_")
+                    .and_then(|s| s.strip_suffix(".json"))
+                {
+                    let collection_id = id.to_string();
+                    if !collection_id.is_empty() && !collections.contains(&collection_id) {
+                        collections.push(collection_id);
                     }
                 }
             }
@@ -379,9 +378,8 @@ impl MetricsPersistenceLayer {
 
         // Also remove the entire collection snapshot directory
         let snapshot_dir = format!("{}/snapshots/collections/{}", self.base_path, collection_id);
-        if self.filesystem_factory.exists(&snapshot_dir).await? {
-            self.filesystem_factory.delete(&snapshot_dir).await?;
-        }
+        let fs = self.filesystem_factory.get_filesystem(&snapshot_dir)?;
+        fs.remove_dir_all(&snapshot_dir).await?;
 
         // Remove from partition storage (backward compatibility)
         let partition = self.calculate_partition(collection_id);

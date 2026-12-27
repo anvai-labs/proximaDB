@@ -550,18 +550,17 @@ impl BackupCoordinator {
         }
         drop(backups);
 
+        // Only a backup this coordinator knows: the id becomes a directory that
+        // is deleted with everything below it.
+        self.get_backup_metadata(backup_id).await?;
+
         // Delete backup files
         let backup_dir = format!("{}/{}", self.backup_storage_url, backup_id);
         let fs = self.filesystem_factory.get_filesystem(&backup_dir)?;
 
-        if fs.exists(&backup_dir).await.unwrap_or(false) {
-            // List and delete all files in the backup directory
-            if let Ok(entries) = fs.list(&backup_dir).await {
-                for entry in entries {
-                    let _ = fs.delete(&entry.url).await;
-                }
-            }
-        }
+        fs.remove_dir_all(&backup_dir)
+            .await
+            .with_context(|| format!("Failed to delete the files of backup {backup_id}"))?;
 
         // Remove from cache
         let mut backups = self.backups.write().await;
@@ -583,7 +582,7 @@ impl BackupCoordinator {
         for (collection_id, info) in &backup.collections {
             for file in &info.storage_files {
                 let file_url = format!("{}/{}", backup_dir, file);
-                if !fs.exists(&file_url).await.unwrap_or(false) {
+                if !fs.exists(&file_url).await? {
                     warn!(
                         "❌ Missing backup file for collection {}: {}",
                         collection_id, file
@@ -595,7 +594,7 @@ impl BackupCoordinator {
 
         // Verify metadata integrity
         let metadata_url = format!("{}/metadata.json", backup_dir);
-        if !fs.exists(&metadata_url).await.unwrap_or(false) {
+        if !fs.exists(&metadata_url).await? {
             warn!("❌ Missing backup metadata file");
             return Ok(false);
         }
@@ -726,7 +725,11 @@ impl BackupCoordinator {
             let source_fs = self.filesystem_factory.get_filesystem(&source_url)?;
 
             // Copy the file
-            if source_fs.exists(&source_url).await.unwrap_or(false) {
+            if source_fs
+                .exists(&source_url)
+                .await
+                .with_context(|| format!("cannot tell whether the WAL file exists: {source_url}"))?
+            {
                 let data = source_fs
                     .read(&source_url)
                     .await
@@ -805,48 +808,40 @@ impl BackupCoordinator {
             .filesystem_factory
             .get_filesystem(&self.backup_storage_url)?;
 
-        // List all backup directories
-        let entries = fs.list(&self.backup_storage_url).await.unwrap_or_default();
+        // A backup that is there and unknown could lose the parent it needs.
+        let entries = match fs.list(&self.backup_storage_url).await {
+            Err(e) if e.is_not_found() => Vec::new(),
+            entries => entries.context("Failed to list the backups")?,
+        };
 
         let mut backups = self.backups.write().await;
         let mut last_backup = self.last_backup.write().await;
 
         for entry in entries {
-            let metadata_url = format!("{}/metadata.json", entry.url);
-            if fs.exists(&metadata_url).await.unwrap_or(false) {
-                match fs.read(&metadata_url).await {
-                    Ok(data) => {
-                        match serde_json::from_slice::<BackupMetadata>(&data) {
-                            Ok(metadata) => {
-                                if metadata.status == BackupStatus::Completed {
-                                    // Track as last backup of its type
-                                    let existing = last_backup.get(&metadata.backup_type);
-                                    if existing.is_none() || {
-                                        let existing_meta = existing.and_then(|id| backups.get(id));
-                                        existing_meta
-                                            .is_none_or(|m| metadata.started_at > m.started_at)
-                                    } {
-                                        last_backup.insert(
-                                            metadata.backup_type,
-                                            metadata.backup_id.clone(),
-                                        );
-                                    }
-                                }
-                                backups.insert(metadata.backup_id.clone(), metadata);
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "⚠️  Failed to parse backup metadata {}: {}",
-                                    metadata_url, e
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!("⚠️  Failed to read backup metadata {}: {}", metadata_url, e);
-                    }
+            // A directory per backup, or every object below them.
+            let metadata_url = if entry.metadata.is_directory {
+                format!("{}/metadata.json", entry.url)
+            } else if entry.name == "metadata.json" {
+                entry.url
+            } else {
+                continue;
+            };
+            let data = match fs.read(&metadata_url).await {
+                Err(e) if e.is_not_found() => continue,
+                data => data.with_context(|| format!("Failed to read {metadata_url}"))?,
+            };
+            let metadata: BackupMetadata = serde_json::from_slice(&data)
+                .with_context(|| format!("Failed to parse {metadata_url}"))?;
+            if metadata.status == BackupStatus::Completed {
+                // Track as last backup of its type
+                let last = last_backup
+                    .get(&metadata.backup_type)
+                    .and_then(|id| backups.get(id));
+                if last.is_none_or(|m| metadata.started_at > m.started_at) {
+                    last_backup.insert(metadata.backup_type, metadata.backup_id.clone());
                 }
             }
+            backups.insert(metadata.backup_id.clone(), metadata);
         }
 
         info!("📋 Loaded {} existing backups", backups.len());
@@ -886,6 +881,151 @@ mod tests {
         assert!(config.parallel_collection_backup);
         assert_eq!(config.max_parallel_operations, 4);
         assert!(config.verify_after_backup);
+    }
+
+    /// A folder for `file://`, and an object store behind `s3://b`.
+    async fn a_disk_and_an_object_store() -> (
+        tempfile::TempDir,
+        proximadb_object_store::fake_provider::FakeProvider,
+        Arc<FilesystemFactory>,
+        Arc<GlobalManifestService>,
+    ) {
+        use crate::storage::persistence::filesystem::object_store_fs::test_support::factory_over_a_fake_bucket;
+        use crate::storage::persistence::write_ahead_log::manifest::GlobalManifestServiceConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, factory) = factory_over_a_fake_bucket().await;
+        let manifest = GlobalManifestService::new(
+            GlobalManifestServiceConfig::default(),
+            factory.clone(),
+            format!("file://{}/wal", dir.path().display()),
+        )
+        .await
+        .unwrap();
+        (dir, fake, factory, manifest)
+    }
+
+    /// A WAL file that may be there is not left out of a backup in silence.
+    #[tokio::test]
+    async fn a_backup_fails_when_it_cannot_tell_whether_a_wal_file_exists() {
+        use crate::storage::persistence::write_ahead_log::{
+            BatchId, serialization::SerializationFormat,
+        };
+
+        let (dir, fake, factory, manifest) = a_disk_and_an_object_store().await;
+        let root = format!("file://{}/backups", dir.path().display());
+        let coordinator =
+            BackupCoordinator::new(manifest, factory.clone(), root, BackupConfig::default())
+                .await
+                .unwrap();
+        let entry = GlobalManifestEntry::new(
+            7,
+            "docs".to_string(),
+            &BatchId::new(),
+            "batch.bcwal".to_string(),
+            1,
+            1,
+            SerializationFormat::Bincode,
+            1,
+            "s3://b/wal".to_string(),
+        );
+        let wal_file = entry.full_url();
+        factory.write(&wal_file, b"rows", None).await.unwrap();
+        factory
+            .create_dir_all(&format!("{}/one/docs", coordinator.backup_storage_url))
+            .await
+            .unwrap();
+        let entries = [entry];
+
+        fake.fail_next(1, 403);
+        let refused = coordinator.backup_collection("one", "docs", &entries).await;
+        assert!(refused.is_err(), "{refused:?}");
+        let copied = coordinator.backup_collection("one", "docs", &entries).await;
+        assert_eq!(copied.unwrap().storage_files.len(), 1);
+    }
+
+    /// A backup that cannot be read is an error at the start: unknown, it would not
+    /// protect the full backup that it needs.
+    #[tokio::test]
+    async fn a_backup_that_cannot_be_read_is_not_forgotten() {
+        let (dir, fake, factory, manifest) = a_disk_and_an_object_store().await;
+        let start = async |root: &str| {
+            let config = BackupConfig::default();
+            BackupCoordinator::new(manifest.clone(), factory.clone(), root.into(), config)
+                .await
+                .map(|_| ())
+        };
+        fake.fail_next(1, 403);
+        assert!(start("s3://b/backups").await.is_err());
+        start("s3://b/backups").await.unwrap();
+
+        let backup = dir.path().join("backups/one");
+        std::fs::create_dir_all(&backup).unwrap();
+        let root = format!("file://{}/backups", dir.path().display());
+        start(&root).await.unwrap();
+        let metadata = backup.join("metadata.json");
+        std::fs::write(&metadata, b"{").unwrap();
+        assert!(start(&root).await.is_err(), "not a backup's metadata");
+        std::fs::remove_file(&metadata).unwrap();
+        std::fs::create_dir(&metadata).unwrap();
+        assert!(start(&root).await.is_err(), "not a file");
+    }
+
+    /// A local disk lists a directory per backup, an object store every object
+    /// below them. A backup is found, and deleted with its files, on both.
+    #[tokio::test]
+    async fn a_backup_is_found_and_deleted_on_a_disk_and_on_an_object_store() {
+        let (dir, _fake, factory, manifest) = a_disk_and_an_object_store().await;
+        let metadata = BackupMetadata {
+            backup_id: "one".to_string(),
+            backup_type: BackupType::Full,
+            status: BackupStatus::Completed,
+            start_lsn: 0,
+            end_lsn: 0,
+            started_at: Utc::now(),
+            completed_at: None,
+            size_bytes: 0,
+            wal_entries_count: 0,
+            collections_count: 0,
+            parent_backup_id: None,
+            chain_depth: 0,
+            collections: HashMap::new(),
+            errors: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let metadata = serde_json::to_vec(&metadata).unwrap();
+        for root in [
+            format!("file://{}/backups", dir.path().display()),
+            "s3://b/backups".to_string(),
+        ] {
+            let files = ["metadata.json", "wal/1"].map(|name| format!("{root}/one/{name}"));
+            factory
+                .create_dir_all(&format!("{root}/one/wal"))
+                .await
+                .unwrap();
+            for file in &files {
+                factory.write(file, &metadata, None).await.unwrap();
+            }
+            let coordinator = BackupCoordinator::new(
+                manifest.clone(),
+                factory.clone(),
+                root.clone(),
+                BackupConfig::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(coordinator.list_backups().await.len(), 1, "{root}");
+            for unknown in ["", ".", "../wal", "two"] {
+                assert!(coordinator.delete_backup(unknown).await.is_err());
+            }
+            for file in &files {
+                assert!(factory.exists(file).await.unwrap(), "{file}");
+            }
+            coordinator.delete_backup("one").await.unwrap();
+            for file in &files {
+                assert!(!factory.exists(file).await.unwrap(), "{file}");
+            }
+        }
     }
 
     #[test]

@@ -25,12 +25,12 @@ fn row(record: &Value) -> String {
 }
 
 /// [`row`] of a row of [`ROWS`].
-fn written((id, dept, vector): (&str, &str, [f32; 2])) -> String {
+pub fn written((id, dept, vector): (&str, &str, [f32; 2])) -> String {
     let props = json!({"dept": {"type": "string", "value": dept}});
     row(&json!({"id": id, "vector": vector, "props": props}))
 }
 
-async fn read(cell: &Cell, id: &str) -> String {
+pub async fn read(cell: &Cell, id: &str) -> String {
     let path = format!("/{TABLE}/records/{id}?include_vector=true");
     match cell.rest("GET", &path, None).await {
         (200, record) => row(&record),

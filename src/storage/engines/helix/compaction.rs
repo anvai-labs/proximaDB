@@ -751,41 +751,23 @@ pub(super) fn canonical_location(location: &Path, factory: &FilesystemFactory) -
     if raw.starts_with("abfss://") {
         return raw.into_owned();
     }
-    let canonical = proximadb_cache::canonical_location(&raw);
-    if let Some((scheme, bucket, key)) = encoded_store_parts(&canonical) {
-        let key = object_store::path::Path::from(key);
-        return format!("{scheme}://{bucket}/{key}");
-    }
-    canonical
+    crate::storage::common::segment_read::stored_location(&raw)
 }
 
-fn encoded_store_parts(url: &str) -> Option<(&str, &str, &str)> {
-    let (scheme, location) = url.split_once("://")?;
-    if !matches!(scheme, "s3" | "az") {
-        return None;
-    }
-    let (bucket, key) = location.split_once('/')?;
-    Some((scheme, bucket, key))
-}
-
-/// S3 and Azure list encoded object_store paths. Reconstruct a matching
-/// entry from the original directory so subsequent I/O encodes it once.
+/// The path of a listed SSTable of `directory`, spelled as the flush spells it:
+/// a listing may use another alias of the scheme.
 pub(super) fn discovered_sstable_path(
     directory: &Path,
     entry: &Path,
     factory: &FilesystemFactory,
 ) -> Option<PathBuf> {
-    let canonical = proximadb_cache::canonical_location(entry.to_str()?);
-    if let Some((scheme, bucket, key)) = encoded_store_parts(&canonical) {
-        let (parent, filename) = key.rsplit_once('/')?;
-        if format!("{scheme}://{bucket}/{parent}") != collection_directory(directory, factory)
-            || object_store::path::Path::from(filename).as_ref() != filename
-        {
-            return None;
-        }
-        return Some(sstable_path(directory, filename));
+    if !owns_sstable(directory, entry, factory) {
+        return None;
     }
-    owns_sstable(directory, entry, factory).then(|| entry.to_path_buf())
+    match entry.to_str().filter(|raw| is_object_location(raw)) {
+        Some(raw) => Some(sstable_path(directory, raw.rsplit_once('/')?.1)),
+        None => Some(entry.to_path_buf()),
+    }
 }
 
 fn is_object_location(path: &str) -> bool {
@@ -2192,18 +2174,18 @@ mod tests {
             &factory
         ));
         for (uri, listed) in [
-            ("s3://bucket/a//b%q", "s3://bucket/a/b%25q/L0.helix"),
-            ("adls://bucket/a//b%q", "az://bucket/a/b%25q/L0.helix"),
+            ("s3://bucket/a//b%q", "s3://bucket/a/b%q/L0.helix"),
+            ("adls://bucket/a//b%q", "az://bucket/a/b%q/L0.helix"),
         ] {
             let directory = Path::new(uri);
             let path = discovered_sstable_path(directory, Path::new(listed), &factory)
-                .expect("listing must round-trip through the encoded backend");
+                .expect("a listed file of the directory");
             assert_eq!(path, sstable_path(directory, "L0.helix"));
             assert!(owns_sstable(directory, &path, &factory));
             assert!(
                 discovered_sstable_path(
                     directory,
-                    Path::new(&listed.replace("b%25q", "b%2525q")),
+                    Path::new(&listed.replace("b%q", "b%25q")),
                     &factory,
                 )
                 .is_none()

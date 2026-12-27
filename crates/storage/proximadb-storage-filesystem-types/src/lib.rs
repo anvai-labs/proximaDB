@@ -1065,13 +1065,24 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
     /// Delete file or directory
     async fn delete(&self, path: &str) -> FsResult<()>;
 
-    /// Check if file exists
+    /// Whether an object exists at `path`. A directory is not an object, on any
+    /// backend: ask [`FileSystem::list`] what is below it, and remove it with
+    /// [`FileSystem::remove_dir_all`]. A failed check is an error, never "no".
     async fn exists(&self, path: &str) -> FsResult<bool>;
 
     /// Get file metadata
     async fn metadata(&self, path: &str) -> FsResult<FsFileMetadata>;
 
-    /// List directory contents
+    /// The entries under `path`. `read` and `delete` take the `url` of an entry
+    /// that was written through this trait as it is. An object that another
+    /// writer stored under a key this store would encode is listed by its raw
+    /// key and cannot be read.
+    ///
+    /// A backend with directories lists one level, directories included, and
+    /// fails with `NotFound` for a missing directory. An object store has none:
+    /// it lists every object below `path`, at any depth, and nothing there is
+    /// an empty list. A caller that supports both takes `NotFound` as empty and
+    /// any other failure as an error.
     async fn list(&self, path: &str) -> FsResult<Vec<DirEntry>>;
 
     /// Create directory

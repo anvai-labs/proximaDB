@@ -9,15 +9,15 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open. The export is to refuse NOVA's files until a table-level delete exists.**
-| Component | `ArrowFileExportHandler::read_parquet_file` (`src/network/arrow_ipc/file_export.rs`), a Flight ticket of the type `arrow_file`.
+| Status | **Open. The export refuses NOVA's files; it can serve them when a table-level delete exists.**
+| Component | `ParquetExportRefused` (`src/network/arrow_ipc/file_export.rs`), a Flight ticket of the type `arrow_file`.
 | Relates to | TD-NOVA-1, #2829 (deletes in the shared table layer)
 |===
 
 == Defect
 
-A NOVA segment is exported as it is. A row that was deleted, or replaced by a later file, is still in its
-file. Observed on a local disk: four rows, two of them deleted, and the export returned five, the deleted
+A NOVA segment was exported as it is. A row that was deleted, or replaced by a later file, is still in its
+file. Observed on a local disk before the refusal: four rows, two of them deleted, and the export returned five, the deleted
 ones included, before and after a restart. A scan and a search of the same collection
 return the two live rows.
 
@@ -29,11 +29,11 @@ the local disk only. An `.arrow` or `.sst` file was not tried.
 
 == Direction
 
-Answer with an error that says why. One file does not show which of its rows a later file deleted, so a
+The export answers with an error that says why. One file does not show which of its rows a later file deleted, so a
 correct export needs the delete information of the table.
 
 == Done when
 
-The export serves the live rows of a NOVA collection, and only those. An error that says why comes first; it turns the
-`Red` row of this entry in `tests/conformance/known.rs` into an `Unsupported` one. The other rows say that the export
-does not support a file or a store; whoever adds that support deletes them.
+The export serves the live rows of a NOVA collection, and only those. The rows of this entry in
+`tests/conformance/known.rs` say what the export does not support; whoever adds a file format or a store
+deletes its row.

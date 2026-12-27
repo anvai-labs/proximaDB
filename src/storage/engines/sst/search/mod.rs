@@ -1263,9 +1263,8 @@ impl SstEngine {
                             // ranks from codes and knows only id+score+vector. Fetch the
                             // k winners' records (position-selective, bounded by the hit
                             // set) so the filtered response keeps the same shape as the
-                            // exact path. Best-effort: a rehydrate failure degrades to
-                            // metadata-less hits (the pre-flip cascade behavior), never a
-                            // query failure.
+                            // exact path. A row that cannot be read fails the cascade: a
+                            // hit without its properties would look like a row that has none.
                             let positions: Vec<u32> = hits.iter().map(|h| h.position).collect();
                             let rehydrated =
                         crate::storage::engines::sst::segment_format::read_records_by_positions(
@@ -1277,50 +1276,37 @@ impl SstEngine {
                             None,
                             self.segment_invariants_cache.as_deref(),
                         )
-                        .await
-                        .unwrap_or_else(|e| {
-                            tracing::warn!(
-                                "cascade top-k rehydration failed for {sstable_path} \
-                                 (hits return without metadata): {e}"
-                            );
-                            vec![None; positions.len()]
-                        });
-                            let records = hits
-                                .into_iter()
-                                .zip(rehydrated)
-                                .map(|(h, rec)| {
-                                    let sim =
-                                        OptimizedSearchRecord::standardized_distance_to_similarity(
-                                            h.distance,
-                                            &distance_metric,
-                                        );
-                                    let mut r = OptimizedSearchRecord::new(h.oid, sim);
-                                    // `new` leaves `similarity: None`, and the response
-                                    // boundary displays `similarity.unwrap_or(0.0)` — set
-                                    // it so cascade hits don't render as score 0.0.
-                                    r.similarity = Some(sim);
-                                    if let Some(v) = h.vector {
-                                        r = r.add_vector(v);
-                                    }
-                                    let mut version_key = None;
-                                    if let Some(full) = rec {
-                                        r.metadata =
+                        .await?;
+                            let mut records = Vec::with_capacity(hits.len());
+                            for (h, full) in hits.into_iter().zip(rehydrated) {
+                                let full = row_at(full, h.position, sstable_path)?;
+                                let sim =
+                                    OptimizedSearchRecord::standardized_distance_to_similarity(
+                                        h.distance,
+                                        &distance_metric,
+                                    );
+                                let mut r = OptimizedSearchRecord::new(h.oid, sim);
+                                // `new` leaves `similarity: None`, and the response
+                                // boundary displays `similarity.unwrap_or(0.0)` — set
+                                // it so cascade hits don't render as score 0.0.
+                                r.similarity = Some(sim);
+                                if let Some(v) = h.vector {
+                                    r = r.add_vector(v);
+                                }
+                                r.metadata =
                                     proximadb_records::conversions::proxima_tree_to_value_map(
                                         &full.props,
                                     );
-                                        r.vector_id = Some(full.oid.clone());
-                                        // Mandate 16a + MVCC: carry the version and
-                                        // validity of the PERSISTED copy so the
-                                        // service merge can (a) drop a TTL-expired
-                                        // row via `is_dead` and (b) order this copy
-                                        // against unflushed WAL versions by freshness
-                                        // instead of by source priority.
-                                        stamp_persisted_version(&mut r, &full);
-                                        version_key = Some(full.version_key());
-                                    }
-                                    (r, version_key)
-                                })
-                                .collect();
+                                r.vector_id = Some(full.oid.clone());
+                                // Mandate 16a + MVCC: carry the version and
+                                // validity of the PERSISTED copy so the
+                                // service merge can (a) drop a TTL-expired
+                                // row via `is_dead` and (b) order this copy
+                                // against unflushed WAL versions by freshness
+                                // instead of by source priority.
+                                stamp_persisted_version(&mut r, &full);
+                                records.push((r, Some(full.version_key())));
+                            }
                             crate::observability::io_trace::record_vector_ann_proof();
                             return Ok(Some(records));
                         }
@@ -1383,6 +1369,10 @@ impl SstEngine {
             let (result, unread) = scope_search(self.search_vectors_unified_inner(ctx)).await;
             let gone = join_all(unread.iter().map(|url| self.is_gone(url))).await;
             if !gone.contains(&true) {
+                if let (Err(error), false) = (&result, unread.is_empty()) {
+                    crate::storage::engines::sst::metrics::UNREADABLE_SEGMENT_SEARCHES.inc();
+                    warn!(collection = ctx.collection_id(), %error, "SST search failed");
+                }
                 return result;
             }
             if let Some(directory) = ctx.collection_storage_path() {
@@ -1390,6 +1380,7 @@ impl SstEngine {
             }
             tracing::debug!(?unread, "a listed segment is gone; searching again");
         }
+        crate::storage::engines::sst::metrics::UNREADABLE_SEGMENT_SEARCHES.inc();
         anyhow::bail!("SST search: compaction kept replacing the segments being read")
     }
 
@@ -2391,7 +2382,7 @@ impl SstEngine {
                             total_dead_oids.saturating_add(file_output.dead_oid_count);
                     }
                     Err(e) => {
-                        Self::handle_per_file_scan_failure(path, &e, prune_config.force_exact)?
+                        return Err(Self::unreadable_segment(path, &e));
                     }
                 }
             }
@@ -2567,11 +2558,7 @@ impl SstEngine {
                             total_dead_oids.saturating_add(file_output.dead_oid_count);
                     }
                     Err(e) => {
-                        Self::handle_per_file_scan_failure(
-                            sstable_path,
-                            &e,
-                            prune_config.force_exact,
-                        )?;
+                        return Err(Self::unreadable_segment(sstable_path, &e));
                     }
                 }
             } // end sequential fallback
@@ -2614,8 +2601,8 @@ impl SstEngine {
                     &mut global_versions,
                 )
                 .await;
-            for (path, error) in failed {
-                Self::handle_per_file_scan_failure(&path, &error, prune_config.force_exact)?;
+            if let Some((path, error)) = failed.into_iter().next() {
+                return Err(Self::unreadable_segment(&path, &error));
             }
         }
 
@@ -2990,17 +2977,13 @@ impl SstEngine {
         }
     }
 
-    /// Preserve the caller's completeness contract at the per-file boundary.
-    /// Approximate scans retain the historical best-effort behavior, but an
-    /// exact scan cannot silently omit an unreadable or semantically ineligible
-    /// segment and still claim complete results.
-    fn handle_per_file_scan_failure(
-        sstable_path: &str,
-        error: &dyn std::fmt::Display,
-        require_complete_scan: bool,
-    ) -> Result<()> {
+    /// A listed segment that cannot be read fails the search, in every search
+    /// mode: an answer without its rows would look complete, and be cached as if
+    /// it were. [`Self::search_live_segments`] starts over when the segment is
+    /// gone, which it learns from the note made here.
+    fn unreadable_segment(sstable_path: &str, error: &dyn std::fmt::Display) -> anyhow::Error {
         if Self::scan_needs_reingest(error) {
-            anyhow::bail!("SST search cannot rank segment '{sstable_path}': {error:#}");
+            return anyhow::anyhow!("SST search cannot rank segment '{sstable_path}': {error:#}");
         }
         let _ = DISCOVERY_MEMO.try_with(|memo| {
             memo.unread
@@ -3008,15 +2991,7 @@ impl SstEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(sstable_path.to_string())
         });
-        if require_complete_scan {
-            anyhow::bail!("SST exact scan failed for segment '{sstable_path}': {error}");
-        }
-        warn!(
-            file = sstable_path,
-            error = %error,
-            "SST approximate per-file scan failed (best-effort)"
-        );
-        Ok(())
+        anyhow::anyhow!("SST search cannot read segment '{sstable_path}': {error:#}")
     }
 
     /// The collection segment directory's per-segment choices for one query,
@@ -3383,15 +3358,12 @@ impl SstEngine {
                     }),
                 ));
             }
-            // Approximate scans remain best-effort on per-file I/O errors.
-            // Exact scans fail closed because omitting one segment violates the
-            // completeness contract. JoinError is always fatal: a panic is a
-            // logic bug, not transient I/O.
+            // A segment that cannot be read fails the search, and so does a panic.
             for (path, h) in handles {
                 match h.await {
                     Ok(Ok(recs)) => all_candidates.extend(recs),
                     Ok(Err(e)) => {
-                        Self::handle_per_file_scan_failure(&path, &e, prune_config.force_exact)?
+                        return Err(Self::unreadable_segment(&path, &e));
                     }
                     Err(join_err) => {
                         return Err(anyhow::anyhow!(
@@ -3432,11 +3404,7 @@ impl SstEngine {
                         let cells = directory_cells.get(&discovered.url).cloned();
                         match scope_directory_cells(cells, scan).await {
                             Ok(recs) => all_candidates.extend(recs),
-                            Err(e) => Self::handle_per_file_scan_failure(
-                                &discovered.url,
-                                &e,
-                                prune_config.force_exact,
-                            )?,
+                            Err(e) => return Err(Self::unreadable_segment(&discovered.url, &e)),
                         }
                     }
                     anyhow::Ok(())
@@ -4388,6 +4356,16 @@ impl SstEngine {
     }
 }
 
+/// The row of a hit. A hit without its row would look like a row that has no
+/// properties.
+fn row_at(
+    row: Option<proximadb_records::ProximaRecord>,
+    position: u32,
+    segment: &str,
+) -> Result<proximadb_records::ProximaRecord> {
+    row.ok_or_else(|| anyhow::anyhow!("{segment}: no record at position {position}"))
+}
+
 /// Copy the MVCC/validity facts of a persisted record onto a storage search
 /// hit (mandate 16a + freshness merge). Without them a storage hit looked LIVE
 /// and infinitely old: a TTL-expired flushed row could never be dropped by the
@@ -4410,6 +4388,13 @@ fn stamp_persisted_version(
 mod tests {
     use super::*;
     use crate::storage::engines::sst::SstConfig;
+
+    #[test]
+    fn a_hit_without_its_row_is_an_error() {
+        assert!(row_at(Some(Default::default()), 7, "a.pax").is_ok());
+        let error = row_at(None, 7, "a.pax").unwrap_err().to_string();
+        assert_eq!(error, "a.pax: no record at position 7");
+    }
 
     #[test]
     fn live_segments_exclude_flat_staging_entries() {
@@ -5621,15 +5606,15 @@ mod tests {
         }
     }
 
-    /// A segment that is there but cannot be read: the search answers as it did
-    /// before, at once, and the listing stays cached. One that stays gone from
+    /// A segment that is there but cannot be read is an error in every search
+    /// mode, at once, and the listing stays cached. One that stays gone from
     /// under every listing (here a link to nothing) ends in an error.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_search_starts_over_only_for_a_segment_that_is_gone() {
         let cases = [
-            (false, false, "10 rows"),
-            (false, true, "SST exact scan failed"),
+            (false, false, "SST search cannot read segment"),
+            (false, true, "SST search cannot read segment"),
             (true, false, "compaction kept replacing the segments"),
         ];
         for (n, (gone, exact, expected)) in cases.into_iter().enumerate() {
@@ -5644,11 +5629,19 @@ mod tests {
                 std::os::unix::fs::symlink("nothing", segment).expect("link");
             } else {
                 std::fs::write(segment, b"no segment").expect("overwrite");
+                forget_flushed_copy(&engine, segment);
             }
             let query = [0.3; 16];
             let metric = DistanceMetric::Euclidean;
-            let outcome = search_outcome(&engine, &cid, &collection, &query, metric, exact).await;
-            assert!(outcome.contains(expected), "{expected}: {outcome}");
+            use crate::storage::engines::sst::metrics::UNREADABLE_SEGMENT_SEARCHES;
+            // The second time shows that the failure is not remembered as an answer.
+            for _ in 0..2 {
+                let failures = UNREADABLE_SEGMENT_SEARCHES.get();
+                let outcome =
+                    search_outcome(&engine, &cid, &collection, &query, metric, exact).await;
+                assert!(outcome.contains(expected), "{expected}: {outcome}");
+                assert!(UNREADABLE_SEGMENT_SEARCHES.get() > failures, "{expected}");
+            }
 
             let ctx = approximate_ctx(&cid, &collection, &query, 10, None);
             let directory = ctx.collection_storage_path().expect("a directory");
