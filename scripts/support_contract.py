@@ -85,6 +85,45 @@ def normalize_tier(raw: str) -> str:
     return "unknown"
 
 
+def normalize_engine_tier(raw: str) -> str:
+    """Tier of a Storage Engine Matrix row: the cell must START with a known tier.
+
+    The substring fallback of normalize_tier exists for multi-tier Query Surface
+    cells only. For an engine it would read "Formerly Beta; now Experimental" as
+    beta, and a typo as nothing at all, so both are rejected here.
+    """
+    text = re.sub(r"^[*_`]+", "", raw.strip().lower()).strip()
+    for prefix, token in (
+        ("supported", "supported"),
+        ("beta", "beta"),
+        ("experimental", "experimental"),
+        ("removed", "removed"),
+        ("retired", "retired"),
+        ("planned", "planned"),
+        ("not implemented", "not_supported"),
+        ("not supported", "not_supported"),
+        ("—", "non_engine"),
+        ("--", "non_engine"),
+        ("-", "non_engine"),
+    ):
+        if text.startswith(prefix):
+            return token
+    return "unknown"
+
+
+def _strip_comment_blocks(text: str) -> str:
+    """Drop AsciiDoc `////` comment blocks, keeping line numbers."""
+    out: list[str] = []
+    in_comment = False
+    for line in text.splitlines():
+        if line.strip() == "////":
+            in_comment = not in_comment
+            out.append("")
+            continue
+        out.append("" if in_comment else line)
+    return "\n".join(out)
+
+
 def _canonical_engine_name(raw_name: str) -> str:
     """Extract the leading engine identifier token (e.g. 'TST (TimeSeries)' -> 'TST')."""
     cleaned = re.sub(r"[*_`]", "", raw_name).strip()
@@ -204,7 +243,6 @@ class SupportContract:
     engines: tuple[EngineRow, ...]
     query_surfaces: tuple[QuerySurfaceRow, ...]
     experimental_bullets: tuple[str, ...]
-    frozen_surfaces: tuple[tuple[str, str, str], ...]
 
     def capability_by_prefix(self, prefix: str) -> CapabilityRow | None:
         needle = prefix.strip().lower()
@@ -263,10 +301,7 @@ class SupportContract:
         return "unknown"
 
     def pgwire_tier_display(self) -> str:
-        tier = self.pgwire_tier()
-        if tier == "unknown":
-            return "Beta"
-        return tier.capitalize()
+        return self.pgwire_tier().capitalize()
 
     def is_arrow_flight_experimental(self) -> bool:
         return any("arrow flight" in b.lower() for b in self.experimental_bullets)
@@ -471,7 +506,7 @@ def build_asciidoc_table_row_map(lines: list[str]) -> dict[int, tuple[int, int]]
 
 def parse_support_contract(path: Path = DEFAULT_CONTRACT_PATH) -> SupportContract:
     """Load and parse docs/SUPPORTED_SURFACE.adoc into a SupportContract."""
-    text = path.read_text(encoding="utf-8")
+    text = _strip_comment_blocks(path.read_text(encoding="utf-8"))
     sections = _split_sections(text)
 
     has_authority = "Authority Hierarchy" in sections
@@ -505,7 +540,7 @@ def parse_support_contract(path: Path = DEFAULT_CONTRACT_PATH) -> SupportContrac
                                 name=r[0],
                                 canonical_name=_canonical_engine_name(r[0]),
                                 tier=r[1],
-                                normalized_tier=normalize_tier(r[1]),
+                                normalized_tier=normalize_engine_tier(r[1]),
                                 purpose=r[2],
                                 constraints=r[3],
                             )
@@ -534,15 +569,6 @@ def parse_support_contract(path: Path = DEFAULT_CONTRACT_PATH) -> SupportContrac
         if title.startswith("Experimental in the current release"):
             experimental_bullets.extend(_parse_bullets(body))
 
-    # Frozen surfaces
-    frozen_surfaces: list[tuple[str, str, str]] = []
-    for title, body in sections.items():
-        if title.lower() == "frozen surfaces":
-            for headers, rows in _parse_asciidoc_tables(body):
-                if len(headers) >= 3 and headers[0].lower() == "surface":
-                    for r in rows:
-                        frozen_surfaces.append((r[0], r[1], r[2]))
-
     missing: list[str] = []
     if not has_authority:
         missing.append("'== Authority Hierarchy' section")
@@ -552,10 +578,42 @@ def parse_support_contract(path: Path = DEFAULT_CONTRACT_PATH) -> SupportContrac
         missing.append("'== Storage Engine Matrix' table")
     if not query_surfaces:
         missing.append("'=== Query Surfaces' table")
+    if not experimental_bullets:
+        missing.append("'== Experimental in the current release' list")
     if missing:
         raise ValueError(
             f"Malformed support contract {path}: missing or empty {', '.join(missing)}"
         )
+
+    # A row whose tier cannot be read would drop out of every rule silently.
+    unreadable = [
+        f"engine {e.name!r} tier {e.tier!r}" for e in engines if e.normalized_tier == "unknown"
+    ]
+    unreadable += [
+        f"capability {c.name!r} tier {c.tier!r}"
+        for c in capabilities
+        if c.normalized_tier == "unknown"
+    ]
+    unreadable += [
+        f"query surface {q.surface!r} status {q.status!r}"
+        for q in query_surfaces
+        if q.normalized_tier == "unknown"
+    ]
+    if unreadable:
+        raise ValueError(
+            f"Malformed support contract {path}: unreadable tier in {'; '.join(unreadable)}"
+        )
+    if not any("pgwire" in q.surface.lower() for q in query_surfaces):
+        raise ValueError(
+            f"Malformed support contract {path}: '=== Query Surfaces' has no pgwire row"
+        )
+    seen_engines: set[str] = set()
+    for e in engines:
+        if e.canonical_name in seen_engines:
+            raise ValueError(
+                f"Malformed support contract {path}: engine {e.canonical_name!r} has two rows"
+            )
+        seen_engines.add(e.canonical_name)
 
     return SupportContract(
         path=path,
@@ -564,5 +622,4 @@ def parse_support_contract(path: Path = DEFAULT_CONTRACT_PATH) -> SupportContrac
         engines=tuple(engines),
         query_surfaces=tuple(query_surfaces),
         experimental_bullets=tuple(experimental_bullets),
-        frozen_surfaces=tuple(frozen_surfaces),
     )

@@ -267,17 +267,79 @@ evidence = ["docs/06-internals/GRAPH_ENGINES_GUIDE.adoc:1"]
 
 class SupportContractParserTests(unittest.TestCase):
     def test_parses_live_support_contract(self):
+        # Structure only. Which tier a row has is the contract's to say: a test
+        # that pinned it here would need an edit at every legitimate tier change.
         c = support_contract.parse_support_contract()
         self.assertTrue(c.has_authority_hierarchy)
-        self.assertEqual(c.supported_storage_engines(), ["SST"])
-        self.assertIn("NOVA", c.experimental_storage_engines())
-        self.assertIn("HELIX", c.experimental_storage_engines())
-        self.assertIn("RAPTOR", c.experimental_storage_engines())
-        self.assertIn("SWIFT", c.removed_storage_engines())
-        self.assertIn("VIPER", c.removed_storage_engines())
-        self.assertEqual(c.retired_graph_engines(), ["PULSAR", "QUASAR"])
-        self.assertEqual(c.pgwire_tier(), "beta")
-        self.assertTrue(c.is_arrow_flight_experimental())
+        self.assertTrue(c.engines)
+        self.assertTrue(c.capabilities)
+        self.assertTrue(c.query_surfaces)
+        self.assertTrue(c.experimental_bullets)
+        names = [e.canonical_name for e in c.engines]
+        self.assertEqual(len(names), len(set(names)), names)
+        self.assertIn("SST", names)
+        for row in list(c.engines) + list(c.capabilities) + list(c.query_surfaces):
+            self.assertNotEqual(row.normalized_tier, "unknown", row)
+        self.assertNotEqual(c.pgwire_tier(), "unknown")
+
+    def test_missing_experimental_section_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            contract_path = Path(tmp) / "docs/SUPPORTED_SURFACE.adoc"
+            contract_path.parent.mkdir(parents=True, exist_ok=True)
+            rendered = _render_contract()
+            self.assertIn("== Experimental in the current release", rendered)
+            contract_path.write_text(
+                rendered.replace(
+                    "== Experimental in the current release", "== Something else"
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                support_contract.parse_support_contract(contract_path)
+            self.assertIn("Experimental in the current release", str(ctx.exception))
+
+    def test_unreadable_engine_tier_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            contract_path = Path(tmp) / "docs/SUPPORTED_SURFACE.adoc"
+            contract_path.parent.mkdir(parents=True, exist_ok=True)
+            # A typo must not drop the engine out of every rule.
+            contract_path.write_text(
+                _render_contract(swift_tier="Gone"), encoding="utf-8"
+            )
+            with self.assertRaises(ValueError) as ctx:
+                support_contract.parse_support_contract(contract_path)
+            self.assertIn("unreadable tier", str(ctx.exception))
+            # A tier named after another word is not read by substring.
+            contract_path.write_text(
+                _render_contract(nova_tier="Formerly Beta; now Experimental"),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                support_contract.parse_support_contract(contract_path)
+
+    def test_duplicate_engine_row_and_comment_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            contract_path = Path(tmp) / "docs/SUPPORTED_SURFACE.adoc"
+            contract_path.parent.mkdir(parents=True, exist_ok=True)
+            rendered = _render_contract()
+            row = "| SWIFT\n| Removed\n"
+            self.assertIn(row, rendered)
+            # A commented-out row is not a row.
+            commented = rendered.replace(
+                row,
+                "////\n| SWIFT\n| Experimental\n| x\n| y\n////\n\n" + row,
+            )
+            contract_path.write_text(commented, encoding="utf-8")
+            c = support_contract.parse_support_contract(contract_path)
+            self.assertEqual(c.engine("SWIFT").normalized_tier, "removed")
+            # The same row twice is an error, not "first row wins".
+            doubled = rendered.replace(
+                row, "| SWIFT\n| Experimental\n| x\n| y\n\n" + row
+            )
+            contract_path.write_text(doubled, encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                support_contract.parse_support_contract(contract_path)
+            self.assertIn("two rows", str(ctx.exception))
 
     def test_trailing_pipe_cells_are_stripped_cleanly(self):
         tables = support_contract._parse_asciidoc_tables(
@@ -697,6 +759,47 @@ VIPER was retired (ADR-093 stage 3).
             contract_overrides={"pgwire_tier": "Supported"},
         )
         self.assertEqual(v_pg, [], v_pg)
+
+    def test_stated_tier_must_match_the_contract(self):
+        wrong = [
+            ("docs/05-concepts/e.adoc", "|===\n| Engine\n| Tier\n\n| **NOVA**\n| Beta\n|===\n"),
+            ("docs/01-quick-start/e.md", "| **NOVA** | Beta | Mixed workloads |\n"),
+            ("docs/02-guides/e.md", "NOVA is a Beta engine, production-ready. RAPTOR is experimental.\n"),
+            ("docs/02-guides/e.md", "NOVA is Beta and HELIX is Experimental (demoted 2026-12-24).\n"),
+            ("docs/02-guides/e.md", "Choose NOVA (Beta) for mixed layouts; experimental engines exist.\n"),
+            ("docs/02-guides/e.md", "NOVA is a Supported, production-ready engine. RAPTOR is experimental.\n"),
+            # A page outside the narrative scope still may not state another tier.
+            ("docs/04-operations/index.md", "| Mixed layout | NOVA collection | Beta; measure first |\n"),
+            ("docs/10-quality/benchmarks/P.md", "SST is Supported; NOVA is Beta; RAPTOR is experimental.\n"),
+            ("docs/10-quality/benchmarks/P.md", "NOVA is Beta in this benchmark.\n"),
+        ]
+        for doc_rel, text in wrong:
+            v = self._check_doc_text(
+                doc_rel, text, contract_overrides={"nova_tier": "Experimental"}
+            )
+            self.assertTrue(
+                any("states 'NOVA'" in x and "Experimental" in x for x in v), (text, v)
+            )
+            # The same page is right once the contract says Beta: no guard edit.
+            if "Supported" in text.split("NOVA", 1)[1][:20]:
+                continue
+            v_beta = self._check_doc_text(
+                doc_rel, text, contract_overrides={"nova_tier": "Beta"}
+            )
+            self.assertFalse(any("states 'NOVA'" in x for x in v_beta), (text, v_beta))
+
+        right = [
+            "NOVA is Experimental: measure it against SST first.\n",
+            "NOVA and HELIX are Experimental.\n",
+            "NOVA was Beta then; Experimental since 2026-12-26.\n",
+            "NOVA (Experimental; demoted from Beta on 2026-12-26).\n",
+            "NOVA is supported by the Python SDK as an experimental engine.\n",
+        ]
+        for text in right:
+            v = self._check_doc_text(
+                "docs/02-guides/e.md", text, contract_overrides={"nova_tier": "Experimental"}
+            )
+            self.assertFalse(any("states 'NOVA'" in x for x in v), (text, v))
 
     def test_live_tree_passes_doc_authority(self):
         violations, checked = check_doc_authority.run_check(root=ROOT)

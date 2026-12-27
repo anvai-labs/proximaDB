@@ -29,7 +29,7 @@ superseded copy can be returned (TD-HELIX-3) and TD-HELIX-2 is open; it returns 
 are fixed.
 
 | **NOVA**
-| Beta
+| Experimental
 | Mixed read/write workloads with progressive columnar layout.
 
 | **VIPER**

@@ -326,7 +326,6 @@ does not acquire a support tier merely by appearing in the repository.
 
 === Beta
 
-* **NOVA** - ⚠️ Experimental alternate vector engine.
 * **ORION graph operations** - 🟡 Beta; ORION is a rebuildable projection,
   and graph creation/DDL is REST-only.
 * **Federated SQL** - 🟡 Beta; full PostgreSQL/OLTP/HTAP parity is not
@@ -360,6 +359,7 @@ does not acquire a support tier merely by appearing in the repository.
 
 * **Distributed cluster execution** - ⚠️ Experimental; transport and
   remote execution remain partial. Multi-region operation is not Beta.
+* **NOVA** - ⚠️ Experimental alternate vector engine (demoted from Beta on 2026-12-26; see the support contract's storage engine matrix).
 * **HELIX** - ⚠️ Experimental (demoted from Beta on 2026-12-24; see the support contract's storage engine matrix).
 * **RAPTOR** - ⚠️ Experimental, feature-gated engine; not a supported
   migration target.

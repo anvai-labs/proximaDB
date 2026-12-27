@@ -67,6 +67,34 @@ STATIC_DRIFT_RULES = {
 
 # Non-tier operational invariants (not derived from SUPPORTED_SURFACE rows).
 STATIC_OPERATIONAL_RULES = [
+    # Precedence banners and non-tier statements that no row of the support
+    # contract can supply. They were pinned before the guards were derived
+    # from the contract and stay pinned; none of them names a tier of a row.
+    {
+        "path": "docs/00-product/PRD.adoc",
+        "required_substrings": [
+            "shippable/supported surface is defined by",
+            "status today: not a Supported surface",
+        ],
+    },
+    {
+        "path": "docs/current/VISION.adoc",
+        "required_substrings": [
+            "This document states the *broad, durable vision*",
+        ],
+    },
+    {
+        "path": "docs/10-quality/TECHNICAL_DEBT.adoc",
+        "required_substrings": [
+            "Not a supported surface today (see SUPPORTED_SURFACE)",
+        ],
+    },
+    {
+        "path": "docs/06-internals/GRAPH_ENGINES_GUIDE.adoc",
+        "required_substrings": [
+            "Do not document, demo, or release-note PULSAR or QUASAR as product engines",
+        ],
+    },
     {
         # Keep a historical measurement distinct from the current PAX recall
         # acceptance floor; they come from different paths and evidence.

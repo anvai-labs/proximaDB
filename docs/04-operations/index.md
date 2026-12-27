@@ -298,7 +298,7 @@ worker_threads = 8  # Set to CPU cores
 |----------|--------|-------|
 | Vector and context search | SST collection (pass `"engine": "sst"`) | Supported; `memtable_size_mb = 512` for write-heavy ingestion |
 | Analytical SQL | Relational table + `ALTER TABLE … MATERIALIZE` | Routes to DataFusion over Parquet |
-| Mixed read/write layout | NOVA collection | Beta; measure against SST first |
+| Mixed read/write layout | NOVA collection | Experimental; measure against SST first |
 
 VIPER and SWIFT were removed (ADR-093 stage 3; #2764) and RAPTOR is experimental (its deletion is a
 roadmap gate G2 exit criterion); do not create new collections on them. See the storage engine guide

@@ -120,7 +120,7 @@ flowchart TB
   style DF fill:#9b59b6,color:#fff
 ```
 
-SST is the Supported storage engine and the default: since v0.5.0 a vector collection created without `engine` uses SST (TD-ENGSEL-1). NOVA is Beta and HELIX is Experimental (demoted 2026-12-24)
+SST is the Supported storage engine and the default: since v0.5.0 a vector collection created without `engine` uses SST (TD-ENGSEL-1). NOVA and HELIX are Experimental (HELIX demoted 2026-12-24, NOVA 2026-12-26)
 options. VIPER and SWIFT were removed (ADR-093 stage 3; #2764) — their wire values are rejected. RAPTOR is
 **experimental**, off by default behind the `experimental-engines` cargo feature; its deletion is a
 roadmap exit criterion (gate G2) that is still open. Analytical SQL is not an engine choice: it runs on DataFusion over
@@ -130,7 +130,7 @@ Parquet once a relational table is materialized.
 |--------|------|----------|
 | **SST** | Supported | Real-time ingestion and filtered vector search |
 | **HELIX** | Experimental | Locality-ordered high-dimensional embeddings (measure recall first) |
-| **NOVA** | Beta | Mixed read/write workloads |
+| **NOVA** | Experimental | Mixed read/write workloads (measure against SST first) |
 
 **Why it matters:** start on SST; switch only after measuring a need on your own data
 ([storage engine guide](../05-concepts/storage-engines.adoc)).

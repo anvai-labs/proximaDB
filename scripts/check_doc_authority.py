@@ -75,6 +75,17 @@ SCOPE_GLOBS = [
     "docs/03-api-reference/*.adoc",
 ]
 
+# Pages that state an engine's tier but sit outside the narrative scope above.
+# Only the stated-tier rule (3c) reads them; the other rules keep their scope.
+TIER_ONLY_GLOBS = [
+    "docs/04-operations/*.adoc",
+    "docs/04-operations/*.md",
+    "docs/10-quality/benchmarks/*.adoc",
+    "docs/10-quality/benchmarks/*.md",
+    "docs/06-internals/**/*.adoc",
+    "docs/06-internals/**/*.md",
+]
+
 # In-scope files permitted to mention retired graph engines (retirement/migration context).
 RETIRED_ALLOW = {
     Path("README.adoc"),
@@ -145,11 +156,95 @@ class DerivedRules:
     retired_re: re.Pattern[str] | None
     experimental_terms: dict[str, re.Pattern[str]]
     removed_engines: dict[str, re.Pattern[str]]
+    tiered_engines: dict[str, str]
     supported_count: int
     has_removed_engines: bool
     pgwire_not_supported: bool
     pgwire_tier_display: str
     engine_summary: str
+
+
+STATED_TIER_WORDS = {
+    "supported": "supported",
+    "production-ready": "supported",
+    "production ready": "supported",
+    "beta": "beta",
+    "experimental": "experimental",
+}
+_TIER_ALT = r"(Supported|supported|[Pp]roduction[- ][Rr]eady|Beta|beta|Experimental|experimental)"
+# A clause that reports history ("demoted from Beta", "was Beta then") states no
+# current tier.
+HISTORY_RE = re.compile(
+    r"\b(?:demoted|formerly|previously|was|were|until|since|before|then|used to|no longer|"
+    r"return(?:s|ed)?|becomes?|promot\w+|if|when|once)\b",
+    re.IGNORECASE,
+)
+
+
+SUPPORTED_VERB_RE = re.compile(r"\s+(?:by|on|in|for|only|with|via|through)\b")
+
+
+def _stated_tier_patterns(eng: str) -> list[re.Pattern[str]]:
+    name = rf"(?<![A-Za-z0-9_-]){EMPH}{re.escape(eng)}{EMPH}(?:\s+(?:engine|collection))?{EMPH}"
+    badge = rf"(?:{STATUS_BADGE}\s*)?"
+    tail = r"(?![A-Za-z-])"
+    return [
+        # "NOVA (Beta)", "NOVA - Beta", "NOVA: Beta", "NOVA Beta;", "| NOVA | Beta"
+        re.compile(rf"{name}\s*(?:\(|-|—|–|:|\||,)?\s*{badge}{EMPH}{_TIER_ALT}{tail}"),
+        # "NOVA is Beta", "NOVA is a Beta engine", "NOVA and HELIX are Experimental"
+        re.compile(
+            rf"{name}(?:\s*(?:,|and|&)\s*{EMPH}[A-Z][A-Z0-9]+{EMPH})*\s+(?:is|are)\s+"
+            rf"(?:an?\s+|the\s+)?{badge}{EMPH}{_TIER_ALT}{tail}"
+        ),
+    ]
+
+
+def _find_stated_tier_mismatches(
+    lines: list[str], eng: str, tier: str
+) -> list[tuple[int, str]]:
+    """Lines where a page states a tier for `eng` other than the contract's `tier`."""
+    patterns = _stated_tier_patterns(eng)
+    out: list[tuple[int, str]] = []
+    cell_only = re.compile(
+        rf"^\|\s*{EMPH}{re.escape(eng)}{EMPH}(?:\s+(?:engine|collection))?{EMPH}\s*$"
+    )
+    tier_cell = re.compile(rf"^\|\s*(?:{STATUS_BADGE}\s*)?{EMPH}{_TIER_ALT}(?![A-Za-z-])")
+    in_literal = False
+    for i, line in enumerate(lines):
+        st = line.strip()
+        if st.startswith("```") or st in ("----", "...."):
+            in_literal = not in_literal
+            continue
+        if in_literal:
+            continue
+        stated: str | None = None
+        # AsciiDoc row written one cell per line: "| NOVA" then "| Beta".
+        if cell_only.match(st) and i + 1 < len(lines):
+            m = tier_cell.match(lines[i + 1].strip())
+            if m:
+                stated = m.group(1)
+        if stated is None:
+            for clause in CLAUSE_SPLIT_RE.split(line):
+                for rx in patterns:
+                    m = rx.search(clause)
+                    # History is judged on the statement itself and the words
+                    # leading into it, not on the whole sentence: "NOVA is Beta
+                    # (demoted ...)" still states a tier.
+                    if not m or HISTORY_RE.search(clause[max(0, m.start() - 30) : m.end()]):
+                        continue
+                    # "NOVA is supported by the SDK" uses the verb, not the tier.
+                    if m.group(1) == "supported" and SUPPORTED_VERB_RE.match(clause[m.end() :]):
+                        continue
+                    stated = m.group(1)
+                    break
+                if stated:
+                    break
+        if stated is None:
+            continue
+        got = STATED_TIER_WORDS[stated.lower()]
+        if got != tier:
+            out.append((i + 1, stated))
+    return out
 
 
 def build_rules(contract: SupportContract) -> DerivedRules:
@@ -177,6 +272,11 @@ def build_rules(contract: SupportContract) -> DerivedRules:
         retired_re=retired_re,
         experimental_terms=exp_terms,
         removed_engines=removed_engines,
+        tiered_engines={
+            e.canonical_name: e.normalized_tier
+            for e in contract.engines
+            if e.normalized_tier in ("supported", "beta", "experimental")
+        },
         supported_count=len(contract.supported_storage_engines()),
         has_removed_engines=bool(removed_engines),
         pgwire_not_supported=contract.pgwire_tier() != "supported",
@@ -495,6 +595,40 @@ def _find_removed_engine_misclassifications(
     return sorted(bad_lines)
 
 
+def check_stated_tiers(p: Path, rules: DerivedRules, root: Path = ROOT) -> list[str]:
+    """Rule 3c: a page that states a tier for an engine states the contract's tier."""
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return [f"{rel(p, root)}: could not read: {exc}"]
+    lines = text.splitlines()
+    rel_p = rel(p, root)
+    violations: list[str] = []
+    for eng, tier in rules.tiered_engines.items():
+        for line_no, stated in _find_stated_tier_mismatches(lines, eng, tier):
+            violations.append(
+                f"{rel_p}:{line_no}: states '{eng}' as '{stated}', but "
+                f"docs/SUPPORTED_SURFACE.adoc says {tier.capitalize()} — "
+                f"state the contract's tier or drop the tier"
+            )
+    return violations
+
+
+def tier_only_files(root: Path = ROOT) -> list[Path]:
+    in_scope = set(scope_files(root))
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for pat in TIER_ONLY_GLOBS:
+        for p in sorted(root.glob(pat)):
+            parts = {part.lower() for part in p.relative_to(root).parts}
+            if "archive" in parts or "history" in parts:
+                continue
+            if p.is_file() and p not in seen and p not in in_scope:
+                seen.add(p)
+                out.append(p)
+    return out
+
+
 def check_file(p: Path, rules: DerivedRules, root: Path = ROOT) -> list[str]:
     try:
         text = p.read_text(encoding="utf-8", errors="replace")
@@ -503,6 +637,7 @@ def check_file(p: Path, rules: DerivedRules, root: Path = ROOT) -> list[str]:
     lines = text.splitlines()
     rel_p = rel(p, root)
     violations: list[str] = []
+    violations.extend(check_stated_tiers(p, rules, root=root))
 
     # Rule 1: retired graph engines only in allow-listed files.
     if rules.retired_re is not None and Path(rel_p) not in RETIRED_ALLOW:
@@ -585,6 +720,8 @@ def run_check(
     violations: list[str] = []
     for p in files:
         violations.extend(check_file(p, rules, root=root))
+    for p in tier_only_files(root):
+        violations.extend(check_stated_tiers(p, rules, root=root))
 
     if rules.pgwire_not_supported:
         authority_text = authority.read_text(encoding="utf-8", errors="replace")
