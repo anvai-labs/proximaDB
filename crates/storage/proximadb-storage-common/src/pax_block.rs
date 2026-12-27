@@ -2888,8 +2888,8 @@ impl ScanPredicate {
 /// Reads the segment index from the file tail, then yields the byte slice of
 /// each block that passes the predicate. Callers decode individual stripes via
 /// `PaxBlockReader`.
-pub struct PaxSegmentScanner {
-    data: Vec<u8>,
+pub struct PaxSegmentScanner<B = Vec<u8>> {
+    data: B,
     index: SegmentIndex,
     predicate: ScanPredicate,
     cursor: usize,
@@ -2901,45 +2901,47 @@ impl PaxSegmentScanner {
         let data = std::fs::read(path.as_ref())?;
         Self::from_bytes(data, predicate)
     }
+}
 
-    /// Parse from an in-memory byte slice (useful for WAL replay / testing).
+impl<B: AsRef<[u8]>> PaxSegmentScanner<B> {
+    /// Parse borrowed or owned in-memory segment bytes.
     ///
     /// Mixed-read-safe (ADR-061 amendment): a coalesced-RaBitQ segment
     /// (`SEG_HEADER_MAGIC` head) is parsed from its self-describing footer-index
     /// (the block table there carries absolute offsets); a legacy segment
     /// (`PBLK` head) keeps using `SegmentIndex::locate`. Both feed `next_block`
     /// the same `SegmentIndex` shape.
-    pub fn from_bytes(data: Vec<u8>, predicate: ScanPredicate) -> Result<Self> {
+    pub fn from_bytes(data: B, predicate: ScanPredicate) -> Result<Self> {
+        let bytes = data.as_ref();
         // Validate magic (both layouts tail with SEGMENT_MAGIC).
-        if data.len() < 8 || &data[data.len() - 8..] != SEGMENT_MAGIC {
+        if bytes.len() < 8 || &bytes[bytes.len() - 8..] != SEGMENT_MAGIC {
             bail!("not a valid PAX segment file (bad magic)");
         }
-        let index = if is_coalesced_segment(&data) {
-            Self::parse_coalesced_index(&data)?
+        let index = if is_coalesced_segment(bytes) {
+            let footer = SegmentFooterIndex::locate_in_segment(bytes)?
+                .ok_or_else(|| anyhow::anyhow!("coalesced segment missing footer-index"))?;
+            Self::coalesced_index(&footer)
         } else {
-            let magic_start = data.len() - 8;
-            Self::parse_index(&data[..magic_start])?
+            SegmentIndex::locate(&bytes[..bytes.len() - 8])?
         };
 
-        Ok(Self {
+        Ok(Self::with_index(data, index, predicate))
+    }
+
+    fn with_index(data: B, index: SegmentIndex, predicate: ScanPredicate) -> Self {
+        Self {
             data,
             index,
             predicate,
             cursor: 0,
-        })
-    }
-
-    fn parse_index(before_magic: &[u8]) -> Result<SegmentIndex> {
-        SegmentIndex::locate(before_magic)
+        }
     }
 
     /// Build the block list for a coalesced-RaBitQ segment from its footer-index.
     /// The footer block table carries absolute offsets + row counts; we mirror
     /// them into a `SegmentIndex` (with a row-count-only zone summary) so the
     /// shared `next_block` / `read_records` paths work unchanged.
-    fn parse_coalesced_index(data: &[u8]) -> Result<SegmentIndex> {
-        let footer = SegmentFooterIndex::locate_in_segment(data)?
-            .ok_or_else(|| anyhow::anyhow!("coalesced segment missing footer-index"))?;
+    fn coalesced_index(footer: &SegmentFooterIndex) -> SegmentIndex {
         let blocks = footer
             .blocks
             .iter()
@@ -2950,7 +2952,7 @@ impl PaxSegmentScanner {
                 footer_stats: None,
             })
             .collect();
-        Ok(SegmentIndex { blocks })
+        SegmentIndex { blocks }
     }
 
     /// Legacy best-effort iteration skips invalid blocks. SQL scans should
@@ -2969,6 +2971,7 @@ impl PaxSegmentScanner {
             self.cursor += 1;
             let data = usize::try_from(entry.offset).ok().and_then(|start| {
                 self.data
+                    .as_ref()
                     .get(start..start.checked_add(entry.size as usize)?)
             });
             let Some(data) = data else {
@@ -3056,52 +3059,191 @@ pub fn read_pax_segment_records(
     user_column_keys: &[String],
     tenant_ctx: Option<&str>,
 ) -> Result<Vec<ProximaRecord>> {
-    let mut scanner = PaxSegmentScanner::from_bytes(bytes.to_vec(), ScanPredicate::default())?;
-    let mut recs = scanner.read_records(embedding_model_ids, user_column_keys, tenant_ctx)?;
-    // TD-PAXRG-1 Region C: v4 segments carry the exact tier as a hoisted
-    // region — fill from it FIRST (exact authority) when present.
+    let mut scanner = PaxSegmentScanner::from_bytes(bytes, ScanPredicate::default())?;
+    let mut records = scanner.read_records(embedding_model_ids, user_column_keys, tenant_ctx)?;
     if is_coalesced_segment(bytes)
-        && let Ok(h) = SegmentHeaderPrefix::parse(bytes)
-        && h.c_len > 0
+        && let Ok(header) = SegmentHeaderPrefix::parse(bytes)
     {
-        let region = &bytes[h.c_off as usize..(h.c_off + h.c_len) as usize];
-        if let Ok(exact) = ExactRegion::from_bytes(region) {
-            for (i, rec) in recs.iter_mut().enumerate() {
-                if rec.embeddings.is_empty()
-                    && let Some(v) = exact.decode_row(i)
-                {
-                    rec.embeddings
-                        .push(proximadb_records::EmbeddingCell::new_fp32(
-                            "", "dense", exact.dim, v,
-                        ));
-                }
-            }
+        fill_coalesced_vectors(bytes, &header, &mut records, None)?;
+    }
+    Ok(records)
+}
+
+/// Metadata that the compaction writer needs after releasing an input body.
+/// On coalesced PAX the footer declares the vector tiers and shred columns.
+#[derive(Debug, Default)]
+pub struct PaxCompactionInputFacts {
+    pub exact: bool,
+    pub has_vector_rows: bool,
+    pub rerank_quant: Option<VectorQuant>,
+    pub shred_columns: Vec<proximadb_block_format::ShredColumn>,
+    pub schema_fingerprint: u64,
+}
+
+impl PaxCompactionInputFacts {
+    pub fn from_footer(footer: SegmentFooterIndex, schema_fingerprint: u64) -> Self {
+        Self {
+            exact: footer.has_f32_tier,
+            has_vector_rows: footer.row_count > 0 && footer.embed_dim > 0,
+            rerank_quant: None,
+            shred_columns: footer.shred_field_map,
+            schema_fingerprint,
         }
     }
-    // ADR-065 Region B: blocks without an exact tier are pure row data, so fill
-    // their missing vector from SQ8 by row index. When an exact tier is present,
-    // `FlatRow::from_block_reader` has already materialized it and remains the
-    // canonical value.
-    if is_coalesced_segment(bytes)
-        && let Ok(h) = SegmentHeaderPrefix::parse(bytes)
-        && h.sq8_len > 0
-    {
-        let region = &bytes[h.sq8_off as usize..(h.sq8_off + h.sq8_len) as usize];
-        if let Ok(sq8) = proximadb_block_format::coalesced_sq8::Sq8Region::from_bytes(region) {
-            let dim = sq8.header.dim;
-            for (i, rec) in recs.iter_mut().enumerate() {
-                if rec.embeddings.is_empty()
-                    && let Some(v) = sq8.decode_row(i)
-                {
-                    rec.embeddings
-                        .push(proximadb_records::EmbeddingCell::new_fp32(
-                            "", "dense", dim, v,
-                        ));
-                }
+}
+
+/// Read records and the writer's compaction metadata from the same input.
+/// Damaged blocks are rejected so compaction cannot publish a partial merge.
+pub fn read_pax_segment_for_compaction(
+    bytes: &[u8],
+    embedding_model_ids: &[String],
+    user_column_keys: &[String],
+    tenant_ctx: Option<&str>,
+) -> Result<(Vec<ProximaRecord>, PaxCompactionInputFacts)> {
+    let layout = if is_coalesced_segment(bytes) {
+        let header = SegmentHeaderPrefix::parse(bytes)?;
+        let footer = SegmentFooterIndex::locate_checked_in_segment(bytes, &header)?;
+        Some((header, footer))
+    } else {
+        None
+    };
+    let predicate = ScanPredicate::default();
+    let mut scanner = match &layout {
+        Some((_, footer)) => PaxSegmentScanner::with_index(
+            bytes,
+            PaxSegmentScanner::<&[u8]>::coalesced_index(footer),
+            predicate,
+        ),
+        None => PaxSegmentScanner::from_bytes(bytes, predicate)?,
+    };
+    let mut records = Vec::new();
+    let mut facts = PaxCompactionInputFacts::default();
+    let mut first = true;
+    while let Some(block) = scanner.try_next_block()? {
+        if first {
+            facts.schema_fingerprint = block.header().schema_fingerprint;
+            if layout.is_none() {
+                facts.exact = true;
+                facts.rerank_quant = block_rerank_quant(&block);
             }
+            first = false;
+        }
+        if layout.is_none() {
+            facts.exact &= block.has_exact_vector_authority();
+            facts.has_vector_rows |= block_has_vector_rows(&block);
+        }
+        for flat in FlatRow::from_block_reader(&block)? {
+            records.push(flat.into_record(embedding_model_ids, user_column_keys, tenant_ctx)?);
         }
     }
-    Ok(recs)
+    if let Some((header, footer)) = layout {
+        anyhow::ensure!(
+            records.len() as u64 == footer.row_count,
+            "PAX input row count differs from footer"
+        );
+        fill_coalesced_vectors(bytes, &header, &mut records, Some(&footer))?;
+        facts = PaxCompactionInputFacts::from_footer(footer, facts.schema_fingerprint);
+    }
+    Ok((records, facts))
+}
+
+pub fn block_has_vector_rows(block: &PaxBlockReader<'_>) -> bool {
+    block.row_count() > 0
+        && block.vector_params().entries.iter().any(|entry| {
+            (entry.column_id >= col_id::EMBED_BASE && entry.column_id < col_id::USER_BASE)
+                || entry.column_id >= col_id::RERANK_BASE
+        })
+}
+
+pub fn block_rerank_quant(block: &PaxBlockReader<'_>) -> Option<VectorQuant> {
+    use proximadb_block_format::vparam::{QUANT_FP16, QUANT_RAW_F32};
+    let entry = block.vector_params().get(col_id::RERANK_BASE)?;
+    Some(match entry.quant_kind {
+        QUANT_FP16 => VectorQuant::Fp16,
+        QUANT_RAW_F32 => VectorQuant::RawF32,
+        _ => VectorQuant::Sq8,
+    })
+}
+
+fn fill_coalesced_vectors(
+    bytes: &[u8],
+    header: &SegmentHeaderPrefix,
+    records: &mut [ProximaRecord],
+    footer: Option<&SegmentFooterIndex>,
+) -> Result<()> {
+    let region = |offset: u64, size: u64| -> Result<&[u8]> {
+        let start = usize::try_from(offset)?;
+        let end = usize::try_from(
+            offset
+                .checked_add(size)
+                .ok_or_else(|| anyhow::anyhow!("PAX vector region overflows"))?,
+        )?;
+        bytes
+            .get(start..end)
+            .ok_or_else(|| anyhow::anyhow!("PAX vector region outside input"))
+    };
+    // The exact tier has precedence over the lossy fallback.
+    if header.c_len > 0 {
+        match region(header.c_off, header.c_len).and_then(ExactRegion::from_bytes) {
+            Ok(exact) => {
+                if let Some(footer) = footer {
+                    anyhow::ensure!(
+                        exact.n_rows as u64 == footer.row_count && exact.dim == footer.embed_dim,
+                        "PAX exact region and footer dimensions disagree"
+                    );
+                }
+                for (row, record) in records.iter_mut().enumerate() {
+                    if record.embeddings.is_empty()
+                        && let Some(vector) = exact.decode_row(row)
+                    {
+                        record
+                            .embeddings
+                            .push(proximadb_records::EmbeddingCell::new_fp32(
+                                "", "dense", exact.dim, vector,
+                            ));
+                    }
+                }
+            }
+            Err(error) if footer.is_some() => return Err(error),
+            Err(_) => {}
+        }
+    }
+    if header.sq8_len > 0 {
+        match region(header.sq8_off, header.sq8_len)
+            .and_then(proximadb_block_format::coalesced_sq8::Sq8Region::from_bytes)
+        {
+            Ok(sq8) => {
+                if let Some(footer) = footer {
+                    anyhow::ensure!(
+                        sq8.header.n_rows as u64 == footer.row_count
+                            && sq8.header.dim == footer.embed_dim,
+                        "PAX rerank region and footer dimensions disagree"
+                    );
+                }
+                for (row, record) in records.iter_mut().enumerate() {
+                    if record.embeddings.is_empty()
+                        && let Some(vector) = sq8.decode_row(row)
+                    {
+                        anyhow::ensure!(
+                            !footer.is_some_and(|footer| footer.has_f32_tier),
+                            "PAX exact tier is missing the vector at row {row}"
+                        );
+                        record
+                            .embeddings
+                            .push(proximadb_records::EmbeddingCell::new_fp32(
+                                "",
+                                "dense",
+                                sq8.header.dim,
+                                vector,
+                            ));
+                    }
+                }
+            }
+            Err(error) if footer.is_some() => return Err(error),
+            Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 // ── Compaction (TD-114) ─────────────────────────────────────────────────────────
@@ -3229,6 +3371,76 @@ mod tests {
             updated_at_ns: ts,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn compaction_reads_exact_values_and_writer_metadata_from_the_same_body() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rows: Vec<_> = (0..16)
+            .map(|i| {
+                let mut record = make_record(&format!("row-{i}"), "t", i);
+                record
+                    .embeddings
+                    .push(proximadb_records::EmbeddingCell::new_fp32(
+                        "v",
+                        "dense",
+                        3,
+                        vec![i as f32 + 0.25, -2.5, 3.0],
+                    ));
+                record
+            })
+            .collect();
+        for coalesced in [false, true] {
+            let path = dir.path().join(format!("{coalesced}.pax"));
+            let mut writer = PaxSegmentWriter::new(
+                &path,
+                BlockMode::Pax,
+                BlockCompression::Zstd,
+                "c",
+                73,
+                1,
+                None,
+            )
+            .with_quant(VectorQuant::RaBitQ)
+            .with_coalesced_rabitq(coalesced)
+            .with_rg_layout(coalesced)
+            .with_f32_tier(true)
+            .with_rerank_quant(if coalesced {
+                VectorQuant::Sq8
+            } else {
+                VectorQuant::Fp16
+            });
+            for row in &rows {
+                writer.add_record(row)?;
+            }
+            writer.finish()?;
+
+            let mut bytes = std::fs::read(path)?;
+            let (decoded, facts) = read_pax_segment_for_compaction(&bytes, &[], &[], None)?;
+            assert!(facts.exact && facts.has_vector_rows);
+            assert_eq!(facts.schema_fingerprint, 73);
+            assert_eq!(decoded, read_pax_segment_records(&bytes, &[], &[], None)?);
+            assert_eq!(is_coalesced_segment(&bytes), coalesced);
+            if coalesced {
+                let header = SegmentHeaderPrefix::parse(&bytes)?;
+                assert!(header.c_len > 0);
+                let validity =
+                    header.c_off as usize + exact_region_validity_offset(rows.len(), 0).unwrap();
+                let original = bytes[validity];
+                bytes[validity] &= !1;
+                assert!(read_pax_segment_for_compaction(&bytes, &[], &[], None).is_err());
+                bytes[validity] = original;
+                // Break the header's mirrored footer offset while keeping
+                // the footer and magic valid.
+                bytes[40] ^= 1;
+                assert!(read_pax_segment_for_compaction(&bytes, &[], &[], None).is_err());
+            } else {
+                assert_eq!(facts.rerank_quant, Some(VectorQuant::Fp16));
+                bytes[0] ^= 1;
+                assert!(read_pax_segment_for_compaction(&bytes, &[], &[], None).is_err());
+            }
+        }
+        Ok(())
     }
 
     /// A nullable integer shred stripe stores nulls as an `i64::MIN`

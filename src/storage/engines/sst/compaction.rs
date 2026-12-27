@@ -21,6 +21,7 @@
 
 use super::block_cluster::CollectionModelScope;
 use super::block_format::BlockFormat;
+use super::compaction_input::CompactionInputMetadata;
 use super::compactor_impl::{SstCompactor, ZeroCopyCompactionStats};
 use super::retirement_ledger;
 use crate::core::search::mvcc_resolution::{DeadWinners, MvccResolver};
@@ -36,12 +37,21 @@ use crate::storage::transaction_coordinator::{
     StagingConfig, TransactionCoordinator, TransactionStageType,
 };
 use proximadb_records::ProximaRecord;
+use proximadb_storage_common::pax_block::{
+    PaxCompactionInputFacts, read_pax_segment_for_compaction,
+};
 // Quantization now handled by unified compute module
 // Import unified level-based compaction framework
 use crate::storage::common::compaction_utils::{
     CompactionTaskBuilder, StorageEngineType as CompactionEngineType,
 };
 use crate::storage::common::*;
+
+struct CanonicalCompactionInput {
+    records: Vec<ProximaRecord>,
+    bytes: u64,
+    pax_facts: Option<PaxCompactionInputFacts>,
+}
 
 /// Temporary compatibility structure for level-based compaction task
 #[derive(Debug, Clone)]
@@ -2728,24 +2738,74 @@ impl Compaction {
     /// What a PAX output takes over from its inputs and its collection: the shred
     /// spec and schema fingerprint (TD-FPRUNE-1 A1), and the shared cell model to
     /// classify with (TD-PAXDIR-1 D3).
-    async fn pax_output_inheritance(
+    async fn write_canonical_pax_output(
         &self,
         task: &CompactionTask,
-        collection_id: &str,
-    ) -> (
-        Vec<proximadb_block_format::ShredColumn>,
-        u64,
-        Option<Arc<proximadb_storage_common::centroid_directory::SharedCellSpace>>,
-    ) {
-        let (shred_spec, schema_fingerprint) =
-            Self::extract_shred_spec_and_fingerprint_from_inputs(
-                &self.filesystem_port(),
-                &task.input_files,
-                collection_id,
-            )
+        target: &Path,
+        records: &[ProximaRecord],
+        input_metadata: &CompactionInputMetadata,
+        cache_on_write: crate::core::config::CacheOnWritePolicy,
+    ) -> Result<Option<proximadb_storage_common::pax_block::PaxCacheSeed>> {
+        use super::segment_format::{
+            write_pax_segment_compacted_shredded_with_fingerprint,
+            write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint,
+        };
+        let collection_id = self
+            .extract_collection_id_from_paths(&task.input_files)
+            .unwrap_or_else(|_| "default".to_string());
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(crate::core::StorageError::DiskIO)?;
+        }
+        // TD-COMPACT-2: writer width is the count of embedding columns.
+        let embedding_count = records
+            .iter()
+            .map(|r| r.embeddings.len())
+            .max()
+            .unwrap_or(0);
+        let input_tiers = input_metadata.tiers(embedding_count > 0);
+        let (base_quant, f32_tier) = task.pax_output_encoding(&input_tiers);
+        let schema_fingerprint = input_metadata
+            .schema_fingerprint(&collection_id, false)
             .await;
         let collection_model = self.shared_collection_model(task).await;
-        (shred_spec, schema_fingerprint, collection_model)
+        let _model_scope = CollectionModelScope::enter(collection_model, task.calibration_metric());
+        let result = if cache_on_write.includes_invariants() {
+            write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
+                target,
+                records,
+                &collection_id,
+                schema_fingerprint,
+                embedding_count.max(1),
+                base_quant,
+                input_tiers.rerank_quant,
+                f32_tier,
+                None,
+                cache_on_write.includes_survivors(),
+                &input_metadata.shred_columns,
+                task.output_file.to_str(),
+                task.rg_layout,
+            )
+            .map(|write| write.cache_seed)
+        } else {
+            write_pax_segment_compacted_shredded_with_fingerprint(
+                target,
+                records,
+                &collection_id,
+                schema_fingerprint,
+                embedding_count.max(1),
+                base_quant,
+                input_tiers.rerank_quant,
+                f32_tier,
+                None,
+                &input_metadata.shred_columns,
+                task.output_file.to_str(),
+                task.rg_layout,
+            )
+            .map(|_| None)
+        };
+        result.map_err(|error| {
+            crate::core::StorageError::SstEngine(format!("PAX compaction write failed: {error}"))
+        })
     }
 
     /// TD-PAXDIR-1 D3: the collection's shared cell space for an output in
@@ -3013,25 +3073,26 @@ impl Compaction {
                 "local-spill compaction currently requires PAX-only inputs".to_string(),
             ));
         }
-        let input_tiers = crate::storage::engines::sst::segment_format::pax_compaction_input_tiers(
-            &self.filesystem_port(),
-            &task.input_files,
-        )
-        .await
-        .map_err(|error| {
-            crate::core::StorageError::SstEngine(format!(
-                "local-spill compaction aborted, inputs kept: {error}"
-            ))
-        })?;
-        let f32_tier = match task.resolved_vector_quant() {
-            VectorQuant::RaBitQ => input_tiers.f32_tier,
-            VectorQuant::RawF32 if input_tiers.f32_tier => true,
-            // Delete markers only: there is no vector to keep exact.
-            VectorQuant::RawF32 if !input_tiers.carries_vectors => false,
-            VectorQuant::RawF32 => return Ok(Err(CompactionDeclineReason::SpillInputsNotExact)),
+        match task.resolved_vector_quant() {
+            VectorQuant::RaBitQ => {}
+            VectorQuant::RawF32 => {
+                let tiers = super::segment_format::pax_compaction_input_tiers(
+                    &self.filesystem_port(),
+                    &task.input_files,
+                )
+                .await
+                .map_err(|error| {
+                    crate::core::StorageError::SstEngine(format!(
+                        "local-spill compaction aborted, inputs kept: {error}"
+                    ))
+                })?;
+                if tiers.carries_vectors && !tiers.f32_tier {
+                    return Ok(Err(CompactionDeclineReason::SpillInputsNotExact));
+                }
+            }
             _ => return Ok(Err(CompactionDeclineReason::SpillBaseQuantUnsupported)),
-        };
-        self.perform_local_spill_compaction_admitted(task, plan, f32_tier)
+        }
+        self.perform_local_spill_compaction_admitted(task, plan)
             .await
             .map(Ok)
     }
@@ -3040,7 +3101,6 @@ impl Compaction {
         &self,
         task: &SstCompactionTask,
         plan: CompactionResourcePlan,
-        f32_tier: bool,
     ) -> Result<EnhancedSstCompactionStats> {
         use crate::storage::engines::sst::compaction_spill::{
             ExternalClusterOutput, ExternalMvccOutput, SpillTaskScratch, cluster_external_mvcc,
@@ -3052,16 +3112,6 @@ impl Compaction {
             Mvcc(ExternalMvccOutput),
         }
 
-        if compaction_output_format(&task.input_files) != BlockFormat::PaxBlock
-            || task
-                .input_files
-                .iter()
-                .any(|path| path.extension().and_then(|value| value.to_str()) != Some("pax"))
-        {
-            return Err(crate::core::StorageError::SstEngine(
-                "local-spill compaction currently requires PAX-only inputs".to_string(),
-            ));
-        }
         let scratch_owner = self.spill_scratch_owner.as_ref().ok_or_else(|| {
             crate::core::StorageError::SstEngine(
                 "local-spill execution has no process-owned scratch namespace".to_string(),
@@ -3141,7 +3191,7 @@ impl Compaction {
         #[cfg(not(feature = "cold-deletion-vectors"))]
         let deleted_positions: Vec<std::collections::HashSet<u32>> = Vec::new();
 
-        let (winners, input_stats) = resolve_external_mvcc_from_segments(
+        let (winners, input_stats, input_metadata) = resolve_external_mvcc_from_segments(
             self.filesystem_factory.as_ref(),
             &input_paths,
             &scratch_root,
@@ -3160,6 +3210,15 @@ impl Compaction {
                 "local-spill ranged MVCC pass failed: {error}"
             ))
         })?;
+        let input_tiers = input_metadata.tiers(true);
+        if task.resolved_vector_quant() == proximadb_block_format::VectorQuant::RawF32
+            && input_tiers.carries_vectors
+            && !input_tiers.f32_tier
+        {
+            return Err(crate::core::StorageError::SstEngine(
+                "local-spill inputs no longer supply the admitted exact tier".to_string(),
+            ));
+        }
         let mvcc_stats = *winners.stats();
         memtrace.stage(
             "spill_mvcc_resolved",
@@ -3332,24 +3391,14 @@ impl Compaction {
                 SpillOrdering::Ivf(output) => Some(output.model().clone()),
                 SpillOrdering::Mvcc(_) => None,
             };
-            // TD-PAXRG-1 / TD-READFID-2: the exact tier was resolved by the
-            // spill entry from the inputs (intersection rule, port reads).
-            // Resolve schema_fingerprint via catalog lookup or bounded 64-byte
-            // ranged header reads (NEVER full-object read_object_bytes in spill).
-            let port = self.filesystem_port();
-            let schema_fingerprint =
-                crate::storage::engines::sst::segment_format::resolve_compaction_schema_fingerprint_bounded(
-                    &port,
-                    &task.input_files,
-                    &collection_id,
-                )
+            let schema_fingerprint = input_metadata
+                .schema_fingerprint(&collection_id, true)
                 .await;
-            let shred_spec =
-                if crate::storage::engines::sst::segment_format::filter_region_write_enabled() {
-                    Self::extract_shred_spec_from_inputs(&port, &task.input_files).await
-                } else {
-                    Vec::new()
-                };
+            let shred_spec = if super::segment_format::filter_region_write_enabled() {
+                input_metadata.shred_columns
+            } else {
+                Vec::new()
+            };
             let mut writer =
                 crate::storage::engines::sst::segment_format::pax_spill_compaction_writer(
                     Path::new(staged.local_path()),
@@ -3358,7 +3407,7 @@ impl Compaction {
                     schema_fingerprint,
                     1,
                     proximadb_block_format::VectorQuant::Sq8,
-                    f32_tier,
+                    input_tiers.f32_tier,
                     // TD-PAXRG-1: honour the producer-resolved rg switch
                     // (tag > env > default), as the canonical arms now do.
                     task.rg_layout.unwrap_or_else(
@@ -3743,6 +3792,7 @@ impl Compaction {
         // fields, and then re-expanded the same corpus for MVCC and writing.
         let mut all_records: Vec<ProximaRecord> = Vec::new();
         let mut bytes_read = 0u64;
+        let mut input_metadata = CompactionInputMetadata::default();
 
         debug!(
             "🚀 UNIFIED: Merging {} input files for level {} (canonical record path)",
@@ -3757,26 +3807,19 @@ impl Compaction {
             let input_path = input_file.to_string_lossy();
 
             match self.read_all_records_from_file_unified(&input_path).await {
-                Ok(records) => {
-                    // Per-file checkpoint: catches reader-side residue (decoded
-                    // blocks, whole-file byte copies) accumulating across files.
+                Ok(CanonicalCompactionInput {
+                    records,
+                    bytes,
+                    pax_facts,
+                }) => {
                     memtrace.stage("input_file_read", records.len());
                     info!(
                         "✅ Extracted {} canonical records from {}",
                         records.len(),
                         input_path
                     );
-                    // TD-COMPACT-1 S2: resolve metadata from the URL's backend.
-                    // A task may contain `az://`, `s3://`, or `file://` inputs;
-                    // pinning this call to the local filesystem made cloud
-                    // throughput report zero even though the read succeeded.
-                    match self.filesystem_factory.metadata(&input_path).await {
-                        Ok(metadata) => bytes_read += metadata.size,
-                        Err(error) => warn!(
-                            "compaction throughput: cannot size input {input_path}: {error} \
-                             (bytes_read will under-report)"
-                        ),
-                    }
+                    bytes_read += bytes;
+                    input_metadata.observe(input_file, pax_facts);
 
                     if records.is_empty() {
                         warn!("No records extracted from SST file: {}", input_path);
@@ -4008,113 +4051,15 @@ impl Compaction {
                 // re-emits PAX for non-Arrow output (unreachable here anyway, since
                 // `compaction_output_format` never returns ProximaBlocks).
                 BlockFormat::PaxBlock | BlockFormat::ProximaBlocks => {
-                    // P3 Phase E: compact to a `.pax` segment, re-encoding the merged
-                    // records with RaBitQ. Mixed-read-safe — source segments may be
-                    // legacy `.sst` or `.pax` (canonical records already merged them); the
-                    // rewrite emits the configured PAX format. The output filename is
-                    // format-aware (`.pax`) via `generate_output_file_path`, so
-                    // discovery + the cascade dispatch route it correctly.
-                    let collection_id = self
-                        .extract_collection_id_from_paths(&task.input_files)
-                        .unwrap_or_else(|_| "default".to_string());
-                    if let Some(parent) = staging_file_path.parent() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(crate::core::StorageError::DiskIO)?;
-                    }
-                    // TD-READFID-2: the exact tier (intersection rule) and the
-                    // source tier-2 rerank quant (SQ8/FP16/f32) are read from the
-                    // inputs through the filesystem port — inputs are storage
-                    // URLs, which `std::fs` cannot open.
-                    // A probe READ failure aborts here, before any output is
-                    // written or any input retired: classifying it as "not
-                    // exact" would publish a tierless output and delete the
-                    // only exact copies (TD-READFID-2 review).
-                    let input_tiers = crate::storage::engines::sst::segment_format::pax_compaction_input_tiers_for_records(
-                        &self.filesystem_port(),
-                        &task.input_files,
-                        &records,
-                    )
-                    .await
-                    .map_err(|error| {
-                        crate::core::StorageError::SstEngine(format!(
-                            "compaction aborted, inputs kept: {error}"
-                        ))
-                    })?;
-                    let rerank_quant = input_tiers.rerank_quant;
-                    // TD-READFID-2 review: the collection's base quant, resolved
-                    // exactly as flush resolves it (never a hardcoded RaBitQ).
-                    let (base_quant, f32_tier) = task.pax_output_encoding(&input_tiers);
-                    // TD-COMPACT-2 root cause: this argument is the collection's
-                    // embedding-MODALITY count, not the record count. Passing
-                    // `records.len()` made the block writer allocate one embedding
-                    // column buffer PER RECORD (105k columns for a 105k-record
-                    // compaction → ~40 GB of untracked per-block row buffers and
-                    // ~42 s/block serializing all-null stripes). Derive it from the
-                    // merged records (compaction has no collection config in hand).
-                    let embedding_count = records
-                        .iter()
-                        .map(|r| r.embeddings.len())
-                        .max()
-                        .unwrap_or(1)
-                        .max(1);
-                    // TD-FPRUNE-1 A1: preserve the shredded filterable-tag columns
-                    // across compaction. Rebuild the P-Shred spec from an input
-                    // segment's SELF-DESCRIBING footer `shred_field_map` (no catalog
-                    // / schema in hand at compaction). The merged records keep their
-                    // `props` (ADR-055), so re-shred with the same spec reproduces
-                    // the columns. Empty (legacy/non-shredded inputs) ⇒ byte-identical.
-                    let (shred_spec, schema_fingerprint, collection_model) =
-                        self.pax_output_inheritance(task, &collection_id).await;
-                    // Scoped to the synchronous write below.
-                    let model_scope =
-                        CollectionModelScope::enter(collection_model, task.calibration_metric());
-                    if cache_on_write.includes_invariants() {
-                        let write = crate::storage::engines::sst::segment_format::
-                            write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
-                                &staging_file_path,
-                                &records,
-                                &collection_id,
-                                schema_fingerprint,
-                                embedding_count,
-                                base_quant,
-                                rerank_quant,
-                                f32_tier,
-                                None,
-                                cache_on_write.includes_survivors(),
-                                &shred_spec,
-                                task.output_file.to_str(),
-                                task.rg_layout)
-                            .map_err(|e| {
-                                crate::core::StorageError::SstEngine(format!(
-                                    "PAX compaction write failed: {e}"
-                                ))
-                            })?;
-                        pax_cache_seed = write.cache_seed;
-                    } else {
-                        crate::storage::engines::sst::segment_format::write_pax_segment_compacted_shredded_with_fingerprint(
+                    pax_cache_seed = self
+                        .write_canonical_pax_output(
+                            task,
                             &staging_file_path,
                             &records,
-                            &collection_id,
-                            schema_fingerprint,
-                            embedding_count,
-                            base_quant,
-                            rerank_quant,
-                            f32_tier,
-                            None,
-                            &shred_spec,
-                            task.output_file.to_str(),
-                            task.rg_layout)
-                        .map_err(|e| {
-                            crate::core::StorageError::SstEngine(format!(
-                                "PAX compaction write failed: {e}"
-                            ))
-                        })?;
-                    }
-                    drop(model_scope);
-                    info!(
-                        "✅ COMPACTION: Wrote {} records to PAX segment",
-                        records.len()
-                    );
+                            &input_metadata,
+                            cache_on_write,
+                        )
+                        .await?;
                 }
                 BlockFormat::ArrowBlock => {
                     // Use ArrowBlockWriter for Arrow IPC format
@@ -4203,101 +4148,15 @@ impl Compaction {
                 // M1-3 (ADR-049): ProximaBlocks is folded into PaxBlock — see the
                 // atomic arm above (legacy `.sst` streaming write retired).
                 BlockFormat::PaxBlock | BlockFormat::ProximaBlocks => {
-                    // P3 Phase E: compact to a `.pax` segment (re-encode RaBitQ).
-                    // See the atomic arm above; this is the non-atomic direct-write path.
-                    let collection_id = self
-                        .extract_collection_id_from_paths(&task.input_files)
-                        .unwrap_or_else(|_| "default".to_string());
-                    if let Some(parent) = task.output_file.parent() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(crate::core::StorageError::DiskIO)?;
-                    }
-                    // TD-READFID-2: the exact tier (intersection rule) and the
-                    // source tier-2 rerank quant (SQ8/FP16/f32) are read from the
-                    // inputs through the filesystem port — inputs are storage
-                    // URLs, which `std::fs` cannot open.
-                    // A probe READ failure aborts here, before any output is
-                    // written or any input retired: classifying it as "not
-                    // exact" would publish a tierless output and delete the
-                    // only exact copies (TD-READFID-2 review).
-                    let input_tiers = crate::storage::engines::sst::segment_format::pax_compaction_input_tiers_for_records(
-                        &self.filesystem_port(),
-                        &task.input_files,
-                        &records,
-                    )
-                    .await
-                    .map_err(|error| {
-                        crate::core::StorageError::SstEngine(format!(
-                            "compaction aborted, inputs kept: {error}"
-                        ))
-                    })?;
-                    let rerank_quant = input_tiers.rerank_quant;
-                    // TD-READFID-2 review: the collection's base quant, resolved
-                    // exactly as flush resolves it (never a hardcoded RaBitQ).
-                    let (base_quant, f32_tier) = task.pax_output_encoding(&input_tiers);
-                    // TD-COMPACT-2 root cause: embedding-MODALITY count, not the
-                    // record count — see the atomic-path call above.
-                    let embedding_count = records
-                        .iter()
-                        .map(|r| r.embeddings.len())
-                        .max()
-                        .unwrap_or(1)
-                        .max(1);
-                    // TD-FPRUNE-1 A1: preserve shredded filterable-tag columns across
-                    // compaction (see the atomic arm above) — rebuild the spec from an
-                    // input segment's self-describing footer.
-                    let (shred_spec, schema_fingerprint, collection_model) =
-                        self.pax_output_inheritance(task, &collection_id).await;
-                    // Scoped to the synchronous write below.
-                    let model_scope =
-                        CollectionModelScope::enter(collection_model, task.calibration_metric());
-                    if cache_on_write.includes_invariants() {
-                        let write = crate::storage::engines::sst::segment_format::
-                            write_pax_segment_compacted_with_cache_seed_shredded_with_fingerprint(
-                                &task.output_file,
-                                &records,
-                                &collection_id,
-                                schema_fingerprint,
-                                embedding_count,
-                                base_quant,
-                                rerank_quant,
-                                f32_tier,
-                                None,
-                                cache_on_write.includes_survivors(),
-                                &shred_spec,
-                                task.output_file.to_str(),
-                                task.rg_layout)
-                            .map_err(|e| {
-                                crate::core::StorageError::SstEngine(format!(
-                                    "PAX compaction write failed: {e}"
-                                ))
-                            })?;
-                        pax_cache_seed = write.cache_seed;
-                    } else {
-                        crate::storage::engines::sst::segment_format::write_pax_segment_compacted_shredded_with_fingerprint(
+                    pax_cache_seed = self
+                        .write_canonical_pax_output(
+                            task,
                             &task.output_file,
                             &records,
-                            &collection_id,
-                            schema_fingerprint,
-                            embedding_count,
-                            base_quant,
-                            rerank_quant,
-                            f32_tier,
-                            None,
-                            &shred_spec,
-                            task.output_file.to_str(),
-                            task.rg_layout)
-                        .map_err(|e| {
-                            crate::core::StorageError::SstEngine(format!(
-                                "PAX compaction write failed: {e}"
-                            ))
-                        })?;
-                    }
-                    drop(model_scope);
-                    info!(
-                        "✅ COMPACTION (non-atomic): Wrote {} records to PAX segment",
-                        records.len()
-                    );
+                            &input_metadata,
+                            cache_on_write,
+                        )
+                        .await?;
                 }
                 BlockFormat::ArrowBlock => {
                     // Use ArrowBlockWriter for Arrow IPC format
@@ -4582,157 +4441,62 @@ impl Compaction {
         collection_dir.join(filename)
     }
 
-    /// TD-FPRUNE-1 A1: rebuild the P-Shred `(name, col-id)` spec from the input
-    /// segments' SELF-DESCRIBING footer `shred_field_map` so compaction preserves
-    /// the shredded filterable-tag user-columns (footer filter-pruning survives
-    /// L1/L2). Compaction has no catalog/schema in hand — the segment footer is
-    /// the authority. Reads input footers in order and takes the FIRST non-empty
-    /// map (all L0 flushes of one collection share the same filterable schema; a
-    /// full union across inputs is a robustness follow-up for cross-flush schema
-    /// evolution). Any read/parse failure ⇒ empty spec (byte-identical, no shred),
-    /// never a compaction failure.
-    async fn extract_shred_spec_from_inputs(
-        factory: &Arc<dyn proximadb_storage_ports::FilesystemPort>,
-        input_files: &[PathBuf],
-    ) -> Vec<proximadb_block_format::ShredColumn> {
-        use crate::storage::engines::sst::segment_format::read_coalesced_segment_footer;
-
-        for input in input_files {
-            if let Ok(Some(footer)) =
-                read_coalesced_segment_footer(factory, &input.to_string_lossy()).await
-                && !footer.shred_field_map.is_empty()
-            {
-                // Preserve declared types for residual tails. Older maps
-                // provide untyped columns and keep the complete tail.
-                return footer.shred_field_map;
-            }
-        }
-        Vec::new()
-    }
-
-    async fn extract_shred_spec_and_fingerprint_from_inputs(
-        factory: &Arc<dyn proximadb_storage_ports::FilesystemPort>,
-        input_files: &[PathBuf],
-        collection_id: &str,
-    ) -> (Vec<proximadb_block_format::ShredColumn>, u64) {
-        use crate::storage::engines::sst::segment_format::{
-            merge_input_schema_fingerprints, read_pax_schema_fingerprint_bounded,
-        };
-        let shred_spec = Self::extract_shred_spec_from_inputs(factory, input_files).await;
-        let mut fingerprints = Vec::with_capacity(input_files.len());
-        for input in input_files {
-            let url = input.to_string_lossy();
-            if let Ok(fp) = read_pax_schema_fingerprint_bounded(factory, &url).await {
-                fingerprints.push(fp);
-            }
-        }
-        // Inspect ALL inputs for agreement: if evolved inputs carry differing
-        // non-zero fingerprints, resolve the authoritative fingerprint from the
-        // catalog or fall back to 0 (never stamp an older stale fingerprint).
-        let schema_fingerprint = match merge_input_schema_fingerprints(fingerprints) {
-            Some(fp) => fp,
-            None => {
-                crate::storage::persistence::write_ahead_log::resolve_collection_meta_by_id_from_catalog(
-                    collection_id,
-                )
-                .await
-                .map(|meta| meta.schema_fingerprint)
-                .unwrap_or(0)
-            }
-        };
-        (shred_spec, schema_fingerprint)
-    }
-
-    /// 🚀 NEW: Read all records from SSTable using unified reader with compaction optimizations
+    /// Read an input once. The PAX body also supplies its size and writer metadata.
     async fn read_all_records_from_file_unified(
         &self,
         file_path: &str,
-    ) -> Result<Vec<ProximaRecord>> {
-        info!(
-            "🔥 COMPACTION UNIFIED: Reading {} with optimized strategy",
-            file_path
-        );
-
-        // Mixed-read: decode a PAX segment via the canonical inverse
-        // (`read_segment_records` — handles the legacy-block, coalesced v1
-        // AND two-level v3 layouts, including the Region-B vector overlay).
-        // The unified SSTable reader below predates the coalesced layout
-        // ("Invalid SSTable magic marker"), which made the ARMED compaction of
-        // coalesced `.pax` L0s a silent no-op: 0 records collected, the
-        // empty-merge early return reported success, inputs stayed unmerged —
-        // caught by the TD-RDSTRAT-8 production-trigger route proof. Non-PAX
-        // inputs fall through to the unified reader unchanged.
-        //
-        // Bytes come through the sanctioned URL→bytes boundary (#1082
-        // `read_object_bytes`), so a cloud-hosted `.pax` L0 reads through the
-        // FileSystem — never `tokio::fs::read` on a raw scheme path (the
-        // URL-string-strip class #1082 removed; would be silent data loss here
-        // since false-success compaction deletes the input segments).
-        if file_path.ends_with(proximadb_storage_common::pax_block::PAX_SEGMENT_EXT)
-            && let Ok(bytes) = crate::storage::engines::sst::staged_write::read_object_bytes(
+    ) -> Result<CanonicalCompactionInput> {
+        use proximadb_storage_common::segment_layout::is_coalesced_segment;
+        if file_path.ends_with(proximadb_storage_common::pax_block::PAX_SEGMENT_EXT) {
+            let bytes = crate::storage::engines::sst::staged_write::read_object_bytes(
                 &self.filesystem_port(),
                 file_path,
             )
             .await
-            && crate::storage::engines::sst::segment_format::SegmentFormat::detect(&bytes)
-                == crate::storage::engines::sst::segment_format::SegmentFormat::Pax
-        {
-            let records = crate::storage::engines::sst::segment_format::read_segment_records(
-                &bytes,
-                &[],
-                &[],
-                None,
-            )
-            .map_err(|e| {
+            .map_err(|error| {
                 crate::core::StorageError::SstEngine(format!(
-                    "PAX compaction read failed for {file_path}: {e}"
+                    "read compaction input {file_path}: {error}"
                 ))
             })?;
-            info!(
-                "✅ COMPACTION UNIFIED: Read {} records from PAX segment {}",
-                records.len(),
-                file_path
-            );
-            return Ok(records);
+            if is_coalesced_segment(&bytes)
+                || bytes.starts_with(&proximadb_block_format::BLOCK_MAGIC)
+            {
+                let (records, pax_facts) = read_pax_segment_for_compaction(&bytes, &[], &[], None)
+                    .map_err(|error| {
+                        crate::core::StorageError::SstEngine(format!(
+                            "PAX compaction read failed for {file_path}: {error}"
+                        ))
+                    })?;
+                return Ok(CanonicalCompactionInput {
+                    records,
+                    bytes: bytes.len() as u64,
+                    pax_facts: Some(pax_facts),
+                });
+            }
         }
 
-        // Use compaction-optimized reading strategy
-        match self
+        // The legacy reader returns records without the source object's length.
+        let records = self
             .unified_reader
             .read_all_records_for_compaction(&[file_path.to_string()])
             .await
-        {
-            Ok(records) => {
-                info!(
-                    "✅ COMPACTION UNIFIED: Successfully read {} records from {}",
-                    records.len(),
-                    file_path
-                );
-
-                // Debug: print sample records
-                for (i, record) in records.iter().take(3).enumerate() {
-                    debug!(
-                        "  UNIFIED Record {}: id={:?}, vector_len={}, metadata_len={}",
-                        i,
-                        record.oid,
-                        record
-                            .embeddings
-                            .first()
-                            .map_or(0, |embedding| embedding.values.len()),
-                        record.props.len()
-                    );
-                }
-
-                Ok(records)
+            .map_err(|error| {
+                crate::core::StorageError::SstEngine(format!(
+                    "unified reader failed for {file_path}: {error}"
+                ))
+            })?;
+        let bytes = match self.filesystem_factory.metadata(file_path).await {
+            Ok(metadata) => metadata.size,
+            Err(error) => {
+                warn!(file_path, %error, "cannot account for compaction input size");
+                0
             }
-            Err(e) => {
-                warn!("❌ COMPACTION UNIFIED: Failed to read {}: {}", file_path, e);
-                Err(crate::core::StorageError::SstEngine(format!(
-                    "Unified reader failed for {}: {}",
-                    file_path, e
-                )))
-            }
-        }
+        };
+        Ok(CanonicalCompactionInput {
+            records,
+            bytes,
+            pax_facts: None,
+        })
     }
 
     /// What `task` does with an id whose newest copy is dead (TD-MVCCRES-3). Only a compaction of every

@@ -28,7 +28,8 @@ use proximadb_block_format::{BlockCompression, BlockMode, RankMetric, VectorQuan
 use proximadb_cache::{CacheKind, L2CacheStats, L2Class, PersistentByteStore, canonical_location};
 use proximadb_records::ProximaRecord;
 use proximadb_storage_common::pax_block::{
-    PaxSegmentScanner, PaxSegmentWriter, SEGMENT_MAGIC, ScanPredicate, SegmentMeta,
+    PaxCompactionInputFacts, PaxSegmentScanner, PaxSegmentWriter, SEGMENT_MAGIC, ScanPredicate,
+    SegmentMeta, block_has_vector_rows, block_rerank_quant,
 };
 // These are now used only by this module's `#[cfg(test)]` suite — the
 // detection (`SegmentFormat` / `is_pax_segment`) and the PAX-decode body they
@@ -1025,13 +1026,6 @@ pub struct PaxCompactionInputTiers {
     pub carries_vectors: bool,
 }
 
-/// What one `.pax` compaction input declares about its vector tiers.
-struct PaxInputTierProbe {
-    exact: bool,
-    rerank_quant: Option<VectorQuant>,
-    has_vector_rows: bool,
-}
-
 /// Resolve [`PaxCompactionInputTiers`] for a compaction task's inputs.
 ///
 /// TD-READFID-2: inputs arrive as storage URLs (`file://{abs}` from
@@ -1057,43 +1051,16 @@ pub async fn pax_compaction_input_tiers(
     port: &std::sync::Arc<dyn proximadb_storage_ports::FilesystemPort>,
     input_files: &[std::path::PathBuf],
 ) -> anyhow::Result<PaxCompactionInputTiers> {
-    let mut saw_pax = false;
-    let mut all_exact = true;
-    let mut carries_vectors = false;
-    let mut rerank_quant: Option<VectorQuant> = None;
-    for f in input_files {
-        match f.extension().and_then(|e| e.to_str()) {
-            Some("pax") => {}
-            Some("sst") | None => {
-                carries_vectors = true;
-                continue;
-            }
-            Some(_) => {
-                carries_vectors = true;
-                all_exact = false;
-                continue;
-            }
-        }
-        let url = f.to_string_lossy();
-        let probe = probe_pax_input_tiers(port, &url).await?;
-        if !probe.has_vector_rows {
-            // A vectorless PAX segment (e.g. a recovery-replayed tombstone-only
-            // segment) carries no vector values to lose precision on and must
-            // neither poison `all_exact` nor claim exactness on its own.
-            continue;
-        }
-        saw_pax = true;
-        carries_vectors = true;
-        all_exact &= probe.exact;
-        if rerank_quant.is_none() {
-            rerank_quant = probe.rerank_quant;
-        }
+    let mut metadata = super::compaction_input::CompactionInputMetadata::default();
+    for path in input_files {
+        let facts = if path.extension().and_then(|extension| extension.to_str()) == Some("pax") {
+            Some(probe_pax_input_tiers(port, &path.to_string_lossy()).await?)
+        } else {
+            None
+        };
+        metadata.observe(path, facts);
     }
-    Ok(PaxCompactionInputTiers {
-        f32_tier: saw_pax && all_exact,
-        rerank_quant: rerank_quant.unwrap_or(VectorQuant::Sq8),
-        carries_vectors,
-    })
+    Ok(metadata.tiers(true))
 }
 
 /// [`pax_compaction_input_tiers`] for a canonical compaction that already holds
@@ -1119,18 +1086,14 @@ pub async fn pax_compaction_input_tiers_for_records(
 async fn probe_pax_input_tiers(
     port: &std::sync::Arc<dyn proximadb_storage_ports::FilesystemPort>,
     url: &str,
-) -> anyhow::Result<PaxInputTierProbe> {
+) -> anyhow::Result<PaxCompactionInputFacts> {
     match read_coalesced_segment_footer(port, url).await {
         // Coalesced: the footer is the authoritative tier declaration and the
         // rerank column is hoisted out of blocks (Region B, SQ8) — identical to
         // what `pax_segment_has_exact_vector_authority` and a block-0 probe of
         // the whole object would conclude.
         Ok(Some(footer)) => {
-            return Ok(PaxInputTierProbe {
-                exact: footer.has_f32_tier,
-                rerank_quant: None,
-                has_vector_rows: footer.row_count > 0 && footer.embed_dim > 0,
-            });
+            return Ok(PaxCompactionInputFacts::from_footer(footer, 0));
         }
         Ok(None) => {}
         Err(error) => {
@@ -1152,10 +1115,11 @@ async fn probe_pax_input_tiers(
             );
             anyhow::anyhow!("compaction tier probe could not read input {url}: {error}")
         })?;
-    Ok(PaxInputTierProbe {
+    Ok(PaxCompactionInputFacts {
         exact: pax_segment_has_exact_vector_authority(&bytes),
         has_vector_rows: pax_segment_has_vector_rows(&bytes),
         rerank_quant: pax_segment_rerank_quant(bytes),
+        ..Default::default()
     })
 }
 
@@ -1198,43 +1162,6 @@ pub(crate) async fn read_coalesced_segment_footer(
         .map_err(|e| anyhow::anyhow!("footer parse for {url}: {e}"))
 }
 
-/// Read ONLY a PAX segment's `BlockHeader.schema_fingerprint` using bounded
-/// ranged reads (never loading the full segment into RAM).
-///
-/// - Coalesced PAX: reads header prefix + footer via
-///   [`read_coalesced_segment_footer`], then fetches `HEADER_SIZE` (64 B) at
-///   `footer.blocks[0].offset`.
-/// - Non-coalesced PAX: fetches `HEADER_SIZE` (64 B) at offset `0`.
-/// - Returns `Ok(0)` for non-PAX / legacy `0` / empty inputs.
-pub(crate) async fn read_pax_schema_fingerprint_bounded(
-    port: &std::sync::Arc<dyn proximadb_storage_ports::FilesystemPort>,
-    url: &str,
-) -> anyhow::Result<u64> {
-    use proximadb_block_format::{BlockHeader, HEADER_SIZE};
-
-    let fs = port
-        .get_filesystem(url)
-        .map_err(|e| anyhow::anyhow!("filesystem for {url}: {e}"))?;
-    let block_offset = match read_coalesced_segment_footer(port, url).await {
-        Ok(Some(footer)) => match footer.blocks.first() {
-            Some(first) => first.offset,
-            None => return Ok(0),
-        },
-        Ok(None) | Err(_) => 0,
-    };
-    let header_bytes = fs
-        .read_range_resident(url, block_offset, HEADER_SIZE as u64)
-        .await
-        .map_err(|e| anyhow::anyhow!("block header read for {url}: {e}"))?;
-    if header_bytes.len() < HEADER_SIZE {
-        return Ok(0);
-    }
-    match BlockHeader::from_bytes(&header_bytes[..HEADER_SIZE]) {
-        Ok(header) => Ok(header.schema_fingerprint),
-        Err(_) => Ok(0),
-    }
-}
-
 /// Merge input segment `schema_fingerprint` values across a compaction batch:
 /// - All zero (legacy) → `Some(0)`.
 /// - All non-zero values identical → `Some(fp)`.
@@ -1259,51 +1186,13 @@ pub(crate) fn merge_input_schema_fingerprints<I: IntoIterator<Item = u64>>(
     Some(agreed.unwrap_or(0))
 }
 
-/// Resolve the authoritative output `schema_fingerprint` for a compaction batch
-/// using ONLY catalog lookup + bounded ranged header reads (never full-object
-/// reads, preserving local-spill compaction's bounded-memory guarantee).
-///
-/// Precedence:
-/// 1. Authoritative catalog schema fingerprint for `collection_id` (zero segment I/O).
-/// 2. Unanimous non-zero `schema_fingerprint` across all `.pax` inputs (via bounded
-///    ranged header reads).
-/// 3. `0` (`LEGACY_SCHEMA_FINGERPRINT_SENTINEL`) when inputs are legacy or carry
-///    conflicting evolved fingerprints with no catalog override.
-pub(crate) async fn resolve_compaction_schema_fingerprint_bounded(
-    port: &std::sync::Arc<dyn proximadb_storage_ports::FilesystemPort>,
-    input_files: &[std::path::PathBuf],
-    collection_id: &str,
-) -> u64 {
-    if let Some(meta) =
-        crate::storage::persistence::write_ahead_log::resolve_collection_meta_by_id_from_catalog(
-            collection_id,
-        )
-        .await
-        && meta.schema_fingerprint != 0
-    {
-        return meta.schema_fingerprint;
-    }
-
-    let mut probed = Vec::with_capacity(input_files.len());
-    for input in input_files {
-        if input.extension().and_then(|e| e.to_str()) != Some("pax") {
-            continue;
-        }
-        let url = input.to_string_lossy();
-        if let Ok(fp) = read_pax_schema_fingerprint_bounded(port, &url).await {
-            probed.push(fp);
-        }
-    }
-    merge_input_schema_fingerprints(probed).unwrap_or(0)
-}
-
 /// Verify both copies of the coalesced footer extent before using complete
 /// bytes for route admission. An overflowing extent cannot authorize a scan.
 pub(super) fn checked_complete_footer(
     bytes: &[u8],
 ) -> Result<Option<proximadb_storage_common::segment_layout::SegmentFooterIndex>> {
     use proximadb_storage_common::segment_layout::{
-        SEG_TAIL_LEN, SegmentFooterIndex, SegmentHeaderPrefix, is_coalesced_segment,
+        SegmentFooterIndex, SegmentHeaderPrefix, is_coalesced_segment,
     };
     if !is_coalesced_segment(bytes) {
         // In-block PAX (also used by current RawF32 writers) has a different
@@ -1322,20 +1211,9 @@ pub(super) fn checked_complete_footer(
         return Ok(None);
     }
     let header = SegmentHeaderPrefix::parse(bytes)?;
-    let tail = bytes
-        .last_chunk::<SEG_TAIL_LEN>()
-        .ok_or_else(|| anyhow::anyhow!("missing PAX trailer"))?;
-    let tail_len = u64::from_le_bytes(tail[..8].try_into()?);
-    anyhow::ensure!(
-        &tail[8..] == SEGMENT_MAGIC
-            && tail_len == header.footer_len
-            && tail_len > 0
-            && header.footer_off.checked_add(tail_len) == Some((bytes.len() - SEG_TAIL_LEN) as u64),
-        "inconsistent PAX footer extent"
-    );
-    let footer = prefetched_slice(bytes, header.footer_off, tail_len)
-        .ok_or_else(|| anyhow::anyhow!("PAX footer outside body"))?;
-    Ok(Some(SegmentFooterIndex::parse(footer)?))
+    Ok(Some(SegmentFooterIndex::locate_checked_in_segment(
+        bytes, &header,
+    )?))
 }
 
 /// True when this PAX segment carries at least one vector row (or cannot be
@@ -1358,21 +1236,13 @@ pub fn pax_segment_has_vector_rows(bytes: &[u8]) -> bool {
         };
         return footer.row_count > 0 && footer.embed_dim > 0;
     }
-    let Ok(mut scanner) = PaxSegmentScanner::from_bytes(bytes.to_vec(), ScanPredicate::default())
-    else {
+    let Ok(mut scanner) = PaxSegmentScanner::from_bytes(bytes, ScanPredicate::default()) else {
         return true;
     };
     loop {
         match scanner.try_next_block() {
-            Ok(Some(reader)) => {
-                let has_vec_col = reader.vector_params().entries.iter().any(|entry| {
-                    (entry.column_id >= col_id::EMBED_BASE && entry.column_id < col_id::USER_BASE)
-                        || entry.column_id >= col_id::RERANK_BASE
-                });
-                if has_vec_col && reader.row_count() > 0 {
-                    return true;
-                }
-            }
+            Ok(Some(reader)) if block_has_vector_rows(&reader) => return true,
+            Ok(Some(_)) => {}
             Ok(None) => return false,
             Err(_) => return true,
         }
@@ -1400,18 +1270,17 @@ pub fn pax_segment_has_exact_vector_authority(bytes: &[u8]) -> bool {
         .flatten()
         .is_some_and(|footer| footer.has_f32_tier);
     }
-    let Ok(mut scanner) = PaxSegmentScanner::from_bytes(bytes.to_vec(), ScanPredicate::default())
-    else {
+    let Ok(mut scanner) = PaxSegmentScanner::from_bytes(bytes, ScanPredicate::default()) else {
         return false;
     };
     let mut saw_block = false;
-    while let Some(reader) = scanner.next_block() {
-        saw_block = true;
-        if !reader.has_exact_vector_authority() {
-            return false;
+    loop {
+        match scanner.try_next_block() {
+            Ok(Some(reader)) if reader.has_exact_vector_authority() => saw_block = true,
+            Ok(Some(_)) | Err(_) => return false,
+            Ok(None) => return saw_block,
         }
     }
-    saw_block
 }
 
 /// True iff `bytes` is a `.pax` SEGMENT whose `EMBED_BASE` column is RaBitQ-coded
@@ -1457,20 +1326,8 @@ pub fn pax_segment_is_coarse_rabitq_without_f32_tier(bytes: &[u8]) -> bool {
 /// compaction PRESERVES a configured FP16/f32 rerank instead of silently
 /// downgrading it to SQ8.
 pub fn pax_segment_rerank_quant(bytes: Vec<u8>) -> Option<VectorQuant> {
-    use proximadb_block_format::vparam::{QUANT_FP16, QUANT_RAW_F32};
-    // Read block 0's column metadata via the segment scanner — a `.pax`
-    // SEGMENT file is `[block(s)][segment_index][SEGMENT_MAGIC]`, so opening
-    // the whole file as a single block misreads the footer. The rerank column
-    // is co-located in every block, so block 0 suffices.
     let mut scanner = PaxSegmentScanner::from_bytes(bytes, ScanPredicate::default()).ok()?;
-    let reader = scanner.next_block()?;
-    let entry = reader.vector_params().get(col_id::RERANK_BASE)?;
-    Some(match entry.quant_kind {
-        QUANT_FP16 => VectorQuant::Fp16,
-        QUANT_RAW_F32 => VectorQuant::RawF32,
-        // SQ8 (the default) or any unknown/reserved kind → Sq8.
-        _ => VectorQuant::Sq8,
-    })
+    block_rerank_quant(&scanner.next_block()?)
 }
 
 /// One scored hit from the coalesced RaBitQ segment scan, reranked against the
