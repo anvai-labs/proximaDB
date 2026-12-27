@@ -580,8 +580,12 @@ impl PaxSplitReader {
                     "PAX block range length mismatch".into(),
                 ));
             }
-            let reader = PaxBlockReader::open(buf)
-                .map_err(|e| DataFusionError::Execution(format!("PAX ranged block open: {e}")))?;
+            let reader = PaxBlockReader::open(buf).map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "PAX block at byte {} cannot be read: {e}",
+                    entry.offset
+                ))
+            })?;
             if reader.header().block_size != entry.size {
                 return Err(DataFusionError::Execution(
                     "PAX block size differs from its index entry".into(),
@@ -918,15 +922,21 @@ impl SplitReader for PaxSplitReader {
         // Ranged path (default-OFF): prune whole blocks off the wire via the index
         // zone summary, fetch only survivors. Falls back to the whole-file read for
         // any segment without a locatable v2 zone index (mixed-read-safe).
+        let of_segment = |e: DataFusionError| {
+            DataFusionError::Execution(format!("PAX scan of {}: {e}", split.file_path))
+        };
         let batches = match if pax_ranged_read_enabled() {
-            self.load_ranged(split, &out_schema).await?
+            self.load_ranged(split, &out_schema)
+                .await
+                .map_err(of_segment)?
         } else {
             None
         } {
             Some(batches) => batches,
             None => {
                 let bytes = self.load_bytes(split).await?;
-                self.decode_segment(&bytes, &out_schema)?
+                self.decode_segment(&bytes, &out_schema)
+                    .map_err(of_segment)?
             }
         };
         if batches.is_empty() {

@@ -241,7 +241,7 @@ async fn verified_payload_projection() {
     let mut bytes = std::fs::read(&path).unwrap();
     let mut scanner =
         PaxSegmentScanner::from_bytes(bytes.clone(), ScanPredicate::default()).unwrap();
-    let block = scanner.next_block().unwrap();
+    let block = scanner.try_next_block().unwrap().unwrap();
     let stripe = block.read_stripe_raw(TITLE).unwrap();
     let start = bytes
         .windows(stripe.len())

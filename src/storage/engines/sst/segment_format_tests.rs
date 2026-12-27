@@ -1880,7 +1880,7 @@ fn coalesced_requested_f32_tier_is_emitted_and_materializes_exact() {
 
     let mut scanner =
         PaxSegmentScanner::from_bytes(bytes.clone(), ScanPredicate::default()).unwrap();
-    while let Some(block) = scanner.next_block() {
+    while let Some(block) = scanner.try_next_block().unwrap() {
         assert!(
             block.vector_params().get(col_id::F32_TIER_BASE).is_some(),
             "every coalesced block must emit the requested exact tier"
@@ -1994,7 +1994,7 @@ async fn coalesced_lossy_segment_does_not_claim_exact_authority_vacuously() {
         "hoisted vectors with no f32 tier are lossy, not vacuously exact"
     );
     let mut scanner = PaxSegmentScanner::from_bytes(bytes, ScanPredicate::default()).unwrap();
-    while let Some(block) = scanner.next_block() {
+    while let Some(block) = scanner.try_next_block().unwrap() {
         assert!(
             !block.has_exact_vector_authority(),
             "a coalesced block with neither base nor exact stripes must not pass vacuously"
@@ -2844,7 +2844,10 @@ fn coalesced_region_and_footer_parse_from_written_segment() {
     // row data, Region D). Region B parses and holds the segment vectors.
     let mut scanner =
         PaxSegmentScanner::from_bytes(bytes.clone(), ScanPredicate::default()).unwrap();
-    let block = scanner.next_block().expect("segment has a block");
+    let block = scanner
+        .try_next_block()
+        .unwrap()
+        .expect("segment has a block");
     let embed = block.vector_params().get(col_id::EMBED_BASE);
     assert!(
         embed.is_none(),

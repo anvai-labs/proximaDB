@@ -2377,6 +2377,176 @@ async fn tier_probe_read_error_aborts_and_keeps_exact_inputs() -> anyhow::Result
     Ok(())
 }
 
+/// Offset and size of a middle data block of a PAX segment.
+fn middle_block(bytes: &[u8]) -> anyhow::Result<(usize, usize)> {
+    use proximadb_storage_common::pax_block::SegmentIndex;
+    use proximadb_storage_common::segment_layout::{SegmentFooterIndex, is_coalesced_segment};
+    let blocks: Vec<(u64, u32)> = if is_coalesced_segment(bytes) {
+        SegmentFooterIndex::locate_in_segment(bytes)?
+            .ok_or_else(|| anyhow::anyhow!("no footer"))?
+            .blocks
+            .iter()
+            .map(|block| (block.offset, block.size))
+            .collect()
+    } else {
+        SegmentIndex::locate(&bytes[..bytes.len() - 8])?
+            .blocks
+            .iter()
+            .map(|block| (block.offset, block.size))
+            .collect()
+    };
+    anyhow::ensure!(blocks.len() > 2, "the fixture needs several blocks");
+    let (offset, size) = blocks[blocks.len() / 2];
+    Ok((offset as usize, size as usize))
+}
+
+/// [`spill_quant_fixture`] with rows large enough that each input has several
+/// blocks: a row group is at least 256 KiB.
+async fn several_blocks_fixture(
+    quant: proximadb_block_format::VectorQuant,
+) -> anyhow::Result<SpillQuantFixture> {
+    use crate::storage::engines::sst::segment_format::write_pax_segment_compacted;
+    let rabitq = proximadb_block_format::VectorQuant::RaBitQ;
+    let sq8 = proximadb_block_format::VectorQuant::Sq8;
+    let fixture = spill_quant_fixture(quant, false, rabitq).await?;
+    for (seed, input) in fixture.inputs.iter().enumerate() {
+        let mut records = spill_quant_records(seed);
+        for record in &mut records {
+            record.props = [(
+                "payload".to_string(),
+                proximadb_records::ProximaTreeNode::Value(proximadb_records::ProximaValue::String(
+                    record.oid.repeat(20 * 1024 / record.oid.len()),
+                )),
+            )]
+            .into_iter()
+            .collect();
+        }
+        let target = Some(1_024);
+        write_pax_segment_compacted(input, &records, "7", 1, quant, sq8, false, target, None)?;
+    }
+    Ok(fixture)
+}
+
+/// A merge that cannot read a part of an input must fail and keep every input.
+/// Publishing the rest and retiring the inputs would delete the unread rows.
+#[tokio::test]
+#[serial]
+async fn a_damaged_input_fails_the_merge_and_keeps_every_input() -> anyhow::Result<()> {
+    use crate::storage::engines::sst::segment_format::read_segment_records;
+    use proximadb_block_format::{HEADER_SIZE, VectorQuant};
+    let mut wrong = Vec::new();
+    for (layout, quant) in [
+        ("coalesced", VectorQuant::RaBitQ),
+        ("in-block", VectorQuant::RawF32),
+    ] {
+        for spill in [false, true] {
+            for damage in ["none", "a block", "first byte"] {
+                let fixture = several_blocks_fixture(quant).await?;
+                let mut bytes = std::fs::read(&fixture.inputs[0])?;
+                match damage {
+                    "a block" => {
+                        let (offset, size) = middle_block(&bytes)?;
+                        bytes[offset + HEADER_SIZE + (size - HEADER_SIZE) / 2] ^= 1;
+                    }
+                    "first byte" => bytes[0] ^= 1,
+                    _ => {}
+                }
+                std::fs::write(&fixture.inputs[0], &bytes)?;
+                let result = if spill {
+                    fixture
+                        .compaction
+                        .perform_compaction_with_plan(&fixture.task, fixture.plan)
+                        .await
+                        .map(|_| ())
+                } else {
+                    fixture
+                        .compaction
+                        .perform_compaction_enhanced(
+                            &fixture.task,
+                            &fixture.compaction.config,
+                            None,
+                            None,
+                        )
+                        .await
+                        .map(|_| ())
+                };
+                let rows = if fixture.output.exists() {
+                    let output = std::fs::read(&fixture.output)?;
+                    Some(read_segment_records(&output, &[], &[], None)?.len())
+                } else {
+                    None
+                };
+                let kept = fixture.inputs.iter().filter(|path| path.exists()).count();
+                let named = match &result {
+                    Err(error) if damage == "a block" => {
+                        let (error, input) = (error.to_string(), &fixture.inputs[0]);
+                        error.contains(&*input.to_string_lossy()) && error.contains("PAX block")
+                    }
+                    _ => true,
+                };
+                let right = if damage == "none" {
+                    result.is_ok() && rows == Some(128) && kept == 0
+                } else {
+                    result.is_err() && rows.is_none() && kept == 2 && named
+                };
+                if !right {
+                    wrong.push(format!(
+                        "{layout}, spill={spill}, damage={damage}: rows {rows:?} of 128, \
+                         {kept} of 2 inputs kept, {result:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Coalesced segments keep the vectors outside the row blocks and join them by
+/// row position. A row must never come back with the vector of another row.
+#[tokio::test]
+#[serial]
+async fn no_row_gets_another_rows_vector_after_a_damaged_block() -> anyhow::Result<()> {
+    use crate::storage::engines::sst::segment_format::read_segment_records;
+    use proximadb_block_format::{HEADER_SIZE, VectorQuant};
+    let fixture = several_blocks_fixture(VectorQuant::RaBitQ).await?;
+    let mut bytes = std::fs::read(&fixture.inputs[0])?;
+    let written: std::collections::HashMap<String, Vec<f32>> = spill_quant_records(0)
+        .into_iter()
+        .map(|record| {
+            (
+                record.oid.clone(),
+                record.embeddings[0].as_fp32_slice().to_vec(),
+            )
+        })
+        .collect();
+    // More than the rounding of the stored vectors, less than a one-block shift.
+    let foreign = |records: &[proximadb_records::ProximaRecord]| {
+        records
+            .iter()
+            .filter(|record| {
+                let read = record.embeddings[0].as_fp32_slice();
+                written[&record.oid]
+                    .iter()
+                    .zip(read.iter())
+                    .any(|(a, b)| (a - b).abs() > 0.02)
+            })
+            .count()
+    };
+    let whole = read_segment_records(&bytes, &[], &[], None)?;
+    assert_eq!((whole.len(), foreign(&whole)), (64, 0));
+    let (offset, size) = middle_block(&bytes)?;
+    bytes[offset + HEADER_SIZE + (size - HEADER_SIZE) / 2] ^= 1;
+    if let Ok(records) = read_segment_records(&bytes, &[], &[], None) {
+        panic!(
+            "read {} of 64 rows without an error; {} carry the vector of another row",
+            records.len(),
+            foreign(&records)
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[serial]
 async fn ownerless_compaction_skips_publication_before_listing() -> anyhow::Result<()> {

@@ -527,8 +527,9 @@ impl<'b> RangedSegmentReader<'b> {
 
         // Phase 3 — decode each block's rows.
         let mut out = Vec::new();
-        for block_bytes in &bodies {
-            let reader = PaxBlockReader::open(block_bytes).map_err(|e| fs_err("open block", e))?;
+        for (block_bytes, range) in bodies.iter().zip(&survivors) {
+            let reader = PaxBlockReader::open(block_bytes)
+                .map_err(|e| fs_err(&format!("open PAX block at byte {}", range.start), e))?;
             for flat in FlatRow::from_block_reader(&reader).map_err(|e| fs_err("flat rows", e))? {
                 out.push(
                     flat.into_record(

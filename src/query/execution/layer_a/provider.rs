@@ -840,7 +840,7 @@ async fn open_segment(
         .await
         .map_err(|e| anyhow::anyhow!("layer A: read segment '{path}' failed: {e}"))?;
     let mut records = read_segment_records(&bytes, &[], &[], None)
-        .with_context(|| format!("layer A: decode segment '{path}'"))?;
+        .map_err(|e| anyhow::anyhow!("layer A: decode segment '{path}': {e:#}"))?;
     records.retain(|r| range.contains(&r.oid));
     records.sort_by(|a, b| a.oid.cmp(&b.oid));
     let chunks: Vec<Result<Conformed>> = records

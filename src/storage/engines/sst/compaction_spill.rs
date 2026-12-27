@@ -742,7 +742,8 @@ pub(crate) async fn resolve_external_mvcc_from_segments(
                     embedding_model_ids,
                     user_column_keys,
                     tenant_ctx,
-                )?;
+                )
+                .map_err(|error| SstError::Compaction(format!("spill input {path}: {error}")))?;
                 stats.legacy_whole_file_fallbacks =
                     stats.legacy_whole_file_fallbacks.saturating_add(1);
                 for (row, record) in records.into_iter().enumerate() {
@@ -847,7 +848,7 @@ async fn read_coalesced_segment_into_builder(
     };
 
     let mut global_row = 0usize;
-    for block in &footer.blocks {
+    for (position, block) in footer.blocks.iter().enumerate() {
         validate_extent(
             "Region D block",
             block.offset,
@@ -859,7 +860,13 @@ async fn read_coalesced_segment_into_builder(
             .await?;
         stats.block_range_reads = stats.block_range_reads.saturating_add(1);
         stats.observe_range(block.size as u64);
-        let reader = PaxBlockReader::open(&block_bytes)?;
+        let reader = PaxBlockReader::open(&block_bytes).map_err(|error| {
+            SstError::Compaction(format!(
+                "spill input {path}: PAX block {position} of {} at byte {} cannot be read: {error}",
+                footer.blocks.len(),
+                block.offset
+            ))
+        })?;
         let mut records = FlatRow::from_block_reader(&reader)?
             .into_iter()
             .map(|flat| flat.into_record(embedding_model_ids, user_column_keys, tenant_ctx))

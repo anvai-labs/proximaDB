@@ -8844,7 +8844,10 @@ impl ObjectStoreVectorRecordStore {
                 "read",
                 bytes.len() as u64,
             );
-            records.extend(pax_segment_to_records(bytes, schema)?);
+            records.extend(
+                pax_segment_to_records(bytes, schema)
+                    .map_err(|err| anyhow!("segment '{path}': {err}"))?,
+            );
         }
         Ok(records)
     }

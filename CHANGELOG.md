@@ -14,6 +14,13 @@ REST and gRPC too. A binary from before group frames (v0.4.1 and older) cannot r
 Rolling back across this change is unsupported: before upgrading, keep a copy of the data
 directory if you may need the older binary. There is no switch that turns it off.
 
+**Fixed (damaged segments):** a compaction merged a segment that had a damaged row block
+without the rows of that block, and then deleted it. A read of such a segment left those rows
+out too, and could give a row the vector of another. Both are errors now that name the block,
+and the compaction keeps every input. A wrong byte in the stored vectors, a header or the
+footer is still not noticed (TD-SEGSUM-1), and there is no command yet that reads the rest of
+a damaged segment (TD-SEGREPAIR-1).
+
 **Fixed (NULL in JSON columns, SQL):** `NULL` written to a JSON or JSONB column was stored
 as the JSON value `null`, so `IS NULL` did not find the row and `DELETE … WHERE j IS NOT
 NULL` removed it. It is NULL now. Rows written before keep the JSON `null`; `UPDATE … SET j

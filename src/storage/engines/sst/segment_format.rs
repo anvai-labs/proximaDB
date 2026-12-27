@@ -1405,13 +1405,13 @@ pub fn pax_segment_has_exact_vector_authority(bytes: &[u8]) -> bool {
         return false;
     };
     let mut saw_block = false;
-    while let Some(reader) = scanner.next_block() {
-        saw_block = true;
-        if !reader.has_exact_vector_authority() {
-            return false;
+    loop {
+        match scanner.try_next_block() {
+            Ok(Some(reader)) if reader.has_exact_vector_authority() => saw_block = true,
+            Ok(None) => return saw_block,
+            Ok(Some(_)) | Err(_) => return false,
         }
     }
-    saw_block
 }
 
 /// True iff `bytes` is a `.pax` SEGMENT whose `EMBED_BASE` column is RaBitQ-coded
@@ -1440,7 +1440,7 @@ pub fn pax_segment_is_coarse_rabitq_without_f32_tier(bytes: &[u8]) -> bool {
     else {
         return false;
     };
-    let Some(reader) = scanner.next_block() else {
+    let Ok(Some(reader)) = scanner.try_next_block() else {
         return false;
     };
     let vparams = reader.vector_params();
@@ -1463,7 +1463,7 @@ pub fn pax_segment_rerank_quant(bytes: Vec<u8>) -> Option<VectorQuant> {
     // the whole file as a single block misreads the footer. The rerank column
     // is co-located in every block, so block 0 suffices.
     let mut scanner = PaxSegmentScanner::from_bytes(bytes, ScanPredicate::default()).ok()?;
-    let reader = scanner.next_block()?;
+    let reader = scanner.try_next_block().ok()??;
     let entry = reader.vector_params().get(col_id::RERANK_BASE)?;
     Some(match entry.quant_kind {
         QUANT_FP16 => VectorQuant::Fp16,

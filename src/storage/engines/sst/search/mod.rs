@@ -4223,15 +4223,14 @@ impl SstEngine {
                 &bytes,
             )
         {
-            // A segment that has to be re-ingested cannot be decoded, with an
-            // exact tier or without; say that, not that a setting would help.
+            // A segment that is damaged or has to be re-ingested cannot be decoded,
+            // with an exact tier or without; say that, not that a setting would help.
             if let Err(e) = crate::storage::engines::sst::segment_format::read_segment_records(
                 &bytes,
                 &[],
                 &[],
                 None,
-            ) && Self::scan_needs_reingest(&e)
-            {
+            ) {
                 anyhow::bail!("decode pax segment {pax_path}: {e:#}");
             }
             anyhow::bail!(

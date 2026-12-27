@@ -557,7 +557,7 @@ const SECTION_BLOCK_PRUNE_STATS: u8 = 9;
 /// via `[footer_index][footer_len u64][SEGMENT_MAGIC]` at the segment tail.
 ///
 /// The block table **subsumes** the legacy `SegmentIndex` for the new layout: the
-/// reader builds the scanner's block list from it so `next_block` / `read_records`
+/// reader builds the scanner's block list from it so `try_next_block` / `read_records`
 /// work unchanged (mixed-read: legacy segments still use `SegmentIndex::locate`).
 #[derive(Debug, Clone)]
 pub struct SegmentFooterIndex {
