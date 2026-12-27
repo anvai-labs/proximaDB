@@ -1464,6 +1464,17 @@ impl Compaction {
         let collection_path = collection_dir.to_string_lossy().to_string();
         let collection_id_text = collection_object_id.to_string();
         let discovery = CompactionFileDiscovery::new(self.filesystem_factory.clone());
+        let discover = || async {
+            discovery
+                .discover_compactable_files(
+                    &collection_id_text,
+                    &collection_path,
+                    "pax",
+                    CompactionEngineType::SST,
+                )
+                .await
+                .map_err(|e| crate::core::StorageError::SstEngine(e.to_string()))
+        };
 
         let mut segments_before: Option<usize> = None;
         // ROUNDS bound the loop; PASSES are the measured provenance (observed
@@ -1493,41 +1504,33 @@ impl Compaction {
         // the schedule-time "contended" reason). So: completions (journal or
         // eviction-inferred) reset the contention counter, and only the
         // schedule-false branch produces "contended".
-        let stop_reason = loop {
-            let files = discovery
-                .discover_compactable_files(
-                    &collection_id_text,
-                    &collection_path,
-                    "pax",
-                    CompactionEngineType::SST,
-                )
-                .await
-                .map_err(|e| crate::core::StorageError::SstEngine(e.to_string()))?;
-            let mut pair: Vec<(String, u64, u32)> = files
-                .compactable_files
-                .values()
-                .flatten()
-                .map(|f| (f.path.clone(), f.size_bytes, f.level))
-                .collect();
-            let pending: usize = files.pending_files.values().map(Vec::len).sum();
-            let live = pair.len();
+        // Report the same snapshot that made the terminal decision. A second
+        // LIST here could include a concurrent flush and contradict that decision.
+        let (stop_reason, files) = loop {
+            let files = discover().await?;
+            let live = files.compactable_count;
+            let pending = files.pending_count;
             if segments_before.is_none() {
-                segments_before = Some(live + pending);
+                segments_before = Some(files.total_files);
             }
             if live <= target {
                 // At target, but AXIS-pending segments would push past it once
                 // their rebuild publishes: report why the count can still move.
-                if pending > 0 && live + pending > target {
-                    break Some("axis_pending");
-                }
-                break None;
+                let reason = (pending > 0 && files.total_files > target).then_some("axis_pending");
+                break (reason, files);
             }
             if rounds >= max_passes {
-                break Some("max_passes");
+                break (Some("max_passes"), files);
             }
             if std::time::Instant::now() >= deadline {
-                break Some("deadline");
+                break (Some("deadline"), files);
             }
+            let mut pair: Vec<(String, u64, u32)> = files
+                .compactable_files
+                .into_values()
+                .flatten()
+                .map(|f| (f.path, f.size_bytes, f.level))
+                .collect();
             // TD-COMPACT-15 smallest-first: each pass merges the SMALLEST viable
             // group (3.6× less write amplification than largest-first; the
             // admission budget is never the bottleneck because the smallest
@@ -1650,7 +1653,9 @@ impl Compaction {
                 // fighting it.
                 contended_rounds += 1;
                 if contended_rounds >= 3 {
-                    break Some("contended");
+                    // Another morsel may have changed the live set while
+                    // scheduling was blocked. Refresh after the last attempt.
+                    break (Some("contended"), discover().await?);
                 }
                 continue;
             }
@@ -1711,26 +1716,15 @@ impl Compaction {
                 }
             }
         };
-        let files = discovery
-            .discover_compactable_files(
-                &collection_id_text,
-                &collection_path,
-                "pax",
-                CompactionEngineType::SST,
-            )
-            .await
-            .map_err(|e| crate::core::StorageError::SstEngine(e.to_string()))?;
-        let after: usize = files.total_files;
+        let after = files.total_files;
         Ok(FullCompactionSummary {
             segments_before: segments_before.unwrap_or(after),
             segments_after: after,
-            // The same expression the loop's `live` uses, so the reported
-            // population and the one the target compared against cannot drift.
-            segments_compactable_after: files.compactable_files.values().flatten().count(),
+            segments_compactable_after: files.compactable_count,
             passes_executed: passes,
             reached_target: after <= target,
             stop_reason,
-            pending_files: files.pending_files.values().map(Vec::len).sum(),
+            pending_files: files.pending_count,
             bytes_read: total_bytes_read,
             bytes_written: total_bytes_written,
             duration_ms: started.elapsed().as_millis() as u64,
