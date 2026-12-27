@@ -7,7 +7,6 @@
 //! The write buffer is shared by a process, so every restart is a new process.
 
 use std::path::Path;
-use std::process::Command;
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
@@ -241,23 +240,8 @@ async fn rows_survive(test: &str, engine: &str, flushed: bool) {
     check.end().await;
 
     for boot in ["first", "second"] {
-        restart(test, tmp.path(), boot);
+        pg_server::run_in_a_new_process(test, DIR, tmp.path(), &format!("{boot} restart"));
     }
-}
-
-/// Run `test` again on `dir`, in a new process.
-fn restart(test: &str, dir: &Path, boot: &str) {
-    let output = Command::new(std::env::current_exe().expect("test executable"))
-        .args(["--exact", test, "--nocapture"])
-        .env(DIR, dir)
-        .output()
-        .expect("start the next process");
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && text.contains("test result: ok. 1 passed"),
-        "{boot} restart: {text}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 /// Every kind of property that REST writes: the row's id, which is also its `tag`, and `p`.
@@ -580,7 +564,7 @@ async fn properties_survive(test: &str, engine: &str) {
     let after = answers(&check.server).await;
     check.fails.extend(same(&before, &after, "compacted"));
     check.end().await;
-    restart(test, tmp.path(), "first");
+    pg_server::run_in_a_new_process(test, DIR, tmp.path(), "first restart");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

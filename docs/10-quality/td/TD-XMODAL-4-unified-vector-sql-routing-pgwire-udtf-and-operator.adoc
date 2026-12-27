@@ -433,6 +433,13 @@ columnar kernel:
 
 *Beside it:* the scan reads the rows REST wrote since 2026-12-22, all of them, into memory (TD-SQLCOLL-1).
 
+== Open: a ranking beside a join (observed 2026-12-27)
+
+`SELECT … FROM tickets t JOIN customers c ON … ORDER BY t.embedding <-> '[…]' LIMIT 2`, the M1 query of ADR-105, is
+refused: "pgvector operator JOINs must use vector_search(...) in the relational pipeline". The same
+join without the ranking is answered. The cell `m1::similar_tickets_of_lost_customers` of the conformance suite
+asks this query; whoever builds it deletes its row in `tests/conformance/known.rs`.
+
 == Constraints
 
 * **No new DSL** (ADR-053): SQL + table functions only.

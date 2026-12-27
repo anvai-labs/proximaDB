@@ -21,6 +21,8 @@
 * Other callers ask `exists` about a directory: NOVA's read by id, the deletion of a WAL backup
   (`write_ahead_log/backup.rs`), the metrics store and the catalog's health check. By reading, a WAL
   backup's files stay on an object store in the same way; not reproduced.
+* Observed on 2026-12-27 on S3's emulator: a read by id of a flushed row of a NOVA collection answers 404,
+  by reading, because the read asks `exists` about the directory.
 
 == Direction
 

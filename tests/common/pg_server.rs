@@ -102,6 +102,22 @@ impl TestPgServer {
         Box::pin(async move { Self::start_in(dir, None, |_| {}).await })
     }
 
+    /// [`start_in_dir`], with the collections' files at `data_url` (an object
+    /// store, for instance); the WAL and the catalog stay in `dir`.
+    pub fn start_in_dir_with_data_url(
+        dir: std::path::PathBuf,
+        data_url: &str,
+    ) -> ServerStart<'_, Self> {
+        Box::pin(async move {
+            Self::start_in(dir, None, |config| {
+                config.storage.storage_locations[0].url = data_url.to_string();
+                // A server refuses to map files that are not on a local disk.
+                config.storage.optimization.enable_mmap &= data_url.starts_with("file://");
+            })
+            .await
+        })
+    }
+
     /// Stop the server (shutdown awaited), pause for `settle`, then start a
     /// new generation on the SAME data directory with fresh ports — for tests
     /// that must read persisted state back after a restart. Consumes the
@@ -234,6 +250,22 @@ impl TestPgServer {
     ) -> anyhow::Result<tokio_postgres::Client, tokio_postgres::Error> {
         let mut config = self.conn_str().parse::<tokio_postgres::Config>()?;
         config.user(user);
+        Self::connect_with(config).await
+    }
+
+    /// [`connect`] to the database `dbname`, which names the tenant.
+    pub async fn connect_to(
+        &self,
+        dbname: &str,
+    ) -> anyhow::Result<tokio_postgres::Client, tokio_postgres::Error> {
+        let mut config = self.conn_str().parse::<tokio_postgres::Config>()?;
+        config.dbname(dbname);
+        Self::connect_with(config).await
+    }
+
+    async fn connect_with(
+        config: tokio_postgres::Config,
+    ) -> anyhow::Result<tokio_postgres::Client, tokio_postgres::Error> {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             match config.connect(tokio_postgres::NoTls).await {
@@ -327,9 +359,15 @@ impl TestPgServer {
     /// process (start → benchmark → shutdown → start) and need the shutdown to
     /// complete before proceeding. Consumes the server; the `Drop` impl then
     /// no-ops.
-    pub async fn shutdown(mut self) {
-        if let Some(mut db) = self.db.take() {
-            let _ = db.shutdown().await;
+    pub async fn shutdown(self) {
+        let _ = self.try_shutdown().await;
+    }
+
+    /// [`shutdown`], for a test that needs to know that the server stopped.
+    pub async fn try_shutdown(mut self) -> anyhow::Result<()> {
+        match self.db.take() {
+            Some(mut db) => db.shutdown().await,
+            None => Ok(()),
         }
     }
 }
@@ -342,6 +380,23 @@ impl Drop for TestPgServer {
             });
         }
     }
+}
+
+/// Run the test `test` of this binary again in a new process, which finds `dir`
+/// in the environment variable `dir_var`: a restart that keeps nothing in
+/// memory. Panics with that process's output, after `what`, if it fails.
+pub fn run_in_a_new_process(test: &str, dir_var: &str, dir: &std::path::Path, what: &str) {
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", test, "--nocapture", "--include-ignored"])
+        .env(dir_var, dir)
+        .output()
+        .expect("start the next process");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("test result: ok. 1 passed"),
+        "{what}: {text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// Render a `tokio_postgres` error with the server-side `DbError` code/message

@@ -1,0 +1,29 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-NOVA-5: a scan of a NOVA collection returns two properties that nobody wrote
+
+:status: Resolved
+:owner: storage
+:created: 2026-12-27
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved by #2833.** The conformance cells `read::scan::nova_local` and `read::scan::nova_s3` are green with it, and were red before.
+| Component | The scan of flushed NOVA rows (`POST /api/v2/collections/{id}/records/scan`).
+| Relates to | TD-PROPS-1
+|===
+
+== Defect
+
+Observed on a local disk and on S3's emulator: rows are written over REST with one property, `dept`. After a flush,
+and after a restart, the scan returns them with `source` (`"v2_api"`) and `updated_at` (a time in
+milliseconds) beside it. Before the flush it returns `dept` only. A read by id on a local disk returns
+`dept` only, also after the flush. SST and HELIX return what was written.
+
+What happens to a property of the user that has one of these two names was not tried.
+
+== Resolution
+
+#2833 stores the properties of a record as they were written, and a scan returns those. The row of this entry
+is gone from `tests/conformance/known.rs`.
