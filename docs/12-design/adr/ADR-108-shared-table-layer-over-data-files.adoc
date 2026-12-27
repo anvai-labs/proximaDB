@@ -54,9 +54,11 @@ What follows from the missing layer:
   writer, its own vector type, and a schema that cannot hold a full `ProximaRecord` (no tenant,
   no validity interval, no labels, no edge fields, one embedding).
 
-What the missing layer does not explain: read cost. A cold first query on ten SST segments was
-46 GET and 1 LIST, of which the metadata was 1 LIST and 1 GET (TD-PAXMETA-1). The cost follows
-the number of segments. This ADR therefore does not claim a read saving.
+Read cost: a cold first query on ten SST segments was 46 GET and 1 LIST, of which the
+collection-level metadata was 1 LIST and 1 GET (TD-PAXMETA-1); in the steady state a query cost
+5.25 GET. So about 40 of the 46 are paid only when cold, about four per segment. What they read
+was not recorded; they probably include header and footer reads per segment, which the ranges
+of D2 would save. The read saving of this layer is therefore not known, and §5 counts it.
 
 Outside this repository, three designs arrived at the same structure independently: Lance
 (manifest, fragments with several data files, index files with a fragment bitmap), Milvus 3.0's
@@ -92,12 +94,23 @@ Per file:
   the file without opening it, and the byte ranges a reader needs first (for PAX the regions,
   for Parquet the footer) so that the first request to the file is a data request;
 * the **delete pointer**: a deletion vector, inline when small, else key, offset and length;
+* **layout facts**: one opaque, versioned field owned by the file layout (for PAX today the
+  scalar-quantization range, embedding dimension, quantization tag, whether full-precision rows
+  exist, per-segment calibration);
 * the access tier it was written with (ADR-036).
+
+The ETag is the one the store returned for the write of the final object, not of a staged copy,
+or comes from a HEAD of the final object; it no longer comes from a listing.
 
 Per table: the schema version, the sort or clustering rule, the highest sequence the snapshot
 covers, and the **index objects** — centroid directory, adjacency offsets, text index — each
 with the set of files it covers and the snapshot it was built for. An index that does not
 cover a file is not used for that file; that rule replaces per-engine staleness checks.
+
+File facts and index content are kept apart. Models and centroids stay in an index object that
+the manifest names; they are not copied into the manifest. Today each flush rewrites the whole
+centroid directory and its ingest bytes grew about quadratically with the number of flushes
+(TD-PAXMETA-1); a manifest that held centroids would inherit that on every commit.
 
 Three rules of the record itself, carried over from the flush fix for properties (TD-PROPS-1):
 the stored tree is the truth and keeps the type of each value, and typed columns are copies
@@ -150,6 +163,27 @@ each table it covers and the highest sequence each covers.
   slower than today's. This is the first number of §5 and the first slice does not start
   without it.
 
+* **A commit checks its base.** Flush and compaction run at the same time in one process. A
+  commit names the snapshot it started from. If the delete pointer of one of its inputs changed
+  since, a compaction applies those deletes to its output before it commits, or starts again;
+  it never commits an output that brings a deleted row back.
+* **One record may carry several independent flushes**, each with its own outcome: the failure
+  of one does not fail the others. This is part of the record's format from the first slice.
+  Whether and how long to wait in order to group flushes is a policy, set from the numbers.
+* **On an object-store catalog a delta is one new object per commit** with a periodic full
+  snapshot, and a start reads the chain; objects cannot be appended to. Which of the two is the
+  commit point — the local log or the published object — decides what is lost when the local
+  disk is lost, and ADR-063 requires a restart from the object store alone. The rule here is
+  the one of ADR-106 D2: a commit counts when its publication is confirmed; until then the WAL
+  batches stay and the files stay invisible. A deployment that accepts the local log as the
+  commit point states the loss it accepts. This is settled with the numbers of §5, before the
+  first slice.
+* **The probe tests the operation that is used**: create-only (`If-None-Match`) where slots are
+  created, replace-if-unchanged (`If-Match`) where a head is replaced.
+* **A pinned snapshot holds for a stated time.** A reader's pin has a lease; a file that no
+  snapshot within a lease names may be removed by the job of ADR-106. The length of the lease
+  is a setting with a default chosen from the longest admitted statement.
+
 Commits across several tables are possible because one record names several snapshots. The
 catalog is then the bottleneck for commits per account; the bound is stated with the numbers.
 
@@ -157,9 +191,13 @@ catalog is then the bottleneck for commits per account; the bound is stated with
 
 A remote worker is handed: snapshot id, the manifest entries (file key, size, ETag, ranges,
 delete pointer, index location), the query, the caller's tenant and policy, and the read time.
-It needs no listing and no other file to decide which rows are live, because the delete pointer
-already says which copies are superseded. Rows above the snapshot's sequence are read from the
-WAL by the host, not by the worker. `FileSplit` and the pinned split plan of the Iceberg engine
+It needs no listing and no other file to decide which flushed rows are live, because the delete
+pointer says which copies a later file superseded. That covers the flushed state only. An
+update or delete still in the WAL supersedes a row in a file too, and the host cannot repair a
+worker's top-k list afterwards. So the unit also carries the ids superseded or deleted above
+the snapshot's sequence, as a set; when that set is too large to send, the host flushes first
+or the route is not taken. Rows above the snapshot's sequence are read from the WAL by the
+host, not by the worker. `FileSplit` and the pinned split plan of the Iceberg engine
 are the starting types; one of them remains (CLAUDE.md mandate 19).
 
 === D6 — HELIX and any further file convergence are decided by measurement
@@ -181,8 +219,9 @@ latency-critical point writes from immutable files on object storage.
 * ADR-098 S10: "The catalog holds identity, schema, layouts, statistics summaries and pointers
   — **never per-file or per-segment lists**". Kept as written for catalog records. Added: the
   pointer for a table refers to a manifest object that holds the file list.
-* ADR-098 D2: the PXCD directory is "never authoritative". Changed: its content becomes part of
-  the manifest (the vector index object and per-file facts); the listing no longer overrules it.
+* ADR-098 D2: the PXCD directory is "never authoritative". Changed: its per-file facts move
+  into the manifest and its models and centroids become an index object the manifest names; the
+  listing no longer overrules either.
 * ADR-098: "no storage-format pivot is warranted". Kept: no file format is replaced here.
 * ADR-063 D4: the listing is the authority for the files of a collection. Changed by D1.
 * ADR-094 D1: changed as stated in D3.
@@ -202,16 +241,18 @@ is not affected. The rule is in the agent rule seeds (`docs/agent-rules/`).
   today and with a delta record; the commits per second one account can make.
 . Requests per flush today and with a manifest (recorded today: 3 PUT, 2 LIST, 3 GET, 1 DELETE
   for a first small flush on the fake S3 provider).
-. Size of a manifest at 10, 100 and 1,000 files, and the cold-open cost with it (the saving
-  expected is one LIST).
+. Size of a manifest at 10, 100 and 1,000 files, and the requests of a cold first query with
+  it, split by what each request reads (listing, directory, header, footer, data).
 . Cold search requests with the delete pointer in the manifest against today's lookup of newer
   copies (recorded today on local disk, 4 segments: 17 without the lookup, 20 with it, 31 when
-  write times overlap).
+  write times overlap), and beside it the cost that moves to the write path: each flushed id is
+  looked up in the older files to set their delete pointers.
 
 == 6. Slices, in order
 
 . Commit sequence in every flushed file and in spill files; no unit but nanoseconds.
-. Manifest and snapshot for SST: PXCD's content becomes the manifest, the catalog record is the
+. Manifest and snapshot for SST: PXCD's file facts move into the manifest and its models and
+  centroids become an index object the manifest names; the catalog record is the
   commit, one step adopts the files already there. Flush, compaction, recovery and drop commit
   through it. (The earlier attempt, #2589, was reverted over publication order and ownership
   between two servers: D4 answers both.)
@@ -263,6 +304,10 @@ Read on 2026-12-26; labels as in the research note: stated by the source, unless
   served from the WAL, the orphans are removed, and no row is served twice.
 * A worker given only manifest entries returns no superseded and no deleted row; with the
   delete pointer removed from the unit, that test fails.
+* The best k rows of a query are deleted and not yet flushed: the worker still returns k live
+  rows.
+* A flush adds deletes to a file while a compaction rewrites it: after both commit, none of the
+  deleted rows is served.
 * Two servers on a store without compare-and-swap: the second refuses to write, naming the
   probe.
 * The numbers of §5, in the evidence ledger, before a sentence claims a saving.
