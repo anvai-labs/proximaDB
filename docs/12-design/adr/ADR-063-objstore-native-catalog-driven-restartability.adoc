@@ -5,6 +5,8 @@
 :relates-to: ADR-020 (WAL authority), ADR-028 (anvaiops object-store deployment), ADR-031 (catalog object identity), ADR-036 (flat keys / access tier), ADR-045 (durable core vs rebuildable metadata), ADR-048 (SystemCatalog authority), TD-OBJSTORE-1..5, TD-CAT-4/5, CATALOG_OBJECT_STORE_DESIGN_REVIEW_2026_07_14
 :supersedes: none
 
+NOTE: Amended by link:ADR-108-shared-table-layer-over-data-files.adoc[ADR-108] (accepted in direction 2026-12-26, not implemented): D4's "LIST is the discovery authority; manifests are caches" changes to a per-table manifest as the authority, with the listing kept for repair.
+
 == Context
 
 ProximaDB targets a **fully serverless posture on object storage**: a node is a cache; the

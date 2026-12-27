@@ -503,6 +503,16 @@ canonical contracts, interfaces, and acceptance gates that implementation must f
 | Accepted (2026-12-23), D1–D9 as annotated
 | The ADR-096 D5.6 conflict audit, run against develop `cc34d2bd6`: the direction documents agree with each other and all documentation gates pass, but the product promises three category identities, keeps its stated difference (SQL) outside the supported corridor, and carries more surface than one team can gate. Decides: one identity with the M1 query on a context table as the proof; a read-only SQL slice as the next corridor surface; a corridor build profile, a freeze list and a work-in-progress ratchet; the canonical record WAL as the single authority; one read token with coverage-stamped projections; declared durability classes; access predicates inside candidate generation; one executor rule; named roadmap gates. Tracked by TD-SHAPE-1 and the existing TDs its §5 names.
 
+| link:ADR-106-drop-semantics-and-data-ownership.adoc[ADR-106]
+| Drop semantics and data ownership: the catalog's authority decides what a drop deletes, and the deletion is a recorded job
+| Accepted (owner, 2026-12-26); not implemented
+| Three faults, one seen in runs on 2026-12-26, one in the test of its fix and one found by reading (a drop on object storage deleted nothing; a drop could aim at an outside location; a recorded drop may never be carried out) have one cause. D1: one function decides from `CatalogAuthorityMode` — managed data is deleted, external or federated data never, derived data always. D2: the catalog commit records a removal job that a worker retries and a restart resumes. D3: the answer says what was removed and what was left. D4: no undo window in 0.8.1.
+
+| link:ADR-108-shared-table-layer-over-data-files.adoc[ADR-108]
+| One table layer over the data files: a snapshot and manifest per table for every modality, and two file layouts under it
+| Accepted in direction (owner, 2026-12-26); not implemented
+| Seven file formats, and only warehouse tables have a layer that says which files make up the table. D1: every table gets a pinnable snapshot whose manifest names its files; the listing becomes a repair tool. D2: an entry records sizes, commit-sequence range, row ids, statistics and the delete pointer; the table records its index objects. D3: two layouts, PAX for searched column groups and one Parquet dialect for the rest; NOVA merges into it. D4: the catalog's log is the commit point, one writer, a second writer only with a proven compare-and-swap. D5: a manifest entry is the unit of work for a remote worker. D6: HELIX decided by measurement. Amends ADR-098 S10/D2, ADR-063 D4, ADR-094 D1, for NOVA and HELIX one sentence of ADR-026, and one heading of the vision.
+
 | link:ADR-0083-consolidated-catalog-identity-model.adoc[ADR-0083]
 | Consolidated catalog identity model — the composite is the SOLE canonical identity; retire the global u64
 | Accepted — Revision 2 (2026-07-30)

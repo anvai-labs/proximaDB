@@ -1,0 +1,168 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= ADR-106: Drop semantics and data ownership — the catalog's authority decides what a drop deletes, and the deletion is a recorded job
+:date: 2026-12-26
+:status: Accepted
+:toc:
+
+[cols="1,3"]
+|===
+| Status | **Accepted (owner, 2026-12-26)** as part of the plan for release 0.8.1: "drop semantics follow catalog authority with a recorded removal job; no undrop window in 0.8.1". Not implemented; §5 lists what exists today.
+| Gate | G1 (correct and durable): a drop is a durability statement about data, and today it is not kept on object storage.
+| Deciders | Vijaykumar Singh
+| Keeps | link:ADR-036-azure-objectstore-orientation.adoc[ADR-036] (flat keys; a "folder" is a prefix); link:ADR-048-unified-system-catalog-native-authority.adoc[ADR-048] (the catalog is the authority for what exists); link:ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] D4 (one WAL authority), D7 (what tenancy claims).
+| Relates to | link:ADR-007-iceberg-rest-catalog-server.adoc[ADR-007] (`purgeRequested` on the Iceberg REST drop); link:ADR-099-unified-iceberg-projection.adoc[ADR-099] (publications are derived); link:ADR-063-objstore-native-catalog-driven-restartability.adoc[ADR-063] (what a restart may rely on).
+| Tracked under | link:../../10-quality/td/TD-OBJSTORE-7-drop-removal-not-retried.adoc[TD-OBJSTORE-7]
+|===
+
+== 1. Problem
+
+Three faults have one cause. The first was seen in runs on 2026-12-26, the second in the test of its fix, and the third was found by reading the code and has not been reproduced: nothing in the system says who
+owns a table's data when the table is dropped, and the removal of the data is a best-effort step
+after the catalog entry is already gone.
+
+* **A drop on object storage deleted nothing and answered success.** The clean-up asked whether
+  the collection's folder exists; an object store has no folders, so the answer was "no" and the
+  files were taken as already removed (release 0.7.0 and the 0.8.0 candidate, SST and NOVA, MinIO). That fault
+  is fixed (#2827); the fix makes the delete effective, which is what makes the next two matter.
+* **A drop could delete data ProximaDB does not own.** A table whose data an outside source owns
+  (`CatalogAuthorityMode::ExternalAuthoritative`, `FederatedRead`) can have a backing collection.
+  Its first storage layout is the outside location, so the clean-up aimed at
+  `<outside location>/<collection id>`. Collection ids are small integers; that name can be a real
+  folder there. With the ownership check removed, the test of the drop fix deleted a file under
+  the outside location.
+* **A drop that is recorded may never be carried out.** The catalog entry is removed first and
+  the files after it, in the request. A client disconnect, a storage error or a crash in between
+  leaves every file in the bucket; a second drop finds no collection to act on. The files are then
+  paid for until someone deletes the prefix by hand.
+
+The catalog already records who owns the data (`CatalogAuthorityMode`, crate
+`proximadb-catalog-schema`), and the Iceberg REST drop already carries the standard `purgeRequested`
+flag. Since #2827 the collection drop consults the authority of the first storage layout only, which D1 replaces by one decision over the whole table, and it does not consult `purgeRequested`.
+
+== 2. Decision
+
+=== D1 — One function decides what a drop deletes, from the catalog's authority
+
+[cols="2,1,3", options="header"]
+|===
+| What is dropped | Catalog entry | Data
+| Managed: ProximaDB's WAL and records own the durable truth (`InternalCanonical`, `ProximaAuthoritative`)
+| removed
+| Deleted: every prefix ProximaDB wrote for it.
+
+| External or federated: another catalog or source owns the truth (`ExternalAuthoritative`, `FederatedRead`)
+| removed
+| **Never deleted**, also when the request asks for a purge. The answer says so.
+
+| Imported snapshot (`ImportedSnapshot`)
+| removed
+| ProximaDB's copy is deleted; the source is never touched.
+
+| Derived from a table: indexes, projections, publications to a warehouse layout, caches (`RebuildableProjection`, `ExportedPublication`, `ProjectionPublication`)
+| removed with their table
+| Deleted with their table, whatever the table's own authority: ProximaDB wrote them.
+|===
+
+Every surface calls this one function: SQL `DROP TABLE`, the REST and gRPC collection delete, the
+Iceberg REST catalog's drop, and the embedded binding. No surface decides for itself.
+
+**ProximaDB records every prefix it writes, with an authority of its own, when it first writes
+there.** The function takes the prefixes to delete from that record and from nothing else: not
+from the shape of a path, and not from the authority of the table's first layout, which says who
+owns the table's truth and not where ProximaDB put its own files. Today a table whose first
+layout is an outside location has no such record for its backing collection
+(`install_backing_storage` returns early for it), so its derived data cannot be found from the
+catalog; recording it is part of implementing this decision.
+
+=== D2 — The removal is a job recorded in the catalog commit
+
+The commit that removes the catalog entry also records a **removal job**: the prefixes to delete,
+the owner, and the tenant the freed storage is credited to. A worker carries the job out, retries
+it, and survives a restart: start-up resumes every job that is recorded and not finished.
+
+_The commit_ means the point at which another server would see the drop. For a catalog on local
+disk that is the durable local write. For a catalog on object storage it is the **confirmed
+publication of the snapshot**: the local log is only a staging area there, and a server that
+replaces this one reads the snapshot. Three states follow, and each has one rule:
+
+* _Not recorded._ The table is in place; the client gets the error.
+* _Recorded here, publication not confirmed._ The worker deletes nothing. The client gets an
+  error that says the drop is pending and not yet visible to other servers: REST 503 with
+  `Retry-After`, pgwire SQLSTATE `40003` (statement completion unknown; not `57P03`, which a
+  driver or pool can take for a failed connection). A retry is safe. The publication is
+  retried; if this server is replaced first, the table is still there with all its data, and the
+  drop is simply not done.
+* _Published._ The request answers with success; the worker may delete. A disconnect, a storage
+  error or a crash from here on delays the removal and never loses it.
+
+A second drop of the same table finds the pending job and answers with its state; it does not
+answer "not found". Before a job is marked done it lists its prefixes once more, after the
+flushes and compactions that were running at the drop have ended, so a file written after the
+first listing is removed too.
+
+The job is the pattern the SST engine already uses for the inputs of a compaction (a ledger of
+inputs to retire, a retry, a sweep of what is pending). That code is promoted to one shared
+primitive and used by both; it is not copied.
+
+=== D3 — The answer says what was done
+
+A drop answers with what it removed and what it left, and why: catalog entry removed; removal of
+_n_ prefixes recorded; data left in place because an outside source owns it. The answer never
+claims a removal that did not take place. A drop that removes only a catalog entry (an external
+table) and `DROP TABLE IF EXISTS` of a table that is not there are successes, and say so.
+
+=== D4 — No retention window in release 0.8.1
+
+A dropped managed table's files are deleted as soon as the job runs. A window in which a drop can
+be undone would cost storage for every drop and needs a decision on who pays for it; it is
+considered together with backups, not here.
+
+== 3. Consequences
+
+* A drop on object storage costs one catalog commit in the request path, as today, and no listing
+  or delete request; those move to the worker. The request no longer waits for listing and delete requests; on an object-store catalog it still waits for the confirmed publication of its commit (D2).
+* The storage a dropped table held is credited to its tenant when the job finishes, with the
+  tenant recorded on the job; the worker never runs without one (co-design rule 3).
+* For an external table, anything ProximaDB itself wrote (a backing collection's segments, a
+  cache) is derived data under D1 and is removed once it is recorded as D1 requires; the outside
+  location is not.
+* A removal job that keeps failing is visible: a metric of pending jobs and their age, and a row
+  per job in a system table.
+
+== 4. Verification
+
+Each row is a cell of the conformance matrix, red before the change that implements it:
+
+* drop of a managed collection on local disk and on an S3-compatible store: the object count
+  under its prefix is 0, a neighbour whose folder name has the same leading characters (`1` and
+  `10`) and another tenant's collection keep every object;
+* drop of an external table with a backing collection: the outside location keeps every object,
+  ProximaDB's own prefixes for it are empty;
+* drop of a table with a published warehouse layout: the publication is removed with it;
+* the publication of the catalog snapshot fails after the drop is recorded: nothing is deleted,
+  the client gets the pending error, a second drop answers with the pending job, and a server
+  started on the published snapshot still reads the table with every row;
+* the server is stopped between the catalog commit and the removal: after a restart the job
+  completes and the prefix is empty;
+* a flush is running when the table is dropped: the file it writes after the drop is removed too;
+* the store refuses deletes for a time: the drop still answers, the job is pending and visible,
+  and it completes when the store accepts deletes again.
+
+== 5. What exists today
+
+* The fix of the first fault (#2827: a drop deletes the files on object storage, and only under
+  roots the catalog says ProximaDB owns) is merged and does not implement D2: the window
+  between the catalog commit and the removal stays open until this ADR is implemented.
+* `CatalogAuthorityMode` and the Iceberg REST `purgeRequested` flag exist. The single function of
+  D1, the removal job of D2 and the answer of D3 do not.
+
+== 6. Alternatives considered
+
+* **Delete the files first, then the catalog entry.** A crash in between leaves a table that is
+  listed and has no data, which is worse than files without a table.
+* **A periodic sweep for prefixes without a catalog entry, and no job.** It needs a full listing
+  of the bucket, which is the request cost the product is designed to avoid, and it cannot tell
+  an orphan from a table that is being created.
+* **Decide by the shape of the path.** Collection folders do not follow one scheme today, and an
+  outside location can contain a folder with any name; only the catalog knows who wrote a prefix.

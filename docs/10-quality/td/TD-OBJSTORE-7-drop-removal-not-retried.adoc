@@ -9,7 +9,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open: the removal is tried once, after the catalog has answered. The drop policy waits for the owner.**
+| Status | **Open: the removal is tried once, after the catalog has answered. The drop policy is decided in ADR-106 (accepted 2026-12-26, not implemented).**
 | Component | `CollectionService::delete_resolved_collection`, `cleanup_storage_directories` (`src/services/collection/manager.rs`).
 | Relates to | TD-OBJSTORE-6, TD-OBJSTORE-8
 |===
@@ -37,5 +37,5 @@ By reading; none of these was reproduced.
 
 == Direction
 
-A removal job that is recorded with the catalog's drop and tried again until it succeeds, and a drop
-policy that the owner decides.
+A removal job that is recorded with the catalog's drop and tried again until it succeeds, and the drop
+policy of link:../../12-design/adr/ADR-106-drop-semantics-and-data-ownership.adoc[ADR-106].

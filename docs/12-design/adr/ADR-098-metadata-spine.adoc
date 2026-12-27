@@ -16,6 +16,8 @@
 | Tracked under | TD-SPINE-1 … TD-SPINE-6, TD-PAXMETA-1
 |===
 
+NOTE: Amended by link:ADR-108-shared-table-layer-over-data-files.adoc[ADR-108] (accepted in direction 2026-12-26, not implemented): S10's "never per-file or per-segment lists" stays true for catalog records, and a table's pointer refers to a manifest object that holds the file list; D2's "never authoritative" changes for which files belong to a table.
+
 == Context
 
 A pre-GA checkpoint (2026-11-19) compared ProximaDB's metadata against PostgreSQL

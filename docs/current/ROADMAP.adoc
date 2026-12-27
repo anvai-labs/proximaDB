@@ -1,6 +1,6 @@
 = Release roadmap
 :toc:
-:last-updated: 2026-12-24
+:last-updated: 2026-12-26
 
 Release ordering and exit criteria live here. link:TRACKER.adoc[Tracker] owns delivery status
 and session ownership; the plans own implementation contracts. TDs retain issue-level detail.
@@ -44,6 +44,37 @@ M1: one governed TE-1-shaped query over vectors, customer rows and session logs,
 with pushed predicates and a coherent read token while publication/compaction race the query.
 This query, over a table that carries an embedding, is the release proof (ADR-105 D1); a TPC
 run over tables without vectors is not.
+
+The statement is reached in steps, each a cell of the conformance matrix that is red or
+expected-unsupported before its work and green after it (owner, 2026-12-26). The same versioned
+statement and synthetic data set are the cell, the demonstration in a downstream deployment and
+the check after a deploy.
+
+[cols="1,3,3", options="header"]
+|===
+| Step | The statement | Needs
+| A | Rows most similar to a vector, with a filter on JSON properties | pgwire reachable from the published image (row 4 below)
+| B | A, joined to an ordinary table | Collections are SQL tables; native table provider by default (rows 2 and 1)
+| C | B, with session logs and grouping | One vector-SQL plan, pushed predicates shown by EXPLAIN (row 3)
+| D1 | C in two tenants, each seeing its own rows, while a compaction runs | A read token that holds through a compaction: slices 1 and 2 of link:../12-design/adr/ADR-108-shared-table-layer-over-data-files.adoc[ADR-108] for SST
+| D2 | C as a user whose row policy hides some rows | The re-check of returned rows; plain SQL under the row-policy feature; the owner's decision to ship that feature in release builds
+|===
+
+Release 0.8.1 (faults that lose, delete or store wrong data) comes before step A and does not
+wait for any step. The steps do not change the order of work below. Row 4 (the published
+image) does not depend on rows 1 to 3 and may be done first, so step A can be counted before B
+and C; a step is counted when the rows it needs are done. D1 is the first form that is demonstrated, with tenant isolation as its governance; each
+tenant alone is the single-tenant corridor of ADR-105 D2, and the second tenant is the isolation
+check. M1, which is defined as governed, is passed at D2.
+
+Each step also has a cost record, taken from the query-scoped I/O trace on an S3-compatible
+store and entered in `BENCHMARK_EVIDENCE.toml` before the step counts as passed: requests,
+bytes read, bytes returned and latency for the statement, cold and warm; the storage it needs
+in GB-month; and the metered units it bills (KSU, KRU, KOU). A step's record states its change
+against the previous step's and the cause; a step with an unexplained increase is not counted. M1 is not
+claimed as economical until the full statement has been compared, on the same data, with the
+same question answered by a vector store plus a relational database joined in the application.
+No sentence says "cheaper" before that comparison is in the ledger.
 
 Order of work (ADR-105 D2): the next surface to enter the corridor is read-only SQL, so these
 four rows come before the remaining OLTP rows, in this order. This list is the work order;
@@ -260,6 +291,12 @@ transactions as Supported.
   pool are commercial (ADR-084 D2); the mechanisms are open source. Require equivalent results
   under worker loss and fenced retry before promoting a remote route. TD-077 governs transport and failover verification, followed by replication and
   multi-node failure injection, then elastic compute modes (TD-089).
+. **One table layer over the data files**: a pinnable snapshot and manifest per table for every
+  modality, a commit sequence in every file, one Parquet dialect (NOVA merges into it), deletes
+  at the table level, and manifest entries as the unit of work that scale-out hands to a worker
+  (link:../12-design/adr/ADR-108-shared-table-layer-over-data-files.adoc[ADR-108], TD-TABLEFMT-1).
+  The requests and bytes per catalog commit are counted before the first slice. Its first two
+  slices for SST are not "later": they run with the corridor, which needs them at step D1.
 . **Agent memory**: write surface, framework adapters, branching, and the neutral fusion core
   (TD-101, TD-102, TD-117, TD-136, TD-137).
 . **Time-series, events and observability** graduate as projections of the canonical record

@@ -1,0 +1,397 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= ADR-108: One table layer over the data files — a snapshot and manifest per table for every modality, and two file layouts under it
+:date: 2026-12-26
+:status: Accepted
+:toc:
+
+[cols="1,3"]
+|===
+| Status | **Accepted in direction (owner, 2026-12-26)**: four choices, §2. Not implemented. The numbers §5 asks for are collected before the first slice is built; a number that contradicts a decision reopens that decision.
+| Gate | G2 for slices 1 and 2 on SST (the corridor's query needs a read token that holds while a compaction runs); G3 (evidence on real object stores) for the rest: the layer is justified by request counts, delete correctness and readers that work from a unit of work, each shown by a trace or a test on an object store.
+| Deciders | Vijaykumar Singh
+| Amends | link:ADR-098-metadata-spine.adoc[ADR-098] S10 ("never per-file or per-segment lists") and D2 (the PXCD directory "never authoritative"); link:ADR-094-unified-storage-substrate-and-compute-seam.adoc[ADR-094] D1 (landing format chosen by modality); link:ADR-063-objstore-native-catalog-driven-restartability.adoc[ADR-063] D4 (a directory listing is the authority for the files of a collection); for NOVA and HELIX the sentence of link:ADR-026-pax-canonical-vector-path.adoc[ADR-026] (Proposed) on not retiring them; one heading of `docs/current/VISION.adoc`. The amended sentences are quoted in §3.
+| Keeps | link:ADR-099-unified-iceberg-projection.adoc[ADR-099] (Iceberg is the cold store and the interoperability seam; D5's bake-off decides further convergence); link:ADR-052-analytics-execution-competitiveness-codesign.adoc[ADR-052]; link:ADR-036-azure-objectstore-orientation.adoc[ADR-036] (flat keys, tier per object); the PAX v3 rule that a native PAX file is never listed as an Iceberg data file.
+| Relates to | link:ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc[ADR-105] D4, D5 and the ruling of 2026-12-26 on formats; link:ADR-106-drop-semantics-and-data-ownership.adoc[ADR-106] (the removal job); link:ADR-103-distribution-substrate-worker-pools-and-object-store-exchange.adoc[ADR-103] (units of work for remote workers); link:ADR-042-canonical-segment-statistics-contract.adoc[ADR-042] (one statistics contract).
+| Tracked under | link:../../10-quality/td/TD-TABLEFMT-1-shared-table-layer.adoc[TD-TABLEFMT-1]
+|===
+
+== 1. Problem
+
+ProximaDB stores six modalities in seven file formats, and only one of them has a layer above
+the files that says which files make up the table.
+
+[cols="2,3,3", options="header"]
+|===
+| Data | Files | What decides which files make up the table
+| Vectors and records, SST | `.pax` (custom container) | A directory listing; the per-collection directory object (`PXCD`) is an advisory copy
+| Vectors, NOVA | Parquet with a sidecar, its own writer | A directory listing
+| Vectors, HELIX | `.helix` blocks | A directory listing
+| SQL rows and key-value | Parquet spill files | A directory listing, ordered by a sequence in the file name
+| Warehouse tables | Parquet with Iceberg metadata | The Iceberg snapshot
+| Graph | One compressed snapshot object, read whole | The newest file name
+| Time series | Arrow files per day, local disk only | A map in memory
+|===
+
+Source: a census of `develop` at `f61739d2e` by reading, and the answers of the owners of the storage, engine and SQL
+areas (2026-12-26). Nothing in this section was measured for this ADR; the measured figures
+it cites come from the TDs named beside them.
+
+What follows from the missing layer:
+
+* **No reader can pin a version** of anything but a warehouse table. A file is live as soon as
+  it is listed, so a reader that listed before a compaction can ask for a file that is gone.
+* **A unit of work is not complete on its own.** An older copy of a row in one file is
+  superseded by another file or by the WAL. A worker holding one file cannot decide that, and
+  merging the workers' top-k lists afterwards is not safe: superseded rows can push live rows
+  out of a worker's list.
+* **Deletes have five representations** (`valid_to_ns` in nanoseconds, NOVA's `expires_at` in
+  milliseconds, a Roaring sidecar for SST behind a non-default feature, Iceberg deletion
+  vectors, a synthesized row in spill files); statistics and properties are likewise kept in several forms (the counts of the census: eight and six).
+* **The files carry no commit sequence**, only times. Two commits can share a time and clocks
+  go back, so a snapshot read or a commit across tables cannot rest on them.
+* **Two Parquet dialects where one would do**: spill and warehouse share one writer and policy; NOVA has its own
+  writer, its own vector type, and a schema that cannot hold a full `ProximaRecord` (no tenant,
+  no validity interval, no labels, no edge fields, one embedding).
+
+Read cost: on Azurite on 2026-11-20 a cold first query on ten SST segments was 46 GET and
+1 LIST, of which the collection-level metadata was 1 LIST and 1 GET; a later run of the same
+shape on an S3 endpoint needed 12 requests cold with the directory and 31 without it; in the
+steady state a query cost 5.25 GET in both (all TD-PAXMETA-1). So most of a cold query's
+requests are paid only when cold, several per segment. What they read
+was not recorded; they probably include header and footer reads per segment, which the ranges
+of D2 would save. The read saving of this layer is therefore not known, and §5 counts it.
+
+Outside this repository, three designs arrived at the same structure independently: Lance
+(manifest, fragments with several data files, index files with a fragment bitmap), Milvus 3.0's
+storage (one manifest over column groups that use different file formats) and the draft of
+Iceberg format version 4 (column files, a data file and its deletion vector in one entry, a
+`vector` type). Each keeps the write tier (WAL and memory) outside the format. Sources in §7.
+
+== 2. Decisions
+
+=== D1 — One table layer first; the data files stay as they are
+
+Every table of every modality gets **one snapshot** that names its files. A snapshot is
+immutable and has an id; a reader pins one and reads exactly its files plus the WAL above the
+sequence it covers. The directory listing stops being the authority and remains a repair tool
+(finding orphans, rebuilding a lost manifest).
+
+The file formats do not change in this step. PAX, Parquet and HELIX files are named by the same
+kind of manifest entry. Convergence of the files follows on measurements (D3, D6).
+
+The layer is not NOVA and not a new engine. It belongs to the metadata spine (ADR-098): the
+catalog holds one pointer per table to its current manifest object; the file list lives in that
+object, not in catalog records.
+
+=== D2 — What a manifest entry records
+
+Per file:
+
+* key, size, ETag, file layout (`pax`, `parquet`, …) and its version;
+* row count; the lowest and highest **commit sequence** of the rows in it, derived from the
+  rows (see below);
+* the range of **row ids** it holds;
+* statistics by the one contract of ADR-042 (bounds, null counts, sort order), enough to prune
+  the file without opening it, and the byte ranges a reader needs first (for PAX the regions,
+  for Parquet the footer) so that the first request to the file is a data request;
+* the **delete pointer**: a deletion vector, inline when small, else key, offset and length;
+* **layout facts**: one opaque, versioned field owned by the file layout (for PAX today the
+  scalar-quantization range, embedding dimension, quantization tag, whether full-precision rows
+  exist, per-segment calibration);
+* the access tier it was written with (ADR-036).
+
+The ETag is the one the store returned for the write of the final object, not of a staged copy,
+or comes from a HEAD of the final object; it no longer comes from a listing.
+
+Per table: the schema version, the sort or clustering rule, the highest sequence the snapshot
+covers, and the **index objects** — centroid directory, adjacency offsets, text index — each
+with the set of files it covers and the snapshot it was built for. An index that does not
+cover a file is not used for that file; that rule replaces per-engine staleness checks.
+
+File facts and index content are kept apart. Models and centroids stay in an index object that
+the manifest names; they are not copied into the manifest. Today each flush rewrites the whole
+centroid directory and its ingest bytes grew about quadratically with the number of flushes
+(TD-PAXMETA-1); a manifest that held centroids would inherit that on every commit.
+
+**Commit sequence, per row.** Every row carries the sequence of the commit that made it, as a
+system column; a file in which all rows share one may state it once in the entry. A compaction
+keeps it. The range per file only prunes: after a compaction has merged files, ranges overlap
+and the newer of two copies can be told only by the row's own sequence. It is the sequence of
+the whole commit: all rows of a transaction's group frame carry the group's last sequence, and
+a snapshot covers whole groups only, so no snapshot shows half a transaction.
+
+**A sequence is valid in one named log.** Today the SQL WAL and the vector write buffer count
+separately and their numbers cannot be compared. A manifest names the log its sequences belong
+to. One sequence across modalities needs one log (CLAUDE.md mandate 18, TD-WAL-2, ADR-105 D4)
+and is not delivered by this layer.
+
+**Row id.** A row has a stable row id, a value and not an offset, so that re-clustering one
+column group does not rewrite the others. A column group that is not stored in row-id order
+stores the ids. A deletion vector is per file, by position in that file.
+
+**The manifest object describes itself**: its snapshot id, its parent, its log and the highest
+sequence it covers. If the catalog's log is lost, a rebuild takes the newest manifest per table
+whose parent chain is whole; files that no such manifest names cannot be told apart from
+orphans and compacted inputs by a listing, and rows committed after that manifest are recovered
+only as far as the data WAL still holds them. What a file says about itself (rows, extents,
+statistics) still wins over a copy of it in the manifest, as ADR-098 D2 has it; which files
+belong to the table is decided by the manifest alone.
+
+Three rules of the record itself, stated here; the fix of TD-PROPS-1 will be their first use:
+the file rebuilds the exact record with the type of each value, a typed column that is not
+exact is never the only copy, and typed columns are copies
+that may only prune; one record type (`ProximaRecord`) from the WAL to the file; a reader
+refuses a file it cannot decode, by name.
+
+Dead rows have one representation at this layer: the delete pointer of the file that holds the
+superseded or deleted copy. `valid_to_ns` in nanoseconds stays the record's own field for
+tombstones and expiry (CLAUDE.md mandate 16); a unit in milliseconds is not written anywhere.
+
+=== D3 — Two file layouts, chosen by access pattern
+
+* **PAX** for column groups that are searched: quantized codes in contiguous regions with cell
+  extents, because that sets the number and size of ranged reads, and the disk cache depends on
+  a query reading the same region each time (TD-CACHE-9).
+* **Parquet, one dialect**, for everything else: the writer and policy that spill files and
+  warehouse tables already share (`proxima_arrow`, `ParquetWritePolicy`), extended to hold the
+  full record. Today it has no column for labels, edge fields, actor, origin or the record
+  version; they are added before NOVA is merged, or the merge swaps one gap for another.
+
+NOVA's private writer, its `nova_meta` statistics and its readers merge into that one dialect;
+its quantized columns are dropped, since a searched column group is a PAX group. NOVA stops being an
+engine with a format of its own and becomes the Parquet layout under the shared layer. Until
+that is done NOVA stays Experimental and its writer receives fixes only.
+
+A table may have column groups in both layouts, joined by the row id. A second PAX group for
+another embedding has its own cell order, so it stores the row ids. Adding an embedding then
+writes a new column group and rewrites nothing; the price is a join by row id when a row is
+fetched, and it is counted in §5. Today PAX's footer can count several embeddings, but the
+compaction spill and the exact polish refuse or skip more than one.
+
+ADR-094 D1 changes from "with the landing format chosen by modality" to "the layout of a column
+group is chosen by how it is read". One physical copy per table still holds.
+
+=== D4 — The commit point is the catalog's log, one writer at a time
+
+A set of files becomes part of a table by one catalog record that names the new snapshot of
+each table it covers and the highest sequence each covers.
+
+* The record belongs to a **flush or a compaction**, not to a transaction. A transaction is
+  committed by its group frame in the data WAL; its rows reach files at a flush.
+* **Order:** files durable, then the catalog record, then the data WAL may be truncated up to
+  the sequence the record covers. A crash between the first two leaves files that no snapshot
+  names and a WAL that still holds the rows. Such orphans are removed by ADR-106's job, which
+  never removes a file of a commit still in progress: a flush records its intent before it
+  writes, and a file is an orphan only when its intent has ended without a commit.
+* While the catalog cannot confirm a record, the WAL batches stay and the files stay invisible,
+  with the three states of ADR-106 D2.
+* **One writer.** With one writer process and the catalog's log on a local durable volume the
+  commit is atomic whatever the object store does. A second writer, or a takeover by another
+  process, needs a real compare-and-swap on the object store. The server proves it by a probe
+  at start (create-only twice on one key) and refuses a second writer without it. A store that
+  accepts the header and ignores it, as Garage v1.1.0 did in one test on 2026-12-26 (not in the evidence ledger; the probe repeats it), runs with one writer.
+* **What one commit writes** is a delta, not the whole catalog snapshot. Today a commit of an
+  object-store catalog uploads a whole snapshot, whose size grows with the number of
+  collections, and all collections share one commit lock. A flush that paid that would be
+  slower than today's. This is the first number of §5 and the first slice does not start
+  without it.
+
+* **A commit checks its base.** Flush and compaction run at the same time in one process. A
+  commit names the snapshot it started from. If the delete pointer of one of its inputs changed
+  since, a compaction applies those deletes to its output before it commits, or starts again;
+  it never commits an output that brings a deleted row back.
+* **One record may carry several independent flushes**, each with its own outcome: the failure
+  of one does not fail the others. This is part of the record's format from the first slice.
+  Whether and how long to wait in order to group flushes is a policy, set from the numbers.
+* **On an object-store catalog a delta is one new object per commit** with a periodic full
+  snapshot, and a start reads the chain; objects cannot be appended to. There the commit counts
+  when its publication is confirmed, as in ADR-106 D2 and as ADR-063 requires for a restart
+  from the object store alone; until then the WAL batches stay and the files stay invisible.
+  The local log is the commit point only for a catalog that is kept on local disk. What §5
+  settles is the cost of that rule, not the rule.
+* **The probe tests the operation that is used**: create-only (`If-None-Match`) where slots are
+  created, replace-if-unchanged (`If-Match`) where a head is replaced.
+* **A pinned snapshot holds for a stated time.** A reader's pin has a lease; a file that no
+  snapshot within a lease names may be removed by the job of ADR-106. The length of the lease
+  is a setting with a default chosen from the longest admitted statement. A reader that holds
+  a pin past its lease gets a typed error naming the snapshot, never a missing file or a short
+  answer.
+
+Commits across several tables are possible because one record names several snapshots. The
+catalog is then the bottleneck for commits per account; the bound is stated with the numbers.
+
+=== D5 — A manifest entry is the unit of work
+
+A remote worker is handed: snapshot id, the manifest entries (file key, size, ETag, ranges,
+delete pointer), the table's index objects that cover them, the query, the caller's tenant and policy, and the read time.
+It needs no listing and no other file to decide which flushed rows are live, because the delete
+pointer says which copies a later file superseded. That covers the flushed state only. An
+update or delete still in the WAL supersedes a row in a file too, and the host cannot repair a
+worker's top-k list afterwards. So the unit also carries the ids superseded or deleted above
+the snapshot's sequence, as a set; when that set is too large to send, the host flushes first
+or the route is not taken. Rows above the snapshot's sequence are read from the WAL by the
+host, not by the worker. `FileSplit` and the pinned split plan of the Iceberg engine
+are the starting types; one of them remains (CLAUDE.md mandate 19).
+
+=== D6 — HELIX and any further file convergence are decided by measurement
+
+HELIX stays Experimental and frozen. Three arms are measured on the same rows: PAX with its
+cells (the incumbent), PAX with a Hilbert sort order, and HELIX. Requests, bytes and latency are
+compared at equal recall@10 (0.90, 0.95, 0.99) against an exact f32 baseline, after a flush and
+after a compaction, on at least one million rows of a real embedding set beside a synthetic
+one, with and without a selective filter, on an object store. HELIX is measured in a working
+state: either its two compaction faults (TD-HELIX-4, and the unreliable ranges after a
+compaction, whose TD is filed with the engine area's next change) are fixed first, which the freeze then allows, or it is measured on flushed files
+only and the report says so. The margin HELIX must win by to stay is written down before the
+run. The engine is retired only on that result and the owner's word. The same holds for moving graph adjacency and time series onto the
+two layouts: graph analytics and time series fit a sort order plus an index object by the
+evidence in §7; a transactional graph may not. ADR-099 D5 stays the rule for reopening.
+
+=== D7 — What stays outside the layer
+
+The WAL, the memtable and the caches. They are versioned against a snapshot by commit sequence
+and are not table files. ADR-105 D5's read token (catalog snapshot, LSN) becomes: the table
+snapshots named by one catalog record, plus a sequence in each log concerned. The manifest is
+what answers D5's "Every scan provider (S5) and every index projection (S7) reports the LSN it covers". No evidence found supports serving
+latency-critical point writes from immutable files on object storage.
+
+== 3. The sentences this amends
+
+* ADR-098 S10: "The catalog holds identity, schema, layouts, statistics summaries and pointers
+  — **never per-file or per-segment lists**". Kept as written for catalog records, and its
+  continuation "it grows with tables, not with data" stays true. Added: the pointer for a table
+  refers to a manifest object that holds the file list.
+* ADR-098 D2: the PXCD directory is "never authoritative". Changed: its per-file facts move
+  into the manifest and its models and centroids become an index object the manifest names; the
+  listing no longer overrules either.
+* ADR-098: "no storage-format pivot is warranted". Kept: no file format is replaced here.
+* ADR-063 D4: "LIST is the discovery authority; manifests are caches". Changed by D1,
+  together with the line in ADR-098's header that calls that rule "mode-independent".
+* ADR-094 D1: changed as stated in D3.
+* `docs/current/VISION.adoc`, "Format follows modality": reworded in the same change to
+  "Layout follows how data is read, under one table layer".
+* ADR-026 (Proposed): "Do NOT retire NOVA/VIPER/HELIX". For NOVA superseded by D3 (its format,
+  not its users: a NOVA collection becomes a Parquet-layout table); for HELIX by D6.
+
+== 4. Rule for parallel work, from the day this ADR is on `develop`
+
+No change adds or alters a file format, a footer or header, a statistics block, a
+representation of dead rows, a property encoding, or the authority for a table's file list
+without citing this ADR and saying which decision it serves. A fix inside an existing format
+is not affected. The rule is in the agent rule seeds (`docs/agent-rules/`).
+
+== 5. Numbers required before the first slice
+
+. Requests and bytes per commit of an object-store catalog at 10, 1,000 and 10,000 collections,
+  today and with a delta record; the commits per second one account can make.
+. Requests per flush today and with a manifest (reported on 2026-12-26, not in the ledger, to be measured again here: 3 PUT, 2 LIST, 3 GET, 1 DELETE
+  for a first small flush on the fake S3 provider).
+. Requests and bytes per flush to find the older copy of each row it writes, at 10, 100 and
+  1,000 files, for new ids and for updates, with and without a key index. PAX has an optional
+  id-to-position region; Parquet and HELIX files have none. This number can move the writing of
+  the delete pointer from the flush to the compaction. If it does, D5 changes in the same step:
+  a file is marked as having unmarked older copies, a table with such a file is not offered to
+  the remote route unless the unit carries the ids that later files supersede in it, and the
+  local search keeps today's lookup of newer copies.
+. The cost of fetching a row whose column groups are joined by row id.
+. Size of a manifest at 10, 100 and 1,000 files, and the requests of a cold first query with
+  it, split by what each request reads (listing, directory, header, footer, data).
+. Cold search requests with the delete pointer in the manifest against today's lookup of newer
+  copies (reported on 2026-12-26 on local disk, not in the ledger, to be measured again here; 4 segments: 17 without the lookup, 20 with it, 31 when
+  write times overlap), and beside it the cost that moves to the write path: each flushed id is
+  looked up in the older files to set their delete pointers.
+
+== 6. Slices, in order
+
+. Commit sequence, of the whole commit, per row in every flushed file and spill file, kept by
+  compaction; no unit but nanoseconds.
+. Manifest and snapshot for SST: PXCD's file facts move into the manifest and its models and
+  centroids become an index object the manifest names; the catalog record is the
+  commit, one step adopts the files already there. Flush, compaction, recovery and drop commit
+  through it. (TD-SEAM-14 records, for the direct SST publication of #2589, the open questions of
+  publication order and of ownership between two servers; D4 answers both.)
+. One Parquet dialect: the shared writer extended to the full record, then NOVA merged into it; spill files
+  under the manifest.
+. Deletes at the table level: deletion vectors named by the manifest for every layout.
+. Manifest entries as units of work (work under ADR-103).
+. The measurements of D6.
+
+**Order against the corridor.** None of this is part of release 0.8.1, and the layer does not
+displace the next corridor increment of ADR-105 D2 (one SQL statement over vectors, rows and
+JSON at one read token). After 0.8.1 the four open rows of D2 and that statement come first.
+Beside them run only the numbers of §5 and slices 1 and 2 for SST, because that statement needs
+a read token that holds while a compaction runs, and they provide it. Slices 3, 4 and 6 wait
+until the statement passes. Slice 5 is work under ADR-103 and stays frozen by ADR-105 D3 until
+its trigger; this ADR only keeps the format able to serve it.
+
+Shared flush files (several small collections in one
+file) are designed as part of slice 2, not beside it.
+
+== 7. Evidence from outside
+
+Read on 2026-12-26; labels as in the research note: stated by the source, unless marked.
+
+* Zeng et al., "An Empirical Evaluation of Columnar Storage Formats", VLDB 2023
+  (arXiv 2304.05028): footer parsing grows with the column count; one Parquet file costs
+  several round trips on object storage; none of the formats tested stores embeddings well.
+* Apache Iceberg specification: the goal of planning a scan in O(1) remote calls; version 3
+  deletion vectors and row lineage; the version 4 draft (not adopted) with column files, one
+  entry for a data file and its deletion vector, and a `vector` type.
+* Lance format documentation and arXiv 2504.15247; the description of Milvus 3.0's storage by
+  its vendor: one manifest, several file formats under it, a row id as the join coordinate.
+* turbopuffer's architecture page: a centroid index chosen for round trips, 3–4 round trips for
+  a cold query, the unindexed WAL scanned for fresh rows.
+* Durner, Leis, Neumann, VLDB 2023: cost in the same region depends on the number of requests.
+* Apache GraphAr; InfluxDB 3: a sort order plus an offset file or a cache serves graph
+  analytics and time series from Parquet.
+* From a search of the local arXiv corpus on 2026-12-26, abstracts only:
+** "M2: An Analytic System with Specialized Storage Engines for Multi-Model Workloads"
+   (arXiv 2508.02508) argues against one storage engine for all models and for specialised
+   engines inside one system and one plan. This agrees with D3 (layouts by access pattern) and
+   is the paper to read in full before any step toward one file layout.
+** "WaRP: Workload-Aware Request Planning for Vector Retrieval on Object Storage"
+   (arXiv 2610.29689): small ranged reads are dominated by a fixed cost per request and billed
+   per request; it plans how probed cell ranges are grouped into requests. Relevant to the
+   ranges of D2 and to PAX's contiguous regions.
+** "Rethinking Vector Search in Databases with Local Indexes" (arXiv 2612.21906): one index per
+   row group, proposed for data lakes too. An alternative to a table-level index object, to be
+   weighed in the measurement of D6.
+** "Puffin-Backed Vector Indexes" (arXiv 2606.04196): index blobs attached to an Iceberg
+   snapshot; its figures are projected, not measured.
+** "TreeCat: Standalone Catalog Engine for Large Data Systems" (arXiv 2503.02956) argues that
+   table formats are limited as catalogs and that the catalog should be a database engine with
+   versioning. This supports the commit living in the catalog (D4).
+** "OceanBase Bacchus" (arXiv 2602.23571): an LSM tree on object storage with the log in a
+   separate replicated service. This is the shape of D7 (the log stays outside the files).
+** "GraphLake" (arXiv 2603.03705) and "GraphAr" (arXiv 2312.09577): graph analytics over
+   lakehouse tables by loading the topology only.
+* Not found: a measured comparison of one format against several across modalities; a table
+  format serving key-value or graph writes directly from object storage.
+
+== 8. Alternatives considered
+
+* **One data file format for every modality now.** Rejected: vectors and scans want different
+  layouts by the evidence above, and it leaves the missing commit layer missing.
+* **Keep one landing format per modality with listings as the authority.** Rejected: readers
+  cannot pin a version, and distributed search is not correct without table-level deletes.
+* **Make native files Iceberg data files.** Rejected, as in ADR-099 and the PAX v3 rule: an
+  outside reader would be handed files it cannot read. The manifest's fields are chosen so the
+  Iceberg projection is a mapping.
+* **Commit by a conditional write on the object store only.** Rejected as the only path: it
+  excludes stores without it. It is the required path for a second writer (D4).
+
+== 9. Verification, when built
+
+* A reader that pinned a snapshot before a compaction reads the same rows after it.
+* Kill the server between "files durable" and the catalog record: after restart the rows are
+  served from the WAL, the orphans are removed, and no row is served twice.
+* A worker given only manifest entries returns no superseded and no deleted row; with the
+  delete pointer removed from the unit, that test fails.
+* The best k rows of a query are deleted and not yet flushed: the worker still returns k live
+  rows.
+* A flush adds deletes to a file while a compaction rewrites it: after both commit, none of the
+  deleted rows is served.
+* Two servers on a store without compare-and-swap: the second refuses to write, naming the
+  probe.
+* The numbers of §5, in the evidence ledger, before a sentence claims a saving.
