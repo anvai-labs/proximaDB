@@ -177,6 +177,24 @@ fn act(role: &str) {
             }
             std::process::exit(0);
         }
+        "flush_beside" => {
+            // Both number their first collection alike. Each writes, the first flushes while
+            // the second is open, and each writes again.
+            let dbs = ["v", "w"].map(|name| open(&format!("{dir}/{name}")));
+            for db in &dbs {
+                db.create_collection("docs", 4, Some(engine))
+                    .expect("create");
+            }
+            insert(&dbs[0], "v0", 0.1);
+            insert(&dbs[1], "w0", 0.1);
+            dbs[0].flush().expect("the first database flushes");
+            insert(&dbs[0], "v2", 0.5);
+            insert(&dbs[1], "w2", 0.5);
+            // The manifest is written behind the writes, every 100 ms: let it reach the disk.
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            println!("SEEN {} {}", rows(&dbs[0]), rows(&dbs[1]));
+            std::process::abort();
+        }
         "then_another" => {
             // The first stays open while the second is opened, written to and closed; then
             // the first writes again.
@@ -492,6 +510,83 @@ fn a_database_keeps_its_rows_while_another_opens_and_closes() {
         "want {first} and {second}\n{}",
         wrong.join("\n")
     );
+}
+
+/// How many manifest entries under `folder` (its own sub-folders included) name the storage
+/// folder `url` of a batch. A line of a manifest is one entry in JSON.
+fn manifest_entries_for(folder: &std::path::Path, url: &str) -> usize {
+    let mut found = 0;
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                found += text
+                    .lines()
+                    .filter(|line| line.contains(&format!("\"storage_url\":\"{url}")))
+                    .count();
+            }
+        }
+    }
+    found
+}
+
+/// Two databases of one process, one of them flushing: the manifest of each speaks of the
+/// batches of its own folder only. When each is opened alone it has its own rows, and the
+/// log file the other still holds is not taken from it.
+#[test]
+fn each_database_s_manifest_speaks_of_its_own_batches() {
+    let test = "each_database_s_manifest_speaks_of_its_own_batches";
+    if let Ok(role) = std::env::var(ROLE) {
+        return act(&role);
+    }
+    let kept = [
+        r#"["v0=0.1", "v2=0.5"] ["v0", "v2"] false"#,
+        r#"["w0=0.1", "w2=0.5"] ["w0", "w2"] false"#,
+    ];
+    let mut wrong = Vec::new();
+    for engine in ENGINES {
+        let (_dir, path) = data_dir();
+        let seen = run(test, format!("flush_beside:{engine}:{path}"));
+        if seen != kept.join(" ") {
+            wrong.push(format!("{engine}, open: {seen}"));
+        }
+        for (name, other) in [("v", "w"), ("w", "v")] {
+            let folder = std::path::Path::new(&format!("{path}/{name}"));
+            let own = manifest_entries_for(folder, &format!("file://{path}/{name}"));
+            let foreign = manifest_entries_for(folder, &format!("file://{path}/{other}"));
+            if own == 0 || foreign != 0 {
+                wrong.push(format!(
+                    "{engine}, {name}: its manifest names {own} of its own batches and \
+                     {foreign} of another database's"
+                ));
+            }
+        }
+        // The log file of the batch that the first database wrote after its flush.
+        let held = log_files(std::path::Path::new(&format!("{path}/v")));
+        if held.is_empty() {
+            wrong.push(format!(
+                "{engine}, v: no log file was written after its flush"
+            ));
+        }
+        for start in 1..=2 {
+            for (name, own) in ["v", "w"].into_iter().zip(kept) {
+                let seen = run(test, format!("rows:{engine}:{path}/{name}"));
+                if seen != own {
+                    wrong.push(format!("{engine}, {name}, start {start}: {seen}"));
+                }
+            }
+            let gone = held.iter().filter(|file| !file.exists()).count();
+            if gone != 0 {
+                wrong.push(format!(
+                    "{engine}, start {start}: {gone} of the log files of v are gone"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "want {kept:?}\n{}", wrong.join("\n"));
 }
 
 /// A process that opens a directory a second time and then dies loses the vectors of
