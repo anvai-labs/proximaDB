@@ -224,7 +224,8 @@ def load_run(path: Path) -> dict:
         "store": store_name(result["filesystem_profile"]),
         "server_and_machine": (
             result["binary"]["sha256"],
-            json.dumps(result["machine"], sort_keys=True),
+            # A run that does not say it is comparable with no other run.
+            json.dumps(result.get("machine", f"missing in {path}"), sort_keys=True),
         ),
         "grid": result["grid"],
     }

@@ -367,6 +367,21 @@ def test_a_point_without_cpu_time_or_request_counts_is_missing_and_not_ranked(
     assert capsys.readouterr().out.count("missing") >= 6
 
 
+def test_runs_that_do_not_name_their_machine_are_not_compared(tmp_path: Path) -> None:
+    paths = []
+    for name in ("one", "two"):
+        point = grid_point({}, recall=1, p95=1, cpu=1.0, kinds={"get": 1})
+        path = write_run(tmp_path / name / "result.json", [point])
+        run = json.loads(path.read_text())
+        del run["machine"]
+        path.write_text(json.dumps(run))
+        paths.append(str(path))
+    prices = ("--vcpu-hour", "1", "--utilization", "1")
+    assert frontier(paths[0], *prices) == 0
+    with pytest.raises(SystemExit, match="CPU types"):
+        frontier(*paths, *prices)
+
+
 def test_storage_and_store_come_from_the_run(tmp_path: Path) -> None:
     path = write_run(
         tmp_path / "run" / "result.json",
