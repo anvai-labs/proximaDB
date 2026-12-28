@@ -4,16 +4,23 @@
 //! opened again, also a second time: after `close()`, after a drop, and after the process died.
 //! `close()` of the Rust library does not flush; the Python wheel's `close()` flushes first.
 
-use proximadb_embedded::{EmbeddedConfig, EmbeddedProximaDB};
+use proximadb_embedded::{AccessMode, EmbeddedConfig, EmbeddedProximaDB};
 
 const ROLE: &str = "UNFLUSHED_ROWS_ROLE";
 const ENGINES: [&str; 3] = ["sst", "helix", "nova"];
 
 fn open(dir: &str) -> EmbeddedProximaDB {
+    open_as(dir, AccessMode::Exclusive).expect("the directory opens")
+}
+
+fn open_as(
+    dir: &str,
+    mode: AccessMode,
+) -> Result<EmbeddedProximaDB, Box<dyn std::error::Error + Send + Sync>> {
     let mut config = EmbeddedConfig::for_low_memory(dir.to_string());
     config.enable_wal = true;
     config.wal_sync_mode = "immediate".to_string();
-    EmbeddedProximaDB::new(config).expect("the directory opens")
+    EmbeddedProximaDB::new(config.with_access_mode(mode))
 }
 
 /// Collections listed, vectors found by a search, vectors found by a scan.
@@ -84,6 +91,40 @@ fn act(role: &str) {
     let mut words = role.splitn(3, ':');
     let mut word = || words.next().expect("end:engine:dir");
     let (end, engine, dir) = (word(), word(), word());
+    match end {
+        "reader" | "member" => {
+            let reads = end == "reader";
+            let mode = if reads {
+                AccessMode::SharedRead
+            } else {
+                AccessMode::LeaderFollower
+            };
+            let db = open_as(dir, mode).expect("the directory opens");
+            if engine != "look" {
+                db.create_collection("docs", 4, Some(engine))
+                    .expect("create");
+                insert(&db, "v0", 0.1);
+                insert(&db, "v1", 0.3);
+            }
+            println!(
+                "SEEN writes={} {} {:?}",
+                db.can_write(),
+                seen(&db),
+                db.unapplied_collections()
+            );
+            // The parent ends a leader; anybody else ends here.
+            if engine != "look" {
+                std::thread::sleep(std::time::Duration::from_secs(120));
+            }
+            std::process::exit(0);
+        }
+        "try" => {
+            let opened = open_as(dir, AccessMode::Exclusive).map(|_| ());
+            println!("SEEN {:?}", opened.map_err(|error| error.to_string()));
+            std::process::exit(0);
+        }
+        _ => {}
+    }
     let mut db = open(dir);
     match end {
         "changed" | "changed_after_flush" => {
@@ -266,4 +307,108 @@ fn a_later_insert_and_flush_keep_the_older_vectors() {
         }
     }
     assert!(wrong.is_empty(), "want {kept}\n{}", wrong.join("\n"));
+}
+
+/// A read-only open changes nothing and names the collections whose vectors it does not show.
+#[test]
+fn a_reader_names_the_collections_it_does_not_show_in_full() {
+    let test = "a_reader_names_the_collections_it_does_not_show_in_full";
+    if let Ok(role) = std::env::var(ROLE) {
+        return act(&role);
+    }
+    for engine in ENGINES {
+        let (_dir, path) = data_dir();
+        run(test, format!("killed:{engine}:{path}"));
+        let log = log_files(path.as_ref());
+        let read = || run(test, format!("reader:look:{path}"));
+        assert_eq!(
+            read(),
+            r#"writes=false Ok(1) Ok(0) Ok(0) ["docs"]"#,
+            "{engine}"
+        );
+        assert_eq!(
+            log_files(path.as_ref()),
+            log,
+            "{engine}: the log is as it was"
+        );
+        assert_eq!(
+            run(test, format!("look:{engine}:{path}")),
+            "Ok(1) Ok(2) Ok(2)",
+            "{engine}"
+        );
+        assert_eq!(read(), "writes=false Ok(1) Ok(2) Ok(2) []", "{engine}");
+    }
+}
+
+/// A follower does not apply the leader's log. It becomes the leader when it is opened again
+/// after the leader died, and that open applies the log.
+#[test]
+fn a_follower_that_becomes_the_leader_applies_the_log() {
+    use std::io::BufRead;
+
+    let test = "a_follower_that_becomes_the_leader_applies_the_log";
+    if let Ok(role) = std::env::var(ROLE) {
+        return act(&role);
+    }
+    for engine in ENGINES {
+        let (_dir, path) = data_dir();
+        let mut leader = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args([test, "--exact", "--nocapture"])
+            .env(ROLE, format!("member:{engine}:{path}"))
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("the leader runs");
+        let said = std::io::BufReader::new(leader.stdout.take().expect("its output"));
+        let line = said
+            .lines()
+            .map_while(Result::ok)
+            .find(|line| line.contains("SEEN "));
+        let member = || run(test, format!("member:look:{path}"));
+        let follower = member();
+        let log = log_files(path.as_ref());
+        leader.kill().expect("the leader is killed");
+        leader.wait().expect("the leader ended");
+        assert!(
+            line.as_deref()
+                .is_some_and(|line| line.ends_with("writes=true Ok(1) Ok(2) Ok(2) []")),
+            "{engine}: {line:?}"
+        );
+        assert_eq!(
+            follower, r#"writes=false Ok(1) Ok(0) Ok(0) ["docs"]"#,
+            "{engine}"
+        );
+        assert!(!log.is_empty(), "{engine}: the follower left the log");
+        assert_eq!(member(), "writes=true Ok(1) Ok(2) Ok(2) []", "{engine}");
+    }
+}
+
+/// A log file that cannot be read stops the open with its name, and stays as it is.
+#[test]
+fn an_unreadable_log_file_stops_the_open() {
+    let test = "an_unreadable_log_file_stops_the_open";
+    if let Ok(role) = std::env::var(ROLE) {
+        return act(&role);
+    }
+    let (_dir, path) = data_dir();
+    run(test, format!("killed:sst:{path}"));
+    let file = log_files(path.as_ref()).pop().expect("a log file");
+    let whole = std::fs::read(&file).expect("read");
+    let half = &whole[..whole.len() / 2];
+    std::fs::write(&file, half).expect("damage");
+    let refused = run(test, format!("try:sst:{path}"));
+    let name = file
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("a name");
+    for part in [
+        "Err(",
+        name,
+        "'docs'",
+        "docs/04-operations/unreadable-wal.adoc",
+    ] {
+        assert!(refused.contains(part), "no {part}: {refused}");
+    }
+    assert_eq!(std::fs::read(&file).expect("read"), half);
+    std::fs::write(&file, &whole).expect("put back");
+    assert_eq!(run(test, format!("look:sst:{path}")), "Ok(1) Ok(2) Ok(2)");
 }

@@ -1,5 +1,7 @@
 """Tests for ProximaDB Embedded Mode"""
 
+import subprocess
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -638,6 +640,27 @@ class TestPersistence:
             stats = db.stats()
             assert stats.total_collections >= 1
             assert stats.total_vectors >= 100
+
+    @pytest.mark.parametrize("engine", ["sst", "helix", "nova"])
+    def test_a_killed_process_loses_no_vector(self, engine):
+        """Vectors that `insert` acknowledged are there after the process died"""
+        write = (
+            "import os, sys, numpy as np\n"
+            "from proximadb_embedded import ProximaDB\n"
+            "db = ProximaDB(data_dirs=sys.argv[1])\n"
+            "db.create_collection('docs', dimension=4, engine=sys.argv[2])\n"
+            "vectors = np.array([[1, 0, 0, 0], [0, 1, 0, 0]], dtype=np.float32)\n"
+            "db.insert('docs', ids=['a', 'b'], vectors=vectors)\n"
+            "os._exit(7)  # neither close() nor __del__ runs\n"
+        )
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+            child = subprocess.run([sys.executable, "-c", write, tmpdir, engine])
+            assert child.returncode == 7
+            for _ in range(2):
+                with ProximaDB(data_dirs=tmpdir) as db:
+                    query = np.array([1, 0, 0, 0], dtype=np.float32)
+                    hits = db.search("docs", query, top_k=10)
+                    assert sorted(hit.id for hit in hits) == ["a", "b"]
 
 
 class TestContextManager:
