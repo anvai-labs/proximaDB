@@ -22,11 +22,12 @@
 . **Names keep the case they were created with.** `CREATE SCHEMA Shop` beside `shop` makes a second schema,
   and `CREATE SCHEMA IF NOT EXISTS Shop` does so without a word. An unquoted name also finds a unique match
   in another case, so a REST collection with a mixed-case name (`MyDocs`) is reached by `MyDocs` and by
-  `mydocs`, where PostgreSQL answers 42P01. The decision belongs to TD-OLAP-18.
-. **`ALTER TABLE … RENAME TO` renames the table's entry, not the collection behind it.** A table made
-  over pgwire has a collection of its own, which keeps the old name: a listing over REST shows it there.
-  The same statement on a table `USING DOCUMENT` renames its entry; whether its documents follow was
-  not run.
+  `mydocs`, where PostgreSQL answers 42P01. The decision belongs to TD-OLAP-18. The corpus shows what
+  follows from it: the unquoted `ALTER TABLE MyDocs RENAME TO other` renames the table to `other`, and
+  PostgreSQL's quoted rename to `otherdocs` two statements later finds nothing here.
+. **`ALTER TABLE … RENAME TO` renames the table's entry and, with it, the name of the collection
+  behind it.** A table `USING DOCUMENT` has its documents in a store of its own: whether they follow
+  was not run.
 . **A REST call that creates a collection also creates its schema** when that does not exist. In SQL,
   `CREATE TABLE` in a missing schema is 3F000.
 . **The listings answer one relation without a join.** A join, `GROUP BY` or an operator that they do not
