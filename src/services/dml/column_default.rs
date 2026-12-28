@@ -41,7 +41,7 @@ impl ColumnDefaults {
     pub(super) fn for_left_out(&self, column: &CatalogColumn) -> Result<Option<SqlValueLiteral>> {
         match self.literals.get(&column.name) {
             None => Ok(None),
-            Some(Ok(literal)) => Ok(Some(evaluated(literal, &column.data_type, self.now))),
+            Some(Ok(literal)) => evaluated(literal, &column.data_type, self.now).map(Some),
             Some(Err(reason)) => Err(not_supported(
                 column.default_value.as_deref().unwrap_or_default(),
                 &format!(
@@ -72,10 +72,10 @@ impl ColumnDefaults {
                 .for_left_out(column)?
                 .ok_or_else(|| anyhow!("Column '{column_name}' has no DEFAULT value")),
             (SqlValueLiteral::Function { .. }, Some(column)) => {
-                Ok(evaluated(value, &column.data_type, self.now))
+                evaluated(value, &column.data_type, self.now)
             }
             (SqlValueLiteral::Function { .. }, None) => {
-                Ok(evaluated(value, &ProximaType::String, self.now))
+                evaluated(value, &ProximaType::String, self.now)
             }
             _ => Ok(value.clone()),
         }
@@ -125,40 +125,54 @@ impl ColumnReset {
     }
 }
 
-/// The text a function's value has in a column of `data_type`. A function
-/// that is not known here stays, and is refused where it is stored.
+/// The literal of a function without arguments in a column of `data_type`: the text of
+/// its value, cast where a cast waits with it. A function that is not known here stays,
+/// and is refused where it is stored.
 fn evaluated(
     value: &SqlValueLiteral,
     data_type: &ProximaType,
     now: chrono::DateTime<chrono::Utc>,
-) -> SqlValueLiteral {
-    let SqlValueLiteral::Function { name, args } = value else {
-        return value.clone();
+) -> Result<SqlValueLiteral> {
+    let SqlValueLiteral::Function { name, args, cast } = value else {
+        return Ok(value.clone());
     };
     if !args.is_empty() {
-        return value.clone();
+        return Ok(value.clone());
     }
-    let text = match (name.to_ascii_lowercase().as_str(), data_type) {
-        ("current_date", _) | ("now" | "current_timestamp", ProximaType::Date) => {
-            now.format("%Y-%m-%d").to_string()
+    let cast = cast.as_deref();
+    let date = || now.format("%Y-%m-%d").to_string();
+    let text = match name.to_ascii_lowercase().as_str() {
+        "current_date" => date(),
+        "now" | "current_timestamp" => {
+            if matches!(cast, Some(sqlparser::ast::DataType::Date))
+                || (cast.is_none() && matches!(data_type, ProximaType::Date))
+            {
+                date()
+            } else {
+                now.format("%Y-%m-%d %H:%M:%S%.6f+00").to_string()
+            }
         }
-        ("now" | "current_timestamp", _) => now.format("%Y-%m-%d %H:%M:%S%.6f+00").to_string(),
-        ("gen_random_uuid", _) => uuid::Uuid::new_v4().to_string(),
-        _ => return value.clone(),
+        "gen_random_uuid" => uuid::Uuid::new_v4().to_string(),
+        _ => return Ok(value.clone()),
     };
-    // A value of a type of its own is no number and no boolean.
-    if matches!(
-        data_type,
-        ProximaType::String
-            | ProximaType::Uuid
-            | ProximaType::Date
-            | ProximaType::Timestamp(_)
-            | ProximaType::TimestampTz(_)
-    ) {
-        SqlValueLiteral::String(text)
-    } else {
-        SqlValueLiteral::Text(text)
+    if let Some(cast) = cast {
+        return crate::query::sql_frontend::SqlFrontendParser::new().cast_of_function(cast, text);
     }
+    // A value of a type of its own is no number and no boolean.
+    Ok(
+        if matches!(
+            data_type,
+            ProximaType::String
+                | ProximaType::Uuid
+                | ProximaType::Date
+                | ProximaType::Timestamp(_)
+                | ProximaType::TimestampTz(_)
+        ) {
+            SqlValueLiteral::String(text)
+        } else {
+            SqlValueLiteral::Text(text)
+        },
+    )
 }
 
 /// Refuse a DEFAULT that no row could take, when it is declared.

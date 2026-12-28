@@ -1083,6 +1083,9 @@ pub enum SqlValueLiteral {
         name: String,
         /// Arguments passed to the function.
         args: Vec<SqlValueLiteral>,
+        /// A cast of the function's value: `now()::date`. The value is known when a
+        /// row is written, so the cast waits with it.
+        cast: Option<sqlparser::ast::DataType>,
     },
 }
 

@@ -2091,54 +2091,33 @@ impl SqlFrontendParser {
                 let name = func.name.to_string();
                 // Extract function args based on sqlparser 0.59 API
                 let args = self.extract_function_args_dml(&func.args)?;
-                Ok(SqlValueLiteral::Function { name, args })
+                Ok(SqlValueLiteral::Function {
+                    name,
+                    args,
+                    cast: None,
+                })
             }
             SqlExpr::Cast {
                 expr, data_type, ..
             } => {
                 let inner = self.convert_expr_to_dml_literal(expr)?;
-                // `2.5::float8` is a double in PostgreSQL: assigned to an
-                // integer column it rounds half to even, unlike the bare
-                // NUMERIC literal, so it must not masquerade as one.
-                if let Some(width) = FloatWidth::of(data_type) {
-                    return Ok(Self::float_cast(width, &inner)?.unwrap_or(inner));
+                // The value of a function is known when a row is written: its cast
+                // waits with it.
+                if let SqlValueLiteral::Function { name, args, cast } = inner {
+                    if cast.is_some() {
+                        return Err(RelationalConstraintViolation::new(
+                            RelationalConstraintKind::FeatureNotSupported,
+                            "a function's value that is cast twice is not supported",
+                        )
+                        .into());
+                    }
+                    return Ok(SqlValueLiteral::Function {
+                        name,
+                        args,
+                        cast: Some(data_type.clone()),
+                    });
                 }
-                // A character cast is text, not its operand's numeric
-                // kind: assigned to an integer column it is refused rather
-                // than rounded (`CAST(3.5 AS text)` stored 4).
-                if is_character_type(data_type) {
-                    return Self::literal_as_text(data_type, &inner);
-                }
-                // A boolean cast reads its operand with boolean's input
-                // function: `'true'`/`'1'`/`'off'` are values, `'2.5'` 22P02.
-                if matches!(data_type, DataType::Boolean | DataType::Bool) {
-                    return Self::boolean_literal(&inner);
-                }
-                // An integer cast is an integer value — how Bind writes an
-                // int2/int8-typed parameter — read by the type's input
-                // function, so a TEXT column receives the integer's text.
-                match ExactPredicateCast::from_type(data_type) {
-                    Some(
-                        target @ (ExactPredicateCast::SmallInt
-                        | ExactPredicateCast::Integer
-                        | ExactPredicateCast::BigInt),
-                    ) => Self::integer_literal(target, &inner),
-                    Some(ExactPredicateCast::Numeric) => match numeric_literal(&inner) {
-                        Some(number) => Ok(SqlValueLiteral::NumericText(number)),
-                        None => match inner {
-                            SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) => {
-                                Err(invalid_numeric_text(&text))
-                            }
-                            SqlValueLiteral::Boolean(_) => Err(RelationalConstraintViolation::new(
-                                RelationalConstraintKind::CannotCoerce,
-                                "cannot cast type boolean to numeric",
-                            )
-                            .into()),
-                            other => Ok(other),
-                        },
-                    },
-                    _ => Self::typed_literal(data_type, inner),
-                }
+                self.cast_literal(data_type, inner)
             }
             SqlExpr::Identifier(ident) => {
                 // Could be DEFAULT or a column reference
@@ -2191,6 +2170,79 @@ impl SqlFrontendParser {
         let canonical =
             crate::services::dml::input_text::canonical_text_at(&data_type, text, precision)?;
         Ok(canonical.map_or(inner, SqlValueLiteral::String))
+    }
+
+    /// A cast of a literal the statement states, `CAST(expr AS type)`.
+    pub(crate) fn cast_literal(
+        &self,
+        data_type: &sqlparser::ast::DataType,
+        inner: SqlValueLiteral,
+    ) -> Result<SqlValueLiteral> {
+        // `2.5::float8` is a double in PostgreSQL: assigned to an
+        // integer column it rounds half to even, unlike the bare
+        // NUMERIC literal, so it must not masquerade as one.
+        if let Some(width) = FloatWidth::of(data_type) {
+            return Ok(Self::float_cast(width, &inner)?.unwrap_or(inner));
+        }
+        // A character cast is text, not its operand's numeric
+        // kind: assigned to an integer column it is refused rather
+        // than rounded (`CAST(3.5 AS text)` stored 4).
+        if is_character_type(data_type) {
+            return Self::literal_as_text(data_type, &inner);
+        }
+        // A boolean cast reads its operand with boolean's input
+        // function: `'true'`/`'1'`/`'off'` are values, `'2.5'` 22P02.
+        if matches!(data_type, DataType::Boolean | DataType::Bool) {
+            return Self::boolean_literal(&inner);
+        }
+        // An integer cast is an integer value — how Bind writes an
+        // int2/int8-typed parameter — read by the type's input
+        // function, so a TEXT column receives the integer's text.
+        match ExactPredicateCast::from_type(data_type) {
+            Some(
+                target @ (ExactPredicateCast::SmallInt
+                | ExactPredicateCast::Integer
+                | ExactPredicateCast::BigInt),
+            ) => Self::integer_literal(target, &inner),
+            Some(ExactPredicateCast::Numeric) => match numeric_literal(&inner) {
+                Some(number) => Ok(SqlValueLiteral::NumericText(number)),
+                None => match inner {
+                    SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) => {
+                        Err(invalid_numeric_text(&text))
+                    }
+                    SqlValueLiteral::Boolean(_) => Err(RelationalConstraintViolation::new(
+                        RelationalConstraintKind::CannotCoerce,
+                        "cannot cast type boolean to numeric",
+                    )
+                    .into()),
+                    other => Ok(other),
+                },
+            },
+            _ => Self::typed_literal(data_type, inner),
+        }
+    }
+
+    /// The cast that waited for a function's value, applied to the text of it. PostgreSQL
+    /// casts the value of `now()` and of `gen_random_uuid()` to a date, a timestamp, a
+    /// character type or a uuid; to another type the cast is refused.
+    pub(crate) fn cast_of_function(
+        &self,
+        data_type: &sqlparser::ast::DataType,
+        text: String,
+    ) -> Result<SqlValueLiteral> {
+        use sqlparser::ast::DataType;
+        let taken = matches!(
+            data_type,
+            DataType::Date | DataType::Timestamp(..) | DataType::Datetime(_) | DataType::Uuid
+        ) || is_character_type(data_type);
+        if !taken {
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::FeatureNotSupported,
+                format!("a cast of a function's value to {data_type} is not supported"),
+            )
+            .into());
+        }
+        self.cast_literal(data_type, SqlValueLiteral::String(text))
     }
 
     /// Fold constant `left op right` over DML literals, as PostgreSQL types
