@@ -186,7 +186,7 @@ pub(crate) fn check(column: &CatalogColumn, text: &str) -> Result<()> {
 /// The literal of a DEFAULT, once its value is one that `column` takes.
 fn value_of(column: &CatalogColumn, text: &str) -> Result<SqlValueLiteral> {
     let literal = read(text)?;
-    let value = evaluated(&literal, &column.data_type, chrono::Utc::now());
+    let value = evaluated(&literal, &column.data_type, chrono::Utc::now())?;
     let table = CatalogTableSchema::new("").with_column(column.clone());
     match DmlService::literal_to_proxima_value_for_column(&column.name, &value, &table) {
         Ok(_) => Ok(literal),
