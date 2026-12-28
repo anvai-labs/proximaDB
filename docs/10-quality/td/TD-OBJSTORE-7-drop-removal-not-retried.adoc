@@ -9,7 +9,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open: the removal is tried once, after the catalog has answered. The drop policy is decided in ADR-106 (accepted 2026-12-26, not implemented).**
+| Status | **Open: the removal is tried once, after the catalog has answered. Of ADR-106 (accepted 2026-12-26), one removal serves the collection delete and SQL `DROP TABLE` since 2026-12-27; the recorded prefixes (D1) and the recorded job (D2) are not built.**
 | Component | `CollectionService::delete_resolved_collection`, `cleanup_storage_directories` (`src/services/collection/manager.rs`).
 | Relates to | TD-OBJSTORE-6, TD-OBJSTORE-8
 |===
@@ -35,6 +35,14 @@ By reading; none of these was reproduced.
 * The catalog records the drop before it answers. A client that disconnects in between, or a catalog that
   then fails, leaves all files: the removal does not start, and a second drop finds no collection. The
   catalog drop and the removal belong in one task.
+* `DELETE /api/v2/catalogs/{catalog}/tables/{table}` (operators only) and the drop of the Iceberg REST
+  catalog remove the catalog entry and leave all files, also those of a collection behind the table.
+  So does the drop of a namespace with its content over the catalog REST API (operators only).
+* `DROP NAMESPACE … CASCADE` removes the catalog entries of the tables and leaves their files and rows. It is to drop
+  each table by the function of `DROP TABLE`.
+* A table's published or imported Parquet copy stays, and the answer names it. ADR-106 D1 deletes it, but only from a
+  record that ProximaDB writes; today's layout location can come from a statement.
+* The embedded library drops without a tenant: it resolves the name as it is written.
 * A client that disconnects during the removal ends the request, and with it the steps after the
   removal: the cache version of the request's tenant is then not raised.
 

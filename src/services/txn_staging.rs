@@ -32,7 +32,7 @@ use crate::services::record_store::{
     ChangeRow, StagedTableWrite, TableRecordGetRequest, TableRecordGetResponse,
     TableRecordMutation, TableRecordMutationKind, TableRecordScanRequest, TableRecordScanResponse,
     TableRecordStore, TableRecordWriteResult, UniqueCandidateSet, UniqueConflict,
-    memtable_partition_keys, proxima_record_to_get_response, record_unique_tuple,
+    proxima_record_to_get_response, record_unique_tuple, table_row_key,
 };
 use crate::storage::memtable::specialized::wal_behavior::WALVectorBatch;
 use crate::storage::tenant::context::TenantContext;
@@ -110,16 +110,15 @@ pub struct StagingTableRecordStore {
 fn table_key(
     table_schema: &CatalogTableSchema,
     tenant_context: Option<&TenantContext>,
-) -> TableKey {
-    // The same partition id the durable store keys by (stable object id under
-    // ADR-031 keying, else the name), so two same-named tables in different
-    // namespaces never share a staging overlay.
-    (
+) -> Result<TableKey> {
+    // The key of the durable store: two tables of one name in different schemas
+    // never share a staging overlay.
+    Ok((
         tenant_context
             .map(|tenant| tenant.tenant_id.clone())
             .unwrap_or_default(),
-        memtable_partition_keys(table_schema).0,
-    )
+        table_row_key(table_schema)?,
+    ))
 }
 
 fn now_ns() -> i64 {
@@ -238,7 +237,7 @@ impl TableRecordStore for StagingTableRecordStore {
         mutations: Vec<TableRecordMutation>,
         tenant_context: Option<&TenantContext>,
     ) -> Result<TableRecordWriteResult> {
-        let key = table_key(table_schema, tenant_context);
+        let key = table_key(table_schema, tenant_context)?;
         // Validate the whole call first (same contract as the durable store: a
         // failing call stages nothing), against the merged view so earlier
         // statements of this transaction count.
@@ -359,7 +358,7 @@ impl TableRecordStore for StagingTableRecordStore {
         tenant_context: Option<&TenantContext>,
     ) -> Result<crate::services::record_store::RecordEnvelopeLookup> {
         use crate::services::record_store::RecordEnvelopeLookup;
-        let table = table_key(table_schema, tenant_context);
+        let table = table_key(table_schema, tenant_context)?;
         match self.staged(&table, key) {
             Some(Some(record)) => Ok(RecordEnvelopeLookup::classify(Some(record))),
             Some(None) => Ok(RecordEnvelopeLookup::Absent),
@@ -378,7 +377,7 @@ impl TableRecordStore for StagingTableRecordStore {
         tenant_context: Option<&TenantContext>,
         #[cfg(feature = "abac-policy")] read_context: &ReadContext,
     ) -> Result<TableRecordGetResponse> {
-        let key = table_key(table_schema, tenant_context);
+        let key = table_key(table_schema, tenant_context)?;
         match self.staged(&key, &request.key) {
             Some(Some(record)) if !record.is_dead(now_ns()) => {
                 Ok(Some(proxima_record_to_get_response(
@@ -409,7 +408,7 @@ impl TableRecordStore for StagingTableRecordStore {
         tenant_context: Option<&TenantContext>,
         #[cfg(feature = "abac-policy")] read_context: &ReadContext,
     ) -> Result<TableRecordScanResponse> {
-        let key = table_key(table_schema, tenant_context);
+        let key = table_key(table_schema, tenant_context)?;
         let staged = self.staged_table(&key);
         if staged.is_empty() {
             return self
@@ -466,7 +465,7 @@ impl TableRecordStore for StagingTableRecordStore {
         tenant_context: Option<&TenantContext>,
         #[cfg(feature = "abac-policy")] read_context: &ReadContext,
     ) -> Result<TableRecordScanResponse> {
-        let staged = self.staged_table(&table_key(table_schema, tenant_context));
+        let staged = self.staged_table(&table_key(table_schema, tenant_context)?);
         if staged.is_empty() {
             return self
                 .base
@@ -520,7 +519,7 @@ impl TableRecordStore for StagingTableRecordStore {
         exclude_oids: &HashSet<String>,
         tenant_context: Option<&TenantContext>,
     ) -> Result<Option<UniqueConflict>> {
-        let key = table_key(table_schema, tenant_context);
+        let key = table_key(table_schema, tenant_context)?;
         let staged = self.staged_table(&key);
         let now = now_ns();
         // Rows the transaction wrote: they hold the CURRENT value for their key.
@@ -566,7 +565,7 @@ impl TableRecordStore for StagingTableRecordStore {
         // A base index cannot see staged rows: decline, so the caller falls back
         // to a scan, which does.
         if !self
-            .staged_table(&table_key(table_schema, tenant_context))
+            .staged_table(&table_key(table_schema, tenant_context)?)
             .is_empty()
         {
             return Ok(None);
@@ -604,10 +603,11 @@ impl TableRecordStore for StagingTableRecordStore {
         table_schema: &CatalogTableSchema,
         tenant_context: Option<&TenantContext>,
     ) -> bool {
-        self.state
-            .lock()
-            .overlay
-            .contains_key(&table_key(table_schema, tenant_context))
+        // A table without a row key has staged nothing.
+        let Ok(key) = table_key(table_schema, tenant_context) else {
+            return false;
+        };
+        self.state.lock().overlay.contains_key(&key)
     }
 
     fn supports_atomic_commit_for(&self, table_schema: &CatalogTableSchema) -> bool {
@@ -631,13 +631,13 @@ mod tests {
     use proximadb_records::ProximaTreeNode;
 
     fn schema() -> CatalogTableSchema {
-        CatalogTableSchema::new("accounts")
+        CatalogTableSchema::new("accounts").with_object_id(42)
     }
 
     fn row(oid: &str, balance: i64) -> ProximaRecord {
         let mut record = ProximaRecord {
             oid: oid.to_string(),
-            variation_id: Some("accounts".to_string()),
+            variation_id: Some("42".to_string()),
             ..Default::default()
         };
         record.props.insert(
@@ -978,7 +978,7 @@ mod tests {
     async fn into_batches_preserves_execution_order() -> Result<()> {
         let (base, _) = base_with(&[]).await;
         let staging = StagingTableRecordStore::new(base);
-        let other = CatalogTableSchema::new("history");
+        let other = CatalogTableSchema::new("history").with_object_id(43);
         staging
             .write_mutations(
                 &schema(),
@@ -1043,7 +1043,7 @@ mod tests {
         let wal = Arc::new(CountingAppender::default());
         let base = Arc::new(DirectWalTableRecordStore::new_partitioned(wal.clone()));
         let staging = StagingTableRecordStore::new(base.clone());
-        let history = CatalogTableSchema::new("history");
+        let history = CatalogTableSchema::new("history").with_object_id(43);
         staging
             .write_mutations(
                 &schema(),
@@ -1156,7 +1156,7 @@ mod tests {
         assert!(router.commit_atomic(staging.into_batches()).await.is_ok());
 
         // A relational batch plus a vector-routed batch → refused, nothing written.
-        let mut vector_schema = CatalogTableSchema::new("embeddings");
+        let mut vector_schema = CatalogTableSchema::new("embeddings").with_object_id(44);
         vector_schema.storage_specialization =
             proximadb_catalog::CatalogStorageSpecialization::VectorAnn;
         let staging = StagingTableRecordStore::new(relational.clone());

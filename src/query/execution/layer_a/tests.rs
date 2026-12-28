@@ -92,7 +92,7 @@ async fn snapshot_of(store: &SpillRecordStorage, fs: &Arc<dyn FileSystem>) -> La
     LayerASnapshot {
         view: RecordScan::scan_view(store).await.expect("view"),
         filesystem: Some(fs.clone()),
-        table_name: TABLE.to_string(),
+        row_key: TABLE.to_string(),
     }
 }
 
@@ -325,7 +325,7 @@ async fn an_undeclared_segment_is_sorted_before_it_is_merged() {
             segments: vec![path],
         },
         filesystem: Some(fs),
-        table_name: TABLE.to_string(),
+        row_key: TABLE.to_string(),
     };
     let got = query(
         unrestricted(snapshot),

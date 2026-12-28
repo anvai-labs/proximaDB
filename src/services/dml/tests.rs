@@ -266,8 +266,7 @@ fn ndv_accumulator_feeds_distinct_count_overlay() {
 fn resolve_materialize_prefix_drpath_and_cross_tenant() {
     use proximadb_catalog::StoragePoolClass;
     let pc = StoragePoolClass::default();
-    let resolve =
-        |nsid, owner| resolve_materialize_prefix("tnt_acme", nsid, owner, pc, "orders", None);
+    let resolve = |nsid, owner| resolve_materialize_prefix("tnt_acme", nsid, owner, pc, "orders");
 
     // The single canonical DrPath layout (a real namespace_id).
     assert_eq!(resolve("ns_1", None).unwrap(), "data/tnt_acme/ns_1/orders");
@@ -281,27 +280,9 @@ fn resolve_materialize_prefix_drpath_and_cross_tenant() {
     assert!(resolve("ns_1", Some("tnt_globex")).is_err());
     // Injection in ANY segment is refused — `build_from_parts` validates the
     // tenant, namespace_id, AND table (the guard the removed manual validator gave).
-    assert!(resolve_materialize_prefix("tnt_acme", "..", None, pc, "orders", None).is_err());
-    assert!(resolve_materialize_prefix("tnt_acme", "ns_1", None, pc, "bad/name", None).is_err());
-    assert!(resolve_materialize_prefix("..", "ns_1", None, pc, "orders", None).is_err());
-}
-
-/// ADR-031: the materialized object-path segment is the stable object_id when oid
-/// paths are on AND the table carries one, else the bare name — the unit that makes
-/// a rename a metadata-only op and keeps the path rename-safe. Pure (gate passed
-/// in), so no process-env coupling.
-#[test]
-fn materialize_path_segment_prefers_object_id_when_enabled() {
-    // No object_id → always the name, regardless of the gate.
-    assert_eq!(materialize_path_segment("orders", None, false), "orders");
-    assert_eq!(materialize_path_segment("orders", None, true), "orders");
-    // With an object_id: gate off → name; gate on → the decimal id, never the
-    // mutable name (so RENAME TABLE never orphans the materialized snapshot).
-    assert_eq!(
-        materialize_path_segment("orders", Some(42), false),
-        "orders"
-    );
-    assert_eq!(materialize_path_segment("orders", Some(42), true), "42");
+    assert!(resolve_materialize_prefix("tnt_acme", "..", None, pc, "orders").is_err());
+    assert!(resolve_materialize_prefix("tnt_acme", "ns_1", None, pc, "bad/name").is_err());
+    assert!(resolve_materialize_prefix("..", "ns_1", None, pc, "orders").is_err());
 }
 
 use crate::cluster::partition_lease::{
@@ -734,12 +715,13 @@ fn test_update_assignment_validation_rejects_default_without_catalog_default() {
 
 #[test]
 fn test_delete_tombstone_record_uses_catalog_primary_key_shape() {
-    let record = DmlService::build_delete_tombstone_record("r1", &update_test_schema(), 123)
+    let schema = update_test_schema().with_object_id(42);
+    let record = DmlService::build_delete_tombstone_record("r1", &schema, 123)
         .expect("delete tombstone should build");
 
     assert_eq!(record.oid, "r1");
     assert_eq!(record.local_id.as_deref(), Some("r1"));
-    assert_eq!(record.variation_id.as_deref(), Some("agent_store"));
+    assert_eq!(record.variation_id.as_deref(), Some("42"));
     assert_eq!(record.created_at_ns, 123);
     assert_eq!(record.updated_at_ns, 123);
     assert_eq!(record.valid_to_ns, Some(0));
@@ -2836,7 +2818,7 @@ async fn materialize_table_writes_parquet_and_flips_catalog_layout() {
     // the namespace's own (rename-stable) `namespace_id`, no legacy fork.
     assert!(
         location.starts_with("memory:///warehouse/data/default_tenant/ns_")
-            && location.ends_with("/inv/data"),
+            && is_table_data(&location),
         "embedded materialize must use the canonical DrPath layout: {location}"
     );
 
@@ -3217,13 +3199,21 @@ async fn materialize_drpath_layout_uses_opaque_namespace_id() {
         loc.starts_with("memory:///wh/data/acmecorp/ns_"),
         "drpath layout must use the opaque namespace_id: {loc}"
     );
-    assert!(loc.ends_with("/inv/data"), "loc={loc}");
+    assert!(is_table_data(&loc), "loc={loc}");
     assert!(!loc.contains("default_tenant"), "loc={loc}");
+}
+
+/// Whether a published location is `…/{table id}/data`.
+fn is_table_data(location: &str) -> bool {
+    location
+        .strip_suffix("/data")
+        .and_then(|table| table.rsplit('/').next())
+        .is_some_and(|id| id.parse::<u64>().is_ok())
 }
 
 /// The bulk-append `INSERT ... SELECT` prefix resolver produces the SAME
 /// namespace-aware, tenant-scoped layout as the materialize path
-/// (`data/{tenant}/{namespace}/{table}`) — not the flat `tables/{name}`
+/// (`data/{tenant}/{namespace}/{table id}`) — not the flat `tables/{table id}`
 /// fallback — and yields `None` (legacy fallback) when there is no tenant scope.
 #[tokio::test]
 #[serial_test::serial]
@@ -3239,11 +3229,10 @@ async fn resolve_warehouse_object_prefix_is_namespace_aware_and_tenant_scoped() 
         .expect("create table");
 
     // Tenant scope → namespace-aware, tenant-isolated prefix (NOT the flat fallback).
-    // The object_id comes from the CALLER's schema (TD-SEAM-1 review round B): a
-    // failed re-fetch used to degrade this path to name-keying while the
-    // materialize log stayed id-keyed, forking the table's engine log.
+    // The object id is the caller's, the one MATERIALIZE keyed with, so that both
+    // write one engine log (TD-SEAM-1 review round B).
     let prefix = dml
-        .resolve_warehouse_object_prefix("facts", Some("acmecorp"), None)
+        .resolve_warehouse_object_prefix("facts", Some("acmecorp"), Some(42))
         .await
         .expect("resolve prefix")
         .expect("a tenant scope yields a prefix");
@@ -3252,34 +3241,14 @@ async fn resolve_warehouse_object_prefix_is_namespace_aware_and_tenant_scoped() 
         "prefix must be tenant-isolated: {prefix}"
     );
     assert!(
-        prefix.ends_with("/facts"),
-        "prefix must end with table: {prefix}"
+        prefix.ends_with("/42"),
+        "prefix must end with the table's id: {prefix}"
     );
     assert!(
         !prefix.contains("/tables/"),
         "prefix must be namespace-aware, not the flat `tables/` fallback: {prefix}"
     );
     assert!(!prefix.contains("default_tenant"), "prefix={prefix}");
-
-    // The caller's object_id keys the path segment when the object-id path gate
-    // is on — the value MATERIALIZE keyed with must flow through (review round
-    // B: a failed re-fetch used to silently degrade to name-keying here while
-    // the materialize log stayed id-keyed, forking the table's engine log).
-    let _gate = EnvGuard::set("PROXIMADB_MATERIALIZE_OBJECT_ID_PATHS", "1");
-    let id_keyed = dml
-        .resolve_warehouse_object_prefix("facts", Some("acmecorp"), Some(u64::MAX))
-        .await
-        .expect("resolve prefix (id-keyed)")
-        .expect("a tenant scope yields a prefix");
-    assert_ne!(
-        id_keyed, prefix,
-        "with the gate on, the caller's object_id must key the prefix, not be ignored"
-    );
-    assert!(
-        id_keyed.ends_with(&u64::MAX.to_string()),
-        "the id-keyed segment is the object id: {id_keyed}"
-    );
-    drop(_gate);
 
     // No tenant scope → None (single-tenant/embedded keeps the legacy fallback).
     assert!(
@@ -4486,17 +4455,16 @@ fn an_incremental_republication_over_the_bound_compacts_instead() {
     });
 }
 
-/// P2.4 slice 2: with object_id WAL keying on, an update to a table outside the
+/// P2.4 slice 2: an update to a table outside the
 /// `default` namespace still reaches the append plan's change feed (it is keyed
 /// from the table's own schema, not a re-resolution of its bare name), so the
 /// republication rewrites instead of keeping the stale row as "unchanged".
 #[tokio::test]
 #[serial_test::serial]
-async fn an_update_under_object_id_keying_outside_default_rewrites() {
+async fn an_update_outside_the_default_namespace_rewrites() {
     // Pins the full-rewrite path (the default publishes an update
     // incrementally; 1 of 3 rows would also trip the 20% compaction bound).
     let _gate = EnvGuard::set("PROXIMADB_MATERIALIZE_INCREMENTAL_DV", "0");
-    let _keying = EnvGuard::set("PROXIMADB_WAL_OBJECT_ID_KEY", "1");
     let _bloom = EnvGuard::set("PROXIMADB_PARQUET_WRITE_BLOOM_MIN_ROWS", "1");
     use proximadb_iceberg_engine::IcebergObjectStoreBridge;
 
@@ -9421,17 +9389,20 @@ async fn startup_sweep_releases_rowless_claims() {
     use proximadb_storage_ports::{ConditionalKeyStore, Generation, Identity, Oid};
 
     let temp_dir = tempfile::tempdir().expect("tempdir");
-    let (dml, parser, _store, cks, _) = dml3_fenced_fixture(&temp_dir).await;
+    let (dml, parser, _store, cks, manager) = dml3_fenced_fixture(&temp_dir).await;
+    let (catalog, id) = manager.resolve_table("fw").await.expect("resolve");
+    let schema = catalog.get_table(&id).await.expect("schema");
+    let key = crate::services::record_store::table_row_key(&schema).expect("key");
     let stmt = |sql: &str| parser.parse_dml(sql).expect("parse dml").expect("dml");
     dml.execute(stmt("INSERT INTO fw (id, note) VALUES ('kept', 'a');"))
         .await
         .expect("a real row");
-    let identity = |key: &str| {
+    let identity = |row: &str| {
         Identity::from_bytes(
             proximadb_data_model::key_codec::encode_identity(
                 "",
-                "fw",
-                &[ProximaValue::String(key.to_string())],
+                &key,
+                &[ProximaValue::String(row.to_string())],
             )
             .expect("identity"),
         )
@@ -9486,6 +9457,68 @@ async fn pk_claims_are_tenant_scoped() {
             panic!("{tenant}: the same key in another tenant is not a duplicate: {e}")
         });
     }
+}
+
+/// Two tables of one name have a primary-key fence each: the same key fits in both, a
+/// delete frees it in its own table only, and the startup sweep keeps both claims.
+#[cfg(feature = "oltp-integrity")]
+#[tokio::test]
+async fn pk_claims_belong_to_one_table_of_a_name() {
+    use proximadb_storage_ports::ConditionalKeyStore;
+
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (dml, parser, _store, cks, manager) = dml3_fenced_fixture(&temp_dir).await;
+    let ddl = DdlService::new(manager);
+    for sql in [
+        "CREATE NAMESPACE shop",
+        "CREATE NAMESPACE blog",
+        "CREATE TABLE shop.tt (id TEXT NOT NULL, PRIMARY KEY (id));",
+        "CREATE TABLE blog.tt (id TEXT NOT NULL, PRIMARY KEY (id));",
+    ] {
+        ddl.execute(parser.parse_ddl(sql).expect("parse").expect("ddl"))
+            .await
+            .expect(sql);
+    }
+    let run = async |sql: &str| {
+        dml.execute(parser.parse_dml(sql).expect("parse").expect("dml"))
+            .await
+    };
+    run("INSERT INTO shop.tt (id) VALUES ('k1');")
+        .await
+        .expect("first table");
+    run("INSERT INTO blog.tt (id) VALUES ('k1');")
+        .await
+        .expect("the same key in the other table");
+    let claims = cks
+        .live_claims()
+        .await
+        .expect("claims")
+        .expect("listed")
+        .len();
+    assert_eq!(
+        dml.reconcile_conditional_key_claims().await.expect("sweep"),
+        0
+    );
+    run("DELETE FROM shop.tt WHERE id = 'k1';")
+        .await
+        .expect("delete");
+    let left = cks
+        .live_claims()
+        .await
+        .expect("claims")
+        .expect("listed")
+        .len();
+    assert_eq!(
+        (claims, left),
+        (2, 1),
+        "a delete frees its own table's claim"
+    );
+    run("INSERT INTO shop.tt (id) VALUES ('k1');")
+        .await
+        .expect("free again");
+    run("INSERT INTO blog.tt (id) VALUES ('k1');")
+        .await
+        .expect_err("still taken");
 }
 
 /// TD-DML-3 delta review: UPDATE may not assign ANY primary-key column — on a

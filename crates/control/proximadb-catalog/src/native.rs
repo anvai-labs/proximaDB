@@ -1977,6 +1977,70 @@ impl crate::CatalogAuthority for NativeCatalog {
     }
 }
 
+impl NativeCatalog {
+    /// Remove a table's entry. The caller holds `table_lifecycle_lock`.
+    async fn drop_table_locked(&self, identifier: &TableIdentifier, purge: bool) -> Result<bool> {
+        // TD-PATH-2: persist the high-water BEFORE removing anything — the
+        // dropped table's file is the only other record of its ids once the
+        // index entry goes, and this process may hold mints (object-only:
+        // namespaces, indexes) no sidecar write has flushed yet.
+        if let Err(error) = self.persist_identity_high_water().await {
+            warn!("identity high-water sidecar write failed: {error}");
+        }
+        // TD-181 P3: resolve the oid from the durable index BEFORE the entry is
+        // removed, so we can delete the oid-keyed authority copy too. Delete
+        // BOTH copies (authority-first, before the index entry). Removal counts
+        // as success if EITHER copy existed — so a pure-oid table (no legacy
+        // shadow) is still dropped, not silently skipped.
+        let oid = if self.oid_paths_on() {
+            self.object_name_index
+                .read()
+                .await
+                .get(&identifier.to_fqn())
+                .copied()
+        } else {
+            None
+        };
+        let legacy_removed = self
+            .io_remove_file(&Self::table_metadata_rel(identifier))
+            .await;
+        let oid_removed = if let Some(oid) = oid {
+            self.io_remove_file(&Self::object_file_rel(oid)).await
+        } else {
+            false
+        };
+        let removed = legacy_removed || oid_removed;
+
+        if removed {
+            // Remove from in-memory cache
+            self.tables.write().await.remove(&identifier.to_fqn());
+
+            // ADR-031 O1 + TD-181 P1: drop the reverse + forward index entries and
+            // persist. Authority-first: the object file(s) were deleted above, so
+            // a crash here leaves a dangling index entry (pruned lazily on a
+            // NotFound read), never a resurrected table.
+            self.index_remove_table(identifier).await?;
+
+            // Purge data files if requested
+            if purge
+                && let Err(e) = self
+                    .io_remove_prefix(&Self::table_data_rel(identifier))
+                    .await
+            {
+                warn!("Failed to purge data for {}: {}", identifier, e);
+            }
+
+            // Invalidate catalog cache
+            self.cache
+                .invalidate_table_in_catalog(&self.name, identifier);
+
+            info!("Dropped table: {} (purge={})", identifier, purge);
+        }
+
+        Ok(removed)
+    }
+}
+
 #[async_trait]
 impl Catalog for NativeCatalog {
     fn identity_authority(&self) -> Option<&dyn crate::CatalogAuthority> {
@@ -2263,64 +2327,21 @@ impl Catalog for NativeCatalog {
 
     async fn drop_table(&self, identifier: &TableIdentifier, purge: bool) -> Result<bool> {
         let _guard = self.table_lifecycle_lock.lock().await;
-        // TD-PATH-2: persist the high-water BEFORE removing anything — the
-        // dropped table's file is the only other record of its ids once the
-        // index entry goes, and this process may hold mints (object-only:
-        // namespaces, indexes) no sidecar write has flushed yet.
-        if let Err(error) = self.persist_identity_high_water().await {
-            warn!("identity high-water sidecar write failed: {error}");
+        self.drop_table_locked(identifier, purge).await
+    }
+
+    async fn drop_table_as_read(
+        &self,
+        identifier: &TableIdentifier,
+        object_id: Option<u64>,
+    ) -> Result<bool> {
+        let _guard = self.table_lifecycle_lock.lock().await;
+        if !self.table_exists(identifier).await?
+            || self.load_table(identifier).await?.schema.object_id != object_id
+        {
+            return Ok(false);
         }
-        // TD-181 P3: resolve the oid from the durable index BEFORE the entry is
-        // removed, so we can delete the oid-keyed authority copy too. Delete
-        // BOTH copies (authority-first, before the index entry). Removal counts
-        // as success if EITHER copy existed — so a pure-oid table (no legacy
-        // shadow) is still dropped, not silently skipped.
-        let oid = if self.oid_paths_on() {
-            self.object_name_index
-                .read()
-                .await
-                .get(&identifier.to_fqn())
-                .copied()
-        } else {
-            None
-        };
-        let legacy_removed = self
-            .io_remove_file(&Self::table_metadata_rel(identifier))
-            .await;
-        let oid_removed = if let Some(oid) = oid {
-            self.io_remove_file(&Self::object_file_rel(oid)).await
-        } else {
-            false
-        };
-        let removed = legacy_removed || oid_removed;
-
-        if removed {
-            // Remove from in-memory cache
-            self.tables.write().await.remove(&identifier.to_fqn());
-
-            // ADR-031 O1 + TD-181 P1: drop the reverse + forward index entries and
-            // persist. Authority-first: the object file(s) were deleted above, so
-            // a crash here leaves a dangling index entry (pruned lazily on a
-            // NotFound read), never a resurrected table.
-            self.index_remove_table(identifier).await?;
-
-            // Purge data files if requested
-            if purge
-                && let Err(e) = self
-                    .io_remove_prefix(&Self::table_data_rel(identifier))
-                    .await
-            {
-                warn!("Failed to purge data for {}: {}", identifier, e);
-            }
-
-            // Invalidate catalog cache
-            self.cache
-                .invalidate_table_in_catalog(&self.name, identifier);
-
-            info!("Dropped table: {} (purge={})", identifier, purge);
-        }
-
-        Ok(removed)
+        self.drop_table_locked(identifier, false).await
     }
 
     async fn list_tables(&self, namespace: &[String]) -> Result<Vec<TableIdentifier>> {

@@ -922,7 +922,7 @@ pub async fn merge_graph_branch_inner(
 }
 
 fn graph_branch_merge_wal_path(data_dir: &std::path::Path) -> std::path::PathBuf {
-    data_dir.join("pgwire").join("canonical-records.wal")
+    crate::services::storage_format::canonical_wal_path(data_dir)
 }
 
 fn filter_canonical_wal_for_collection(

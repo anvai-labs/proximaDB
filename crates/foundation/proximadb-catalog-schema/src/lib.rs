@@ -639,6 +639,28 @@ impl Default for CatalogTableSchema {
 }
 
 impl CatalogTableSchema {
+    /// Set the stable `u64` catalog object identity (ADR-031 / TD-181).
+    pub fn with_object_id(mut self, object_id: u64) -> Self {
+        self.object_id = Some(object_id);
+        self
+    }
+
+    /// The key of this table's rows wherever they are stored, and the tag each
+    /// row carries (`variation_id`): the object id, in decimal. Never the name:
+    /// two schemas may hold a table of one name, and a rename keeps the rows.
+    pub fn row_key(&self) -> Option<String> {
+        self.object_id.map(|id| id.to_string())
+    }
+
+    /// Whether a row with this tag belongs to the table. A row without a tag
+    /// belongs to the partition it was read from.
+    pub fn owns_row(&self, tag: Option<&str>) -> bool {
+        match (tag, self.object_id) {
+            (Some(tag), Some(id)) => tag == id.to_string(),
+            _ => true,
+        }
+    }
+
     /// Create a new table schema
     pub fn new(name: impl Into<String>) -> Self {
         Self {

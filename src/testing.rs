@@ -567,7 +567,8 @@ impl object_store::ObjectStore for CountingStore {
 
 // ── Catalog decorator with statistics hooks ─────────────────────────────────
 
-/// The two `Catalog` calls a write statement's statistics cost is made of.
+/// The two `Catalog` calls a write statement's statistics cost is made of, and
+/// the existence check and the read of an entry, which a test lets fail or delays.
 /// Every other `Catalog` method of a [`HookedCatalog`] is forwarded unchanged.
 #[async_trait::async_trait]
 pub(crate) trait StatisticsHooks: Send + Sync {
@@ -589,6 +590,24 @@ pub(crate) trait StatisticsHooks: Send + Sync {
     ) -> anyhow::Result<()> {
         inner.update_statistics(identifier, stats).await
     }
+
+    /// A read of a table's entry. Default: forward.
+    async fn get_table(
+        &self,
+        inner: &std::sync::Arc<dyn proximadb_catalog::Catalog>,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableSchema> {
+        inner.get_table(identifier).await
+    }
+
+    /// An existence check. Default: forward.
+    async fn table_exists(
+        &self,
+        inner: &std::sync::Arc<dyn proximadb_catalog::Catalog>,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<bool> {
+        inner.table_exists(identifier).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -609,10 +628,26 @@ impl<T: StatisticsHooks + ?Sized> StatisticsHooks for std::sync::Arc<T> {
     ) -> anyhow::Result<()> {
         (**self).update_statistics(inner, identifier, stats).await
     }
+
+    async fn get_table(
+        &self,
+        inner: &std::sync::Arc<dyn proximadb_catalog::Catalog>,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableSchema> {
+        (**self).get_table(inner, identifier).await
+    }
+
+    async fn table_exists(
+        &self,
+        inner: &std::sync::Arc<dyn proximadb_catalog::Catalog>,
+        identifier: &proximadb_catalog::TableIdentifier,
+    ) -> anyhow::Result<bool> {
+        (**self).table_exists(inner, identifier).await
+    }
 }
 
-/// A `Catalog` that forwards every call to `inner`, except the two statistics
-/// calls, which go through `hooks`. One forwarding impl, shared: a test counts
+/// A `Catalog` that forwards every call to `inner`, except the calls of
+/// [`StatisticsHooks`], which go through `hooks`. One forwarding impl, shared: a test counts
 /// or delays statistics reads and writes without a second copy of the trait.
 pub(crate) struct HookedCatalog<H> {
     pub(crate) inner: std::sync::Arc<dyn proximadb_catalog::Catalog>,
@@ -735,13 +770,13 @@ impl<H: StatisticsHooks> proximadb_catalog::Catalog for HookedCatalog<H> {
         &self,
         identifier: &proximadb_catalog::TableIdentifier,
     ) -> anyhow::Result<bool> {
-        self.inner.table_exists(identifier).await
+        self.hooks.table_exists(&self.inner, identifier).await
     }
     async fn get_table(
         &self,
         identifier: &proximadb_catalog::TableIdentifier,
     ) -> anyhow::Result<proximadb_catalog::CatalogTableSchema> {
-        self.inner.get_table(identifier).await
+        self.hooks.get_table(&self.inner, identifier).await
     }
     async fn list_all_tables_in_scope(
         &self,
@@ -782,6 +817,16 @@ impl<H: StatisticsHooks> proximadb_catalog::Catalog for HookedCatalog<H> {
         to: &proximadb_catalog::TableIdentifier,
     ) -> anyhow::Result<()> {
         self.inner.rename_table(from, to).await
+    }
+    async fn rename_table_with_schema(
+        &self,
+        from: &proximadb_catalog::TableIdentifier,
+        to: &proximadb_catalog::TableIdentifier,
+        replacement: Option<proximadb_catalog::CatalogTableSchema>,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .rename_table_with_schema(from, to, replacement)
+            .await
     }
     async fn evolve_schema(
         &self,

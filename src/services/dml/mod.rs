@@ -13,7 +13,7 @@
 //!
 //! ```ignore
 //! // Coordinator is constructed with a graph engine, record store, and the
-//! // embedding collection id (see CrossModelTransactionCoordinator::new).
+//! // embedding table's catalog entry (see CrossModelTransactionCoordinator::new).
 //! let result = coordinator
 //!     .write_symbol_atomically(node, embedding, edges, &tenant_ctx)
 //!     .await?;
@@ -169,46 +169,6 @@ pub(crate) const DEFAULT_TENANT_PLACEHOLDER: &str = "default_tenant";
 // (DrPathBuilder, ADR-074 S1) — the local const duplicate was removed so the
 // default has ONE source.
 
-/// Resolve the tenant-isolated object prefix (no trailing `/`) for a warehouse
-/// snapshot: the single canonical **DrPath** layout
-/// `data/{tenant}/{namespace_id}/{table}` via [`DrPathBuilder::build_from_parts`]
-/// (rename-stable opaque ids; per-segment validated — tenant, namespace_id, AND
-/// table are all injection-guarded by `validate_id`).
-///
-/// There is exactly one layout. Every namespace carries a `namespace_id` — real
-/// namespaces get one at create (`NativeCatalog`), and the embedded / single-tenant
-/// path uses the well-known [`DrPathBuilder::DEFAULT_NAMESPACE_ID`] (`ns_default`), the same id the
-/// record-store write path already uses. The caller resolves `namespace_id`
-/// (real-or-`ns_default`) and passes it here, so single-tenant is just a degenerate
-/// multi-tenant — no legacy `data/{tenant}/{ns.join}/{table}` fork, no special case.
-///
-/// If the namespace carries an explicit owning `tenant_id` that differs from the
-/// request `tenant_id`, the materialize is refused (cross-tenant).
-/// ADR-031: master gate for keying the materialized object PATH by the stable
-/// `object_id` instead of the mutable table name (default OFF). Mixed-read-safe
-/// WITHOUT a read fallback: the materialized `location` is persisted per-table in
-/// the catalog storage layout, so tables published before the flip keep their
-/// name-path and tables (re)published after it get the oid-path — each read uses
-/// its own stored location. A re-materialize is a full atomic snapshot, so the
-/// first post-flip publish is complete at the oid-path (the old name-path files
-/// are orphaned, never read). Independent of the WAL/memtable gate (separate
-/// physical layer), mirroring the per-layer catalog gate `PROXIMADB_CATALOG_OBJECT_ID_PATHS`.
-fn materialize_object_id_paths_enabled() -> bool {
-    std::env::var("PROXIMADB_MATERIALIZE_OBJECT_ID_PATHS")
-        .ok()
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"))
-}
-
-/// The object-path segment for a materialized table: the stable `object_id`
-/// (decimal text) when oid paths are on AND the table carries one, else the bare
-/// name (legacy). Pure (gate passed in) so it unit-tests without the process env.
-fn materialize_path_segment(table: &str, object_id: Option<u64>, oid_paths: bool) -> String {
-    if oid_paths && let Some(oid) = object_id {
-        return oid.to_string();
-    }
-    table.to_string()
-}
-
 /// TD-OLAP-6: resolve the cluster key for a materialized publication.
 ///
 /// Precedence: the explicit `cluster_key` table property (must name an
@@ -352,13 +312,28 @@ pub(crate) fn upsert_storage_layout(
     existing
 }
 
+/// Resolve the tenant-isolated object prefix (no trailing `/`) for a warehouse
+/// snapshot: the single canonical **DrPath** layout
+/// `data/{tenant}/{namespace_id}/{table}` via [`DrPathBuilder::build_from_parts`]
+/// (rename-stable opaque ids; per-segment validated by `validate_id`). `{table}` is
+/// the table's row key, its object id: a table made again under the same name never
+/// writes beside the copy of the dropped one.
+///
+/// There is exactly one layout. Every namespace carries a `namespace_id` — real
+/// namespaces get one at create (`NativeCatalog`), and the embedded / single-tenant
+/// path uses the well-known [`DrPathBuilder::DEFAULT_NAMESPACE_ID`] (`ns_default`), the same id the
+/// record-store write path already uses. The caller resolves `namespace_id`
+/// (real-or-`ns_default`) and passes it here, so single-tenant is just a degenerate
+/// multi-tenant — no legacy `data/{tenant}/{ns.join}/{table}` fork, no special case.
+///
+/// If the namespace carries an explicit owning `tenant_id` that differs from the
+/// request `tenant_id`, the materialize is refused (cross-tenant).
 pub(crate) fn resolve_materialize_prefix(
     tenant_id: &str,
     namespace_id: &str,
     namespace_tenant_id: Option<&str>,
     storage_pool_class: proximadb_catalog::StoragePoolClass,
-    table: &str,
-    table_object_id: Option<u64>,
+    row_key: &str,
 ) -> Result<String> {
     if let Some(owner) = namespace_tenant_id
         && owner != tenant_id
@@ -368,17 +343,8 @@ pub(crate) fn resolve_materialize_prefix(
                  tenant is {tenant_id:?} (cross-tenant materialize)"
         ));
     }
-    // The path segment is the stable object_id (gate on + present) or the name. Both
-    // materialize call sites route through here, so the primary snapshot and the
-    // warehouse bulk-append target always agree on the key (a divergence would write
-    // appended rows to a path the published `location` doesn't point at).
-    let segment = materialize_path_segment(
-        table,
-        table_object_id,
-        materialize_object_id_paths_enabled(),
-    );
     let resolved =
-        DrPathBuilder::build_from_parts(tenant_id, namespace_id, &segment, storage_pool_class)
+        DrPathBuilder::build_from_parts(tenant_id, namespace_id, row_key, storage_pool_class)
             .map_err(|e| anyhow!("refusing materialize: DrPathBuilder rejected path: {e}"))?;
     // root_prefix() carries a trailing '/'; the caller appends `/data/...`.
     Ok(resolved.root_prefix().trim_end_matches('/').to_string())
@@ -1688,19 +1654,11 @@ impl crate::query::execution::olap_delta_merge::OlapDeltaSource for DmlService {
         tenant: Option<&str>,
     ) -> anyhow::Result<Vec<String>> {
         // Tenant-isolated canonical-WAL change-feed after the snapshot LSN; each
-        // ChangeRow.key is the canonical record oid (= PK text). The feed is scoped
-        // by tenant_id (the WAL collection_id is not tenant-unique under name-keying).
-        //
-        // ADR-031 O2 (mixed-read-safe dual-read): a table's WAL entries may be keyed
-        // by the bare name (legacy) OR the stable object_id (post-cutover), so we
-        // union both. With the object_id-first design this is the path that lets the
-        // tenant predicate drop out at O4 (object_id is globally unique).
-        let object_id = match self.resolve_select_table(table, tenant).await {
-            Ok((schema, _)) => schema.object_id,
-            Err(_) => None,
-        };
-        self.changed_oids_under(table, object_id, snapshot_lsn, tenant)
-            .await
+        // ChangeRow.key is the canonical record oid (= PK text).
+        // A table that does not resolve is an error: an empty feed would say that
+        // nothing changed since the snapshot.
+        let (schema, _) = self.resolve_select_table(table, tenant).await?;
+        self.changed_oids_of(&schema, snapshot_lsn, tenant).await
     }
 
     async fn current_records(
@@ -2484,19 +2442,20 @@ impl DmlService {
     /// TD-DML-3: the fenced-store identity of a primary-key tuple, scoped by
     /// the SESSION tenant (the partition the row lives in). DML records carry
     /// an empty `tenant_id`, so keying on the record alone made two tenants'
-    /// same-named tables share one PK fence.
+    /// same-named tables share one PK fence. The table is its object id, as in its rows.
     fn cks_identity(
         tenant_context: Option<&TenantContext>,
         record_tenant: &str,
-        table: &str,
+        table: &CatalogTableSchema,
         values: &[ProximaValue],
     ) -> Result<proximadb_storage_ports::Identity> {
+        let table = crate::services::record_store::table_row_key(table)?;
         let tenant = tenant_context
             .map(|tc| tc.tenant_id.as_str())
             .filter(|tenant| !tenant.is_empty())
             .unwrap_or(record_tenant);
         Ok(proximadb_storage_ports::Identity::from_bytes(
-            proximadb_data_model::key_codec::encode_identity(tenant, table, values)?,
+            proximadb_data_model::key_codec::encode_identity(tenant, &table, values)?,
         ))
     }
 
@@ -2513,6 +2472,10 @@ impl DmlService {
         let Some(claims) = cks.live_claims().await? else {
             return Ok(0);
         };
+        let catalog = self.catalog_manager.default_catalog().await?;
+        if catalog.identity_authority().is_none() {
+            return Ok(0);
+        }
         let mut released = 0usize;
         for (id, oid) in claims {
             let Ok((tenant, table)) =
@@ -2521,16 +2484,12 @@ impl DmlService {
                 continue;
             };
             let tenant_scope = (!tenant.is_empty()).then_some(tenant.as_str());
-            let Ok((catalog, table_id)) = self
-                .catalog_manager
-                .resolve_table_scoped(&table, tenant_scope)
-                .await
-            else {
+            let Ok(object_id) = table.parse::<u64>() else {
                 continue;
             };
-            let release = match catalog.table_exists(&table_id).await {
-                Ok(false) => true,
-                Ok(true) => {
+            let release = match catalog.get_table_by_object_id(object_id).await {
+                Ok(None) => true,
+                Ok(Some(table_id)) => {
                     let schema = catalog.get_table(&table_id).await?;
                     let tenant_context = tenant_scope.map(TenantContext::for_tenant_id);
                     matches!(
@@ -2936,25 +2895,21 @@ impl DmlService {
             }
             .into());
         }
-        let (primary, legacy) = crate::services::record_store::memtable_partition_keys(&schema);
-        let mut keys = vec![primary];
-        keys.extend(legacy);
+        let key = crate::services::record_store::table_row_key(&schema)?;
         let mut tenants = vec![Some(tenant)];
         if is_default {
             tenants.push(None);
         }
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for key in &keys {
-            for scope in &tenants {
-                for row in self
-                    .record_store
-                    .read_changes_since_scoped(key, *scope, since_lsn)
-                    .await?
-                {
-                    if seen.insert(row.lsn) {
-                        out.push(row);
-                    }
+        for scope in &tenants {
+            for row in self
+                .record_store
+                .read_changes_since_scoped(&key, *scope, since_lsn)
+                .await?
+            {
+                if seen.insert(row.lsn) {
+                    out.push(row);
                 }
             }
         }
@@ -3962,18 +3917,21 @@ impl DmlService {
 
         // Serialized per RESOLVED table with every other publisher (the live
         // delete publisher, the bulk-append lane): see `publish_lock`.
-        let (_, publishing_id) = self
+        let (publishing_catalog, publishing_id) = self
             .catalog_manager
             .resolve_table_scoped(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
             .await?;
         let _publishing = materialize_stream::publish_lock(&publishing_id).await;
+        let row_key = crate::services::record_store::table_row_key(
+            &publishing_catalog.get_table(&publishing_id).await?,
+        )?;
 
         // ADR-025: capture the snapshot LSN BEFORE scanning, so any write landing
         // during/after the scan has a strictly greater LSN and is caught by the OLAP
         // read-merge delta (`read_changes_since(.., snapshot_lsn)`). The capture also
         // pins the WAL above that LSN until the catalog records it below (TD-SEAM-12):
         // until then nothing else stops truncation from removing that delta.
-        let snapshot = self.record_store.capture_snapshot_lsn(table_name).await?;
+        let snapshot = self.record_store.capture_snapshot_lsn(&row_key).await?;
         let snapshot_lsn = snapshot.lsn;
 
         // 1. The table's current rows as an ordered, bounded chunk stream (P2.4):
@@ -4031,8 +3989,7 @@ impl DmlService {
                 .as_ref()
                 .map(|n| n.storage_pool_class)
                 .unwrap_or_default(),
-            &schema.name,
-            schema.object_id,
+            &crate::services::record_store::table_row_key(&schema)?,
         )?;
 
         // 4. Stream the rows into generation-named parts under `{prefix}/data/`, in
@@ -4789,36 +4746,21 @@ impl DmlService {
         Ok(location)
     }
 
-    /// The oids written to a table since `snapshot_lsn`: the union of its
-    /// name-keyed (legacy) and object_id-keyed (ADR-031) canonical-WAL feeds.
-    /// The name key is not namespace-unique, so the union can include another
-    /// table's oids; a superset is sound for every caller (they re-read rows).
-    async fn changed_oids_under(
+    /// The oids written to a table since `snapshot_lsn`.
+    async fn changed_oids_of(
         &self,
-        name_key: &str,
-        object_id: Option<u64>,
+        table_schema: &CatalogTableSchema,
         snapshot_lsn: u64,
         tenant: Option<&str>,
     ) -> Result<Vec<String>> {
-        let mut oids: std::collections::HashSet<String> = self
+        let key = crate::services::record_store::table_row_key(table_schema)?;
+        let oids: std::collections::HashSet<String> = self
             .record_store
-            .read_changes_since_scoped(name_key, tenant, snapshot_lsn)
+            .read_changes_since_scoped(&key, tenant, snapshot_lsn)
             .await?
             .into_iter()
-            .map(|c| c.key)
+            .map(|change| change.key)
             .collect();
-        if let Some(oid) = object_id {
-            let oid_key = oid.to_string();
-            if oid_key != name_key {
-                for c in self
-                    .record_store
-                    .read_changes_since_scoped(&oid_key, tenant, snapshot_lsn)
-                    .await?
-                {
-                    oids.insert(c.key);
-                }
-            }
-        }
         Ok(oids.into_iter().collect())
     }
 
@@ -4971,12 +4913,8 @@ impl DmlService {
                 Vec::new(),
             ));
         };
-        // Keyed exactly as the writes are (`wal_collection_id`), from the schema
-        // in hand: re-resolving the bare name would look in the `default`
-        // namespace and could miss every object_id-keyed write.
-        let changed = self
-            .changed_oids_under(&schema.name, schema.object_id, snapshot_lsn, tenant)
-            .await?;
+        // From the schema in hand: a second resolution could name another table.
+        let changed = self.changed_oids_of(schema, snapshot_lsn, tenant).await?;
         Ok((
             materialize_append::classify(changed, &published, max_rows, incremental),
             files,
@@ -5965,8 +5903,9 @@ impl DmlService {
                 .as_ref()
                 .map(|n| n.storage_pool_class)
                 .unwrap_or_default(),
-            &table_id.name,
-            object_id,
+            &object_id
+                .ok_or_else(|| anyhow!("table '{table_name}' has no object id in the catalog"))?
+                .to_string(),
         )?;
         Ok(Some(prefix))
     }
@@ -7296,7 +7235,7 @@ impl DmlService {
         })?;
         let fence_lsn = self
             .record_store
-            .capture_snapshot_lsn(table_name)
+            .capture_snapshot_lsn(&crate::services::record_store::table_row_key(&table)?)
             .await
             .map_err(|e| anyhow!("live delete: capturing the fence LSN: {e}"))?
             .lsn
@@ -7982,29 +7921,25 @@ impl DmlService {
         // F5: capture the fenced-store PK identities from these tombstone records
         // (same insert-path builder → matching tenant_id + typed PK), applied
         // after the record store confirms the delete. Full PK tuple (TD-DML-2).
-        let cks_tombstone_ids: Vec<proximadb_storage_ports::Identity> =
-            if self.conditional_key_store.is_some()
-                && Self::table_declares_primary_key(&table_schema)
-            {
-                // TD-DML-2: composite PKs are fenced on their full tuple, so
-                // their deletes must release the full-tuple identity too.
-                let pk_cols = Self::primary_key_columns(&table_schema);
-                tombstones
-                    .iter()
-                    .filter_map(|rec| {
-                        let pk_values = Self::record_primary_key_values(rec, &pk_cols)?;
-                        Self::cks_identity(
-                            tenant_context,
-                            &rec.tenant_id,
-                            &table_schema.name,
-                            &pk_values,
-                        )
+        let cks_tombstone_ids: Vec<proximadb_storage_ports::Identity> = if self
+            .conditional_key_store
+            .is_some()
+            && Self::table_declares_primary_key(&table_schema)
+        {
+            // TD-DML-2: composite PKs are fenced on their full tuple, so
+            // their deletes must release the full-tuple identity too.
+            let pk_cols = Self::primary_key_columns(&table_schema);
+            tombstones
+                .iter()
+                .filter_map(|rec| {
+                    let pk_values = Self::record_primary_key_values(rec, &pk_cols)?;
+                    Self::cks_identity(tenant_context, &rec.tenant_id, &table_schema, &pk_values)
                         .ok()
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let deleted_count = ids_to_delete.len();
         let mutations = tombstones
             .into_iter()
@@ -10231,7 +10166,7 @@ impl DmlService {
                     let id = Self::cks_identity(
                         tenant_context,
                         &record.tenant_id,
-                        &table_schema.name,
+                        table_schema,
                         &pk_values,
                     )?;
                     match cks
@@ -11188,7 +11123,7 @@ impl DmlService {
                     let id = Self::cks_identity(
                         tenant_context,
                         &record.tenant_id,
-                        &parent_schema.name,
+                        &parent_schema,
                         &values,
                     )?;
                     // TD-DML-3: a claim is necessary but not sufficient — a

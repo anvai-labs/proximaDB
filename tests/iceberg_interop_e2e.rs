@@ -196,14 +196,7 @@ async fn materialize_emits_readable_iceberg_table() {
         .collect();
     eprintln!("warehouse files: {names:?}");
 
-    let metadata_json: Vec<&PathBuf> = files
-        .iter()
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".metadata.json"))
-        })
-        .collect();
+    let metadata_json = metadata_files(&files);
     let has_manifest_list = names.iter().any(|n| n.ends_with("-list.avro"));
     let has_manifest = names.iter().any(|n| n.ends_with("-m0.avro"));
     let has_data = names.iter().any(|n| n.ends_with(".parquet"));
@@ -519,23 +512,7 @@ async fn check_deletion_vector_readers() {
     };
     assert_eq!(count(client.simple_query(&count_sql).await.unwrap()), "4");
 
-    // Locate the table's Iceberg base under the warehouse: its metadata dir
-    // holds the `v*.metadata.json` the REST catalog serves.
-    let warehouse = server.data_dir().join("warehouse");
-    let mut files = Vec::new();
-    walk(&warehouse, &mut files);
-    let metadata_json = files
-        .iter()
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".metadata.json"))
-                && p.to_string_lossy().contains(table)
-        })
-        .expect("the table's metadata.json")
-        .clone();
-    let metadata_dir = metadata_json.parent().expect("metadata dir").to_path_buf();
-    let base_dir = metadata_dir.parent().expect("table base").to_path_buf();
+    let base_dir = table_base_dir(&server, table).await;
     let base_url = format!("file://{}", base_dir.display());
 
     // Publish a v3 successor snapshot carrying one deletion vector, deleting
@@ -1057,7 +1034,7 @@ async fn published_pins_replay_in_pgdatalake() {
         let load = rest_metadata_location(server.rest_port, table).await;
         let request = serde_json::json!({
             "generation": index + 1, "port": server.rest_port, "tenant": TENANT, "namespace": NAMESPACE,
-            "table": table, "directory": table_base_dir(&server, table), "state": state.path(),
+            "table": table, "directory": table_base_dir(&server, table).await, "state": state.path(),
             "metadata_location": load["metadata-location"], "rows": rows,
         });
         let mut child = Command::new(&python)
@@ -1173,24 +1150,10 @@ async fn check_v3_default_publication() {
     sleep(Duration::from_millis(300)).await;
 
     // 1. The published metadata is v3 with row lineage allocated.
-    let warehouse = server.data_dir().join("warehouse");
+    let warehouse = table_base_dir(&server, table).await;
     let mut files = Vec::new();
     walk(&warehouse, &mut files);
-    let metadata_json: Vec<&PathBuf> = files
-        .iter()
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".metadata.json"))
-        })
-        .filter(|p| {
-            // this test's table only (the server owns a fresh tempdir, but the
-            // filter keeps the walk honest if a fixture ever shares it)
-            std::fs::read_to_string(p)
-                .unwrap_or_default()
-                .contains("v3_plain")
-        })
-        .collect();
+    let metadata_json = metadata_files(&files);
     assert!(
         !metadata_json.is_empty(),
         "the v3_plain table published metadata.json; files walked={:?}",
@@ -1236,7 +1199,6 @@ async fn check_v3_default_publication() {
             let bytes = std::fs::read(p).ok()?;
             serde_json::from_slice(&bytes).ok()
         })
-        .filter(|m: &serde_json::Value| m.to_string().contains("v3_plain"))
         .collect();
     assert_eq!(
         v3_docs.len(),
@@ -2330,39 +2292,43 @@ async fn olap_fingerprint(client: &tokio_postgres::Client, table: &str) -> (i64,
     )
 }
 
-/// The latest published snapshot's data-file names (the part count pins the
-/// APPEND_MAX_FILES threshold's buildup).
-/// The table's base dir (the parent of its metadata dir), found by walking
-/// the warehouse for the table's `.metadata.json`. Shared by the snapshot
-/// readers below.
-fn table_base_dir(server: &TestPgServer, table: &str) -> std::path::PathBuf {
-    let mut files = Vec::new();
-    walk(&server.data_dir().join("warehouse"), &mut files);
-    let metadata_dir = files
-        .iter()
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".metadata.json"))
-                && p.to_string_lossy().contains(table)
-        })
-        .and_then(|p| p.parent())
-        .expect("the table's metadata dir");
-    metadata_dir.parent().expect("table base").to_path_buf()
+/// The table's base dir (the parent of its metadata dir), where the REST catalog says
+/// that its metadata is. Its path names the table's id, not its name.
+async fn table_base_dir(server: &TestPgServer, table: &str) -> PathBuf {
+    let load = rest_metadata_location(server.rest_port, table).await;
+    let location = load["metadata-location"].as_str().expect("a location");
+    let metadata = FsPath::new(location.strip_prefix("file://").expect("a local file"));
+    let base = metadata.parent().and_then(FsPath::parent);
+    let base = base.expect("the table's base dir");
+    let warehouse = server.data_dir().join("warehouse");
+    assert!(base.starts_with(&warehouse), "{base:?} in {warehouse:?}");
+    base.to_path_buf()
 }
 
+/// The `*.metadata.json` files among `files`.
+fn metadata_files(files: &[PathBuf]) -> Vec<&PathBuf> {
+    let is_metadata = |path: &&PathBuf| path.to_string_lossy().ends_with(".metadata.json");
+    files.iter().filter(is_metadata).collect()
+}
+
+/// The published table below `base_dir`, with the version of its latest metadata.
+async fn published(base_dir: &FsPath) -> (proximadb_iceberg_engine::IcebergObjectStoreBridge, u64) {
+    use proximadb_storage_common::object_store_bridge::ObjectStoreBridge as _;
+    let url = format!("file://{}", base_dir.display());
+    let bridge =
+        proximadb_iceberg_engine::IcebergObjectStoreBridge::from_url(&url).expect("bridge");
+    let latest = bridge.latest_metadata_version("metadata").await;
+    let latest = latest.expect("metadata log").expect("a published snapshot");
+    (bridge, latest)
+}
+
+/// The latest published snapshot's data-file names (the part count pins the
+/// APPEND_MAX_FILES threshold's buildup).
 async fn latest_parts(server: &TestPgServer, table: &str) -> std::collections::BTreeSet<String> {
-    use proximadb_iceberg_engine::IcebergObjectStoreBridge;
     use proximadb_storage_common::object_store_bridge::ObjectStoreBridge as _;
 
-    let base_dir = table_base_dir(server, table);
-    let bridge = IcebergObjectStoreBridge::from_url(&format!("file://{}", base_dir.display()))
-        .expect("bridge");
-    let latest = bridge
-        .latest_metadata_version("metadata")
-        .await
-        .expect("metadata log")
-        .expect("a published snapshot");
+    let base_dir = table_base_dir(server, table).await;
+    let (bridge, latest) = published(&base_dir).await;
     let snapshot = bridge
         .read_iceberg_snapshot_files("metadata", latest)
         .await
@@ -2384,12 +2350,11 @@ async fn dv_mat_puffins(
     std::collections::BTreeSet<String>,
     std::collections::BTreeSet<String>,
 ) {
-    use proximadb_iceberg_engine::IcebergObjectStoreBridge;
     use proximadb_storage_common::object_store_bridge::ObjectStoreBridge as _;
 
     let mut files = Vec::new();
     walk(&server.data_dir().join("warehouse"), &mut files);
-    let base_dir = table_base_dir(server, table);
+    let base_dir = table_base_dir(server, table).await;
     let name_of = |p: &std::path::Path| p.file_name().and_then(|n| n.to_str()).map(String::from);
     let on_disk = files
         .iter()
@@ -2397,13 +2362,7 @@ async fn dv_mat_puffins(
         .filter_map(|p| name_of(p))
         .filter(|n| n.starts_with("dv-mat-") && n.ends_with(".puffin"))
         .collect();
-    let bridge = IcebergObjectStoreBridge::from_url(&format!("file://{}", base_dir.display()))
-        .expect("bridge");
-    let latest = bridge
-        .latest_metadata_version("metadata")
-        .await
-        .expect("metadata log")
-        .expect("a published snapshot");
+    let (bridge, latest) = published(&base_dir).await;
     let mut referenced = std::collections::BTreeSet::new();
     let oldest = latest.saturating_sub(retained_generations.saturating_sub(1));
     for version in oldest..=latest {

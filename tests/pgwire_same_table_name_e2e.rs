@@ -1,0 +1,345 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+//! Tables of one name in several schemas are several tables: each statement
+//! reads and changes the rows of the table it names, and of no other.
+
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::TestPgServer;
+use tokio_postgres::{Client, SimpleQueryMessage};
+
+/// The rows a statement answers, or `ERROR <SQLSTATE>`.
+async fn answer(client: &Client, sql: &str) -> String {
+    match client.simple_query(sql).await {
+        Ok(messages) => messages
+            .iter()
+            .filter_map(|message| match message {
+                SimpleQueryMessage::Row(row) => Some(
+                    (0..row.len())
+                        .map(|i| row.get(i).unwrap_or("NULL"))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        Err(error) => format!("ERROR {}", error.code().map_or("none", |code| code.code())),
+    }
+}
+
+async fn connected() -> (TestPgServer, Client) {
+    let server = TestPgServer::start().await.expect("server start");
+    let client = server.connect().await.expect("connect");
+    (server, client)
+}
+
+/// Run the statements in order and compare each answer; a statement without an
+/// expected answer must succeed. All differences are reported together.
+async fn check(client: &Client, steps: &[(&str, Option<&str>)]) {
+    let mut wrong = Vec::new();
+    for (sql, expected) in steps {
+        let got = answer(client, sql).await;
+        let right = match expected {
+            Some(expected) => got == *expected,
+            None => !got.starts_with("ERROR"),
+        };
+        if !right {
+            wrong.push(format!("{sql}\n    want {expected:?}, got {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_tables_of_one_name_keep_their_own_rows() {
+    let (server, client) = connected().await;
+    check(
+        &client,
+        &[
+            ("CREATE NAMESPACE shop", None),
+            ("CREATE NAMESPACE blog", None),
+            ("CREATE TABLE orders (id INT PRIMARY KEY, n INT)", None),
+            ("CREATE TABLE shop.orders (id INT PRIMARY KEY, n INT)", None),
+            ("CREATE TABLE blog.orders (id INT PRIMARY KEY, n INT)", None),
+            ("INSERT INTO orders VALUES (1,1)", None),
+            ("INSERT INTO shop.orders VALUES (1,10),(2,20)", None),
+            ("INSERT INTO blog.orders VALUES (1,100)", None),
+            ("SELECT * FROM orders ORDER BY id", Some("1,1")),
+            ("SELECT * FROM shop.orders ORDER BY id", Some("1,10 2,20")),
+            ("SELECT * FROM blog.orders WHERE id = 1", Some("1,100")),
+            ("SELECT count(*) FROM blog.orders", Some("1")),
+            ("UPDATE blog.orders SET n = 0 WHERE id = 1", None),
+            ("DELETE FROM shop.orders WHERE id = 1", None),
+            ("SELECT * FROM orders ORDER BY id", Some("1,1")),
+            ("SELECT * FROM shop.orders ORDER BY id", Some("2,20")),
+            ("SELECT * FROM blog.orders ORDER BY id", Some("1,0")),
+            ("TRUNCATE TABLE orders", None),
+            ("SELECT * FROM shop.orders ORDER BY id", Some("2,20")),
+            ("DROP TABLE blog.orders", None),
+            ("SELECT * FROM shop.orders ORDER BY id", Some("2,20")),
+            ("CREATE TABLE blog.orders (id INT PRIMARY KEY, n INT)", None),
+            ("SELECT * FROM blog.orders", Some("")),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vector_tables_of_one_name_keep_their_own_rows() {
+    let (server, client) = connected().await;
+    let nearest = "ORDER BY embedding <-> '[1,0]'::vector LIMIT 5";
+    check(
+        &client,
+        &[
+            ("CREATE NAMESPACE shop", None),
+            ("CREATE NAMESPACE blog", None),
+            // First without a namesake in the default schema.
+            ("CREATE TABLE shop.vec (id VARCHAR PRIMARY KEY, embedding VECTOR(2))", None),
+            ("INSERT INTO shop.vec (id, embedding) VALUES ('s','[1,0]'::vector)", None),
+            ("SELECT id FROM shop.vec", Some("s")),
+            ("CREATE TABLE vec (id VARCHAR PRIMARY KEY, embedding VECTOR(2))", None),
+            ("CREATE TABLE blog.vec (id VARCHAR PRIMARY KEY, embedding VECTOR(2))", None),
+            ("INSERT INTO vec (id, embedding) VALUES ('d','[0,1]'::vector),('s','[0,2]'::vector)", None),
+            ("SELECT id FROM vec ORDER BY id", Some("d s")),
+            ("SELECT id FROM blog.vec", Some("")),
+            (&format!("SELECT id FROM shop.vec {nearest}"), Some("s")),
+            (&format!("SELECT id FROM blog.vec {nearest}"), Some("")),
+            // The query cache holds the answers above: a write clears its own table's.
+            ("INSERT INTO blog.vec (id, embedding) VALUES ('b','[1,0]'::vector)", None),
+            (&format!("SELECT id FROM blog.vec {nearest}"), Some("b")),
+            (&format!("SELECT id FROM shop.vec {nearest}"), Some("s")),
+            (&format!("SELECT id FROM vec {nearest}"), Some("d s")),
+            ("SELECT count(*) FROM shop.vec", Some("1")),
+            ("UPDATE shop.vec SET embedding = '[9,9]'::vector WHERE id = 's'", None),
+            ("SELECT embedding FROM vec WHERE id = 's'", Some("[0,2]")),
+            ("SELECT embedding FROM shop.vec WHERE id = 's'", Some("[9,9]")),
+            ("DELETE FROM shop.vec WHERE id = 's'", None),
+            ("TRUNCATE TABLE blog.vec", None),
+            ("SELECT id FROM vec ORDER BY id", Some("d s")),
+            ("DROP TABLE shop.vec", None),
+            ("SELECT id FROM vec ORDER BY id", Some("d s")),
+        ],
+    )
+    .await;
+}
+
+/// The tables of the lifecycle test, and the rows each keeps.
+const KEPT: &[(&str, &str)] = &[
+    (
+        "SELECT * FROM orders ORDER BY id",
+        "1,1 2,1 3,1 4,1 5,1 6,1",
+    ),
+    (
+        "SELECT * FROM shop.orders ORDER BY id",
+        "1,20 2,20 3,20 4,20 5,20 6,20",
+    ),
+    ("SELECT n, count(*) FROM shop.orders GROUP BY n", "20,6"),
+    ("SELECT * FROM blog.orders ORDER BY id", "9,9"),
+    ("SELECT id FROM vec", "d"),
+    ("SELECT id FROM shop.vec", "s"),
+];
+
+/// Spilled segments, published files, a table made again under a dropped name, and
+/// the log: each table finds its own rows after a server that was killed.
+#[test]
+fn tables_of_one_name_keep_their_own_rows_after_a_crash() {
+    const DIR: &str = "SAME_TABLE_NAME_DIR";
+    // Rows past this many leave memory for a segment. The process is this test's own.
+    unsafe { std::env::set_var("PROXIMADB_RELATIONAL_SPILL_MAX_RESIDENT", "4") };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    if let Some(dir) = std::env::var_os(DIR) {
+        runtime.block_on(write_and_die(dir.into()));
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let died = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "tables_of_one_name_keep_their_own_rows_after_a_crash",
+            "--nocapture",
+        ])
+        .env(DIR, tmp.path())
+        .output()
+        .expect("start the writer");
+    let text = String::from_utf8_lossy(&died.stdout);
+    assert!(
+        text.contains("everything is written") && !died.status.success(),
+        "the writer must write all and be killed: {text}\n{}",
+        String::from_utf8_lossy(&died.stderr)
+    );
+    runtime.block_on(async {
+        let server = TestPgServer::start_in_dir(tmp.path().to_path_buf())
+            .await
+            .expect("start after the crash");
+        let client = server.connect().await.expect("connect");
+        let steps: Vec<_> = KEPT.iter().map(|(sql, rows)| (*sql, Some(*rows))).collect();
+        check(&client, &steps).await;
+        // Dropping one leaves the segments and the published files of the others.
+        check(
+            &client,
+            &[
+                ("DROP TABLE blog.orders", None),
+                ("DROP TABLE orders", None),
+            ],
+        )
+        .await;
+        check(&client, &steps[1..3]).await;
+        server.shutdown().await;
+    });
+}
+
+/// Fill the tables, check them, and end the process without a shutdown.
+async fn write_and_die(dir: std::path::PathBuf) -> ! {
+    let server = TestPgServer::start_in_dir(dir).await.expect("server start");
+    let client = server.connect().await.expect("connect");
+    let rows = |n: i32| {
+        (1..=6)
+            .map(|id| format!("({id},{n})"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut steps: Vec<String> = ["shop", "blog"]
+        .iter()
+        .map(|schema| format!("CREATE NAMESPACE {schema}"))
+        .collect();
+    for (table, n) in [("orders", 1), ("shop.orders", 2), ("blog.orders", 3)] {
+        steps.push(format!("CREATE TABLE {table} (id INT PRIMARY KEY, n INT)"));
+        steps.push(format!("INSERT INTO {table} VALUES {}", rows(n)));
+    }
+    for (table, id) in [("vec", "d"), ("shop.vec", "s")] {
+        steps.push(format!(
+            "CREATE TABLE {table} (id VARCHAR PRIMARY KEY, embedding VECTOR(2))"
+        ));
+        steps.push(format!(
+            "INSERT INTO {table} (id, embedding) VALUES ('{id}', '[1,0]'::vector)"
+        ));
+    }
+    steps.extend(
+        [
+            "ALTER TABLE shop.orders MATERIALIZE",
+            "ALTER TABLE blog.orders MATERIALIZE",
+            "UPDATE shop.orders SET n = 20 WHERE id > 0",
+            "DROP TABLE blog.orders",
+            "CREATE TABLE blog.orders (id INT PRIMARY KEY, n INT)",
+            "INSERT INTO blog.orders VALUES (9,9)",
+        ]
+        .map(str::to_string),
+    );
+    let steps: Vec<_> = steps
+        .iter()
+        .map(|sql| (sql.as_str(), None))
+        .chain(KEPT.iter().map(|(sql, rows)| (*sql, Some(*rows))))
+        .collect();
+    check(&client, &steps).await;
+    assert!(server.spill_segments() >= 2, "two tables reach a segment");
+    println!("everything is written");
+    std::process::abort();
+}
+
+/// A published table outside the default namespace answers an aggregate, with and
+/// without rows written since, and not from its namesake.
+#[tokio::test]
+async fn a_published_table_of_a_namespace_answers_aggregates() {
+    let (server, client) = connected().await;
+    let grouped = "SELECT n, count(*) FROM shop.solo GROUP BY n ORDER BY n";
+    check(
+        &client,
+        &[
+            ("CREATE NAMESPACE shop", None),
+            ("CREATE TABLE shop.solo (id INT PRIMARY KEY, n INT)", None),
+            ("INSERT INTO shop.solo VALUES (1,2),(2,2)", None),
+            ("ALTER TABLE shop.solo MATERIALIZE", None),
+            (grouped, Some("2,2")),
+            ("UPDATE shop.solo SET n = 20 WHERE id = 1", None),
+            (grouped, Some("2,1 20,1")),
+            ("CREATE TABLE solo (id INT PRIMARY KEY, n INT)", None),
+            ("INSERT INTO solo VALUES (7,7)", None),
+            ("ALTER TABLE solo MATERIALIZE", None),
+            ("SELECT n, count(*) FROM solo GROUP BY n", Some("7,1")),
+        ],
+    )
+    .await;
+    server.shutdown().await;
+}
+
+/// One statement over two tables of one name reads each of them, whether its rows are
+/// in the row store, published, or one of each (every answer is PostgreSQL 19's).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_statement_reads_two_tables_of_one_name() {
+    let (server, client) = connected().await;
+    check(
+        &client,
+        &[
+            ("CREATE NAMESPACE shop", None),
+            ("CREATE NAMESPACE \"Shop\"", None),
+            ("CREATE TABLE solo (id INT PRIMARY KEY, n INT)", None),
+            (
+                "CREATE TABLE shop.solo (id INT PRIMARY KEY, n INT, extra TEXT)",
+                None,
+            ),
+            (
+                "CREATE TABLE \"Shop\".solo (id INT PRIMARY KEY, n INT)",
+                None,
+            ),
+            ("INSERT INTO solo VALUES (1,10),(2,20)", None),
+            ("INSERT INTO shop.solo VALUES (2,200,'x'),(3,300,'y')", None),
+            ("INSERT INTO \"Shop\".solo VALUES (3,3000),(4,4000)", None),
+        ],
+    )
+    .await;
+    let queries = [
+        (
+            "SELECT a.n AS an, b.n AS bn FROM solo a JOIN shop.solo b ON a.id = b.id",
+            "20,200",
+        ),
+        (
+            "SELECT a.n AS an, b.n AS bn FROM shop.solo a JOIN solo b ON a.id = b.id",
+            "200,20",
+        ),
+        (
+            "SELECT b.extra AS e FROM solo a JOIN shop.solo b ON a.id = b.id",
+            "x",
+        ),
+        (
+            "SELECT id FROM solo UNION ALL SELECT id FROM shop.solo ORDER BY id",
+            "1 2 2 3",
+        ),
+        (
+            "SELECT id FROM solo WHERE id IN (SELECT id FROM shop.solo)",
+            "2",
+        ),
+        (
+            "SELECT id FROM solo WHERE id NOT IN (SELECT id FROM shop.solo)",
+            "1",
+        ),
+        (
+            "SELECT count(*) FROM solo a LEFT JOIN shop.solo b ON a.id = b.id WHERE b.id IS NULL",
+            "1",
+        ),
+        (
+            "SELECT id FROM \"Shop\".solo UNION ALL SELECT id FROM shop.solo ORDER BY id",
+            "2 3 3 4",
+        ),
+        (
+            "SELECT id FROM \"Shop\".solo WHERE id NOT IN (SELECT id FROM \"shop\".solo)",
+            "4",
+        ),
+        (
+            "SELECT a.n AS an, b.n AS bn FROM \"Shop\".solo a JOIN shop.solo b ON a.id = b.id",
+            "3000,300",
+        ),
+    ];
+    for publish in [None, Some("shop.solo"), Some("solo"), Some("\"Shop\".solo")] {
+        if let Some(table) = publish {
+            let statement = format!("ALTER TABLE {table} MATERIALIZE");
+            check(&client, &[(statement.as_str(), None)]).await;
+        }
+        check(&client, &queries.map(|(sql, rows)| (sql, Some(rows)))).await;
+    }
+    server.shutdown().await;
+}

@@ -264,14 +264,74 @@ pub struct QueryExecutionContext {
     pub controls: ExecutionControls,
 }
 
-/// Normalize a SQL table reference to the catalog/table lookup key used by the
-/// relational execution layer: last dotted segment, unquoted, lowercased.
+/// The parts of a table name as the relational execution layer tells tables apart:
+/// the namespace as it is spelled (the catalog keeps `"Shop"` and `shop` apart), the
+/// table in lower case. `public` and `default` are the namespace of a bare name.
+fn table_key_parts(name: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let (mut start, mut quote) = (0, None);
+    for (at, c) in name.char_indices() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if at == start && (c == '"' || c == '`') => quote = Some(c),
+            None if c == '.' => {
+                parts.push(&name[start..at]);
+                start = at + 1;
+            }
+            None => {}
+        }
+    }
+    parts.push(&name[start..]);
+    if parts.len() == 2 {
+        let namespace = crate::core::utils::decode_identifier(parts[0]);
+        if namespace == "public" || namespace == "default" {
+            parts.remove(0);
+        }
+    }
+    let last = parts.len() - 1;
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let part = crate::core::utils::decode_identifier(part);
+            if i == last {
+                part.to_ascii_lowercase()
+            } else {
+                part.into_owned()
+            }
+        })
+        .collect()
+}
+
+/// The lookup key of a SQL table reference: two tables of one name in two
+/// namespaces are two keys. A part that holds a dot itself stays quoted.
 pub(crate) fn normalize_table_key(name: &str) -> String {
-    name.rsplit('.')
-        .next()
-        .unwrap_or(name)
-        .trim_matches('"')
-        .to_ascii_lowercase()
+    table_key_parts(name)
+        .into_iter()
+        .map(|part| {
+            if part.contains('.') {
+                format!("\"{part}\"")
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Where DataFusion holds the table that [`normalize_table_key`] names.
+#[cfg(feature = "datafusion-integration")]
+pub(crate) fn table_reference(name: &str) -> datafusion::common::TableReference {
+    use datafusion::common::TableReference;
+    match table_key_parts(name).as_slice() {
+        [table] => TableReference::bare(table.as_str()),
+        [schema, table] => TableReference::partial(schema.as_str(), table.as_str()),
+        [catalog, schema, table] => {
+            TableReference::full(catalog.as_str(), schema.as_str(), table.as_str())
+        }
+        _ => TableReference::from(name),
+    }
 }
 
 /// Dispatch a SQL query to a physical backend from the query layer. Protocol
@@ -595,10 +655,21 @@ mod tests {
     }
 
     #[test]
-    fn normalize_table_key_strips_qualifier_and_quotes() {
-        assert_eq!(normalize_table_key("Inv"), "inv");
-        assert_eq!(normalize_table_key("public.Orders"), "orders");
-        assert_eq!(normalize_table_key("\"Mixed\""), "mixed");
+    fn a_table_key_keeps_the_namespace() {
+        for (name, key) in [
+            ("Inv", "inv"),
+            ("\"Mixed\"", "mixed"),
+            ("public.Orders", "orders"),
+            ("\"public\".\"Orders\"", "orders"),
+            ("default.orders", "orders"),
+            ("shop.Orders", "shop.orders"),
+            ("\"shop\".orders", "shop.orders"),
+            ("\"Shop\".orders", "Shop.orders"),
+            ("a.public.orders", "a.public.orders"),
+            ("\"shop.orders\"", "\"shop.orders\""),
+        ] {
+            assert_eq!(normalize_table_key(name), key, "{name}");
+        }
     }
 
     // Watchdog-wrapped (`run_sync`): a bare `#[tokio::test]` here has no 30s bound,

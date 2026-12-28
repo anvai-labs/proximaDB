@@ -1072,7 +1072,10 @@ fn populate_olap_result_cache(
         return;
     };
     let computed_at_lsn = (lsn != 0).then_some(lsn);
-    let deps: Vec<String> = deps_table_keys.keys().cloned().collect();
+    let deps: Vec<String> = deps_table_keys
+        .keys()
+        .map(|key| crate::query::cache::olap::olap_dependency_key(key))
+        .collect();
     if let Err(e) = cache.insert_fresh(skey.clone(), result, deps, computed_at_lsn) {
         tracing::debug!(
             target: "proximadb::pgwire::result_cache",
@@ -7806,13 +7809,6 @@ mod tests {
         assert!(!query_engages_relational_engine(&parse_query(
             "SELECT id, val FROM t WHERE id = 2"
         )));
-    }
-
-    #[test]
-    fn normalize_table_key_strips_qualifier_and_quotes() {
-        assert_eq!(normalize_table_key("Inv"), "inv");
-        assert_eq!(normalize_table_key("public.Orders"), "orders");
-        assert_eq!(normalize_table_key("\"Mixed\""), "mixed");
     }
 
     #[test]

@@ -15,7 +15,8 @@
 //! An entry written before this rule (under a key whose level 0 is not its
 //! owner, e.g. `default.x` for tenant `acme`) is *misplaced*. The server
 //! refuses to boot while any exists ([`misplaced_collection_entries`]) and
-//! `proximadb-migrate rekey-collections` moves them ([`rekey_collection_entries`]).
+//! does not send its operator to `proximadb-migrate rekey-collections`, which moves
+//! them ([`rekey_collection_entries`]): the rest of such a directory is not read either.
 //! There is no read fallback to the old key: that fallback would be the
 //! cross-tenant name lookup this rule removes.
 
@@ -39,8 +40,11 @@ pub fn is_pgwire_table_candidate(schema: &crate::CatalogTableSchema) -> bool {
 /// The catalog property recording a collection's name.
 pub const COLLECTION_NAME_PROPERTY: &str = "collection.name";
 
-/// The command an operator runs to move misplaced collection entries.
-pub const REKEY_COMMAND: &str = "proximadb-migrate --config <server config> rekey-collections";
+/// What a server says of data that an earlier pre-release version wrote, after naming
+/// that version.
+pub const OLDER_DATA_NOT_READ: &str = "in a format that this version does not read. None of its data \
+     was changed. Start with an empty data directory and load the data again, or run the version that \
+     wrote it.";
 
 /// Scope `identifier` to `tenant`: prepend the tenant as namespace level 0,
 /// unless level 0 already names it (an explicitly tenant-qualified name is not
@@ -242,8 +246,8 @@ pub async fn misplaced_collection_entries(
     Ok(misplaced)
 }
 
-/// Refuse to serve while any collection entry is misplaced: the error lists
-/// them and names [`REKEY_COMMAND`].
+/// Refuse to serve while any collection entry is misplaced: only an earlier version
+/// wrote such entries, and it is not known to have left data that can be read.
 pub async fn ensure_collection_entries_keyed(catalog: &dyn Catalog) -> anyhow::Result<()> {
     let misplaced = misplaced_collection_entries(catalog).await?;
     if misplaced.is_empty() {
@@ -251,17 +255,15 @@ pub async fn ensure_collection_entries_keyed(catalog: &dyn Catalog) -> anyhow::R
     }
     let listed: Vec<String> = misplaced.iter().map(ToString::to_string).collect();
     anyhow::bail!(
-        "{} collection catalog entr{} not keyed by owning tenant (TD-COLLNAME-1): {}. \
-         Stop the server and run `{}` once to move them. \
-         Use the server's backend environment and the same -d <data-dir> or PROXIMADB_DATA_DIR.",
+        "this data directory was written by an earlier pre-release version of ProximaDB, \
+         {OLDER_DATA_NOT_READ} ({} collection catalog entr{} not keyed by the owning tenant: {})",
         misplaced.len(),
         if misplaced.len() == 1 {
             "y is"
         } else {
             "ies are"
         },
-        listed.join("; "),
-        REKEY_COMMAND
+        listed.join("; ")
     )
 }
 
@@ -496,8 +498,10 @@ mod tests {
         let refused = ensure_collection_entries_keyed(&catalog)
             .await
             .expect_err("an unkeyed entry refuses boot");
-        assert!(refused.to_string().contains(REKEY_COMMAND), "{refused}");
-        assert!(refused.to_string().contains("PROXIMADB_DATA_DIR"));
+        assert!(
+            refused.to_string().contains(OLDER_DATA_NOT_READ),
+            "{refused}"
+        );
         assert!(refused.to_string().contains("default.x"), "{refused}");
 
         let moved = rekey_collection_entries(&catalog).await.expect("rekey");

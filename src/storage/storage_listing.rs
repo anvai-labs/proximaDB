@@ -2542,23 +2542,19 @@ mod tests {
             &wal,
         );
         let globex_root = typed_root(globex_id);
-        let no_tenant =
-            object_store_write_base_path(&CatalogTableSchema::new("orders"), None).unwrap();
+        let no_tenant = object_store_write_base_path(
+            &CatalogTableSchema::new("orders").with_object_id(4242),
+            None,
+        )
+        .unwrap();
         let acme_sql = object_store_write_base_path(
-            &CatalogTableSchema::new("orders"),
+            &CatalogTableSchema::new("orders").with_object_id(4242),
             Some(&TenantContext::for_tenant_id("acme")),
         )
         .unwrap();
         let materialize = |t: &str, segment: &str| {
-            resolve_materialize_prefix(
-                t,
-                "ns_default",
-                None,
-                StoragePoolClass::default(),
-                segment,
-                None,
-            )
-            .expect("a materialize prefix")
+            resolve_materialize_prefix(t, "ns_default", None, StoragePoolClass::default(), segment)
+                .expect("a materialize prefix")
         };
         let inventory: Vec<Item<'static>> = vec![
             // A tenant's vector collection: flush, WAL, index dir, event log.

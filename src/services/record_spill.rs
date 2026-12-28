@@ -5652,10 +5652,9 @@ mod tests {
     /// Discovery changes what an ORPHANED segment costs, and this pins the
     /// premise that makes it so.
     ///
-    /// The partition prefix is a pure function of `(tenant, collection)`, and
-    /// with `PROXIMADB_WAL_OBJECT_ID_KEY` default-OFF the collection key is the
-    /// bare table NAME — so a table dropped and recreated under the same name
-    /// reuses its predecessor's prefix. DROP purges the prefix first
+    /// The partition prefix is a pure function of `(tenant, collection)`. A table's
+    /// collection key is its object id, which is never given out twice; a store
+    /// that is opened again under a key it used before finds the old segments. DROP purges the prefix first
     /// (`purge_durable_objects`), so this is reachable only when that purge
     /// failed or crashed part-way: TD-USUB-1's open deletion-obligation item.
     ///

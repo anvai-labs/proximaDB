@@ -251,7 +251,9 @@ mod tests {
     const MS: TimeUnit = TimeUnit::Millisecond;
 
     fn table(name: &str, column: ProximaType) -> CatalogTableSchema {
-        CatalogTableSchema::new(name).with_column(CatalogColumn::new(1, "c", column))
+        CatalogTableSchema::new(name)
+            .with_object_id(if name == "s" { 1 } else { 2 })
+            .with_column(CatalogColumn::new(1, "c", column))
     }
 
     /// `value`, stored in a column of type `from`, copied into one of type `to`:
@@ -264,7 +266,7 @@ mod tests {
         let (source, target) = (table("s", from), table("t", to));
         let mut row = ProximaRecord {
             oid: "s:row:1".to_string(),
-            variation_id: Some("s".to_string()),
+            variation_id: Some("1".to_string()),
             ..Default::default()
         };
         row.props
@@ -276,7 +278,7 @@ mod tests {
         let record = RowAssignment::new(&source, &target, &[])
             .and_then(|assignment| assignment.assign(&row))
             .map_err(state)?;
-        assert_eq!(record.variation_id.as_deref(), Some("t"));
+        assert_eq!(record.variation_id.as_deref(), Some("2"));
         assert_ne!(record.oid, row.oid, "a keyless copy is a row of its own");
         match record.props.get("c") {
             Some(ProximaTreeNode::Value(value)) => Ok(value.clone()),

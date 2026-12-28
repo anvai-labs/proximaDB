@@ -284,7 +284,7 @@ fn real_coordinator_with_store() -> (CrossModelTransactionCoordinator, Arc<MockT
     let coordinator = CrossModelTransactionCoordinator::new(
         engine,
         record_store.clone(),
-        "test_embeddings".to_string(),
+        proximadb_catalog::CatalogTableSchema::new("test_embeddings").with_object_id(42),
     );
     (coordinator, record_store)
 }
@@ -555,7 +555,7 @@ async fn test_rollback_on_edge_failure_compensates_node_and_embedding() {
     let coordinator = CrossModelTransactionCoordinator::new(
         engine.clone(),
         record_store.clone(),
-        "test_embeddings".to_string(),
+        proximadb_catalog::CatalogTableSchema::new("test_embeddings").with_object_id(42),
     );
 
     // Node + embedding will commit (phases 1-2); the edge write (phase 3) fails.

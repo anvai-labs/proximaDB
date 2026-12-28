@@ -887,6 +887,13 @@ impl ProximaDB {
         self.queue_client.clone()
     }
 
+    /// The catalog that every surface resolves names with; `None` without a config.
+    pub fn catalog_manager(&self) -> Option<Arc<crate::catalog::CatalogManager>> {
+        self.multi_server
+            .as_ref()
+            .map(|server| server.shared_services.catalog_manager.clone())
+    }
+
     /// The shared canonical WAL-backed record store unified across ALL surfaces (REST/gRPC
     /// `DmlService` + pgwire direct writes both route relational tables through this single
     /// instance). `None` when direct record writes aren't configured. Exposed so embedded

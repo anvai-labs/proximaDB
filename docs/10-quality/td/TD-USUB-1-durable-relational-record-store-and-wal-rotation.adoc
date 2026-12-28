@@ -217,7 +217,8 @@ where a partition's segments were written. Two further movers compound it:
 
 * the partition key's collection component is **gate-dependent** — `memtable_partition_keys`
   returns the stable object id under `PROXIMADB_WAL_OBJECT_ID_KEY` and the table name otherwise,
-  so flipping an unrelated gate moves the derived path;
+  so flipping an unrelated gate moves the derived path (the gate is removed since TD-ROWKEY-1, 2026-12-27:
+  always the object id);
 * during an oid cutover a single table has **two** partition keys (primary + legacy), hence two
   derived paths.
 
@@ -360,6 +361,9 @@ DROP against a real object store? — is not testable until something real write
 
 Discovery introduces no new gap, but it changes what an existing one costs, and that moves an
 item's priority rather than its content.
+
+NOTE: Since TD-ROWKEY-1 (2026-12-27) the collection key is the table's object id, so a recreated table has a
+prefix of its own and cannot serve its predecessor's rows. What follows holds for the wasted storage only.
 
 The partition prefix is a pure function of `(tenant, collection)`, and with
 `PROXIMADB_WAL_OBJECT_ID_KEY` default-OFF the collection key is the bare table **name**. So a

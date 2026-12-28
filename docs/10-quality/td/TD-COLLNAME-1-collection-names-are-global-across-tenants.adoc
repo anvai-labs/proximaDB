@@ -328,6 +328,9 @@ Costs and records:
 * A **WAL written before this change replays its entries at the old key**; the next boot
   then refuses on the misplaced entry until `rekey-collections` runs. Expected (no read
   fallback); the command is idempotent and offline.
+* **Since 2026-12-27 the server no longer names that command.** It refuses a directory that an older version wrote
+  and asks for the data to be loaded again, because more than the keys of such a directory is out of date
+  (TD-ROWKEY-1). The command and its tests stay.
 * The **tenantless name resolvers that stay live until PR-2** (fail closed — a two-holder
   name errors rather than picking): `get_collection_internal` and its callers (search
   interface, vector ops resolver, federated execution, semantic analysis, embedded

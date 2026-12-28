@@ -235,6 +235,27 @@ impl PolarisCatalog {
         Ok(())
     }
 
+    /// Send a request with the current token.
+    async fn send(
+        &self,
+        method: &reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<reqwest::Response> {
+        let url = format!("{}{}", self.api_url(), path);
+        let mut request = self
+            .http_client
+            .request(method.clone(), &url)
+            .header("Content-Type", "application/json");
+        if let Some(token) = self.access_token.read().await.as_ref() {
+            request = request.header("Authorization", format!("Bearer {}", token));
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        Ok(request.send().await?)
+    }
+
     /// Make an authenticated request
     async fn api_request<T: for<'de> Deserialize<'de>>(
         &self,
@@ -242,48 +263,13 @@ impl PolarisCatalog {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<T> {
-        let url = format!("{}{}", self.api_url(), path);
-
-        let mut request = self.http_client.request(method.clone(), &url);
-
-        // Add auth header if we have a token
-        if let Some(token) = self.access_token.read().await.as_ref() {
-            request = request.header("Authorization", format!("Bearer {}", token));
-        }
-
-        request = request.header("Content-Type", "application/json");
-
-        if let Some(b) = body {
-            request = request.json(&b);
-        }
-
-        let response = request.send().await?;
-
+        let mut response = self.send(&method, path, body.as_ref()).await?;
         if response.status() == 401 {
             // Token expired, refresh and retry
             self.refresh_token().await?;
-
-            let mut retry_request = self.http_client.request(method, &url);
-            if let Some(token) = self.access_token.read().await.as_ref() {
-                retry_request = retry_request.header("Authorization", format!("Bearer {}", token));
-            }
-            let retry_response = retry_request.send().await?;
-
-            if !retry_response.status().is_success() {
-                let status = retry_response.status();
-                let error_body = retry_response.text().await.unwrap_or_default();
-                return Err(anyhow!("Polaris API error ({}): {}", status, error_body));
-            }
-
-            return Ok(retry_response.json().await?);
+            response = self.send(&method, path, body.as_ref()).await?;
         }
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_body = response.text().await.unwrap_or_default();
-            return Err(anyhow!("Polaris API error ({}): {}", status, error_body));
-        }
-
+        let response = crate::accepted("Polaris", response).await?;
         Ok(response.json().await?)
     }
 
@@ -294,28 +280,8 @@ impl PolarisCatalog {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<()> {
-        let url = format!("{}{}", self.api_url(), path);
-
-        let mut request = self.http_client.request(method.clone(), &url);
-
-        if let Some(token) = self.access_token.read().await.as_ref() {
-            request = request.header("Authorization", format!("Bearer {}", token));
-        }
-
-        request = request.header("Content-Type", "application/json");
-
-        if let Some(b) = body {
-            request = request.json(&b);
-        }
-
-        let response = request.send().await?;
-
-        if !response.status().is_success() && response.status() != 204 {
-            let status = response.status();
-            let error_body = response.text().await.unwrap_or_default();
-            return Err(anyhow!("Polaris API error ({}): {}", status, error_body));
-        }
-
+        let response = self.send(&method, path, body.as_ref()).await?;
+        crate::accepted("Polaris", response).await?;
         Ok(())
     }
 
@@ -555,13 +521,10 @@ impl Catalog for PolarisCatalog {
         let encoded = Self::encode_namespace(namespace);
         let path = format!("/namespaces/{}", encoded);
 
-        match self
-            .api_request::<IcebergNamespace>(reqwest::Method::GET, &path, None)
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(_) => Ok(false),
-        }
+        crate::found(
+            self.api_request::<IcebergNamespace>(reqwest::Method::GET, &path, None)
+                .await,
+        )
     }
 
     async fn get_namespace(&self, namespace: &[String]) -> Result<CatalogNamespace> {
@@ -729,13 +692,10 @@ impl Catalog for PolarisCatalog {
         let encoded_ns = Self::encode_namespace(&identifier.namespace);
         let path = format!("/namespaces/{}/tables/{}", encoded_ns, identifier.name);
 
-        match self
-            .api_request::<IcebergLoadTableResponse>(reqwest::Method::GET, &path, None)
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(_) => Ok(false),
-        }
+        crate::found(
+            self.api_request::<IcebergLoadTableResponse>(reqwest::Method::GET, &path, None)
+                .await,
+        )
     }
 
     async fn get_table(&self, identifier: &TableIdentifier) -> Result<CatalogTableSchema> {
@@ -1179,6 +1139,25 @@ impl LakehouseExtension for PolarisCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the catalog's "not found" says that something is not there.
+    #[tokio::test]
+    async fn a_table_or_namespace_is_absent_only_when_the_catalog_says_so() {
+        crate::absent_only_when_said(async |url| {
+            let config = PolarisCatalogConfig {
+                uri: url,
+                warehouse: "w".to_string(),
+                credential: String::new(),
+                oauth_server_uri: String::new(),
+                scope: String::new(),
+            };
+            let cache = Arc::new(CatalogCache::new(8, 60));
+            PolarisCatalog::new("c".to_string(), config, cache)
+                .await
+                .expect("catalog")
+        })
+        .await;
+    }
 
     #[test]
     fn test_encode_namespace() {

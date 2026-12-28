@@ -34,7 +34,13 @@ use std::path::Path;
 use std::sync::{Arc, Once};
 use tempfile::TempDir;
 
-const TABLE: &str = "orders";
+/// The table's object id, by which its rows are kept.
+const TABLE: &str = "42";
+
+fn table() -> CatalogTableSchema {
+    CatalogTableSchema::new("orders").with_object_id(42)
+}
+
 /// One untenanted partition (a single-tenant server's only key) and one tenant.
 const TENANTS: [&str; 2] = ["", "t1"];
 
@@ -90,7 +96,7 @@ async fn rows(store: &DirectWalTableRecordStore, tenant: &str) -> Result<BTreeMa
     );
     let records = store
         .scan_records(
-            &CatalogTableSchema::new(TABLE),
+            &table(),
             TableRecordScanRequest {
                 table_id: TABLE.to_string(),
                 include_props: true,
@@ -432,7 +438,7 @@ async fn a_delete_through_the_write_path_is_a_truncation_floor_and_recovers() ->
     let dir = TempDir::new()?;
     let (wal, store) = open(dir.path()).await?;
     let store = Arc::new(store);
-    let schema = CatalogTableSchema::new(TABLE);
+    let schema = table();
     let tenant = StorageTenantContext::for_tenant_id("t1");
     let row = |oid: &str, version: i64| match upsert(oid, "t1", version) {
         CanonicalOperation::RecordUpsert { record, .. } => *record,
@@ -635,7 +641,7 @@ async fn a_poisoned_store_refuses_wal_truncation_so_its_committed_entry_survives
         }),
     ));
 
-    let schema = CatalogTableSchema::new(TABLE);
+    let schema = table();
     let tenant = StorageTenantContext::for_tenant_id("t1");
     let row = |oid: &str| match upsert(oid, "t1", 1) {
         CanonicalOperation::RecordUpsert { record, .. } => *record,

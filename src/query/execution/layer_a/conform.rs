@@ -71,7 +71,7 @@ pub(crate) struct ConformContext {
     /// Every row goes through records — see the module note.
     pub records_only: bool,
     access: Arc<LayerARowAccess>,
-    table_name: String,
+    row_key: String,
     /// The read instant liveness is evaluated at (one per scan, as the
     /// materialized path takes one per scan).
     now_ns: i64,
@@ -80,7 +80,7 @@ pub(crate) struct ConformContext {
 impl ConformContext {
     pub fn new(
         schema: CatalogTableSchema,
-        table_name: String,
+        row_key: String,
         projection: Option<&[usize]>,
         access: Arc<LayerARowAccess>,
         now_ns: i64,
@@ -116,7 +116,7 @@ impl ConformContext {
         let records_only = projects_vector || matches!(*access, LayerARowAccess::Restricted(_));
         Ok(Self {
             col_names: schema.columns.iter().map(|c| c.name.clone()).collect(),
-            table_name,
+            row_key,
             pk_name: schema.primary_key.first().map(|pk| {
                 schema
                     .columns
@@ -180,7 +180,7 @@ impl ConformContext {
             && record
                 .variation_id
                 .as_deref()
-                .is_none_or(|v| v == self.table_name)
+                .is_none_or(|v| v == self.row_key)
             && match self.access.as_ref() {
                 LayerARowAccess::Unrestricted => true,
                 LayerARowAccess::Restricted(predicate) => predicate(record),
@@ -385,7 +385,7 @@ pub(crate) fn conform_segment_batch(
     let now = ctx.now_ns;
     let mut visible: Vec<bool> = (0..n)
         .map(|r| {
-            variation.is_none_or(|v| v.is_null(r) || v.value(r) == ctx.table_name)
+            variation.is_none_or(|v| v.is_null(r) || v.value(r) == ctx.row_key)
                 && valid_from.is_none_or(|a| a.is_null(r) || a.value(r) <= now)
                 && valid_to.is_none_or(|a| a.is_null(r) || now < a.value(r))
         })

@@ -25,28 +25,6 @@ pub struct Known {
 
 pub const KNOWN: &[Known] = &[
     Known {
-        cells: &[
-            "lifecycle::rest_sql_drop_leaves_no_file::sst_local",
-            "lifecycle::rest_sql_drop_leaves_no_file::nova_local",
-            "lifecycle::rest_sql_drop_leaves_no_file::helix_local",
-            "lifecycle::rest_sql_drop_leaves_no_file::sst_s3",
-            "lifecycle::rest_sql_drop_leaves_no_file::nova_s3",
-            "lifecycle::rest_sql_drop_leaves_no_file::helix_s3",
-            "lifecycle::sql_drop_leaves_no_file::sst_local",
-            "lifecycle::sql_drop_leaves_no_file::nova_local",
-            "lifecycle::sql_drop_leaves_no_file::helix_local",
-            "lifecycle::sql_drop_leaves_no_file::sst_s3",
-            "lifecycle::sql_drop_leaves_no_file::nova_s3",
-            "lifecycle::sql_drop_leaves_no_file::helix_s3",
-            "lifecycle::sql_table_drop_leaves_no_file::sst_local",
-            "lifecycle::sql_table_drop_leaves_no_file::sst_s3",
-        ],
-        at: &["flushed/files left"],
-        kind: Kind::Red,
-        td: "TD-OBJSTORE-10",
-        seen: "got 1, want 0",
-    },
-    Known {
         cells: &["export::no_deleted_row::nova_local"],
         at: &["flushed/flight", "restarted/flight"],
         kind: Kind::Unsupported,

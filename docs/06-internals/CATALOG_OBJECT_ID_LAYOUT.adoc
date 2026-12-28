@@ -72,8 +72,8 @@ All gates are **presence-based** (set to any value = on) and **default-OFF**.
 | **RETIRED (TD-COLLNAME-1 PR-1, 2026-12-12).** Tenant-keyed catalog entries are now
 unconditional: a collection's entry lives at `[tenant, ...levels, name]` for EVERY
 tenant, the default one included, and a name is unique per tenant. There is no gate
-and no bare-key read fallback; an entry under any other key refuses boot until
-`proximadb-migrate rekey-collections` moves it (see
+and no bare-key read fallback; an entry under any other key refuses boot. The offline
+`proximadb-migrate rekey-collections` moves such entries (see
 `docs/10-quality/td/TD-COLLNAME-1-collection-names-are-global-across-tenants.adoc`).
 | retired; kept here so a stale env var in a deploy config is recognizable (it does nothing)
 
@@ -118,7 +118,9 @@ endpoint exists today).
   catalogs rebuild the durable index once, then dual-write. Verify reads/lists, then
   soak — rollback is free.
 . **Tenant-keyed collection entries (TD-COLLNAME-1 PR-1)**: unconditional — no
-  gate to turn on. Stop the server and preview the moves with
+  gate to turn on. Since 2026-12-27 a server refuses every data directory that an earlier
+  version wrote, also after these moves (TD-ROWKEY-1); they help only to read its
+  catalog with other tools. Stop the server and preview the moves with
   `proximadb-migrate --config <server-config> rekey-collections --dry-run`.
   Use the server's existing configuration file, storage credentials and backend
   settings. Pass the same data directory as the running service, for example

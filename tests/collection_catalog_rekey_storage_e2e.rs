@@ -186,12 +186,12 @@ async fn an_entry_not_keyed_by_its_tenant_refuses_boot_until_rekeyed() -> anyhow
     .await?;
     assert_eq!(planned.len(), 1, "{planned:?}");
     assert_eq!(planned[0].belongs_at, Some(key(&[ACME, "default"])));
-    // The server refuses to boot and names the re-key command.
+    // The server refuses to boot.
     let refused = match boot(config(&tmp)).await {
         Ok(_) => panic!("a server with an entry not keyed by its tenant must not boot"),
         Err(error) => format!("{error:#}"),
     };
-    assert!(refused.contains("rekey-collections"), "{refused}");
+    assert!(refused.contains("does not read"), "{refused}");
     assert!(refused.contains(&format!("default.{NAME}")), "{refused}");
 
     // The re-key moves it.

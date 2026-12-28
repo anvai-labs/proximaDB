@@ -77,6 +77,8 @@ pub enum DdlStatement {
     DropTable {
         /// Name of the table to drop.
         table_name: String,
+        /// The name was quoted: another case of it is another table.
+        exact_name: bool,
         /// When `true`, silently succeeds if the table does not exist.
         if_exists: bool,
         /// When `true`, also removes all underlying data files.
@@ -435,6 +437,9 @@ pub struct DdlResult {
     pub warnings: Vec<String>,
     /// Whether pgwire should provision a collection for the resolved table.
     pub(crate) provision_backing_collection: bool,
+    /// The files of dropped tables, being deleted: see [`Self::finished`].
+    storage_removals:
+        Vec<futures::future::Shared<proximadb_runtime::service_ports::StorageRemoval>>,
 }
 
 impl DdlResult {
@@ -446,6 +451,7 @@ impl DdlResult {
             message: message.into(),
             warnings: Vec::new(),
             provision_backing_collection: false,
+            storage_removals: Vec::new(),
         }
     }
 
@@ -457,6 +463,7 @@ impl DdlResult {
             message: format!("{} '{}' already exists", object_type, name),
             warnings: Vec::new(),
             provision_backing_collection: false,
+            storage_removals: Vec::new(),
         }
     }
 
@@ -468,12 +475,31 @@ impl DdlResult {
             message: format!("{} '{}' does not exist", object_type, name),
             warnings: Vec::new(),
             provision_backing_collection: false,
+            storage_removals: Vec::new(),
         }
     }
 
     /// Add a warning to this result
     pub fn with_warning(mut self, warning: impl Into<String>) -> Self {
         self.warnings.push(warning.into());
+        self
+    }
+
+    /// Wait until the files of dropped tables are deleted. The log names what is
+    /// left; the client is told that something is, without the storage's URL. A
+    /// caller that holds the table's lock releases it first.
+    pub async fn finished(mut self) -> Self {
+        let mut kept = 0;
+        for removal in std::mem::take(&mut self.storage_removals) {
+            for left in removal.await {
+                error!("a drop left files: {left}");
+                kept += 1;
+            }
+        }
+        if kept > 0 {
+            self.warnings
+                .push("not every file was deleted: the server's log names the rest".to_string());
+        }
         self
     }
 }
@@ -626,6 +652,9 @@ pub struct DdlService {
     /// PK text — without the purge the first re-INSERT hits INSERT_CONFLICT,
     /// or scans silently serve the dropped rows). Absent ⇒ warn-only legacy.
     record_store: Option<Arc<dyn crate::services::record_store::TableRecordStore>>,
+    /// The collection service. `DROP TABLE` hands it the collection behind the
+    /// table, whose files it deletes.
+    collections: Option<Arc<dyn proximadb_runtime::CollectionPort>>,
 }
 
 impl DdlService {
@@ -642,7 +671,18 @@ impl DdlService {
             primary_pod_registry: None,
             self_pod_id: None,
             record_store: None,
+            collections: None,
         }
+    }
+
+    /// Attach the collection service, so that `DROP TABLE` deletes the files of
+    /// the collection behind the table.
+    pub fn with_collections(
+        mut self,
+        collections: Arc<dyn proximadb_runtime::CollectionPort>,
+    ) -> Self {
+        self.collections = Some(collections);
+        self
     }
 
     /// Attach the table materializer. Required by `ALTER TABLE … MATERIALIZE`;
@@ -806,11 +846,13 @@ impl DdlService {
             }
             DdlStatement::DropTable {
                 table_name,
+                exact_name,
                 if_exists,
                 purge,
             } => {
                 self.check_lease_for_write(tenant, &table_name).await?;
-                self.drop_table(&table_name, if_exists, purge, tenant).await
+                self.drop_table(&table_name, exact_name, if_exists, purge, tenant)
+                    .await
             }
             DdlStatement::AlterTable {
                 table_name,
@@ -1196,14 +1238,17 @@ impl DdlService {
     async fn drop_table(
         &self,
         table_name: &str,
+        exact_name: bool,
         if_exists: bool,
         purge: bool,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
-        let resolved = self
-            .catalog_manager
-            .resolve_table_scoped(table_name, tenant)
-            .await;
+        let manager = &self.catalog_manager;
+        let resolved = if exact_name {
+            manager.resolve_table_scoped_exact(table_name, tenant).await
+        } else {
+            manager.resolve_table_scoped(table_name, tenant).await
+        };
         // An entry this tenant may not see is answered exactly as a missing one.
         if let Err(error) = &resolved
             && proximadb_catalog::TableNotVisible::is(error)
@@ -1223,12 +1268,87 @@ impl DdlService {
             }
         }
 
-        // Snapshot the schema BEFORE the catalog drop: the record purge keys
-        // partitions off the schema's stable identity + name.
-        let dropped_schema = catalog.get_table(&table_id).await.ok();
+        self.drop_entry(&catalog, &table_id, purge, tenant).await
+    }
 
-        // Drop the table
-        catalog.drop_table(&table_id, purge).await?;
+    /// Remove one table's entry, its rows and the files of the collection behind it
+    /// (ADR-106 D1). A published or imported copy stays, and the answer says so: a
+    /// layout's location can come from a statement, so it proves no ownership.
+    async fn drop_entry(
+        &self,
+        catalog: &Arc<dyn proximadb_catalog::Catalog>,
+        table_id: &proximadb_catalog::TableIdentifier,
+        purge: bool,
+        tenant: Option<&str>,
+    ) -> Result<DdlResult> {
+        let table_name = table_id.name.as_str();
+        // Read BEFORE the catalog drop: the record purge keys partitions off the
+        // schema's stable identity + name.
+        let dropped_schema = catalog.get_table(table_id).await?;
+        // The properties of another catalog's table are its client's: whatever
+        // they say, they name no collection of this server.
+        let kind = catalog.catalog_type();
+        let own = Arc::ptr_eq(catalog, &self.catalog_manager.default_catalog().await?)
+            && (kind == "native" || kind.starts_with("oltp"));
+        let collection = if own {
+            crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
+                table_id,
+                &dropped_schema,
+            )?
+        } else {
+            None
+        };
+
+        let mut result = DdlResult::success(format!("Dropped table '{}'", table_name));
+        if let (Some(collection), Some(collections)) = (&collection, &self.collections) {
+            let removal = collections.drop_as_read(collection).await?;
+            result
+                .storage_removals
+                .push(futures::FutureExt::shared(removal));
+        } else {
+            // No purge is passed on: another system's files are never deleted.
+            anyhow::ensure!(
+                catalog
+                    .drop_table_as_read(table_id, dropped_schema.object_id)
+                    .await?,
+                "Table '{table_name}' was dropped or replaced meanwhile"
+            );
+            if let Some(collection) = &collection {
+                error!(table = %table_name, collection = %collection.id, "no collection service: the files of a dropped table stay");
+                result = result.with_warning(format!(
+                    "not deleted: the files of collection {}",
+                    collection.id
+                ));
+            }
+        }
+        if !own {
+            result = result.with_warning(format!(
+                "not deleted: files of catalog '{}' belong to another system",
+                catalog.name()
+            ));
+        }
+        for layout in &dropped_schema.storage_layouts {
+            if (layout.authority.is_external_authoritative()
+                || layout.authority == CatalogAuthorityMode::FederatedRead)
+                && let Some(location) = &layout.location
+            {
+                info!(table = %table_name, %location, "a drop keeps another system's files");
+                result = result
+                    .with_warning(format!("not deleted: {location} belongs to another system"));
+            } else if matches!(
+                layout.authority,
+                CatalogAuthorityMode::ImportedSnapshot
+                    | CatalogAuthorityMode::ExportedPublication
+                    | CatalogAuthorityMode::ProjectionPublication
+            ) && let Some(location) = &layout.location
+            {
+                info!(table = %table_name, layout = %layout.name, %location, "a drop keeps a copy");
+                result = result.with_warning(format!(
+                    "not deleted: the files of the copy '{}'",
+                    layout.name
+                ));
+            }
+        }
 
         // TD-CONV-2: purge the record tier so a table recreated with the same
         // name starts empty. Best-effort — the catalog drop already committed;
@@ -1246,10 +1366,10 @@ impl DdlService {
         // failure must not be is invisible — hence `error!` plus a counter an
         // operator can alert on (the TD-USUB-9 pattern). Guaranteed cleanup needs
         // an orphan reaper, which is recorded on TD-USUB-1 rather than faked here.
-        if let (Some(record_store), Some(schema)) = (&self.record_store, dropped_schema.as_ref())
+        if let Some(record_store) = &self.record_store
             && let Err(e) = record_store
                 .drop_table_records(
-                    schema,
+                    &dropped_schema,
                     tenant
                         .map(crate::storage::tenant::context::TenantContext::for_tenant_id)
                         .as_ref(),
@@ -1269,10 +1389,7 @@ impl DdlService {
         }
 
         info!(table = %table_name, purge = purge, "Dropped table");
-        Ok(DdlResult::success(format!(
-            "Dropped table '{}'",
-            table_name
-        )))
+        Ok(result)
     }
 
     /// Apply schema evolution changes (add/drop columns, rename, etc.) to an existing table.
@@ -2832,6 +2949,30 @@ mod tests {
         let result = DdlResult::success("Operation completed");
         assert!(result.success);
         assert_eq!(result.affected_count, 1);
+    }
+
+    /// The client learns that files are left, and not where the storage is.
+    #[tokio::test]
+    async fn a_client_is_told_of_files_left_without_the_storage_url() {
+        let dropped = |left: &[&str]| {
+            let left = left.iter().map(|text| text.to_string()).collect();
+            let removal: proximadb_runtime::service_ports::StorageRemoval =
+                Box::pin(async move { left });
+            let mut result = DdlResult::success("Dropped");
+            result
+                .storage_removals
+                .push(futures::FutureExt::shared(removal));
+            result
+        };
+        assert!(dropped(&[]).finished().await.warnings.is_empty());
+        let left = dropped(&["s3://bucket/data/acme/7: denied"])
+            .finished()
+            .await;
+        let [warning] = left.warnings.as_slice() else {
+            panic!("one warning: {:?}", left.warnings);
+        };
+        assert!(warning.contains("not every file"), "{warning}");
+        assert!(!warning.contains("bucket"), "{warning}");
     }
 
     // --- DDL write-lease enforcement (check_lease_for_write, ADR-032) ---

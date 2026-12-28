@@ -6313,6 +6313,7 @@ mod tests {
 
             if let DdlStatement::DropTable {
                 table_name,
+                exact_name,
                 if_exists,
                 purge,
             } = statement
@@ -6326,6 +6327,7 @@ mod tests {
                     "IF EXISTS mismatch for `{sql}`"
                 );
                 assert_eq!(purge, expected_purge, "PURGE mismatch for `{sql}`");
+                assert_eq!(exact_name, sql.contains('"'), "`{sql}`");
             } else {
                 panic!("expected drop table statement");
             }
@@ -7222,13 +7224,18 @@ impl SqlFrontendParser {
                 ..
             } => match object_type {
                 SqlObjectType::Table => {
-                    let table_name = names
-                        .first()
-                        .ok_or_else(|| anyhow!("DROP TABLE requires a table name"))?
-                        .to_string();
-                    let table_name = unquote_object_name(&table_name);
+                    let [name] = names.as_slice() else {
+                        return Err(anyhow!("0A000: DROP TABLE takes one table"));
+                    };
+                    let table_name = unquote_object_name(&name.to_string());
+                    let exact_name = name
+                        .0
+                        .iter()
+                        .filter_map(|part| part.as_ident())
+                        .any(|part| part.quote_style.is_some());
                     Ok(Some(DdlStatement::DropTable {
                         table_name,
+                        exact_name,
                         if_exists: *if_exists,
                         purge: *purge,
                     }))

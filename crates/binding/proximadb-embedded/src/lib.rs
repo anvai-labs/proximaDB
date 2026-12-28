@@ -758,6 +758,11 @@ pub struct EmbeddedProximaDB {
     closed: std::sync::atomic::AtomicBool,
 }
 
+/// A failure of the SQL services as the error of this library.
+fn sql_error(error: anyhow::Error) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(std::io::Error::other(error.to_string()))
+}
+
 impl EmbeddedProximaDB {
     /// Create a new embedded ProximaDB instance
     ///
@@ -951,11 +956,14 @@ impl EmbeddedProximaDB {
             .block_on(async {
                 let ddl_service = proximadb::services::DdlService::new(catalog_manager.clone());
                 ddl_service
-                    .execute(proximadb::services::DdlStatement::CreateNamespace {
-                        namespace: vec!["default".to_string()],
-                        if_not_exists: true,
-                        properties: std::collections::HashMap::new(),
-                    })
+                    .execute_scoped(
+                        proximadb::services::DdlStatement::CreateNamespace {
+                            namespace: vec!["default".to_string()],
+                            if_not_exists: true,
+                            properties: std::collections::HashMap::new(),
+                        },
+                        config.tenant_id.as_deref(),
+                    )
                     .await?;
                 anyhow::Ok(())
             })
@@ -1163,6 +1171,9 @@ impl EmbeddedProximaDB {
         // Log hardware capabilities summary
         let _hw_summary =
             proximadb::core::hardware_capabilities::log_hardware_capabilities_summary();
+
+        // Before the first write: a directory this version cannot read is refused unchanged.
+        proximadb::services::storage_format::check_marked_dirs(&storage_config.metadata_url, None)?;
 
         // Initialize global WAL manifest for proper WAL file cleanup
         // This is critical for embedded mode to avoid duplicate data
@@ -4477,7 +4488,8 @@ impl EmbeddedProximaDB {
     // Unified Query Methods
     // ========================================================================
 
-    /// Execute SQL through the embedded unified handlers.
+    /// Execute SQL through the embedded unified handlers, as the tenant that the
+    /// library acts as: a table and the collection behind it are one entry.
     pub fn execute_sql(
         &self,
         query: &str,
@@ -4507,12 +4519,11 @@ impl EmbeddedProximaDB {
                 .runtime
                 .block_on(async {
                     proximadb::services::CatalogIntrospectionService::new(catalog_manager)
+                        .for_tenant(self.lookup_tenant())
                         .execute_select(trimmed)
                         .await
                 })
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::other(e.to_string()))
-                })?
+                .map_err(sql_error)?
             {
                 let rows = result
                     .rows
@@ -4551,12 +4562,17 @@ impl EmbeddedProximaDB {
                 let result = self
                     .runtime
                     .block_on(async {
-                        let ddl_service = proximadb::services::DdlService::new(catalog_manager);
-                        ddl_service.execute(statement).await
+                        let ddl_service = proximadb::services::DdlService::new(catalog_manager)
+                            .with_collections(self.shared_services.collection_service.clone());
+                        Ok::<_, anyhow::Error>(
+                            ddl_service
+                                .execute_scoped(statement, Some(self.lookup_tenant()))
+                                .await?
+                                .finished()
+                                .await,
+                        )
                     })
-                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                        Box::new(std::io::Error::other(e.to_string()))
-                    })?;
+                    .map_err(sql_error)?;
                 if result.success {
                     self.ensure_catalog_vector_backing_collection(&statement_for_backing_store)?;
                 }
@@ -4591,7 +4607,7 @@ impl EmbeddedProximaDB {
                     || upper.starts_with("ALTER ")
                     || upper.starts_with("DROP ") =>
             {
-                return Err(Box::new(std::io::Error::other(error.to_string())));
+                return Err(sql_error(error));
             }
             Err(_) => {}
         }
@@ -4608,11 +4624,13 @@ impl EmbeddedProximaDB {
                     .block_on(async {
                         let dml_service =
                             proximadb::services::DmlService::new(catalog_manager, vector_ops);
-                        dml_service.execute(statement).await
+                        let tenant =
+                            proximadb::storage::tenant::context::TenantContext::for_tenant_id(
+                                self.lookup_tenant(),
+                            );
+                        dml_service.execute_scoped(statement, Some(&tenant)).await
                     })
-                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                        Box::new(std::io::Error::other(e.to_string()))
-                    })?;
+                    .map_err(sql_error)?;
 
                 return Ok(EmbeddedSqlQueryResult {
                     rows: vec![serde_json::json!({
@@ -4661,10 +4679,8 @@ impl EmbeddedProximaDB {
                         .collect()
                 });
 
-            // Embedded single-process use: no request tenant exists, so the
-            // statement runs as explicit internal execution.
-            let response = proximadb::query::request_scope::with_internal_scope(
-                "embedded library",
+            let response = proximadb::query::request_scope::with_request_tenant(
+                self.lookup_tenant(),
                 self.shared_services.api_handlers.execute_sql_v1(
                     query.to_string(),
                     proto_params.as_ref().map(|values| {
@@ -4674,7 +4690,7 @@ impl EmbeddedProximaDB {
                             .collect()
                     }),
                     collection.map(str::to_string),
-                    proximadb_runtime::PortIdentity::anonymous(),
+                    proximadb_runtime::PortIdentity::for_tenant(self.lookup_tenant()),
                 ),
             )
             .await
@@ -4827,10 +4843,10 @@ impl EmbeddedProximaDB {
         &self,
         table_name: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let Ok((catalog, table_id)) = self
-            .runtime
-            .block_on(self.catalog_manager.resolve_table(table_name))
-        else {
+        let Ok((catalog, table_id)) = self.runtime.block_on(
+            self.catalog_manager
+                .resolve_table_scoped(table_name, Some(self.lookup_tenant())),
+        ) else {
             return Ok(());
         };
         let schema = self
@@ -4856,11 +4872,21 @@ impl EmbeddedProximaDB {
             return Ok(());
         }
 
+        // The entry's own name below the tenant: `app.docs`, not `docs`.
+        let mut path = table_id.namespace;
+        if path
+            .first()
+            .is_some_and(|level| level == self.lookup_tenant())
+        {
+            path.remove(0);
+        }
+        path.push(table_id.name);
+        let name = path.join(".");
         let exists = self
             .runtime
             .block_on(
                 self.collection_port
-                    .get_collection(&table_id.name, Some(self.lookup_tenant())),
+                    .get_collection(&name, Some(self.lookup_tenant())),
             )
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                 Box::new(std::io::Error::other(e.to_string()))
@@ -4871,7 +4897,7 @@ impl EmbeddedProximaDB {
         }
 
         self.create_collection(
-            &table_id.name,
+            &name,
             dimension,
             schema.properties.get("storage_engine").map(String::as_str),
         )

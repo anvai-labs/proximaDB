@@ -1834,6 +1834,73 @@ mod tests {
         db.close();
     }
 
+    /// `DROP TABLE` deletes the segments of the table, and a table created with
+    /// the name again has none of its rows (ADR-106 D1): also with a configured
+    /// tenant, and for a table outside the `default` namespace.
+    #[test]
+    fn a_dropped_table_leaves_no_segment_and_no_row() {
+        fn segments(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .flat_map(|entry| {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        segments(&path)
+                    } else if path.extension().is_some_and(|e| e == "pax") {
+                        vec![path]
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect()
+        }
+        for (tenant, table) in [
+            (None, "dropped_t"),
+            (None, "app.dropped_t"),
+            (Some("acme"), "dropped_t"),
+            (Some("acme"), "app.dropped_t"),
+        ] {
+            let case = format!("{tenant:?} {table}");
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let mut config =
+                EmbeddedConfig::for_low_memory(temp_dir.path().to_string_lossy().as_ref());
+            config.tenant_id = tenant.map(str::to_string);
+            let db = EmbeddedProximaDB::new(config).expect("create embedded db");
+            let sql = |sql: &str| {
+                db.execute_sql(sql, None, None)
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            };
+            let create = &format!(
+                "CREATE TABLE {table} (record_id TEXT NOT NULL, embedding VECTOR(4), \
+             PRIMARY KEY (record_id)) WITH (storage_engine = 'SST')"
+            );
+            let count = || sql(&format!("SELECT count(*) AS n FROM {table}")).rows;
+
+            sql("CREATE NAMESPACE IF NOT EXISTS app");
+            sql(create);
+            let empty = count();
+            db.insert(
+                table,
+                vec!["a".to_string()],
+                vec![vec![0.0, 0.1, 0.2, 0.3]],
+                None,
+            )
+            .expect("insert");
+            db.flush().expect("flush");
+            assert!(!segments(temp_dir.path()).is_empty(), "a flush writes one");
+            assert_ne!(count(), empty, "{case}: the row is there");
+
+            sql(&format!("DROP TABLE {table}"));
+            let left = segments(temp_dir.path());
+            sql(create);
+            assert_eq!(count(), empty, "{case}");
+            assert!(left.is_empty(), "{case}: {left:?}");
+            db.close();
+        }
+    }
+
     /// TD-COLLNAME-1: the embedded library acts as one tenant — the one it is
     /// configured with, else the default tenant. With another tenant holding
     /// the same name, `get_collection` and `create_collection_with_index`
@@ -2001,5 +2068,31 @@ mod tests {
             "acme cannot write tombstones into the default tenant's collection"
         );
         db.close();
+    }
+
+    /// The library records the data format beside its catalog, and refuses a catalog
+    /// that has none: an earlier version wrote it.
+    #[test]
+    fn a_catalog_without_a_data_format_is_refused() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| temp.path().join(name).to_string_lossy().into_owned();
+        let config = EmbeddedConfig {
+            storage_locations: vec![StorageLocationConfig::new(path("data"))],
+            metadata_path: path("metadata"),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut db = EmbeddedProximaDB::new(config.clone()).expect("a new directory opens");
+            db.close();
+        }
+        std::fs::remove_file(temp.path().join("metadata/DATA_FORMAT")).expect("it was recorded");
+        let error = EmbeddedProximaDB::new(config)
+            .err()
+            .expect("an earlier version's directory is refused");
+        assert!(
+            error.to_string().contains("was written by an earlier"),
+            "{error}"
+        );
+        assert!(!temp.path().join("metadata/DATA_FORMAT").exists());
     }
 }

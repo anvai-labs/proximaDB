@@ -3146,8 +3146,9 @@ async fn manifest_levers_cut_footer_gets_over_pgwire_object_store() {
             .iter()
             .filter(|key| !before_parts.contains(key))
             .collect();
+        let folder = format!("/{}/", server.table_row_key(&table).await);
         assert!(
-            fresh.iter().any(|key| key.contains(&table)),
+            fresh.iter().any(|key| key.contains(&folder)),
             "no fresh {table} objects under {warehouse_root}: MATERIALIZE did not publish \
              to the overridden warehouse root (is PROXIMADB_WAREHOUSE_ROOT_URL honored?)"
         );

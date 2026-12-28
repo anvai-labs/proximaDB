@@ -21,6 +21,10 @@ use proximadb_proto::v1::{
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
 
+/// The removal of a dropped collection's files, already running. It answers
+/// with what it could not delete and why; dropping it does not stop it.
+pub type StorageRemoval = futures::future::BoxFuture<'static, Vec<String>>;
+
 // ── Collection management ──────────────────────────────────────────────────────
 
 /// Port for collection lifecycle operations.
@@ -84,6 +88,14 @@ pub trait CollectionPort: Send + Sync {
 
     /// Delete a collection, honouring tenant scope. Returns true if deleted.
     async fn delete_collection(&self, id: &str, tenant_id: Option<&str>) -> Result<bool>;
+
+    /// Drop a collection by the catalog entry it was read from: remove exactly
+    /// that entry, not one that has taken its name or a renamed one, then start
+    /// deleting its files if its location is ProximaDB's own (ADR-106 D1). An
+    /// error says that nothing was removed.
+    async fn drop_as_read(&self, read: &Collection) -> Result<StorageRemoval> {
+        anyhow::bail!("collection {} cannot be dropped here", read.id)
+    }
 
     /// List the collections the request tenant may resolve (`None` ⇒ empty).
     async fn list_collections(&self, tenant_id: Option<&str>) -> Result<Vec<Collection>>;
