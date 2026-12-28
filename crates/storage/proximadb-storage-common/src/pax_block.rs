@@ -3313,6 +3313,9 @@ mod tests {
                 };
                 let mut writer =
                     PaxBlockWriter::new(BlockMode::Pax, BlockCompression::None, "c", 0, 0)
+                        // The row's own copy of a value is dropped only with the residual
+                        // tail on, so the read-back half of the rule is asked with it on.
+                        .with_residual_tail(true)
                         .with_shred_columns(vec![spec]);
                 let mut rows = Vec::new();
                 for (i, value) in values.iter().enumerate() {
