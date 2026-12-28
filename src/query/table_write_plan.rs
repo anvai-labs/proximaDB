@@ -1707,7 +1707,10 @@ fn external_rejection_reason(schema: &CatalogTableSchema) -> String {
 }
 
 fn validate_target_table(schema: &CatalogTableSchema, plan: &CopyIntoPlan) -> Result<()> {
-    if !plan.target.table().matches(&schema.name) {
+    if !plan.target.table().names(
+        &schema.name,
+        proximadb_catalog::sql_name::written_without_quotes(&schema.properties),
+    ) {
         return Err(anyhow!(
             "DML target '{}' does not match resolved catalog table '{}'",
             plan.target,

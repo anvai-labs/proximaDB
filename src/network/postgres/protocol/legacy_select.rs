@@ -149,11 +149,20 @@ impl LegacySelect {
         if is_unquoted_only(name) {
             return Some(Err("FROM ONLY"));
         }
+        // [`SqlName`]'s text form: a quoted part keeps its quotes, so that the
+        // reader names the table exactly what the statement wrote.
+        let spelled: Option<Vec<String>> = name
+            .0
+            .iter()
+            .map(|part| {
+                part.as_ident().map(|ident| match ident.quote_style {
+                    Some(_) => format!("\"{}\"", ident.value.replace('"', "\"\"")),
+                    None => ident.value.clone(),
+                })
+            })
+            .collect();
         Some(
-            name.0
-                .iter()
-                .map(|part| part.as_ident().map(|ident| ident.value.as_str()))
-                .collect::<Option<Vec<_>>>()
+            spelled
                 .map(|parts| Some(parts.join(".")))
                 .ok_or("a computed table name"),
         )

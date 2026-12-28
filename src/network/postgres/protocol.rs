@@ -514,6 +514,18 @@ fn execution_error_sqlstate(error: &anyhow::Error) -> &'static str {
     if let Some(admission) = error.downcast_ref::<SqlAdmissionError>() {
         return admission.sqlstate();
     }
+    // A name no statement can use: a name of too many parts, or one that names
+    // another database, as PostgreSQL refuses it.
+    if let Some(name) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<proximadb_catalog::sql_name::SqlNameError>())
+    {
+        return match name {
+            proximadb_catalog::sql_name::SqlNameError::TooManyParts(_)
+            | proximadb_catalog::sql_name::SqlNameError::Malformed(_) => "42601",
+            proximadb_catalog::sql_name::SqlNameError::OtherDatabase(_) => "0A000",
+        };
+    }
     error
         .chain()
         .find_map(|cause| not_found_sqlstate(&cause.to_string()))
@@ -4908,8 +4920,13 @@ impl PostgresProtocol {
                             if result.provision_backing_collection
                                 && let Some(table_name) = &ddl_table
                             {
+                                // The collection is the table's own: the name the
+                                // catalog holds it under, not the statement's spelling.
+                                let table_name = self
+                                    .name_in_the_catalog(table_name, ddl_scope.as_deref())
+                                    .await;
                                 self.ensure_relational_backing_collection(
-                                    table_name,
+                                    &table_name,
                                     ddl_scope.as_deref(),
                                     backing_precision.as_deref(),
                                     backing_dimension,
@@ -5137,6 +5154,28 @@ impl PostgresProtocol {
                 .await
             }
         }
+    }
+
+    /// The name the catalog holds the table under, as [`SqlName`]'s text form. A name
+    /// that does not resolve is given back as it came.
+    async fn name_in_the_catalog(&self, table_name: &str, tenant: Option<&str>) -> String {
+        let Some(manager) = self.catalog_manager.clone() else {
+            return table_name.to_string();
+        };
+        let Ok((_, id)) = manager.resolve_table_scoped(table_name, tenant).await else {
+            return table_name.to_string();
+        };
+        let below_tenant = usize::from(tenant.is_some_and(|tenant| !tenant.is_empty()));
+        let parts = id
+            .namespace
+            .get(below_tenant..)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .chain([id.name.as_str()]);
+        proximadb_catalog::sql_name::SqlName::exact(parts)
+            .map(|name| name.to_string())
+            .unwrap_or_else(|_| table_name.to_string())
     }
 
     async fn ensure_relational_backing_collection(
