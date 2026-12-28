@@ -8,6 +8,58 @@ mod pg_server;
 use pg_server::TestPgServer;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
+/// The answers that differ from PostgreSQL's on purpose: the statement, this server's
+/// answer, and why. The list only gets shorter: a statement that answers as PostgreSQL
+/// wherever it stands in the file fails the test until its entry is removed.
+const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[
+    (
+        "CREATE SCHEMA public",
+        "OK",
+        "a new server has no entry for `public` until its first table makes it",
+    ),
+    (
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "OK",
+        "after `DROP SCHEMA public`, a new table makes the schema again",
+    ),
+    (
+        "DROP SCHEMA public CASCADE",
+        "OK",
+        "`public` can be dropped when it has no entry, so that a reset works on a new server",
+    ),
+    (
+        "CREATE SCHEMA Twin",
+        "OK",
+        "an unquoted name is stored as written (TD-OLAP-18)",
+    ),
+    (
+        "SELECT count(*) FROM information_schema.schemata WHERE lower(schema_name) = 'twin'",
+        r#"[["3"]]"#,
+        "`CREATE SCHEMA IF NOT EXISTS TWIN` makes a schema beside `twin` (TD-OLAP-18)",
+    ),
+];
+
+/// Whether an answer is the `recorded` one.
+fn is_recorded(
+    got: &Result<Option<Vec<Vec<Option<String>>>>, String>,
+    recorded: &str,
+    sql: &str,
+) -> bool {
+    match (got, recorded) {
+        (Err(error), recorded) => error == recorded,
+        // A statement list may end in a statement without rows, whose answer is OK.
+        (Ok(rows), "OK") => rows.is_none() || sql.contains(';'),
+        (Ok(rows), recorded) => {
+            let mut expected: Option<Vec<Vec<Option<String>>>> =
+                serde_json::from_str(recorded).ok();
+            if let Some(expected) = &mut expected {
+                expected.sort();
+            }
+            expected.is_some() && *rows == expected
+        }
+    }
+}
+
 /// The statement's answer as `scripts/pgwire_drivers/schema_corpus.py` records it:
 /// `ERROR <SQLSTATE>`, `OK`, or the rows of the last result, sorted.
 async fn answer(client: &Client, sql: &str) -> Result<Option<Vec<Vec<Option<String>>>>, String> {
@@ -45,6 +97,7 @@ async fn the_recorded_answers_about_schemas_hold() {
     let server = TestPgServer::start().await.expect("server start");
     let mut client = server.connect().await.expect("connect");
     let (mut asked, mut wrong) = (0, Vec::new());
+    let mut met = std::collections::BTreeSet::new();
     for line in corpus.lines() {
         let Some((sql, recorded)) = line.split_once('\t') else {
             assert!(line.is_empty(), "not recorded: {line}");
@@ -53,26 +106,26 @@ async fn the_recorded_answers_about_schemas_hold() {
         };
         asked += 1;
         let got = answer(&client, sql).await;
-        let same = match (&got, recorded) {
-            (Err(error), recorded) => error == recorded,
-            // A statement list may end in a statement without rows, whose answer is OK.
-            (Ok(rows), "OK") => rows.is_none() || sql.contains(';'),
-            (Ok(rows), recorded) => {
-                let mut expected: Option<Vec<Vec<Option<String>>>> =
-                    serde_json::from_str(recorded).ok();
-                if let Some(expected) = &mut expected {
-                    expected.sort();
-                }
-                expected.is_some() && *rows == expected
-            }
-        };
-        if !same {
+        if is_recorded(&got, recorded, sql) {
+            continue;
+        }
+        let known = KNOWN_DIFFERENCES
+            .iter()
+            .position(|(known, here, _)| *known == sql && is_recorded(&got, here, sql));
+        if let Some(known) = known {
+            met.insert(known);
+        } else {
             wrong.push(format!(
                 "{sql}\n    PostgreSQL {recorded}\n    here       {got:?}"
             ));
         }
     }
     assert!(asked > 150, "the fixture holds {asked} statements");
+    for (index, (sql, _, why)) in KNOWN_DIFFERENCES.iter().enumerate() {
+        if !met.contains(&index) {
+            wrong.push(format!("{sql}\n    no longer differs; remove: {why}"));
+        }
+    }
     assert!(
         wrong.is_empty(),
         "{} of {asked} differ:\n{}",

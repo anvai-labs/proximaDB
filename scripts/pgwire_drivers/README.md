@@ -197,6 +197,9 @@ parameter:
   row (`VALUES ($1, $1)` into int4 and int8 columns) and a SET list
   (`SET id = $1, big = $1`) are read whole before they are coerced, and refused
   with 42P08 as PostgreSQL refuses them.
+* Schemas and names: `KNOWN_DIFFERENCES` in `tests/pgwire_schema_names_e2e.rs`
+  lists the statements of `tests/fixtures/pgwire_schema_corpus.tsv` that answer
+  differently, each with this server's answer and the reason.
 * The catalog relations (`information_schema.tables`/`columns`, `pg_class`,
   `pg_namespace`): PostgreSQL types `WHERE table_name = $1` as `name` (19);
   the server refuses it (42P18), because its catalog emulation answers those
