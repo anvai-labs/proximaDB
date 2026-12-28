@@ -142,6 +142,46 @@ fn act(role: &str) {
             println!("SEEN {} {}", rows(&dbs[0]), rows(&dbs[1]));
             std::process::abort();
         }
+        "side_by_side_closed" => {
+            // Both number their first collection alike.
+            let names = ["v", "w"];
+            let dbs = names.map(|name| open(&format!("{dir}/{name}")));
+            for db in &dbs {
+                db.create_collection("docs", 4, Some(engine))
+                    .expect("create");
+            }
+            for (number, first) in [(0, 0.1), (2, 0.5)] {
+                for (db, name) in dbs.iter().zip(names) {
+                    insert(db, &format!("{name}{number}"), first);
+                }
+            }
+            println!("SEEN {} {}", rows(&dbs[0]), rows(&dbs[1]));
+            for db in dbs {
+                db.close();
+            }
+            std::process::exit(0);
+        }
+        "then_another" => {
+            // The first stays open while the second is opened, written to and closed; then
+            // the first writes again.
+            let first = open(&format!("{dir}/v"));
+            first
+                .create_collection("docs", 4, Some(engine))
+                .expect("create");
+            insert(&first, "v0", 0.1);
+            {
+                let second = open(&format!("{dir}/w"));
+                second
+                    .create_collection("docs", 4, Some(engine))
+                    .expect("create");
+                insert(&second, "w0", 0.1);
+                second.close();
+            }
+            insert(&first, "v2", 0.5);
+            println!("SEEN {}", rows(&first));
+            first.close();
+            std::process::exit(0);
+        }
         "opened_again" => {
             let db = open(dir);
             db.create_collection("docs", 4, Some(engine))
@@ -311,6 +351,18 @@ fn updates_and_deletes_survive_a_replay_that_was_cut_off() {
     assert!(wrong.is_empty(), "want {kept}\n{}", wrong.join("\n"));
 }
 
+/// Each of `v` and `w` holds exactly `own` when it is opened again, twice, by a process of its own.
+fn check_two(test: &str, engine: &str, path: &str, own: [&str; 2], wrong: &mut Vec<String>) {
+    for (name, own) in ["v", "w"].into_iter().zip(own) {
+        for start in 1..=2 {
+            let seen = run(test, format!("rows:{engine}:{path}/{name}"));
+            if seen != own {
+                wrong.push(format!("{engine}, {name}, start {start}: {seen}"));
+            }
+        }
+    }
+}
+
 /// Two databases that one process has open keep their own rows, while it runs and after it
 /// died.
 #[ignore = "TD-EMB-4: the log's state is kept for the whole process; red until its fix"]
@@ -331,16 +383,60 @@ fn two_databases_of_one_process_keep_their_own_vectors() {
         if seen != kept.join(" ") {
             wrong.push(format!("{engine}, open: {seen}"));
         }
-        for (name, kept) in ["v", "w"].into_iter().zip(kept) {
-            for start in 1..=2 {
-                let seen = run(test, format!("rows:{engine}:{path}/{name}"));
-                if seen != kept {
-                    wrong.push(format!("{engine}, {name}, start {start}: {seen}"));
-                }
-            }
-        }
+        check_two(test, engine, &path, kept, &mut wrong);
     }
     assert!(wrong.is_empty(), "want {kept:?}\n{}", wrong.join("\n"));
+}
+
+/// The same after both were closed as one closes a database.
+#[test]
+fn two_databases_of_one_process_keep_their_own_vectors_after_a_clean_stop() {
+    let test = "two_databases_of_one_process_keep_their_own_vectors_after_a_clean_stop";
+    if let Ok(role) = std::env::var(ROLE) {
+        return act(&role);
+    }
+    let kept = [
+        r#"["v0=0.1", "v2=0.5"] ["v0", "v2"] false"#,
+        r#"["w0=0.1", "w2=0.5"] ["w0", "w2"] false"#,
+    ];
+    let mut wrong = Vec::new();
+    for engine in ENGINES {
+        let (_dir, path) = data_dir();
+        let seen = run(test, format!("side_by_side_closed:{engine}:{path}"));
+        if seen != kept.join(" ") {
+            wrong.push(format!("{engine}, open: {seen}"));
+        }
+        check_two(test, engine, &path, kept, &mut wrong);
+    }
+    assert!(wrong.is_empty(), "want {kept:?}\n{}", wrong.join("\n"));
+}
+
+/// A database that stays open while another is opened, written to and closed writes its next
+/// row into its own folder, and the other's row is in the other's folder only.
+#[test]
+fn a_database_keeps_its_rows_while_another_opens_and_closes() {
+    let test = "a_database_keeps_its_rows_while_another_opens_and_closes";
+    if let Ok(role) = std::env::var(ROLE) {
+        return act(&role);
+    }
+    let (first, second) = (
+        r#"["v0=0.1", "v2=0.5"] ["v0", "v2"] false"#,
+        r#"["w0=0.1"] ["w0"] false"#,
+    );
+    let mut wrong = Vec::new();
+    for engine in ENGINES {
+        let (_dir, path) = data_dir();
+        let seen = run(test, format!("then_another:{engine}:{path}"));
+        if seen != first {
+            wrong.push(format!("{engine}, while the first is open: {seen}"));
+        }
+        check_two(test, engine, &path, [first, second], &mut wrong);
+    }
+    assert!(
+        wrong.is_empty(),
+        "want {first} and {second}\n{}",
+        wrong.join("\n")
+    );
 }
 
 /// A process that opens a directory a second time and then dies loses the vectors of
