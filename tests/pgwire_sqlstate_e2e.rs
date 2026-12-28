@@ -11016,3 +11016,246 @@ impl Corpus<'_> {
         answers
     }
 }
+
+/// The code and the text of a server's error.
+fn coded(error: &tokio_postgres::Error) -> String {
+    error.as_db_error().map_or_else(
+        || error.to_string(),
+        |e| format!("[{}] {}", e.code().code(), e.message()),
+    )
+}
+
+/// A column's DEFAULT is the value the same text has in `VALUES`. The expected
+/// answers are PostgreSQL 19's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_is_the_value_its_text_has() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut wrong = Vec::new();
+    for (ty, default, expected) in [
+        ("TEXT", "'a::b'", "a::b"),
+        ("TEXT", "'it''s'", "it's"),
+        ("TEXT", "'(x)'", "(x)"),
+        ("TEXT", "'NULL'", "NULL"),
+        ("TEXT", "'[1]'", "[1]"),
+        ("TEXT", "'{\"a\":1}'", "{\"a\":1}"),
+        ("TEXT", "'{}'::text", "{}"),
+        ("TEXT", "CHAR 'abc'", "abc"),
+        ("TEXT", "E'a\\nb'", "a\nb"),
+        ("TEXT", "$$q$$", "q"),
+        ("TEXT", "1e3", "1000"),
+        ("INT", "-7", "-7"),
+        ("INT", "((7))", "7"),
+        ("INT", "1 + 2", "3"),
+        ("INT", "INT '7'", "7"),
+        ("INT", "'7'::int", "7"),
+        ("INT", "2.5", "3"),
+        ("BIGINT", "9223372036854775807", "9223372036854775807"),
+        ("DOUBLE PRECISION", "1/2.0", "0.5"),
+        ("BOOLEAN", "'t'", "t"),
+        ("DATE", "DATE '2026-01-02'", "2026-01-02"),
+        ("DATE", "'2026-01-02'::date", "2026-01-02"),
+        (
+            "TIMESTAMP",
+            "TIMESTAMP '2026-01-02 03:04:05'",
+            "2026-01-02 03:04:05",
+        ),
+        ("JSONB", "'{\"a\": \"x::y\"}'::jsonb", "{\"a\": \"x::y\"}"),
+        (
+            "UUID",
+            "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+        ),
+    ] {
+        let table = unique("df");
+        let stored = async {
+            client
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id INT PRIMARY KEY, c {ty} DEFAULT {default});
+                     INSERT INTO {table} (id) VALUES (1);
+                     INSERT INTO {table} VALUES (2, DEFAULT);
+                     INSERT INTO {table} VALUES (3, NULL);
+                     UPDATE {table} SET c = DEFAULT WHERE id = 3;
+                     INSERT INTO {table} VALUES (4, NULL);
+                     INSERT INTO {table} VALUES (4, NULL) ON CONFLICT (id) DO UPDATE SET c = DEFAULT"
+                ))
+                .await
+                .map_err(|e| coded(&e))?;
+            let (_, rows) =
+                simple_answer(&client, &format!("SELECT c FROM {table} ORDER BY id")).await;
+            Ok::<_, String>(rows.into_iter().map(|row| row[0].clone()).collect::<Vec<_>>())
+        }
+        .await;
+        if stored != Ok(vec![Some(expected.to_string()); 4]) {
+            wrong.push(format!(
+                "{ty} DEFAULT {default}: {stored:?}, want {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// `now()` is one instant for a statement, `gen_random_uuid()` a value for each
+/// row; a column that is given a value does not take the DEFAULT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_may_be_the_time_or_a_new_uuid() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("dn");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, a TIMESTAMPTZ DEFAULT now(),
+                 b TIMESTAMP DEFAULT CURRENT_TIMESTAMP, c DATE DEFAULT CURRENT_DATE,
+                 t TEXT DEFAULT now(), u UUID DEFAULT gen_random_uuid());
+             INSERT INTO {table} (id) VALUES (1), (2);
+             INSERT INTO {table} (id, a, b, c) VALUES (3, now(), CURRENT_TIMESTAMP, CURRENT_DATE);
+             INSERT INTO {table} (id, a, c) VALUES (4, NULL, '2020-02-02')"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    let (_, rows) = simple_answer(
+        &client,
+        &format!("SELECT a, b, c, t, u FROM {table} ORDER BY id"),
+    )
+    .await;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0][..4], rows[1][..4], "one instant for the statement");
+    assert_ne!(rows[0][4], rows[1][4], "a UUID for each row");
+    let today = chrono::Utc::now().date_naive();
+    for (row, what) in rows.iter().zip(["first", "second", "written"]) {
+        let day: Option<chrono::NaiveDate> = row[2].as_deref().and_then(|text| text.parse().ok());
+        let age = (today - day.unwrap_or_default()).num_days();
+        assert!((0..=1).contains(&age), "{what}: {row:?}");
+        for instant in &row[..2] {
+            let instant = instant.as_deref().unwrap_or_default();
+            assert!(
+                instant.starts_with(row[2].as_deref().unwrap_or("?")),
+                "{what}: {row:?}"
+            );
+        }
+    }
+    assert_eq!(
+        (rows[3][0].as_deref(), rows[3][2].as_deref()),
+        (None, Some("2020-02-02"))
+    );
+}
+
+/// The rows a table has get an added column's DEFAULT; one that is set later is
+/// for new rows only. The expected answers are PostgreSQL 19's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_added_column_gives_the_rows_its_default() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("da");
+    for sql in [
+        "CREATE TABLE {t} (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO {t} VALUES (1, 1), (2, 2)",
+        "ALTER TABLE {t} ADD COLUMN a INT DEFAULT 7, ADD COLUMN b TEXT NOT NULL DEFAULT 'x'",
+        "ALTER TABLE {t} ADD COLUMN u UUID DEFAULT gen_random_uuid()",
+        "ALTER TABLE {t} ADD COLUMN w TIMESTAMPTZ DEFAULT now()",
+        "ALTER TABLE {t} ADD COLUMN z INT",
+        "ALTER TABLE {t} ALTER COLUMN a SET DEFAULT 9",
+        "ALTER TABLE {t} ALTER COLUMN z SET DEFAULT 5",
+        "INSERT INTO {t} (id) VALUES (3)",
+        "UPDATE {t} SET n = 20 WHERE id = 2",
+    ] {
+        let sql = sql.replace("{t}", &table);
+        client
+            .batch_execute(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", coded(&e)));
+    }
+    let rows = async |columns: &str| {
+        let sql = format!("SELECT {columns} FROM {table} ORDER BY id");
+        simple_answer(&client, &sql).await.1
+    };
+    let text = |value: &str| Some(value.to_string());
+    assert_eq!(
+        rows("id, n, a, b, z").await,
+        [
+            [text("1"), text("1"), text("7"), text("x"), None],
+            [text("2"), text("20"), text("7"), text("x"), None],
+            [text("3"), None, text("9"), text("x"), text("5")],
+        ]
+    );
+    let made = rows("u, w").await;
+    assert!(made.iter().flatten().all(Option::is_some), "{made:?}");
+    assert_ne!(made[0][0], made[1][0], "a UUID for each row");
+    assert_eq!(made[0][1], made[1][1], "one instant for the statement");
+    let (_, found) = simple_answer(
+        &client,
+        &format!("SELECT count(*) FROM {table} WHERE a = 7 AND b = 'x'"),
+    )
+    .await;
+    assert_eq!(found, [[text("2")]]);
+    // A dropped column's values do not come back under the new DEFAULT.
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {table} DROP COLUMN a; ALTER TABLE {table} ADD COLUMN a INT DEFAULT 4"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    assert_eq!(rows("a").await, vec![vec![text("4")]; 3]);
+}
+
+/// What no row could take is refused when it is declared, as is an option of a
+/// column that would have no effect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_or_option_that_cannot_work_is_refused_by_the_ddl() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("dr");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, c INT DEFAULT 1)"
+        ))
+        .await
+        .expect("create");
+    let mut wrong = Vec::new();
+    for (column, code) in [
+        ("INT DEFAULT 'x'", "22P02"),
+        ("INT DEFAULT true", "42804"),
+        ("INT DEFAULT now()", "42804"),
+        ("INT DEFAULT 3000000000", "22003"),
+        ("UUID DEFAULT 'x'", "22P02"),
+        ("JSONB DEFAULT '{'", "22P02"),
+        ("INT DEFAULT id", "0A000"),
+        ("INT DEFAULT (SELECT 1)", "0A000"),
+        ("TEXT DEFAULT upper('a')", "0A000"),
+        ("TEXT DEFAULT 'a' || 'b'", "0A000"),
+        ("TEXT DEFAULT current_user", "0A000"),
+        ("INT UNIQUE", "0A000"),
+        ("INT CHECK (n > 0)", "0A000"),
+        ("INT REFERENCES other(id)", "0A000"),
+        ("INT GENERATED ALWAYS AS IDENTITY", "0A000"),
+        ("INT GENERATED ALWAYS AS (id + 1) STORED", "0A000"),
+        ("TEXT COLLATE \"C\"", "0A000"),
+    ] {
+        let mut statements = vec![
+            format!(
+                "CREATE TABLE {} (id INT PRIMARY KEY, n {column})",
+                unique("dc")
+            ),
+            format!("ALTER TABLE {table} ADD COLUMN n {column}"),
+        ];
+        if let Some(default) = column.strip_prefix("INT DEFAULT ") {
+            statements.push(format!(
+                "ALTER TABLE {table} ALTER COLUMN c SET DEFAULT {default}"
+            ));
+        }
+        for sql in statements {
+            let got = match client.batch_execute(&sql).await {
+                Ok(()) => "accepted".to_string(),
+                Err(error) => coded(&error),
+            };
+            if !got.contains(code) {
+                wrong.push(format!("{sql}: {got}, want {code}"));
+            }
+        }
+    }
+    let (_, rows) = simple_answer(&client, &format!("INSERT INTO {table} (id) VALUES (1)")).await;
+    assert!(rows.is_empty());
+    let (_, rows) = simple_answer(&client, &format!("SELECT c FROM {table}")).await;
+    assert_eq!(rows, [[Some("1".to_string())]], "the first DEFAULT stays");
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
