@@ -1504,7 +1504,17 @@ impl PaxBlockWriter {
                     .iter()
                     .map(|o| o.as_ref().and_then(pv_to_str))
                     .collect();
-                Ok(self.build_str_opt_stripe(id, ColumnRole::UserDefined, &col))
+                let mut stripe = self.build_str_opt_stripe(id, ColumnRole::UserDefined, &col);
+                // A filter compares a UUID or a JSON string as text too. The stripe does not
+                // hold such a value, so its statistics cannot speak for the column.
+                let is_missing = |v: &proximadb_data_model::ProximaValue| {
+                    !matches!(v, proximadb_data_model::ProximaValue::Null) && pv_to_str(v).is_none()
+                };
+                if vals.iter().flatten().any(is_missing) {
+                    stripe.meta.distinct_hint = 0;
+                    stripe.bloom.clear();
+                }
+                Ok(stripe)
             }
         }
     }

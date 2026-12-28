@@ -263,22 +263,24 @@ fn prune_i64_bounds(
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::GreaterThan | ComparisonOperator::GreaterThanOrEqual => {
-            match as_i64(value) {
-                Some(v) => keep_if(entry.i64_range_overlaps(v, i64::MAX)),
+            match integers_equal_to(value) {
+                Some((lo, _)) => keep_if(entry.i64_range_overlaps(lo, i64::MAX)),
                 None => PruneResult::MayMatch,
             }
         }
-        ComparisonOperator::LessThan | ComparisonOperator::LessThanOrEqual => match as_i64(value) {
-            Some(v) => keep_if(entry.i64_range_overlaps(i64::MIN, v)),
-            None => PruneResult::MayMatch,
-        },
-        ComparisonOperator::Between => match between_bounds(value) {
-            Some((lo, hi)) => keep_if(entry.i64_range_overlaps(lo as i64, hi.ceil() as i64)),
+        ComparisonOperator::LessThan | ComparisonOperator::LessThanOrEqual => {
+            match integers_equal_to(value) {
+                Some((_, hi)) => keep_if(entry.i64_range_overlaps(i64::MIN, hi)),
+                None => PruneResult::MayMatch,
+            }
+        }
+        ComparisonOperator::Between => match integers_between(value) {
+            Some((lo, hi)) => keep_if(entry.i64_range_overlaps(lo, hi)),
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::In => match value.as_array() {
             Some(arr) => {
-                let had_ints = arr.iter().any(|v| as_i64(v).is_some());
+                let had_ints = arr.iter().any(|v| integers_equal_to(v).is_some());
                 let any = arr
                     .iter()
                     .filter_map(integers_equal_to)
@@ -356,10 +358,6 @@ fn keep_if(b: bool) -> PruneResult {
     }
 }
 
-fn as_i64(v: &Value) -> Option<i64> {
-    v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
-}
-
 fn as_f64(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_i64().map(|i| i as f64))
 }
@@ -407,17 +405,19 @@ fn prune_i64(
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::GreaterThan | ComparisonOperator::GreaterThanOrEqual => {
-            match as_i64(value) {
-                Some(v) => keep_if(source.range_overlaps_i64(col, v, i64::MAX)),
+            match integers_equal_to(value) {
+                Some((lo, _)) => keep_if(source.range_overlaps_i64(col, lo, i64::MAX)),
                 None => PruneResult::MayMatch,
             }
         }
-        ComparisonOperator::LessThan | ComparisonOperator::LessThanOrEqual => match as_i64(value) {
-            Some(v) => keep_if(source.range_overlaps_i64(col, i64::MIN, v)),
-            None => PruneResult::MayMatch,
-        },
-        ComparisonOperator::Between => match between_bounds(value) {
-            Some((lo, hi)) => keep_if(source.range_overlaps_i64(col, lo as i64, hi.ceil() as i64)),
+        ComparisonOperator::LessThan | ComparisonOperator::LessThanOrEqual => {
+            match integers_equal_to(value) {
+                Some((_, hi)) => keep_if(source.range_overlaps_i64(col, i64::MIN, hi)),
+                None => PruneResult::MayMatch,
+            }
+        }
+        ComparisonOperator::Between => match integers_between(value) {
+            Some((lo, hi)) => keep_if(source.range_overlaps_i64(col, lo, hi)),
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::In => match value.as_array() {
@@ -427,7 +427,7 @@ fn prune_i64(
                     .iter()
                     .filter_map(integers_equal_to)
                     .any(|(lo, hi)| source.range_overlaps_i64(col, lo, hi));
-                let had_ints = arr.iter().any(|v| as_i64(v).is_some());
+                let had_ints = arr.iter().any(|v| integers_equal_to(v).is_some());
                 if had_ints {
                     keep_if(any)
                 } else {
@@ -497,6 +497,15 @@ fn between_bounds(value: &Value) -> Option<(f64, f64)> {
     Some((lo.min(hi), lo.max(hi)))
 }
 
+/// The same on a range of integers.
+fn integers_between(value: &Value) -> Option<(i64, i64)> {
+    let [a, b] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    let (a, b) = (integers_equal_to(a)?, integers_equal_to(b)?);
+    Some((a.0.min(b.0), a.1.max(b.1)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,6 +541,53 @@ mod tests {
             w.add_record(&rec(&format!("r{i}"), ts)).unwrap();
         }
         w.flush().unwrap()
+    }
+
+    /// The time columns hold exact integers, which a float cannot.
+    #[test]
+    fn a_time_is_found_by_its_exact_value_and_by_a_rounded_one() {
+        let time = 1_700_000_000_000_000_001_i64;
+        let block = block_with_ts(&[time]);
+        let reader = PaxBlockReader::open(&block).unwrap();
+        for (operator, value, decision) in [
+            (
+                ComparisonOperator::Between,
+                json!([time, time]),
+                PruneResult::MayMatch,
+            ),
+            (
+                ComparisonOperator::Between,
+                json!([time as f64, time as f64]),
+                PruneResult::MayMatch,
+            ),
+            (
+                ComparisonOperator::LessThanOrEqual,
+                json!(time as f64),
+                PruneResult::MayMatch,
+            ),
+            (
+                ComparisonOperator::Between,
+                json!([time - 2, time - 1]),
+                PruneResult::Skip,
+            ),
+            (
+                ComparisonOperator::LessThanOrEqual,
+                json!(time - 1),
+                PruneResult::Skip,
+            ),
+        ] {
+            let asked = format!("{operator:?} {value}");
+            let filter = FilterExpression::Comparison {
+                field: "created_at".into(),
+                operator,
+                value,
+            };
+            assert_eq!(
+                evaluate_block(&reader, &filter, &field_map),
+                decision,
+                "{asked}"
+            );
+        }
     }
 
     #[test]
