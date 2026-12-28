@@ -519,7 +519,7 @@ fn same_identifier(a: &sqlparser::ast::Ident, b: &sqlparser::ast::Ident) -> bool
 /// `expr` as a pgvector distance: its metric and its two operands. A cast to a
 /// floating-point type keeps the order; any other cast changes what the
 /// statement sorts by, so such an expression is not the distance.
-fn pgvector_distance_expr(
+pub(super) fn pgvector_distance_expr(
     expr: &SqlExpr,
 ) -> Option<(proximadb_distance_types::DistanceMetric, &SqlExpr, &SqlExpr)> {
     match expr {

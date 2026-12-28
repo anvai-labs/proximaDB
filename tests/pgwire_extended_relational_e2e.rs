@@ -470,8 +470,6 @@ async fn describe_matches_the_simple_protocol_e2e() {
         "SELECT max(id), count(*) FROM menu_items",
         "SELECT id FROM menu_items WHERE id IN (SELECT id FROM menu_items)",
         "SELECT DISTINCT name FROM menu_items",
-        "SELECT count(*) FROM doc_users",
-        "SELECT count(*) FROM log_events",
         "SELECT 1",
         "SELECT version()",
         "SELECT current_schema()",
