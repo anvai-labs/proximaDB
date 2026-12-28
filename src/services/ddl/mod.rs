@@ -1507,10 +1507,34 @@ impl DdlService {
                 _ => None,
             })
             .collect();
+        // The DEFAULTs the statement declares, each for the column it names.
+        let defaults: Vec<(String, String)> = changes
+            .iter()
+            .filter_map(|change| match change {
+                AlterTableChange::AddColumn(column) => column
+                    .default_value
+                    .as_ref()
+                    .map(|text| (column.name.clone(), text.clone())),
+                AlterTableChange::SetDefault {
+                    column_name,
+                    default_value,
+                } => default_value
+                    .as_ref()
+                    .map(|text| (column_name.clone(), text.clone())),
+                _ => None,
+            })
+            .collect();
         // A change that is refused rewrites nothing: the schema the statement makes is
         // built on a copy first, with the function that applies it for real.
         let (evolution, added) = self.build_schema_evolution(changes, &schema)?;
         let evolved = proximadb_catalog::schema::apply_evolution(&schema, &evolution)?;
+        // A DEFAULT is read against the schema the statement makes: a SET DEFAULT is
+        // taken with the TYPE the same statement gives the column.
+        for (name, text) in &defaults {
+            if let Some(column) = evolved.columns.iter().find(|column| &column.name == name) {
+                column_default::check(column, text)?;
+            }
+        }
         if !added.is_empty() {
             let mut evolved = schema.clone();
             evolved.columns.extend(added.iter().cloned());
@@ -2233,7 +2257,6 @@ impl DdlService {
                     let mut column = CatalogColumn::new(0, col.name.as_str(), data_type.clone());
                     column.properties = properties;
                     if let Some(text) = &col.default_value {
-                        column_default::check(&column, text)?;
                         if matches!(data_type, ProximaType::DenseVector { .. }) {
                             return Err(RelationalConstraintViolation::new(
                                 RelationalConstraintKind::FeatureNotSupported,
@@ -2289,14 +2312,6 @@ impl DdlService {
                     default_value,
                 } => {
                     if let Some(val) = default_value {
-                        if let Some(column) = schema
-                            .columns
-                            .iter()
-                            .chain(&added)
-                            .find(|column| column.name == column_name)
-                        {
-                            column_default::check(column, &val)?;
-                        }
                         SchemaChange::SetDefault {
                             name: column_name,
                             default_value: val,
