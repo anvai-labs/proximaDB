@@ -11,7 +11,7 @@ const NAME: &str = "unflushed_vectors_survive";
 fn open(dir: &str) -> EmbeddedProximaDB {
     let mut config = EmbeddedConfig::for_low_memory(dir.to_string());
     config.enable_wal = true;
-    config.wal_sync_mode = "always".to_string();
+    config.wal_sync_mode = "immediate".to_string();
     EmbeddedProximaDB::new(config).expect("the directory opens")
 }
 
