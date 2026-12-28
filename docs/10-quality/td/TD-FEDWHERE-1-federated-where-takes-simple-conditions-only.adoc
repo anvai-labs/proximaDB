@@ -71,6 +71,11 @@ already read by the parser of that executor; only the plan behind it knows simpl
 * Whole numbers are compared as floating-point numbers, so above 2^53 two neighbours are equal.
 * An expression that ends in a column is taken for the column: `SUM(DISTINCT v.score)` sums every value, and
   `ORDER BY -v.score` sorts ascending.
+* Two sources with a column of one name (run on a7774bffc): `SELECT *` over two gives `score` and `right_score`. With a
+  third source the second score is missing, and `SELECT v.score, w.score` over two leaves it out, both without an error.
+  A graph's `a.id AS right_id` over three sources holds the join's id. The rows are right. The planner drops the column
+  before the executor makes the `right_` names, so no one place can refuse it: a joined row has to know the source of
+  each column.
 * `optimize_with_statistics` leaves out the `WHERE` and the limit of most sources. It has no caller.
 
 == A name with its source is refused over a join

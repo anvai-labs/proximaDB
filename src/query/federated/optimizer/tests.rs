@@ -517,6 +517,48 @@ mod tests {
         assert!((optimizer.estimate_predicate_selectivity(&range_pred) - 0.3).abs() < 0.001);
     }
 
+    /// The graph's own column `a.id` was left out before the join, and the answer took the
+    /// `id` of the join for it.
+    #[test]
+    fn a_join_of_three_sources_keeps_a_column_that_ends_like_another() {
+        fn graphs(plan: &PlanNode, found: &mut Vec<Vec<String>>) {
+            match &plan.node_type {
+                PlanNodeType::GraphTraversal { .. } => found.push(plan.output_columns.clone()),
+                PlanNodeType::HashJoin { left, right, .. } => {
+                    graphs(left, found);
+                    graphs(right, found);
+                }
+                _ => {}
+            }
+        }
+        let search = "SELECT * FROM VECTOR_SEARCH('c', '[1,0]', 5) v";
+        let notes = "DOCUMENT_QUERY('n') d ON v.id = d.id";
+        for (second, returned, kept) in [
+            (notes, "a.id, a.uid AS id", vec![vec!["a.id", "id"]]),
+            (notes, "a.uid AS id, a.id", vec![vec!["id", "a.id"]]),
+            // No other column has the exact name: `a.id` is the join key alone.
+            (notes, "a.id", vec![vec!["a.id"]]),
+            (notes, "a.uid AS id", vec![vec!["id"]]),
+            (
+                "GRAPH_QUERY('MATCH (b:P) RETURN b.id, b.uid AS id') d ON v.id = d.id",
+                "a.id, a.uid AS id",
+                vec![vec!["a.id", "id"], vec!["b.id", "id"]],
+            ),
+        ] {
+            let sql = format!(
+                "{search} JOIN {second} \
+                 JOIN GRAPH_QUERY('MATCH (a:P) RETURN {returned}') g ON v.id = g.id"
+            );
+            let parsed = parser::FederatedParser::new();
+            let parsed = parsed.parse(&sql).expect("parse");
+            let plan = CrossModelOptimizer::new().optimize(&parsed).expect("plan");
+            let mut found = Vec::new();
+            graphs(&plan.root, &mut found);
+            found.sort_unstable();
+            assert_eq!(found, kept, "{sql}: {:?}", plan.root);
+        }
+    }
+
     #[test]
     fn test_predicate_selectivity_policy_validation() {
         let mut policy = PredicateSelectivityPolicy::default();

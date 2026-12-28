@@ -55,6 +55,7 @@ Vector search, `query_documents` and `DOCUMENT_QUERY` now read a filter in one w
   `DISTINCT ON`, `QUALIFY`, `WINDOW` and `FOR UPDATE` were ignored too and are errors.
 - **`WHERE embedding <-> '[...]' < 0.5` over REST and MCP** returned the ten nearest rows,
   whatever the distance said. It is answered with 400; filter the score of `VECTOR_SEARCH`.
+- **A federated join** could give a graph's column `a.id` the value of another source's `id`, seen with three sources.
 - **Preparing a statement only parses it.** It was planned as a federated query too, whatever
   ran it later, so ordinary SQL with `HAVING` or `UNION` could not be prepared.
 - In the `WHERE`, a value stands in single quotes and a field with a sign in its name in

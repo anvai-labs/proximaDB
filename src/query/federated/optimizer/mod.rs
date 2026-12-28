@@ -4937,12 +4937,11 @@ impl CrossModelOptimizer {
 
     fn resolve_output_column_name(&self, column: &str, plan: &PlanNode) -> Option<String> {
         let normalized = Self::normalize_column_name(column);
-        plan.output_columns
-            .iter()
-            .find(|candidate| {
-                candidate.eq_ignore_ascii_case(column) || candidate.eq_ignore_ascii_case(normalized)
-            })
-            .cloned()
+        let find = |name: &str| {
+            let mut known = plan.output_columns.iter();
+            known.find(|known| known.eq_ignore_ascii_case(name))
+        };
+        find(column).or_else(|| find(normalized)).cloned()
     }
 
     fn join_output_to_left_column(&self, column: &str, left: &PlanNode) -> Option<String> {
@@ -4960,7 +4959,10 @@ impl CrossModelOptimizer {
         }
 
         let right_column = self.resolve_output_column_name(column, right)?;
-        if self.resolve_output_column_name(column, left).is_some() {
+        // The column `a.id` of a graph is not the `id` of the left side.
+        let is_only_right = Self::has_exact_column(&right.output_columns, column)
+            && !Self::has_exact_column(&left.output_columns, column);
+        if !is_only_right && self.resolve_output_column_name(column, left).is_some() {
             None
         } else {
             Some(right_column)
