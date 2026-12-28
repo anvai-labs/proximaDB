@@ -152,6 +152,7 @@ impl RecoveryManager {
                 .cloned()
                 .unwrap_or_default(),
         ));
+        disk_manager.set_wal_context(Arc::clone(&wal_context));
 
         Self {
             wal_context,
@@ -216,10 +217,12 @@ impl RecoveryManager {
             .await
             .context("Failed to start recovery phase")?;
 
-        // Use global manifest for proper LSN ordering
-        trace!("🔍 : Getting active entries from global manifest...");
-        let all_entries =
-            crate::storage::persistence::write_ahead_log::manifest::get_active_entries().await;
+        // Use the manifest of this engine for proper LSN ordering
+        trace!("🔍 : Getting active entries from the manifest...");
+        let all_entries = match self.wal_context.manifest_service() {
+            Some(service) => service.get_active_entries().await,
+            None => Vec::new(),
+        };
         info!(
             "🔍 DEBUG: Global manifest returned {} active entries",
             all_entries.len()
@@ -377,10 +380,10 @@ impl RecoveryManager {
             pool_stats.total_recovery_time_ms
         );
 
-        // Cleanup manifest: Remove Flushed entries and old segments
-        info!("🧹 Cleaning up global manifest after recovery...");
-        if let Ok(removed) =
-            crate::storage::persistence::write_ahead_log::manifest::cleanup_checkpointed().await
+        // Cleanup the manifest: Remove Flushed entries and old segments
+        info!("🧹 Cleaning up the manifest after recovery...");
+        if let Some(service) = self.wal_context.manifest_service()
+            && let Ok(removed) = service.cleanup_checkpointed_entries().await
             && removed > 0
         {
             info!("🧹 Removed {} flushed manifest entries", removed);
@@ -490,11 +493,10 @@ impl RecoveryManager {
         disk_manager: &Arc<WriteAheadLogDiskManager>,
         local_wal_dir: Option<&str>,
     ) -> Result<CollectionLog> {
-        let manifest_entries =
-            crate::storage::persistence::write_ahead_log::manifest::get_collection_entries(
-                collection_id,
-            )
-            .await;
+        let manifest_entries = match wal_context.manifest_service() {
+            Some(service) => service.get_collection_entries(collection_id).await,
+            None => Vec::new(),
+        };
 
         // Issue #1125: the write path roots each collection's WAL under its
         // catalog-assigned base_location (load-balanced across the configured
@@ -880,7 +882,7 @@ impl RecoveryManager {
             return Ok((vectors.len() as u64, replay.len() as u64));
         }
 
-        if crate::storage::persistence::write_ahead_log::manifest::get_service().is_some() {
+        if let Some(service) = wal_context.manifest_service() {
             for object in replay.iter().filter(|object| !object.manifested) {
                 let file_name = object
                     .file
@@ -901,14 +903,13 @@ impl RecoveryManager {
                     object.records.len() as u64,
                     storage_url.clone(),
                 );
-                crate::storage::persistence::write_ahead_log::manifest::append_sync(entry).await?;
+                service.append_sync(entry).await?;
             }
             let batch_id_strings = replay
                 .iter()
                 .map(|object| object.file.batch_id.to_base62())
                 .collect::<Vec<_>>();
-            crate::storage::persistence::write_ahead_log::manifest::mark_flushed(&batch_id_strings)
-                .await?;
+            service.mark_flushed(&batch_id_strings).await?;
         } else if crate::storage::persistence::write_ahead_log::recovery_token::certified_mode() {
             anyhow::bail!("certified recovery cannot repair an uninitialized manifest cache");
         }
@@ -1697,6 +1698,20 @@ mod tests {
         }
     }
 
+    /// Make the manifest of the recovery manager's engine, in the folder of the test: what
+    /// the open of an engine does.
+    async fn open_manifest_of(recovery_manager: &RecoveryManager, temp_dir: &TempDir) {
+        let mut wal_config =
+            crate::storage::persistence::write_ahead_log::config::WALConfig::default();
+        wal_config.multi_disk.data_directories =
+            vec![temp_dir.path().to_str().unwrap().to_string()];
+        recovery_manager
+            .wal_context
+            .init_manifest(&wal_config)
+            .await
+            .expect("a manifest on this test's runtime");
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn test_recovery_manager_direct_to_storage() {
@@ -1704,22 +1719,9 @@ mod tests {
             create_test_managers().await;
         let collection_id = "42639";
 
-        // The global WAL manifest is a process-global singleton whose background
-        // worker is spawned on the runtime of whichever test initialized it. In
-        // the shared `cargo test --lib` process that runtime has usually shut
-        // down by now, leaving every append on a closed channel ("Failed to
-        // send append request"). Re-arm the singleton on THIS test's runtime
-        // (the embedded-mode reset), scoped to this test's temp dir.
-        {
-            let mut wal_config =
-                crate::storage::persistence::write_ahead_log::config::WALConfig::default();
-            wal_config.multi_disk.data_directories =
-                vec![temp_dir.path().to_str().unwrap().to_string()];
-            let _ = crate::storage::persistence::write_ahead_log::manifest::reset().await;
-            crate::storage::persistence::write_ahead_log::manifest::init(&wal_config)
-                .await
-                .expect("re-init global manifest on this test's runtime");
-        }
+        // The manifest belongs to this manager's engine alone (TD-EMB-5), so nothing of
+        // another test's reaches it and nothing of it reaches a later test.
+        open_manifest_of(&recovery_manager, &temp_dir).await;
 
         // Create WAL directory structure for collection
         // Use collection_id directly to match the actual directory structure used by disk_manager
@@ -1865,10 +1867,6 @@ mod tests {
         assert_eq!(hints.len(), 2);
         assert!(hints[0].contains_key("recovery_materialization_id"));
         assert!(!hints[1].contains_key("recovery_materialization_id"));
-
-        // Drop the singleton again: this test's runtime dies with it, and a
-        // leftover service would hand later tests the same closed channel.
-        let _ = crate::storage::persistence::write_ahead_log::manifest::reset().await;
     }
 
     /// TD-WAL-7: the error names every file that cannot be read, not only the first, and
@@ -1877,15 +1875,9 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn every_unreadable_file_is_named_and_none_is_changed() {
-        use crate::storage::persistence::write_ahead_log::manifest;
         let (disk_manager, _flush_coordinator, recovery_manager, temp_dir) =
             create_test_managers().await;
-        let mut wal_config =
-            crate::storage::persistence::write_ahead_log::config::WALConfig::default();
-        wal_config.multi_disk.data_directories =
-            vec![temp_dir.path().to_str().unwrap().to_string()];
-        let _ = manifest::reset().await;
-        manifest::init(&wal_config).await.expect("a manifest");
+        open_manifest_of(&recovery_manager, &temp_dir).await;
 
         let collection_id = "42640";
         let (engine, flushes) = create_mock_storage_engine(None);
@@ -1908,7 +1900,11 @@ mod tests {
             paths.push(file.file_url);
             batches.push(batch.to_base62());
         }
-        manifest::mark_flushed(&batches[..1])
+        recovery_manager
+            .wal_context
+            .manifest_service()
+            .expect("the manifest of this test's engine")
+            .mark_flushed(&batches[..1])
             .await
             .expect("the first batch is flushed");
         for damaged in [&paths[1], &paths[3]] {
@@ -1930,7 +1926,6 @@ mod tests {
         let after: Vec<_> = read().into_iter().map(|file| file.ok()).collect();
         assert!(before == after, "a file of the collection was changed");
         assert!(flushes.lock().await.is_empty(), "nothing was flushed");
-        let _ = manifest::reset().await;
     }
 
     /// A log that was read and whose rows cannot be written is not a damaged log: the error
@@ -1938,10 +1933,8 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn rows_that_cannot_be_written_do_not_accuse_the_log() {
-        use crate::storage::persistence::write_ahead_log::manifest;
         let (disk_manager, _flush_coordinator, recovery_manager, _temp_dir) =
             create_test_managers().await;
-        let _ = manifest::reset().await;
         let collection_id = "42641";
         let (engine, _) = mock_storage_engine(None, Some("Simple8b: value too large"));
         recovery_manager
@@ -2161,16 +2154,16 @@ mod tests {
                 .expect("filesystem factory"),
         );
 
-        // Re-arm the process-global manifest on THIS test's runtime (see
-        // test_recovery_manager_direct_to_storage), rooted at the legacy dir.
+        // The manifest of this test's engine, rooted at the legacy dir.
+        let wal_context = std::sync::Arc::new(super::WalContext::new());
         {
             let mut wal_config =
                 crate::storage::persistence::write_ahead_log::config::WALConfig::default();
             wal_config.multi_disk.data_directories = vec![legacy_base.clone()];
-            let _ = crate::storage::persistence::write_ahead_log::manifest::reset().await;
-            crate::storage::persistence::write_ahead_log::manifest::init(&wal_config)
+            wal_context
+                .init_manifest(&wal_config)
                 .await
-                .expect("re-init global manifest on this test's runtime");
+                .expect("a manifest on this test's runtime");
         }
 
         // Pre-upgrade write: the WAL lands at the LEGACY co-located root.
@@ -2178,6 +2171,7 @@ mod tests {
             filesystem.clone(),
             legacy_base.clone(),
         ));
+        write_disk_manager.set_wal_context(std::sync::Arc::clone(&wal_context));
         use crate::storage::persistence::write_ahead_log::serialization::{
             ProtocolBuffersSerializer, VectorBatchSerializer,
         };
@@ -2216,7 +2210,7 @@ mod tests {
             ),
         );
         let recovery_manager = RecoveryManager::new(
-            std::sync::Arc::new(super::WalContext::new()),
+            std::sync::Arc::clone(&wal_context),
             config,
             wal_behavior,
             filesystem.clone(),
@@ -2243,8 +2237,6 @@ mod tests {
             "the WAL planted at the legacy co-located root must replay after the upgrade"
         );
         assert_eq!(recovered.total_files_recovered, 1);
-
-        let _ = crate::storage::persistence::write_ahead_log::manifest::reset().await;
     }
 
     fn create_mock_storage_engine(

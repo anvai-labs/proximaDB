@@ -3,7 +3,7 @@
 //! High-performance, thread-safe service for managing the global WAL manifest.
 //!
 //! Architecture:
-//! - Centralized service (singleton) with async write-behind queue
+//! - One service per engine (TD-EMB-5) with an async write-behind queue
 //! - Lock-free append operations via channels
 //! - Batched disk writes for performance
 //! - Atomic manifest updates with double-buffering
@@ -218,7 +218,7 @@ struct SegmentTaken {
     url: String,
 }
 
-/// Global manifest service - centralized singleton for all collections
+/// The manifest service of one engine, for all of its collections
 pub struct GlobalManifestService {
     /// Configuration
     config: GlobalManifestServiceConfig,
