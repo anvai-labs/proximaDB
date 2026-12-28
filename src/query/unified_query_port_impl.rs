@@ -45,7 +45,7 @@ use crate::query::prepared::statement::{
     escape_sql_text, float_sql_literal, sql_quote, vector_literal_text,
 };
 use crate::query::unified::uql::{
-    ComparisonOperator, Condition, SelectStatement, UQLParser, UQLStatement, Value,
+    ComparisonOperator, Condition, SelectStatement, UQLParser, UQLStatement, Value, WhereClause,
 };
 use crate::query::{
     ParameterValue, PreparedStatementCache, PreparedStatementConfig, PreparedStatementError,
@@ -264,21 +264,66 @@ fn comparison_operator_to_filter(operator: &ComparisonOperator) -> Option<DocFil
         ComparisonOperator::Lte => Some(DocFilterOperator::Lte),
         ComparisonOperator::Gt => Some(DocFilterOperator::Gt),
         ComparisonOperator::Gte => Some(DocFilterOperator::Gte),
-        ComparisonOperator::Like | ComparisonOperator::Contains => {
-            Some(DocFilterOperator::Contains)
-        }
+        ComparisonOperator::Contains => Some(DocFilterOperator::Contains),
         _ => None,
     }
 }
 
-fn document_filter_from_select(select: &SelectStatement) -> Result<String> {
-    let Some(where_clause) = &select.where_clause else {
+fn operator_name(operator: &ComparisonOperator) -> &'static str {
+    match operator {
+        ComparisonOperator::Eq => "=",
+        ComparisonOperator::Ne => "!=",
+        ComparisonOperator::Lt => "<",
+        ComparisonOperator::Lte => "<=",
+        ComparisonOperator::Gt => ">",
+        ComparisonOperator::Gte => ">=",
+        ComparisonOperator::Like => "LIKE",
+        ComparisonOperator::In => "IN",
+        ComparisonOperator::NotIn => "NOT IN",
+        ComparisonOperator::Between => "BETWEEN",
+        ComparisonOperator::IsNull => "IS NULL",
+        ComparisonOperator::IsNotNull => "IS NOT NULL",
+        ComparisonOperator::Contains => "CONTAINS",
+    }
+}
+
+fn condition_name(condition: &Condition) -> &'static str {
+    match condition {
+        Condition::Comparison { .. } | Condition::JsonPath { .. } => "a comparison",
+        Condition::VectorSimilar { .. } => "VECTOR_SIMILAR",
+        Condition::VectorDistance { .. } => "VECTOR_DISTANCE",
+        Condition::GraphConnected { .. } => "GRAPH_CONNECTED",
+        Condition::GraphTraverse { .. } => "GRAPH_TRAVERSE",
+        Condition::Exists(_) => "EXISTS",
+        Condition::Not(_) => "NOT",
+        Condition::Nested { .. } => "parentheses",
+    }
+}
+
+/// Also inside parentheses and `NOT`: the query is UQL all the same.
+fn has_vector_condition(condition: &Condition) -> bool {
+    match condition {
+        Condition::VectorSimilar { .. } | Condition::VectorDistance { .. } => true,
+        Condition::Not(inner) => has_vector_condition(inner),
+        Condition::Nested { conditions, .. } => conditions.iter().any(has_vector_condition),
+        _ => false,
+    }
+}
+
+/// A part of the query that would not be applied is the caller's error: without
+/// it the answer is not the one that was asked for (TD-UQLFILTER-1).
+fn unsupported_in_uql(reason: &str) -> anyhow::Error {
+    InvalidQueryInput(format!("Not supported in UQL: {reason}")).into()
+}
+
+fn document_filter_from_where(where_clause: Option<&WhereClause>) -> Result<String> {
+    let Some(where_clause) = where_clause else {
         return Ok(String::new());
     };
 
     if where_clause.logic != crate::query::unified::uql::LogicOperator::And {
-        return Err(anyhow!(
-            "UQL document lowering currently supports AND filters only"
+        return Err(unsupported_in_uql(
+            "a document query takes conditions joined with AND, not OR",
         ));
     }
 
@@ -296,26 +341,50 @@ fn document_filter_from_select(select: &SelectStatement) -> Result<String> {
                 value,
             } => {
                 let op = comparison_operator_to_filter(operator).ok_or_else(|| {
-                    anyhow!(
-                        "UQL document lowering does not support operator {:?}",
-                        operator
-                    )
+                    unsupported_in_uql(&format!(
+                        "a document query does not support {}",
+                        operator_name(operator)
+                    ))
                 })?;
-                let value = value_to_filter_value(value).ok_or_else(|| {
-                    anyhow!("UQL document lowering only supports scalar filter values")
+                let value = value_to_filter_value(value).ok_or_else(|| match value {
+                    Value::Name(name) => unsupported_in_uql(&format!(
+                        "a comparison is with a value, and a text needs quotes: {name}"
+                    )),
+                    _ => unsupported_in_uql("a document query compares with single values only"),
                 })?;
+                // The document store reads neither in a path.
+                if path.contains("''") || path.contains('\\') {
+                    return Err(unsupported_in_uql(&format!(
+                        "a name in [] takes no quote and no backslash: {path}"
+                    )));
+                }
                 parts.push(write_document_condition(path, op, value)?);
             }
             other => {
-                return Err(anyhow!(
-                    "UQL document lowering does not support condition {:?}",
-                    other
-                ));
+                return Err(unsupported_in_uql(&format!(
+                    "a document query does not support {}",
+                    condition_name(other)
+                )));
             }
         }
     }
 
     Ok(parts.join(" AND "))
+}
+
+/// Whether `query` calls `VECTOR_SIMILAR`, outside of texts and comments. SQL has no such
+/// function, so the query is UQL also where the UQL parser refuses it.
+fn calls_vector_similar(query: &str) -> bool {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    let mut tokens = Tokenizer::new(&dialect, query)
+        .tokenize()
+        .unwrap_or_default();
+    tokens.retain(|token| !matches!(token, Token::Whitespace(_)));
+    tokens.windows(2).any(|pair| {
+        matches!(pair, [Token::Word(word), Token::LParen]
+            if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("VECTOR_SIMILAR"))
+    })
 }
 
 fn uql_to_federated_sql(
@@ -340,39 +409,75 @@ fn uql_to_federated_sql(
             }
             return Err(InvalidQueryInput(format!("{error} (SQLSTATE 54001)")).into());
         }
-        Err(_) => return Ok(None),
-    };
-
-    let select = match statement {
-        UQLStatement::Select(select) => select,
-        UQLStatement::Explain(inner) => match *inner {
-            UQLStatement::Select(select) => select,
-            _ => {
-                return Err(anyhow!(
-                    "UQL EXPLAIN lowering currently supports SELECT statements only"
-                ));
+        Err(uql_error) => {
+            if calls_vector_similar(query) {
+                return Err(unsupported_in_uql(&uql_error.to_string()));
             }
-        },
-        UQLStatement::MultiModal(_) => {
-            return Err(anyhow!(
-                "UQL MULTIMODAL lowering is not yet wired to FederatedQueryContext"
-            ));
+            // Not UQL: the caller runs it as SQL. Where SQL cannot read it
+            // either, the caller learns both reasons.
+            if let Ok(bound) = bind_federated_sql_parameters(query, parameters)
+                && let Err(sql_error) = crate::query::sql_frontend::admission::parse_admitted(
+                    &bound,
+                    &sqlparser::dialect::PostgreSqlDialect {},
+                )
+                && sql_error.sqlstate() == "42601"
+            {
+                return Err(InvalidQueryInput(format!(
+                    "cannot parse statement: as UQL: {uql_error}; as SQL: {sql_error} \
+                     (SQLSTATE 42601)"
+                ))
+                .into());
+            }
+            return Ok(None);
         }
     };
 
-    let limit = request_limit.or(select.limit).unwrap_or(10);
-    match select.from.model {
+    let (statement, is_explained) = match statement {
+        UQLStatement::Explain(inner) => (*inner, true),
+        other => (other, false),
+    };
+    let UQLStatement::Select(select) = statement else {
+        return Err(unsupported_in_uql("MULTIMODAL and a second EXPLAIN"));
+    };
+
+    // Each part by its name, so that a part added to the parser does not compile
+    // here until it is carried into the SQL or refused.
+    let SelectStatement {
+        columns,
+        from,
+        joins,
+        where_clause,
+        order_by,
+        limit,
+        offset,
+        fusion,
+    } = select;
+    let limit = request_limit.or(limit).unwrap_or(10);
+    let not_carried = [
+        (is_explained, "EXPLAIN"),
+        (!joins.is_empty(), "JOIN"),
+        (order_by.is_some(), "ORDER BY"),
+        (offset.is_some(), "OFFSET"),
+        (fusion.is_some(), "FUSION"),
+    ];
+    let check_clauses = || match not_carried.iter().find(|(present, _)| *present) {
+        Some((_, name)) => Err(unsupported_in_uql(&format!("{name} is not applied"))),
+        None => Ok(()),
+    };
+    let projection = |known: [&str; 2]| {
+        let other = |column: &&String| *column != "*" && !known.contains(&column.as_str());
+        match columns.iter().find(other) {
+            Some(column) => Err(unsupported_in_uql(&format!(
+                "the columns of this query are {}, not {column}",
+                known.join(" and ")
+            ))),
+            None => Ok(columns.join(", ")),
+        }
+    };
+    match from.model {
         proximadb_data_model::DataModel::Vector => {
-            let Some(query_param) = select.where_clause.as_ref().and_then(|where_clause| {
-                where_clause
-                    .conditions
-                    .iter()
-                    .find_map(|condition| match condition {
-                        Condition::VectorSimilar { query_param, .. }
-                        | Condition::VectorDistance { query_param, .. } => Some(*query_param),
-                        _ => None,
-                    })
-            }) else {
+            let conditions = where_clause.map_or_else(Vec::new, |clause| clause.conditions);
+            if !conditions.iter().any(has_vector_condition) {
                 // TD-SPINE-6: a SELECT the UQL grammar parses but that carries
                 // no vector condition is NOT a UQL claim — the UQL grammar
                 // overlaps plain SQL and an un-prefixed FROM defaults to the
@@ -381,9 +486,35 @@ fn uql_to_federated_sql(
                 // seam; the pre-convergence behavior for this shape was a
                 // hard error, so nothing working changes.
                 return Ok(None);
+            }
+            let [
+                Condition::VectorSimilar {
+                    field,
+                    query_param,
+                    threshold,
+                },
+            ] = conditions.as_slice()
+            else {
+                return Err(unsupported_in_uql(
+                    "a vector search takes one VECTOR_SIMILAR and nothing beside it; to \
+                     filter it, use `filters` of the REST search route, or SQL over pgwire: \
+                     WHERE ... ORDER BY embedding <-> '[...]' LIMIT ...",
+                ));
             };
+            check_clauses()?;
+            // A record has one vector, so the name of its field is not looked up.
+            let is_own = field.split_once('.').is_none_or(|(source, _)| {
+                source == from.collection || from.alias.as_deref() == Some(source)
+            });
+            if !is_own || field.contains(['*', ' ']) {
+                return Err(unsupported_in_uql(&format!(
+                    "{field} is no vector of {}",
+                    from.collection
+                )));
+            }
+            let columns = projection(["id", "score"])?;
             let vector = parameters
-                .get(query_param)
+                .get(*query_param)
                 .and_then(proxima_value_to_f32_vector)
                 .ok_or_else(|| {
                     anyhow!(
@@ -395,34 +526,48 @@ fn uql_to_federated_sql(
                 return Err(anyhow!("UQL vector query parameter cannot be empty"));
             }
             let vector_literal = vector_to_sql_literal(&vector)?;
+            // A score is an f32: 0.9 as text is more than a score of 0.9.
+            let threshold = f64::from(*threshold);
             Ok(Some(format!(
-                "SELECT * FROM VECTOR_SEARCH({}, {}, {})",
-                sql_quote(&select.from.collection),
+                "SELECT {columns} FROM VECTOR_SEARCH({}, {}, {}) WHERE score >= {threshold}",
+                sql_quote(&from.collection),
                 vector_literal,
                 limit
             )))
         }
         proximadb_data_model::DataModel::Document => {
-            let filter = document_filter_from_select(&select)?;
+            check_clauses()?;
+            if let Some(alias) = &from.alias {
+                return Err(unsupported_in_uql(&format!(
+                    "a document query takes no alias ({alias})"
+                )));
+            }
+            let columns = projection(["id", "document"])?;
+            let filter = document_filter_from_where(where_clause.as_ref())?;
             Ok(Some(format!(
-                "SELECT * FROM DOCUMENT_QUERY({}, {}) LIMIT {}",
-                sql_quote(&select.from.collection),
+                "SELECT {columns} FROM DOCUMENT_QUERY({}, {}) LIMIT {}",
+                sql_quote(&from.collection),
                 sql_quote(&filter),
                 limit
             )))
         }
-        proximadb_data_model::DataModel::Observability => Ok(Some(format!(
-            "SELECT * FROM LOGS({}) LIMIT {}",
-            sql_quote(&select.from.collection),
-            limit
-        ))),
-        proximadb_data_model::DataModel::Graph => Err(anyhow!(
-            "UQL graph SELECT lowering requires GRAPH_QUERY(...) support; use federated GRAPH_QUERY SQL for now"
+        proximadb_data_model::DataModel::Observability => {
+            check_clauses()?;
+            if where_clause.is_some() || from.alias.is_some() || columns != ["*"] {
+                return Err(unsupported_in_uql(
+                    "a query over logs takes no WHERE, column list or alias",
+                ));
+            }
+            Ok(Some(format!(
+                "SELECT * FROM LOGS({}) LIMIT {}",
+                sql_quote(&from.collection),
+                limit
+            )))
+        }
+        proximadb_data_model::DataModel::Graph => Err(unsupported_in_uql(
+            "a graph as a source; use GRAPH_QUERY(...) in federated SQL",
         )),
-        other => Err(anyhow!(
-            "UQL lowering does not support data model {:?} through the federated executor",
-            other
-        )),
+        other => Err(unsupported_in_uql(&format!("{other:?} as a source"))),
     }
 }
 
@@ -1173,8 +1318,8 @@ impl UnifiedQueryPort for UnifiedQueryPortImpl {
         let cache_id = self
             .cache
             .prepare_with_ttl(&query, ttl)
-            // L2 (round 2): a text the prepared-statement cache cannot parse
-            // or optimize is a caller error (400), not a 500.
+            // L2 (round 2): what the prepared-statement cache refuses, such as `$2`
+            // without `$1`, is a caller error (400), not a 500.
             .map_err(|e| InvalidQueryInput(format!("prepare_statement failed: {e}")))?;
         let statement_id = format!("stmt_{}", uuid::Uuid::new_v4().simple());
         self.prepared.insert(
@@ -1873,7 +2018,7 @@ mod tests {
 
         assert_eq!(
             sql,
-            "SELECT * FROM VECTOR_SEARCH('products', '[0.1,0.2,0.3]', 7)"
+            "SELECT * FROM VECTOR_SEARCH('products', '[0.1,0.2,0.3]', 7) WHERE score >= 0.800000011920929"
         );
     }
 
@@ -1889,7 +2034,7 @@ mod tests {
 
         assert_eq!(
             sql,
-            "SELECT * FROM VECTOR_SEARCH('products', '[0.1,0.2]', 3)"
+            "SELECT * FROM VECTOR_SEARCH('products', '[0.1,0.2]', 3) WHERE score >= 0.800000011920929"
         );
     }
 
@@ -1974,6 +2119,18 @@ mod tests {
         let error = uql_to_federated_sql(&query, &unused, None).unwrap_err();
         assert!(error.is::<InvalidQueryInput>());
         assert!(error.to_string().contains("54001"));
+    }
+
+    #[test]
+    fn text_that_is_neither_uql_nor_sql_names_both_reasons() {
+        let query = "SELECT * FROM document.notes WHERE n = 1.2.3 AND (";
+        let error = uql_to_federated_sql(query, &[], None).unwrap_err();
+        assert!(error.is::<InvalidQueryInput>());
+        let text = error.to_string();
+        assert!(
+            text.contains("as UQL: ") && text.contains("as SQL: "),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2113,6 +2270,75 @@ mod tests {
         );
     }
 
+    /// A part that is not applied would change the answer without a word.
+    #[test]
+    fn a_part_of_uql_that_is_not_applied_is_the_callers_error() {
+        let vector = [ProximaValue::Array(vec![ProximaValue::Float64(1.0)])];
+        let lowered = |query: &str| uql_to_federated_sql(query, &vector, None);
+        for query in [
+            "SELECT * FROM document.notes WHERE a = 1 OR b = 2 AND c = 3",
+            "SELECT * FROM document.notes WHERE a = 1 AND b = 2 OR c = 3",
+            "SELECT * FROM document.notes WHERE a = 1 OR b = 2",
+            "SELECT * FROM document.notes WHERE t LIKE '%note%'",
+            "SELECT * FROM document.notes WHERE NOT a = 1",
+            "SELECT * FROM vector.notes WHERE VECTOR_SIMILAR(embedding, ?, 0.8) AND $.kind = 'x'",
+            "SELECT * FROM vector.notes WHERE $.kind = 'x' AND VECTOR_SIMILAR(embedding, ?, 0.8)",
+            "SELECT * FROM vector.notes WHERE VECTOR_DISTANCE(embedding, ?) < 0.5",
+            "SELECT kind FROM vector.notes WHERE VECTOR_SIMILAR(embedding, ?, 0.8)",
+            "SELECT * FROM vector.notes WHERE (VECTOR_SIMILAR(embedding, ?, 0.8))",
+            "SELECT * FROM vector.notes WHERE NOT VECTOR_SIMILAR(embedding, ?, 0.8)",
+            "SELECT * FROM vector.notes WHERE a = 1 AND VECTOR_SIMILAR(embedding, ?, 0.8) OR b = 2",
+            "SELECT * FROM logs.app ORDER BY a",
+            "SELECT * FROM logs.app WHERE level = 'ERROR'",
+            "SELECT level FROM logs.app",
+            "SELECT * FROM logs.app l",
+            "SELECT * FROM graph.g",
+            "SELECT * FROM document.notes WHERE status = active",
+            "SELECT * FROM document.notes WHERE $['it''s'] = 1",
+            r"SELECT * FROM document.notes WHERE $['a\'][\'b'] = 1",
+            r"SELECT * FROM document.notes WHERE $['a\b'] = 1",
+            "SELECT * FROM document.notes WHERE $[\"it's\"] = 1",
+            "SELECT * FROM vector.notes WHERE VECTOR_SIMILAR(embedding, ?, 0.8) AND my-field = 1",
+            "SELECT * FROM vector.notes WHERE /* c */ vector_similar /* d */ (embedding, ?, 0.8)",
+            "EXPLAIN SELECT * FROM document.notes WHERE a = 1",
+            "EXPLAIN EXPLAIN SELECT * FROM document.notes",
+            "MULTIMODAL { VECTOR: a } FUSION UNION",
+            "SELECT * FROM vector.notes WHERE VECTOR_SIMILAR(z.embedding, ?, 0.8)",
+            "SELECT * FROM vector.notes WHERE VECTOR_SIMILAR(embedding.*, ?, 0.8)",
+            "SELECT * FROM vector.notes WHERE VECTOR_SIMILAR(embedding, ?, ?)",
+            "SELECT * FROM vector.notes WHERE VECTOR_SIMILAR(embedding, ?, 0.8) LIMIT 4294967297",
+            "SELECT title FROM document.notes",
+            "SELECT * FROM document.notes n WHERE n.a = 1",
+            "SELECT * FROM document.notes ORDER BY a",
+            "SELECT * FROM document.notes LIMIT 1 OFFSET 1",
+            "SELECT * FROM document.notes FUSION UNION",
+        ] {
+            match lowered(query) {
+                Ok(sql) => panic!("{query}: read as {sql:?}"),
+                Err(error) => {
+                    assert!(error.is::<InvalidQueryInput>(), "{query}: {error:#}");
+                    assert!(error.to_string().contains("in UQL"), "{error}");
+                }
+            }
+        }
+        for query in [
+            "SELECT id, document FROM document.notes WHERE a = 1 AND b = 2",
+            "SELECT * FROM document.notes WHERE tags CONTAINS 'x'",
+            "SELECT * FROM vector.notes WHERE VECTOR_SIMILAR(embedding, ?, 0.8)",
+            "SELECT * FROM vector.notes n WHERE VECTOR_SIMILAR(n.embedding, ?, 0.8)",
+        ] {
+            let sql = lowered(query);
+            assert!(matches!(sql, Ok(Some(_))), "{query}: {sql:?}");
+        }
+        for query in [
+            "SELECT $$call VECTOR_SIMILAR(a) here$$ AS help",
+            "SELECT 'VECTOR_SIMILAR(' || a + 1 AS help",
+            "SELECT 1 + 1 /* VECTOR_SIMILAR(a) */",
+        ] {
+            assert!(matches!(lowered(query), Ok(None)), "{query}");
+        }
+    }
+
     /// The document filter that UQL writes reads back as the value it was given.
     #[test]
     fn a_uql_value_with_quotes_survives_the_document_filter() {
@@ -2126,7 +2352,7 @@ mod tests {
             let UQLStatement::Select(select) = UQLParser::new().parse(&sql).expect(value) else {
                 panic!("{value}: no SELECT");
             };
-            let written = document_filter_from_select(&select).expect(value);
+            let written = document_filter_from_where(select.where_clause.as_ref()).expect(value);
             let read = crate::query::federated::parse_document_filter(&written)
                 .unwrap_or_else(|error| panic!("{value}: {error}"))
                 .unwrap_or_else(|| panic!("{value}: no condition"));

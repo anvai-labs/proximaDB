@@ -209,8 +209,9 @@ The plan's acceptance was "same rows AND the same route decision over pgwire, RE
   the user asked to only plan).
 * **MED-1:** the classifier parses with `PostgreSqlDialect`, so `<->` KNN reads
   are no longer rejected; the port adds no GenericDialect validation of its
-  own. Over a real vector collection the WHERE form returns the authority
-  body's rows on every port leg; the `ORDER BY … <-> … LIMIT` forms cannot
+  own. Over a real vector collection the WHERE form returned the authority
+  body's rows on every port leg, but those ignored the distance: it is refused
+  with a typed 400 since TD-FEDWHERE-1; the `ORDER BY … <-> … LIMIT` forms cannot
   execute on the SQL authority path on any server (`execute_read_path` hands
   `try_run_select` no vector search service) — round 3 rejects them with a
   typed, actionable 400 on every port leg (was an untyped 500).

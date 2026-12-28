@@ -9,10 +9,14 @@
 //! ## Syntax Examples
 //!
 //! ```sql
-//! -- Vector search with metadata filter
+//! -- Vector search
 //! SELECT * FROM vectors.products
 //! WHERE VECTOR_SIMILAR(embedding, ?, 0.8)
-//!   AND $.category = 'electronics'
+//! LIMIT 10;
+//!
+//! -- Document query
+//! SELECT * FROM documents.products
+//! WHERE $.category = 'electronics' AND $.price < 100
 //! LIMIT 10;
 //!
 //! -- Hybrid vector + graph query
@@ -29,6 +33,15 @@
 //!     GRAPH: TRAVERSE FROM ? VIA 'KNOWS' DEPTH 2
 //! } FUSION INTERSECTION;
 //! ```
+//!
+//! This is what the parser reads. The server runs the first two forms and refuses
+//! what it does not apply: a condition beside `VECTOR_SIMILAR`, and `JOIN`,
+//! `ORDER BY`, `OFFSET` and `FUSION`. The number in `VECTOR_SIMILAR` is the lowest
+//! `score` of a hit, as the search returns it, and not the raw cosine: with the cosine
+//! metric the score is `(1 + cos) / 2`, so 0.8 keeps a cosine of 0.6 and more. With
+//! the Euclidean metric it is `1 / (1 + distance)`, and for a dot product `x` it is
+//! `0.5 + 0.5 * x / (1 + |x|)`. A filtered vector search is `filters` of the REST search route, or
+//! SQL over pgwire (`WHERE ... ORDER BY embedding <-> ...`).
 
 use std::collections::HashMap;
 
@@ -165,6 +178,20 @@ pub struct WhereClause {
     pub logic: LogicOperator,
 }
 
+/// The conditions of one side of an `OR`, as one condition.
+fn all_of(mut conditions: Vec<Condition>) -> Condition {
+    match conditions.pop() {
+        Some(only) if conditions.is_empty() => only,
+        last => {
+            conditions.extend(last);
+            Condition::Nested {
+                conditions,
+                logic: LogicOperator::And,
+            }
+        }
+    }
+}
+
 /// Condition in WHERE clause
 #[derive(Debug, Clone)]
 pub enum Condition {
@@ -268,6 +295,8 @@ pub enum Value {
     Null,
     Array(Vec<Value>),
     Param(usize), // Positional parameter (?)
+    /// A word without quotes: no value, but the name of a column.
+    Name(String),
 }
 
 /// ORDER BY clause
@@ -403,6 +432,14 @@ enum Token {
     Eof,
 }
 
+fn bad_number(text: &str) -> anyhow::Error {
+    anyhow!("'{text}' is not a number")
+}
+
+fn bad_token(expected: &str, found: &Token) -> anyhow::Error {
+    anyhow!("Expected {expected}, got {found:?}")
+}
+
 impl UQLParser {
     /// Create a new UQL parser
     pub fn new() -> Self {
@@ -426,7 +463,10 @@ impl UQLParser {
         let stmt = self.parse_statement()?;
 
         // Ensure we consumed all tokens
-        if !self.is_at_end() && self.current() != Token::Semicolon {
+        while self.current() == Token::Semicolon {
+            self.advance();
+        }
+        if !self.is_at_end() {
             return Err(anyhow!(
                 "Unexpected token after statement: {:?}",
                 self.current()
@@ -594,16 +634,28 @@ impl UQLParser {
             if c == '\'' || c == '"' {
                 let quote = c;
                 i += 1;
-                let start = i;
-                while i < chars.len() && chars[i] != quote {
-                    if chars[i] == '\\' && i + 1 < chars.len() {
-                        i += 2;
-                    } else {
-                        i += 1;
+                let mut text = String::new();
+                loop {
+                    let next = chars.get(i + 1).copied();
+                    match chars.get(i) {
+                        None => return Err(anyhow!("A quoted text is not closed")),
+                        // The quote itself is written twice or after a backslash.
+                        Some(c) if *c == quote && next == Some(quote) => {
+                            text.push(quote);
+                            i += 2;
+                        }
+                        Some(c) if *c == quote => break,
+                        Some('\\') if matches!(next, Some('\\' | '\'' | '"')) => {
+                            text.extend(next);
+                            i += 2;
+                        }
+                        Some(c) => {
+                            text.push(*c);
+                            i += 1;
+                        }
                     }
                 }
-                let s: String = chars[start..i].iter().collect();
-                tokens.push(Token::StringLit(s));
+                tokens.push(Token::StringLit(text));
                 i += 1; // Skip closing quote
                 continue;
             }
@@ -620,14 +672,15 @@ impl UQLParser {
                     i += 1;
                 }
                 let num_str: String = chars[start..i].iter().collect();
-                if num_str.contains('.') {
-                    // TD-007: unwrap_or with safe default - fallback to 0.0 for malformed number tokens
-                    // In production, valid number strings are guaranteed by the lexer pattern
-                    tokens.push(Token::NumberLit(num_str.parse().unwrap_or(0.0)));
+                if let Ok(number) = num_str.parse() {
+                    tokens.push(Token::IntegerLit(number));
                 } else {
-                    // TD-007: unwrap_or with safe default - fallback to 0 for malformed integer tokens
-                    // In production, valid number strings are guaranteed by the lexer pattern
-                    tokens.push(Token::IntegerLit(num_str.parse().unwrap_or(0)));
+                    // Also a whole number that is too large for an integer.
+                    let number: f64 = num_str.parse().map_err(|_| bad_number(&num_str))?;
+                    if !number.is_finite() {
+                        return Err(bad_number(&num_str));
+                    }
+                    tokens.push(Token::NumberLit(number));
                 }
                 continue;
             }
@@ -639,7 +692,10 @@ impl UQLParser {
                     i += 1;
                 }
                 let ident: String = chars[start..i].iter().collect();
+                let next = chars[i..].iter().find(|c| !c.is_whitespace());
                 let token = match ident.to_uppercase().as_str() {
+                    // After a dot stands a name, also where it spells a keyword.
+                    _ if tokens.last() == Some(&Token::Dot) => Token::Identifier(ident),
                     "SELECT" => Token::Select,
                     "FROM" => Token::From,
                     "WHERE" => Token::Where,
@@ -664,9 +720,11 @@ impl UQLParser {
                     "MULTIMODAL" => Token::MultiModal,
                     "VECTOR" => Token::Vector,
                     "VECTORS" => Token::Vector,
-                    "DOCUMENT" => Token::Document,
-                    "DOCUMENTS" => Token::Document,
-                    "DOCS" => Token::Document,
+                    // `document` is also a column of a document query: only `document.notes`
+                    // and `DOCUMENT: ...` name a source.
+                    "DOCUMENT" | "DOCUMENTS" | "DOCS" if matches!(next, Some('.' | ':')) => {
+                        Token::Document
+                    }
                     "GRAPH" => Token::Graph,
                     "LOGS" => Token::Logs,
                     "METRICS" => Token::Metrics,
@@ -731,6 +789,39 @@ impl UQLParser {
         }
     }
 
+    /// The next token as a count, a name or a text. Another token is an error: a
+    /// default in its place would answer another query.
+    fn count(&mut self, what: &str) -> Result<u32> {
+        match self.advance() {
+            Token::IntegerLit(number) => {
+                u32::try_from(number).map_err(|_| anyhow!("{number} is not {what}"))
+            }
+            other => Err(bad_token(what, &other)),
+        }
+    }
+
+    fn name(&mut self, what: &str) -> Result<String> {
+        match self.advance() {
+            Token::Identifier(name) => Ok(name),
+            other => Err(bad_token(what, &other)),
+        }
+    }
+
+    fn text(&mut self, what: &str) -> Result<String> {
+        match self.advance() {
+            Token::StringLit(text) => Ok(text),
+            other => Err(bad_token(what, &other)),
+        }
+    }
+
+    fn number(&mut self, what: &str) -> Result<f32> {
+        match self.advance() {
+            Token::NumberLit(number) => Ok(number as f32),
+            Token::IntegerLit(number) => Ok(number as f32),
+            other => Err(bad_token(what, &other)),
+        }
+    }
+
     fn parse_statement(&mut self) -> Result<UQLStatement> {
         match self.current() {
             Token::Explain => {
@@ -792,11 +883,7 @@ impl UQLParser {
         // Parse optional LIMIT
         let limit = if self.current() == Token::Limit {
             self.advance();
-            if let Token::IntegerLit(n) = self.advance() {
-                Some(n as u32)
-            } else {
-                return Err(anyhow!("Expected number after LIMIT"));
-            }
+            Some(self.count("a number of rows after LIMIT")?)
         } else {
             None
         };
@@ -804,11 +891,7 @@ impl UQLParser {
         // Parse optional OFFSET
         let offset = if self.current() == Token::Offset {
             self.advance();
-            if let Token::IntegerLit(n) = self.advance() {
-                Some(n as u32)
-            } else {
-                return Err(anyhow!("Expected number after OFFSET"));
-            }
+            Some(self.count("a number of rows after OFFSET")?)
         } else {
             None
         };
@@ -855,34 +938,20 @@ impl UQLParser {
     }
 
     fn parse_column_expr(&mut self) -> Result<String> {
-        let mut expr = String::new();
-
-        // Handle table.column or just column
-        if let Token::Identifier(name) = self.current() {
-            expr.push_str(&name);
+        // table.column or just column
+        let mut expr = self.name("a column")?;
+        if self.current() == Token::Dot {
             self.advance();
-
-            if self.current() == Token::Dot {
-                self.advance();
-                if let Token::Identifier(col) = self.advance() {
-                    expr.push('.');
-                    expr.push_str(&col);
-                } else if self.current() == Token::Star {
-                    self.advance();
-                    expr.push_str(".*");
-                }
-            }
-
-            // Handle alias
-            if self.current() == Token::As {
-                self.advance();
-                if let Token::Identifier(alias) = self.advance() {
-                    expr.push_str(" AS ");
-                    expr.push_str(&alias);
-                }
+            match self.advance() {
+                Token::Identifier(column) => expr.push_str(&format!(".{column}")),
+                Token::Star => expr.push_str(".*"),
+                other => return Err(bad_token("a name after the dot", &other)),
             }
         }
-
+        if self.current() == Token::As {
+            self.advance();
+            expr.push_str(&format!(" AS {}", self.name("a name after AS")?));
+        }
         Ok(expr)
     }
 
@@ -929,22 +998,11 @@ impl UQLParser {
         // Parse optional alias
         let alias = if self.current() == Token::As {
             self.advance();
-            if let Token::Identifier(a) = self.advance() {
-                Some(a)
-            } else {
-                None
-            }
-        } else if let Token::Identifier(a) = self.current() {
+            Some(self.name("a name after AS")?)
+        } else if let Token::Identifier(name) = self.current() {
             // Alias without AS
-            if !matches!(
-                self.current(),
-                Token::Where | Token::Join | Token::Order | Token::Limit | Token::Fusion
-            ) {
-                self.advance();
-                Some(a)
-            } else {
-                None
-            }
+            self.advance();
+            Some(name)
         } else {
             None
         };
@@ -1028,17 +1086,9 @@ impl UQLParser {
                 self.expect(Token::LParen)?;
                 let start_field = self.parse_column_expr()?;
                 self.expect(Token::Comma)?;
-                let edge_type = if let Token::StringLit(s) = self.advance() {
-                    s
-                } else {
-                    return Err(anyhow!("Expected edge type string"));
-                };
+                let edge_type = self.text("an edge type")?;
                 self.expect(Token::Comma)?;
-                let depth = if let Token::IntegerLit(d) = self.advance() {
-                    d as u32
-                } else {
-                    1
-                };
+                let depth = self.count("a depth")?;
                 self.expect(Token::RParen)?;
 
                 Ok(JoinCondition::GraphTraversal {
@@ -1051,28 +1101,34 @@ impl UQLParser {
         }
     }
 
+    /// `AND` binds closer than `OR`: `a OR b AND c` is `a OR (b AND c)`.
     fn parse_where(&mut self) -> Result<WhereClause> {
-        let mut conditions = vec![];
-        let mut logic = LogicOperator::And;
-
+        let mut alternatives = vec![];
+        let mut conditions = vec![self.parse_condition()?];
         loop {
-            let condition = self.parse_condition()?;
-            conditions.push(condition);
-
             match self.current() {
                 Token::And => {
                     self.advance();
-                    logic = LogicOperator::And;
                 }
                 Token::Or => {
                     self.advance();
-                    logic = LogicOperator::Or;
+                    alternatives.push(all_of(std::mem::take(&mut conditions)));
                 }
                 _ => break,
             }
+            conditions.push(self.parse_condition()?);
         }
-
-        Ok(WhereClause { conditions, logic })
+        if alternatives.is_empty() {
+            return Ok(WhereClause {
+                conditions,
+                logic: LogicOperator::And,
+            });
+        }
+        alternatives.push(all_of(conditions));
+        Ok(WhereClause {
+            conditions: alternatives,
+            logic: LogicOperator::Or,
+        })
     }
 
     fn parse_condition(&mut self) -> Result<Condition> {
@@ -1137,24 +1193,18 @@ impl UQLParser {
         self.expect(Token::Comma)?;
 
         // Parse query parameter (? or specific param)
-        let query_param = if self.current() == Token::Param {
-            self.advance();
-            0 // First positional parameter
-        } else if let Token::IntegerLit(n) = self.current() {
-            self.advance();
-            n as usize
-        } else {
-            0
+        let query_param = match self.current() {
+            Token::Param => {
+                self.advance();
+                0 // First positional parameter
+            }
+            _ => self.count("? or the number of a parameter")? as usize,
         };
 
         self.expect(Token::Comma)?;
 
         // Parse threshold
-        let threshold = if let Token::NumberLit(t) = self.advance() {
-            t as f32
-        } else {
-            0.8
-        };
+        let threshold = self.number("a similarity threshold")?;
 
         self.expect(Token::RParen)?;
 
@@ -1172,26 +1222,16 @@ impl UQLParser {
         let field = self.parse_column_expr()?;
         self.expect(Token::Comma)?;
 
-        let query_param = if self.current() == Token::Param {
-            self.advance();
-            0
-        } else {
-            0
-        };
-
+        self.expect(Token::Param)?;
+        let query_param = 0;
         self.expect(Token::RParen)?;
 
         // Parse comparison
-        let max_distance = if matches!(self.current(), Token::Lt | Token::Lte) {
-            self.advance();
-            if let Token::NumberLit(d) = self.advance() {
-                d as f32
-            } else {
-                1.0
-            }
-        } else {
-            1.0
-        };
+        match self.advance() {
+            Token::Lt | Token::Lte => {}
+            other => return Err(bad_token("< or <= after VECTOR_DISTANCE", &other)),
+        }
+        let max_distance = self.number("a distance")?;
 
         Ok(Condition::VectorDistance {
             field,
@@ -1207,11 +1247,7 @@ impl UQLParser {
         let start = self.parse_column_expr()?;
         self.expect(Token::Comma)?;
 
-        let edge_type = if let Token::StringLit(s) = self.advance() {
-            s
-        } else {
-            "RELATED_TO".to_string()
-        };
+        let edge_type = self.text("an edge type")?;
 
         self.expect(Token::Comma)?;
 
@@ -1233,22 +1269,15 @@ impl UQLParser {
         self.expect(Token::Comma)?;
 
         // Parse edge types (comma-separated strings or array)
-        let mut edge_types = vec![];
-        while let Token::StringLit(s) = self.advance() {
-            edge_types.push(s);
-            if self.current() != Token::Comma {
-                break;
-            }
+        let mut edge_types = vec![self.text("an edge type")?];
+        self.expect(Token::Comma)?;
+        while let Token::StringLit(edge_type) = self.current() {
             self.advance();
+            edge_types.push(edge_type);
+            self.expect(Token::Comma)?;
         }
 
-        self.expect(Token::Comma)?;
-
-        let depth = if let Token::IntegerLit(d) = self.advance() {
-            d as u32
-        } else {
-            2
-        };
+        let depth = self.count("a depth")?;
 
         self.expect(Token::RParen)?;
 
@@ -1269,17 +1298,15 @@ impl UQLParser {
         while self.current() == Token::Dot || self.current() == Token::LBracket {
             if self.current() == Token::Dot {
                 self.advance();
-                if let Token::Identifier(name) = self.advance() {
-                    path.push('.');
-                    path.push_str(&name);
-                }
+                path.push_str(&format!(".{}", self.name("a name after the dot")?));
             } else if self.current() == Token::LBracket {
                 self.advance();
-                if let Token::IntegerLit(i) = self.advance() {
-                    path.push_str(&format!("[{}]", i));
-                } else if let Token::StringLit(s) = self.current() {
-                    self.advance();
-                    path.push_str(&format!("['{}']", s));
+                match self.advance() {
+                    Token::IntegerLit(i) => path.push_str(&format!("[{i}]")),
+                    Token::StringLit(s) => {
+                        path.push_str(&format!("['{}']", s.replace('\'', "''")));
+                    }
+                    other => return Err(bad_token("a name or a number in []", &other)),
                 }
                 self.expect(Token::RBracket)?;
             }
@@ -1352,7 +1379,7 @@ impl UQLParser {
                 } else if s.eq_ignore_ascii_case("false") {
                     Ok(Value::Boolean(false))
                 } else {
-                    Ok(Value::String(s))
+                    Ok(Value::Name(s))
                 }
             }
             t => Err(anyhow!("Expected value, got {:?}", t)),
@@ -1390,11 +1417,7 @@ impl UQLParser {
                 self.advance();
                 let k = if self.current() == Token::LParen {
                     self.advance();
-                    let k = if let Token::IntegerLit(n) = self.advance() {
-                        n as u32
-                    } else {
-                        60
-                    };
+                    let k = self.count("a number in RRF()")?;
                     self.expect(Token::RParen)?;
                     k
                 } else {
@@ -1421,7 +1444,7 @@ impl UQLParser {
                 self.advance();
                 Ok(FusionStrategy::Custom(name))
             }
-            _ => Ok(FusionStrategy::Intersection),
+            other => Err(bad_token("a fusion strategy", &other)),
         }
     }
 
@@ -1496,11 +1519,7 @@ impl UQLParser {
         // Parse optional LIMIT
         let limit = if self.current() == Token::Limit {
             self.advance();
-            if let Token::IntegerLit(n) = self.advance() {
-                Some(n as u32)
-            } else {
-                None
-            }
+            Some(self.count("a number of rows after LIMIT")?)
         } else {
             None
         };
@@ -1797,6 +1816,7 @@ impl UQLParser {
                 FilterValue::Array(arr.iter().map(|v| self.convert_value(v)).collect())
             }
             Value::Param(_) => FilterValue::Null, // Placeholder
+            Value::Name(name) => FilterValue::String(name.clone()),
         }
     }
 }
@@ -1988,6 +2008,76 @@ mod tests {
         Ok(())
     }
 
+    /// What the parser cannot read is an error; read as nothing, it changed the answer.
+    #[test]
+    fn nothing_of_a_condition_is_lost() -> Result<()> {
+        let path = |condition: &str| -> Result<String> {
+            let query = format!("SELECT * FROM document.n WHERE {condition}");
+            let UQLStatement::Select(select) = UQLParser::new().parse(&query)? else {
+                return Err(anyhow!("no SELECT"));
+            };
+            match select
+                .where_clause
+                .map(|clause| clause.conditions)
+                .as_deref()
+            {
+                Some(
+                    [
+                        Condition::JsonPath { path, .. }
+                        | Condition::Comparison { field: path, .. },
+                    ],
+                ) => Ok(path.clone()),
+                other => Err(anyhow!("{other:?}")),
+            }
+        };
+        for (condition, expected) in [
+            ("$.path = 1", "$.path"),
+            ("$.meta.order != 5", "$.meta.order"),
+            ("$.price.limit < 5;", "$.price.limit"),
+            ("$['kind'] != 'x'", "$['kind']"),
+            ("$.a['b'][0] = 1", "$.a['b'][0]"),
+            ("meta.path != 'x'", "meta.path"),
+            ("n = 99999999999999999999", "n"),
+        ] {
+            assert_eq!(path(condition)?, expected, "{condition}");
+        }
+        for condition in [
+            "$.5 = 1",
+            "$[kind] = 1",
+            "a.5 = 1",
+            "n >= 1.2.3",
+            "n = 1 LIMIT 4294967297",
+            "n = 1 LIMIT -1",
+            "n = 1; WHERE n = 5",
+            "t = 'open",
+            "n = 1 FUSION",
+            "n = 1 FUSION 5",
+            "n = 1 FUSION RRF(x)",
+            "GRAPH_CONNECTED(n, 5, m)",
+            "GRAPH_TRAVERSE(n, 'KNOWS', x)",
+            "GRAPH_TRAVERSE(n, 99, 4)",
+            "VECTOR_SIMILAR(e, x, 0.8)",
+            "VECTOR_SIMILAR(e, ?, x)",
+            "VECTOR_DISTANCE(e, ?)",
+            "VECTOR_DISTANCE(e, ?) < x",
+            "t != 'C:\\'",
+        ] {
+            assert!(path(condition).is_err(), "{condition}");
+        }
+        for query in [
+            "SELECT * FROM document.n LIMIT 5; SELECT 1",
+            "SELECT a AS 5 FROM document.n",
+            "SELECT 5 FROM document.n",
+            "SELECT a. FROM document.n",
+            "SELECT * FROM document.n AS 5",
+            "SELECT * FROM document.n JOIN graph.g ON GRAPH_CONNECTED(a, 'KNOWS', x)",
+            "MULTIMODAL { DOCUMENT: SELECT } LIMIT x",
+        ] {
+            assert!(UQLParser::new().parse(query).is_err(), "{query}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn tokenize_covers_comments_literals_keywords_and_error_paths() -> Result<()> {
         let parser = UQLParser::new();
@@ -2148,7 +2238,7 @@ mod tests {
                 "graph_connected",
             ),
             (
-                "SELECT * FROM graph.items WHERE GRAPH_TRAVERSE(src, 99, 4)",
+                "SELECT * FROM graph.items WHERE GRAPH_TRAVERSE(src, 'KNOWS', 'LIKES', 4)",
                 "graph_traverse",
             ),
             (
@@ -2196,7 +2286,7 @@ mod tests {
                         edge_types, depth, ..
                     },
                 ) => {
-                    assert!(edge_types.is_empty());
+                    assert_eq!(edge_types, &["KNOWS", "LIKES"]);
                     assert_eq!(*depth, 4);
                 }
                 ("json_path", Condition::JsonPath { path, value, .. }) => {
@@ -2301,6 +2391,77 @@ mod tests {
             assert_eq!(query.limit, Some(3));
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_quote_inside_a_text_is_doubled_or_escaped() -> Result<()> {
+        for (written, meant) in [
+            ("'it''s'", "it's"),
+            ("'it\\'s'", "it's"),
+            ("'a \"b\"'", "a \"b\""),
+            ("\"a \"\"b\"\"\"", "a \"b\""),
+            ("'C:\\\\dir\\n'", "C:\\dir\\n"),
+            ("''", ""),
+        ] {
+            let tokens = UQLParser::new().tokenize(written)?;
+            let expected = [Token::StringLit(meant.to_string()), Token::Eof];
+            assert_eq!(tokens, expected, "{written}");
+        }
+        for path in [r"$['a''][''b']", r"$['a\'][\'b']"] {
+            let query = format!("SELECT * FROM document.a WHERE {path} = 1");
+            let read = format!("{:?}", UQLParser::new().parse(&query)?);
+            assert!(read.contains("$['a''][''b']"), "one name: {read}");
+        }
+        Ok(())
+    }
+
+    /// `AND` binds closer than `OR`, wherever each stands.
+    #[test]
+    fn or_keeps_the_ands_beside_it_together() {
+        for (text, expected) in [
+            ("a = 1 AND b = 2", "a & b"),
+            ("a = 1 OR b = 2", "a | b"),
+            ("a = 1 OR b = 2 AND c = 3", "a | (b & c)"),
+            ("a = 1 AND b = 2 OR c = 3", "(a & b) | c"),
+            ("(a = 1 OR b = 2) AND c = 3", "(a | b) & c"),
+        ] {
+            let query = format!("SELECT * FROM document.notes WHERE {text}");
+            let Ok(UQLStatement::Select(select)) = UQLParser::new().parse(&query) else {
+                panic!("{query}: not a SELECT");
+            };
+            let read = select.where_clause.expect("a WHERE clause");
+            assert_eq!(shape(&read.conditions, &read.logic), expected, "{text}");
+        }
+    }
+
+    fn shape(conditions: &[Condition], logic: &LogicOperator) -> String {
+        let sign = if *logic == LogicOperator::And {
+            " & "
+        } else {
+            " | "
+        };
+        let parts = conditions.iter().map(|condition| match condition {
+            Condition::Comparison { field, .. } => field.clone(),
+            Condition::Nested { conditions, logic } => {
+                format!("({})", shape(conditions, logic))
+            }
+            other => panic!("{other:?}"),
+        });
+        parts.collect::<Vec<_>>().join(sign)
+    }
+
+    #[test]
+    fn document_is_a_column_and_a_source() {
+        let read = |text: &str| match UQLParser::new().parse(text) {
+            Ok(UQLStatement::Select(select)) => select,
+            other => panic!("{text}: {other:?}"),
+        };
+        for source in ["document.notes", "Documents . notes", "docs.notes"] {
+            let select = read(&format!("SELECT id, document FROM {source}"));
+            assert_eq!(select.columns, ["id", "document"]);
+            assert_eq!(select.from.model, DataModel::Document, "{source}");
+            assert_eq!(select.from.collection, "notes");
+        }
     }
 
     #[test]

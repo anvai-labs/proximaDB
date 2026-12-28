@@ -1,12 +1,12 @@
 //! # Prepared Statements Module
 //!
-//! Provides prepared statement support for ProximaDB, enabling the "parse once, execute many"
+//! Provides prepared statement support for ProximaDB, enabling the "prepare once, execute many"
 //! pattern that is essential for high-performance agentic AI workloads.
 //!
 //! ## Key Features
 //!
 //! - **Thread-safe statement cache**: Uses DashMap for concurrent access
-//! - **Parse once, execute many**: Avoids repeated parsing overhead
+//! - **Prepare once, execute many**: A client sends the text once, then only values
 //! - **Parameter binding**: Safe query execution with bound parameters
 //! - **TTL-based expiration**: Automatic cleanup of unused statements
 //!
@@ -62,16 +62,11 @@
 //! db.drop_prepared(&stmt_id)?;
 //! ```
 //!
-//! ## Performance Benefits
+//! ## What is saved
 //!
-//! | Operation | Without Prepared | With Prepared |
-//! |-----------|------------------|---------------|
-//! | Parse     | ~1ms per query   | Once only     |
-//! | Optimize  | ~2-5ms per query | Once only     |
-//! | Execute   | Full pipeline    | Execute only  |
-//!
-//! For agentic AI workloads with repetitive query patterns, prepared statements
-//! can provide 5-10x speedup.
+//! The client does not send the text again. The server saves nothing: preparing only looks
+//! for parameters and source functions, so a mistake in the SQL shows when it runs. Executing
+//! puts the values into the text, which is then parsed and planned like any other statement.
 
 pub mod statement;
 

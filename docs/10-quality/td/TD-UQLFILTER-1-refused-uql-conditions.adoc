@@ -1,0 +1,70 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-UQLFILTER-1: UQL refuses `OR`, `LIKE`, `JOIN`, `ORDER BY` and a filter beside `VECTOR_SIMILAR`
+
+:status: Open
+:owner: query
+:created: 2026-12-27
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open. The forms are errors since 2026-12-27; none is evaluated.** Before that the answer was wrong without an error.
+| Component | `uql_to_federated_sql` (`src/query/unified_query_port_impl.rs`)
+| Relates to | TD-EMBFILTER-1
+|===
+
+== Defect
+
+`POST /api/v2/query` answers 400 for these. The last column is what a run showed before the change.
+
+[cols="3,2,3", options="header"]
+|===
+| Part of the query | Why it is refused | Before
+| `a = 1 OR b = 2 AND c = 3`, and any other `OR` | `DOCUMENT_QUERY` has no `OR` | Read as three conditions joined with `AND`; a plain `OR` was an error already
+| `t LIKE '%note%'` | `DOCUMENT_QUERY` has no pattern match | `CONTAINS`, which looks for a member of a list: no document
+| `VECTOR_SIMILAR(...) AND $.kind = 'x'` | `VECTOR_SEARCH` takes no filter | The second condition was dropped: every row
+| `VECTOR_DISTANCE(...) < d` | `VECTOR_SEARCH` returns a score, not a distance | The limit was dropped: every row
+| `VECTOR_SIMILAR` in parentheses, after `NOT` or in an `OR` group | `VECTOR_SEARCH` takes the one condition | 500: the text went to SQL, which has no such table
+| `n = 1.2.3`, a text whose quote is not closed | It is neither UQL nor SQL; the error gives both reasons | `n = 0`; the text up to the end. `'C:\dir\'` is not closed for UQL either; SQL can read it, so the error is SQL's
+| Text after `;` | One query is one statement. A second `SELECT` there is refused as not read-only | Ignored
+| `EXPLAIN`, `MULTIMODAL`, a graph as the source | None is carried out by this route | `EXPLAIN`: the rows of the query (by reading); the others: 500
+| `VECTOR_SIMILAR(embedding, ?, ?)`, and any other query with a call of `VECTOR_SIMILAR` that UQL cannot read | SQL has no such function, so UQL's reason is given | The threshold 0.8 was made up (by reading)
+| `z.embedding` or `embedding.*` in `VECTOR_SIMILAR` | It names no vector of the source | The part was dropped (by reading)
+| `WHERE`, a column list or an alias over logs | Not carried into the SQL | Dropped (by reading). The query route does not reach the log store (TD-OBSSTORE-1)
+| `a = b` | A comparison is with a value | `b` was taken for a text (by reading)
+| `$['a''b']` | A quote or a backslash in a bracketed name would change the path | The path was written with it (by reading)
+| `JOIN`, `ORDER BY`, `OFFSET`, `FUSION` | Not carried into the SQL that UQL is rewritten to | Dropped: the answer was the one without it
+| Columns other than `id`, `score` (vector) or `id`, `document` (document), and an alias in a document query | The same | All columns; a path with the alias matched nothing (by reading)
+|===
+
+== Direction
+
+UQL takes no new features (ADR-105 D8), so an error is the fix for now, and SQL and the search route of REST
+take the filter. If UQL is developed further, `VECTOR_SEARCH` and `DOCUMENT_QUERY` need the forms first.
+The parser reads `AND` as binding closer than `OR`.
+
+The lowering names every part of the parsed `SELECT` one by one, so a part added to the parser does not compile
+there until it is carried or refused. The number in `VECTOR_SIMILAR` was dropped too; it is applied now, as the
+lowest score of a hit.
+
+== Also open, by reading
+
+* A query that UQL cannot read and SQL can goes to SQL, because this route takes plain SQL too. With a UQL source
+  such as `document.notes` the answer is then an error about a missing table, not about the UQL.
+* An error names the token that was found, not its position: the tokens carry none.
+* `WHERE id = 'd1'` on a document source means a field `id` in the body, not the id of the document.
+* The functions of `crates/query/proximadb-uql/src/uql.rs` that build a `MultiModelQuery` use placeholders, such as
+  a vector of zeros and a depth of 2. No caller outside the crate was found.
+
+* `metrics.x` and `traces.x` are read as logs of the namespace `x`. The query route does not reach the log store
+  (TD-OBSSTORE-1), so there are no rows to be wrong about yet.
+* The field name in `VECTOR_SIMILAR` is not looked up, because a record has one vector: `VECTOR_SIMILAR(no_such_field, ...)`
+  searches it.
+* `path`, `logs`, `metrics`, `distance` and `order` are keywords: as a plain field the query goes to SQL, and `$.path` works.
+  `VECTOR_SIMILAR(vector, ...)` is refused for the same reason (run in the parser on 1b2b31765).
+* `IS NULL`, `BETWEEN`, `1e5`, `a.b.c` and `$.my-field` are not read as UQL and go to SQL.
+* `o.orders` and `d.orders` are read as logs and documents, so a SQL schema of such a name is not reached by this route.
+* `MULTIMODAL` keeps the last of two components of one model; it is refused before that matters.
+* The docstring of `execute_unified_query` in the Python binding of the embedded library shows a filter
+  beside `VECTOR_SIMILAR`. Whether that call accepts it was not run.

@@ -37,6 +37,9 @@
 //!
 //! ## Query Examples
 //!
+//! What the grammar reads. The server refuses a condition, `JOIN` or `ORDER BY`
+//! beside a vector search (TD-UQLFILTER-1); see [`uql`].
+//!
 //! ```sql
 //! -- Hybrid vector + document query
 //! SELECT * FROM products

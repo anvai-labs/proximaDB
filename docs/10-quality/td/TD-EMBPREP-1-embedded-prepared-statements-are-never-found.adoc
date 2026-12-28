@@ -1,0 +1,23 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-EMBPREP-1: a prepared statement of the embedded library is never found again
+
+:status: Open
+:owner: embedded
+:created: 2026-12-28
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.** Found by a review, by reading; not run.
+| Component | `crates/binding/proximadb-embedded/src/lib.rs`
+| Relates to | TD-FEDWHERE-1
+|===
+
+`prepare_statement`, `prepare_statement_with_ttl`, `execute_prepared`, `execute_prepared_typed` and `drop_prepared` in
+`crates/binding/proximadb-embedded/src/lib.rs` each make a `PreparedStatementCache` of their own and drop it when they return.
+So the id that `prepare_statement` gives is unknown to the next call, which answers "not found". A comment there says so:
+"create a cache per call (in production, this would be stored in shared_services)".
+
+*Fix:* one cache in the database handle, as `UnifiedQueryPortImpl` keeps one for REST; and a test that prepares, executes twice with other
+values, and drops.

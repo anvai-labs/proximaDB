@@ -37,6 +37,14 @@ Vector search, `query_documents` and `DOCUMENT_QUERY` now read a filter in one w
 - In a vector search, `year = 2026` compares with a number and `year = '2026'` with text;
   before, both compared with text. The Python client writes each value with its own type.
 - `x = null` in a UQL document query is an error; it compared with the text `null`.
+- UQL refuses with 400 what it does not apply (TD-UQLFILTER-1). A condition beside
+  `VECTOR_SIMILAR`, `JOIN`, `ORDER BY`, `OFFSET` and `FUSION` were dropped, `OR` before
+  `AND` was read as `AND`, and `LIKE` found nothing. The threshold of `VECTOR_SIMILAR`
+  is applied now, as the lowest score of a hit. A number such as `1.2.3`, a quote that
+  is not closed, text after `;`, `EXPLAIN`, a threshold given as `?` and a name in place
+  of a value are errors; they were read as something else or dropped. In a text, `''`
+  and `\'` are a quote and `\\` is one backslash. To filter a vector search, use the
+  search route of REST or SQL over pgwire.
 - **The outer `WHERE` of a federated query** (`SELECT ... FROM DOCUMENT_QUERY(...)`,
   `VECTOR_SEARCH(...)`, `LOGS(...)` and the others) was ignored unless it was one plain
   comparison, and every row came back. Conditions joined with `AND` are applied now.
