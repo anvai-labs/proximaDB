@@ -66,6 +66,8 @@ pub enum AlgebraError {
     #[error("HAVING clause must produce Boolean, got {actual:?}")]
     NonBooleanHaving { actual: ProximaType },
 
+    /// An aggregate's outputs contain a name twice. A plain projection may: as in
+    /// PostgreSQL, `SELECT a.id, b.id` has two columns called `id`.
     #[error("Project outputs contain duplicate name {name:?}")]
     DuplicateProjectName { name: String },
 
@@ -715,13 +717,11 @@ impl LogicalNode {
             LogicalNode::Project { input, outputs } => {
                 input.validate()?;
                 let schema = input.output_schema();
-                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                // Two outputs may have one name, as in PostgreSQL (`SELECT a.id,
+                // b.id`): each is evaluated by its position. A name that is
+                // twice in a schema names no column of it for whatever looks a
+                // column up by name above the projection.
                 for out in outputs {
-                    if !seen.insert(out.name.as_str()) {
-                        return Err(AlgebraError::DuplicateProjectName {
-                            name: out.name.clone(),
-                        });
-                    }
                     out.expr.type_check(&schema)?;
                 }
                 Ok(())
@@ -1214,20 +1214,22 @@ mod tests {
     }
 
     #[test]
-    fn project_rejects_duplicate_output_names() {
+    fn project_allows_two_outputs_of_one_name() {
+        // PostgreSQL: `SELECT a.id, b.id` has two columns called `id`.
         let schema = users_schema();
         let id_ref = schema.resolve_column("id").unwrap();
         let n = LogicalNode::Project {
             input: Box::new(scan_users()),
             outputs: vec![
-                NamedExpr::new("x", Expr::column(id_ref.clone())),
-                NamedExpr::new("x", Expr::column(id_ref)),
+                NamedExpr::new("id", Expr::column(id_ref.clone())),
+                NamedExpr::new("id", Expr::column(id_ref)),
             ],
         };
-        assert!(matches!(
-            n.validate(),
-            Err(AlgebraError::DuplicateProjectName { .. })
-        ));
+        assert!(n.validate().is_ok());
+        let out = n.output_schema();
+        assert_eq!(out.columns.len(), 2);
+        assert_eq!(out.columns[0].name, "id");
+        assert_eq!(out.columns[1].name, "id");
     }
 
     // --- Join --------------------------------------------------------

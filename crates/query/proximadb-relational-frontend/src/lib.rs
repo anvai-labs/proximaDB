@@ -3425,14 +3425,28 @@ impl Scope {
     }
 
     fn from_schema(schema: &RelationalSchema) -> Self {
-        // No table alias context (e.g. post-projection scope).
+        // No table alias context (e.g. post-projection scope). Two outputs of one
+        // name (`SELECT a.id, b.id`, as PostgreSQL allows) name no column for a
+        // reference above them: each gets a qualifier of its own, so that a lookup
+        // by that name is ambiguous there.
+        let mut seen = std::collections::HashSet::new();
+        let twice: std::collections::HashSet<&str> = schema
+            .columns
+            .iter()
+            .filter(|c| !seen.insert(c.name.as_str()))
+            .map(|c| c.name.as_str())
+            .collect();
         Self {
             columns: schema
                 .columns
                 .iter()
                 .enumerate()
                 .map(|(i, c)| ScopeColumn {
-                    table: String::new(),
+                    table: if twice.contains(c.name.as_str()) {
+                        format!("\u{1}{i}")
+                    } else {
+                        String::new()
+                    },
                     column: c.clone(),
                     ordinal: i,
                     qualified_only: false,
@@ -5993,6 +6007,36 @@ mod td_rel_lower_order_by {
                 ),
                 Err(FrontendError::InvalidLiteral(_)),
             ));
+        }
+    }
+
+    /// PostgreSQL answers rows for two outputs of one name (`SELECT a.id, b.id`), and
+    /// refuses a reference to that name above them (42702). The plan keeps both
+    /// outputs; a position names one; the name, with or without a qualifier, is ambiguous.
+    #[test]
+    fn two_outputs_of_one_name_lower_and_that_name_is_ambiguous_above() {
+        let sql = "SELECT a.id, b.name AS id FROM users a JOIN users b ON a.id = b.id";
+        let LogicalNode::Project { outputs, .. } =
+            lower_sql(sql, &catalog()).expect("two outputs of one name lower")
+        else {
+            panic!("expected a projection");
+        };
+        let names: Vec<_> = outputs.iter().map(|out| out.name.as_str()).collect();
+        assert_eq!(names, ["id", "id"]);
+        assert_ne!(outputs[0].expr, outputs[1].expr, "two different columns");
+        let first = outputs[0].expr.clone();
+        let LogicalNode::Sort { keys, .. } = lower_sql(&format!("{sql} ORDER BY 1"), &catalog())
+            .expect("a position names the first output")
+        else {
+            panic!("expected a sort");
+        };
+        assert_eq!(keys[0].expr, first);
+        for reference in ["ORDER BY id", "ORDER BY a.id", "ORDER BY \"id\""] {
+            let lowered = lower_sql(&format!("{sql} {reference}"), &catalog());
+            assert!(
+                matches!(lowered, Err(FrontendError::AmbiguousColumn(_))),
+                "{reference}"
+            );
         }
     }
 
