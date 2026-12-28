@@ -1,0 +1,67 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-METCOST-1: what the metering of a query's cost does not see
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (2026-12-28).** Filed from a review of the vector search cost study, for the release after 0.8.1. Four gaps, each read in the code and none losing rows.
+| Priority | **P2**: the cost record that the roadmap asks of each step, and its rule for calling M1 economical, need these; no query answers wrongly without them.
+| Component | `src/metrics/consumption_metrics.rs`, `crates/modalities/proximadb-observability-engine/src/io_trace.rs`, `src/network/middleware/metrics.rs`, `src/metrics/metering_writer.rs`, `src/storage/engines/nova`, `src/storage/engines/helix`
+| Relates to | ADR-100 (the provider request meter at the HTTP boundary), ADR-105 (the economics gate), TD-METERDIR-1, the cost rule of `docs/current/ROADMAP.adoc`
+|===
+
+Everything below was read on `develop` at `10b94dff8`. Line numbers are of that commit.
+
+== 1. A foreground query cannot be told from its tenant's flush and compaction
+
+The provider ledger reaches the counters as
+`proximadb_object_store_provider_requests_total{tenant_id,reason,provider,kind,status}` and
+`..._provider_bytes_total{tenant_id,reason,provider,direction,tier}`
+(`src/metrics/consumption_metrics.rs:93-105`, `:839-869`). A flush and a compaction open a
+collection scope (`src/storage/engines/sst/compaction.rs:2193`, `:2447`;
+`src/storage/engines/helix/compaction.rs:865`), and a collection scope is owned as the tenant:
+`provider_scope_labels` gives a tenant the pair `(tenant, "")` (`src/metrics/consumption_metrics.rs:706`).
+So their requests land on the same labels as a foreground query's, with an empty `reason`. The
+route, `"bg:flush"` or `"rest.v2.records.search"`, is written only to the log line of the
+`io-trace` feature (`io_trace.rs:2009-2013`, `:2799`), to no counter and to no durable record.
+`provider_only = background` (`io_trace.rs:2822`) leaves only that scope's read meters out; its
+provider entries are counted the same way (`consumption_metrics.rs:872`).
+
+Startup, the catalog root, the WAL manifest, the event log and the metering writes do separate:
+they open an operator scope and land on `_operator/<reason>` (`io_trace.rs:2675-2693`).
+
+== 2. The durable metering record persists one measure
+
+The counters of section 1 and the read, write and result meters are in memory. The durable writer
+persists only the resident bytes, the storage measure (`src/metrics/metering_writer.rs:53-66`).
+A restart loses the rest, and so does a reader of the record that is not this process.
+
+== 3. Result bytes are counted over REST only when chargeable
+
+`proximadb_kou_bytes_total{tenant,kou_locality,direction}` with `direction="result"`
+(`consumption_metrics.rs:182`) is written by pgwire for every answer
+(`src/network/postgres/protocol.rs:10173-10179`). The REST middleware writes it only when the
+client's locality is chargeable (`src/network/middleware/metrics.rs:88-93`): an answer sent to a
+client in the same region is not counted. The cost record of a statement served over REST then
+lacks its result bytes.
+
+== 4. Only SST writes into the query-scoped trace
+
+SST records each ranged GET of a segment (`src/storage/engines/sst/segment_format.rs:4037`). No
+`io_trace::record_` call exists under `src/storage/engines/nova` or `src/storage/engines/helix`.
+A query on NOVA or HELIX has no get count, no bytes by tier and no stage timers in its trace, so
+the scheduler's cost model (`src/query/route_cost_model.rs:654-668`) and the trace's envelope say
+nothing about what such a query fetched.
+
+== Acceptance
+
+. A consumer of the provider counters can select the requests of foreground queries apart from the
+  flush and the compaction of the same tenant: the scope of a flush or a compaction carries a
+  reason, as the operator scopes do, and a test shows both lines for one tenant.
+. The durable metering record carries the request, byte and result measures with the resident
+  bytes, and a reader in another process finds them after a restart.
+. An answer over REST to a client in the same region is counted in the result bytes, or the
+  record says why it is not charged; a test shows which.
+. A query on NOVA and a query on HELIX have the same measures in their trace as one on SST, and a
+  test of each engine reads them.
