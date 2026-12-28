@@ -449,14 +449,12 @@ impl ProximaBlockMetadata {
         for _ in 0..col_count {
             cursor.read_exact(&mut u32_buf)?;
             let name_len = u32::from_le_bytes(u32_buf) as usize;
-            let mut name_bytes = vec![0u8; name_len];
-            cursor.read_exact(&mut name_bytes)?;
+            let name_bytes = read_section(&mut cursor, name_len)?;
             let key_name = String::from_utf8(name_bytes)?;
 
             cursor.read_exact(&mut u32_buf)?;
             let stat_name_len = u32::from_le_bytes(u32_buf) as usize;
-            let mut stat_name_bytes = vec![0u8; stat_name_len];
-            cursor.read_exact(&mut stat_name_bytes)?;
+            let stat_name_bytes = read_section(&mut cursor, stat_name_len)?;
             let stat_name = String::from_utf8(stat_name_bytes)?;
 
             cursor.read_exact(&mut u32_buf)?;
@@ -505,8 +503,7 @@ impl ProximaBlockMetadata {
         // Quantization stats
         cursor.read_exact(&mut u32_buf)?;
         let q_len = u32::from_le_bytes(u32_buf) as usize;
-        let mut q_bytes = vec![0u8; q_len];
-        cursor.read_exact(&mut q_bytes)?;
+        let q_bytes = read_section(&mut cursor, q_len)?;
         let quantization_stats = bincode::deserialize(&q_bytes)?;
 
         cursor.read_exact(&mut u64_buf)?;
@@ -1077,6 +1074,107 @@ pub struct BlockLocation {
     pub block_offset: u64,
     pub record_offset: u32,
     pub estimated_load_time_ms: f32,
+}
+
+/// Fails when the bytes behind `cursor` cannot hold `count` entries of at least `each`
+/// bytes. A count that is read from stored bytes passes here before memory is reserved
+/// for it: in a damaged block it can be any number.
+fn ensure_room<T: AsRef<[u8]>>(
+    cursor: &std::io::Cursor<T>,
+    count: usize,
+    each: usize,
+) -> anyhow::Result<()> {
+    let left = (cursor.get_ref().as_ref().len() as u64).saturating_sub(cursor.position());
+    anyhow::ensure!(
+        count as u64 <= left / each as u64,
+        "damaged block: {count} entries of {each} bytes or more in the {left} bytes left"
+    );
+    Ok(())
+}
+
+/// The next `len` bytes.
+fn read_section<T: AsRef<[u8]>>(
+    cursor: &mut std::io::Cursor<T>,
+    len: usize,
+) -> anyhow::Result<Vec<u8>> {
+    ensure_room(cursor, len, 1)?;
+    let mut section = vec![0u8; len];
+    std::io::Read::read_exact(cursor, &mut section)?;
+    Ok(section)
+}
+
+/// The next section, behind its length.
+fn read_sized_section<T: AsRef<[u8]>>(cursor: &mut std::io::Cursor<T>) -> anyhow::Result<Vec<u8>> {
+    let mut len_bytes = [0u8; 4];
+    std::io::Read::read_exact(cursor, &mut len_bytes)?;
+    read_section(cursor, u32::from_le_bytes(len_bytes) as usize)
+}
+
+/// A column with gaps: one byte per row that says if it has a value, then the values.
+fn read_sparse_column<T: AsRef<[u8]>, V>(
+    cursor: &mut std::io::Cursor<T>,
+    decode: impl Fn(&[u8]) -> Vec<V>,
+) -> anyhow::Result<Vec<Option<V>>> {
+    let present = read_sized_section(cursor)?;
+    let mut values = decode(&read_sized_section(cursor)?).into_iter();
+    let row = |present: u8| if present == 1 { values.next() } else { None };
+    Ok(present.into_iter().map(row).collect())
+}
+
+/// The two bytes that name the layout of the vectors, and the encoding version after them.
+fn read_layout_marker<T: AsRef<[u8]>>(
+    cursor: &mut std::io::Cursor<T>,
+    layout: &str,
+    expected: [u8; 2],
+) -> anyhow::Result<()> {
+    let mut head = [0u8; 3];
+    std::io::Read::read_exact(cursor, &mut head)?;
+    let [first, second, version] = head;
+    anyhow::ensure!(
+        [first, second] == expected,
+        "Invalid {layout} marker: expected {expected:?}, got {:?}",
+        [first, second]
+    );
+    trace!(" [DECODE] {layout}: encoding version 0x{version:02X}");
+    Ok(())
+}
+
+/// The body of a block whose fields are compressed as one: algorithm, length, bytes.
+fn read_compressed_block<T: AsRef<[u8]>>(
+    cursor: &mut std::io::Cursor<T>,
+) -> anyhow::Result<std::io::Cursor<Vec<u8>>> {
+    use proximadb_compression::{CompressionAlgorithm, CompressionContext, decompress};
+    // Read compression algorithm marker
+    let mut compression_marker = [0u8; 1];
+    std::io::Read::read_exact(cursor, &mut compression_marker)?;
+    let compression_algorithm = match compression_marker[0] {
+        0x00 => CompressionAlgorithm::None,
+        0x10 => CompressionAlgorithm::Lz4,
+        0x11 => CompressionAlgorithm::Zstd,
+        0x12 => CompressionAlgorithm::Snappy,
+        0x13 => CompressionAlgorithm::Gzip,
+        _ => {
+            return Err(anyhow::anyhow!(
+                "Unknown compression algorithm marker: 0x{:02X}",
+                compression_marker[0]
+            ));
+        }
+    };
+
+    let block_data = read_sized_section(cursor)?;
+
+    // Decompress block if needed
+    let block = if compression_algorithm != CompressionAlgorithm::None {
+        decompress(
+            &block_data,
+            compression_algorithm,
+            CompressionContext::Block,
+        )
+        .map_err(|e| anyhow::anyhow!("Block decompression failed: {}", e))?
+    } else {
+        block_data
+    };
+    Ok(std::io::Cursor::new(block))
 }
 
 impl ProximaDataBlock {
@@ -2680,8 +2778,7 @@ impl ProximaDataBlock {
         let vector_data_len = u32::from_le_bytes(vector_len_bytes) as usize;
         trace!("[DECODE] Vector data length: {} bytes", vector_data_len);
 
-        let mut vector_data = vec![0u8; vector_data_len];
-        cursor.read_exact(&mut vector_data)?;
+        let vector_data = read_section(&mut cursor, vector_data_len)?;
 
         // Detect encoding strategy and decode accordingly
         trace!("[DECODE] Checking vector data format...");
@@ -2781,6 +2878,7 @@ impl ProximaDataBlock {
             id_len_bytes
         );
 
+        ensure_room(&cursor, id_dict_len, 4)?;
         let mut id_dictionary = Vec::with_capacity(id_dict_len);
         for i in 0..id_dict_len {
             let mut id_str_len_bytes = [0u8; 4];
@@ -2791,8 +2889,7 @@ impl ProximaDataBlock {
                 i, id_str_len, id_str_len_bytes
             );
 
-            let mut id_bytes = vec![0u8; id_str_len];
-            cursor.read_exact(&mut id_bytes)?;
+            let id_bytes = read_section(&mut cursor, id_str_len)?;
             let id_string = String::from_utf8(id_bytes)?;
             trace!("[DECODE] ID[{}]: '{}'", i, id_string);
             id_dictionary.push(id_string.clone());
@@ -2816,8 +2913,7 @@ impl ProximaDataBlock {
             encoded_id_len_bytes
         );
 
-        let mut encoded_id_data = vec![0u8; encoded_id_len];
-        cursor.read_exact(&mut encoded_id_data)?;
+        let encoded_id_data = read_section(&mut cursor, encoded_id_len)?;
         trace!(
             "[DECODE] Position {}: Finished reading entire ID section (dictionary + indices)",
             cursor.position()
@@ -2883,8 +2979,7 @@ impl ProximaDataBlock {
                 "[DECODE] Metadata key[{}] name length: {} (bytes: {:?})",
                 i, key_len, key_len_bytes
             );
-            let mut key_name_bytes = vec![0u8; key_len];
-            cursor.read_exact(&mut key_name_bytes)?;
+            let key_name_bytes = read_section(&mut cursor, key_len)?;
             let key_name = String::from_utf8_lossy(&key_name_bytes).to_string();
             trace!(
                 "[DECODE] Metadata key[{}] name: '{}' (read {} bytes)",
@@ -2899,8 +2994,7 @@ impl ProximaDataBlock {
                 "[DECODE] Metadata key[{}] bitmap length: {} (bytes: {:?})",
                 i, bitmap_len, bitmap_len_bytes
             );
-            let mut bitmap_bytes = vec![0u8; bitmap_len];
-            cursor.read_exact(&mut bitmap_bytes)?;
+            let bitmap_bytes = read_section(&mut cursor, bitmap_len)?;
             trace!(
                 "[DECODE] Metadata key[{}] bitmap: read {} bytes",
                 i, bitmap_len
@@ -2931,8 +3025,7 @@ impl ProximaDataBlock {
 
                 // Read compressed bytes (total_len - 1 for marker)
                 let compressed_len = values_len - 1;
-                let mut compressed_bytes = vec![0u8; compressed_len];
-                cursor.read_exact(&mut compressed_bytes)?;
+                let compressed_bytes = read_section(&mut cursor, compressed_len)?;
 
                 // Decompress using algorithm from marker
                 decompress(
@@ -2963,8 +3056,7 @@ impl ProximaDataBlock {
                     // Null value
                     sparse_values.push(None);
                 } else {
-                    let mut val_bytes = vec![0u8; val_len];
-                    values_cursor.read_exact(&mut val_bytes)?;
+                    let val_bytes = read_section(&mut values_cursor, val_len)?;
                     let node = Self::decode_property(&val_bytes)
                         .map_err(|e| anyhow::anyhow!("property '{key_name}': {e}"))?;
                     sparse_values.push(Some(node));
@@ -3068,8 +3160,7 @@ impl ProximaDataBlock {
         );
 
         // Read and decode timestamp bytes
-        let mut timestamp_bytes = vec![0u8; timestamp_len];
-        cursor.read_exact(&mut timestamp_bytes)?;
+        let timestamp_bytes = read_section(&mut cursor, timestamp_len)?;
         trace!("[DECODE] Read timestamps: {} bytes", timestamp_len);
 
         // Decode timestamps using ProximaCodec (migrated from old decoder)
@@ -3096,26 +3187,17 @@ impl ProximaDataBlock {
         cursor.read_exact(&mut source_dict_len_bytes)?;
         let source_dict_len = u32::from_le_bytes(source_dict_len_bytes) as usize;
 
+        ensure_room(&cursor, source_dict_len, 4)?;
         let mut source_dictionary = Vec::with_capacity(source_dict_len);
         for i in 0..source_dict_len {
-            let mut source_str_len_bytes = [0u8; 4];
-            cursor.read_exact(&mut source_str_len_bytes)?;
-            let source_str_len = u32::from_le_bytes(source_str_len_bytes) as usize;
-
-            let mut source_bytes = vec![0u8; source_str_len];
-            cursor.read_exact(&mut source_bytes)?;
+            let source_bytes = read_sized_section(&mut cursor)?;
             let source_string = String::from_utf8(source_bytes)?;
             source_dictionary.push(source_string);
             trace!("[DECODE] Source dict[{}]: '{}'", i, source_dictionary[i]);
         }
 
         // Read data length
-        let mut encoded_source_len_bytes = [0u8; 4];
-        cursor.read_exact(&mut encoded_source_len_bytes)?;
-        let encoded_source_len = u32::from_le_bytes(encoded_source_len_bytes) as usize;
-
-        let mut encoded_source_data = vec![0u8; encoded_source_len];
-        cursor.read_exact(&mut encoded_source_data)?;
+        let encoded_source_data = read_sized_section(&mut cursor)?;
 
         // Use record_count from header instead of storing redundant count
         let decoded_source_indices: Vec<i64> = match codec.decode_i64(&encoded_source_data) {
@@ -3154,33 +3236,10 @@ impl ProximaDataBlock {
         let decoded_versions = if version_type == 0 {
             vec![None; record_count] // All None
         } else {
-            // Has values - sparse format
-            let mut bitmap_len_bytes = [0u8; 4];
-            cursor.read_exact(&mut bitmap_len_bytes)?;
-            let bitmap_len = u32::from_le_bytes(bitmap_len_bytes) as usize;
-            let mut bitmap = vec![0u8; bitmap_len];
-            cursor.read_exact(&mut bitmap)?;
-
-            let mut values_len_bytes = [0u8; 4];
-            cursor.read_exact(&mut values_len_bytes)?;
-            let values_len = u32::from_le_bytes(values_len_bytes) as usize;
-            let mut values_data = vec![0u8; values_len];
-            cursor.read_exact(&mut values_data)?;
-
-            // Use native u32 codec support (internally delegates to i64)
-            let values = codec.decode_u32(&values_data).unwrap_or_default();
-
-            let mut result = Vec::new();
-            let mut value_idx = 0;
-            for &present in &bitmap {
-                if present == 1 && value_idx < values.len() {
-                    result.push(Some(values[value_idx]));
-                    value_idx += 1;
-                } else {
-                    result.push(None);
-                }
-            }
-            result
+            // Uses the native u32 codec support (internally delegates to i64)
+            read_sparse_column(&mut cursor, |data| {
+                codec.decode_u32(data).unwrap_or_default()
+            })?
         };
 
         // Quantized vectors removed - internalized in storage
@@ -3191,8 +3250,7 @@ impl ProximaDataBlock {
         let metadata_len = u32::from_le_bytes(metadata_len_bytes) as usize;
         trace!("[DECODE] Block metadata length: {} bytes", metadata_len);
 
-        let mut metadata_bytes = vec![0u8; metadata_len];
-        cursor.read_exact(&mut metadata_bytes)?;
+        let metadata_bytes = read_section(&mut cursor, metadata_len)?;
         let metadata = ProximaBlockMetadata::deserialize(&metadata_bytes)?;
         trace!("[DECODE] Block metadata deserialized successfully");
 
@@ -4193,15 +4251,12 @@ impl ProximaDataBlock {
 
                 // Read remaining compressed data (no size prefixes)
                 let remaining_bytes = data.len() - cursor.position() as usize;
-                let mut compressed_data = vec![0u8; remaining_bytes];
-                cursor.read_exact(&mut compressed_data)?;
+                let compressed_data = read_section(&mut cursor, remaining_bytes)?;
                 decompress(&compressed_data, algorithm, CompressionContext::Block)?
             } else {
                 // Uncompressed vector field - read all remaining data
                 let remaining_bytes = data.len() - cursor.position() as usize;
-                let mut vector_data = vec![0u8; remaining_bytes];
-                cursor.read_exact(&mut vector_data)?;
-                vector_data
+                read_section(&mut cursor, remaining_bytes)?
             };
 
             // Decode Proxima encoded data with fallback handling
@@ -4278,8 +4333,7 @@ impl ProximaDataBlock {
             // Fallback to raw decoding
             let bytes_per_vector = dimension * 4;
             for i in 0..vector_count {
-                let mut vector_bytes = vec![0u8; bytes_per_vector];
-                cursor.read_exact(&mut vector_bytes)?;
+                let vector_bytes = read_section(&mut cursor, bytes_per_vector)?;
                 let vector: Vec<f32> = bytemuck::cast_slice(&vector_bytes).to_vec();
 
                 records.push(Self::decoded_vector_record("raw data", i, vector));
@@ -4309,8 +4363,7 @@ impl ProximaDataBlock {
                 let mut len_bytes = [0u8; 4];
                 cursor.read_exact(&mut len_bytes)?;
                 let data_len = u32::from_le_bytes(len_bytes) as usize;
-                let mut data = vec![0u8; data_len];
-                cursor.read_exact(&mut data)?;
+                let data = read_section(cursor, data_len)?;
                 match codec.decode_i64(&data) {
                     Ok(values) => {
                         let result: Vec<Option<i64>> = values.into_iter().map(Some).collect();
@@ -4319,34 +4372,7 @@ impl ProximaDataBlock {
                     Err(_) => vec![None; record_count],
                 }
             }
-            2 => {
-                // Sparse storage - bitmap + values
-                let mut bitmap_len_bytes = [0u8; 4];
-                cursor.read_exact(&mut bitmap_len_bytes)?;
-                let bitmap_len = u32::from_le_bytes(bitmap_len_bytes) as usize;
-                let mut bitmap = vec![0u8; bitmap_len];
-                cursor.read_exact(&mut bitmap)?;
-
-                let mut values_len_bytes = [0u8; 4];
-                cursor.read_exact(&mut values_len_bytes)?;
-                let values_len = u32::from_le_bytes(values_len_bytes) as usize;
-                let mut values_data = vec![0u8; values_len];
-                cursor.read_exact(&mut values_data)?;
-
-                let values = codec.decode_i64(&values_data).unwrap_or_default(); // Sparse, count is in data
-
-                let mut result = Vec::new();
-                let mut value_idx = 0;
-                for &present in &bitmap {
-                    if present == 1 && value_idx < values.len() {
-                        result.push(Some(values[value_idx]));
-                        value_idx += 1;
-                    } else {
-                        result.push(None);
-                    }
-                }
-                result
-            }
+            2 => read_sparse_column(cursor, |data| codec.decode_i64(data).unwrap_or_default())?,
             _ => vec![None; record_count],
         })
     }
@@ -4607,13 +4633,7 @@ impl ProximaDataBlock {
             let group_data = if encoding_version == 0x01 {
                 // Version 0x01: Header-based compression (no per-group compression marker)
                 // Read only the data size
-                let mut data_len_bytes = [0u8; 4];
-                cursor.read_exact(&mut data_len_bytes)?;
-                let data_len = u32::from_le_bytes(data_len_bytes) as usize;
-
-                // Read data
-                let mut group_data = vec![0u8; data_len];
-                cursor.read_exact(&mut group_data)?;
+                let group_data = read_sized_section(&mut cursor)?;
 
                 // Decompress if header indicates compression
                 // All groups use the same compression algorithm uniformly
@@ -4648,8 +4668,7 @@ impl ProximaDataBlock {
                     let data_len = u32::from_le_bytes(data_len_bytes) as usize;
 
                     // Read compressed data
-                    let mut compressed_data = vec![0u8; data_len];
-                    cursor.read_exact(&mut compressed_data)?;
+                    let compressed_data = read_section(&mut cursor, data_len)?;
 
                     // Decompress using the detected algorithm
                     decompress(&compressed_data, algorithm, CompressionContext::Block)?
@@ -4659,9 +4678,7 @@ impl ProximaDataBlock {
                     cursor.read_exact(&mut data_len_bytes)?;
                     let data_len = u32::from_le_bytes(data_len_bytes) as usize;
 
-                    let mut group_data = vec![0u8; data_len];
-                    cursor.read_exact(&mut group_data)?;
-                    group_data
+                    read_section(&mut cursor, data_len)?
                 }
             };
 
@@ -4811,23 +4828,11 @@ impl ProximaDataBlock {
                 };
 
                 // Read compressed data size only
-                let mut comp_size_bytes = [0u8; 4];
-                cursor.read_exact(&mut comp_size_bytes)?;
-                let compressed_size = u32::from_le_bytes(comp_size_bytes) as usize;
-
-                // Read and decompress data
-                let mut compressed_data = vec![0u8; compressed_size];
-                cursor.read_exact(&mut compressed_data)?;
+                let compressed_data = read_sized_section(&mut cursor)?;
                 decompress(&compressed_data, algorithm, CompressionContext::Block)?
             } else {
                 // Uncompressed dimension field - read data size and data
-                let mut size_bytes = [0u8; 4];
-                cursor.read_exact(&mut size_bytes)?;
-                let data_size = u32::from_le_bytes(size_bytes) as usize;
-
-                let mut dimension_data = vec![0u8; data_size];
-                cursor.read_exact(&mut dimension_data)?;
-                dimension_data
+                read_sized_section(&mut cursor)?
             };
 
             // Decode Proxima encoded dimension data
@@ -4899,24 +4904,26 @@ impl ProximaDataBlock {
         // Decode using ProximaCodec (migrated from old decoder)
         let codec = ProximaCodec::global();
 
-        // Read all dimension data
+        // Read all dimension data; each starts with four bytes of length
+        ensure_room(&cursor, dimension, 4)?;
         let mut all_dimensions = Vec::with_capacity(dimension);
 
         for _dim_idx in 0..dimension {
             // Read length of this dimension's encoded data
-            let mut len_bytes = [0u8; 4];
-            cursor.read_exact(&mut len_bytes)?;
-            let encoded_len = u32::from_le_bytes(len_bytes) as usize;
-
-            // Read the encoded data
-            let mut encoded_data = vec![0u8; encoded_len];
-            cursor.read_exact(&mut encoded_data)?;
+            let encoded_data = read_sized_section(&mut cursor)?;
 
             // Decode this dimension's data
             let decoded = codec.decode(&encoded_data)?;
             all_dimensions.push(decoded);
         }
 
+        anyhow::ensure!(
+            dimension > 0
+                && all_dimensions
+                    .iter()
+                    .all(|column| column.len() == vector_count),
+            "damaged block: not every dimension has {vector_count} values"
+        );
         // Transpose back: from DxR to RxD
         let mut records = Vec::with_capacity(vector_count);
         for row_idx in 0..vector_count {
@@ -4945,7 +4952,6 @@ impl ProximaDataBlock {
         dimension: usize,
         vector_count: usize,
     ) -> anyhow::Result<Vec<ProximaRecord>> {
-        use proximadb_compression::{CompressionAlgorithm, CompressionContext, decompress};
         use std::io::{Cursor, Read};
         #[allow(dead_code)]
         const GROUP_SIZE: usize = 32;
@@ -4956,28 +4962,12 @@ impl ProximaDataBlock {
         );
         let mut cursor = Cursor::new(data);
 
-        // Verify GroupedBlockCompressed marker
-        let mut marker = [0u8; 2];
-        cursor.read_exact(&mut marker)?;
-        trace!(
-            " [DECODE_GB] Read marker: [{:02X}, {:02X}]",
-            marker[0], marker[1]
-        );
-        if marker != [0x47, 0x42] {
-            // "GB"
-            warn!(" [DECODE_GB] Invalid marker");
-            return Err(anyhow::anyhow!(
-                "Invalid GroupedFieldEncodedBlockCompressedVector marker: expected [0x47, 0x42], got {:?}",
-                marker
-            ));
-        }
-
-        // Read encoding version
-        let mut version = [0u8; 1];
-        cursor.read_exact(&mut version)?;
-        let encoding_version = version[0];
-        trace!(" [DECODE_GB] Encoding version: 0x{:02X}", encoding_version);
-
+        // "GB"
+        read_layout_marker(
+            &mut cursor,
+            "GroupedFieldEncodedBlockCompressedVector",
+            [0x47, 0x42],
+        )?;
         trace!(" [DECODE_GB] Dimension: {} (from file header)", dimension);
         trace!(
             " [DECODE_GB] Vector count: {} (from file header)",
@@ -4994,61 +4984,17 @@ impl ProximaDataBlock {
             return Ok(vec![]);
         }
 
-        // Read compression algorithm marker
-        let mut compression_marker = [0u8; 1];
-        cursor.read_exact(&mut compression_marker)?;
-        let compression_algorithm = match compression_marker[0] {
-            0x00 => CompressionAlgorithm::None,
-            0x10 => CompressionAlgorithm::Lz4,
-            0x11 => CompressionAlgorithm::Zstd,
-            0x12 => CompressionAlgorithm::Snappy,
-            0x13 => CompressionAlgorithm::Gzip,
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "Unknown compression algorithm marker: 0x{:02X}",
-                    compression_marker[0]
-                ));
-            }
-        };
-
-        // Read block size and data
-        let mut block_size_bytes = [0u8; 4];
-        cursor.read_exact(&mut block_size_bytes)?;
-        let block_size = u32::from_le_bytes(block_size_bytes) as usize;
-
-        let mut block_data = vec![0u8; block_size];
-        cursor.read_exact(&mut block_data)?;
-
-        // Decompress block if needed
-        let uncompressed_block = if compression_algorithm != CompressionAlgorithm::None {
-            decompress(
-                &block_data,
-                compression_algorithm,
-                CompressionContext::Block,
-            )
-            .map_err(|e| anyhow::anyhow!("Block decompression failed: {}", e))?
-        } else {
-            block_data
-        };
+        let mut block_cursor = read_compressed_block(&mut cursor)?;
 
         // Initialize vectors
         let mut vectors: Vec<Vec<f32>> = vec![vec![0.0; dimension]; vector_count];
-
-        // Parse uncompressed block data
-        let mut block_cursor = Cursor::new(&uncompressed_block);
 
         for group_idx in 0..num_groups {
             let start_dim = group_idx * GROUP_SIZE;
             let end_dim = std::cmp::min(start_dim + GROUP_SIZE, dimension);
 
             // Read group size
-            let mut group_size_bytes = [0u8; 4];
-            block_cursor.read_exact(&mut group_size_bytes)?;
-            let group_size = u32::from_le_bytes(group_size_bytes) as usize;
-
-            // Read group data
-            let mut group_data = vec![0u8; group_size];
-            block_cursor.read_exact(&mut group_data)?;
+            let group_data = read_sized_section(&mut block_cursor)?;
 
             // Decode entire group at once (row-wise layout)
             let group_dims = end_dim - start_dim;
@@ -5117,8 +5063,7 @@ impl ProximaDataBlock {
         dimension: usize,
         vector_count: usize,
     ) -> anyhow::Result<Vec<ProximaRecord>> {
-        use proximadb_compression::{CompressionAlgorithm, CompressionContext, decompress};
-        use std::io::{Cursor, Read};
+        use std::io::Cursor;
 
         trace!(
             " [DECODE_TB] Starting TransposeFieldEncodedBlockCompressed decode, data size: {} bytes",
@@ -5126,28 +5071,12 @@ impl ProximaDataBlock {
         );
         let mut cursor = Cursor::new(data);
 
-        // Verify TransposeBlockCompressed marker
-        let mut marker = [0u8; 2];
-        cursor.read_exact(&mut marker)?;
-        trace!(
-            " [DECODE_TB] Read marker: [{:02X}, {:02X}]",
-            marker[0], marker[1]
-        );
-        if marker != [0x54, 0x42] {
-            // "TB"
-            warn!(" [DECODE_TB] Invalid marker");
-            return Err(anyhow::anyhow!(
-                "Invalid TransposeFieldEncodedBlockCompressedVector marker: expected [0x54, 0x42], got {:?}",
-                marker
-            ));
-        }
-
-        // Read encoding version
-        let mut version = [0u8; 1];
-        cursor.read_exact(&mut version)?;
-        let encoding_version = version[0];
-        trace!(" [DECODE_TB] Encoding version: 0x{:02X}", encoding_version);
-
+        // "TB"
+        read_layout_marker(
+            &mut cursor,
+            "TransposeFieldEncodedBlockCompressedVector",
+            [0x54, 0x42],
+        )?;
         trace!(" [DECODE_TB] Dimension: {} (from file header)", dimension);
         trace!(
             " [DECODE_TB] Vector count: {} (from file header)",
@@ -5158,48 +5087,10 @@ impl ProximaDataBlock {
             return Ok(vec![]);
         }
 
-        // Read compression algorithm marker
-        let mut compression_marker = [0u8; 1];
-        cursor.read_exact(&mut compression_marker)?;
-        let compression_algorithm = match compression_marker[0] {
-            0x00 => CompressionAlgorithm::None,
-            0x10 => CompressionAlgorithm::Lz4,
-            0x11 => CompressionAlgorithm::Zstd,
-            0x12 => CompressionAlgorithm::Snappy,
-            0x13 => CompressionAlgorithm::Gzip,
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "Unknown compression algorithm marker: 0x{:02X}",
-                    compression_marker[0]
-                ));
-            }
-        };
-
-        // Read block size and data
-        let mut block_size_bytes = [0u8; 4];
-        cursor.read_exact(&mut block_size_bytes)?;
-        let block_size = u32::from_le_bytes(block_size_bytes) as usize;
-
-        let mut block_data = vec![0u8; block_size];
-        cursor.read_exact(&mut block_data)?;
-
-        // Decompress block if needed
-        let uncompressed_block = if compression_algorithm != CompressionAlgorithm::None {
-            decompress(
-                &block_data,
-                compression_algorithm,
-                CompressionContext::Block,
-            )
-            .map_err(|e| anyhow::anyhow!("Block decompression failed: {}", e))?
-        } else {
-            block_data
-        };
+        let mut block_cursor = read_compressed_block(&mut cursor)?;
 
         // Initialize vectors
         let mut vectors: Vec<Vec<f32>> = vec![vec![0.0; dimension]; vector_count];
-
-        // Parse uncompressed block data
-        let mut block_cursor = Cursor::new(&uncompressed_block);
 
         // `dim_idx` indexes the inner per-vector slot (`vectors[row_idx][dim_idx]`)
         // not the outer iterator, so the standard enumerate-on-collection idiom
@@ -5207,13 +5098,7 @@ impl ProximaDataBlock {
         #[allow(clippy::needless_range_loop)]
         for dim_idx in 0..dimension {
             // Read dimension size
-            let mut dim_size_bytes = [0u8; 4];
-            block_cursor.read_exact(&mut dim_size_bytes)?;
-            let dim_size = u32::from_le_bytes(dim_size_bytes) as usize;
-
-            // Read dimension data
-            let mut dim_data = vec![0u8; dim_size];
-            block_cursor.read_exact(&mut dim_data)?;
+            let dim_data = read_sized_section(&mut block_cursor)?;
 
             // Decode this dimension's values using ProximaCodec (migrated from old decoder)
             let codec = ProximaCodec::global();

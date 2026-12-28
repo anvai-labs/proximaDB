@@ -2440,7 +2440,7 @@ async fn a_damaged_input_fails_the_merge_and_keeps_every_input() -> anyhow::Resu
         ("in-block", VectorQuant::RawF32),
     ] {
         for spill in [false, true] {
-            for damage in ["none", "a block", "first byte"] {
+            for damage in ["none", "a block", "first byte", "last byte"] {
                 let fixture = several_blocks_fixture(quant).await?;
                 let mut bytes = std::fs::read(&fixture.inputs[0])?;
                 match damage {
@@ -2449,6 +2449,7 @@ async fn a_damaged_input_fails_the_merge_and_keeps_every_input() -> anyhow::Resu
                         bytes[offset + HEADER_SIZE + (size - HEADER_SIZE) / 2] ^= 1;
                     }
                     "first byte" => bytes[0] ^= 1,
+                    "last byte" => *bytes.last_mut().unwrap() ^= 1,
                     _ => {}
                 }
                 std::fs::write(&fixture.inputs[0], &bytes)?;
@@ -2478,14 +2479,20 @@ async fn a_damaged_input_fails_the_merge_and_keeps_every_input() -> anyhow::Resu
                 };
                 let kept = fixture.inputs.iter().filter(|path| path.exists()).count();
                 let named = match &result {
-                    Err(error) if damage == "a block" => {
+                    Err(error) => {
                         let (error, input) = (error.to_string(), &fixture.inputs[0]);
-                        error.contains(&*input.to_string_lossy()) && error.contains("PAX block")
+                        error.contains(&*input.to_string_lossy())
+                            && (damage != "a block" || error.contains("PAX block"))
                     }
                     _ => true,
                 };
-                let right = if damage == "none" {
-                    result.is_ok() && rows == Some(128) && kept == 0
+                // A merge with spill finds everything through the header of a coalesced
+                // segment. Without its last byte it still reads all rows.
+                let merged = result.is_ok() && rows == Some(128) && kept == 0;
+                let right = if damage == "none"
+                    || (damage == "last byte" && layout == "coalesced" && spill)
+                {
+                    merged
                 } else {
                     result.is_err() && rows.is_none() && kept == 2 && named
                 };

@@ -1655,6 +1655,26 @@ fn mixed_format_legacy_and_pax_segments_coexist_and_read_back() {
     );
 }
 
+/// The legacy decoder takes any first byte, so a PAX segment with a damaged end must not
+/// reach it: on a machine with little memory it died of the lengths it read there.
+#[test]
+fn a_pax_segment_with_a_damaged_end_is_never_read_as_a_legacy_block() {
+    for head in [&BLOCK_MAGIC[..], &SEG_HEADER_MAGIC[..]] {
+        let mut segment = head.to_vec();
+        segment.extend_from_slice(&[0xAA; 64]);
+        segment.extend_from_slice(SEGMENT_MAGIC);
+        let mut first = segment.clone();
+        first[0] ^= 1;
+        let mut last = segment.clone();
+        *last.last_mut().unwrap() ^= 1;
+        let cut = segment[..40].to_vec();
+        for damaged in [first, last, cut] {
+            let error = read_segment_records(&damaged, &[], &[], None).unwrap_err();
+            assert!(error.to_string().contains("damaged PAX segment"), "{error}");
+        }
+    }
+}
+
 /// TD-USUB-5 / ADR-094 §4 — converting [`read_segment_records`] from an
 /// inline `match` to [`RecordReader`] dispatch must be **behaviour-neutral**
 /// for the formats that already existed.

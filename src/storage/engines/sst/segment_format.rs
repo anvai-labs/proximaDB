@@ -24,19 +24,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
+use proximadb_block_format::BLOCK_MAGIC;
 use proximadb_block_format::{BlockCompression, BlockMode, RankMetric, VectorQuant, col_id};
 use proximadb_cache::{CacheKind, L2CacheStats, L2Class, PersistentByteStore, canonical_location};
 use proximadb_records::ProximaRecord;
 use proximadb_storage_common::pax_block::{
     PaxSegmentScanner, PaxSegmentWriter, SEGMENT_MAGIC, ScanPredicate, SegmentMeta,
 };
-// These are now used only by this module's `#[cfg(test)]` suite — the
-// detection (`SegmentFormat` / `is_pax_segment`) and the PAX-decode body they
-// served moved down to `proximadb-storage-common`. Gated to test so the non-test
-// lib build stays warning-clean under clippy `-D warnings` (the CI gate).
-#[cfg(test)]
-use proximadb_block_format::BLOCK_MAGIC;
-use proximadb_storage_common::segment_layout::SEG_HEADER_PREFIX_LEN;
+use proximadb_storage_common::segment_layout::{SEG_HEADER_MAGIC, SEG_HEADER_PREFIX_LEN};
 #[cfg(test)]
 use proximadb_storage_common::segment_layout::{
     SEG_LAYOUT_VERSION, SegmentHeaderPrefix, is_coalesced_segment,
@@ -80,6 +75,14 @@ impl RecordReader for ProximaBlocksRecordReader {
         bytes: &[u8],
         _ctx: &SegmentReadContext<'_>,
     ) -> Result<Vec<ProximaRecord>> {
+        // Every format that is not recognised ends here, and the legacy decoder takes any
+        // first byte. It would read lengths out of a PAX segment with a damaged end.
+        anyhow::ensure!(
+            !bytes.starts_with(&BLOCK_MAGIC)
+                && !bytes.starts_with(SEG_HEADER_MAGIC)
+                && !bytes.ends_with(SEGMENT_MAGIC),
+            "damaged PAX segment: its first or its last bytes are not those of a segment"
+        );
         // The legacy block is self-describing — it carries its own column names,
         // embeddings and tenant — so the catalog-derived context is unused.
         Ok(ProximaDataBlock::deserialize(bytes)?.records)
@@ -114,9 +117,9 @@ pub fn record_reader_for(format: SegmentFormat) -> Box<dyn RecordReader> {
 ///
 /// Its signature and its behaviour on `PBLK`/`PXH1`/legacy bytes are unchanged by
 /// the move to trait dispatch — the same detection feeds the same decoders. The
-/// one behavioural difference is that Parquet bytes, which previously fell to the
+/// behavioural differences are that Parquet bytes, which previously fell to the
 /// legacy default and were handed to a decoder that cannot read them, now reach a
-/// reader that can.
+/// reader that can, and that a PAX segment with a damaged end is an error.
 ///
 /// `embedding_model_ids` / `user_column_keys` are the collection's schema keys used
 /// to reconstruct PAX records positionally (empty slices = best-effort defaults);

@@ -1,0 +1,35 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-LEGACYBLOCK-1: the row count of a damaged legacy block is not bounded
+
+:status: Open
+:owner: storage
+:created: 2026-12-27
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (by reading)
+| Component | `ProximaDataBlock::deserialize` (`proximablocks/block_structures.rs`); also reads HELIX blocks
+| Relates to | TD-SEGSUM-1, ADR-108
+|===
+
+== What is wrong
+
+The block has no checksum. The decoder checks the length of a section and the number of dimensions and of dictionary entries against the bytes that are left before
+it reserves memory. It cannot do that for the number of rows and the dimension of the four newer vector layouts:
+compressed rows have no least size, so a small block may hold many. With a damaged count it reserves
+`rows x dimension x 4` bytes, and the process ends where that is refused.
+
+Two stored numbers inside a section are not checked either: the number of values in the header of `ProximaCodec`
+(`vbyte.rs`, `simple8b.rs`, `bitpack.rs`), and the size in front of LZ4 data (`decompress_size_prepended`).
+
+A PAX segment with one damaged end no longer reaches this decoder. One with both ends damaged does.
+
+== Direction
+
+A checksum over the block, read before anything else, in the format that ADR-108 keeps. For blocks that exist: decode the column of ids
+first and compare its length with the row count.
+
+Until then the reservation can fail as an error: `try_reserve` in place of `with_capacity` and `vec!`, and vectors that
+grow while rows are read, not one reservation from a stored count.
