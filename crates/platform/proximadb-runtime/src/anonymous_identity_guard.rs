@@ -121,6 +121,12 @@ mod tests {
             "offline migration test seeds a misplaced entry in a disposable catalog",
         ),
         (
+            "crates/binding/proximadb-catalog-introspection/src/lib.rs",
+            2,
+            "the listings read the default catalog's name, for the row of `public` and of the \
+             system schemas; the schemas and tables themselves come from the tenant's levels",
+        ),
+        (
             "crates/control/proximadb-catalog/src/iceberg_rest_service.rs",
             13,
             "Iceberg REST: every method maps the namespace into the request tenant's \
