@@ -626,7 +626,7 @@ pub(crate) struct Stage1WalDeltaCapture {
     /// Unflushed WAL records scored (plus dead-record suppression markers) in Stage 1.
     pub records_scanned: u64,
     /// Canonical WAL LSN observed immediately prior to the Stage 1 snapshot
-    /// (`None` when the global manifest service is not registered).
+    /// (`None` when the open of this engine made no manifest).
     pub current_lsn: Option<u64>,
 }
 
@@ -7401,8 +7401,8 @@ mod index_first_search_tests {
         Ok(())
     }
 
-    /// TD-DELTASCAN-1 regression test: with the global WAL manifest initialized
-    /// (server mode), a Strong vector search scans the unflushed WAL **once**
+    /// TD-DELTASCAN-1 regression test: with the WAL manifest of its engine made
+    /// (as in server mode), a Strong vector search scans the unflushed WAL **once**
     /// (not twice), preserves vectors on unflushed hits, surfaces unflushed
     /// inserts/updates, suppresses in-delta tombstones (mandate 16d), filters
     /// TTL-expired records (mandate 16a), and populates `VectorObjectEconomyExplain`.

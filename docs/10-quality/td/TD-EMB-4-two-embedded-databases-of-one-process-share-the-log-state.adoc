@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Resolved (2026-12-28).** The catalog slot, the log managers and the write buffer belong to each engine since the change that closes this entry; its tests are the three named below. The manifest service is still kept for the whole process: TD-EMB-5.
+| Status | **Resolved (2026-12-28).** The catalog slot, the log managers and the write buffer belong to each engine since the change that closes this entry; its tests are the three named below. The manifest of the log folder is the same fault by one more step and belongs to the engine since the same change: TD-EMB-5.
 | Priority | HIGH: rows that `insert` acknowledged were in another database's folder at the next start.
 | Component | `WalContext` in `src/storage/persistence/write_ahead_log/mod.rs`; `crates/binding/proximadb-embedded/src/lib.rs`
 | Relates to | TD-WAL-2 (one log for every kind of data), TD-WAL-7, TD-EMB-5
@@ -56,13 +56,13 @@ Each on sst, helix and nova, red before the fix, in
 * `two_databases_of_one_process_keep_their_own_vectors_after_a_clean_stop`: the same after both were
   closed;
 * `a_database_keeps_its_rows_while_another_opens_and_closes`: a database stays open while another is
-  opened, written to and closed; its next write lands in its own folder.
+  opened, written to and closed; its next write lands in its own folder;
+* `each_database_s_manifest_speaks_of_its_own_batches`: two databases open, one of them flushing; the
+  manifest of each names its own batches only, and each keeps its rows and its files (TD-EMB-5).
 
 The server sets the three once at boot, so its restart suites run with the change.
 
 == Not covered here
 
-* The service of the WAL manifest is still kept for the whole process, and an open of the embedded
-  library shuts the existing one down: TD-EMB-5.
 * By reading: the AXIS index manager is kept for the whole process as well (`set_global_axis_manager`,
   `set_sst_axis_manager`), with the feature `axis`.

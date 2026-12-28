@@ -1,43 +1,61 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
-= TD-EMB-5: the WAL manifest service is kept for the whole process
+= TD-EMB-5: the WAL manifest service was kept for the whole process
 
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (2026-12-28).** Found by reading while TD-EMB-4 was fixed. No run has shown it yet.
+| Status | **Resolved (2026-12-28).** The manifest of an engine is part of the log state of that engine since the change that closes this entry; its gate is the test named below.
 | Priority | HIGH: it is the fault TD-EMB-4 names, for the file that says which batches were written.
-| Component | `src/storage/persistence/write_ahead_log/manifest/singleton.rs` (`GLOBAL_MANIFEST`, `init`, `reset`, `get_service`); `init_global_manifest` in `crates/binding/proximadb-embedded/src/lib.rs`
+| Component | `WalContext::init_manifest` and `WalContext::manifest_service` in `src/storage/persistence/write_ahead_log/mod.rs`; `open` in `write_ahead_log/manifest/mod.rs`; `init_manifest` in `crates/binding/proximadb-embedded/src/lib.rs`
 | Relates to | TD-EMB-4, TD-WAL-7, TD-OBJSTORE-8
 |===
 
-== By reading
+== Found by reading
 
-`GLOBAL_MANIFEST` is one `static` for the whole process. `init` returns the service that is already
-there, and `reset` shuts that service down and clears the slot. The embedded library calls `reset` and
-then `init` at every open (`init_global_manifest`; its comment: "always reset the manifest to support
-multiple database instances ... in the same process").
+This was found while TD-EMB-4 was fixed, and what it says about the code before the fix is by
+reading. The test below is the run that decides.
 
-So with two databases of one process, the open of the second shuts the manifest service of the first
-down and installs its own. The first goes on recording the batches it flushed through the manifest of
-the second, in the second's folder. Ten places outside test modules read the service through
-`manifest::get_service()`; the entry the write path records for a batch (`disk_manager.rs`) is among
-them.
+`GLOBAL_MANIFEST` was one `static` for the whole process. `init` returned the service that was
+already there, and `reset` shut that service down and cleared the slot. The embedded library called
+`reset` and then `init` at every open. So with two databases of one process, the open of the second
+shut the manifest service of the first down and installed its own. From then on both databases
+entered the batches they wrote in the second's manifest, in the second's folder.
 
-== What a run must show
+A foreign entry does more than take room. Recovery lists the log folder of every storage folder an
+entry names, and two databases number their first collection alike (TD-EMB-4): so the second
+database's recovery listed the first's folder too, replayed the first's log files into the second,
+and retired them.
 
-Two databases number their first collection alike (TD-EMB-4), so an entry that the first database
-writes about its collection `1` reads as one about the second's collection `1`. To observe, in one
-process with `v` and `w` both open: flush in `v` after `w` was opened, then kill the process.
+== The test
 
-. Open `v` alone: is the batch it flushed marked as written in its own manifest, or is it written
-  again?
-. Open `w` alone: does its manifest hold an entry about a batch that is not its own, and does the
-  replay leave one of its own batches out because of it?
+`each_database_s_manifest_speaks_of_its_own_batches`, in
+`crates/binding/proximadb-embedded/tests/embedded_unflushed_rows_e2e.rs`, on sst, helix and nova.
+One process opens `v` and `w`; each writes a vector; `v` flushes while `w` is open; each writes
+again; the process waits 800 ms, because the manifest is written behind the writes every 100 ms,
+and is killed. Then:
 
-Which of the two repeats or loses rows is what the run decides.
+. the manifest under `v` names batches of `v` and none of `w`; the manifest under `w` the other
+  way round;
+. each opened alone in a process of its own, twice, holds exactly its own rows;
+. the log file `v` wrote after its flush is still there after `w` was opened alone.
 
-== Wanted
+== Fix
 
-The manifest service belongs to the log state of the engine (`WalContext`), made at the open, as the
-catalog slot and the write buffer are since TD-EMB-4. Its readers take it from there.
+The manifest of an engine is part of its log state (`WalContext`, TD-EMB-4):
+
+* `WalContext::init_manifest` makes it once, for the log folder of the engine's configuration;
+  `manifest_service` gives it. `manifest::open` makes the service; it reads what earlier runs of
+  that engine wrote in the folder.
+* The server makes it at boot, where it made the process-wide one. The embedded library makes it
+  at each open, on the context of the database being opened, and resets nothing.
+* Every reader takes it from there: the write path (the manager that makes a disk manager tells it
+  its engine's context), recovery, the flush materializer, the flush driver, the vector search, the
+  snapshot coordinator, the SQL pipeline and the SQL facade.
+* `manifest/singleton.rs` is deleted, with `init`, `reset`, `get_service` and its free functions.
+
+== Not covered here
+
+* The server never stops its manifest service, as before the change. A server that is restarted
+  inside one process leaves the previous service's writer idle until the process ends.
+* With the feature `axis`, the AXIS index manager is kept for the whole process (TD-EMB-4).
