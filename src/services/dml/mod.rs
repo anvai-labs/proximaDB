@@ -11848,7 +11848,12 @@ impl DmlService {
                 let json = match val {
                     SqlValueLiteral::Json(value) => value.clone(),
                     SqlValueLiteral::String(value) => serde_json::from_str(value).map_err(|e| {
-                        anyhow!("Column '{}' expects valid JSON/JSONB: {}", column_name, e)
+                        RelationalConstraintViolation::new(
+                            RelationalConstraintKind::InvalidTextRepresentation,
+                            format!(
+                                "invalid input syntax for type json: column \"{column_name}\": {e}"
+                            ),
+                        )
                     })?,
                     _ => Self::literal_to_json(val)?,
                 };

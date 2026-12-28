@@ -11082,7 +11082,7 @@ async fn a_default_is_the_value_its_text_has() {
                 .await
                 .map_err(|e| coded(&e))?;
             let (_, rows) =
-                simple_answer(&client, &format!("SELECT c FROM {table} ORDER BY id")).await;
+                simple_answer(&client, &format!("SELECT c, id FROM {table} ORDER BY id")).await;
             Ok::<_, String>(rows.into_iter().map(|row| row[0].clone()).collect::<Vec<_>>())
         }
         .await;
@@ -11115,7 +11115,7 @@ async fn a_default_may_be_the_time_or_a_new_uuid() {
         .unwrap_or_else(|e| panic!("{}", coded(&e)));
     let (_, rows) = simple_answer(
         &client,
-        &format!("SELECT a, b, c, t, u FROM {table} ORDER BY id"),
+        &format!("SELECT a, b, c, t, u, id FROM {table} ORDER BY id"),
     )
     .await;
     assert_eq!(rows.len(), 4);
@@ -11166,8 +11166,11 @@ async fn an_added_column_gives_the_rows_its_default() {
             .unwrap_or_else(|e| panic!("{sql}: {}", coded(&e)));
     }
     let rows = async |columns: &str| {
-        let sql = format!("SELECT {columns} FROM {table} ORDER BY id");
-        simple_answer(&client, &sql).await.1
+        let sql = format!("SELECT {columns}, id FROM {table} ORDER BY id");
+        let mut rows = simple_answer(&client, &sql).await.1;
+        // The key is there for the ORDER BY only.
+        rows.iter_mut().for_each(|row| drop(row.pop()));
+        rows
     };
     let text = |value: &str| Some(value.to_string());
     assert_eq!(
