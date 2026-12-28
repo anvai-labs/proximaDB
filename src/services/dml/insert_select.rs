@@ -15,10 +15,12 @@ use proximadb_catalog::{CatalogColumn, CatalogTableSchema};
 use proximadb_data_model::{ProximaType, ProximaValue, TimeUnit};
 use proximadb_records::ProximaRecord;
 
+use super::column_default::ColumnDefaults;
 use super::{DmlService, SqlValueLiteral, datatype_mismatch, input_text, pg_type_name};
 
 /// How the rows of one table are assigned to the columns of another.
 pub(crate) struct RowAssignment<'a> {
+    defaults: ColumnDefaults,
     source: &'a CatalogTableSchema,
     target: &'a CatalogTableSchema,
     /// The target column of each source column, in the source's order.
@@ -79,6 +81,7 @@ impl<'a> RowAssignment<'a> {
         Ok(Self {
             source,
             target,
+            defaults: ColumnDefaults::of(target),
             names: columns.iter().map(|column| column.name.clone()).collect(),
             columns,
         })
@@ -95,6 +98,7 @@ impl<'a> RowAssignment<'a> {
             &self.names,
             &values,
             self.target,
+            &self.defaults,
             RelationalMutationKind::Insert,
         )
     }

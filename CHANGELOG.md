@@ -201,6 +201,18 @@ names the segment. An approximate search left out its rows and answered success,
 whose properties could not be read came back without them. The counter
 `proximadb_sst_unreadable_segment_searches_total` counts these failures.
 
+**Fixed (column DEFAULTs, SQL):** a DEFAULT could store a wrong value and answer success: `DEFAULT 'a::b'` stored `'a`, and
+`E'a\nb'`, `CHAR 'abc'` or `upper('a')` stored their own source text. Others, such as `now()` on a TIMESTAMP, `CURRENT_DATE`,
+`gen_random_uuid()` or `1 + 2`, made every insert fail that leaves the column out. A DEFAULT is now read as the same
+text in `VALUES`. Values stored wrongly before stay as they are. `ADD COLUMN … DEFAULT` now gives the rows of the table the value; they read
+NULL before, and still do in the embedded library. `now()` is one instant for a statement (TD-DEFAULT-1, TD-DEFAULT-2).
+
+**Changed (`CREATE TABLE`, `ALTER TABLE`):** a DEFAULT that gives the column no value is refused when it is declared, with the
+value's code (`22P02`, `22003`, `42804`) or `0A000`: expressions such as `'a' || 'b'`, `upper('a')` and `current_user` are not supported yet. A table
+that has such a DEFAULT refuses an insert that needs it; `SET DEFAULT` or `DROP DEFAULT` repairs it. `UNIQUE`, `CHECK`, `REFERENCES`,
+`GENERATED` and `COLLATE` written on a column were dropped without a word; they are refused with `0A000`. Write
+the first three as constraints of the table (TD-DDL-1).
+
 ## [0.8.0] - 2026-12-26
 
 **Upgrade:** start 0.8.0 with an empty data directory or object-store prefix and

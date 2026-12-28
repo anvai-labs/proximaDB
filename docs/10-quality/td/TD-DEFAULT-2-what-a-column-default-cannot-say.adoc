@@ -1,0 +1,22 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-DEFAULT-2: what a column's DEFAULT cannot say, and which rows an added column does not fill
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-27, the remainder of TD-DEFAULT-1).
+| Priority | **MEDIUM**: most of it is refused with `0A000`; points 3 and 4 answer success.
+| Component | `src/services/dml/column_default.rs`; `alter_table` and `reset_column_values` in `src/services/ddl/mod.rs`
+| Relates to | TD-DEFAULT-1, TD-DDL-1, TD-PGOLTP-5 (sequences)
+|===
+
+. **Expressions**: `||`, function calls such as `upper('a')`, and `current_user` are refused; PostgreSQL takes them. `nextval` needs
+  TD-PGOLTP-5. A column's own name and a subquery are refused in PostgreSQL too.
+. **The time is the statement's**, not the transaction's, which PostgreSQL uses.
+. **`ADD COLUMN` rewrites each row** in memory and in the log, as the removal of a dropped column's values does. The embedded library
+  makes its DDL service without the row store: there the rows still read NULL. By reading, so do rows that
+  exist only in a published or imported Parquet copy.
+. **`ADD COLUMN … NOT NULL` without a DEFAULT** on a table with rows is accepted; PostgreSQL answers `23502`.
+. **`ADD COLUMN v VECTOR(n) DEFAULT …`** is refused.
+. **`ALTER COLUMN … TYPE`** does not check that the DEFAULT fits the new type.

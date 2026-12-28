@@ -1,0 +1,37 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-DDL-1: constraints stated on a column were accepted and dropped
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-27). They are refused with `0A000` since the change that filed this; enforcing them is open.
+| Priority | **MEDIUM**. Before the refusal it was HIGH: rows that break a declared constraint were stored, without an error or a warning.
+| Component | `convert_column_def` in `src/query/sql_frontend/parser.rs`; `evaluate_simple_check_expression` in `crates/control/proximadb-catalog/src/relational.rs`
+| Relates to | TD-110 (table constraints), TD-RELIDEQ-2 (what a FOREIGN KEY may reference), TD-PGOLTP-5 (sequences), TD-DEFAULT-1
+|===
+
+== What was wrong
+
+`CREATE TABLE t (id INT PRIMARY KEY, a INT UNIQUE, b INT CHECK (b > 0), r INT REFERENCES p (id))` succeeded and kept
+none of the three: `convert_column_def` ignored each column option it did not know. `ALTER TABLE … ADD COLUMN` uses the same function. The
+same constraints written after the columns are kept.
+
+== What changed
+
+A column takes `NULL`, `NOT NULL`, `DEFAULT`, `PRIMARY KEY` and `COMMENT`. Any other option, `UNIQUE`, `CHECK`, `REFERENCES`, `GENERATED`
+(also `AS IDENTITY`), `COLLATE` and what the parser may learn later, is refused with `0A000`, which names the option.
+A table made before keeps no trace of a dropped constraint: add it with `ALTER TABLE … ADD CONSTRAINT`.
+
+== Open
+
+. **Make a column's constraint the table's constraint** over that column. Before that:
+.. The CHECK evaluator knows `column op literal` and `column op column`, joined by AND and OR. By reading, any other form is
+   accepted by CREATE TABLE and then fails every write. The DDL has to refuse what it cannot evaluate.
+.. `ALTER TABLE … ADD CONSTRAINT` keeps a CHECK or a FOREIGN KEY where no write reads it; a run showed that an added CHECK is not
+   enforced. Two unnamed CHECKs share one key.
+.. By reading: DROP COLUMN and RENAME COLUMN leave a CHECK and a FOREIGN KEY over the column as they were, and the rows of a table are
+   not checked when a constraint is added.
+. **`GENERATED`** and **`COLLATE`**.
+. `CREATE TABLE … USING VECTOR` (or another store) with such an option: pgwire gives a statement that the parser refuses to its older
+  reader, which drops the option. By reading.

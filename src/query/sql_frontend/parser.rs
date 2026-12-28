@@ -1569,6 +1569,15 @@ impl SqlFrontendParser {
         Ok(statement)
     }
 
+    /// A constant that is kept as SQL text, read as in `VALUES`.
+    pub(crate) fn parse_constant(&self, text: &str) -> Result<SqlValueLiteral> {
+        let mut parser = sqlparser::parser::Parser::new(&self.dialect).try_with_sql(text)?;
+        let mut expr = parser.parse_expr()?;
+        parser.expect_token(&sqlparser::tokenizer::Token::EOF)?;
+        normalize_constants(&mut expr)?;
+        self.convert_expr_to_dml_literal(&expr)
+    }
+
     /// [`Self::parse_dml`] with the statement's `RETURNING` list: the DML
     /// conversion keeps the write and drops the clause (nothing else consumes
     /// it); the pgwire DML paths take both from here. `Ok(None)` for a SELECT.
@@ -7340,7 +7349,13 @@ impl SqlFrontendParser {
                     primary_key = true;
                     nullable = false;
                 }
-                _ => {}
+                // Dropping one would create a table without what it asks for.
+                other => {
+                    return Err(anyhow!(
+                        "0A000: column \"{name}\": {other} is not supported on a column; \
+                         write UNIQUE, CHECK and FOREIGN KEY as constraints of the table"
+                    ));
+                }
             }
         }
 

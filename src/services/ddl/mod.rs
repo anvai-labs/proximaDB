@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
 use proximadb_catalog::{
     CatalogAuthorityMode, CatalogColumn, CatalogIndex, CatalogIndexType, CatalogPhysicalFormat,
     CatalogProjection, CatalogProjectionKind, CatalogSchemaEvolution, CatalogStorageLayout,
@@ -28,6 +29,7 @@ use tracing::{error, info};
 
 use self::pinned_external::PinnedExternalFormat;
 use crate::catalog::CatalogManager;
+use crate::services::dml::column_default;
 
 /// Count of `DROP TABLE`s whose record-tier purge failed, leaving durable objects
 /// behind with no catalog entry referencing them.
@@ -1393,14 +1395,14 @@ impl DdlService {
     }
 
     /// Apply schema evolution changes (add/drop columns, rename, etc.) to an existing table.
-    /// TD-DML-3: remove the props named `columns` from every live row of the
-    /// table (each row is rewritten as an Update through the record store).
-    /// Returns the number of rows rewritten. No-op without a record store.
-    async fn purge_column_values(
+    /// Every live row of the table loses its value of each column of `reset`, or gets
+    /// the column's DEFAULT (each changed row is rewritten as an Update through the
+    /// record store). Returns the number of rows rewritten. No-op without a record store.
+    async fn reset_column_values(
         &self,
         schema: &proximadb_catalog::CatalogTableSchema,
         table_id: &str,
-        columns: &[String],
+        reset: &column_default::ColumnReset,
         tenant: Option<&str>,
     ) -> Result<usize> {
         use crate::services::record_store::{
@@ -1425,26 +1427,26 @@ impl DdlService {
                 #[cfg(feature = "abac-policy")]
                 &proximadb_abac::ReadContext::system(
                     proximadb_abac::SystemReadReason::Compaction,
-                    "ddl::purge_column_values",
+                    "ddl::reset_column_values",
                 ),
             )
             .await?;
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
-        let mutations: Vec<TableRecordMutation> = records
-            .into_iter()
-            .filter(|record| !record.is_dead(now_ns))
-            .filter_map(|mut record| {
-                let mut removed = false;
-                for column in columns {
-                    removed |= record.props.remove(column).is_some();
-                }
-                removed.then(|| {
-                    record.record_version = record.record_version.saturating_add(1);
-                    record.updated_at_ns = now_ns;
-                    TableRecordMutation::new(TableRecordMutationKind::Update, record)
-                })
-            })
-            .collect();
+        let mut mutations = Vec::new();
+        for mut record in records {
+            if !record.is_dead(now_ns) && reset.apply(&mut record)? {
+                record.record_version = record.record_version.saturating_add(1);
+                record.updated_at_ns = now_ns;
+                mutations.push(TableRecordMutation::new(
+                    TableRecordMutationKind::Update,
+                    record,
+                ));
+            }
+        }
+        let names = || {
+            let names: Vec<_> = reset.columns().iter().map(|c| c.name.as_str()).collect();
+            names.join(", ")
+        };
         let rewritten = mutations.len();
         for chunk in mutations.chunks(512) {
             let result = store
@@ -1452,15 +1454,15 @@ impl DdlService {
                 .await?;
             if !result.success {
                 return Err(anyhow!(
-                    "purging column(s) {} of table '{}' failed: {}",
-                    columns.join(", "),
+                    "rewriting column(s) {} of table '{}' failed: {}",
+                    names(),
                     schema.name,
                     result.errors.first().cloned().unwrap_or_default()
                 ));
             }
         }
         if rewritten > 0 {
-            info!(table = %schema.name, rows = rewritten, columns = %columns.join(", "), "purged column values");
+            info!(table = %schema.name, rows = rewritten, columns = %names(), "rewrote column values");
         }
         Ok(rewritten)
     }
@@ -1492,19 +1494,12 @@ impl DdlService {
         // TD-DML-3: a dropped column's values must never come back. Rows keep
         // a column's value as a prop keyed by its name, so (a) before a column
         // is ADDed, any prop of that name on existing rows is a stale value of
-        // an earlier, dropped column — purge it first (a pre-existing row must
-        // read NULL for a new column, as in PostgreSQL); (b) after a DROP, the
+        // an earlier, dropped column — remove it first: a pre-existing row reads
+        // the new column's DEFAULT, else NULL, as in PostgreSQL; (b) after a DROP, the
         // dropped values are purged so they are not retained. (a) is the
         // correctness guarantee and fails the ALTER if it cannot complete;
         // (b) is retention hygiene and is logged, not fatal (the catalog
         // change has committed).
-        let added: Vec<String> = changes
-            .iter()
-            .filter_map(|change| match change {
-                AlterTableChange::AddColumn(column) => Some(column.name.clone()),
-                _ => None,
-            })
-            .collect();
         let dropped: Vec<String> = changes
             .iter()
             .filter_map(|change| match change {
@@ -1512,27 +1507,28 @@ impl DdlService {
                 _ => None,
             })
             .collect();
+        // A change that is refused rewrites nothing.
+        let (evolution, added) = self.build_schema_evolution(changes, &schema)?;
         if !added.is_empty() {
-            let stale: Vec<String> = added
-                .into_iter()
-                .filter(|name| !schema.columns.iter().any(|column| &column.name == name))
-                .collect();
-            if !stale.is_empty() {
-                self.purge_column_values(&schema, &table_id.name, &stale, tenant)
-                    .await?;
-            }
+            let mut evolved = schema.clone();
+            evolved.columns.extend(added.iter().cloned());
+            let reset = column_default::ColumnReset::of(added);
+            self.reset_column_values(&evolved, &table_id.name, &reset, tenant)
+                .await?;
         }
-
-        // Convert changes to catalog schema evolution
-        let evolution = self.build_schema_evolution(changes)?;
 
         // Apply evolution
         catalog.evolve_schema(&table_id, evolution).await?;
 
         if !dropped.is_empty() {
             let schema = catalog.get_table(&table_id).await?;
+            let reset = column_default::ColumnReset::of(
+                dropped
+                    .into_iter()
+                    .map(|name| CatalogColumn::new(0, name, ProximaType::String)),
+            );
             if let Err(e) = self
-                .purge_column_values(&schema, &table_id.name, &dropped, tenant)
+                .reset_column_values(&schema, &table_id.name, &reset, tenant)
                 .await
             {
                 error!(
@@ -1981,6 +1977,9 @@ impl DdlService {
                 is_deleted: false,
                 original_id: None,
             };
+            if let Some(text) = &catalog_col.default_value {
+                column_default::check(&catalog_col, text)?;
+            }
 
             if col.primary_key {
                 primary_key_cols.push(col.name);
@@ -2216,16 +2215,39 @@ impl DdlService {
     }
 
     /// Translate ALTER TABLE changes into a `CatalogSchemaEvolution` for the catalog layer.
+    /// Also returns the columns that `schema` does not have yet.
     fn build_schema_evolution(
         &self,
         changes: Vec<AlterTableChange>,
-    ) -> Result<CatalogSchemaEvolution> {
+        schema: &CatalogTableSchema,
+    ) -> Result<(CatalogSchemaEvolution, Vec<CatalogColumn>)> {
         let mut schema_changes = Vec::new();
+        let mut added: Vec<CatalogColumn> = Vec::new();
 
         for change in changes {
             let catalog_change = match change {
                 AlterTableChange::AddColumn(col) => {
-                    let (data_type, _) = self.sql_to_catalog_type(&col.data_type)?;
+                    let (data_type, properties) = self.sql_to_catalog_type(&col.data_type)?;
+                    let mut column = CatalogColumn::new(0, col.name.as_str(), data_type.clone());
+                    column.properties = properties;
+                    if let Some(text) = &col.default_value {
+                        column_default::check(&column, text)?;
+                        if matches!(data_type, ProximaType::DenseVector { .. }) {
+                            return Err(RelationalConstraintViolation::new(
+                                RelationalConstraintKind::FeatureNotSupported,
+                                format!(
+                                    "ADD COLUMN \"{}\": a DEFAULT is not supported for a new \
+                                     vector column",
+                                    col.name
+                                ),
+                            )
+                            .into());
+                        }
+                        column = column.with_default(text);
+                    }
+                    if !schema.columns.iter().any(|c| c.name == col.name) {
+                        added.push(column);
+                    }
                     SchemaChange::AddColumn {
                         name: col.name,
                         data_type,
@@ -2265,6 +2287,14 @@ impl DdlService {
                     default_value,
                 } => {
                     if let Some(val) = default_value {
+                        if let Some(column) = schema
+                            .columns
+                            .iter()
+                            .chain(&added)
+                            .find(|column| column.name == column_name)
+                        {
+                            column_default::check(column, &val)?;
+                        }
                         SchemaChange::SetDefault {
                             name: column_name,
                             default_value: val,
@@ -2354,9 +2384,12 @@ impl DdlService {
             schema_changes.push(catalog_change);
         }
 
-        Ok(CatalogSchemaEvolution {
-            changes: schema_changes,
-        })
+        Ok((
+            CatalogSchemaEvolution {
+                changes: schema_changes,
+            },
+            added,
+        ))
     }
 
     /// Map a SQL-level index type to its catalog enum variant.

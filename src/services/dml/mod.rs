@@ -6747,6 +6747,7 @@ impl DmlService {
             .collect();
 
         // Convert SQL literals into canonical ProximaRecord envelopes.
+        let defaults = ColumnDefaults::of(&table_schema);
         let mut records = Vec::new();
         let mut inserted_ids = Vec::new();
 
@@ -6755,6 +6756,7 @@ impl DmlService {
                 columns,
                 &row,
                 &table_schema,
+                &defaults,
                 RelationalMutationKind::Insert,
             )?;
             inserted_ids.push(record.oid.clone());
@@ -6875,11 +6877,12 @@ impl DmlService {
         // is 22003 even when no row would change. NULL is checked
         // in the row that takes it; a column reference is value-ized per row
         // as well.
+        let defaults = ColumnDefaults::of(&table_schema);
         for (column, value) in &assignments {
             if matches!(value, SqlValueLiteral::Null | SqlValueLiteral::Column(_)) {
                 continue;
             }
-            let value = Self::effective_insert_literal(column, value, &table_schema)?;
+            let value = defaults.for_written(column, value, &table_schema)?;
             Self::literal_to_proxima_value_for_column(column, &value, &table_schema)?;
         }
         let dml_lock_guard = self
@@ -6943,6 +6946,7 @@ impl DmlService {
                 existing,
                 &assignments,
                 &table_schema,
+                &defaults,
             )?);
         }
 
@@ -8081,6 +8085,7 @@ impl DmlService {
         // Bind the clause before taking any lock: a bad target or expression
         // is a statement error, not a write.
         let arbiters = Self::resolve_conflict_arbiters(&table_schema, &on_conflict.target)?;
+        let defaults = ColumnDefaults::of(&table_schema);
         let bound_update = match &on_conflict.action {
             OnConflictAction::DoNothing => None,
             OnConflictAction::DoUpdate {
@@ -8088,6 +8093,7 @@ impl DmlService {
                 selection,
             } => Some(self.bind_on_conflict_update(
                 &table_schema,
+                &defaults,
                 &on_conflict.target_qualifier,
                 assignments,
                 selection.as_deref(),
@@ -8133,6 +8139,7 @@ impl DmlService {
                 columns,
                 &row,
                 &table_schema,
+                &defaults,
                 RelationalMutationKind::Insert,
             )?;
             let holder = self
@@ -8503,6 +8510,7 @@ impl DmlService {
     fn bind_on_conflict_update(
         &self,
         table_schema: &CatalogTableSchema,
+        defaults: &ColumnDefaults,
         target_qualifier: &str,
         assignments: &[(String, sqlparser::ast::Expr)],
         selection: Option<&sqlparser::ast::Expr>,
@@ -8645,7 +8653,7 @@ impl DmlService {
                 return Err(mismatch("text"));
             }
             let constant = if is_default {
-                Some(Ok(Self::effective_insert_literal(
+                Some(Ok(defaults.for_written(
                     &column_name,
                     &SqlValueLiteral::Default,
                     table_schema,
@@ -9380,10 +9388,17 @@ impl DmlService {
         columns: &[String],
         values: &[SqlValueLiteral],
         table_schema: &CatalogTableSchema,
+        defaults: &ColumnDefaults,
         mutation_kind: RelationalMutationKind,
     ) -> Result<ProximaRecord> {
-        Self::build_mutation_record_with_values(columns, values, table_schema, mutation_kind)
-            .map(|(record, _)| record)
+        Self::build_mutation_record_with_values(
+            columns,
+            values,
+            table_schema,
+            defaults,
+            mutation_kind,
+        )
+        .map(|(record, _)| record)
     }
 
     /// [`Self::build_mutation_record`], also returning the row's typed column
@@ -9393,6 +9408,7 @@ impl DmlService {
         columns: &[String],
         values: &[SqlValueLiteral],
         table_schema: &CatalogTableSchema,
+        defaults: &ColumnDefaults,
         mutation_kind: RelationalMutationKind,
     ) -> Result<(ProximaRecord, HashMap<String, ProximaValue>)> {
         // `INSERT INTO t VALUES (...)` without an explicit column
@@ -9447,7 +9463,7 @@ impl DmlService {
         let mut created_at_ns = None;
 
         for (col, val) in columns.iter().zip(values.iter()) {
-            let effective_value = Self::effective_insert_literal(col, val, table_schema)?;
+            let effective_value = defaults.for_written(col, val, table_schema)?;
             let proxima_value =
                 Self::literal_to_proxima_value_for_column(col, &effective_value, table_schema)?;
 
@@ -9467,10 +9483,9 @@ impl DmlService {
             if columns.iter().any(|provided| provided == &column.name) {
                 continue;
             }
-            let Some(default_value) = &column.default_value else {
+            let Some(default_literal) = defaults.for_left_out(column)? else {
                 continue;
             };
-            let default_literal = Self::parse_default_literal(default_value)?;
             let proxima_value = Self::literal_to_proxima_value_for_column(
                 &column.name,
                 &default_literal,
@@ -9689,12 +9704,13 @@ impl DmlService {
         existing: ExistingRow,
         assignments: &[(String, SqlValueLiteral)],
         table_schema: &CatalogTableSchema,
+        defaults: &ColumnDefaults,
     ) -> Result<ProximaRecord> {
         let row_values = Self::existing_row_values(&existing, table_schema)?;
         let mut assigned = Vec::with_capacity(assignments.len());
         let mut assigned_timestamp_ns = None;
         for (column_name, value) in assignments {
-            let effective_value = Self::effective_insert_literal(column_name, value, table_schema)?;
+            let effective_value = defaults.for_written(column_name, value, table_schema)?;
             let proxima_value = Self::literal_to_proxima_value_for_column(
                 column_name,
                 &effective_value,
@@ -11626,108 +11642,6 @@ impl DmlService {
         }
     }
 
-    fn effective_insert_literal(
-        column_name: &str,
-        value: &SqlValueLiteral,
-        table_schema: &CatalogTableSchema,
-    ) -> Result<SqlValueLiteral> {
-        if !matches!(value, SqlValueLiteral::Default) {
-            return Ok(value.clone());
-        }
-
-        let Some(column) = table_schema
-            .columns
-            .iter()
-            .find(|column| column.name == column_name)
-        else {
-            return Err(anyhow!("Column '{}' does not exist", column_name));
-        };
-        let Some(default_value) = &column.default_value else {
-            return Err(anyhow!("Column '{}' has no DEFAULT value", column_name));
-        };
-
-        Self::parse_default_literal(default_value)
-    }
-
-    fn parse_default_literal(default_value: &str) -> Result<SqlValueLiteral> {
-        let without_cast = default_value
-            .split_once("::")
-            .map(|(value, _)| value)
-            .unwrap_or(default_value)
-            .trim();
-        let trimmed = without_cast
-            .strip_prefix('(')
-            .and_then(|value| value.strip_suffix(')'))
-            .unwrap_or(without_cast)
-            .trim();
-
-        if trimmed.eq_ignore_ascii_case("NULL") {
-            return Ok(SqlValueLiteral::Null);
-        }
-        if trimmed.eq_ignore_ascii_case("TRUE") {
-            return Ok(SqlValueLiteral::Boolean(true));
-        }
-        if trimmed.eq_ignore_ascii_case("FALSE") {
-            return Ok(SqlValueLiteral::Boolean(false));
-        }
-        if trimmed.eq_ignore_ascii_case("NOW()")
-            || trimmed.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
-            || trimmed.eq_ignore_ascii_case("CURRENT_TIMESTAMP()")
-        {
-            return Ok(SqlValueLiteral::Function {
-                name: "CURRENT_TIMESTAMP".to_string(),
-                args: Vec::new(),
-            });
-        }
-
-        if let Some(unquoted) = Self::unquote_sql_string(trimmed) {
-            let value = unquoted?;
-            if (value.starts_with('{') || value.starts_with('['))
-                && let Ok(json) = serde_json::from_str(&value)
-            {
-                return Ok(SqlValueLiteral::Json(json));
-            }
-            return Ok(SqlValueLiteral::String(value));
-        }
-
-        if let Ok(value) = trimmed.parse::<i64>() {
-            return Ok(SqlValueLiteral::Integer(value));
-        }
-        // A wider number keeps its exact text (see `convert_value_to_dml_literal`).
-        if is_number_like(trimmed) {
-            return Ok(SqlValueLiteral::NumericText(trimmed.to_string()));
-        }
-        if (trimmed.starts_with('{') || trimmed.starts_with('['))
-            && let Ok(json) = serde_json::from_str(trimmed)
-        {
-            return Ok(SqlValueLiteral::Json(json));
-        }
-
-        Ok(SqlValueLiteral::String(trimmed.to_string()))
-    }
-
-    fn unquote_sql_string(value: &str) -> Option<Result<String>> {
-        if !(value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'')) {
-            return None;
-        }
-
-        let mut output = String::new();
-        let mut chars = value[1..value.len() - 1].chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    chars.next();
-                    output.push('\'');
-                } else {
-                    return Some(Err(anyhow!("Invalid SQL string literal: {}", value)));
-                }
-            } else {
-                output.push(ch);
-            }
-        }
-        Some(Ok(output))
-    }
-
     /// Convert SqlValueLiteral to string
     fn literal_to_string(val: &SqlValueLiteral) -> Result<String> {
         match val {
@@ -11815,9 +11729,6 @@ impl DmlService {
                 input_text::temporal_microseconds(data_type, text)
                     .transpose()
                     .map(|value| value.map(|micros| micros.div_euclid(1_000)))
-            }
-            SqlValueLiteral::Function { name, .. } if name.eq_ignore_ascii_case("NOW") => {
-                Ok(Some(chrono::Utc::now().timestamp_millis()))
             }
             _ => Err(anyhow!("Invalid timestamp value")),
         }
@@ -12067,15 +11978,6 @@ impl DmlService {
                 .map(Self::literal_to_proxima_value)
                 .collect::<Result<Vec<_>>>()
                 .map(ProximaValue::Array),
-            SqlValueLiteral::Function { name, .. }
-                if name.eq_ignore_ascii_case("NOW")
-                    || name.eq_ignore_ascii_case("CURRENT_TIMESTAMP") =>
-            {
-                Ok(ProximaValue::TimestampTz(
-                    chrono::Utc::now().timestamp_millis(),
-                    proximadb_data_model::TimeUnit::Millisecond,
-                ))
-            }
             SqlValueLiteral::Default => Err(anyhow!("DEFAULT value is not supported yet")),
             SqlValueLiteral::Parameter(_) => {
                 Err(anyhow!("Unbound parameter in literal conversion"))
@@ -12658,6 +12560,8 @@ impl crate::services::ddl::TableMaterializer for DmlTableMaterializer {
     }
 }
 
+pub(crate) mod column_default;
+use column_default::ColumnDefaults;
 pub(crate) mod input_text;
 pub(crate) mod insert_select;
 pub mod like_pattern;
@@ -12682,33 +12586,6 @@ pub(crate) fn kernel_distance_metric(
         Catalog::InnerProduct => Kernel::DotProduct,
         Catalog::L1 => Kernel::Manhattan,
     }
-}
-
-/// Whether `text` has the shape of a numeric literal (`12`, `-12.5`, `1e3`),
-/// for column DEFAULTs: a wider number keeps its exact text instead of going
-/// through an f64.
-fn is_number_like(text: &str) -> bool {
-    let rest = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let mantissa = match rest.find(['e', 'E']) {
-        Some(at) => {
-            let exponent = rest[at + 1..]
-                .strip_prefix(['+', '-'])
-                .unwrap_or(&rest[at + 1..]);
-            if exponent.is_empty() || !exponent.bytes().all(|byte| byte.is_ascii_digit()) {
-                return false;
-            }
-            &rest[..at]
-        }
-        None => rest,
-    };
-    let (integer_part, fraction_part) = match mantissa.split_once('.') {
-        Some((integer_part, fraction_part)) => (integer_part, fraction_part),
-        None => (mantissa, ""),
-    };
-    let any_digit = !integer_part.is_empty() || !fraction_part.is_empty();
-    any_digit
-        && integer_part.bytes().all(|byte| byte.is_ascii_digit())
-        && fraction_part.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Whether a text is one of the words the float input functions read as an
