@@ -724,26 +724,6 @@ pub fn encode_f32_vec_col(values: &[Option<&[f32]>]) -> (Vec<u8>, u32) {
     (buf, null_count)
 }
 
-/// Update `ColumnMeta.min_val` and `max_val` for an i64 column.
-pub fn update_i64_bounds(meta: &mut crate::stripe::ColumnMeta, value: i64) {
-    let cur_min = i64::from_le_bytes(meta.min_val[0..8].try_into().unwrap_or([0; 8]));
-    let cur_max = i64::from_le_bytes(meta.max_val[0..8].try_into().unwrap_or([0; 8]));
-
-    let new_min = if cur_min == 0 && cur_max == 0 {
-        value
-    } else {
-        cur_min.min(value)
-    };
-    let new_max = if cur_min == 0 && cur_max == 0 {
-        value
-    } else {
-        cur_max.max(value)
-    };
-
-    meta.min_val[0..8].copy_from_slice(&new_min.to_le_bytes());
-    meta.max_val[0..8].copy_from_slice(&new_max.to_le_bytes());
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

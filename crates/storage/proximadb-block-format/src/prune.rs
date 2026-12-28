@@ -258,31 +258,33 @@ fn prune_i64_bounds(
     value: &Value,
 ) -> PruneResult {
     match op {
-        ComparisonOperator::Equals => match as_i64(value) {
-            Some(v) => keep_if(entry.i64_range_overlaps(v, v)),
+        ComparisonOperator::Equals => match integers_equal_to(value) {
+            Some((lo, hi)) => keep_if(entry.i64_range_overlaps(lo, hi)),
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::GreaterThan | ComparisonOperator::GreaterThanOrEqual => {
-            match as_i64(value) {
-                Some(v) => keep_if(entry.i64_range_overlaps(v, i64::MAX)),
+            match integers_equal_to(value) {
+                Some((lo, _)) => keep_if(entry.i64_range_overlaps(lo, i64::MAX)),
                 None => PruneResult::MayMatch,
             }
         }
-        ComparisonOperator::LessThan | ComparisonOperator::LessThanOrEqual => match as_i64(value) {
-            Some(v) => keep_if(entry.i64_range_overlaps(i64::MIN, v)),
-            None => PruneResult::MayMatch,
-        },
-        ComparisonOperator::Between => match between_bounds(value) {
-            Some((lo, hi)) => keep_if(entry.i64_range_overlaps(lo as i64, hi.ceil() as i64)),
+        ComparisonOperator::LessThan | ComparisonOperator::LessThanOrEqual => {
+            match integers_equal_to(value) {
+                Some((_, hi)) => keep_if(entry.i64_range_overlaps(i64::MIN, hi)),
+                None => PruneResult::MayMatch,
+            }
+        }
+        ComparisonOperator::Between => match integers_between(value) {
+            Some((lo, hi)) => keep_if(entry.i64_range_overlaps(lo, hi)),
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::In => match value.as_array() {
             Some(arr) => {
-                let had_ints = arr.iter().any(|v| as_i64(v).is_some());
+                let had_ints = arr.iter().any(|v| integers_equal_to(v).is_some());
                 let any = arr
                     .iter()
-                    .filter_map(as_i64)
-                    .any(|v| entry.i64_range_overlaps(v, v));
+                    .filter_map(integers_equal_to)
+                    .any(|(lo, hi)| entry.i64_range_overlaps(lo, hi));
                 if had_ints {
                     keep_if(any)
                 } else {
@@ -301,8 +303,8 @@ fn prune_f64_bounds(
     value: &Value,
 ) -> PruneResult {
     match op {
-        ComparisonOperator::Equals => match as_f64(value) {
-            Some(v) => keep_if(entry.f64_range_overlaps(v, v)),
+        ComparisonOperator::Equals => match as_f64(value).map(floats_near) {
+            Some((lo, hi)) => keep_if(entry.f64_range_overlaps(lo, hi)),
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::GreaterThan | ComparisonOperator::GreaterThanOrEqual => {
@@ -356,12 +358,39 @@ fn keep_if(b: bool) -> PruneResult {
     }
 }
 
-fn as_i64(v: &Value) -> Option<i64> {
-    v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
-}
-
 fn as_f64(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_i64().map(|i| i as f64))
+}
+
+/// How far two floats may lie apart for the row filter to call them equal: its relative
+/// epsilon (`1 × EPSILON × max(|a|, |b|, 1)`) plus the rounding of an integer that is
+/// compared as a float, with margin.
+pub fn float_slack(a: f64, b: f64) -> f64 {
+    4.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
+}
+
+/// The floats that a filter may call equal to `x`.
+pub(crate) fn floats_near(x: f64) -> (f64, f64) {
+    if !x.is_finite() {
+        return (x, x);
+    }
+    let slack = float_slack(x, x);
+    (x - slack, x + slack)
+}
+
+/// The same on a range of integers, where the fraction is cut off.
+pub(crate) fn integers_near(x: f64) -> (i64, i64) {
+    let (low, high) = floats_near(x);
+    (low as i64, high as i64)
+}
+
+/// The integers that a filter may call equal to its literal. Two integers are compared
+/// exactly.
+fn integers_equal_to(v: &Value) -> Option<(i64, i64)> {
+    match v.as_i64() {
+        Some(x) => Some((x, x)),
+        None => v.as_f64().map(integers_near),
+    }
 }
 
 fn prune_i64(
@@ -371,22 +400,24 @@ fn prune_i64(
     value: &Value,
 ) -> PruneResult {
     match op {
-        ComparisonOperator::Equals => match as_i64(value) {
-            Some(v) => keep_if(source.may_contain_i64(col, v)),
+        ComparisonOperator::Equals => match integers_equal_to(value) {
+            Some((lo, hi)) => keep_if(source.range_overlaps_i64(col, lo, hi)),
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::GreaterThan | ComparisonOperator::GreaterThanOrEqual => {
-            match as_i64(value) {
-                Some(v) => keep_if(source.range_overlaps_i64(col, v, i64::MAX)),
+            match integers_equal_to(value) {
+                Some((lo, _)) => keep_if(source.range_overlaps_i64(col, lo, i64::MAX)),
                 None => PruneResult::MayMatch,
             }
         }
-        ComparisonOperator::LessThan | ComparisonOperator::LessThanOrEqual => match as_i64(value) {
-            Some(v) => keep_if(source.range_overlaps_i64(col, i64::MIN, v)),
-            None => PruneResult::MayMatch,
-        },
-        ComparisonOperator::Between => match between_bounds(value) {
-            Some((lo, hi)) => keep_if(source.range_overlaps_i64(col, lo as i64, hi.ceil() as i64)),
+        ComparisonOperator::LessThan | ComparisonOperator::LessThanOrEqual => {
+            match integers_equal_to(value) {
+                Some((_, hi)) => keep_if(source.range_overlaps_i64(col, i64::MIN, hi)),
+                None => PruneResult::MayMatch,
+            }
+        }
+        ComparisonOperator::Between => match integers_between(value) {
+            Some((lo, hi)) => keep_if(source.range_overlaps_i64(col, lo, hi)),
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::In => match value.as_array() {
@@ -394,9 +425,9 @@ fn prune_i64(
             Some(arr) => {
                 let any = arr
                     .iter()
-                    .filter_map(as_i64)
-                    .any(|v| source.may_contain_i64(col, v));
-                let had_ints = arr.iter().any(|v| as_i64(v).is_some());
+                    .filter_map(integers_equal_to)
+                    .any(|(lo, hi)| source.range_overlaps_i64(col, lo, hi));
+                let had_ints = arr.iter().any(|v| integers_equal_to(v).is_some());
                 if had_ints {
                     keep_if(any)
                 } else {
@@ -417,8 +448,8 @@ fn prune_f64(
     value: &Value,
 ) -> PruneResult {
     match op {
-        ComparisonOperator::Equals => match as_f64(value) {
-            Some(v) => keep_if(source.range_overlaps_f64(col, v, v)),
+        ComparisonOperator::Equals => match as_f64(value).map(floats_near) {
+            Some((lo, hi)) => keep_if(source.range_overlaps_f64(col, lo, hi)),
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::GreaterThan | ComparisonOperator::GreaterThanOrEqual => {
@@ -466,12 +497,22 @@ fn between_bounds(value: &Value) -> Option<(f64, f64)> {
     Some((lo.min(hi), lo.max(hi)))
 }
 
+/// The same on a range of integers.
+fn integers_between(value: &Value) -> Option<(i64, i64)> {
+    let [a, b] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    let (a, b) = (integers_equal_to(a)?, integers_equal_to(b)?);
+    Some((a.0.min(b.0), a.1.max(b.1)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::header::{BlockCompression, BlockMode};
     use crate::record::col_id;
-    use crate::writer::PaxBlockWriter;
+    use crate::writer::{PaxBlockWriter, ShredColumn};
+    use proximadb_data_model::{ProximaType, ProximaValue};
     use proximadb_records::ProximaRecord;
     use serde_json::json;
 
@@ -500,6 +541,53 @@ mod tests {
             w.add_record(&rec(&format!("r{i}"), ts)).unwrap();
         }
         w.flush().unwrap()
+    }
+
+    /// The time columns hold exact integers, which a float cannot.
+    #[test]
+    fn a_time_is_found_by_its_exact_value_and_by_a_rounded_one() {
+        let time = 1_700_000_000_000_000_001_i64;
+        let block = block_with_ts(&[time]);
+        let reader = PaxBlockReader::open(&block).unwrap();
+        for (operator, value, decision) in [
+            (
+                ComparisonOperator::Between,
+                json!([time, time]),
+                PruneResult::MayMatch,
+            ),
+            (
+                ComparisonOperator::Between,
+                json!([time as f64, time as f64]),
+                PruneResult::MayMatch,
+            ),
+            (
+                ComparisonOperator::LessThanOrEqual,
+                json!(time as f64),
+                PruneResult::MayMatch,
+            ),
+            (
+                ComparisonOperator::Between,
+                json!([time - 2, time - 1]),
+                PruneResult::Skip,
+            ),
+            (
+                ComparisonOperator::LessThanOrEqual,
+                json!(time - 1),
+                PruneResult::Skip,
+            ),
+        ] {
+            let asked = format!("{operator:?} {value}");
+            let filter = FilterExpression::Comparison {
+                field: "created_at".into(),
+                operator,
+                value,
+            };
+            assert_eq!(
+                evaluate_block(&reader, &filter, &field_map),
+                decision,
+                "{asked}"
+            );
+        }
     }
 
     #[test]
@@ -669,6 +757,105 @@ mod tests {
         assert_eq!(
             evaluate_block(&reader, &in_out, &field_map),
             PruneResult::Skip
+        );
+    }
+
+    /// One block whose column `price`, declared as `declared`, holds `values`.
+    fn block_with_prices(declared: ProximaType, values: &[ProximaValue]) -> Vec<u8> {
+        let column = ShredColumn::typed("price", col_id::USER_BASE, declared);
+        let mut writer = PaxBlockWriter::new(BlockMode::Pax, BlockCompression::None, "c", 0, 0)
+            .with_shred_columns(vec![column]);
+        for (i, value) in values.iter().enumerate() {
+            let mut record = rec(&format!("r{i}"), 1);
+            let value = proximadb_records::ProximaTreeNode::Value(value.clone());
+            record.props.insert("price".into(), value);
+            writer.add_record(&record).unwrap();
+        }
+        writer.flush().unwrap()
+    }
+
+    /// An integer column is written, and read back from its stripe, whatever integers it
+    /// holds. Only the smallest of all is left out: it stands for NULL there.
+    #[test]
+    fn an_integer_column_is_written_whatever_integers_it_holds() {
+        let columns: [Vec<i64>; 6] = [
+            vec![-3, 0, -9],
+            vec![5, -3, 7],
+            vec![-86_400, 3_600, -7_200],
+            vec![i64::MIN + 1, 0, i64::MAX],
+            (0..200).map(|i| (i * 37) % 61 - 20).collect(),
+            (0..200).map(|i| (i * 737) % 2001 - 1000).collect(),
+        ];
+        for column in columns {
+            let values: Vec<_> = column.iter().map(|x| ProximaValue::Int64(*x)).collect();
+            let block = block_with_prices(ProximaType::Int64, &values);
+            let reader = PaxBlockReader::open(&block).unwrap();
+            let stored = reader.decode_i64_stripe(col_id::USER_BASE);
+            let expected: Vec<_> = column.into_iter().map(Some).collect();
+            assert_eq!(stored, Some(expected));
+        }
+    }
+
+    /// Text and booleans have a place in the order of a filter, but none in a range
+    /// of numbers: a block that holds one is never skipped. NULL has no place at all,
+    /// and NaN satisfies no range.
+    #[test]
+    fn a_range_is_written_only_for_numbers() {
+        use ProximaValue as V;
+        let by_price = |field: &str| (field == "price").then_some(col_id::USER_BASE);
+        let above = |bound: f64| FilterExpression::Comparison {
+            field: "price".into(),
+            operator: ComparisonOperator::GreaterThan,
+            value: json!(bound),
+        };
+        let (one, half) = (V::Int64(1), V::Float64(0.5));
+        for (declared, other, expected) in [
+            (
+                ProximaType::Float64,
+                V::String("abc".into()),
+                PruneResult::MayMatch,
+            ),
+            (
+                ProximaType::Int64,
+                V::String("abc".into()),
+                PruneResult::MayMatch,
+            ),
+            (ProximaType::Int64, V::Boolean(true), PruneResult::MayMatch),
+            (ProximaType::Float64, V::Null, PruneResult::Skip),
+            (ProximaType::Int64, V::Null, PruneResult::Skip),
+            (
+                ProximaType::Float64,
+                V::Float64(f64::NAN),
+                PruneResult::Skip,
+            ),
+            (
+                ProximaType::Float64,
+                V::Float64(f64::INFINITY),
+                PruneResult::MayMatch,
+            ),
+            (
+                ProximaType::Int64,
+                V::Float64(f64::INFINITY),
+                PruneResult::MayMatch,
+            ),
+        ] {
+            let block = block_with_prices(
+                declared.clone(),
+                &[one.clone(), other.clone(), half.clone()],
+            );
+            let reader = PaxBlockReader::open(&block).unwrap();
+            assert_eq!(
+                evaluate_block(&reader, &above(50.0), &by_price),
+                expected,
+                "{declared:?} with {other:?}"
+            );
+        }
+        // Not one value that the column can hold.
+        let block = block_with_prices(ProximaType::Float64, &[V::String("abc".into())]);
+        let reader = PaxBlockReader::open(&block).unwrap();
+        assert_eq!(
+            evaluate_block(&reader, &above(50.0), &by_price),
+            PruneResult::MayMatch
         );
     }
 }

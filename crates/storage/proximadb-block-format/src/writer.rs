@@ -30,7 +30,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     header::{BlockCompression, BlockHeader, BlockMode, HEADER_SIZE, flags, fnv1a_hash},
-    record::{FlatRow, col_id, encode_str_col, update_i64_bounds},
+    reader::decode_i64_with_encoding,
+    record::{FlatRow, col_id, encode_str_col},
     row_dir::{RowDirectory, RowEntry},
     rowgroup::{RowGroupBlock, RowGroupEntry, f64_bounds, i64_bounds},
     stripe::{COLUMN_META_SIZE, ColumnMeta, ColumnRole, ColumnStripe},
@@ -1434,8 +1435,7 @@ impl PaxBlockWriter {
             });
         }
         if let Some((mn, mx)) = bounds {
-            meta.min_val[0..8].copy_from_slice(&mn.to_le_bytes());
-            meta.max_val[0..8].copy_from_slice(&mx.to_le_bytes());
+            set_bounds(&mut meta, mn.to_le_bytes(), mx.to_le_bytes());
         }
         Ok(ColumnStripe::new(meta, data))
     }
@@ -1453,9 +1453,10 @@ impl PaxBlockWriter {
     /// P-Shred: build ONE typed user-column stripe (`ColumnRole::UserDefined`) from the
     /// buffered `ProximaValue`s for a shredded prop key. The physical type is inferred from
     /// the first non-null value (int-family → i64, float-family → f64, else → string), and
-    /// every row is coerced to it (a value that doesn't fit the chosen type is `None`). This
-    /// is a best-effort PRUNING/PROJECTION index — imperfect coercion is safe because the
-    /// msgpack `PROPS` tail is the source of truth for reconstruction.
+    /// every row is coerced to it (a value that doesn't fit the chosen type is `None`). The
+    /// msgpack `PROPS` tail is the source of truth for reconstruction. A reader skips the
+    /// block by the stripe's range, so the range covers the values that the stripe does not
+    /// hold too, or there is none ([`numeric_range`]).
     fn build_shred_stripe(
         &self,
         id: i32,
@@ -1474,14 +1475,18 @@ impl PaxBlockWriter {
                     .iter()
                     .map(|o| o.as_ref().and_then(pv_to_i64))
                     .collect();
-                self.build_i64_stripe(id, ColumnRole::UserDefined, true, &col)
+                let mut stripe = self.build_i64_stripe(id, ColumnRole::UserDefined, true, &col)?;
+                numeric_range(&mut stripe.meta, vals, i64_span, i64::to_le_bytes);
+                Ok(stripe)
             }
             Some(ShredClass::Float) => {
                 let col: Vec<Option<f64>> = vals
                     .iter()
                     .map(|o| o.as_ref().and_then(pv_to_f64))
                     .collect();
-                self.build_f64_stripe(id, ColumnRole::UserDefined, true, &col)
+                let mut stripe = self.build_f64_stripe(id, ColumnRole::UserDefined, true, &col)?;
+                numeric_range(&mut stripe.meta, vals, f64_span, f64::to_le_bytes);
+                Ok(stripe)
             }
             // String class, or an all-null column (default to a nullable string stripe).
             _ => {
@@ -1489,7 +1494,17 @@ impl PaxBlockWriter {
                     .iter()
                     .map(|o| o.as_ref().and_then(pv_to_str))
                     .collect();
-                Ok(self.build_str_opt_stripe(id, ColumnRole::UserDefined, &col))
+                let mut stripe = self.build_str_opt_stripe(id, ColumnRole::UserDefined, &col);
+                // A filter compares a UUID or a JSON string as text too. The stripe does not
+                // hold such a value, so its statistics cannot speak for the column.
+                let is_missing = |v: &proximadb_data_model::ProximaValue| {
+                    !matches!(v, proximadb_data_model::ProximaValue::Null) && pv_to_str(v).is_none()
+                };
+                if vals.iter().flatten().any(is_missing) {
+                    stripe.meta.distinct_hint = 0;
+                    stripe.bloom.clear();
+                }
+                Ok(stripe)
             }
         }
     }
@@ -1503,32 +1518,7 @@ impl PaxBlockWriter {
     ) -> Result<ColumnStripe> {
         let (raw_values, null_count) = flatten_i64_values(vals);
         let scheme = select_i64_scheme(role, nullable, vals);
-        // Nulls ride as an `i64::MIN` sentinel that the scheme choice (made
-        // from the non-null values) never saw. A narrow scheme can reject it
-        // (Simple8b failed the whole segment write) or silently truncate it
-        // (bit-packing keeps only the low bits, so a null would read back as
-        // 0). So a stripe with nulls must decode back exactly, else it is
-        // written Raw. The stripe records its scheme, so readers are
-        // unaffected, and every stripe that round-tripped before is
-        // byte-identical.
-        let (scheme, data) = match encode_i64_with_scheme(&raw_values, &scheme) {
-            Ok(data)
-                if null_count == 0
-                    || crate::reader::decode_i64_with_encoding(
-                        &data,
-                        scheme.to_marker(),
-                        raw_values.len(),
-                    )
-                    .is_ok_and(|back| back == raw_values) =>
-            {
-                (scheme, data)
-            }
-            Err(e) if null_count == 0 => return Err(e),
-            _ => (
-                ProximaScheme::Raw,
-                encode_i64_with_scheme(&raw_values, &ProximaScheme::Raw)?,
-            ),
-        };
+        let (scheme, data) = encode_i64_exact(&raw_values, scheme)?;
         let (data, is_lz4_compressed) =
             self.encode_lossless_scalar(data, null_count as usize, vals.len());
         let mut meta = ColumnMeta {
@@ -1549,8 +1539,8 @@ impl PaxBlockWriter {
             bloom_offset: 0,
             bloom_len: 0,
         };
-        for v in vals.iter().flatten() {
-            update_i64_bounds(&mut meta, *v);
+        if let (Some(min), Some(max)) = (vals.iter().flatten().min(), vals.iter().flatten().max()) {
+            set_bounds(&mut meta, min.to_le_bytes(), max.to_le_bytes());
         }
         Ok(ColumnStripe::new(meta, data))
     }
@@ -1888,7 +1878,10 @@ fn shreds_losslessly(
         return false;
     };
     let rebuilt = match class {
-        ShredClass::Int => pv_to_i64(v).and_then(|x| i64_to_declared(x, t)),
+        // A stripe stores `i64::MIN` for a null, so it cannot give that number back.
+        ShredClass::Int => pv_to_i64(v)
+            .filter(|x| *x != i64::MIN)
+            .and_then(|x| i64_to_declared(x, t)),
         ShredClass::Float => pv_to_f64(v).and_then(|x| f64_to_declared(x, t)),
         ShredClass::Str => pv_to_str(v).and_then(|x| str_to_declared(x, t)),
     };
@@ -1928,6 +1921,73 @@ fn pv_to_str(v: &proximadb_data_model::ProximaValue) -> Option<String> {
         PV::String(s) | PV::Symbol(s) | PV::Decimal(s) => Some(s.clone()),
         _ => None,
     }
+}
+
+fn set_bounds(meta: &mut ColumnMeta, min: [u8; 8], max: [u8; 8]) {
+    meta.min_val[..8].copy_from_slice(&min);
+    meta.max_val[..8].copy_from_slice(&max);
+}
+
+/// Writes into `meta` the range that holds every value of a user column, by the `span` of
+/// each; or that there is no range, when one of them is not a number: a filter gives text
+/// and booleans a place in its order, and no range of numbers tells where. NULL and NaN
+/// are in no range.
+fn numeric_range<T: PartialOrd + Copy>(
+    meta: &mut ColumnMeta,
+    vals: &[Option<proximadb_data_model::ProximaValue>],
+    span: fn(&proximadb_data_model::ProximaValue) -> Option<(T, T)>,
+    bytes: fn(T) -> [u8; 8],
+) {
+    use proximadb_data_model::ProximaValue as PV;
+    let mut range: Option<(T, T)> = None;
+    for value in vals.iter().flatten() {
+        if matches!(value, PV::Null) || pv_to_f64(value).is_some_and(f64::is_nan) {
+            continue;
+        }
+        let (low, high) = match span(value) {
+            Some(span) => span,
+            None => {
+                meta.distinct_hint = 0;
+                return;
+            }
+        };
+        range = Some(match range {
+            None => (low, high),
+            Some((min, max)) => (
+                if low < min { low } else { min },
+                if high > max { high } else { max },
+            ),
+        });
+    }
+    if let Some((min, max)) = range {
+        set_bounds(meta, bytes(min), bytes(max));
+    }
+}
+
+/// The integers that a filter on an integer range can look for when it means `v`. It cuts
+/// the fraction off its literal, so the same cut keeps their order. It compares an integer
+/// with a float as floats, so a float is equal to the numbers near it.
+fn i64_span(v: &proximadb_data_model::ProximaValue) -> Option<(i64, i64)> {
+    use proximadb_data_model::ProximaValue as PV;
+    if let Some(x) = pv_to_f64(v) {
+        return Some(crate::prune::integers_near(x));
+    }
+    match v {
+        PV::Boolean(_) => None,
+        PV::UInt64(x) if i64::try_from(*x).is_err() => Some((i64::MAX, i64::MAX)),
+        _ => pv_to_i64(v).map(|x| (x, x)),
+    }
+}
+
+/// The value as a float. Rounding keeps the order, and a filter's literal is rounded too.
+fn f64_span(v: &proximadb_data_model::ProximaValue) -> Option<(f64, f64)> {
+    use proximadb_data_model::ProximaValue as PV;
+    let x = match v {
+        PV::Boolean(_) => return None,
+        PV::UInt64(x) => *x as f64,
+        _ => pv_to_f64(v).or_else(|| pv_to_i64(v).map(|x| x as f64))?,
+    };
+    Some((x, x))
 }
 
 fn flatten_i64_values(values: &[Option<i64>]) -> (Vec<i64>, u32) {
@@ -2514,6 +2574,22 @@ pub(crate) fn encode_f32_vec_raw_v2(vals: &[Option<&[f32]>], dim: u32) -> Vec<u8
     buf
 }
 
+/// `values` by `scheme`, if they read back equal, else as [`ProximaScheme::Raw`], which
+/// holds every i64. A scheme is chosen from a summary of the values, so it may be unable
+/// to hold one: Simple8b refuses a negative number, bit-packing keeps only the low bits,
+/// and the choice never sees the `i64::MIN` that stands for a null. The stripe records
+/// its scheme, so a reader needs to know nothing of this.
+fn encode_i64_exact(values: &[i64], scheme: ProximaScheme) -> Result<(ProximaScheme, Vec<u8>)> {
+    if let Ok(data) = encode_i64_with_scheme(values, &scheme)
+        && decode_i64_with_encoding(&data, scheme.to_marker(), values.len())
+            .is_ok_and(|back| back == values)
+    {
+        return Ok((scheme, data));
+    }
+    let data = encode_i64_with_scheme(values, &ProximaScheme::Raw)?;
+    Ok((ProximaScheme::Raw, data))
+}
+
 fn encode_i64_with_scheme(values: &[i64], scheme: &ProximaScheme) -> Result<Vec<u8>> {
     match scheme {
         ProximaScheme::Raw => functions::raw::encode_i64(values),
@@ -2554,6 +2630,104 @@ fn encode_f64_with_scheme(values: &[f64], scheme: &ProximaScheme) -> Result<Vec<
 mod tests {
     use super::*;
     use proximadb_records::ProximaRecord;
+
+    /// Whatever scheme is chosen for whatever values, a stripe reads back equal.
+    #[test]
+    fn a_number_column_reads_back_equal_by_every_scheme() {
+        let mut state = 7_u64;
+        let mut random = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mixed = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed ^ (mixed >> 31)
+        };
+        let (min, max) = (i64::MIN, i64::MAX);
+        let mut columns = vec![
+            vec![-3, 0, -9],
+            vec![-3],
+            vec![min, max],
+            vec![max, min, 0, -1, 1],
+            vec![min; 70],
+            vec![-86_400_000_000_000, 3_600_000_000_000, -1],
+            (-100..100).collect(),
+            (0..100).collect(),
+        ];
+        let mut unused = std::collections::HashSet::new();
+        let mut in_use = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let unused_bits = random() % 64;
+            let len = 1 + random() % 300;
+            let mut column: Vec<i64> = (0..len).map(|_| random() as i64 >> unused_bits).collect();
+            if random() % 3 == 0 {
+                column[0] = min; // the value that stands for a null
+            }
+            columns.push(column);
+        }
+        for column in &columns {
+            let (reference, bits) = (column[0], 8);
+            for scheme in [
+                ProximaScheme::Raw,
+                ProximaScheme::Delta { base: reference },
+                ProximaScheme::BitPacked { bits },
+                // A block does not hold the width; its reader takes 16 bits.
+                ProximaScheme::BitPacked { bits: 16 },
+                ProximaScheme::FrameOfReference { reference, bits },
+                ProximaScheme::PForDelta {
+                    majority_bits: bits,
+                    base: reference,
+                },
+                ProximaScheme::PForDoubleDelta {
+                    base: reference,
+                    first_delta: 1,
+                },
+                ProximaScheme::Zigzag { bits },
+                ProximaScheme::Simple8b,
+                ProximaScheme::VByte,
+                ProximaScheme::DoubleDelta {
+                    first_value: reference,
+                    first_delta: 1,
+                },
+                ProximaScheme::Gorilla,
+                ProximaScheme::SparseBitmap,
+                ProximaScheme::SparseCOO,
+                ProximaScheme::Dictionary,
+                ProximaScheme::RunLength,
+                ProximaScheme::Adaptive,
+            ] {
+                let asked = format!("{} {column:?}", scheme.name());
+                let name = scheme.name();
+                unused.insert(name);
+                let (used, data) = encode_i64_exact(column, scheme).expect(&asked);
+                if used.name() == name {
+                    in_use.insert(name);
+                }
+                let back = decode_i64_with_encoding(&data, used.to_marker(), column.len());
+                assert_eq!(&back.expect(&asked), column, "{asked}");
+            }
+            // The same bits as floats: every kind of NaN, infinities and both zeros too.
+            let mut floats: Vec<f64> = column.iter().map(|x| f64::from_bits(*x as u64)).collect();
+            floats.extend([
+                -0.0,
+                0.0,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::MIN,
+            ]);
+            for scheme in [ProximaScheme::Raw, ProximaScheme::Gorilla] {
+                let data = encode_f64_with_scheme(&floats, &scheme).expect("encode");
+                let marker = scheme.to_marker();
+                let back = crate::reader::decode_f64_with_encoding(&data, marker, floats.len());
+                let bits = |xs: &[f64]| xs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&back.expect("decode")), bits(&floats));
+            }
+        }
+        // Raw takes the place of a scheme only where it must. Adaptive has no reader.
+        unused.retain(|name| !in_use.contains(name));
+        assert_eq!(
+            unused.into_iter().collect::<Vec<_>>(),
+            [ProximaScheme::Adaptive.name()]
+        );
+    }
 
     fn make_record(oid: &str, tenant: &str, ts: i64) -> ProximaRecord {
         ProximaRecord {
@@ -2855,10 +3029,14 @@ mod tests {
         // Untyped column → never authoritative.
         rec.props
             .insert("tag".into(), Node::Value(PV::String("x".into())));
+        // The number that a stripe stores for NULL.
+        let smallest = Node::Value(PV::Int64(i64::MIN));
+        rec.props.insert("smallest".into(), smallest);
         let original = rec.props.clone();
 
         let mut w = PaxBlockWriter::new(BlockMode::Pax, BlockCompression::None, "c", 0, 0)
             .with_shred_columns(vec![
+                ShredColumn::typed("smallest", col_id::USER_BASE + 5, PT::Int64),
                 ShredColumn::typed("age", col_id::USER_BASE, PT::Int32),
                 ShredColumn::typed("score", col_id::USER_BASE + 1, PT::Float32),
                 ShredColumn::typed("name", col_id::USER_BASE + 2, PT::String),

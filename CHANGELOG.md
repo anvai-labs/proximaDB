@@ -14,6 +14,22 @@ REST and gRPC too. A binary from before group frames (v0.4.1 and older) cannot r
 Rolling back across this change is unsupported: before upgrading, keep a copy of the data
 directory if you may need the older binary. There is no switch that turns it off.
 
+**Fixed (SST):** columns declared `integer`, `date` or `timestamp` whose values the chosen encoding
+cannot hold are stored raw, so the flush succeeds. An encoding of integers is used only when
+its result reads back equal.
+
+**Fixed (filtered vector search, SST):** a search with a filter could leave out rows that
+match, once they were in a file. It happened with columns declared as numbers, dates, times or
+`boolean` in three cases: the column held numbers of both kinds, whole and with a fraction (7 in
+a `float` column, because JavaScript writes 7.0 as `7`), or text; an integer column had 0 as its first
+value in a block and only positive or only negative numbers after it; or the filter was `=` with a
+number that differs from the row's in the last digits (0.1 + 0.2 for 0.3). It also happened with
+a `text` or `uuid` column that held both plain text and typed values, such as UUIDs or JSON
+strings. Scans were right.
+
+**Fixed (SST):** the smallest 64-bit integer (-9223372036854775808) in a column declared `integer`
+became NULL when its row was written to a file.
+
 **Fixed (damaged segments):** a compaction merged a segment that had a damaged row block
 without the rows of that block, and then deleted it. A read of such a segment left those rows
 out too, and could give a row the vector of another. Both are errors now that name the block,

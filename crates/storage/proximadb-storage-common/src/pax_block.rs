@@ -3242,6 +3242,243 @@ mod tests {
         }
     }
 
+    /// A block may be skipped only if the row filter itself would refuse every row in it, and
+    /// a value that is written reads back equal. Asked of chosen and of random blocks, with
+    /// the row filter's own function as the judge.
+    #[test]
+    fn a_block_is_kept_for_every_row_that_a_filter_matches() -> Result<()> {
+        use ComparisonOperator as Op;
+        use proximadb_block_format::{
+            FlatRow, PaxBlockReader, PaxBlockWriter, PruneResult, ShredColumn,
+        };
+        use proximadb_data_model::{ProximaType as T, ProximaValue as V, TimeUnit};
+        use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
+        use proximadb_records::ProximaTreeNode;
+        use proximadb_search_types::sql_value_filter::{
+            evaluate_filter_proxima, proxima_value_to_filter_literal,
+        };
+        use serde_json::{Value, json};
+
+        const BIG: i64 = 9_007_199_254_740_993; // 2^53 + 1: as a float it is 2^53
+        let ints = |xs: &[i64]| xs.iter().map(|x| V::Int64(*x)).collect::<Vec<_>>();
+        let floats = |xs: &[f64]| xs.iter().map(|x| V::Float64(*x)).collect::<Vec<_>>();
+        let text = |x: &str| vec![V::String(x.into())];
+        let blocks = [
+            ints(&[0, 5, 7]),
+            ints(&[-3, 0, -9]),
+            ints(&[BIG, BIG + 4]),
+            ints(&[-BIG - 4, -BIG]),
+            ints(&[i64::MIN, i64::MAX]),
+            floats(&[-0.0, 5.5]),
+            floats(&[f64::NEG_INFINITY, 1.5]),
+            [ints(&[1]), floats(&[7.5])].concat(),
+            [ints(&[-1]), floats(&[-7.5])].concat(),
+            [floats(&[1.5, 2.5]), ints(&[7, -7])].concat(),
+            [floats(&[2.5]), ints(&[BIG])].concat(),
+            [ints(&[1]), floats(&[9_007_199_254_740_992.0])].concat(),
+            [ints(&[1]), floats(&[6.999_999_999_999_999])].concat(),
+            floats(&[0.1, 0.3]),
+            ints(&[BIG + 3]),
+            [ints(&[5]), vec![V::UInt64(u64::MAX)]].concat(),
+            [ints(&[1, 7]), text("abc")].concat(),
+            [floats(&[1.5]), text("7"), vec![V::Boolean(true)]].concat(),
+            [ints(&[3]), vec![V::Null], floats(&[f64::NAN])].concat(),
+            [text("abc"), vec![V::Uuid([7; 16])]].concat(),
+            [text("abc"), vec![V::ULID([7; 16])]].concat(),
+            [text("abc"), vec![V::Json(json!("xyz"))]].concat(),
+            [text("abc"), vec![V::Jsonb(json!("xyz"))]].concat(),
+            [vec![V::Uuid([7; 16])], text("abc")].concat(),
+            [
+                text("abc"),
+                vec![V::Symbol("s".into()), V::Decimal("1.50".into())],
+            ]
+            .concat(),
+        ];
+        let mut literals = vec![json!(u64::MAX), json!("7"), json!("abc"), json!(true)];
+        literals.extend([json!(0.1 + 0.2), json!(0.3), json!(6.999_999_999_999_999)]);
+        literals.push(json!(9_007_199_254_740_994.0));
+        for x in [0, 1, 2, 3, 5, 7, 8, 9, BIG, BIG + 4, i64::MAX] {
+            literals.extend([json!(x), json!(-x), json!(x as f64), json!(-x as f64)]);
+            literals.extend([json!(x as f64 + 0.5), json!(-x as f64 - 0.5)]);
+        }
+        // Writes one block, `None` being a row without the property, and returns how many of
+        // the filters matched a row.
+        let skipped = std::cell::Cell::new(0);
+        let check =
+            |declared: Option<&T>, values: &[Option<V>], literals: &[Value]| -> Result<usize> {
+                let column = 100;
+                let spec = match declared {
+                    Some(declared) => ShredColumn::typed("price", column, declared.clone()),
+                    None => ShredColumn::untyped("price", column),
+                };
+                let mut writer =
+                    PaxBlockWriter::new(BlockMode::Pax, BlockCompression::None, "c", 0, 0)
+                        // The row's own copy of a value is dropped only with the residual
+                        // tail on, so the read-back half of the rule is asked with it on.
+                        .with_residual_tail(true)
+                        .with_shred_columns(vec![spec]);
+                let mut rows = Vec::new();
+                for (i, value) in values.iter().enumerate() {
+                    let mut row = make_record(&format!("r{i:03}"), "t", 1);
+                    if let Some(value) = value {
+                        let value = ProximaTreeNode::Value(value.clone());
+                        row.props.insert("price".into(), value);
+                    }
+                    writer.add_record(&row)?;
+                    rows.push(row);
+                }
+                let block = writer.flush()?;
+                let reader = PaxBlockReader::open(&block)?;
+                let back = FlatRow::from_block_reader(&reader)?;
+                assert_eq!(back.len(), rows.len());
+                for (flat, row) in back.into_iter().zip(&rows) {
+                    let back = flat.into_record(&[], &[], None)?;
+                    // As text, because a NaN is not equal to itself.
+                    let (back, written) = (back.props.get("price"), row.props.get("price"));
+                    let asked = format!("{declared:?} {values:?}");
+                    assert_eq!(format!("{back:?}"), format!("{written:?}"), "{asked}");
+                }
+                let mut matched = 0;
+                // Each value is asked for as the row filter itself writes it, too.
+                let own = values.iter().flatten().map(proxima_value_to_filter_literal);
+                for x in &literals.iter().cloned().chain(own).collect::<Vec<_>>() {
+                    let questions = [
+                        (Op::Equals, x.clone()),
+                        (Op::NotEquals, x.clone()),
+                        (Op::GreaterThan, x.clone()),
+                        (Op::GreaterThanOrEqual, x.clone()),
+                        (Op::LessThan, x.clone()),
+                        (Op::LessThanOrEqual, x.clone()),
+                        (Op::In, json!([x, 2])),
+                        (Op::NotIn, json!([x, 2])),
+                        (Op::Between, json!([x, x])),
+                        (Op::Between, json!([2, x])),
+                        (Op::Between, json!([x, 2])),
+                    ];
+                    for (operator, value) in questions {
+                        let asked = format!("{declared:?} {values:?}: {operator:?} {value}");
+                        let field = "price".into();
+                        let filter = FilterExpression::Comparison {
+                            field,
+                            operator,
+                            value,
+                        };
+                        let is_match =
+                            |row: &ProximaRecord| evaluate_filter_proxima(&filter, &row.props);
+                        let by_name = |field: &str| (field == "price").then_some(column);
+                        let decision =
+                            proximadb_block_format::evaluate_block(&reader, &filter, &by_name);
+                        if rows.iter().any(is_match) {
+                            assert_eq!(decision, PruneResult::MayMatch, "{asked}");
+                            matched += 1;
+                        } else if decision == PruneResult::Skip {
+                            skipped.set(skipped.get() + 1);
+                        }
+                    }
+                }
+                Ok(matched)
+            };
+
+        let mut matched = 0;
+        for declared in [
+            Some(T::Int64),
+            Some(T::Float64),
+            Some(T::Boolean),
+            Some(T::String),
+            None,
+        ] {
+            for values in &blocks {
+                let values: Vec<_> = values.iter().cloned().map(Some).collect();
+                matched += check(declared.as_ref(), &values, &literals)?;
+            }
+        }
+        assert!(matched > 5_000, "only {matched} filters matched a row");
+
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let types = [
+            T::Int32,
+            T::Int64,
+            T::UInt64,
+            T::Float32,
+            T::Float64,
+            T::Boolean,
+            T::Date,
+            T::Time(TimeUnit::Microsecond),
+            T::Timestamp(TimeUnit::Nanosecond),
+            T::String,
+        ];
+        let places = [
+            0,
+            0,
+            1_000,
+            -1_000,
+            1 << 24,
+            BIG,
+            -BIG,
+            1 << 60,
+            i64::MAX,
+            i64::MIN,
+        ];
+        let steps = [0.0, 0.1, 0.5, -0.5];
+        matched = 0;
+        for _ in 0..3_000 {
+            let declared = &types[random(10) as usize];
+            // Mostly the declared kind of value, with a second kind in half of the blocks.
+            let first = types.iter().position(|t| t == declared).unwrap_or(0) as u64;
+            let second = if random(2) == 0 { first } else { random(17) };
+            let place = places[random(10) as usize];
+            let (mut values, mut literals) = (Vec::new(), Vec::new());
+            for _ in 0..1 + random(8) {
+                let n = place.wrapping_add(random(12) as i64 - 4);
+                let near = 1.0 + (random(5) as f64 - 2.0) * f64::EPSILON;
+                let x = (n as f64 + steps[random(4) as usize]) * near;
+                let value = match if random(3) == 0 { second } else { first } {
+                    0 => V::Int32(n as i32),
+                    1 => V::Int64(n),
+                    2 => V::UInt64(n as u64),
+                    3 => V::Float32(x as f32),
+                    4 => V::Float64(x),
+                    5 => V::Boolean(n % 2 == 0),
+                    6 => V::Date(n as i32),
+                    7 => V::Time(n, TimeUnit::Microsecond),
+                    8 => V::Timestamp(n, TimeUnit::Nanosecond),
+                    9 => V::String(n.to_string()),
+                    10 => V::Uuid((n as u128).to_be_bytes()),
+                    11 => V::ULID((n as u128).to_be_bytes()),
+                    12 => V::Json(json!(n.to_string())),
+                    13 => V::Jsonb(json!(n)),
+                    14 => V::Symbol(n.to_string()),
+                    15 => V::Decimal(n.to_string()),
+                    _ => V::Null,
+                };
+                values.push((random(8) > 0).then_some(value));
+                literals.push(match random(5) {
+                    0 => json!(n as u64),
+                    1 => json!(n.to_string()),
+                    2 => json!(n),
+                    3 => json!(x as f32),
+                    _ => json!(x),
+                });
+            }
+            // The writer of a file gives a declared type to some columns only.
+            let declared = (random(3) > 0).then_some(declared);
+            matched += check(declared, &values, &literals)?;
+        }
+        assert!(
+            matched > 50_000,
+            "only {matched} random filters matched a row"
+        );
+        let skipped = skipped.get();
+        assert!(skipped > 10_000, "only {skipped} filters skipped a block");
+        Ok(())
+    }
+
     /// A nullable integer shred stripe stores nulls as an `i64::MIN`
     /// sentinel, but its codec is chosen from the non-null values only. A
     /// block of small non-negative ints with a null picked Simple8b, which

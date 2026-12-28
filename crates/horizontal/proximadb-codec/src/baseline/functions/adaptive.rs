@@ -54,7 +54,7 @@ fn analyze_i64(values: &[i64]) -> DataPattern {
     let mut sequential_count = 0;
     for i in 1..values.len() {
         let diff = values[i].wrapping_sub(values[i - 1]);
-        if diff.abs() <= 2 {
+        if diff.unsigned_abs() <= 2 {
             sequential_count += 1;
         }
     }
@@ -67,7 +67,7 @@ fn analyze_i64(values: &[i64]) -> DataPattern {
     // Find range and max bits needed
     let min = values.iter().min().copied().unwrap_or(0);
     let max = values.iter().max().copied().unwrap_or(0);
-    let range = (max - min) as u64;
+    let range = max.abs_diff(min);
     let max_bits = if range == 0 {
         1
     } else {
