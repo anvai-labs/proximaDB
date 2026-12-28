@@ -4371,13 +4371,9 @@ impl PostgresProtocol {
         // `SELECT ... INTO`, no invalid SQL) referencing a catalog relation
         // outside literals and quoted names. The same `is_catalog_shortcut`
         // predicate gates Describe and the portal fast paths.
-        if Self::is_catalog_shortcut(query, &screened, &upper) {
-            if crate::services::CatalogIntrospectionService::is_catalog_query(screened.trim()) {
-                return self.execute_catalog_introspection_query(query).await;
-            }
-            // Handle pg_catalog / information_schema compatibility queries not
-            // yet backed by xCatalog.
-            return self.send_empty_result().await;
+        if Self::is_catalog_shortcut(query, &upper) {
+            // A relation that the service does not serve gets the empty result.
+            return self.execute_catalog_introspection_query(query).await;
         }
 
         // Handle SELECT queries (including parenthesised set operations and
@@ -4994,7 +4990,11 @@ impl PostgresProtocol {
         let result = crate::services::CatalogIntrospectionService::new(catalog_manager)
             .for_tenant(tenant)
             .execute_select(query)
-            .await?;
+            .await;
+        let result = match result {
+            Ok(result) => result,
+            Err(refusal) => return self.send_relational_error(&refusal.to_string()).await,
+        };
         let Some(result) = result else {
             return self.send_empty_result().await;
         };
@@ -5612,26 +5612,36 @@ impl PostgresProtocol {
     /// Whether `query` is a parsed read-only statement (no writes, no
     /// `SELECT ... INTO`) referencing a `pg_catalog`, `information_schema`, or
     /// `xcatalog` relation outside string literals and quoted identifiers.
-    fn is_catalog_shortcut(query: &str, screened: &str, screened_upper: &str) -> bool {
-        // The parse is made only where a statement's own words carry a name
-        // the catalog service can match on; `normalize_sql` folds whitespace
-        // and case and nothing else, so these are its names.
-        const NAMED: [&str; 6] = [
-            "PG_CATALOG",
+    fn is_catalog_shortcut(query: &str, screened_upper: &str) -> bool {
+        // The parse is made only where the statement names what may be a system
+        // relation. A quoted name is blank in the screened text, so it is looked
+        // for in the text as written too.
+        const NAMED: [&str; 4] = [
+            "PG_",
             "INFORMATION_SCHEMA",
             "XCATALOG",
-            "PG_CLASS",
-            "PG_INDEX",
             // The schema of `proximadb_catalog.props_promotion_candidates`,
             // spelled in two parts: written whole, the guard that keeps every
             // environment variable registered reads it as one of theirs.
             concat!("PROXIMADB", "_CATALOG"),
         ];
-        NAMED.iter().any(|name| screened_upper.contains(name))
-            && super::relational_pipeline::is_catalog_read(query)
-            && (crate::services::CatalogIntrospectionService::is_catalog_query(screened.trim())
-                || screened_upper.contains("FROM PG_CATALOG")
-                || screened_upper.contains("FROM INFORMATION_SCHEMA"))
+        let named = NAMED.iter().any(|name| screened_upper.contains(name))
+            || query.contains("\"pg_")
+            || query.contains("\"information_schema\"");
+        if !named || !super::relational_pipeline::is_catalog_read(query) {
+            return false;
+        }
+        // One spelling of each relation, without what the literals say.
+        let Some(screened) =
+            crate::services::catalog_introspection::qualify_system_relations(query)
+                .and_then(|qualified| Self::screened(&qualified))
+        else {
+            return false;
+        };
+        let upper = screened.to_ascii_uppercase();
+        crate::services::CatalogIntrospectionService::is_catalog_query(&screened)
+            || upper.contains("FROM PG_CATALOG")
+            || upper.contains("FROM INFORMATION_SCHEMA")
     }
 
     /// The one-value query `query` is, where its words say it may be one. The
@@ -5666,14 +5676,9 @@ impl PostgresProtocol {
     /// (one-value driver query or catalog shortcut)? Shared by Execute,
     /// Describe, and the portal legacy branch — one predicate over the parse
     /// tree so the three cannot drift apart.
-    fn is_pre_dispatch_special(
-        query: &str,
-        screened: &str,
-        screened_upper: &str,
-        from_show: bool,
-    ) -> bool {
+    fn is_pre_dispatch_special(query: &str, screened_upper: &str, from_show: bool) -> bool {
         Self::single_value(query, screened_upper, from_show).is_some()
-            || Self::is_catalog_shortcut(query, screened, screened_upper)
+            || Self::is_catalog_shortcut(query, screened_upper)
     }
 
     /// The statement as a text rule should read it: every comment and run of
@@ -8048,7 +8053,7 @@ impl PostgresProtocol {
         // the SAME shared predicate the portal legacy branch excludes by
         // (TD-PGPORTAL-1 review round 2, N1): Describe's classification and
         // Execute's routing must not drift apart.
-        if Self::is_pre_dispatch_special(query, &screened, &upper, from_show) {
+        if Self::is_pre_dispatch_special(query, &upper, from_show) {
             return DescribedShape::Unknown;
         }
         // A FROM-less SELECT the engine does not take is an error at Execute.
@@ -9658,7 +9663,7 @@ impl PostgresProtocol {
         // without this gate it evaluated them instead, with another column
         // than Describe reported: `version()` where Describe said `version`.
         if starts_as_select_or_with(&upper)
-            && !Self::is_pre_dispatch_special(query, &screened, &upper, false)
+            && !Self::is_pre_dispatch_special(query, &upper, false)
             && let Some(result) = {
                 let cancellation_flag = self.session.read().await.cancellation_flag.clone();
                 cancellation_flag.store(false, Ordering::Relaxed);
@@ -9711,7 +9716,7 @@ impl PostgresProtocol {
             // finding 2): special cases and catalog introspection keep
             // their own handlers; unsupported FROM shapes keep the
             // actionable 0A000 instead of a misparsed-table XX000.
-            && !Self::is_pre_dispatch_special(query, &screened, &upper, false)
+            && !Self::is_pre_dispatch_special(query, &upper, false)
             // A FROM-less SELECT that names a relation is an error at Execute
             // (TD-PGEXT-1): this reader must not find its table in a comment.
             && !Self::from_less_select_is_refused(query)
