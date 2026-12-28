@@ -443,6 +443,9 @@ fn dml_error_sqlstate(err: &anyhow::Error, fallback: &'static str) -> &'static s
     if proximadb_catalog::TableNotVisible::is(err) {
         return "42P01";
     }
+    if let Some(code) = name_error_sqlstate(err) {
+        return code;
+    }
     err.chain()
         .find_map(|cause| not_found_sqlstate(&cause.to_string()))
         .unwrap_or(fallback)
@@ -514,22 +517,27 @@ fn execution_error_sqlstate(error: &anyhow::Error) -> &'static str {
     if let Some(admission) = error.downcast_ref::<SqlAdmissionError>() {
         return admission.sqlstate();
     }
-    // A name no statement can use: a name of too many parts, or one that names
-    // another database, as PostgreSQL refuses it.
-    if let Some(name) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<proximadb_catalog::sql_name::SqlNameError>())
-    {
-        return match name {
-            proximadb_catalog::sql_name::SqlNameError::TooManyParts(_)
-            | proximadb_catalog::sql_name::SqlNameError::Malformed(_) => "42601",
-            proximadb_catalog::sql_name::SqlNameError::OtherDatabase(_) => "0A000",
-        };
+    if let Some(code) = name_error_sqlstate(error) {
+        return code;
     }
     error
         .chain()
         .find_map(|cause| not_found_sqlstate(&cause.to_string()))
         .unwrap_or("XX000")
+}
+
+/// The SQLSTATE of a name no statement can use, as PostgreSQL refuses it: 42601 for a
+/// name of too many parts (`a.b.c.d`), 0A000 for one that names another database
+/// (`otherdb.public.t`); `None` for any other error.
+fn name_error_sqlstate(error: &anyhow::Error) -> Option<&'static str> {
+    use proximadb_catalog::sql_name::SqlNameError;
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<SqlNameError>())
+        .map(|name| match name {
+            SqlNameError::TooManyParts(_) | SqlNameError::Malformed(_) => "42601",
+            SqlNameError::OtherDatabase(_) => "0A000",
+        })
 }
 
 /// [`not_found_sqlstate`] for an error that reaches the wire as text only
