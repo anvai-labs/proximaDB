@@ -21,8 +21,7 @@
 //!    middleware (the JWT extractor strips the `Bearer ` prefix);
 //!    an opaque key under that scheme must 401.
 //!
-//! One ProximaDB boot per process (global WAL manifest is a set-once
-//! singleton — see `feedback_one_proximadb_boot_per_test_process`).
+//! One ProximaDB boot per process.
 //! All three observable behaviours are covered in a single test that
 //! shares the server.
 
@@ -290,8 +289,7 @@ async fn unified_port_auth_converged_recall_tune_e2e() {
 
     // ── Phase 6: property write doors fail closed (#2419 round 16) ──
     //
-    // One server for the whole file (the global WAL manifest is a set-once
-    // singleton — see the header), so this rides THIS test rather than
+    // One server for the whole file (see the header), so this rides THIS test rather than
     // booting a second ProximaDB (which is what the standalone version did;
     // it failed under the libtest shared-process fallback).
     let resp = http

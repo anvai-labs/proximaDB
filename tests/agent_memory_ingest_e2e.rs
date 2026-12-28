@@ -11,7 +11,8 @@
 //! orchestration + parsing + record-building is covered by the unit tests in
 //! `src/services/agent_memory.rs`.
 //!
-//! One ProximaDB boot per process (global WAL manifest is a set-once singleton).
+//! One ProximaDB boot per process (each boot makes its own WAL manifest since
+//! TD-EMB-5; one boot keeps the file simple).
 
 use serde_json::json;
 

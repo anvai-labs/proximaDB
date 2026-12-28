@@ -1179,19 +1179,20 @@ impl EmbeddedProximaDB {
         // Before the first write: a directory this version cannot read is refused unchanged.
         proximadb::services::storage_format::check_marked_dirs(&storage_config.metadata_url, None)?;
 
-        // Initialize global WAL manifest for proper WAL file cleanup
-        // This is critical for embedded mode to avoid duplicate data
-        Self::init_global_manifest(&storage_config).await?;
+        // The log state of the database being opened (TD-EMB-4): its catalog, its write
+        // buffer, its managers and the manifest of its log folder (TD-EMB-5). Made here,
+        // once, and handed to the shared services, so nothing of it is shared with another
+        // database of this process.
+        let wal_context =
+            Arc::new(proximadb::storage::persistence::write_ahead_log::WalContext::new());
+
+        // Make the manifest of this database before its first write: without it, flushed
+        // batches would be written again.
+        Self::init_manifest(&wal_context, &storage_config).await?;
 
         // Create cache orchestrator
         let cache_budget_bytes = (storage_config.cache_size_mb * 1024 * 1024) as usize;
         let orchestrator = Arc::new(CrossCacheOrchestrator::new(cache_budget_bytes));
-
-        // The log state of the database being opened (TD-EMB-4): its catalog, its write
-        // buffer and its managers. Made here, once, and handed to the shared services, so
-        // nothing of it is shared with another database of this process.
-        let wal_context =
-            Arc::new(proximadb::storage::persistence::write_ahead_log::WalContext::new());
 
         // Create SharedServices - this sets up all the internal components
         let (shared_services, collection_service) =
@@ -1260,21 +1261,13 @@ impl EmbeddedProximaDB {
         Ok(Vec::new())
     }
 
-    /// Initialize the global WAL manifest for proper WAL file cleanup
-    async fn init_global_manifest(
+    /// Make the manifest of the database being opened, on the log state `wal_context` of
+    /// that database alone (TD-EMB-5): another database of this process keeps its own.
+    async fn init_manifest(
+        wal_context: &std::sync::Arc<proximadb::storage::persistence::write_ahead_log::WalContext>,
         storage_config: &proximadb::core::config::StorageConfig,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use proximadb::storage::persistence::write_ahead_log::config::WALConfig;
-        use proximadb::storage::persistence::write_ahead_log::manifest;
-
-        // In embedded mode, always reset the manifest to support multiple database instances
-        // with different storage locations in the same process
-        if let Err(e) = manifest::reset().await {
-            tracing::debug!(
-                "Note: manifest reset returned error (may not have been initialized): {}",
-                e
-            );
-        }
 
         // Build WAL config from storage config
         let mut wal_config = WALConfig::default();
@@ -1292,12 +1285,12 @@ impl EmbeddedProximaDB {
             wal_config.global_manifest_url = Some(format!("{}/manifest", base_url));
         }
 
-        // Initialize the global manifest. Without it flushed batches would be written again
-        // and a checkpoint would record position 0, so the open fails, as the server does.
-        manifest::init(&wal_config)
+        // The open fails without the manifest, as the server's does.
+        wal_context
+            .init_manifest(&wal_config)
             .await
             .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
-        tracing::info!("🗂️  Initialized global WAL manifest for embedded mode");
+        tracing::info!("🗂️  Initialized the WAL manifest of this database");
         Ok(())
     }
 
@@ -2573,6 +2566,7 @@ impl EmbeddedProximaDB {
                     #[cfg(not(feature = "axis"))]
                     let axis_arg: Option<&()> = None;
                     match proximadb::storage::flush_materializer::materialize_collection(
+                        &self.wal_context,
                         &write_buffer,
                         &plan,
                         None,
@@ -3280,12 +3274,11 @@ impl EmbeddedProximaDB {
                 name
             );
 
-            // Get current LSN from global manifest
-            let current_lsn =
-                match proximadb::storage::persistence::write_ahead_log::manifest::get_service() {
-                    Some(svc) => svc.current_lsn().await,
-                    None => 0,
-                };
+            // Get the current LSN from the manifest of this database
+            let current_lsn = match self.wal_context.manifest_service() {
+                Some(svc) => svc.current_lsn().await,
+                None => 0,
+            };
 
             // Gather collection states
             let collections = self
@@ -3379,7 +3372,7 @@ impl EmbeddedProximaDB {
             // For now, we implement a simplified restore that uses PITR if available,
             // or logs a warning if full PITR is not set up
 
-            if let Some(manifest_service) = proximadb::storage::persistence::write_ahead_log::manifest::get_service() {
+            if let Some(manifest_service) = self.wal_context.manifest_service() {
                 // Use the manifest to mark entries after checkpoint as rolled back
                 match manifest_service.mark_entries_after_lsn_rolled_back(checkpoint_info.checkpoint_lsn).await {
                     Ok(rolled_back) => {
@@ -3448,11 +3441,10 @@ impl EmbeddedProximaDB {
             let start_lsn = self.checkpoint_manager.last_checkpoint_lsn().await;
 
             // Get current LSN
-            let end_lsn =
-                match proximadb::storage::persistence::write_ahead_log::manifest::get_service() {
-                    Some(svc) => svc.current_lsn().await,
-                    None => start_lsn,
-                };
+            let end_lsn = match self.wal_context.manifest_service() {
+                Some(svc) => svc.current_lsn().await,
+                None => start_lsn,
+            };
 
             if end_lsn <= start_lsn {
                 // No changes since checkpoint

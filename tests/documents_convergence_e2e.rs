@@ -12,7 +12,7 @@
 //! - **Legacy path** (non-canonical collection, or kill-switch): the gRPC/`DocumentService` legacy path round-trips unchanged
 //!   (create → get), proving pure-document collections retain the legacy fallback.
 //!
-//! Each test starts a fixture process with its own environment and WAL manifest singleton.
+//! Each test starts a fixture process with its own environment and its own WAL manifest.
 
 use std::path::Path;
 use std::process::Command;
