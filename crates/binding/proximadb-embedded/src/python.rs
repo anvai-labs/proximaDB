@@ -2419,6 +2419,17 @@ impl PyProximaDB {
         self.db_opt().map(|db| db.can_write()).unwrap_or(false)
     }
 
+    /// Collections with vectors that this read-only database does not return
+    ///
+    /// Returns:
+    ///     Names of the collections that had vectors in the log, not flushed, when this
+    ///     database was opened as a reader or a follower. Empty for a writer.
+    fn unapplied_collections(&self) -> Vec<String> {
+        self.db_opt()
+            .map(|db| db.unapplied_collections().to_vec())
+            .unwrap_or_default()
+    }
+
     /// Get the current access mode
     ///
     /// Returns:

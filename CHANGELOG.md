@@ -36,6 +36,13 @@ strings. Scans were right.
 
 **Fixed (SST):** the smallest 64-bit integer (-9223372036854775808) in a column declared `integer`
 became NULL when its row was written to a file.
+**Fixed (embedded library):** vectors that `insert` had acknowledged and that were not flushed
+were not there when the directory was opened again. An open for writing applies them now, with
+the updates and deletes in the log, before it accepts a write. The Python `close()` flushes, so
+it happened after a kill, and in Rust also after `close()` or a drop. A read-only open or a
+follower does not apply the log; it logs a warning, and `unapplied_collections()` names the
+collections. A log file that cannot be read stops the open with an error that names it, as it
+stops the server.
 
 **Fixed (damaged segments):** a compaction merged a segment that had a damaged row block
 without the rows of that block, and then deleted it. A read of such a segment left those rows
