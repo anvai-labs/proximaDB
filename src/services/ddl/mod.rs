@@ -1248,13 +1248,15 @@ impl DdlService {
     }
 
     /// `ALTER TABLE … RENAME TO new_name`: the same table under another name, in the same
-    /// schema. Its rows, indexes and constraints stay; only the entry's name changes.
+    /// schema. Its rows, indexes and constraints stay; the entry's name changes, and
+    /// with it the name of the collection behind the table.
     async fn rename_table(
         &self,
         catalog: &Arc<dyn proximadb_catalog::Catalog>,
         table_id: &proximadb_catalog::TableIdentifier,
         table_name: &str,
         new_name: &str,
+        tenant: Option<&str>,
     ) -> Result<DdlResult> {
         let new = SqlName::parse(new_name)?;
         if new.parts().len() != 1 {
@@ -1289,9 +1291,44 @@ impl DdlService {
         }
         let mut replacement = catalog.get_table(table_id).await?;
         replacement.name = to.name.clone();
+        // A table made over pgwire has a collection of its own, and its entry is
+        // that collection's. A drop, and every other read by the collection's name,
+        // finds the entry under its new key only while the two names agree: the
+        // collection is named as the table is, below the tenant.
+        if replacement.properties.contains_key("collection.id") {
+            let plain = |text: &str| {
+                text.chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                    && text
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            };
+            let part = |text: &str| Part {
+                text: text.to_string(),
+                quoted: !plain(text),
+            };
+            let below_tenant =
+                &table_id.namespace[usize::from(tenant.is_some_and(|t| !t.is_empty()))..];
+            let parts = below_tenant
+                .iter()
+                .map(|level| part(level))
+                .chain([new.table().clone()]);
+            if let Ok(name) = SqlName::new(parts.collect()) {
+                replacement
+                    .properties
+                    .insert("collection.name".to_string(), name.to_string());
+            }
+        }
         catalog
             .rename_table_with_schema(table_id, &to, Some(replacement))
             .await?;
+        // A plan cached under either name is about a name that changed.
+        if let Some(tenant_id) = table_id.namespace.first() {
+            let registry = crate::catalog::CorpusVersionRegistry::global();
+            registry.bump(tenant_id, &table_id.name).await;
+            registry.bump(tenant_id, &to.name).await;
+        }
         info!(table = %table_name, new_name = %to.name, "Renamed table");
         Ok(DdlResult::success(format!(
             "Renamed table '{}' to '{}'",
@@ -1566,7 +1603,7 @@ impl DdlService {
                 .into());
             }
             return self
-                .rename_table(&catalog, &table_id, table_name, new_name)
+                .rename_table(&catalog, &table_id, table_name, new_name, tenant)
                 .await;
         }
 

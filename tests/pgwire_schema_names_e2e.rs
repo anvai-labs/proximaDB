@@ -119,6 +119,18 @@ const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[
         "follows from `ALTER TABLE MyDocs RENAME TO other`: the table is called `other` \
          now (TD-OLAP-18)",
     ),
+    (
+        "SELECT * FROM otherdocs",
+        "ERROR 42P01",
+        "follows from `ALTER TABLE MyDocs RENAME TO other`: the table is called `other` \
+         here, where PostgreSQL's quoted rename made it `otherdocs` (TD-OLAP-18)",
+    ),
+    (
+        "DROP TABLE OtherDocs",
+        "ERROR 42P01",
+        "follows from `ALTER TABLE MyDocs RENAME TO other`: the table is called `other` \
+         here, where PostgreSQL's quoted rename made it `otherdocs` (TD-OLAP-18)",
+    ),
 ];
 
 /// Whether an answer is the `recorded` one.
