@@ -11228,7 +11228,6 @@ async fn a_default_or_option_that_cannot_work_is_refused_by_the_ddl() {
         ("TEXT DEFAULT upper('a')", "0A000"),
         ("TEXT DEFAULT 'a' || 'b'", "0A000"),
         ("TEXT DEFAULT current_user", "0A000"),
-        ("INT UNIQUE", "0A000"),
         ("INT CHECK (n > 0)", "0A000"),
         ("INT REFERENCES other(id)", "0A000"),
         ("INT GENERATED ALWAYS AS IDENTITY", "0A000"),

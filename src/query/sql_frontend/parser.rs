@@ -7020,8 +7020,20 @@ impl SqlFrontendParser {
                 for op in operations {
                     match op {
                         AlterTableOperation::AddColumn { column_def, .. } => {
+                            // A UNIQUE written on the new column is the table's UNIQUE
+                            // constraint over it.
+                            let unique = column_is_unique(column_def);
                             let col = self.convert_column_def(column_def)?;
+                            let name = col.name.clone();
                             changes.push(AlterTableChange::AddColumn(col));
+                            if unique {
+                                changes.push(AlterTableChange::AddConstraint {
+                                    constraint_name: None,
+                                    constraint: TableConstraint::Unique {
+                                        columns: vec![name],
+                                    },
+                                });
+                            }
                         }
                         AlterTableOperation::DropColumn { column_names, .. } => {
                             // Take the first column name (most ALTER DROP COLUMN has single column)
@@ -7241,7 +7253,19 @@ impl SqlFrontendParser {
                     .iter()
                     .map(|col| self.convert_column_def(col))
                     .collect::<Result<Vec<_>>>()?;
-                let constraints = apply_table_constraints(&mut columns, &create_table.constraints)?;
+                let mut constraints =
+                    apply_table_constraints(&mut columns, &create_table.constraints)?;
+                // A UNIQUE written on a column is the table's UNIQUE constraint over it.
+                constraints.extend(
+                    create_table
+                        .columns
+                        .iter()
+                        .zip(&columns)
+                        .filter(|(definition, _)| column_is_unique(definition))
+                        .map(|(_, column)| TableConstraint::Unique {
+                            columns: vec![column.name.clone()],
+                        }),
+                );
                 let properties = table_options_to_properties(&create_table.table_options);
 
                 Ok(Some(DdlStatement::CreateTable {
@@ -7401,6 +7425,8 @@ impl SqlFrontendParser {
                     primary_key = true;
                     nullable = false;
                 }
+                // UNIQUE is the table's constraint over the column: the callers add it.
+                ColumnOption::Unique(_) => {}
                 // Dropping one would create a table without what it asks for. The
                 // message names the option and sends the reader nowhere: a form that
                 // looks like it would work is not enforced in every statement.
@@ -7524,6 +7550,14 @@ fn map_referential_action(
         Sql::NoAction => Cat::NoAction,
         Sql::SetDefault => Cat::SetDefault,
     }
+}
+
+/// Whether a column definition states `UNIQUE` on the column.
+fn column_is_unique(definition: &sqlparser::ast::ColumnDef) -> bool {
+    definition
+        .options
+        .iter()
+        .any(|option| matches!(option.option, sqlparser::ast::ColumnOption::Unique(_)))
 }
 
 fn apply_table_constraints(
