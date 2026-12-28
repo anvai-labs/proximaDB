@@ -5308,7 +5308,10 @@ impl DmlService {
             .await?;
 
         if !catalog.table_exists(&table_id).await? {
-            return Err(anyhow!("Table '{table_name}' does not exist"));
+            return Err(anyhow!(
+                "Table '{}' does not exist",
+                table_name.replace('"', "")
+            ));
         }
 
         Ok((catalog.get_table(&table_id).await?, table_id.name.clone()))

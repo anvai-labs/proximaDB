@@ -231,7 +231,10 @@ impl TableRecordSourceReader for TableRecordStoreSourceReader {
             )
             .into());
         };
-        if !table.table().matches(&scan_schema.name) {
+        if !table.table().names(
+            &scan_schema.name,
+            proximadb_catalog::sql_name::written_without_quotes(&scan_schema.properties),
+        ) {
             return Err(TableRecordSourceError::new(
                 TableRecordSourceErrorClass::TypeViolation,
                 format!(
