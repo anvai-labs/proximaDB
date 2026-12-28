@@ -36,9 +36,20 @@ Re-run the ClickBench ledger (default config): ProximaDB **≥35/43** (DuckDB pa
 gone; TPC-H (22) / TPC-DS pgwire ratchets unchanged. The one real passing scan query before the fix (q01) ran
 706 ms (DF) vs 99 ms (DuckDB) — a separate, smaller perf item once conformance is confirmed.
 
-== To decide before the first stable release
+== The rule (2026-12-28), and the one difference left to decide
 
-PostgreSQL folds an unquoted name to lower case when it is created; this server stores it as written and finds
-it in another case. So `CREATE SCHEMA Shop` beside `shop` makes a second schema, `CREATE SCHEMA IF NOT EXISTS Shop`
-does so without a word, and a listing shows `CaseTbl` where PostgreSQL shows `casetbl`. The cases are the
-rows of `KNOWN_DIFFERENCES` in `tests/pgwire_schema_names_e2e.rs` that name this entry.
+A name is taken as the statement writes it. A quoted part is its text and no other. A part without
+quotes names a name SQL wrote without quotes in any case, and a name SQL wrote with quotes only when
+the part is that name's lower case, as in PostgreSQL: `casetbl` names the table `CREATE TABLE CaseTbl`
+made; `MyDocs` names neither the table `CREATE TABLE "MyDocs"` made nor one called `mydocs`. With
+several such names the part names none. The catalog records on the entry that SQL wrote its name with
+quotes (`sql.name.quoted`, [`Part::names`]); an entry that records nothing, as a collection's, is named
+in any case. The one resolver is `CatalogManager::resolve_table_scoped`.
+
+PostgreSQL folds an unquoted name to lower case when it is created; this server stores it as written.
+That is the remaining difference: `CREATE SCHEMA Shop` beside `shop` makes a second schema,
+`CREATE SCHEMA IF NOT EXISTS Shop` does so without a word, a listing shows `CaseTbl` where PostgreSQL
+shows `casetbl`, `"casetbl"` names nothing, and `"CaseTbl"` and `"CaseSchema".a` name their tables.
+The rows of `KNOWN_DIFFERENCES` in `tests/pgwire_schema_names_e2e.rs` are the cases.
+
+[`Part::names`]: pass:crates/control/proximadb-catalog/src/sql_name.rs[`Part::names`]

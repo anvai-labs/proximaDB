@@ -11,6 +11,11 @@ use tokio_postgres::{Client, SimpleQueryMessage};
 /// The answers that differ from PostgreSQL's on purpose: the statement, this server's
 /// answer, and why. The list only gets shorter: a statement that answers as PostgreSQL
 /// wherever it stands in the file fails the test until its entry is removed.
+///
+/// A name in another case follows TD-OLAP-18: as written wins, a part without quotes
+/// names a name SQL wrote without quotes in any case, and a quoted part is exact. A
+/// table or a schema keeps the case it was created with, where PostgreSQL folds an
+/// unquoted name to lower case: that is every row below that names it.
 const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[
     (
         "CREATE SCHEMA public",
@@ -41,6 +46,24 @@ const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[
         "SELECT count(*) FROM information_schema.schemata WHERE lower(schema_name) = 'twin'",
         r#"[["3"]]"#,
         "`CREATE SCHEMA IF NOT EXISTS TWIN` makes a schema beside `twin` (TD-OLAP-18)",
+    ),
+    (
+        "SELECT * FROM \"casetbl\"",
+        "ERROR 42P01",
+        "`CREATE TABLE CaseTbl` keeps the case it was written with, and a quoted name is \
+         exact: PostgreSQL made the table `casetbl` (TD-OLAP-18)",
+    ),
+    (
+        "SELECT * FROM \"CaseTbl\"",
+        r#"[["1"]]"#,
+        "`CREATE TABLE CaseTbl` keeps the case it was written with: PostgreSQL made the \
+         table `casetbl`, which a quoted `\"CaseTbl\"` does not name (TD-OLAP-18)",
+    ),
+    (
+        "SELECT * FROM \"CaseSchema\".a",
+        "[]",
+        "`CREATE SCHEMA CaseSchema` keeps the case it was written with: PostgreSQL made the \
+         schema `caseschema`, which a quoted `\"CaseSchema\"` does not name (TD-OLAP-18)",
     ),
 ];
 
