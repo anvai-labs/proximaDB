@@ -159,7 +159,15 @@ impl UnifiedTestEnvironment {
         let sst_engine = Arc::new(SstEngine::new().await?);
 
         let wal_config = WALConfig::default();
-        let wal_manager = Arc::new(WriteAheadLogManager::new(wal_config).await?);
+        let wal_manager = Arc::new(
+            WriteAheadLogManager::new(
+                std::sync::Arc::new(
+                    proximadb::storage::persistence::write_ahead_log::WalContext::new(),
+                ),
+                wal_config,
+            )
+            .await?,
+        );
 
         let axis_manager = Arc::new(AxisManager::new(AxisConfig::default()).await?);
 
@@ -197,7 +205,15 @@ impl UnifiedTestEnvironment {
     ) -> Result<(Arc<VectorOperationsService>, Arc<CollectionService>)> {
         let metadata_url = format!("file://{}", self.persistent_dir.join("metadata").display());
         let sst_engine = Arc::new(SstEngine::new().await?);
-        let wal_manager = Arc::new(WriteAheadLogManager::new(WALConfig::default()).await?);
+        let wal_manager = Arc::new(
+            WriteAheadLogManager::new(
+                std::sync::Arc::new(
+                    proximadb::storage::persistence::write_ahead_log::WalContext::new(),
+                ),
+                WALConfig::default(),
+            )
+            .await?,
+        );
         let axis_manager = Arc::new(AxisManager::new(AxisConfig::default()).await?);
         let catalog_manager = Arc::new(CatalogManager::new());
         catalog_manager

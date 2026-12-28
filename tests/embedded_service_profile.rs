@@ -37,6 +37,7 @@ async fn embedded_profile_omits_billing_machinery_server_keeps_it() {
         None,
         None,
         ServiceProfile::Embedded,
+        std::sync::Arc::new(proximadb::storage::persistence::write_ahead_log::WalContext::new()),
     )
     .await
     .expect("embedded SharedServices");
@@ -53,6 +54,7 @@ async fn embedded_profile_omits_billing_machinery_server_keeps_it() {
         None,
         None,
         ServiceProfile::Server,
+        std::sync::Arc::new(proximadb::storage::persistence::write_ahead_log::WalContext::new()),
     )
     .await
     .expect("server SharedServices");
