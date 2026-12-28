@@ -217,6 +217,10 @@ pub struct DdlColumnDefinition {
     pub comment: Option<String>,
     /// Whether this column is part of the primary key.
     pub primary_key: bool,
+    /// An option of the column this server does not support, as the statement wrote it.
+    /// `CREATE TABLE IF NOT EXISTS` may answer that the table is there before the column
+    /// list is read; a table that is made is refused the statement with it.
+    pub unsupported_option: Option<String>,
 }
 
 /// SQL data types
@@ -1211,6 +1215,22 @@ impl DdlService {
             }
         }
 
+        // `CREATE TABLE IF NOT EXISTS` of a table that is there is answered above, before
+        // the column list is read, as PostgreSQL does. A table that is made is refused an
+        // option that would be dropped.
+        for column in &columns {
+            if let Some(option) = &column.unsupported_option {
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::FeatureNotSupported,
+                    format!(
+                        "column \"{}\": {option} is not supported on a column",
+                        column.name
+                    ),
+                )
+                .into());
+            }
+        }
+
         // Build catalog schema
         let schema = self.build_catalog_schema(&table_id.name, columns, constraints, properties)?;
         let provision_backing_collection = !is_catalog_only_external_table(&schema);
@@ -1916,6 +1936,7 @@ impl DdlService {
                 default_value: None,
                 comment: Some("Vector record ID".to_string()),
                 primary_key: true,
+                unsupported_option: None,
             },
             DdlColumnDefinition {
                 name: "vector".to_string(),
@@ -1924,6 +1945,7 @@ impl DdlService {
                 default_value: None,
                 comment: Some("Vector embedding".to_string()),
                 primary_key: false,
+                unsupported_option: None,
             },
             DdlColumnDefinition {
                 name: "metadata".to_string(),
@@ -1932,6 +1954,7 @@ impl DdlService {
                 default_value: None,
                 comment: Some("JSON metadata".to_string()),
                 primary_key: false,
+                unsupported_option: None,
             },
             DdlColumnDefinition {
                 name: "timestamp".to_string(),
@@ -1940,6 +1963,7 @@ impl DdlService {
                 default_value: None,
                 comment: Some("Creation timestamp".to_string()),
                 primary_key: false,
+                unsupported_option: None,
             },
         ];
 
@@ -3367,6 +3391,7 @@ mod tests {
             default_value: None,
             comment: Some("Primary key".to_string()),
             primary_key: true,
+            unsupported_option: None,
         };
 
         assert_eq!(col.name, "id");
@@ -3676,6 +3701,7 @@ mod tests {
                 default_value: None,
                 comment: None,
                 primary_key: true,
+                unsupported_option: None,
             }],
             constraints: Vec::new(),
             if_not_exists: false,
@@ -3989,6 +4015,7 @@ mod tests {
                 default_value: None,
                 comment: None,
                 primary_key: true,
+                unsupported_option: None,
             }],
             constraints: vec![],
             if_not_exists: false,
@@ -4113,6 +4140,7 @@ mod tests {
                 default_value: None,
                 comment: None,
                 primary_key: true,
+                unsupported_option: None,
             }],
             constraints: vec![],
             if_not_exists: false,
@@ -4479,6 +4507,7 @@ mod tests {
             default_value: None,
             comment: None,
             primary_key: true,
+            unsupported_option: None,
         };
 
         // Creating a table inside `__graph_collections` is refused.

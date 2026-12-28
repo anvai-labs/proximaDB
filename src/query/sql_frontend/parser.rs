@@ -7023,7 +7023,7 @@ impl SqlFrontendParser {
                             // A UNIQUE written on the new column is the table's UNIQUE
                             // constraint over it.
                             let unique = column_is_unique(column_def);
-                            let col = self.convert_column_def(column_def)?;
+                            let col = self.convert_column_def(column_def, false)?;
                             let name = col.name.clone();
                             changes.push(AlterTableChange::AddColumn(col));
                             if unique {
@@ -7251,7 +7251,7 @@ impl SqlFrontendParser {
                 let mut columns = create_table
                     .columns
                     .iter()
-                    .map(|col| self.convert_column_def(col))
+                    .map(|col| self.convert_column_def(col, if_not_exists))
                     .collect::<Result<Vec<_>>>()?;
                 let mut constraints =
                     apply_table_constraints(&mut columns, &create_table.constraints)?;
@@ -7393,8 +7393,14 @@ impl SqlFrontendParser {
         Ok(index_type)
     }
 
-    /// Convert sqlparser column definition to DDL ColumnDefinition
-    fn convert_column_def(&self, col_def: &sqlparser::ast::ColumnDef) -> Result<ColumnDefinition> {
+    /// Convert sqlparser column definition to DDL ColumnDefinition. With `if_not_exists`
+    /// an option that is not supported is kept in the definition: the table may be there,
+    /// and `CREATE TABLE IF NOT EXISTS` then answers before the column list is read.
+    fn convert_column_def(
+        &self,
+        col_def: &sqlparser::ast::ColumnDef,
+        if_not_exists: bool,
+    ) -> Result<ColumnDefinition> {
         use sqlparser::ast::ColumnOption;
 
         let name = col_def.name.value.clone();
@@ -7403,6 +7409,7 @@ impl SqlFrontendParser {
         let mut default_value = None;
         let mut comment = None;
         let mut primary_key = false;
+        let mut unsupported_option = None;
 
         for option in &col_def.options {
             match &option.option {
@@ -7431,9 +7438,14 @@ impl SqlFrontendParser {
                 // message names the option and sends the reader nowhere: a form that
                 // looks like it would work is not enforced in every statement.
                 other => {
-                    return Err(anyhow!(
-                        "0A000: column \"{name}\": {other} is not supported on a column"
-                    ));
+                    if !if_not_exists {
+                        return Err(anyhow!(
+                            "0A000: column \"{name}\": {other} is not supported on a column"
+                        ));
+                    }
+                    if unsupported_option.is_none() {
+                        unsupported_option = Some(format!("{other}"));
+                    }
                 }
             }
         }
@@ -7445,6 +7457,7 @@ impl SqlFrontendParser {
             default_value,
             comment,
             primary_key,
+            unsupported_option,
         })
     }
 
