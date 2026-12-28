@@ -1251,3 +1251,42 @@ mod encoding_strategy_tests {
         }
     }
 }
+
+/// Lengths in a damaged block are numbers like any other: they must not reserve memory
+/// that the block cannot fill, and a short column must not be read past its end.
+#[test]
+fn a_damaged_columnar_block_is_an_error() {
+    let codec = ProximaCodec::global();
+    let column = codec
+        .encode(&[1.0, 2.0], ProximaScheme::Delta { base: 0 })
+        .unwrap();
+    let length = column.len() as u32;
+    // `section` overrides the length of the vectors.
+    let read = |section: Option<u32>, dimension: u32, vectors: u32, length: u32| {
+        let mut vector_data = Vec::new();
+        for number in [dimension, vectors, length] {
+            vector_data.extend_from_slice(&number.to_le_bytes());
+        }
+        vector_data.extend_from_slice(&column);
+        // Uncompressed, encoding marker; then two records, their dimension, the vectors.
+        let mut bytes = vec![0x02, 0x00];
+        for number in [2, 1, section.unwrap_or(vector_data.len() as u32)] {
+            bytes.extend_from_slice(&number.to_le_bytes());
+        }
+        bytes.extend_from_slice(&vector_data);
+        let error = ProximaDataBlock::deserialize(&bytes).unwrap_err();
+        error.to_string()
+    };
+    // Undamaged, the vectors are read; the block ends where its ids should start.
+    assert!(!read(None, 1, 2, length).contains("damaged block"));
+    for (section, dimension, vectors, length) in [
+        (Some(u32::MAX), 1, 2, length),
+        (None, u32::MAX, 2, length),
+        (None, 1, 2, u32::MAX),
+        (None, 1, 3, length),
+        (None, 0, 2, length),
+    ] {
+        let error = read(section, dimension, vectors, length);
+        assert!(error.contains("damaged block"), "{error}");
+    }
+}

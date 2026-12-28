@@ -2186,7 +2186,10 @@ mod tests {
         use proximadb_storage_common::pax_block::{PaxSegmentScanner, ScanPredicate};
         let mut scanner = PaxSegmentScanner::from_bytes(bytes.to_vec(), ScanPredicate::default())
             .expect("segment scanner");
-        let block = scanner.next_block().expect("segment has a block");
+        let block = scanner
+            .try_next_block()
+            .unwrap()
+            .expect("segment has a block");
         let params = block.vector_params();
         (
             params.get(col_id::EMBED_BASE).map(|entry| entry.quant_kind),

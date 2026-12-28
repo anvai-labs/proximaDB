@@ -652,7 +652,10 @@ impl UnifiedStorageFormat for SstEngine {
                         &[],
                         &[],
                         None,
-                    )?,
+                    )
+                    .map_err(|error| {
+                        anyhow::anyhow!("read_all_records: decode pax {file}: {error:#}")
+                    })?,
                 );
             } else {
                 all.extend(reader.read_batch(file).await?);

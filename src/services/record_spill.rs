@@ -1654,7 +1654,7 @@ impl SpillRecordStorage {
             .await
             .map_err(|e| anyhow::anyhow!("spill: read segment '{path}' failed: {e}"))?;
         read_segment_records(&bytes, &[], &[], None)
-            .with_context(|| format!("spill: decode segment '{path}'"))
+            .map_err(|e| anyhow::anyhow!("spill: decode segment '{path}': {e:#}"))
     }
 
     /// The probe filter of the segment at `path`, built from the segment on

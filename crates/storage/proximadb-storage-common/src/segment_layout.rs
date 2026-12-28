@@ -111,11 +111,10 @@ impl SegmentFormat {
     /// verdict — the ordering below is documentation, not logic.
     ///
     /// Returns [`SegmentFormat::ProximaBlocks`] for anything not recognisably PAX
-    /// or Parquet, so the legacy path is never mis-routed on truncated or unknown
-    /// input. Note this default is a *routing* choice, not a claim of validity: a
-    /// hybrid such as a PAX head with a `PAR1` tail satisfies neither recogniser
-    /// and reaches the legacy decoder, which rejects it (the head is not a legal
-    /// version byte) — an honest error rather than a decode of the wrong format.
+    /// or Parquet. This default is a *routing* choice, not a claim of validity: a
+    /// hybrid such as a PAX head with a `PAR1` tail satisfies neither recogniser.
+    /// The legacy decoder takes any first byte, so its record reader refuses bytes
+    /// with a PAX head or a PAX tail before it decodes.
     pub fn detect(bytes: &[u8]) -> Self {
         if is_pax_segment(bytes) {
             SegmentFormat::Pax
@@ -557,7 +556,7 @@ const SECTION_BLOCK_PRUNE_STATS: u8 = 9;
 /// via `[footer_index][footer_len u64][SEGMENT_MAGIC]` at the segment tail.
 ///
 /// The block table **subsumes** the legacy `SegmentIndex` for the new layout: the
-/// reader builds the scanner's block list from it so `next_block` / `read_records`
+/// reader builds the scanner's block list from it so `try_next_block` / `read_records`
 /// work unchanged (mixed-read: legacy segments still use `SegmentIndex::locate`).
 #[derive(Debug, Clone)]
 pub struct SegmentFooterIndex {

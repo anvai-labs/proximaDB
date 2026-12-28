@@ -1,0 +1,58 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SEGSUM-1: a wrong byte in the vectors, a header or the footer of a PAX segment is not noticed
+
+:status: Open
+:owner: storage
+:created: 2026-12-27
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open. Nothing is built and no design is chosen.**
+| Component | PAX segment format (`proximadb-block-format`, `segment_layout.rs`, `pax_block.rs`)
+| Relates to | ADR-108 (a change of the format or of the manifest falls under it), TD-SEGREPAIR-1, TD-SST-6
+|===
+
+== Defect
+
+By reading, not by a run.
+
+[cols="2,1,3", options="header"]
+|===
+| Part | Checksum | Note
+| Body of a row block | CRC32 | Checked whenever the whole block is opened. A ranged read fetches parts of a block and skips it.
+| Block index of the in-block layout | CRC32 | Checked on read.
+| Block header (64 bytes) | none | The block's CRC starts after it.
+| Coalesced layout: segment header, footer | none | Magic, lengths and counts are checked.
+| Coalesced layout: RaBitQ codes, SQ8 copy, exact f32 copy | none | Lengths and counts are checked.
+|===
+
+A wrong byte in a vector region passes as a valid vector. A search ranks with it. A compaction writes
+it into the new segment and deletes the original.
+
+== What protects the bytes today
+
+[cols="1,3", options="header"]
+|===
+| Tier | Protection
+| Disk cache | A CRC32 per 64 KiB chunk, checked on every read. A mismatch drops the entry and reads the store again. The CRC is computed over the bytes as they arrived, so a wrong byte from the store is kept as correct.
+| Upload to S3 | We set no checksum option. The client (`object_store` 0.14.2) signs the request with a SHA-256 of the body by default; whether S3 compares it with the body is not stated on the pages read. For an upload without a checksum S3 attaches a CRC64NVME of what it received (https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html[upload]).
+| Upload to Azure, GCS | We send no checksum of the body. Azure checks one if it is sent and otherwise stores an MD5 of what it received (https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob[Put Blob]). GCS checks one if it is sent (https://docs.cloud.google.com/storage/docs/data-validation[data validation]).
+| Download, every store | We request no checksum and check none. Azure can return one for a range of up to 4 MiB (https://learn.microsoft.com/en-us/rest/api/storageservices/get-blob[Get Blob]). GCS cannot for a range, except over gRPC.
+| At rest | S3 documents a check on demand (https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-at-rest.html[at rest]). Local disk: only the CRCs of the first table.
+|===
+
+== Candidates
+
+* **A checksum per region**, in the footer, and one for header and footer. A ranged read of a few rows
+  needs one per chunk of a region, not one per region. It changes the layout.
+* **A content checksum per file** in the manifest of ADR-108, beside size and ETag. Checked when a whole
+  file enters the cache and before a compaction retires its inputs. The layout stays. It needs the whole
+  file, so a search that reads ranges cannot check it.
+
+Open: what each costs in bytes read and time, for the counts of ADR-108 §5.
+
+== Red test
+
+Change one byte in each vector region of a coalesced segment and read it whole. Today the read succeeds.

@@ -1655,6 +1655,26 @@ fn mixed_format_legacy_and_pax_segments_coexist_and_read_back() {
     );
 }
 
+/// The legacy decoder takes any first byte, so a PAX segment with a damaged end must not
+/// reach it: on a machine with little memory it died of the lengths it read there.
+#[test]
+fn a_pax_segment_with_a_damaged_end_is_never_read_as_a_legacy_block() {
+    for head in [&BLOCK_MAGIC[..], &SEG_HEADER_MAGIC[..]] {
+        let mut segment = head.to_vec();
+        segment.extend_from_slice(&[0xAA; 64]);
+        segment.extend_from_slice(SEGMENT_MAGIC);
+        let mut first = segment.clone();
+        first[0] ^= 1;
+        let mut last = segment.clone();
+        *last.last_mut().unwrap() ^= 1;
+        let cut = segment[..40].to_vec();
+        for damaged in [first, last, cut] {
+            let error = read_segment_records(&damaged, &[], &[], None).unwrap_err();
+            assert!(error.to_string().contains("damaged PAX segment"), "{error}");
+        }
+    }
+}
+
 /// TD-USUB-5 / ADR-094 §4 — converting [`read_segment_records`] from an
 /// inline `match` to [`RecordReader`] dispatch must be **behaviour-neutral**
 /// for the formats that already existed.
@@ -1880,7 +1900,7 @@ fn coalesced_requested_f32_tier_is_emitted_and_materializes_exact() {
 
     let mut scanner =
         PaxSegmentScanner::from_bytes(bytes.clone(), ScanPredicate::default()).unwrap();
-    while let Some(block) = scanner.next_block() {
+    while let Some(block) = scanner.try_next_block().unwrap() {
         assert!(
             block.vector_params().get(col_id::F32_TIER_BASE).is_some(),
             "every coalesced block must emit the requested exact tier"
@@ -1994,7 +2014,7 @@ async fn coalesced_lossy_segment_does_not_claim_exact_authority_vacuously() {
         "hoisted vectors with no f32 tier are lossy, not vacuously exact"
     );
     let mut scanner = PaxSegmentScanner::from_bytes(bytes, ScanPredicate::default()).unwrap();
-    while let Some(block) = scanner.next_block() {
+    while let Some(block) = scanner.try_next_block().unwrap() {
         assert!(
             !block.has_exact_vector_authority(),
             "a coalesced block with neither base nor exact stripes must not pass vacuously"
@@ -2844,7 +2864,10 @@ fn coalesced_region_and_footer_parse_from_written_segment() {
     // row data, Region D). Region B parses and holds the segment vectors.
     let mut scanner =
         PaxSegmentScanner::from_bytes(bytes.clone(), ScanPredicate::default()).unwrap();
-    let block = scanner.next_block().expect("segment has a block");
+    let block = scanner
+        .try_next_block()
+        .unwrap()
+        .expect("segment has a block");
     let embed = block.vector_params().get(col_id::EMBED_BASE);
     assert!(
         embed.is_none(),

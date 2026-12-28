@@ -1669,6 +1669,63 @@ async fn td_sst_1_three_tenants_4dim_same_name_tombstone_replay_restart() {
     );
 }
 
+/// A damaged segment is not a lossy one: an exact search names the file and the
+/// block, and does not advise a setting. The healthy file answers first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_search_names_a_damaged_block() {
+    let server = TestPgServer::start().await.expect("server start");
+    let (http, base) = server.rest_client().expect("REST client");
+    let name = server.unique_name("damaged_exact");
+    let dim: usize = 32;
+    create_collection_ok(
+        &http,
+        &base,
+        None,
+        json!({
+            "name": name,
+            "dimension": dim,
+            "engine": "sst",
+            "enable_proxima_record": true,
+            "pax_vector_quant": "rawf32",
+            "index_policy": { "mode": "exact" },
+        }),
+        "create exact collection",
+    )
+    .await;
+    let records: Vec<serde_json::Value> = (0..16)
+        .map(|i| json!({ "id": format!("v{i}"), "vector": deterministic_vec(i, dim) }))
+        .collect();
+    upsert(&http, &base, &name, json!(records)).await;
+    force_flush(&server, &name).await.expect("flush inserts");
+
+    // Another vector each time, so that no cached answer is served.
+    let search = |row: usize| {
+        http.post(format!("{base}/api/v2/collections/{name}/search"))
+            .json(&json!({ "vector": deterministic_vec(row, dim), "top_k": 5 }))
+            .send()
+    };
+    let healthy = search(100).await.expect("search the healthy file");
+    assert!(healthy.status().is_success(), "{}", healthy.status());
+
+    let files = persisted_pax_files(&server);
+    assert_eq!(files.len(), 1, "one flushed segment: {files:?}");
+    let mut bytes = std::fs::read(&files[0]).expect("read the segment");
+    let index = &bytes[..bytes.len() - 8];
+    let index = proximadb_storage_common::pax_block::SegmentIndex::locate(index);
+    let block = index.expect("a block index").blocks[0].clone();
+    bytes[block.offset as usize + block.size as usize / 2] ^= 1;
+    std::fs::write(&files[0], &bytes).expect("damage the segment");
+
+    let damaged = search(101).await.expect("search the damaged file");
+    let (status, text) = (damaged.status(), damaged.text().await.expect("body"));
+    let file = files[0].rsplit('/').next().expect("a file name");
+    assert!(
+        status.is_server_error() && text.contains(file) && text.contains("PAX block 0"),
+        "{status}: {text}"
+    );
+    assert!(!text.contains("pax_f32_tier"), "{text}");
+}
+
 /// TD-SST-1 negative control: an exact search over a genuinely lossy segment
 /// (carrying vector rows and no raw-f32 tier) MUST still fail with the PR #1709
 /// error message.

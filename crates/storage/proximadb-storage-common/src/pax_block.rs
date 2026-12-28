@@ -2907,7 +2907,7 @@ impl PaxSegmentScanner {
     /// Mixed-read-safe (ADR-061 amendment): a coalesced-RaBitQ segment
     /// (`SEG_HEADER_MAGIC` head) is parsed from its self-describing footer-index
     /// (the block table there carries absolute offsets); a legacy segment
-    /// (`PBLK` head) keeps using `SegmentIndex::locate`. Both feed `next_block`
+    /// (`PBLK` head) keeps using `SegmentIndex::locate`. Both feed `try_next_block`
     /// the same `SegmentIndex` shape.
     pub fn from_bytes(data: Vec<u8>, predicate: ScanPredicate) -> Result<Self> {
         // Validate magic (both layouts tail with SEGMENT_MAGIC).
@@ -2936,7 +2936,7 @@ impl PaxSegmentScanner {
     /// Build the block list for a coalesced-RaBitQ segment from its footer-index.
     /// The footer block table carries absolute offsets + row counts; we mirror
     /// them into a `SegmentIndex` (with a row-count-only zone summary) so the
-    /// shared `next_block` / `read_records` paths work unchanged.
+    /// shared `try_next_block` / `read_records` paths work unchanged.
     fn parse_coalesced_index(data: &[u8]) -> Result<SegmentIndex> {
         let footer = SegmentFooterIndex::locate_in_segment(data)?
             .ok_or_else(|| anyhow::anyhow!("coalesced segment missing footer-index"))?;
@@ -2953,38 +2953,34 @@ impl PaxSegmentScanner {
         Ok(SegmentIndex { blocks })
     }
 
-    /// Legacy best-effort iteration skips invalid blocks. SQL scans should
-    /// use [`Self::try_next_block`] to avoid returning partial results.
-    pub fn next_block(&mut self) -> Option<PaxBlockReader<'_>> {
-        self.next_matching_block(false).ok().flatten()
-    }
-
-    /// Return the next matching block or surface the first damaged extent or block.
+    /// The next block that the predicate keeps. A block that cannot be opened is
+    /// an error, never a skip: the caller would take the rest for the whole.
     pub fn try_next_block(&mut self) -> Result<Option<PaxBlockReader<'_>>> {
-        self.next_matching_block(true)
-    }
-
-    fn next_matching_block(&mut self, strict: bool) -> Result<Option<PaxBlockReader<'_>>> {
         while let Some(entry) = self.index.blocks.get(self.cursor) {
+            let position = self.cursor;
             self.cursor += 1;
-            let data = usize::try_from(entry.offset).ok().and_then(|start| {
-                self.data
-                    .get(start..start.checked_add(entry.size as usize)?)
-            });
-            let Some(data) = data else {
-                if strict {
-                    bail!("PAX block outside segment at {}", entry.offset);
-                }
-                continue;
-            };
-            let reader = match PaxBlockReader::open(data) {
-                Ok(reader) => reader,
-                Err(e) if strict => return Err(e),
-                Err(_) => continue,
-            };
-            if strict && reader.header().block_size != entry.size {
-                bail!("PAX block size differs from its index entry");
-            }
+            let reader = usize::try_from(entry.offset)
+                .ok()
+                .and_then(|start| {
+                    self.data
+                        .get(start..start.checked_add(entry.size as usize)?)
+                })
+                .ok_or_else(|| anyhow::anyhow!("it lies outside the segment"))
+                .and_then(PaxBlockReader::open)
+                .and_then(|reader| {
+                    anyhow::ensure!(
+                        reader.header().block_size == entry.size,
+                        "its size differs from the index entry"
+                    );
+                    Ok(reader)
+                })
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "PAX block {position} of {} at byte {} cannot be read: {error}",
+                        self.index.blocks.len(),
+                        entry.offset
+                    )
+                })?;
             if let Some(th) = self.predicate.tenant_hash
                 && !reader.tenant_matches(th)
             {
@@ -3024,7 +3020,7 @@ impl PaxSegmentScanner {
         tenant_ctx: Option<&str>,
     ) -> Result<Vec<ProximaRecord>> {
         let mut records = Vec::new();
-        while let Some(block) = self.next_block() {
+        while let Some(block) = self.try_next_block()? {
             for flat in FlatRow::from_block_reader(&block)? {
                 records.push(flat.into_record(
                     embedding_model_ids,
@@ -3058,50 +3054,71 @@ pub fn read_pax_segment_records(
 ) -> Result<Vec<ProximaRecord>> {
     let mut scanner = PaxSegmentScanner::from_bytes(bytes.to_vec(), ScanPredicate::default())?;
     let mut recs = scanner.read_records(embedding_model_ids, user_column_keys, tenant_ctx)?;
-    // TD-PAXRG-1 Region C: v4 segments carry the exact tier as a hoisted
-    // region — fill from it FIRST (exact authority) when present.
-    if is_coalesced_segment(bytes)
-        && let Ok(h) = SegmentHeaderPrefix::parse(bytes)
-        && h.c_len > 0
-    {
-        let region = &bytes[h.c_off as usize..(h.c_off + h.c_len) as usize];
-        if let Ok(exact) = ExactRegion::from_bytes(region) {
-            for (i, rec) in recs.iter_mut().enumerate() {
-                if rec.embeddings.is_empty()
-                    && let Some(v) = exact.decode_row(i)
-                {
-                    rec.embeddings
-                        .push(proximadb_records::EmbeddingCell::new_fp32(
-                            "", "dense", exact.dim, v,
-                        ));
-                }
-            }
-        }
+    if !is_coalesced_segment(bytes) {
+        return Ok(recs);
     }
-    // ADR-065 Region B: blocks without an exact tier are pure row data, so fill
-    // their missing vector from SQ8 by row index. When an exact tier is present,
-    // `FlatRow::from_block_reader` has already materialized it and remains the
-    // canonical value.
-    if is_coalesced_segment(bytes)
-        && let Ok(h) = SegmentHeaderPrefix::parse(bytes)
-        && h.sq8_len > 0
-    {
-        let region = &bytes[h.sq8_off as usize..(h.sq8_off + h.sq8_len) as usize];
-        if let Ok(sq8) = proximadb_block_format::coalesced_sq8::Sq8Region::from_bytes(region) {
-            let dim = sq8.header.dim;
-            for (i, rec) in recs.iter_mut().enumerate() {
-                if rec.embeddings.is_empty()
-                    && let Some(v) = sq8.decode_row(i)
-                {
-                    rec.embeddings
-                        .push(proximadb_records::EmbeddingCell::new_fp32(
-                            "", "dense", dim, v,
-                        ));
-                }
-            }
-        }
+    let header = SegmentHeaderPrefix::parse(bytes)?;
+    let footer = SegmentFooterIndex::locate_in_segment(bytes)?
+        .ok_or_else(|| anyhow::anyhow!("coalesced segment missing footer-index"))?;
+    // The regions are joined by row position: a missing row would shift the rest.
+    anyhow::ensure!(
+        recs.len() as u64 == footer.row_count,
+        "the PAX segment holds {} rows, its footer says {}",
+        recs.len(),
+        footer.row_count
+    );
+    // Region C (TD-PAXRG-1), the exact tier, comes before Region B (ADR-065),
+    // the SQ8 copy. A vector that a block already gave stays.
+    if header.c_len > 0 {
+        let exact = ExactRegion::from_bytes(region(bytes, header.c_off, header.c_len)?)?;
+        fill_vectors(&mut recs, exact.n_rows, exact.dim, |row| {
+            exact.decode_row(row)
+        })?;
+    }
+    if header.sq8_len > 0 {
+        let sq8 = proximadb_block_format::coalesced_sq8::Sq8Region::from_bytes(region(
+            bytes,
+            header.sq8_off,
+            header.sq8_len,
+        )?)?;
+        fill_vectors(&mut recs, sq8.n_rows(), sq8.header.dim, |row| {
+            sq8.decode_row(row)
+        })?;
     }
     Ok(recs)
+}
+
+fn region(bytes: &[u8], offset: u64, len: u64) -> Result<&[u8]> {
+    offset
+        .checked_add(len)
+        .and_then(|end| bytes.get(usize::try_from(offset).ok()?..usize::try_from(end).ok()?))
+        .ok_or_else(|| anyhow::anyhow!("a PAX vector region lies outside the segment"))
+}
+
+/// Give each record without a vector the one at its row of a coalesced region.
+fn fill_vectors(
+    records: &mut [ProximaRecord],
+    rows: usize,
+    dim: u32,
+    decode: impl Fn(usize) -> Option<Vec<f32>>,
+) -> Result<()> {
+    anyhow::ensure!(
+        rows == records.len(),
+        "a PAX vector region holds {rows} rows, the segment {}",
+        records.len()
+    );
+    for (row, record) in records.iter_mut().enumerate() {
+        if record.embeddings.is_empty()
+            && let Some(vector) = decode(row)
+        {
+            record
+                .embeddings
+                .push(proximadb_records::EmbeddingCell::new_fp32(
+                    "", "dense", dim, vector,
+                ));
+        }
+    }
+    Ok(())
 }
 
 // ── Compaction (TD-114) ─────────────────────────────────────────────────────────
@@ -3141,20 +3158,14 @@ pub fn compact_pax_segments(
     tenant_ctx: Option<&str>,
     now_ns: i64,
 ) -> Result<CompactionStats> {
-    let preserve_exact = !inputs.is_empty()
-        && inputs.iter().all(|input| {
-            let Ok(mut scanner) = PaxSegmentScanner::open(input, ScanPredicate::default()) else {
-                return false;
-            };
-            let mut saw_block = false;
-            while let Some(block) = scanner.next_block() {
-                saw_block = true;
-                if !block.has_exact_vector_authority() {
-                    return false;
-                }
-            }
-            saw_block
-        });
+    let mut preserve_exact = !inputs.is_empty();
+    for input in inputs {
+        let mut scanner = PaxSegmentScanner::open(input, ScanPredicate::default())?;
+        preserve_exact &= scanner.block_count() > 0;
+        while preserve_exact && let Some(block) = scanner.try_next_block()? {
+            preserve_exact = block.has_exact_vector_authority();
+        }
+    }
     let mut writer = PaxSegmentWriter::new(
         output,
         mode,
@@ -4774,7 +4785,10 @@ mod tests {
         {
             let mut exact_scanner =
                 PaxSegmentScanner::open(&exact_output, ScanPredicate::default()).unwrap();
-            let exact_block = exact_scanner.next_block().expect("exact compacted block");
+            let exact_block = exact_scanner
+                .try_next_block()
+                .unwrap()
+                .expect("exact compacted block");
             assert!(exact_block.has_exact_vector_authority());
         }
         let mut exact_scanner =
@@ -4807,7 +4821,10 @@ mod tests {
         .unwrap();
         let mut mixed_scanner =
             PaxSegmentScanner::open(&mixed_output, ScanPredicate::default()).unwrap();
-        let mixed_block = mixed_scanner.next_block().expect("mixed compacted block");
+        let mixed_block = mixed_scanner
+            .try_next_block()
+            .unwrap()
+            .expect("mixed compacted block");
         assert!(
             !mixed_block.has_exact_vector_authority(),
             "a lossy sibling must prevent exact output authority"
@@ -4839,9 +4856,7 @@ mod tests {
         corrupt.data[start + proximadb_block_format::HEADER_SIZE] ^= 1;
         assert!(corrupt.try_next_block().is_err());
         corrupt.cursor = 0;
-        // Best effort callers keep their previous skip semantics.
-        assert!(corrupt.next_block().is_some());
-        assert!(corrupt.next_block().is_none());
+        assert!(corrupt.read_records(&[], &[], None).is_err());
         Ok(())
     }
 
@@ -4896,7 +4911,7 @@ mod tests {
             PaxSegmentScanner::open(&path, ScanPredicate::for_tenant("tenant_a")).unwrap();
 
         let mut matched_blocks = 0usize;
-        while scanner.next_block().is_some() {
+        while scanner.try_next_block().unwrap().is_some() {
             matched_blocks += 1;
         }
         // tenant_b block(s) should be pruned
@@ -5000,7 +5015,7 @@ mod tests {
         let mut scanner =
             PaxSegmentScanner::open(&path, ScanPredicate::for_time_range(4000, 6000)).unwrap();
         let mut hits = 0usize;
-        while scanner.next_block().is_some() {
+        while scanner.try_next_block().unwrap().is_some() {
             hits += 1;
         }
         assert!(hits < meta.block_count as usize);

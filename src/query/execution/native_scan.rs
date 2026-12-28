@@ -82,7 +82,10 @@ impl ExecutionOperator for PaxScanOperator {
             let bytes = factory.read(&split.file_path).await.map_err(|e| {
                 ExecutionError::Execution(format!("PAX scan read {}: {e}", split.file_path))
             })?;
-            let decoded = decode_pax_segment(&bytes, &name_to_col_id, &schema, &prune_predicates)?;
+            let decoded = decode_pax_segment(&bytes, &name_to_col_id, &schema, &prune_predicates)
+                .map_err(|e| {
+                ExecutionError::Execution(format!("PAX scan of {}: {e}", split.file_path))
+            })?;
             batches.extend(decoded);
         }
 
@@ -106,7 +109,10 @@ fn decode_pax_segment(
         .map_err(|e| ExecutionError::Execution(format!("PAX segment open: {e}")))?;
 
     let mut batches = Vec::new();
-    while let Some(reader) = scanner.next_block() {
+    while let Some(reader) = scanner
+        .try_next_block()
+        .map_err(|e| ExecutionError::Execution(e.to_string()))?
+    {
         // Block-level zone-map pruning (ADR-052 scan-avoidance): skip blocks
         // provably excluded by ANY conjunctive predicate.
         if block_pruned(&reader, name_to_col_id, prune_predicates) {
@@ -306,6 +312,29 @@ mod tests {
         )]));
         let map = HashMap::from([(String::from("created_at"), col_id::CREATED_AT)]);
         (schema, map)
+    }
+
+    #[test]
+    fn a_damaged_block_fails_the_scan() {
+        use proximadb_block_format::{BlockCompression, BlockMode, HEADER_SIZE};
+        use proximadb_storage_common::pax_block::{PaxSegmentWriter, SegmentIndex};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("seg.pax");
+        let (mode, none) = (BlockMode::Pax, BlockCompression::None);
+        // A threshold of one byte: each row is a block.
+        let mut writer = PaxSegmentWriter::new(&path, mode, none, "col", 0, 0, Some(1));
+        for (oid, ts) in [("r1", 1000), ("r2", 3000), ("r3", 5000)] {
+            writer.add_record(&record(oid, "t", ts)).expect("add");
+        }
+        writer.finish().expect("finish");
+        let mut bytes = std::fs::read(&path).expect("read");
+        let (schema, map) = created_at_schema();
+        let scan = |bytes: &[u8]| decode_pax_segment(bytes, &map, &schema, &[]);
+        assert_eq!(scan(&bytes).expect("a sound segment").len(), 3);
+        let index = SegmentIndex::locate(&bytes[..bytes.len() - 8]).expect("index");
+        bytes[index.blocks[1].offset as usize + HEADER_SIZE] ^= 1;
+        let error = scan(&bytes).expect_err("two of three rows are not an answer");
+        assert!(error.to_string().contains("PAX block 1 of 3"), "{error}");
     }
 
     #[tokio::test]
