@@ -1500,10 +1500,21 @@ impl DdlService {
         // correctness guarantee and fails the ALTER if it cannot complete;
         // (b) is retention hygiene and is logged, not fatal (the catalog
         // change has committed).
+        // A column the statement drops and adds again is one it adds: its old values go
+        // with the fill below, and it is not purged afterwards.
+        let added_names: Vec<String> = changes
+            .iter()
+            .filter_map(|change| match change {
+                AlterTableChange::AddColumn(column) => Some(column.name.clone()),
+                _ => None,
+            })
+            .collect();
         let dropped: Vec<String> = changes
             .iter()
             .filter_map(|change| match change {
-                AlterTableChange::DropColumn(name) => Some(name.clone()),
+                AlterTableChange::DropColumn(name) if !added_names.contains(name) => {
+                    Some(name.clone())
+                }
                 _ => None,
             })
             .collect();
@@ -2270,9 +2281,9 @@ impl DdlService {
                         }
                         column = column.with_default(text);
                     }
-                    if !schema.columns.iter().any(|c| c.name == col.name) {
-                        added.push(column);
-                    }
+                    // Also for a name the statement drops first: the copy that
+                    // `alter_table` applies refuses one that is still there.
+                    added.push(column);
                     SchemaChange::AddColumn {
                         name: col.name,
                         data_type,
