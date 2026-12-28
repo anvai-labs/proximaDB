@@ -17,7 +17,10 @@ use tracing::{debug, info, trace, warn};
 use crate::storage::BatchId;
 use crate::storage::persistence::write_ahead_log::{
     WALFlushCoordinator, WalFileInfo, WriteAheadLogDiskManager,
-    recovery_thread_pool::get_recovery_thread_pool, serialization::SerializerFactory,
+    disk_manager::ReadWalBatch,
+    recovery_thread_pool::get_recovery_thread_pool,
+    serialization::SerializerFactory,
+    unreadable_wal::{UnreadableWalFile, UnreadableWalFiles},
 };
 use crate::storage::traits::UnifiedStorageFormat;
 
@@ -486,14 +489,16 @@ impl RecoveryManager {
         // (restart data loss: "0 vectors from 0 files" with the .bcwal on disk).
         // List every candidate base — the catalog assignment, every distinct
         // manifest storage_url, and the configured base — and union the results.
-        let catalog_base =
+        let collection =
             crate::storage::persistence::write_ahead_log::list_collections_from_catalog()
                 .await
                 .into_iter()
                 .map(|meta| meta.collection)
-                .find(|collection| collection.id == collection_id)
-                .and_then(|collection| collection.storage_assignment)
-                .map(|assignment| assignment.base_location);
+                .find(|collection| collection.id == collection_id);
+        let catalog_base = collection
+            .as_ref()
+            .and_then(|collection| collection.storage_assignment.as_ref())
+            .map(|assignment| assignment.base_location.clone());
         let manifest_bases: Vec<String> = manifest_entries
             .iter()
             .map(|entry| entry.storage_url.clone())
@@ -531,7 +536,11 @@ impl RecoveryManager {
                     .map(|name| (name.to_string(), entry))
             })
             .collect();
+        // Every file is read before anything is changed: a file that cannot be read stops
+        // the start, and the collection must then be as it was.
         let mut replay = Vec::with_capacity(listed.len());
+        let mut finished = Vec::new();
+        let mut unreadable = Vec::new();
         for file in listed {
             let file_name = file.file_url.split('/').next_back().unwrap_or("");
             let manifest = manifests_by_name.get(file_name).copied();
@@ -549,24 +558,35 @@ impl RecoveryManager {
                     crate::storage::persistence::write_ahead_log::manifest::WalEntryStatus::Flushed
                         | crate::storage::persistence::write_ahead_log::manifest::WalEntryStatus::Archived
                         | crate::storage::persistence::write_ahead_log::manifest::WalEntryStatus::RolledBack
-                ) && let Err(error) = disk_manager.delete_wal_file_url(&file.file_url).await
-                {
-                    warn!(file = %file.file_url, %error, "failed to retire skipped WAL object");
+                ) {
+                    finished.push(file.file_url);
                 }
                 continue;
             }
-            let read = disk_manager.read_batch_with_envelope(&file).await?;
-            if let Some(entry) = manifest
-                && read.checksum_crc32 != entry.checksum_crc32
+            let (read, records) = match Self::read_batch_file(
+                &disk_manager,
+                &file,
+                manifest.map(|entry| entry.checksum_crc32),
+            )
+            .await
             {
-                anyhow::bail!("manifest checksum mismatch for {}", file.file_url);
-            }
-            let records = SerializerFactory::create(file.format)
-                .deserialize_batch(&read.data)
-                .with_context(|| format!("deserializing {}", file.file_url))?;
-            if !read.record_ordinals.is_empty() && read.record_ordinals.len() != records.len() {
-                anyhow::bail!("record ordinal count mismatch for {}", file.file_url);
-            }
+                Ok(batch) => batch,
+                Err(cause) => {
+                    unreadable.push(UnreadableWalFile {
+                        file: file.file_url,
+                        collection_id: collection_id.to_string(),
+                        collection_name: collection
+                            .as_ref()
+                            .and_then(|collection| collection.config.as_ref())
+                            .map(|config| config.name.clone()),
+                        tenant: collection
+                            .as_ref()
+                            .and_then(proximadb_tenant::effective_owner),
+                        cause: format!("{cause:#}"),
+                    });
+                    continue;
+                }
+            };
             replay.push(ReplayObject {
                 file,
                 data: read.data,
@@ -576,6 +596,14 @@ impl RecoveryManager {
                 checksum: read.checksum_crc32,
                 records,
             });
+        }
+        if !unreadable.is_empty() {
+            return Err(UnreadableWalFiles(unreadable).into());
+        }
+        for file in finished {
+            if let Err(error) = disk_manager.delete_wal_file_url(&file).await {
+                warn!(%file, %error, "failed to retire skipped WAL object");
+            }
         }
         if replay.is_empty() {
             return Ok((0, 0));
@@ -703,6 +731,10 @@ impl RecoveryManager {
         };
         let materialization_id = format!("{range}-{digest}");
         let batch_ids = replay.iter().map(|object| object.file.batch_id).collect();
+        #[cfg_attr(
+            not(feature = "cold-deletion-vectors"),
+            allow(unused_variables, reason = "only the deletion vectors read the paths")
+        )]
         let result = Self::flush_recovered_range(
             collection_id,
             vectors.clone(),
@@ -712,10 +744,22 @@ impl RecoveryManager {
             &materialization_id,
             &digest,
         )
-        .await?;
-        if !result.success {
-            anyhow::bail!("recovery materialization failed for collection {collection_id}");
-        }
+        .await
+        .and_then(|result| {
+            anyhow::ensure!(result.success, "the storage engine reported no success");
+            Ok(result)
+        })
+        .with_context(|| {
+            // The other case than `UnreadableWalFiles`: moving a file aside would lose good rows.
+            let config = collection.as_ref().and_then(|c| c.config.as_ref());
+            format!(
+                "the WAL of collection '{}' (id {collection_id}) was read, but its {} row(s) \
+                 could not be written to its storage. The WAL files are intact: do not move or \
+                 delete them. Repair the cause and start again. Cause",
+                config.map_or("unknown", |config| config.name.as_str()),
+                vectors.len()
+            )
+        })?;
 
         // TD-DELVEC-1 WI-5 P1 + TD-DELVEC-2 Step 1: re-mark deletion-vector
         // bits for replayed tombstones AND superseding live upserts (a crash
@@ -830,6 +874,26 @@ impl RecoveryManager {
             });
         }
         Ok((vectors.len() as u64, replay.len() as u64))
+    }
+
+    /// Read one batch file, check it against the manifest's checksum if it is there, and
+    /// decode its records.
+    async fn read_batch_file(
+        disk_manager: &WriteAheadLogDiskManager,
+        file: &WalFileInfo,
+        manifest_checksum: Option<u32>,
+    ) -> Result<(ReadWalBatch, Vec<proximadb_records::ProximaRecord>)> {
+        let read = disk_manager.read_batch_with_envelope(file).await?;
+        if manifest_checksum.is_some_and(|checksum| checksum != read.checksum_crc32) {
+            anyhow::bail!("its checksum is not the one in the WAL manifest");
+        }
+        let records = SerializerFactory::create(file.format)
+            .deserialize_batch(&read.data)
+            .context("its records cannot be decoded")?;
+        if !read.record_ordinals.is_empty() && read.record_ordinals.len() != records.len() {
+            anyhow::bail!("it holds another number of records than its header says");
+        }
+        Ok((read, records))
     }
 
     /// Issue #1125: assemble the ordered, deduplicated list of WAL base URLs a
@@ -1727,6 +1791,113 @@ mod tests {
         let _ = crate::storage::persistence::write_ahead_log::manifest::reset().await;
     }
 
+    /// TD-WAL-7: the error names every file that cannot be read, not only the first, and
+    /// the collection's files are left as they were: also one that a flush had finished
+    /// with, which recovery deletes otherwise.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn every_unreadable_file_is_named_and_none_is_changed() {
+        use crate::storage::persistence::write_ahead_log::manifest;
+        let (disk_manager, _flush_coordinator, recovery_manager, temp_dir) =
+            create_test_managers().await;
+        let mut wal_config =
+            crate::storage::persistence::write_ahead_log::config::WALConfig::default();
+        wal_config.multi_disk.data_directories =
+            vec![temp_dir.path().to_str().unwrap().to_string()];
+        let _ = manifest::reset().await;
+        manifest::init(&wal_config).await.expect("a manifest");
+
+        let collection_id = "42640";
+        let (engine, flushes) = create_mock_storage_engine(None);
+        recovery_manager
+            .register_storage_engine(collection_id, engine)
+            .await
+            .expect("an engine");
+        let format = SerializationFormat::ProtocolBuffers;
+        let mut paths = Vec::new();
+        let mut batches = Vec::new();
+        for id in ["flushed", "damaged-1", "whole", "damaged-2"] {
+            let data = SerializerFactory::create(format)
+                .serialize_batch(&[create_test_vector(id)])
+                .expect("a batch");
+            let batch = BatchId::new();
+            let file = disk_manager
+                .write_batch(collection_id, &batch, &data, format, 1)
+                .await
+                .expect("a WAL file");
+            paths.push(file.file_url);
+            batches.push(batch.to_base62());
+        }
+        manifest::mark_flushed(&batches[..1])
+            .await
+            .expect("the first batch is flushed");
+        for damaged in [&paths[1], &paths[3]] {
+            let whole = std::fs::read(damaged).expect("a file");
+            std::fs::write(damaged, &whole[..whole.len() - 1]).expect("a shorter file");
+        }
+        let read = || paths.iter().map(std::fs::read).collect::<Vec<_>>();
+        let before: Vec<_> = read().into_iter().map(|file| file.ok()).collect();
+
+        let error = recovery_manager
+            .recover_collection(collection_id)
+            .await
+            .expect_err("two files cannot be read");
+        let text = format!("{error:#}");
+        for (path, named) in paths.iter().zip([false, true, false, true]) {
+            assert_eq!(text.contains(path), named, "{path} in: {text}");
+        }
+        assert!(text.contains("id 42640"), "{text}");
+        let after: Vec<_> = read().into_iter().map(|file| file.ok()).collect();
+        assert!(before == after, "a file of the collection was changed");
+        assert!(flushes.lock().await.is_empty(), "nothing was flushed");
+        let _ = manifest::reset().await;
+    }
+
+    /// A log that was read and whose rows cannot be written is not a damaged log: the error
+    /// gives the cause and sends nobody to move a file aside.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rows_that_cannot_be_written_do_not_accuse_the_log() {
+        use crate::storage::persistence::write_ahead_log::manifest;
+        let (disk_manager, _flush_coordinator, recovery_manager, _temp_dir) =
+            create_test_managers().await;
+        let _ = manifest::reset().await;
+        let collection_id = "42641";
+        let (engine, _) = mock_storage_engine(None, Some("Simple8b: value too large"));
+        recovery_manager
+            .register_storage_engine(collection_id, engine)
+            .await
+            .expect("an engine");
+        let format = SerializationFormat::ProtocolBuffers;
+        let data = SerializerFactory::create(format)
+            .serialize_batch(&[create_test_vector("a")])
+            .expect("a batch");
+        let file = disk_manager
+            .write_batch(collection_id, &BatchId::new(), &data, format, 1)
+            .await
+            .expect("a WAL file");
+        let before = std::fs::read(&file.file_url).expect("the file");
+
+        let error = recovery_manager
+            .recover_collection(collection_id)
+            .await
+            .expect_err("the rows cannot be written");
+        assert!(error.downcast_ref::<UnreadableWalFiles>().is_none());
+        let text = format!("{error:#}");
+        for part in [
+            "id 42641",
+            "1 row(s) could not be written",
+            "The WAL files are intact: do not move or delete them",
+            "Simple8b: value too large",
+        ] {
+            assert!(text.contains(part), "{part} is not in: {text}");
+        }
+        for part in ["unreadable-wal", "cannot be read"] {
+            assert!(!text.contains(part), "{part} is in: {text}");
+        }
+        assert_eq!(std::fs::read(&file.file_url).expect("the file"), before);
+    }
+
     /// Issue #1125 regression: candidate bases must union the catalog-assigned
     /// base, every manifest storage_url, and the configured primary base —
     /// deduplicated with trailing slashes normalized.
@@ -1986,11 +2157,21 @@ mod tests {
         let _ = crate::storage::persistence::write_ahead_log::manifest::reset().await;
     }
 
-    // Mock storage engine for testing. Returns the engine and a capture of
-    // every `FlushParameters::hints` map it received, so tests can pin the
-    // recovery-flush contract (e.g. the TD-TIER-1 SC5 suppression hint).
     fn create_mock_storage_engine(
         expected_tenant: Option<&'static str>,
+    ) -> (
+        Arc<dyn UnifiedStorageFormat>,
+        Arc<tokio::sync::Mutex<Vec<HashMap<String, serde_json::Value>>>>,
+    ) {
+        mock_storage_engine(expected_tenant, None)
+    }
+
+    // Mock storage engine for testing; with `failure`, every flush fails so. Returns the engine and a capture of
+    // every `FlushParameters::hints` map it received, so tests can pin the
+    // recovery-flush contract (e.g. the TD-TIER-1 SC5 suppression hint).
+    fn mock_storage_engine(
+        expected_tenant: Option<&'static str>,
+        failure: Option<&'static str>,
     ) -> (
         Arc<dyn UnifiedStorageFormat>,
         Arc<tokio::sync::Mutex<Vec<HashMap<String, serde_json::Value>>>>,
@@ -2004,6 +2185,7 @@ mod tests {
 
         struct MockStorageEngine {
             expected_tenant: Option<&'static str>,
+            failure: Option<&'static str>,
             vectors_received: Arc<tokio::sync::Mutex<Vec<proximadb_records::ProximaRecord>>>,
             flush_hints_received: Arc<tokio::sync::Mutex<Vec<HashMap<String, serde_json::Value>>>>,
         }
@@ -2033,6 +2215,9 @@ mod tests {
                 );
                 if self.expected_tenant.is_none() {
                     assert_eq!(trace.operator_reason(), Some("ownerless_collection"));
+                }
+                if let Some(failure) = self.failure {
+                    anyhow::bail!(failure);
                 }
                 // Store the vectors we receive during recovery
                 let mut vectors = self.vectors_received.lock().await;
@@ -2097,6 +2282,7 @@ mod tests {
         let hints = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let engine = Arc::new(MockStorageEngine {
             expected_tenant,
+            failure,
             vectors_received: Arc::new(tokio::sync::Mutex::new(Vec::<
                 proximadb_records::ProximaRecord,
             >::new())),

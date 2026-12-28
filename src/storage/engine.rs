@@ -1,6 +1,7 @@
 use crate::core::{StorageConfig, String, VectorId};
 #[cfg(feature = "axis")]
 use crate::index::{AxisConfig, AxisManager};
+use crate::storage::persistence::write_ahead_log::unreadable_wal::UnreadableWalFiles;
 use crate::storage::persistence::write_ahead_log::{WALConfig, WriteAheadLogManager};
 use crate::storage::{
     engines::sst::{Compaction, SstEngine},
@@ -531,6 +532,7 @@ impl StorageEngine {
         // Recover each collection
         let mut total_vectors_recovered = 0u64;
         let mut recovery_failures = Vec::new();
+        let mut unreadable = Vec::new();
         let mut quarantined = Vec::new();
         for collection in collections {
             tracing::debug!("Recovering collection: {}", collection.id);
@@ -557,6 +559,13 @@ impl StorageEngine {
                     );
                 }
                 Err(e) => {
+                    let e = match e.downcast::<UnreadableWalFiles>() {
+                        Ok(files) => {
+                            unreadable.extend(files.0);
+                            continue;
+                        }
+                        Err(other) => other,
+                    };
                     // `{:#}` prints the FULL anyhow context chain — recovery fails
                     // closed (ADR-063 D3), so the root cause must be diagnosable
                     // from this line, not just the outermost context.
@@ -569,12 +578,21 @@ impl StorageEngine {
             }
         }
 
+        let mut failed = Vec::new();
         if !recovery_failures.is_empty() {
-            return Err(crate::storage::StorageError::WalError(format!(
+            failed.push(format!(
                 "WAL recovery failed for {} collection(s): {}",
                 recovery_failures.len(),
                 recovery_failures.join("; ")
-            )));
+            ));
+        }
+        if !unreadable.is_empty() {
+            failed.push(UnreadableWalFiles(unreadable).to_string());
+        }
+        if !failed.is_empty() {
+            let failed = failed.join("\n");
+            error!("STORAGE_ENGINE: {failed}");
+            return Err(crate::storage::StorageError::WalError(failed));
         }
 
         info!(

@@ -620,6 +620,12 @@ struct AbacDurableStores {
     posture: Arc<proximadb_catalog::tenant_posture::FileSystemTenantPostureStore>,
 }
 
+/// A store that many tenants share cannot be opened: the start fails, and nothing is served
+/// from a store that lacks its writes. The cause says itself what to do about it.
+pub(super) fn shared_store_not_opened(what: &str, error: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("the store of {what} cannot be opened: {error:#}")
+}
+
 impl SharedServices {
     /// Borrow the TurboQuant registry, if any. Convenience getter so call
     /// sites don't have to feature-gate the field access locally — this
@@ -2508,43 +2514,22 @@ impl SharedServices {
         // TD-DOC-RETIRE-1 P2 rewires this to the canonical constructor
         // (with_canonical_record_store_and_wal); the deprecated call is intentional until then.
         #[allow(deprecated)]
-        let document_service = match DocumentService::new_with_wal(
-            sst_engine_for_documents,
-            &document_base_path,
-        )
-        .await
-        {
-            Ok(service) => Arc::new(service),
-            Err(e) => {
-                warn!(
-                    "Failed to create WAL-backed DocumentService: {}. Falling back to in-memory WAL-less service.",
-                    e
-                );
-                Arc::new(DocumentService::new(
-                    vector_operations_service.unified_engine(),
-                ))
-            }
-        };
+        let document_service = Arc::new(
+            DocumentService::new_with_wal(sst_engine_for_documents, &document_base_path)
+                .await
+                .map_err(|error| shared_store_not_opened("documents", &error))?,
+        );
 
         // Create ObservabilityService (moved up for UnifiedHandlers)
         debug!(
             "🔧 SharedServices::new - Creating ObservabilityQueryEngine for observability queries..."
         );
         let observability_base_path = join_storage_url(&storage_config.metadata_url, "");
-        let observability_storage = match ObservabilityStorage::new_with_wal(
-            &observability_base_path,
-        )
-        .await
-        {
-            Ok(storage) => Arc::new(storage),
-            Err(e) => {
-                warn!(
-                    "Failed to create WAL-backed ObservabilityStorage: {}. Falling back to non-WAL storage.",
-                    e
-                );
-                Arc::new(ObservabilityStorage::new(&observability_base_path))
-            }
-        };
+        let observability_storage = Arc::new(
+            ObservabilityStorage::new_with_wal(&observability_base_path)
+                .await
+                .map_err(|error| shared_store_not_opened("logs, metrics and traces", &error))?,
+        );
         let observability_service = Arc::new(
             crate::observability::ObservabilityService::new(observability_storage.clone()).await?,
         );
@@ -4136,6 +4121,31 @@ mod function_store_wiring_tests {
     async fn build_function_store_without_wal_is_empty() {
         let store = build_function_store(None).await;
         assert_eq!(store.list_all().await.unwrap().len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod shared_store_error_tests {
+    use super::shared_store_not_opened;
+
+    /// The page about logs that cannot be read says what to do about those, and about no
+    /// other cause.
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_made_is_not_called_an_unreadable_log() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let file = home.path().join("file");
+        std::fs::write(&file, "no folder")?;
+        let opened =
+            crate::observability::ObservabilityStorage::new_with_wal(&file.to_string_lossy()).await;
+        let Err(error) = opened else {
+            anyhow::bail!("a folder was made in a file");
+        };
+        let error = shared_store_not_opened("logs, metrics and traces", &error).to_string();
+        for part in ["logs, metrics and traces", "os error"] {
+            assert!(error.contains(part), "{part} is not in: {error}");
+        }
+        assert!(!error.contains("unreadable-wal"), "{error}");
+        Ok(())
     }
 }
 

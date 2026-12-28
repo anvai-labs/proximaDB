@@ -38,29 +38,28 @@ What was wrong before the correction:
 
 `exists` answers for an object and never for a directory. `list` returns names that `read` and
 `delete` take as they are. A failed check or an unreadable file is an error, never "absent" and never
-an empty answer. The two workarounds are gone.
+an empty answer. The two workarounds are gone. The
+WAL manifest follows the same rule for each line of a segment, but for the last line of a local one that
+an interrupted write cut off (TD-WAL-7).
 
 == Left
 
 Found by reading, not reproduced:
 
-* A failed listing still counts as "nothing there" when the WAL files of a collection are listed
-  (`wal_operations.rs`), and when a SQL scan looks for its segments
+* A failed listing still counts as "nothing there" when a SQL scan looks for its segments
   (`native_engine.rs::discover_native_pax_segments`).
 * A NOVA search lists again only when the file is gone before it is opened. One that disappears while its
   version columns or row groups are read fails the search.
 * `UnifiedCachingFilesystem` answers `exists` and `metadata` from an entry up to 300 s old by default, so a
   file that another instance deleted still reads as present.
 * The older SST block readers skip a block that they cannot decode.
-* Callers that count a failed listing or check as "nothing there": the WAL manifest when it is loaded
-  (`manifest/service.rs`; the server then starts with an empty manifest), `schema/registry.rs`, ORION's
+* Callers that count a failed listing or check as "nothing there": `schema/registry.rs`, ORION's
   `latest_snapshot_path` (`persistence.rs`; recovery then replays the whole log), the target check of
   `tiering/executor.rs` (it logs a warning), the file list and the statistics of an SST collection
   (`sst/collections.rs`, `sst/trait_impl.rs`), the check for a stored IVF index
   (`index/axis/management/manager.rs`, twice), `nova/hierarchical_cache.rs`, the removal of a deletion
   vector (`deletion_vector_store.rs`: after a failed delete, a failed check counts as "gone"), the
-  listing of centroid directories (`centroid_directory_publisher.rs`), the cleanup of the WAL manifest
-  (`manifest/service.rs`), and `transaction_coordinator.rs`.
+  listing of centroid directories (`centroid_directory_publisher.rs`), and `transaction_coordinator.rs`.
 * A key that another program wrote with a percent escape that this layer would not write, such as
   `sales%31.json` in the catalog's directory on S3 or Azure, is listed as it is stored. A read of that
   name misses it. The catalog refused such a listing before; it cannot tell the two apart by name.

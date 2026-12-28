@@ -22,6 +22,10 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::time::interval;
 use tracing::{debug, error, info, trace, warn};
 
+use crate::storage::persistence::filesystem::FileSystem;
+
+use super::super::unreadable_wal::UNREADABLE_WAL_PAGE;
+use super::super::wal_operations::list_or_empty;
 use super::types::{
     CheckpointCollectionState, GlobalCheckpoint, GlobalLsnAllocator, GlobalManifestEntry,
     WalEntryStatus,
@@ -61,23 +65,47 @@ pub fn manifest_segment_url(wal_base_url: &str, min_lsn: u64, max_lsn: u64) -> S
     )
 }
 
-/// Which of the global manifest's three objects a key is.
+/// URL of a change of the status of entries in `min_lsn..=max_lsn`. Each has a
+/// name of its own: an entry keeps its LSN, so the range alone is the name of
+/// the segment that holds it.
+fn status_update_url(wal_base_url: &str, min_lsn: u64, max_lsn: u64) -> String {
+    let segment = manifest_segment_url(wal_base_url, min_lsn, max_lsn);
+    let stem = segment.trim_end_matches(MANIFEST_SEGMENT_SUFFIX);
+    let id = uuid::Uuid::new_v4().simple();
+    format!("{stem}_{id}{MANIFEST_SEGMENT_SUFFIX}")
+}
+
+/// Which of the global manifest's objects a key is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalManifestKey {
     /// `global_manifest.log`
     Log,
     /// `manifest_{min:020}_{max:020}.jsonl`
     Segment { min_lsn: u64, max_lsn: u64 },
+    /// `manifest_{min:020}_{max:020}_{id}.jsonl`
+    StatusUpdate { min_lsn: u64, max_lsn: u64 },
     /// `checkpoint.state`
     Checkpoint,
 }
 
-/// Inverse of [`global_manifest_log_url`], [`manifest_segment_url`] and
-/// [`global_checkpoint_url`] for a key taken relative to the WAL base.
-/// `None` for anything else: a near miss in any of the three names, an LSN
+impl GlobalManifestKey {
+    /// The lowest and the highest LSN of a segment's or a status update's entries.
+    fn lsns(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Segment { min_lsn, max_lsn } | Self::StatusUpdate { min_lsn, max_lsn } => {
+                Some((min_lsn, max_lsn))
+            }
+            Self::Log | Self::Checkpoint => None,
+        }
+    }
+}
+
+/// Inverse of [`global_manifest_log_url`], [`manifest_segment_url`],
+/// [`status_update_url`] and [`global_checkpoint_url`] for a key taken relative
+/// to the WAL base. `None` for anything else: a near miss in any of the names, an LSN
 /// not padded to twenty digits, a non-digit, a key below any of them. The
 /// global manifest records every collection's LSN range and names no tenant;
-/// all three objects are the server's own (TD-METERDIR-1 step 12).
+/// all of them are the server's own (TD-METERDIR-1 step 12).
 pub fn parse_global_manifest_key(key: &str) -> Option<GlobalManifestKey> {
     if key == GLOBAL_MANIFEST_FILE {
         return Some(GlobalManifestKey::Log);
@@ -88,11 +116,18 @@ pub fn parse_global_manifest_key(key: &str) -> Option<GlobalManifestKey> {
     let body = key
         .strip_prefix(MANIFEST_SEGMENT_PREFIX)?
         .strip_suffix(MANIFEST_SEGMENT_SUFFIX)?;
-    let (min_lsn, max_lsn) = body.split_once('_')?;
-    Some(GlobalManifestKey::Segment {
-        min_lsn: parse_padded_lsn(min_lsn)?,
-        max_lsn: parse_padded_lsn(max_lsn)?,
-    })
+    let (min_lsn, rest) = body.split_once('_')?;
+    let min_lsn = parse_padded_lsn(min_lsn)?;
+    match rest.split_once('_') {
+        None => Some(GlobalManifestKey::Segment {
+            min_lsn,
+            max_lsn: parse_padded_lsn(rest)?,
+        }),
+        Some((max_lsn, id)) => (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| parse_padded_lsn(max_lsn))
+            .flatten()
+            .map(|max_lsn| GlobalManifestKey::StatusUpdate { min_lsn, max_lsn }),
+    }
 }
 
 /// An LSN exactly as the segment name pads it: twenty ASCII digits.
@@ -142,6 +177,45 @@ enum AppendRequest {
     },
     /// Flush the worker's pending batch, then ack. Never enters the batch.
     Barrier(tokio::sync::oneshot::Sender<()>),
+}
+
+/// A segment that is to be written, as it will be written: a write whose answer
+/// was lost is repeated with the same name and the same bytes.
+struct PendingSegment {
+    url: String,
+    content: Vec<u8>,
+    waiting: Vec<tokio::sync::oneshot::Sender<Result<()>>>,
+}
+
+/// What the background worker still has to write.
+#[derive(Default)]
+struct Backlog {
+    segments: std::collections::VecDeque<PendingSegment>,
+    failures: u32,
+    retry_at: Option<tokio::time::Instant>,
+}
+
+impl Backlog {
+    fn may_try(&self) -> bool {
+        self.retry_at
+            .is_none_or(|at| tokio::time::Instant::now() >= at)
+    }
+
+    /// Try again later: 0.2 s after the first failure, at most 5 s.
+    fn failed(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        let wait = Duration::from_millis(100 << self.failures.min(6)).min(Duration::from_secs(5));
+        self.retry_at = Some(tokio::time::Instant::now() + wait);
+    }
+}
+
+/// The name of a segment is taken by other entries.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the WAL manifest segment {url} exists with other entries: another server writes to this manifest"
+)]
+struct SegmentTaken {
+    url: String,
 }
 
 /// Global manifest service - centralized singleton for all collections
@@ -227,7 +301,8 @@ impl GlobalManifestService {
             info!("🔄 GlobalManifest background worker started");
 
             let mut write_interval = interval(Duration::from_millis(config.batch_interval_ms));
-            let mut pending_batch: Vec<AppendRequest> = Vec::new();
+            let mut batch: Vec<AppendRequest> = Vec::new();
+            let mut backlog = Backlog::default();
 
             loop {
                 tokio::select! {
@@ -235,41 +310,34 @@ impl GlobalManifestService {
                     Some(request) = append_rx.recv() => {
                         match request {
                             AppendRequest::Barrier(ack) => {
-                                // Issue #1126 L1: drain everything queued ahead of
-                                // the barrier so post-barrier readers see it all.
-                                if !pending_batch.is_empty()
-                                    && let Err(e) = service.flush_pending_batch(&mut pending_batch).await {
-                                        error!("❌ Failed to flush manifest batch at barrier: {}", e);
-                                    }
+                                // Issue #1126 L1: everything queued ahead of the
+                                // barrier is in memory; try to write it too.
+                                service.write_batch(&mut batch, &mut backlog).await;
                                 let _ = ack.send(());
                             }
-                            append @ AppendRequest::Append { .. } => {
-                                pending_batch.push(append);
+                            AppendRequest::Append { entry, response } => {
+                                service.remember(&entry).await;
+                                batch.push(AppendRequest::Append { entry, response });
 
                                 // Force write if batch is full
-                                if pending_batch.len() >= config.max_batch_size
-                                    && let Err(e) = service.flush_pending_batch(&mut pending_batch).await {
-                                        error!("❌ Failed to flush manifest batch: {}", e);
-                                    }
+                                if batch.len() >= config.max_batch_size {
+                                    service.write_batch(&mut batch, &mut backlog).await;
+                                }
                             }
                         }
                     }
 
                     // Periodic batch write
                     _ = write_interval.tick() => {
-                        if !pending_batch.is_empty()
-                            && let Err(e) = service.flush_pending_batch(&mut pending_batch).await {
-                                error!("❌ Failed to flush manifest batch: {}", e);
-                            }
+                        if backlog.may_try() {
+                            service.write_batch(&mut batch, &mut backlog).await;
+                        }
                     }
 
                     // Channel closed
                     else => {
                         info!("📛 GlobalManifest worker shutting down");
-                        // Flush any remaining entries
-                        if !pending_batch.is_empty() {
-                            let _ = service.flush_pending_batch(&mut pending_batch).await;
-                        }
+                        service.write_batch(&mut batch, &mut backlog).await;
                         break;
                     }
                 }
@@ -281,154 +349,131 @@ impl GlobalManifestService {
         *self.worker_handle.lock().await = Some(handle);
     }
 
-    /// Flush pending batch to disk (called by background worker)
-    async fn flush_pending_batch(&self, batch: &mut Vec<AppendRequest>) -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
+    /// Put an entry into memory, in LSN order. Readers see it from here on, also
+    /// while its segment is not written.
+    async fn remember(&self, entry: &GlobalManifestEntry) {
+        let mut entries = self.entries.write().await;
+        let at = entries.partition_point(|held| held.global_lsn <= entry.global_lsn);
+        entries.insert(at, entry.clone());
+    }
 
-        debug!("💾 Flushing {} manifest entries to disk", batch.len());
-
-        // Extract entries and sort by LSN (the batch only ever holds Append
-        // requests — Barriers are handled inline by the worker loop).
-        let mut entries_to_write: Vec<GlobalManifestEntry> = batch
-            .iter()
-            .filter_map(|req| match req {
-                AppendRequest::Append { entry, .. } => Some(entry.clone()),
-                AppendRequest::Barrier(_) => None,
-            })
-            .collect();
-        entries_to_write.sort_by_key(|e| e.global_lsn);
-
-        // Write to staging file first (crash safety)
-        let staging_result = self.write_to_staging(&entries_to_write).await;
-
-        // Update in-memory manifest
-        {
-            let mut entries = self.entries.write().await;
-            entries.extend(entries_to_write.clone());
-            entries.sort_by_key(|e| e.global_lsn);
-        }
-
-        // Staging write is the final write (no promotion needed with sequential files)
-        let write_result = staging_result;
-
-        // Send responses to synchronous callers
+    /// Write the batch as one segment, after those that could not be written
+    /// before. What fails is kept and written again; only a caller that waits
+    /// for its entry learns of the failure at once.
+    async fn write_batch(&self, batch: &mut Vec<AppendRequest>, backlog: &mut Backlog) {
+        let mut entries = Vec::with_capacity(batch.len());
+        let mut waiting = Vec::new();
         for request in batch.drain(..) {
-            match request {
-                AppendRequest::Append {
-                    response: Some(tx), ..
-                } => {
-                    // Convert Result to cloneable form
-                    let response = match &write_result {
-                        Ok(()) => Ok(()),
-                        Err(e) => Err(anyhow::anyhow!("{}", e)),
-                    };
-                    let _ = tx.send(response);
-                }
-                AppendRequest::Append { response: None, .. } => {}
-                AppendRequest::Barrier(ack) => {
-                    let _ = ack.send(());
+            if let AppendRequest::Append { entry, response } = request {
+                entries.push(entry);
+                waiting.extend(response);
+            }
+        }
+        if !entries.is_empty() {
+            entries.sort_by_key(|entry| entry.global_lsn);
+            let (min_lsn, max_lsn) = lsn_range(&entries);
+            match manifest_lines(&entries) {
+                Ok(content) => backlog.segments.push_back(PendingSegment {
+                    url: manifest_segment_url(&self.wal_base_url, min_lsn, max_lsn),
+                    content,
+                    waiting,
+                }),
+                Err(error) => {
+                    error!(
+                        "WAL manifest entries {min_lsn} to {max_lsn} are not written: {error:#}"
+                    );
+                    answer(&mut waiting, Some(&error));
                 }
             }
         }
-
-        write_result
+        while let Some(segment) = backlog.segments.front_mut() {
+            let written = manifest_io(self.write_segment(&segment.url, &segment.content)).await;
+            answer(&mut segment.waiting, written.as_ref().err());
+            match written {
+                Ok(()) => {
+                    backlog.failures = 0;
+                    backlog.retry_at = None;
+                }
+                // No later try can end otherwise.
+                Err(error) if error.is::<SegmentTaken>() => error!("{error}"),
+                Err(error) => {
+                    error!(
+                        "{} WAL manifest segment(s) wait to be written: {error:#}",
+                        backlog.segments.len()
+                    );
+                    backlog.failed();
+                    return;
+                }
+            }
+            backlog.segments.pop_front();
+        }
     }
 
-    /// Write entries as sequential LSN-based files
-    ///
-    /// Unified approach for all storage (local, S3, Azure, GCS):
-    /// Creates immutable sequential files: manifest_{min_lsn}_{max_lsn}.jsonl
-    ///
-    /// Benefits:
-    /// - Works efficiently on ALL storage types (no read-modify-write)
-    /// - Immutable files (easier to cache, replicate, backup)
-    /// - Parallel writes possible (different LSN ranges)
-    /// - Clean deletion of old segments after checkpoint
-    async fn write_to_staging(&self, new_entries: &[GlobalManifestEntry]) -> Result<()> {
-        manifest_io(self.write_segment(new_entries)).await
+    /// Record a changed status of entries. The entries' own segments stay as
+    /// they are; loading takes the later status.
+    async fn write_status_update(&self, changed: &[GlobalManifestEntry]) -> Result<()> {
+        let (min_lsn, max_lsn) = lsn_range(changed);
+        let url = status_update_url(&self.wal_base_url, min_lsn, max_lsn);
+        manifest_io(self.write_segment(&url, &manifest_lines(changed)?)).await
     }
 
-    async fn write_segment(&self, new_entries: &[GlobalManifestEntry]) -> Result<()> {
+    /// Write one segment. On a store that honours a create-only write, a segment is never
+    /// replaced: when its name is taken, this write has been done before, or somebody else
+    /// holds the name. A store that does not honour it replaces it, so there is one
+    /// writer of a manifest at a time there (TD-WAL-8; the changelog's known limit on
+    /// such stores says the same of a table).
+    async fn write_segment(&self, url: &str, content: &[u8]) -> Result<()> {
+        use crate::storage::persistence::filesystem::FilesystemError;
         let fs = self.filesystem_factory.get_filesystem(&self.wal_base_url)?;
-
-        // Sequential LSN-based file naming (works for all storage types)
-        // Format: manifest_{min_lsn}_{max_lsn}.jsonl
-        let min_lsn = new_entries.iter().map(|e| e.global_lsn).min().unwrap_or(0);
-        let max_lsn = new_entries.iter().map(|e| e.global_lsn).max().unwrap_or(0);
-        let segment_url = manifest_segment_url(&self.wal_base_url, min_lsn, max_lsn);
-
-        // Serialize entries
-        let mut content = Vec::new();
-        for entry in new_entries {
-            let mut line =
-                serde_json::to_vec(entry).context("Failed to serialize manifest entry")?;
-            line.push(b'\n');
-            content.extend_from_slice(&line);
-        }
-
-        // Check if file already exists (status update for existing entry)
-        let file_exists = fs
-            .exists(&segment_url)
+        let strategy = crate::storage::persistence::filesystem::write_strategy::WriteStrategyFactory
+            ::create_metadata_strategy(&*fs, None)?;
+        let options = strategy.create_file_options(&*fs, url)?;
+        match fs
+            .write_if_absent(url, content, Some(options.clone()))
             .await
-            .context("cannot tell whether the manifest segment exists")?;
-
-        if file_exists {
-            // File exists - this is a status update
-            // Append to existing file instead of overwriting
-            debug!(
-                "📝 Appending status update to existing manifest segment: {}",
-                segment_url
-            );
-
-            // Read existing content
-            let existing_content = fs
-                .read(&segment_url)
-                .await
-                .context("Failed to read existing manifest segment")?;
-
-            // Append new entries
-            let mut combined_content = existing_content;
-            combined_content.extend_from_slice(&content);
-
-            // Write combined content (overwrite with appended data)
-            let strategy = crate::storage::persistence::filesystem::write_strategy::WriteStrategyFactory
-                ::create_metadata_strategy(&*fs, None)?;
-            let opts = strategy.create_file_options(&*fs, &segment_url)?;
-            fs.write(&segment_url, &combined_content, Some(opts))
-                .await
-                .context("Failed to write manifest segment with status update")?;
-
-            debug!(
-                "💾 Appended {} status updates to manifest segment: {} (LSN {}-{})",
-                new_entries.len(),
-                segment_url,
-                min_lsn,
-                max_lsn
-            );
-        } else {
-            // New file - write normally
-            let strategy = crate::storage::persistence::filesystem::write_strategy::WriteStrategyFactory
-                ::create_metadata_strategy(&*fs, None)?;
-            let opts = strategy.create_file_options(&*fs, &segment_url)?;
-            fs.write(&segment_url, &content, Some(opts))
-                .await
-                .context("Failed to write manifest segment")?;
-
-            debug!(
-                "💾 Wrote new manifest segment: {} ({} entries, LSN {}-{})",
-                segment_url,
-                new_entries.len(),
-                min_lsn,
-                max_lsn
-            );
+        {
+            Ok(()) => {}
+            Err(FilesystemError::AlreadyExists(_)) => {
+                let held = fs
+                    .read(url)
+                    .await
+                    .with_context(|| format!("cannot read the WAL manifest segment {url}"))?;
+                if held != content {
+                    // A local write that was cut short leaves its beginning.
+                    if !content.starts_with(&held) {
+                        return Err(SegmentTaken {
+                            url: url.to_string(),
+                        }
+                        .into());
+                    }
+                    fs.write_atomic(url, content, Some(options))
+                        .await
+                        .with_context(|| {
+                            format!("cannot complete the WAL manifest segment {url}")
+                        })?;
+                }
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot write the WAL manifest segment {url}"));
+            }
         }
-
         // Best-effort sync (no-op for cloud storage)
-        let _ = fs.sync_file(&segment_url).await;
-
+        let _ = fs.sync_file(url).await;
         Ok(())
+    }
+
+    /// The manifest's segments, by name.
+    async fn list_segments(&self) -> Result<Vec<String>> {
+        let fs = self.filesystem_factory.get_filesystem(&self.wal_base_url)?;
+        let mut segments: Vec<String> = list_or_empty(&*fs, &self.wal_base_url)
+            .await?
+            .into_iter()
+            .map(|entry| entry.url)
+            .filter(|url| manifest_key(url).is_some_and(|key| key.lsns().is_some()))
+            .collect();
+        segments.sort(); // The LSNs are padded with zeros.
+        Ok(segments)
     }
 
     /// Get the global manifest URL
@@ -445,22 +490,7 @@ impl GlobalManifestService {
         let fs = self.filesystem_factory.get_filesystem(&self.wal_base_url)?;
         trace!("🔍 : Got filesystem for manifest");
 
-        // List all manifest segment files: manifest_{min_lsn}_{max_lsn}.jsonl
-        let dir_entries = fs.list(&self.wal_base_url).await.unwrap_or_default();
-        trace!("🔍 : Listed {} directory entries", dir_entries.len());
-
-        let mut manifest_files: Vec<String> = dir_entries
-            .into_iter()
-            .filter(|entry| {
-                let matches = entry.name.contains("manifest_") && entry.name.ends_with(".jsonl");
-                if matches {
-                    trace!("🔍 : Found manifest file: {}", entry.name);
-                }
-                matches
-            })
-            .map(|entry| entry.url)
-            .collect();
-        manifest_files.sort(); // Lexicographic sort works due to zero-padded LSN
+        let manifest_files = self.list_segments().await?;
 
         if manifest_files.is_empty() {
             info!("📝 No existing manifest segments found, starting fresh");
@@ -473,15 +503,16 @@ impl GlobalManifestService {
         let mut max_lsn = 0u64;
 
         for file_url in &manifest_files {
-            let data = match fs.read(file_url).await {
-                Ok(d) => d,
-                Err(e) => {
-                    warn!("⚠️  Failed to read manifest segment {}: {}", file_url, e);
-                    continue;
-                }
-            };
+            let data = fs
+                .read(file_url)
+                .await
+                .with_context(|| format!("cannot read the WAL manifest segment {file_url}"))?;
+            // Also when the last line was cut off: an LSN is not used twice.
+            let lsns = manifest_key(file_url).and_then(|key| key.lsns());
+            max_lsn = max_lsn.max(lsns.map_or(0, |(_, max)| max));
 
-            for line in data.split(|b| *b == b'\n') {
+            let mut lines = data.split(|b| *b == b'\n').zip(1..).peekable();
+            while let Some((line, number)) = lines.next() {
                 if line.is_empty() {
                     continue;
                 }
@@ -491,9 +522,17 @@ impl GlobalManifestService {
                         max_lsn = max_lsn.max(entry.global_lsn);
                         entries.push(entry);
                     }
-                    Err(e) => {
-                        warn!("⚠️  Failed to parse manifest entry: {}", e);
+                    // No line end after it: an interrupted write leaves that on a local disk,
+                    // and its caller got no answer. An object is stored whole or not at all.
+                    Err(e) if file_url.starts_with("file://") && lines.peek().is_none() => {
+                        warn!("{file_url}: line {number} is cut off by an interrupted write: {e}");
                     }
+                    // It may say that a batch is flushed or rolled back. Without it, that
+                    // batch would be written again.
+                    Err(e) => anyhow::bail!(
+                        "line {number} of the WAL manifest segment {file_url} cannot be read: \
+                         {e}. What to do: {UNREADABLE_WAL_PAGE}"
+                    ),
                 }
             }
         }
@@ -677,6 +716,43 @@ impl GlobalManifestService {
         }
     }
 
+    /// Give the active entries that `chosen` names another status: in the
+    /// manifest first, then in memory. After a failure both are as before, and
+    /// the call can be repeated.
+    async fn change_status(
+        &self,
+        status: WalEntryStatus,
+        chosen: impl Fn(&GlobalManifestEntry) -> bool,
+    ) -> Result<usize> {
+        let chosen =
+            |entry: &GlobalManifestEntry| entry.status == WalEntryStatus::Active && chosen(entry);
+        let mut changed: Vec<GlobalManifestEntry> = self
+            .entries
+            .read()
+            .await
+            .iter()
+            .filter(|entry| chosen(entry))
+            .cloned()
+            .collect();
+        if changed.is_empty() {
+            return Ok(0);
+        }
+        for entry in &mut changed {
+            entry.status = status;
+        }
+        self.write_status_update(&changed).await?;
+        let written: std::collections::HashSet<(u64, &str)> = changed
+            .iter()
+            .map(|entry| (entry.global_lsn, entry.batch_id.as_str()))
+            .collect();
+        for entry in self.entries.write().await.iter_mut() {
+            if written.contains(&(entry.global_lsn, entry.batch_id.as_str())) {
+                entry.status = status;
+            }
+        }
+        Ok(changed.len())
+    }
+
     /// Mark entries as flushed
     ///
     /// Cloud-optimized: Writes status update as new manifest segment
@@ -692,32 +768,13 @@ impl GlobalManifestService {
         // entry on every flush acknowledgement).
         let batch_id_set: std::collections::HashSet<&String> = batch_ids.iter().collect();
 
-        // Update in-memory state
-        let mut entries = self.entries.write().await;
-        let mut status_updates = Vec::new();
-
-        for entry in entries.iter_mut() {
-            if batch_id_set.contains(&entry.batch_id) && entry.status == WalEntryStatus::Active {
-                entry.status = WalEntryStatus::Flushed;
-
-                // Create status update entry for append-only cloud storage
-                let mut update_entry = entry.clone();
-                update_entry.status = WalEntryStatus::Flushed;
-                status_updates.push(update_entry);
-            }
-        }
-
-        drop(entries);
-
-        if !status_updates.is_empty() {
-            // Write status updates as new manifest segment (append-only)
-            // This works efficiently on cloud storage without read-modify-write
-            self.write_to_staging(&status_updates).await?;
-
-            info!(
-                "✅ Marked {} entries as Flushed (wrote status update segment)",
-                status_updates.len()
-            );
+        let marked = self
+            .change_status(WalEntryStatus::Flushed, |entry| {
+                batch_id_set.contains(&entry.batch_id)
+            })
+            .await?;
+        if marked > 0 {
+            info!("✅ Marked {marked} entries as Flushed");
         }
 
         Ok(())
@@ -958,39 +1015,32 @@ impl GlobalManifestService {
         Ok(removed_count)
     }
 
-    /// Cleanup old manifest segment files
-    /// Deletes segments where max_lsn < safe_to_delete_before_lsn
+    /// Delete the segments whose entries are all below `safe_to_delete_before_lsn`, and
+    /// the status updates that no remaining segment needs: without its update, an entry
+    /// of a segment that stays would be active again.
     async fn cleanup_old_manifest_segments(&self, safe_to_delete_before_lsn: u64) -> Result<()> {
         let fs = self.filesystem_factory.get_filesystem(&self.wal_base_url)?;
-
-        // List all manifest segment files
-        let dir_entries = fs.list(&self.wal_base_url).await.unwrap_or_default();
+        let mut updates = Vec::new();
+        let mut needed_from = safe_to_delete_before_lsn;
         let mut deleted_count = 0;
-
-        for entry in dir_entries {
-            if !entry.name.contains("manifest_") || !entry.name.ends_with(".jsonl") {
-                continue;
-            }
-
-            // Parse max_lsn from filename: manifest_{min_lsn}_{max_lsn}.jsonl
-            if let Some(filename) = entry.url.split('/').next_back()
-                && let Some(max_lsn_str) = filename
-                    .strip_prefix("manifest_")
-                    .and_then(|s| s.strip_suffix(".jsonl"))
-                    .and_then(|s| s.split('_').nth(1))
-                && let Ok(max_lsn) = max_lsn_str.parse::<u64>()
-                && max_lsn < safe_to_delete_before_lsn
-            {
-                // Delete this segment
-                match fs.delete(&entry.url).await {
-                    Ok(_) => {
-                        debug!("🗑️  Deleted old manifest segment: {}", entry.url);
+        for url in self.list_segments().await? {
+            match manifest_key(&url) {
+                Some(GlobalManifestKey::StatusUpdate { max_lsn, .. }) => {
+                    updates.push((url, max_lsn));
+                }
+                Some(GlobalManifestKey::Segment { min_lsn, max_lsn }) => {
+                    if max_lsn < safe_to_delete_before_lsn && delete_segment(&*fs, &url).await {
                         deleted_count += 1;
-                    }
-                    Err(e) => {
-                        warn!("⚠️  Failed to delete manifest segment {}: {}", entry.url, e);
+                    } else {
+                        needed_from = needed_from.min(min_lsn);
                     }
                 }
+                _ => {}
+            }
+        }
+        for (url, max_lsn) in updates {
+            if max_lsn < needed_from && delete_segment(&*fs, &url).await {
+                deleted_count += 1;
             }
         }
 
@@ -1040,28 +1090,12 @@ impl GlobalManifestService {
     /// This is used during point-in-time recovery to mark entries that should
     /// not be recovered. Returns the number of entries marked.
     pub async fn mark_entries_after_lsn_rolled_back(&self, target_lsn: u64) -> Result<usize> {
-        let mut entries = self.entries.write().await;
-        let mut marked_count = 0;
-        let mut status_updates = Vec::new();
-
-        for entry in entries.iter_mut() {
-            if entry.global_lsn > target_lsn && entry.status == WalEntryStatus::Active {
-                entry.status = WalEntryStatus::RolledBack;
-                marked_count += 1;
-
-                // Create status update entry for append-only storage
-                let mut update_entry = entry.clone();
-                update_entry.status = WalEntryStatus::RolledBack;
-                status_updates.push(update_entry);
-            }
-        }
-
-        drop(entries);
-
-        if !status_updates.is_empty() {
-            // Write status updates as new manifest segment
-            self.write_to_staging(&status_updates).await?;
-
+        let marked_count = self
+            .change_status(WalEntryStatus::RolledBack, |entry| {
+                entry.global_lsn > target_lsn
+            })
+            .await?;
+        if marked_count > 0 {
             info!(
                 "📛 PITR: Marked {} entries after LSN {} as RolledBack",
                 marked_count, target_lsn
@@ -1142,6 +1176,9 @@ impl GlobalManifestService {
     pub async fn shutdown(&self) -> Result<()> {
         debug!("Shutting down GlobalManifestService");
 
+        // Entries that wait are written now, or once more tried to be.
+        self.drain_pending().await;
+
         // Close append channel by dropping the sender
         // This signals the background worker to exit after flushing pending entries
         drop(self.append_tx.clone()); // Close the channel
@@ -1173,6 +1210,51 @@ impl GlobalManifestService {
 
         debug!("GlobalManifestService shut down");
         Ok(())
+    }
+}
+
+/// The lowest and the highest LSN of entries.
+fn lsn_range(entries: &[GlobalManifestEntry]) -> (u64, u64) {
+    let lsns = || entries.iter().map(|entry| entry.global_lsn);
+    (lsns().min().unwrap_or(0), lsns().max().unwrap_or(0))
+}
+
+/// Entries as the lines of a segment.
+fn manifest_lines(entries: &[GlobalManifestEntry]) -> Result<Vec<u8>> {
+    let mut lines = Vec::new();
+    for entry in entries {
+        serde_json::to_writer(&mut lines, entry).context("Failed to serialize manifest entry")?;
+        lines.push(b'\n');
+    }
+    Ok(lines)
+}
+
+/// Which of the manifest's objects a URL names.
+fn manifest_key(url: &str) -> Option<GlobalManifestKey> {
+    parse_global_manifest_key(url.rsplit('/').next()?)
+}
+
+/// Delete a segment. One that stays is deleted by a later clean-up.
+async fn delete_segment(fs: &dyn FileSystem, url: &str) -> bool {
+    match fs.delete(url).await {
+        Ok(()) => {
+            debug!("deleted the old WAL manifest segment {url}");
+            true
+        }
+        Err(error) => {
+            warn!("cannot delete the old WAL manifest segment {url}: {error}");
+            false
+        }
+    }
+}
+
+/// Tell the callers that wait for a segment how its write ended.
+fn answer(
+    waiting: &mut Vec<tokio::sync::oneshot::Sender<Result<()>>>,
+    error: Option<&anyhow::Error>,
+) {
+    for caller in waiting.drain(..) {
+        let _ = caller.send(error.map_or(Ok(()), |error| Err(anyhow::anyhow!("{error:#}"))));
     }
 }
 
@@ -1225,39 +1307,6 @@ mod manifest_status_tests {
             &entry(WalEntryStatus::Flushed),
             &entry(WalEntryStatus::Active)
         ));
-    }
-
-    /// A manifest that may be there is not written over: the lines of both
-    /// writes are in it, or the second write fails and the first line stays.
-    #[tokio::test]
-    async fn a_failed_existence_check_does_not_replace_a_manifest() {
-        use crate::storage::persistence::filesystem::object_store_fs::test_support::factory_over_a_fake_bucket;
-
-        let (fake, factory) = factory_over_a_fake_bucket().await;
-        let service = GlobalManifestService::new(
-            GlobalManifestServiceConfig::default(),
-            factory,
-            "s3://b/wal".to_string(),
-        )
-        .await
-        .expect("service");
-        let url = manifest_segment_url("s3://b/wal", 7, 7);
-        let lines = async || {
-            let fs = service.filesystem_factory.get_filesystem(&url).expect("fs");
-            let content = fs.read(&url).await.expect("read the manifest");
-            content.iter().filter(|byte| **byte == b'\n').count()
-        };
-
-        let active = [entry(WalEntryStatus::Active)];
-        service.write_segment(&active).await.expect("first write");
-        assert_eq!(lines().await, 1);
-        let flushed = [entry(WalEntryStatus::Flushed)];
-        fake.fail_next(1, 403);
-        let refused = service.write_segment(&flushed).await;
-        assert!(refused.is_err(), "{} line(s) left", lines().await);
-        assert_eq!(lines().await, 1);
-        service.write_segment(&flushed).await.expect("write again");
-        assert_eq!(lines().await, 2);
     }
 }
 
@@ -1650,6 +1699,16 @@ mod manifest_key_tests {
                 Some(GlobalManifestKey::Segment { min_lsn, max_lsn }),
                 "{url}"
             );
+            let update = status_update_url("s3://bucket/wal", min_lsn, max_lsn);
+            assert_ne!(
+                update,
+                status_update_url("s3://bucket/wal", min_lsn, max_lsn)
+            );
+            assert_eq!(
+                parse_global_manifest_key(&update["s3://bucket/wal/".len()..]),
+                Some(GlobalManifestKey::StatusUpdate { min_lsn, max_lsn }),
+                "{update}"
+            );
         }
         assert_eq!(
             parse_global_manifest_key("global_manifest.log"),
@@ -1689,6 +1748,9 @@ mod manifest_key_tests {
             "manifest_0000000000000000000x_00000000000000000000.jsonl",
             "manifest_+0000000000000000000_00000000000000000000.jsonl",
             "manifest_00000000000000000000_00000000000000000000_jsonl",
+            "manifest_00000000000000000000_00000000000000000000_.jsonl",
+            "manifest_00000000000000000000_00000000000000000000_7f.jsonl",
+            "manifest_00000000000000000000_0_0123456789abcdef0123456789abcdef.jsonl",
             "wal/global_manifest.log",
             "global_manifest.log/x",
             "manifest_00000000000000000001_00000000000000000002.jsonl/x",

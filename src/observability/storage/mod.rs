@@ -562,4 +562,40 @@ mod tests {
         };
         assert_eq!(stats.log_count, 1000);
     }
+
+    /// A log entry with fields could be written and not read back: no later start succeeded.
+    #[tokio::test]
+    async fn logs_with_fields_are_there_after_a_restart() -> Result<()> {
+        use crate::proto::proximadb_v1::{SqlArray, SqlValue, sql_value::Value};
+        let folder = tempfile::tempdir()?;
+        let base = folder.path().to_string_lossy().into_owned();
+        let sql = |value| SqlValue { value: Some(value) };
+        let list = SqlArray {
+            values: vec![sql(Value::NullValue(0)), sql(Value::BytesValue(vec![0xff]))],
+        };
+        let log = LogEntry {
+            timestamp_ns: 1_000,
+            message: "paid".to_string(),
+            fields: HashMap::from([
+                ("order".to_string(), sql(Value::Int64Value(i64::MAX))),
+                ("list".to_string(), sql(Value::ArrayValue(list))),
+            ]),
+            ..Default::default()
+        };
+
+        let storage = ObservabilityStorage::new_with_wal(&base).await?;
+        storage
+            .create_namespace("shop", &Default::default())
+            .await?;
+        storage.write_log("shop", &log).await?;
+        // Without one after it, an entry that cannot be read is taken for a cut-off one.
+        storage.write_log("shop", &log).await?;
+        storage.flush_wal().await?;
+        drop(storage);
+
+        let storage = ObservabilityStorage::new_with_wal(&base).await?;
+        let logs = storage.query_logs("shop", 0, i64::MAX, 10).await?;
+        assert_eq!(logs, [log.clone(), log]);
+        Ok(())
+    }
 }

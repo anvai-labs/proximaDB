@@ -103,6 +103,7 @@ pub use proximadb_runtime::bootstrap_config::{
 
 // SharedServices extracted to src/network/shared_services.rs
 // All existing call sites using `crate::network::multi_server::SharedServices` continue to work.
+use crate::network::shared_services::shared_store_not_opened;
 pub use crate::network::shared_services::{ServiceProfile, SharedServices};
 
 /// Concrete Tower layer stack applied to every Tonic gRPC server builder.
@@ -899,7 +900,7 @@ impl MultiServer {
 
         // Build REST port objects (document, graph, observability) backed by
         // the shared services so REST and gRPC share one WAL-backed instance.
-        let rest_ports = self.build_rest_ports(&self.shared_services, false).await?;
+        let rest_ports = self.build_rest_ports(&self.shared_services).await?;
 
         // 1. Start REST server on internal port (HTTP/1.1) using axum with port-backed handlers
         {
@@ -1284,53 +1285,14 @@ impl MultiServer {
     async fn build_rest_ports(
         &self,
         services: &SharedServices,
-        allow_fallback_observability: bool,
     ) -> Result<crate::network::rest::server::RestServerPorts> {
         let obs_base_path = self.config.data_dir.join("observability");
         let obs_path_str = obs_base_path.to_string_lossy().to_string();
-        let obs_storage = match crate::observability::ObservabilityStorage::new_with_wal(
-            &obs_path_str,
-        )
-        .await
-        {
-            Ok(storage) => Arc::new(storage),
-            Err(e) => {
-                warn!(
-                    "Failed to create ObservabilityStorage with WAL: {}. Using non-durable storage.",
-                    e
-                );
-                Arc::new(crate::observability::ObservabilityStorage::new(
-                    &obs_path_str,
-                ))
-            }
-        };
-        let obs_service = match crate::observability::ObservabilityService::new(obs_storage).await {
-            Ok(svc) => Arc::new(svc),
-            Err(e) if allow_fallback_observability => {
-                warn!(
-                    "Failed to create ObservabilityService: {}. Creating minimal instance.",
-                    e
-                );
-                let fallback_storage = Arc::new(crate::observability::ObservabilityStorage::new(
-                    &obs_path_str,
-                ));
-                crate::observability::ObservabilityService::new(fallback_storage)
-                    .await
-                    .map(Arc::new)
-                    .map_err(|fallback_err| {
-                        anyhow::anyhow!(
-                            "Failed to create fallback observability service: {}",
-                            fallback_err
-                        )
-                    })?
-            }
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "Failed to create ObservabilityService in unified mode: {}",
-                    e
-                ));
-            }
-        };
+        let obs_storage = crate::observability::ObservabilityStorage::new_with_wal(&obs_path_str)
+            .await
+            .map_err(|error| shared_store_not_opened("logs, metrics and traces", &error))?;
+        let obs_service =
+            Arc::new(crate::observability::ObservabilityService::new(Arc::new(obs_storage)).await?);
 
         let graph_port: Arc<dyn proximadb_runtime::GraphPort> =
             Arc::new(crate::network::grpc::GraphServiceImpl::with_adapter(
@@ -1408,7 +1370,7 @@ impl MultiServer {
     )> {
         info!("🔗 Starting gRPC Server on port 5679");
 
-        let rest_ports = self.build_rest_ports(services, true).await?;
+        let rest_ports = self.build_rest_ports(services).await?;
         let tenant_mode_layer = crate::network::grpc::auth::GrpcTenantModeLayer::new(
             self.tenant_deployment_mode.clone(),
         );

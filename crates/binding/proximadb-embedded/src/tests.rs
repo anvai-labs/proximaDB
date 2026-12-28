@@ -1329,6 +1329,31 @@ mod tests {
         }
     }
 
+    /// Without its manifest the library writes flushed batches again and gives positions out
+    /// twice, so it does not open.
+    #[test]
+    fn a_manifest_that_cannot_be_read_fails_the_open() {
+        use proximadb::storage::persistence::write_ahead_log::manifest::manifest_segment_url;
+        let (db, folder) = build_test_db();
+        db.close();
+        drop(db);
+
+        // A segment that is a folder is listed and cannot be read.
+        let root = folder.path().to_string_lossy();
+        let segment = manifest_segment_url(&format!("{root}/manifest"), 1, 1);
+        std::fs::create_dir_all(&segment).expect("a folder");
+        let config = EmbeddedConfig::for_low_memory(root.as_ref());
+        let Err(error) = EmbeddedProximaDB::new(config.clone()) else {
+            panic!("the library opened without its manifest");
+        };
+        let error = error.to_string();
+        let name = segment.rsplit('/').next().expect("a name");
+        assert!(error.contains(name), "{error}");
+
+        std::fs::remove_dir(&segment).expect("the folder");
+        EmbeddedProximaDB::new(config).expect("open").close();
+    }
+
     #[test]
     fn direct_embedded_record_write_publishes_content_revision() {
         let (db, _temp_dir) = build_test_db();

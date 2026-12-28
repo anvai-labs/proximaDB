@@ -88,6 +88,12 @@ impl super::GraphOperationsService {
         graph_id: &str,
         collection: &GraphCollection,
     ) -> Result<Arc<crate::graph::engines::GraphEngineImpl>> {
+        if let Some(cause) = self.unrecovered.get(graph_id) {
+            let cause = cause.value();
+            return Err(ProximaDBError::Internal(format!(
+                "graph '{graph_id}' was not recovered: {cause}"
+            )));
+        }
         // Determine engine type and storage ROOT URL
         let engine_type_str = collection
             .engine_config

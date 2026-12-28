@@ -41,6 +41,8 @@ pub mod generic_traversal;
 pub mod orion;
 #[cfg(test)]
 mod orion_recovery_tests;
+#[cfg(test)]
+mod orion_snapshot_tests;
 
 use proximadb_kernel::error::ProximaDBError;
 type Result<T> = std::result::Result<T, ProximaDBError>;

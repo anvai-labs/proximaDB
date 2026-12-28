@@ -4,6 +4,13 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Known limit (graphs with checkpoints on):** a checkpoint of a graph writes a snapshot and then
+deletes the log before it. If that snapshot is missing at the next start, the server starts with what is
+left of the log: the graph has its writes since the last checkpoint, not the ones before, and nothing tells
+the two apart. [What to do when a WAL file cannot be read](docs/04-operations/unreadable-wal.md) says not
+to move or delete a snapshot. Checkpoints are on with `PROXIMADB_GRAPH_CANONICAL_REPLAY_SCOPE`, which the
+Python package sets for a server it starts (TD-WAL-7).
+
 **Known limit:** on an S3-compatible store that does not enforce conditional writes, such
 as Garage v1.1.0, let only one server write to a table. See the supported surface.
 
@@ -101,6 +108,30 @@ SELECT` of such an old value into a TEXT column stores the text `null`. A NULL t
 column is refused with 23502. A NULL in `UPDATE … SET` or `DO UPDATE SET` that no row takes
 is not (`… ON CONFLICT … DO UPDATE SET c = NULL` without a conflict). Not covered: `ON
 DELETE SET NULL`, and the keyword `DEFAULT` for a column that has no default.
+
+**Changed (a WAL file that cannot be read):** the server still does not start, but the error
+now names every such file, not only the first of each collection, with its collection, tenant
+and cause, on stderr and in the log. Nothing of these collections is changed by such a start.
+What to do is in `docs/04-operations/unreadable-wal.md` (TD-WAL-7, still open: one damaged
+file stops every tenant).
+
+**Fixed (graphs, documents, logs and metrics after a log that could not be read):** the server
+started without what it could not read, and only logged a warning. A graph was then empty; the
+stores of documents and of logs and metrics wrote nothing to disk any more. When graph
+checkpoints were on, as in a server that the Python package starts on an embedded directory,
+the next checkpoint could delete the older part of such a graph's log for good. The server, and
+the embedded library for graphs, do not start now, and name the graph or the log. A last entry
+that a crash cut off is still left out, and the start succeeds.
+
+**Changed (embedded library):** it does not open when the WAL manifest cannot be read. It opened
+without the manifest and only logged a warning.
+
+**Fixed (log entries with fields):** a log entry whose `fields` hold values is read back from the
+log like one without.
+
+**Fixed (full disk):** after a write to the log of graphs, or of logs and metrics, that failed part
+way, the log goes on in a new file, so no entry follows a cut-off one. An entry that is in both
+files is applied once.
 
 **Fixed (vector search, SST with `dot_product`):** a search could leave out the best row. Rows
 in files had another score formula than rows in memory, so a flushed row could come before a
@@ -271,6 +302,15 @@ search at that moment could read half a segment.
 names the segment. An approximate search left out its rows and answered success, and hits
 whose properties could not be read came back without them. The counter
 `proximadb_sst_unreadable_segment_searches_total` counts these failures.
+
+**Fixed (write-ahead log after a failed request):** when the listing of its log folder failed at start, the server took
+the log of its graphs, documents or observability data for empty. On an object store the next write then replaced the
+log's first segment. The start fails now, and so do a replay and a truncation. The WAL manifest had the same
+fault at start. It also wrote over a segment that another writer had just made under the same name (it
+rewrote an existing one in place, which two writers could lose), lost the entries of a failed write,
+and a clean-up could bring a flushed entry back as unflushed. A segment is written once now, a failed write is tried again,
+and a change of status has a file of its own, `manifest_{min}_{max}_{id}.jsonl` (TD-OBJSTORE-8).
+A damaged line in the manifest stops the start and is named; it was left out with a warning.
 
 ## [0.8.0] - 2026-12-26
 

@@ -264,6 +264,9 @@ pub struct GraphOperationsService {
     /// materialized, fresh topology.
     csr_rebuild_epochs: Arc<DashMap<String, AtomicU64>>,
 
+    /// Graphs whose recovery failed. They are not opened: they would be served empty.
+    unrecovered: Arc<DashMap<String, String>>,
+
     /// Configuration for graph storage base URL
     base_storage_url: String,
 
@@ -313,6 +316,7 @@ impl GraphOperationsService {
             adjacency_projections: Arc::new(DashMap::new()),
             edge_epochs: Arc::new(DashMap::new()),
             csr_rebuild_epochs: Arc::new(DashMap::new()),
+            unrecovered: Arc::new(DashMap::new()),
             base_storage_url: "file:///tmp/proximadb".to_string(), // Default storage URL
             memory_pool,
             metrics_updater: None,
@@ -395,6 +399,7 @@ impl GraphOperationsService {
             adjacency_projections: Arc::new(DashMap::new()),
             edge_epochs: Arc::new(DashMap::new()),
             csr_rebuild_epochs: Arc::new(DashMap::new()),
+            unrecovered: Arc::new(DashMap::new()),
             base_storage_url: "file:///tmp/proximadb".to_string(),
             memory_pool,
             metrics_updater: None,
@@ -1012,7 +1017,8 @@ impl GraphOperationsService {
     /// Recover all graphs from persistent storage
     ///
     /// This method should be called during server startup to restore all graph state
-    /// from persistent storage (snapshots + WAL replay).
+    /// from persistent storage (snapshots + WAL replay). Every graph is tried; the error names
+    /// each one that failed, and a start must not go on after it.
     pub async fn recover_all_graphs(&self) -> Result<()> {
         tracing::info!("🔄 Starting graph collection recovery...");
 
@@ -1031,7 +1037,7 @@ impl GraphOperationsService {
 
         // Recover each graph
         let mut recovered_count = 0;
-        let mut failed_count = 0;
+        let mut failed = Vec::new();
 
         for collection in collections {
             let graph_id = &collection.graph_id;
@@ -1043,18 +1049,20 @@ impl GraphOperationsService {
                     tracing::info!("✅ Graph {} recovered successfully", graph_id);
                 }
                 Err(e) => {
-                    failed_count += 1;
-                    tracing::warn!("⚠️  Failed to recover graph {}: {}", graph_id, e);
-                    // Continue with other graphs even if one fails
+                    failed.push(format!("  graph '{graph_id}': {e}"));
+                    self.unrecovered.insert(graph_id.clone(), e.to_string());
                 }
             }
         }
 
-        tracing::info!(
-            "🎉 Graph collection recovery complete: {} succeeded, {} failed",
-            recovered_count,
-            failed_count
-        );
+        if !failed.is_empty() {
+            return Err(ProximaDBError::Internal(format!(
+                "{} graph(s) cannot be recovered.\n{}",
+                failed.len(),
+                failed.join("\n")
+            )));
+        }
+        tracing::info!("🎉 Graph collection recovery complete: {recovered_count} graphs");
 
         Ok(())
     }

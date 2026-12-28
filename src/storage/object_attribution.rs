@@ -52,7 +52,7 @@
 //! | 1 | `auditlog/…` (the event-log audit directory) | Operator, `AuditLog` | `eventlog::is_audit_log_key` |
 //! | 1 | (audit-storage base) `audit_{timestamp}_{id}.jsonl`, `audit_log_{timestamp}.jsonl` | Operator, `AuditLog` | `audit::storage::is_audit_storage_key` |
 //! | 1 | `_syscat/…`, `metadata/…` (the native catalog's own files) | Operator, `FallbackCatalog` | `proximadb_catalog::native::is_native_catalog_key` |
-//! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl`, `checkpoint.state` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
+//! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl`, `manifest_{min}_{max}_{id}.jsonl`, `checkpoint.state` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
 //! | 1 | `_proximadb_spill_owner.json`, `_proximadb_spill_manifest.json` | Operator, `SpillMarker` | `spill_root_marker` |
 //! | 2 | `document_wal/…`, `observability_wal/…` (shared WAL segments) | Unattributed, `SharedDocumentWal` / `SharedObservabilityWal` | `document::service::is_document_wal_key`, `observability::storage::is_observability_wal_key` |
 //! | 2 | (collection store) `[tenants/{tenant}/]queue/queue/{collection}/…`, also with the empty segment `tenants/{tenant}//queue/…` or `/queue/…` a base recorded with a trailing slash gives (the AXIS event log) | catalog, by collection id | `storage_path::parse_event_log_key` |

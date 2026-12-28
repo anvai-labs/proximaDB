@@ -19,10 +19,14 @@
 //! Extends the WAL system to handle both vector and graph operations,
 //! enabling atomic hybrid transactions across both data types.
 
+use super::unreadable_wal::UNREADABLE_WAL_PAGE;
 use crate::proto::proximadb_v1::{DocumentUpdate, LogEntry, MetricSample};
 use crate::storage::document::DocumentRecord;
 use crate::storage::memtable::implementations::graph_memtable::GraphOperation;
-use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
+use crate::storage::persistence::filesystem::{
+    DirEntry, FileSystem, FilesystemConfig, FilesystemFactory,
+};
+use anyhow::Context;
 use proximadb_graph_model::{GraphWalEntry, GraphWalRecord};
 use proximadb_records::ProximaRecord;
 use proximadb_storage_ports::{
@@ -148,6 +152,49 @@ pub fn parse_wal_segment_index(name: &str) -> Option<u32> {
         .strip_suffix(".log")?
         .parse::<u32>()
         .ok()
+}
+
+/// The entries of a directory of the log. No directory is no entry; a listing that fails
+/// is an error, because a log taken for empty is not replayed, and written over.
+pub(super) async fn list_or_empty(fs: &dyn FileSystem, url: &str) -> anyhow::Result<Vec<DirEntry>> {
+    match fs.list(url).await {
+        Ok(entries) => Ok(entries),
+        Err(error) if error.is_not_found() => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| {
+            format!("cannot list the WAL directory {url} (what to do: {UNREADABLE_WAL_PAGE})")
+        }),
+    }
+}
+
+/// The URL of the folder of a log whose base may be a plain path.
+fn folder_url(base_path: &str) -> String {
+    if base_path.contains("://") {
+        base_path.to_string()
+    } else {
+        format!("file://{}", base_path)
+    }
+}
+
+/// [`segment_indexes`] of the log stored at `base_path`.
+async fn segment_indexes_of(
+    filesystem: &FilesystemFactory,
+    base_path: &str,
+) -> anyhow::Result<Vec<u32>> {
+    let base_url = folder_url(base_path);
+    let fs = filesystem.get_filesystem(&base_url)?;
+    segment_indexes(&*fs, &base_url).await
+}
+
+/// The indexes of the segments in the log's folder, from the lowest.
+async fn segment_indexes(fs: &dyn FileSystem, base_url: &str) -> anyhow::Result<Vec<u32>> {
+    let mut indices = Vec::new();
+    for file_info in list_or_empty(fs, base_url).await? {
+        if let Some(idx) = parse_wal_segment_index(&file_info.name) {
+            indices.push(idx);
+        }
+    }
+    indices.sort_unstable();
+    Ok(indices)
 }
 
 /// Name of one WAL segment below a `UnifiedWALWriter` base: `wal_{index:08}.log`.
@@ -403,6 +450,12 @@ impl UnifiedWALEntry {
         }
     }
 
+    /// The entry that these bytes are, if they are a whole one.
+    fn read(frame: &[u8]) -> Option<Self> {
+        let entry: Self = bincode::deserialize(frame).ok()?;
+        entry.verify_checksum().then_some(entry)
+    }
+
     /// Verify checksum integrity
     pub fn verify_checksum(&self) -> bool {
         let calculated = Self::calculate_checksum(&self.operation);
@@ -439,6 +492,14 @@ impl UnifiedWALEntry {
     pub fn is_timeseries_operation(&self) -> bool {
         matches!(&self.operation, UnifiedWALOperation::TimeSeriesOp(_))
     }
+}
+
+fn starts_with_an_entry(bytes: &[u8]) -> bool {
+    let Some((length, frame)) = bytes.split_first_chunk::<4>() else {
+        return false;
+    };
+    let frame = frame.get(..u32::from_le_bytes(*length) as usize);
+    frame.is_some_and(|frame| !frame.is_empty() && UnifiedWALEntry::read(frame).is_some())
 }
 
 /// Writer and recovery must accept exactly the same serialized frame sizes.
@@ -512,25 +573,23 @@ impl UnifiedWALWriter {
         // make the next rotation reopen and clobber a kept segment. `max + 1`
         // is collision-free for both the contiguous and post-truncation layouts.
         let mut max_segment_index: Option<u32> = None;
-        if let Ok(files) = fs.list(&base_url).await {
-            for file_info in &files {
-                if let Some(name) = file_info.name.split('/').next_back()
-                    && name.starts_with("wal_")
+        for file_info in &list_or_empty(&*fs, &base_url).await? {
+            if let Some(name) = file_info.name.split('/').next_back()
+                && name.starts_with("wal_")
+            {
+                segment_count += 1;
+                // Resume the segment index from the `wal_{:08}.log` layout
+                // actually written by `open_new_segment`.
+                if let Some(idx) = parse_wal_segment_index(name) {
+                    max_segment_index = Some(max_segment_index.map_or(idx, |cur| cur.max(idx)));
+                }
+                // Legacy `wal_YYYYMMDD_HHMMSS_{min_seq}_{max_seq}_{uuid}`
+                // layout: extract max sequence (field 3, 0-indexed).
+                let parts: Vec<&str> = name.split('_').collect();
+                if parts.len() >= 4
+                    && let Ok(seq) = parts[3].parse::<u64>()
                 {
-                    segment_count += 1;
-                    // Resume the segment index from the `wal_{:08}.log` layout
-                    // actually written by `open_new_segment`.
-                    if let Some(idx) = parse_wal_segment_index(name) {
-                        max_segment_index = Some(max_segment_index.map_or(idx, |cur| cur.max(idx)));
-                    }
-                    // Legacy `wal_YYYYMMDD_HHMMSS_{min_seq}_{max_seq}_{uuid}`
-                    // layout: extract max sequence (field 3, 0-indexed).
-                    let parts: Vec<&str> = name.split('_').collect();
-                    if parts.len() >= 4
-                        && let Ok(seq) = parts[3].parse::<u64>()
-                    {
-                        next_seq = next_seq.max(seq.saturating_add(1));
-                    }
+                    next_seq = next_seq.max(seq.saturating_add(1));
                 }
             }
         }
@@ -595,20 +654,18 @@ impl UnifiedWALWriter {
         self.max_segment_size
     }
 
-    /// Append an operation and make it durable before returning; on failure
-    /// nothing of it survives.
+    /// Append an operation and make it durable before returning.
     ///
     /// Frames buffered by earlier [`Self::append`] calls are flushed first,
-    /// so a failure concerns this frame alone. If the flush fails the frame is
-    /// removed from the buffer — otherwise the next successful flush would
-    /// persist a write its caller was told had failed. On a local segment a
-    /// failed append may have left a partial frame at the segment's end, so
-    /// the writer also moves to a new segment: the reader stops at a torn
-    /// tail and resumes with the next segment, and no later frame is ever
-    /// appended after the torn bytes. (A frame whose bytes all reached disk
-    /// but whose fsync then failed has an unknown outcome, as in any WAL.) An
-    /// object-store segment is replaced whole by each flush, so the previous
-    /// image stays the durable one.
+    /// so a failure concerns this frame alone. When the call returns an error
+    /// the frame is removed from the buffer, so that the next successful flush
+    /// does not persist a write its caller was told had failed. A caller that
+    /// is cancelled during the write gets no error: its frame stays in the
+    /// buffer and the next flush writes it, as it writes every entry that a
+    /// failed write may have left. (A frame whose bytes all
+    /// reached disk but whose fsync then failed has an unknown outcome, as in
+    /// any WAL.) An object-store segment is replaced whole by each flush, so
+    /// the previous image stays the durable one.
     pub async fn append_durable(&mut self, operation: UnifiedWALOperation) -> anyhow::Result<u64> {
         self.flush_current_segment().await?;
         let (seq, mark, _) = self.push_frame(operation).await?;
@@ -617,11 +674,6 @@ impl UnifiedWALWriter {
             // buffer goes back to exactly that.
             self.current_segment_data.truncate(mark);
             self.segment_dirty = false;
-            if self.base_path.starts_with("file://") {
-                self.segment_counter += 1;
-                self.current_segment_path = None;
-                self.current_segment_data.clear();
-            }
             return Err(error);
         }
         Ok(seq)
@@ -698,10 +750,7 @@ impl UnifiedWALWriter {
 
     /// Rotate to a new WAL segment
     async fn rotate_segment(&mut self) -> anyhow::Result<()> {
-        // Flush current segment if exists
-        if self.current_segment_path.is_some() {
-            self.flush_current_segment().await?;
-        }
+        self.flush_current_segment().await?;
 
         self.segment_counter += 1;
         self.current_segment_data.clear();
@@ -710,10 +759,14 @@ impl UnifiedWALWriter {
         Ok(())
     }
 
-    /// Flush current segment to disk
+    /// Flush current segment to disk. After a failure the buffered entries stay for the next
+    /// flush, which writes them into a new local segment.
     async fn flush_current_segment(&mut self) -> anyhow::Result<()> {
         if !self.segment_dirty {
             return Ok(());
+        }
+        if self.current_segment_path.is_none() {
+            self.open_new_segment().await?;
         }
         if let Some(ref path) = self.current_segment_path
             && !self.current_segment_data.is_empty()
@@ -731,7 +784,16 @@ impl UnifiedWALWriter {
                 // `append` fsyncs the file it wrote (`sync_all` on the same
                 // descriptor, when the backend's sync is enabled); a second
                 // `sync_file` reopened the file only to fsync it again.
+                //
+                // An append that fails, or whose caller goes away, may leave a part of the
+                // buffer. Nothing may follow a cut-off entry, so the writer is in the next
+                // segment until the append has succeeded. The reader leaves out an entry
+                // that is in both.
+                self.current_segment_path = None;
+                self.segment_counter += 1;
                 fs.append(&url, &self.current_segment_data).await?;
+                self.segment_counter -= 1;
+                self.current_segment_path = Some(url);
 
                 // Clear buffer after successful write
                 self.current_segment_data.clear();
@@ -758,7 +820,7 @@ impl UnifiedWALWriter {
         Ok(())
     }
 
-    /// Open a new WAL segment file
+    /// Open a new WAL segment file. The buffer stays: a failed flush may have left entries.
     async fn open_new_segment(&mut self) -> anyhow::Result<()> {
         let filename = format!(
             "{}/{}",
@@ -766,7 +828,6 @@ impl UnifiedWALWriter {
             wal_segment_name(self.segment_counter)
         );
         self.current_segment_path = Some(filename.clone());
-        self.current_segment_data.clear();
 
         // Ensure the file exists. `filename` is already scheme-qualified
         // (base_path is normalized in `new`).
@@ -811,32 +872,24 @@ impl UnifiedWALWriter {
         // durable on disk before we scan for it or delete anything.
         self.flush().await?;
 
-        let base_url = if self.base_path.contains("://") {
-            self.base_path.clone()
-        } else {
-            format!("file://{}", self.base_path)
-        };
+        let base_url = folder_url(&self.base_path);
         let fs = self.filesystem.get_filesystem(&base_url)?;
-
-        // Enumerate surviving segments in ascending index order.
-        let mut indices: Vec<u32> = Vec::new();
-        if let Ok(files) = fs.list(&base_url).await {
-            for file_info in &files {
-                if let Some(idx) = parse_wal_segment_index(&file_info.name) {
-                    indices.push(idx);
-                }
-            }
-        }
-        indices.sort_unstable();
+        let indices = segment_indexes(&*fs, &base_url).await?;
 
         // Find the segment that contains `CanonicalEmission(lsn)`. There is at
         // most one such marker (one per checkpoint), so any scan order is
         // correct; ascending keeps it simple and the lower segments are read
         // exactly once before they are deleted.
-        let reader = UnifiedWALReader::new(self.base_path.clone()).await?;
+        let reader =
+            UnifiedWALReader::new_with_filesystem(base_url.clone(), self.filesystem.clone());
         let mut marker_segment: Option<u32> = None;
+        // The unreadable end of a segment may be damage: such a segment is kept.
+        let mut kept = Vec::new();
         for &seg in &indices {
-            let entries = reader.read_segment(seg).await?;
+            let (entries, whole) = reader.scan_segment(seg).await?;
+            if !whole {
+                kept.push(seg);
+            }
             let has_marker = entries.iter().any(|entry| {
                 matches!(
                     &entry.operation,
@@ -861,7 +914,8 @@ impl UnifiedWALWriter {
         // Delete every segment strictly below the marker's segment, lowest
         // first. The marker's segment and everything above it are kept.
         let mut reclaimed = 0u64;
-        for seg in indices.into_iter().filter(|&s| s < marker_segment) {
+        let covered = |seg: &u32| *seg < marker_segment && !kept.contains(seg);
+        for seg in indices.into_iter().filter(covered) {
             let url = format!("{}/{}", base_url, wal_segment_name(seg));
             fs.delete(&url).await?;
             reclaimed += 1;
@@ -1019,97 +1073,69 @@ impl UnifiedWALReader {
         }
     }
 
-    /// Read all WAL entries from a segment
+    /// The entries of one segment; none if there is no such segment.
     pub async fn read_segment(&self, segment_number: u32) -> anyhow::Result<Vec<UnifiedWALEntry>> {
+        Ok(self.scan_segment(segment_number).await?.0)
+    }
+
+    /// The entries of one segment, and whether they are all that is in it.
+    ///
+    /// A write that a crash interrupted leaves its bytes at the end of a local segment: an
+    /// entry that is cut off, or zeros, or a last entry whose contents did not all reach the
+    /// disk. Its caller got no answer, so the entries before it are returned. Anything else
+    /// that cannot be read is damage to acknowledged writes, and an error. An object is
+    /// stored whole or not at all, so there every unreadable entry is damage.
+    async fn scan_segment(&self, segment: u32) -> anyhow::Result<(Vec<UnifiedWALEntry>, bool)> {
         // base_path is scheme-qualified (normalized in `new`).
-        let url = format!("{}/{}", self.base_path, wal_segment_name(segment_number));
+        let url = format!("{}/{}", self.base_path, wal_segment_name(segment));
+        let unreadable = |error: String| {
+            anyhow::anyhow!(
+                "{url} cannot be read: {error}. It was not changed. It holds acknowledged writes: \
+                 do not delete it. What to do: {UNREADABLE_WAL_PAGE}"
+            )
+        };
         let fs = self.filesystem.get_filesystem(&url)?;
-
-        if !fs.exists(&url).await? {
-            return Ok(Vec::new());
+        let there = fs.exists(&url).await;
+        if !there.map_err(|error| unreadable(error.to_string()))? {
+            return Ok((Vec::new(), true));
         }
+        let data = fs.read(&url).await;
+        let data = data.map_err(|error| unreadable(error.to_string()))?;
+        let local = url.starts_with("file://");
 
-        let data = fs.read(&url).await?;
-        tracing::debug!(
-            "Reading WAL segment {}: {} total bytes",
-            segment_number,
-            data.len()
-        );
         let mut entries = Vec::new();
-        let mut cursor = 0;
-
-        while cursor < data.len() {
-            // Read size header
-            if cursor + 4 > data.len() {
-                tracing::debug!(
-                    "End of WAL segment at cursor {}, {} bytes remaining",
-                    cursor,
-                    data.len() - cursor
-                );
-                break;
-            }
-
-            let size = u32::from_le_bytes([
-                data[cursor],
-                data[cursor + 1],
-                data[cursor + 2],
-                data[cursor + 3],
-            ]) as usize;
-
-            cursor += 4;
-
-            // Sanity check on size
-            if !(1..=MAX_FRAME_BYTES).contains(&size) {
-                tracing::warn!(
-                    "Invalid WAL entry size {} at cursor {}, skipping rest of segment",
-                    size,
-                    cursor - 4
-                );
-                break;
-            }
-
-            // Read entry
-            if cursor + size > data.len() {
-                tracing::warn!(
-                    "Truncated WAL entry at cursor {}: need {} bytes, have {}",
-                    cursor,
-                    size,
-                    data.len() - cursor
-                );
-                break;
-            }
-
-            let entry_data = &data[cursor..cursor + size];
-            match bincode::deserialize::<UnifiedWALEntry>(entry_data) {
-                Ok(entry) => {
-                    if entry.verify_checksum() {
-                        entries.push(entry);
+        let mut rest = &data[..];
+        while !rest.is_empty() {
+            let at = data.len() - rest.len();
+            let (problem, may_be_interrupted) = match rest.split_first_chunk::<4>() {
+                None => ("the segment ends in a length", true),
+                Some((length, frame)) => {
+                    let size = u32::from_le_bytes(*length) as usize;
+                    if !(1..=MAX_FRAME_BYTES).contains(&size) {
+                        let unwritten = rest.iter().all(|byte| *byte == 0);
+                        ("an impossible length", unwritten)
+                    } else if let Some((frame, after)) = frame.split_at_checked(size) {
+                        if let Some(entry) = UnifiedWALEntry::read(frame) {
+                            entries.push(entry);
+                            rest = after;
+                            continue;
+                        }
+                        let last = after.iter().all(|byte| *byte == 0);
+                        ("an entry with wrong contents", last)
                     } else {
-                        tracing::warn!("Checksum mismatch for entry {}", entries.len());
+                        // Or its length is damaged, and other entries come after it.
+                        let last = !(1..rest.len()).any(|at| starts_with_an_entry(&rest[at..]));
+                        ("an entry longer than the rest of the segment", last)
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to deserialize WAL entry at cursor {}, size {}: {:?}",
-                        cursor,
-                        size,
-                        e
-                    );
-                    // Log first few bytes for debugging
-                    let preview = &entry_data[..entry_data.len().min(32)];
-                    tracing::debug!(
-                        "Entry data preview (first {} bytes): {:?}",
-                        preview.len(),
-                        preview
-                    );
-                    // Continue trying to read more entries
-                }
+            };
+            if !(local && may_be_interrupted) {
+                return Err(unreadable(format!("{problem} at byte {at}")));
             }
-
-            cursor += size;
+            tracing::warn!("{url}: {problem} at byte {at}; taken for an interrupted write");
+            return Ok((entries, false));
         }
-
-        Ok(entries)
+        Ok((entries, true))
     }
 
     /// Read all WAL entries for recovery
@@ -1122,21 +1148,7 @@ impl UnifiedWALReader {
         // from 0; after an LSN-bounded prefix truncation the surviving segments
         // start at S > 0, and that scan would stop at segment 0's gap and
         // silently drop every surviving (post-checkpoint) frame.
-        let base_url = if self.base_path.contains("://") {
-            self.base_path.clone()
-        } else {
-            format!("file://{}", self.base_path)
-        };
-        let fs = self.filesystem.get_filesystem(&base_url)?;
-        let mut indices: Vec<u32> = Vec::new();
-        if let Ok(files) = fs.list(&base_url).await {
-            for file_info in &files {
-                if let Some(idx) = parse_wal_segment_index(&file_info.name) {
-                    indices.push(idx);
-                }
-            }
-        }
-        indices.sort_unstable();
+        let indices = segment_indexes_of(&self.filesystem, &self.base_path).await?;
 
         tracing::debug!(
             "WAL reader reading {} segments from path: {}",
@@ -1144,10 +1156,15 @@ impl UnifiedWALReader {
             self.base_path
         );
 
+        // A flush that failed may have left entries in its segment that the next one wrote
+        // again.
+        let mut seen = std::collections::HashSet::new();
         for segment in indices {
             let entries = self.read_segment(segment).await?;
             tracing::debug!("Read segment {}: {} entries", segment, entries.len());
-            all_entries.extend(entries);
+            all_entries.extend(entries.into_iter().filter(|entry| {
+                seen.insert((entry.sequence_number, entry.timestamp_ms, entry.checksum))
+            }));
         }
 
         tracing::debug!("WAL reader total entries read: {}", all_entries.len());

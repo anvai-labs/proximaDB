@@ -222,6 +222,9 @@ ProximaDB has two different protections, and they cover different failures:
 - **Node or disk loss when data is in object storage.** When collections and the catalog live in object storage (`adls://`, `s3://`, `gs://`), losing a node's local disks loses nothing durable. A fresh server reattaches and recovers. CI checks this with the SIGKILL restart suite (`object_store_restart_recovery`).
 - **Local-disk deployments, or a point-in-time copy.** Use the offline cold backup below.
 
+If the server does not start because a WAL file cannot be read, see
+[A WAL file cannot be read](./unreadable-wal.md).
+
 ### Cold backup (server stopped)
 
 ```bash

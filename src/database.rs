@@ -992,24 +992,14 @@ impl ProximaDB {
             "🌳 ProximaDB::start - Step 2: Recovering graphs from persistent storage..."
         );
         if let Some(ref multi_server) = self.multi_server {
-            match crate::observability::io_trace::in_boot_scope(
+            crate::observability::io_trace::in_boot_scope(
                 multi_server
                     .shared_services
                     .graph_service
                     .recover_all_graphs(),
             )
-            .await
-            {
-                Ok(()) => {
-                    tracing::info!("✅ ProximaDB::start - Graphs recovered successfully");
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "⚠️  ProximaDB::start - Graph recovery failed (continuing anyway): {}",
-                        e
-                    );
-                }
-            }
+            .await?;
+            tracing::info!("✅ ProximaDB::start - Graphs recovered successfully");
         }
 
         // Step 3: Recover assignments from collection metadata

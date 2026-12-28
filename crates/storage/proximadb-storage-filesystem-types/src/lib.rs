@@ -206,7 +206,7 @@ pub enum FilesystemError {
 }
 
 impl FilesystemError {
-    /// Whether the file or directory does not exist, however the backend says so.
+    /// Whether the path does not exist, as opposed to a path that could not be read.
     pub fn is_not_found(&self) -> bool {
         match self {
             Self::NotFound(_) => true,
