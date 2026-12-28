@@ -534,11 +534,6 @@ impl RecoveryManager {
         })
     }
 
-    /// The log state of the engine this recovery belongs to (TD-EMB-4).
-    pub(super) fn wal_context(&self) -> &Arc<super::WalContext> {
-        &self.wal_context
-    }
-
     /// Whether the collection's log holds a file that no segment has yet. Changes nothing.
     pub(crate) async fn has_unapplied_files(&self, collection_id: &str) -> Result<bool> {
         let log = Self::collection_log(
@@ -1819,7 +1814,7 @@ mod tests {
         }
         let manager = Arc::new(crate::catalog::CatalogManager::new());
         manager.register(catalog).await.unwrap();
-        recovery_manager.wal_context().set_catalog(manager).await;
+        recovery_manager.wal_context.set_catalog(manager).await;
 
         // Recover the collection (should go to storage engine)
         let recovered = recovery_manager
