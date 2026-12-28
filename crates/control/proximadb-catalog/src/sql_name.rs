@@ -30,15 +30,29 @@ pub enum SqlNameError {
 
 /// A table's name in parts: `[schema.]table`, or `catalog.schema.table`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SqlName(Vec<String>);
+pub struct SqlName {
+    parts: Vec<String>,
+    /// Whether the table's part was in quotes: such a name is never looked up in
+    /// another case (TD-OLAP-18).
+    exact: bool,
+}
 
 impl SqlName {
     /// The name of these parts, each already as the catalog stores it.
     pub fn from_parts(parts: Vec<String>) -> Result<Self, SqlNameError> {
+        Self::new(parts, true)
+    }
+
+    fn new(parts: Vec<String>, exact: bool) -> Result<Self, SqlNameError> {
         if parts.is_empty() || parts.iter().any(String::is_empty) {
             return Err(SqlNameError::Malformed(parts.join(".")));
         }
-        Ok(Self(parts))
+        Ok(Self { parts, exact })
+    }
+
+    /// Whether only a table of exactly this name is meant.
+    pub fn is_exact(&self) -> bool {
+        self.exact
     }
 
     /// Read the text form: parts between dots, `"…"` for one that is taken as written,
@@ -49,6 +63,7 @@ impl SqlName {
         let mut rest = text.trim();
         loop {
             let part;
+            let exact = rest.starts_with('"');
             if let Some(quoted) = rest.strip_prefix('"') {
                 let mut value = String::new();
                 let mut tail = quoted;
@@ -74,7 +89,7 @@ impl SqlName {
             }
             parts.push(part);
             if rest.is_empty() {
-                return Self::from_parts(parts).map_err(|_| malformed());
+                return Self::new(parts, exact).map_err(|_| malformed());
             }
             rest = rest.strip_prefix('.').ok_or_else(malformed)?;
         }
@@ -82,26 +97,26 @@ impl SqlName {
 
     /// The table itself.
     pub fn table(&self) -> &str {
-        &self.0[self.0.len() - 1]
+        &self.parts[self.parts.len() - 1]
     }
 
     /// The schema as the catalog stores it: `public` and none are [`DEFAULT_SCHEMA`].
     pub fn schema(&self) -> &str {
-        match self.0.len() {
+        match self.parts.len() {
             1 => DEFAULT_SCHEMA,
-            parts => stored_schema(&self.0[parts - 2]),
+            parts => stored_schema(&self.parts[parts - 2]),
         }
     }
 
     /// The first part of a name with three or more: a catalog, or another database.
     pub fn catalog(&self) -> Option<&str> {
-        (self.0.len() > 2).then(|| self.0[0].as_str())
+        (self.parts.len() > 2).then(|| self.parts[0].as_str())
     }
 
     /// The key of this name in the default catalog. A schema is always below the tenant,
     /// so no name of one tenant is the key of another's table.
     pub fn key(&self, tenant: &str) -> Result<TableIdentifier, SqlNameError> {
-        match self.0.len() {
+        match self.parts.len() {
             1 | 2 => Ok(TableIdentifier::new(
                 vec![tenant.to_string(), self.schema().to_string()],
                 self.table().to_string(),
@@ -115,10 +130,10 @@ impl SqlName {
     /// its own namespaces: nothing is renamed or put below a tenant.
     pub fn key_in_named_catalog(&self) -> Option<TableIdentifier> {
         self.catalog()?;
-        let table = self.0.len() - 1;
+        let table = self.parts.len() - 1;
         Some(TableIdentifier::new(
-            self.0[1..table].to_vec(),
-            self.0[table].clone(),
+            self.parts[1..table].to_vec(),
+            self.parts[table].clone(),
         ))
     }
 }
@@ -144,13 +159,16 @@ pub fn shown_schema(schema: &str) -> &str {
 /// The text form, quoted where [`SqlName::parse`] would read another name without quotes.
 impl std::fmt::Display for SqlName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (at, part) in self.0.iter().enumerate() {
+        for (at, part) in self.parts.iter().enumerate() {
             if at > 0 {
                 f.write_str(".")?;
             }
-            let plain = part
-                .chars()
-                .all(|c| c == '_' || c == '$' || c.is_ascii_lowercase() || c.is_ascii_digit())
+            // The table's quotes are kept: they say that no other case is meant.
+            let quoted = self.exact && at + 1 == self.parts.len();
+            let plain = !quoted
+                && part
+                    .chars()
+                    .all(|c| c == '_' || c == '$' || c.is_ascii_lowercase() || c.is_ascii_digit())
                 && !part.starts_with(|c: char| c == '$' || c.is_ascii_digit());
             if plain {
                 f.write_str(part)?;
