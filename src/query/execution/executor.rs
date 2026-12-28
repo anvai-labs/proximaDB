@@ -2234,9 +2234,14 @@ mod executor_tests {
         use crate::storage::persistence::write_ahead_log::WALConfig;
         let wal_config = WALConfig::default();
         let wal_manager = Arc::new(
-            WriteAheadLogManager::new(wal_config)
-                .await
-                .expect("Failed to create WAL manager"),
+            WriteAheadLogManager::new(
+                std::sync::Arc::new(
+                    crate::storage::persistence::write_ahead_log::WalContext::new(),
+                ),
+                wal_config,
+            )
+            .await
+            .expect("Failed to create WAL manager"),
         );
 
         // Create Axis index manager with default config
@@ -2303,9 +2308,14 @@ mod executor_tests {
         use crate::storage::persistence::write_ahead_log::WALConfig;
         let wal_config = WALConfig::default();
         let wal_manager = Arc::new(
-            WriteAheadLogManager::new(wal_config)
-                .await
-                .expect("Failed to create WAL manager"),
+            WriteAheadLogManager::new(
+                std::sync::Arc::new(
+                    crate::storage::persistence::write_ahead_log::WalContext::new(),
+                ),
+                wal_config,
+            )
+            .await
+            .expect("Failed to create WAL manager"),
         );
 
         // Create Axis index manager with default config

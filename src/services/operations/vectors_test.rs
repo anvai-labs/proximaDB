@@ -96,9 +96,14 @@ mod tests {
         // Create WAL manager
         let wal_config = WALConfig::default();
         let wal_manager = Arc::new(
-            crate::storage::persistence::write_ahead_log::WriteAheadLogManager::new(wal_config)
-                .await
-                .expect("Failed to create WAL manager"),
+            crate::storage::persistence::write_ahead_log::WriteAheadLogManager::new(
+                std::sync::Arc::new(
+                    crate::storage::persistence::write_ahead_log::WalContext::new(),
+                ),
+                wal_config,
+            )
+            .await
+            .expect("Failed to create WAL manager"),
         );
 
         // Create required services for VectorOperationsService

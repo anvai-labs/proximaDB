@@ -925,18 +925,21 @@ impl WALFlushCoordinator {
     ///
     /// This method is called during graceful shutdown to ensure all memtable data
     /// is persisted to storage engines before the database closes. It:
-    /// 1. Gets list of collections with unflushed data from the global write buffer
+    /// 1. Gets list of collections with unflushed data from the engine's write buffer
     /// 2. For each collection, retrieves unflushed batches
     /// 3. Routes flush to the appropriate storage engine via the registered engines
     ///
     /// # Returns
     /// - `Ok(FlushAllResult)` with summary of flushed collections and vectors
     /// - `Err` if critical flush failures occur
-    pub async fn flush_all_collections(&self) -> Result<FlushAllResult> {
+    pub async fn flush_all_collections(
+        &self,
+        wal_context: &super::WalContext,
+    ) -> Result<FlushAllResult> {
         info!("🛑 FlushCoordinator: Starting graceful shutdown flush for all collections");
 
-        // Get the global write buffer behavior singleton
-        let write_buffer = match super::get_global_write_buffer_behavior() {
+        // The write buffer of the engine this flush is for
+        let write_buffer = match wal_context.write_buffer() {
             Some(wb) => wb,
             None => {
                 info!("📋 FlushCoordinator: No global write buffer initialized, nothing to flush");

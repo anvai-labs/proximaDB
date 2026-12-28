@@ -929,6 +929,7 @@ async fn spawn_handshake_test_server(
         None,
         Some(&cfg),
         ServiceProfile::Embedded,
+        std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new()),
     )
     .await
     .expect("shared services");

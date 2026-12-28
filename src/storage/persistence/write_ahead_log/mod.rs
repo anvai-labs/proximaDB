@@ -1055,8 +1055,17 @@ impl WalContext {
     /// Set the catalog used for WAL/recovery collection resolution. Called once at the open
     /// of the engine, before any WAL write or recovery.
     pub async fn set_catalog(&self, catalog: Arc<crate::catalog::CatalogManager>) {
-        *self.catalog.write().await = Some(catalog);
+        self.replace_catalog(Some(catalog)).await;
         tracing::info!("✅ Catalog set for the WAL/recovery collection resolution of this engine");
+    }
+
+    /// Put `catalog` in the slot and give back the one it replaces: what the open does, and
+    /// what a test does that swaps the catalog of the code it drives.
+    pub(crate) async fn replace_catalog(
+        &self,
+        catalog: Option<Arc<crate::catalog::CatalogManager>>,
+    ) -> Option<Arc<crate::catalog::CatalogManager>> {
+        self.catalog.write().await.replace(catalog)
     }
 
     /// The catalog of this engine, once its open has set it.

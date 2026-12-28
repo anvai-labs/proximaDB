@@ -14,9 +14,7 @@ use crate::proto::proximadb_v1::{Collection, StorageEngine};
 use crate::storage::StorageError;
 use crate::storage::engines::factory::StorageFormatFactory;
 use crate::storage::persistence::write_ahead_log::unreadable_wal::UnreadableWalFiles;
-use crate::storage::persistence::write_ahead_log::{
-    RecoveryManager, WriteAheadLogManager, list_collections_from_catalog,
-};
+use crate::storage::persistence::write_ahead_log::{RecoveryManager, WriteAheadLogManager};
 use crate::storage::traits::UnifiedStorageFormat;
 
 /// A collection whose log held rows that no segment had.
@@ -78,15 +76,15 @@ async fn manager_with_engines(
     Ok(manager)
 }
 
-async fn catalog_collections() -> Vec<Collection> {
-    let all = list_collections_from_catalog().await;
+async fn catalog_collections(wal: &WriteAheadLogManager) -> Vec<Collection> {
+    let all = wal.wal_context().list_collections_from_catalog().await;
     all.into_iter().map(|meta| meta.collection).collect()
 }
 
 /// Apply the log of every collection of the catalog to its storage engine. The catalog must
-/// be loaded and set as the global one. An error leaves the files it names as they were.
+/// be loaded and set on the log state of `wal`. An error leaves the files it names as they were.
 pub async fn replay(wal: &WriteAheadLogManager) -> crate::storage::Result<Vec<ReplayedCollection>> {
-    let collections = catalog_collections().await;
+    let collections = catalog_collections(wal).await;
     if collections.is_empty() {
         info!("WAL replay: no collections in the catalog");
         return Ok(Vec::new());
@@ -162,7 +160,7 @@ pub async fn unapplied_collections(
         .await
         .map_err(|e| wal_error(format!("Failed to get recovery manager: {e}")))?;
     let mut names = Vec::new();
-    for collection in catalog_collections().await {
+    for collection in catalog_collections(wal).await {
         let unapplied = manager
             .has_unapplied_files(&collection.id)
             .await

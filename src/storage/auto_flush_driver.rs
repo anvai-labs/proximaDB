@@ -45,14 +45,16 @@ use tokio::sync::RwLock;
 use crate::index::AxisManager;
 use crate::metrics::wal_flush_metrics;
 use crate::storage::flush_materializer::materialize_collection;
+use crate::storage::persistence::write_ahead_log::WalContext;
 use crate::storage::persistence::write_ahead_log::flush_policy::FlushPolicy;
-use crate::storage::persistence::write_ahead_log::get_global_write_buffer_behavior;
 use crate::storage::write_fence::StorageWriteFence;
 
 /// Background driver that materializes unflushed memtable data to SST on the
 /// ADR-069 flush policy.
 pub struct AutoFlushDriver {
     policy: FlushPolicy,
+    /// The log state of the engine this driver flushes for (TD-EMB-4).
+    wal_context: Arc<WalContext>,
     #[cfg(feature = "axis")]
     axis_index_manager: Option<Arc<AxisManager>>,
     /// A6 storage-write fence (default-OFF). Captured at spawn time; on the live
@@ -73,6 +75,7 @@ impl AutoFlushDriver {
     pub fn spawn(
         policy: FlushPolicy,
         #[cfg(feature = "axis")] axis_index_manager: Option<Arc<AxisManager>>,
+        wal_context: Arc<WalContext>,
         storage_write_fence: Option<Arc<dyn StorageWriteFence>>,
     ) {
         if !policy.needs_scheduler() {
@@ -83,6 +86,7 @@ impl AutoFlushDriver {
             policy,
             #[cfg(feature = "axis")]
             axis_index_manager,
+            wal_context,
             storage_write_fence,
             flush_clock: Arc::new(RwLock::new(HashMap::new())),
         };
@@ -124,7 +128,7 @@ impl AutoFlushDriver {
 
     /// One evaluation+flush pass over all collections with unflushed data.
     async fn tick(&self) {
-        let Some(write_buffer) = get_global_write_buffer_behavior() else {
+        let Some(write_buffer) = self.wal_context.write_buffer() else {
             return;
         };
         let collections = write_buffer.list_collections_with_unflushed_data().await;
@@ -172,17 +176,16 @@ impl AutoFlushDriver {
             // error) instead of spinning silently at WARN: a permanently
             // unflushable collection is a durability incident (its unflushed
             // window grows without bound).
-            let resolved_fallback = match crate::storage::persistence::write_ahead_log::resolve_collection_meta_by_id_from_catalog(
-                collection_id,
-            )
-            .await
+            let resolved_fallback = match self
+                .wal_context
+                .resolve_collection_meta_by_id_from_catalog(collection_id)
+                .await
             {
                 Some(meta) => Some(meta),
                 None => {
-                    crate::storage::persistence::write_ahead_log::resolve_collection_meta_from_catalog(
-                        collection_id,
-                    )
-                    .await
+                    self.wal_context
+                        .resolve_collection_meta_from_catalog(collection_id)
+                        .await
                 }
             };
             let Some(meta) = resolved_fallback.as_ref() else {

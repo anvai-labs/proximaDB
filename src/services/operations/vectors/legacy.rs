@@ -6547,8 +6547,13 @@ mod index_first_search_tests {
 
         let wal_config = crate::storage::persistence::write_ahead_log::WALConfig::default();
         let wal_manager = Arc::new(
-            crate::storage::persistence::write_ahead_log::WriteAheadLogManager::new(wal_config)
-                .await?,
+            crate::storage::persistence::write_ahead_log::WriteAheadLogManager::new(
+                std::sync::Arc::new(
+                    crate::storage::persistence::write_ahead_log::WalContext::new(),
+                ),
+                wal_config,
+            )
+            .await?,
         );
 
         let axis_manager = Arc::new(

@@ -351,6 +351,11 @@ impl ProximaDB {
         // ADR-100 D3: the provider requests a boot issues belong to the
         // operator (the `boot` scope); a collection's own recovery inside it
         // opens that collection's scope and keeps its owner.
+        // The log state of this server's engine (TD-EMB-4): its catalog, its write buffer and
+        // its managers. Made here, once, and handed to the shared services and to the engine,
+        // so everything of this server resolves collections through the same catalog.
+        let wal_context =
+            std::sync::Arc::new(storage::persistence::write_ahead_log::WalContext::new());
         let (shared_services, collection_service) = crate::observability::io_trace::in_boot_scope(
             network::multi_server::SharedServices::new(
                 Some(metrics_collector.clone()),
@@ -358,6 +363,7 @@ impl ProximaDB {
                 Some(orchestrator.clone()),
                 Some(&config),
                 network::multi_server::ServiceProfile::Server,
+                std::sync::Arc::clone(&wal_context),
             ),
         )
         .await?;
@@ -512,20 +518,22 @@ impl ProximaDB {
             .map_err(|e| anyhow::anyhow!("Failed to init WAL manifest: {}", e))?;
         tracing::info!("✅ ProximaDB::new - Global WAL manifest initialized");
 
-        // Step 4: Set global catalog BEFORE creating StorageEngine.
+        // Step 4: Set the catalog on the engine's log state, BEFORE the engine starts.
         // The catalog is the sole authority for WAL/recovery collection
-        // resolution, so WAL pool instances resolve collection paths through it.
+        // resolution, so every log manager resolves collection paths through it.
         if let Some(catalog_manager) = collection_service.catalog_manager() {
-            storage::persistence::write_ahead_log::set_global_catalog(catalog_manager).await;
-            tracing::info!("✅ ProximaDB::new - Global catalog set for WAL/recovery");
+            wal_context.set_catalog(catalog_manager).await;
+            tracing::info!("✅ ProximaDB::new - Catalog set for the engine's WAL/recovery");
         }
 
-        // Step 5: Initialize the storage engine (SST/etc)
+        // Step 5: Initialize the storage engine (SST/etc) around that log state
         tracing::info!("🌐 ProximaDB::new - Creating StorageEngine...");
-        let mut storage_engine =
-            storage::StorageEngine::new_without_collection_service(config.storage.clone())
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to create storage engine: {}", e))?;
+        let mut storage_engine = storage::StorageEngine::new_with_wal_context(
+            config.storage.clone(),
+            std::sync::Arc::clone(&wal_context),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to create storage engine: {}", e))?;
 
         // TD-COLLNAME-1 review round 2 (F2): the former wiring of a
         // CanonicalPrecisionResolver into Compaction / a global resolver and the
@@ -1059,8 +1067,12 @@ impl ProximaDB {
                             crate::security::tenant_stable_id::CatalogTenantStableIdResolver::new(
                                 catalog_manager,
                             );
-                        let mut names: std::collections::HashSet<String> =
-                        crate::storage::persistence::write_ahead_log::list_collections_from_catalog()
+                        let mut names: std::collections::HashSet<String> = self
+                            .storage
+                            .read()
+                            .await
+                            .wal_context()
+                            .list_collections_from_catalog()
                             .await
                             .into_iter()
                             .map(|meta| meta.collection)
@@ -1303,10 +1315,13 @@ impl ProximaDB {
         // materialize takes tens of seconds (measured 43.9s at 884k entries)
         // and must complete + rename into place before teardown; killing it
         // strands a __flush/ staging file that startup cleanup deletes.
-        let stragglers = crate::storage::persistence::write_ahead_log::drain_inline_flushes(
-            std::time::Duration::from_secs(90),
-        )
-        .await;
+        let stragglers = self
+            .storage
+            .read()
+            .await
+            .wal_context()
+            .drain_inline_flushes(std::time::Duration::from_secs(90))
+            .await;
         if stragglers > 0 {
             tracing::warn!(
                 stragglers,

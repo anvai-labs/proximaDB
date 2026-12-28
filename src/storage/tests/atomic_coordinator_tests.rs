@@ -216,7 +216,10 @@ async fn a_staged_commit_without_an_owner_in_scope_takes_its_collections_owner()
     const COLLECTION: u64 = 9_100_000_011;
     const OWNER: &str = "staged-owner-9111";
 
+    let wal_context =
+        std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new());
     let catalog = crate::testing::GlobalCatalogGuard::install_owned_collection(
+        &wal_context,
         "staged-owner",
         COLLECTION,
         "owned-staged",
@@ -235,6 +238,8 @@ async fn a_staged_commit_without_an_owner_in_scope_takes_its_collections_owner()
     )
     .await
     .unwrap();
+    // The coordinator reads the owner through the log state the catalog is in.
+    coordinator.set_wal_context(std::sync::Arc::clone(&wal_context));
     let config = StagingConfig {
         operation_type: TransactionStageType::Flush,
         collection_id: Some(COLLECTION.to_string()),

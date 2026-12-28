@@ -7095,6 +7095,7 @@ async fn compaction_fingerprint_resolution_uses_bounded_reads_and_never_stamps_s
     // Unanimous inputs preserve fp_a.
     assert_eq!(
         resolve_compaction_schema_fingerprint_bounded(
+            None,
             &port,
             &[seg_a1.clone(), seg_a2.clone()],
             "nonexistent_collection_for_test",
@@ -7105,6 +7106,7 @@ async fn compaction_fingerprint_resolution_uses_bounded_reads_and_never_stamps_s
 
     // Conflicting evolved inputs [fp_a, fp_b] MUST NOT stamp stale fp_a (falls back to 0).
     let conflicted = resolve_compaction_schema_fingerprint_bounded(
+        None,
         &port,
         &[seg_a1, seg_b],
         "nonexistent_collection_for_test",

@@ -1060,6 +1060,7 @@ impl SharedServices {
         // Which consumer is building the core; gates network-only background work
         // (see `ServiceProfile`). `Embedded` builds no Prometheus/billing surfaces.
         profile: ServiceProfile,
+        wal_context: std::sync::Arc<crate::storage::persistence::write_ahead_log::WalContext>,
     ) -> Result<(Self, Arc<CollectionService>)> {
         info!("🔧 SharedServices: Initializing business logic hub for ALL protocols");
         debug!(
@@ -1511,17 +1512,20 @@ impl SharedServices {
             }
         }
 
-        // Create WAL manager for two-stage search FIRST so the SST
-        // engine can read its global manifest singleton when wiring the
+        // Create the WAL manager for two-stage search, on the log state of the storage
+        // engine, FIRST so the SST engine can read the manifest singleton when wiring the
         // Phase 5 freshness LSN source.
         debug!("🔧 SharedServices::new - Creating WAL manager for two-stage search...");
         let wal_manager = {
             use crate::storage::persistence::write_ahead_log::WriteAheadLogManager;
 
             // Create WAL manager directly. The batch-serialization strategy
-            // stack was removed — the manager routes on `config.strategy_type`
-            // plus the global write buffer, never a `WALBatchStrategy` object.
-            Arc::new(WriteAheadLogManager::new(wal_config.clone()).await?)
+            // manager routes on `config.strategy_type`
+            // plus its engine's write buffer, never a `WALBatchStrategy` object.
+            Arc::new(
+                WriteAheadLogManager::new(std::sync::Arc::clone(&wal_context), wal_config.clone())
+                    .await?,
+            )
         };
         debug!("✅ SharedServices::new - WAL manager created successfully");
 
@@ -1574,13 +1578,21 @@ impl SharedServices {
                     ConfigFallbackResolver,
                 };
                 let chain: Vec<Arc<dyn CollectionPathResolver>> = vec![
-                    Arc::new(CatalogResolver::new()),
+                    Arc::new(CatalogResolver::new(std::sync::Arc::clone(&wal_context))),
                     Arc::new(ConfigFallbackResolver::default()),
                 ];
                 engine = engine.with_path_resolver(Arc::new(CachedResolver::new(Arc::new(
                     CompositeResolver::new(chain),
                 ))));
             }
+            // This engine's compaction and staging read a collection's owner and its
+            // schema fingerprint through the log state of the engine they serve (TD-EMB-4).
+            if let Some(compaction) = engine.compaction_manager() {
+                compaction.set_wal_context(std::sync::Arc::clone(&wal_context));
+            }
+            engine
+                .atomic_coordinator()
+                .set_wal_context(std::sync::Arc::clone(&wal_context));
 
             // Attach tier-migration integration when configured. Reads
             // the `[storage.sst_config.tiering]` block; defaults to
