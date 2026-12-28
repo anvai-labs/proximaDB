@@ -381,8 +381,8 @@ async fn explain_analyze_dml_is_rejected_on_the_query_surface_e2e() {
 
 /// MED-1 (round 2): on the LIVE server, a `<->` KNN read on `/api/v2/query`
 /// is no longer rejected by the port's classifier (the GenericDialect
-/// classifier answered a wrong "read-only" 400). Row parity against the
-/// authority body over a real vector collection is pinned in-process
+/// classifier answered a wrong "read-only" 400). The refusal of both forms over a
+/// real vector collection, with its reason, is pinned in-process
 /// (`pgvector_knn_sql_on_every_port_leg_matches_the_authority_body`);
 /// `/api/v2/sql` itself still rejects `<->` at its GenericDialect
 /// single-statement validation (pre-existing, unchanged by this PR).
@@ -418,53 +418,90 @@ async fn pgvector_knn_read_is_not_rejected_by_the_port_classifier_e2e() {
     }
 }
 
+/// A server with one document collection and one vector collection over REST. The vectors
+/// are v1 to v6, each further from `[1,0,0,0]` than the one before it.
+struct NotesAndItems {
+    _server: TestPgServer,
+    http: reqwest::Client,
+    base: String,
+    notes: String,
+    items: String,
+}
+
+impl NotesAndItems {
+    async fn start(documents: Vec<(&str, serde_json::Value)>) -> Self {
+        let server = TestPgServer::start().await.expect("server start");
+        let (http, base) = server.rest_client().expect("rest client");
+        let (notes, items) = (server.unique_name("notes"), server.unique_name("items"));
+        let this = Self {
+            _server: server,
+            http,
+            base,
+            notes,
+            items,
+        };
+        let (notes, items) = (&this.notes, &this.items);
+        this.write("/api/v2/document-collections", json!({"name": notes}))
+            .await;
+        for (id, document) in documents {
+            let path = format!("/api/v2/document-collections/{notes}/documents");
+            this.write(&path, json!({"id": id, "document": document}))
+                .await;
+        }
+        let collection = json!({"name": items, "dimension": 4, "engine": "sst"});
+        this.write("/api/v2/collections", collection).await;
+        let records: Vec<_> = (1..=6)
+            .map(|i| {
+                let kind = if i % 2 == 1 { "red" } else { "blue" };
+                json!({"id": format!("v{i}"), "vector": [1.0, f64::from(i) / 10.0, 0.0, 0.0],
+                       "props": {"kind": kind}})
+            })
+            .collect();
+        let path = format!("/api/v2/collections/{items}/records/batch");
+        this.write(&path, json!({"records": records})).await;
+        this
+    }
+
+    async fn send(&self, path: &str, body: serde_json::Value) -> (u16, String) {
+        let url = format!("{}{path}", self.base);
+        let sent = self.http.post(url).json(&body).send().await;
+        let response = sent.expect("the request is sent");
+        let status = response.status().as_u16();
+        (status, response.text().await.expect("a body"))
+    }
+
+    async fn write(&self, path: &str, body: serde_json::Value) {
+        let (status, text) = self.send(path, body).await;
+        assert!(status < 300, "{path}: {status}: {text}");
+    }
+
+    /// The query is answered with exactly these ids, in any order.
+    async fn answers(&self, body: serde_json::Value, ids: Vec<&str>) {
+        let (status, text) = self.send("/api/v2/query", body.clone()).await;
+        let answer: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        let records = answer["records"].as_array().cloned().unwrap_or_default();
+        let mut found: Vec<_> = records.iter().filter_map(|r| r["id"].as_str()).collect();
+        found.sort_unstable();
+        assert_eq!((status, found), (200, ids), "{body}: {text}");
+    }
+}
+
 /// TD-FEDWHERE-1: the outer `WHERE` and the limit of a federated query are applied or
 /// refused. Each of these answered 200 with every row, or with none, before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_where_of_a_federated_query_is_applied_or_refused_e2e() {
-    let server = TestPgServer::start().await.expect("server start");
-    let (http, base) = server.rest_client().expect("rest client");
-    let send = async |path: String, body: serde_json::Value| {
-        let sent = http.post(format!("{base}{path}")).json(&body).send().await;
-        let response = sent.expect("the request is sent");
-        let status = response.status().as_u16();
-        let text = response.text().await.expect("a body");
-        (status, text)
-    };
-    let (notes, items) = (server.unique_name("notes"), server.unique_name("items"));
-    let (status, text) = send(
-        "/api/v2/document-collections".into(),
-        json!({"name": notes}),
-    )
-    .await;
-    assert!(status < 300, "{status}: {text}");
-    for (id, n, name, tags) in [
+    let documents = [
         ("d1", 0, "O'Brien", vec!["a", "b", "c"]),
         ("d2", 1, "Ann", vec!["a"]),
         ("d3", 5, "Bob", vec![]),
-    ] {
-        let path = format!("/api/v2/document-collections/{notes}/documents");
-        let document = json!({"n": n, "name": name, "tags": tags});
-        let (status, text) = send(path, json!({"id": id, "document": document})).await;
-        assert!(status < 300, "{status}: {text}");
-    }
-    let collection = json!({"name": items, "dimension": 4, "engine": "sst"});
-    let (status, text) = send("/api/v2/collections".into(), collection).await;
-    assert!(status < 300, "{status}: {text}");
-    let records: Vec<_> = (1..=6)
-        .map(|i| json!({"id": format!("v{i}"), "vector": [1.0, f64::from(i) / 10.0, 0.0, 0.0]}))
-        .collect();
-    let path = format!("/api/v2/collections/{items}/records/batch");
-    let (status, text) = send(path, json!({"records": records})).await;
-    assert!(status < 300, "{status}: {text}");
+    ]
+    .map(|(id, n, name, tags)| (id, json!({"n": n, "name": name, "tags": tags})));
+    let server = NotesAndItems::start(documents.into()).await;
+    let (notes, items) = (&server.notes, &server.items);
 
-    let federated = async |source: &str, rest: &str| {
+    let federated = |source: &str, rest: &str| {
         let sql = format!("SELECT * FROM {source} {rest}");
-        send(
-            "/api/v2/query".into(),
-            json!({"language": "federated", "query": sql}),
-        )
-        .await
+        json!({"language": "federated", "query": sql})
     };
     let documents = format!("DOCUMENT_QUERY('{notes}')");
     let filtered = format!("DOCUMENT_QUERY('{notes}', 'n >= 1')");
@@ -505,12 +542,7 @@ async fn the_where_of_a_federated_query_is_applied_or_refused_e2e() {
             vec!["v2", "v3"],
         ),
     ] {
-        let (status, text) = federated(source, rest).await;
-        let answer: serde_json::Value = serde_json::from_str(&text).expect("JSON");
-        let records = answer["records"].as_array().cloned().unwrap_or_default();
-        let mut found: Vec<_> = records.iter().filter_map(|r| r["id"].as_str()).collect();
-        found.sort_unstable();
-        assert_eq!((status, found), (200, ids), "{source} {rest}: {text}");
+        server.answers(federated(source, rest), ids).await;
     }
     let inner = format!("(SELECT * FROM {documents} WHERE n = 5) x");
     let limited = format!("(SELECT * FROM {documents} LIMIT 1) x");
@@ -545,7 +577,8 @@ async fn the_where_of_a_federated_query_is_applied_or_refused_e2e() {
         (&documents, "LIMIT 1.5", "1.5"),
         (&documents, "LIMIT 1 OFFSET x", "OFFSET 'x'"),
     ] {
-        let (status, text) = federated(source, rest).await;
+        let query = federated(source, rest);
+        let (status, text) = server.send("/api/v2/query", query).await;
         assert!(
             status == 400 && text.contains(named),
             "{rest}: {status}: {text}"
@@ -920,4 +953,121 @@ async fn authority_analyzed_write_invalidates_the_olap_result_cache_e2e() {
         "the authority's analyzed write must invalidate the cached read (mandate #16b)"
     );
     assert_eq!(primed_rest_ids(&http, &base, &select).await, vec!["a", "b"]);
+}
+
+/// TD-UQLFILTER-1: a part of a UQL query that the server does not apply is a 400
+/// that names it. Each refused query answered 200 before, with the wrong rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_part_of_uql_that_is_not_applied_is_refused_e2e() {
+    let documents = [
+        ("d1", 1, 2, 3, "a note here"),
+        ("d2", 1, 0, 0, "plain"),
+        ("d3", 0, 2, 3, "note"),
+        ("d4", 0, 2, 0, "other"),
+    ]
+    .map(|(id, a, b, c, t)| (id, json!({"a": a, "b": b, "c": c, "t": t})));
+    let server = NotesAndItems::start(documents.into()).await;
+    let (notes, items) = (&server.notes, &server.items);
+
+    let similar = "VECTOR_SIMILAR(embedding, ?, 0.1)";
+    let uql = |table: String, rest: &str| {
+        let query = format!("SELECT * FROM {table} {rest}");
+        let vector = rest.contains('?').then(|| json!([[1.0, 0.0, 0.0, 0.0]]));
+        json!({"language": "uql", "query": query, "parameters": vector})
+    };
+    let where_similar = format!("WHERE {similar}");
+    for (table, rest, named) in [
+        // Read as three ANDs: d1 alone, without d2 and d3.
+        (
+            notes,
+            "WHERE a = 1 OR b = 2 AND c = 3".to_string(),
+            "not OR",
+        ),
+        // Read as a member of a list: no document, not d1 and d3.
+        (notes, "WHERE t LIKE '%note%'".to_string(), "LIKE"),
+        (notes, "WHERE t LIKE 'plain'".to_string(), "LIKE"),
+        // Dropped: the answer was the same as without it.
+        (notes, "ORDER BY a DESC".to_string(), "ORDER BY"),
+        (notes, "LIMIT 1 OFFSET 1".to_string(), "OFFSET"),
+        (notes, "FUSION UNION".to_string(), "FUSION"),
+        (
+            items,
+            format!("{where_similar} ORDER BY id DESC"),
+            "ORDER BY",
+        ),
+        (items, format!("{where_similar} LIMIT 2 OFFSET 2"), "OFFSET"),
+        (items, format!("{where_similar} FUSION UNION"), "FUSION"),
+        (
+            items,
+            format!("a JOIN document.{notes} d ON a.id = d.id {where_similar}"),
+            "JOIN",
+        ),
+        // Dropped too: all six rows, not none.
+        (
+            items,
+            format!("{where_similar} AND $.kind = 'none'"),
+            "`filters`",
+        ),
+        (
+            items,
+            format!("WHERE $.kind = 'none' AND {similar}"),
+            "`filters`",
+        ),
+        (
+            items,
+            "WHERE VECTOR_DISTANCE(embedding, ?) < 0.01".to_string(),
+            "VECTOR_SIMILAR",
+        ),
+        // These went to SQL, which has no such table: 500.
+        (items, format!("WHERE ({similar})"), "VECTOR_SIMILAR"),
+        (items, format!("WHERE NOT {similar}"), "VECTOR_SIMILAR"),
+        // Read as 1.2, as 0, and as the text before the quote.
+        (notes, "WHERE a = 1.2.3".to_string(), "as UQL"),
+        (notes, "WHERE t = 'plain".to_string(), "as UQL"),
+        (notes, "LIMIT 1; SELECT 1".to_string(), "read-only"),
+        (
+            items,
+            "WHERE VECTOR_SIMILAR(embedding, ?, ?)".to_string(),
+            "threshold",
+        ),
+    ] {
+        let model = if table == items { "vector" } else { "document" };
+        let (status, text) = server
+            .send("/api/v2/query", uql(format!("{model}.{table}"), &rest))
+            .await;
+        assert!(
+            status == 400 && text.contains(named),
+            "{rest}: {status}: {text}"
+        );
+    }
+    // By cosine, v1 scores 0.9975 and v6 0.9287. The threshold was not applied.
+    let all = vec!["v1", "v2", "v3", "v4", "v5", "v6"];
+    for (table, rest, ids) in [
+        (
+            format!("document.{notes}"),
+            "WHERE a = 1 AND b = 2",
+            vec!["d1"],
+        ),
+        (
+            format!("document.{notes}"),
+            "WHERE $.t = 'plain'",
+            vec!["d2"],
+        ),
+        (
+            format!("document.{notes}"),
+            "WHERE a = 1 AND $['b'] = 0",
+            vec!["d2"],
+        ),
+        (format!("vector.{items}"), where_similar.as_str(), all),
+        (
+            format!("vector.{items}"),
+            "WHERE VECTOR_SIMILAR(embedding, ?, 0.985)",
+            vec!["v1", "v2"],
+        ),
+    ] {
+        server.answers(uql(table, rest), ids).await;
+    }
+    let columns = format!("SELECT id, document FROM document.{notes} WHERE a = 1 AND b = 2");
+    let body = json!({"language": "uql", "query": columns});
+    server.answers(body, vec!["d1"]).await;
 }

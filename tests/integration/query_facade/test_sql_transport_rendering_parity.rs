@@ -1203,7 +1203,7 @@ async fn explain_bypass_and_query_shaped_writes_are_400_with_state_unchanged_on_
             );
             let text = body.to_string();
             // The prepare leg may reject at PREPARE time (a 400 from the
-            // prepared-statement cache, which cannot optimize the shape) —
+            // prepared-statement cache, for a gap in the parameter numbers) —
             // never executing it; every execution-time rejection names the
             // read-only policy.
             assert!(

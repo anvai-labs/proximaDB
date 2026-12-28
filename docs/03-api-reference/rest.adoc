@@ -421,19 +421,32 @@ WHERE l.level = 'ERROR';
 compatibility facades. New work should target `/api/v2/query`, pgwire,
 `ProximaRecordService.ExecuteQuery`, or a dedicated v2 modality/fusion endpoint.
 
-The old `multi-model` route accepted explicit components like:
+A UQL vector search through `/api/v2/query`:
 
 [source,bash]
 ----
-curl -X POST http://localhost:5678/api/v1/unified/multi-model \
+curl -X POST http://localhost:5678/api/v2/query \
   -H "Content-Type: application/json" \
   -d '{
-    "query": "SELECT * FROM products WHERE $.category = 'electronics' AND VECTOR_SIMILAR(embedding, ?, 0.8)",
-    "query_vector": [0.1, 0.2, 0.3],
-    "fusion_strategy": "intersection",
+    "language": "uql",
+    "query": "SELECT * FROM vectors.products WHERE VECTOR_SIMILAR(embedding, ?, 0.8)",
+    "parameters": [[0.1, 0.2, 0.3]],
     "limit": 100
   }'
 ----
+
+The number in `VECTOR_SIMILAR` is compared with the `score` that the search returns, not with the raw cosine:
+
+[cols="1,2,3", options="header"]
+|===
+| Metric | Score | What 0.8 keeps
+| `cosine` | `(1 + cos) / 2` | A cosine of 0.6 and more. Orthogonal vectors score 0.5, not 0.
+| `euclidean` | `1 / (1 + distance)` | A distance of 0.25 and less
+| `dot_product` | `0.5 + 0.5 * x / (1 + \|x\|)` | A product `x` of 1.5 and more. A product of 1 scores 0.75.
+|===
+
+A condition beside `VECTOR_SIMILAR` is refused with 400. To filter a vector search, use `filters` of the
+search route, or SQL over pgwire: `WHERE category = 'electronics' ORDER BY embedding <-> '[...]' LIMIT 10`.
 
 ==== Fusion Strategies
 
