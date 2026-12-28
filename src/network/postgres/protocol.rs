@@ -31,7 +31,10 @@ use tokio::net::TcpStream;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
-use super::session::{DEFAULT_TRANSACTION_READ_ONLY, REPORTED_PARAMETERS, Session, SessionManager};
+use super::search_path::{Refusal, SearchPath};
+use super::session::{
+    DEFAULT_TRANSACTION_READ_ONLY, REPORTED_PARAMETERS, SEARCH_PATH, Session, SessionManager,
+};
 use super::translator::QueryTranslator;
 use super::types::{FieldDescription, PgType};
 use crate::catalog::CatalogManager;
@@ -53,6 +56,7 @@ use crate::services::dml::{DmlStatement, TxnLockScope};
 use crate::services::{DdlService, DmlService};
 use crate::storage::document::DocumentService;
 use crate::storage::tenant::context::TenantContext;
+use proximadb_catalog::sql_name::PUBLIC_SCHEMA;
 use proximadb_data_model::ProximaType;
 use proximadb_data_model::ProximaValue;
 use proximadb_relational_types::{ColumnInfo, RelationalSchema};
@@ -1124,6 +1128,9 @@ enum SingleValueQuery {
     TimeZone,
     SearchPath,
     CurrentSchema,
+    CurrentSchemas,
+    SetConfig,
+    AdvisoryUnlockAll,
     CurrentDatabase,
     CurrentUser,
     SessionUser,
@@ -1321,6 +1328,12 @@ impl SingleValueQuery {
                             alias.unwrap_or_else(|| "current_schema".to_string()),
                         ));
                     }
+                    if names(fn_ident, "pg_advisory_unlock_all") {
+                        return Some((
+                            Self::AdvisoryUnlockAll,
+                            alias.unwrap_or_else(|| "pg_advisory_unlock_all".to_string()),
+                        ));
+                    }
                     if names(fn_ident, "current_database") {
                         return Some((
                             Self::CurrentDatabase,
@@ -1334,6 +1347,22 @@ impl SingleValueQuery {
                         ));
                     }
                     return None;
+                }
+                FunctionArguments::List(_) => {
+                    // The session functions that take arguments, by their name.
+                    let (single, count) = match idents.as_slice() {
+                        [name] | [_, name] if names(name, "current_schemas") => {
+                            (Self::CurrentSchemas, 1)
+                        }
+                        [name] | [_, name] if names(name, "set_config") => (Self::SetConfig, 3),
+                        _ => return None,
+                    };
+                    if matches!(idents.as_slice(), [schema, _] if !names(schema, "pg_catalog"))
+                        || session_function_arguments(func)?.len() != count
+                    {
+                        return None;
+                    }
+                    return Some((single, alias.unwrap_or_else(|| single.column().to_string())));
                 }
                 _ => return None,
             }
@@ -1529,12 +1558,100 @@ impl SingleValueQuery {
             Self::TimeZone => "timezone",
             Self::SearchPath => "search_path",
             Self::CurrentSchema => "current_schema",
+            Self::CurrentSchemas => "current_schemas",
+            Self::SetConfig => "set_config",
+            Self::AdvisoryUnlockAll => "pg_advisory_unlock_all",
             Self::CurrentDatabase => "current_database",
             Self::CurrentUser => "current_user",
             Self::SessionUser => "session_user",
             Self::MaxIndexKeys | Self::DefaultTransactionIsolation => "setting",
         }
     }
+}
+
+/// An argument of a session function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionArgument {
+    Text(String),
+    Null,
+    /// A parameter that is not bound yet.
+    Open,
+}
+
+impl SessionArgument {
+    /// A constant, or a constant cast to text or boolean. `None` for any other expression,
+    /// which these functions do not take here.
+    fn read(expr: &sqlparser::ast::Expr) -> Option<Self> {
+        use sqlparser::ast::{DataType, Expr, Value};
+        match expr {
+            Expr::Nested(inner) => Self::read(inner),
+            Expr::Cast {
+                expr, data_type, ..
+            } if matches!(
+                data_type,
+                DataType::Text
+                    | DataType::Varchar(None)
+                    | DataType::CharacterVarying(None)
+                    | DataType::Bool
+                    | DataType::Boolean
+            ) =>
+            {
+                Self::read(expr)
+            }
+            Expr::Value(value) => match &value.value {
+                Value::SingleQuotedString(text)
+                | Value::EscapedStringLiteral(text)
+                | Value::UnicodeStringLiteral(text) => Some(Self::Text(text.clone())),
+                Value::DollarQuotedString(text) => Some(Self::Text(text.value.clone())),
+                Value::Boolean(value) => Some(Self::Text(value.to_string())),
+                Value::Null => Some(Self::Null),
+                Value::Placeholder(_) => Some(Self::Open),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// The arguments of a plain call, `None` when one is not a constant.
+fn session_function_arguments(call: &sqlparser::ast::Function) -> Option<Vec<SessionArgument>> {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+    let FunctionArguments::List(list) = &call.args else {
+        return None;
+    };
+    if !list.clauses.is_empty() || list.duplicate_treatment.is_some() {
+        return None;
+    }
+    let read = |argument: &FunctionArg| match argument {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => SessionArgument::read(expr),
+        _ => None,
+    };
+    list.args.iter().map(read).collect()
+}
+
+/// The arguments of the one session function that `query` calls, read where
+/// [`SingleValueQuery::classify`] has found it.
+fn session_call_arguments(query: &str) -> Vec<SessionArgument> {
+    use sqlparser::ast::{Expr, visit_expressions};
+    let statements =
+        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, query);
+    let mut arguments = Vec::new();
+    if let Ok(statements) = statements {
+        let _ = visit_expressions(&statements, |expr| match expr {
+            Expr::Function(call) => {
+                arguments = session_function_arguments(call).unwrap_or_default();
+                std::ops::ControlFlow::Break(())
+            }
+            _ => std::ops::ControlFlow::Continue(()),
+        });
+    }
+    arguments
+}
+
+/// What a `SET`, `set_config` or startup parameter gives a parameter.
+enum NewValue {
+    Default,
+    Text(String),
 }
 
 /// What the dispatcher does with a statement no executor claimed.
@@ -1567,6 +1684,14 @@ enum UnroutedStatement {
     Unrecognized(String),
 }
 
+/// Whether a statement is one about the session, which names no table.
+pub(super) fn is_session_statement(query: &str) -> bool {
+    !matches!(
+        classify_unrouted_statement(query),
+        UnroutedStatement::Unsupported(_) | UnroutedStatement::Unrecognized(_)
+    )
+}
+
 /// Classify a statement that reached the end of the dispatcher.
 fn classify_unrouted_statement(query: &str) -> UnroutedStatement {
     let normalized = query.trim().trim_end_matches(';').trim();
@@ -1596,6 +1721,7 @@ fn classify_unrouted_statement(query: &str) -> UnroutedStatement {
         } else {
             "DEALLOCATE"
         }),
+        "CLOSE" if second == "ALL" => UnroutedStatement::Accepted("CLOSE CURSOR ALL"),
         "CLOSE" => UnroutedStatement::Accepted("CLOSE CURSOR"),
         "UNLISTEN" => UnroutedStatement::Accepted("UNLISTEN"),
         "ANALYZE" | "ANALYSE" => UnroutedStatement::Accepted("ANALYZE"),
@@ -2671,9 +2797,26 @@ impl PostgresProtocol {
             return Err(anyhow!("pgwire subject assertion rejected: {message}"));
         }
 
+        // The parameter counts after one in the `options`, as in PostgreSQL.
+        let asked_path = params.get(SEARCH_PATH).cloned().or_else(|| {
+            let options = params.get("options")?;
+            super::search_path::of_startup_options(options)
+        });
+        if let Some(path) = &asked_path
+            && let Err(refusal) = SearchPath::parse(path)
+        {
+            let (code, message) = super::relational_pipeline::split_coded_error(&refusal)
+                .unwrap_or(("22023", refusal.as_str()));
+            self.send_error("FATAL", code, message).await?;
+            return Err(anyhow!("pgwire startup refused: {refusal}"));
+        }
+
         // Store parameters in session
         {
             let mut session = self.session.write().await;
+            if let Some(path) = &asked_path {
+                session.start_with_parameter(SEARCH_PATH, path);
+            }
             if let Some(user) = params.get("user") {
                 session.user = user.clone();
             }
@@ -2755,16 +2898,16 @@ impl PostgresProtocol {
         // value below is one the server applies: the startup packet's
         // application_name, the session user, read-write transactions, no
         // standby, postgres-style intervals, UTC times, strings whose
-        // backslashes are literal, the one namespace unqualified names
-        // resolve in (`SHOW search_path` answers the same), and the
-        // iterations SCRAM verifiers are hashed with. `is_superuser` reads a
+        // backslashes are literal, the path that unqualified names are looked
+        // up in (`SHOW search_path` answers the same), and the iterations
+        // SCRAM verifiers are hashed with. `is_superuser` reads a
         // role attribute the server has none of, so it is not sent.
         self.send_parameter_status("server_version", "16.0").await?;
         self.send_parameter_status("server_encoding", "UTF8")
             .await?;
         self.send_parameter_status("client_encoding", "UTF8")
             .await?;
-        // application_name and default_transaction_read_only.
+        // application_name, default_transaction_read_only and search_path.
         self.report_changed_parameters().await?;
         self.send_parameter_status("in_hot_standby", "off").await?;
         let session_user = self.session.read().await.user.clone();
@@ -2778,7 +2921,6 @@ impl PostgresProtocol {
             .await?;
         self.send_parameter_status("standard_conforming_strings", "on")
             .await?;
-        self.send_parameter_status("search_path", "public").await?;
         self.send_parameter_status(
             "scram_iterations",
             &super::scram::DEFAULT_ITERATIONS.to_string(),
@@ -3983,67 +4125,120 @@ impl PostgresProtocol {
 
     async fn execute_set_parameter(&mut self, query: &str) -> Result<()> {
         let (name, value) = Self::parse_set_parameter(query)?;
-        // TD-TENANT-1: the tenant session vars are the second pgwire
-        // assertion entry point (after the startup `database`). Gate them
-        // through the same policy — an ERROR, not a silent no-op, so the
-        // client knows the assertion did not take effect.
-        let normalized_name = name.trim().to_ascii_lowercase();
-        if matches!(
-            normalized_name.as_str(),
-            "proximadb.write.tenant_id" | "proximadb.write_tenant_id"
-        ) && let Err(message) = self.check_pgwire_tenant_assertion(&value)
-        {
-            self.send_error("ERROR", "28000", &message).await?;
-            return Ok(());
-        }
-        // The wire speaks UTF-8 (the startup ParameterStatus says so). A
-        // `SET NAMES` / `client_encoding` for any other encoding would be a
-        // silent lie, so it is refused as PostgreSQL refuses an unknown one.
-        if normalized_name == "client_encoding"
-            && !matches!(
-                value
-                    .trim()
-                    .trim_matches('\'')
-                    .to_ascii_uppercase()
-                    .as_str(),
-                "UTF8" | "UTF-8" | "UNICODE" | "DEFAULT"
-            )
-        {
-            self.send_error(
-                "ERROR",
-                "22023",
-                &format!("invalid value for parameter \"client_encoding\": \"{value}\"; this server speaks UTF-8 only"),
-            )
-            .await?;
-            return Ok(());
-        }
         // `SET name TO DEFAULT` (the bare word) is `RESET name`.
-        let to_default = value.eq_ignore_ascii_case("DEFAULT") && !query.contains('\'');
-        let value = if normalized_name == DEFAULT_TRANSACTION_READ_ONLY && !to_default {
-            let Some(on) = parse_boolean_setting(&value) else {
-                return self
-                    .send_error(
-                        "ERROR",
-                        "22023",
-                        &format!("parameter \"{normalized_name}\" requires a Boolean value"),
-                    )
-                    .await;
-            };
-            if on { "on" } else { "off" }.to_string()
+        let value = if value.eq_ignore_ascii_case("DEFAULT") && !query.contains('\'') {
+            NewValue::Default
+        } else if name == SEARCH_PATH {
+            match SearchPath::of_set(&value) {
+                Ok(path) => NewValue::Text(path.text().to_string()),
+                Err(refusal) => return self.send_relational_error(&refusal).await,
+            }
         } else {
-            value
+            NewValue::Text(value)
         };
+        if self
+            .assign_parameter(&name, value, Self::is_set_local(query))
+            .await?
         {
-            let mut session = self.session.write().await;
-            if to_default {
-                session.reset_parameter(&name);
-            } else if Self::is_set_local(query) {
-                session.set_local_parameter(&name, &value);
-            } else {
-                session.set_parameter(&name, &value);
+            self.send_command_complete("SET").await?;
+        }
+        Ok(())
+    }
+
+    /// `SELECT set_config(name, value, is_local)`: a `SET` that answers the new value.
+    async fn execute_set_config(&mut self, query: &str, column: &str) -> Result<()> {
+        use SessionArgument::{Null, Text};
+        let (name, value, local) = match session_call_arguments(query).as_slice() {
+            [Text(name), value @ (Text(_) | Null), Text(local)] => (
+                name.trim().to_ascii_lowercase(),
+                value.clone(),
+                local.clone(),
+            ),
+            _ => {
+                return self
+                    .send_error("ERROR", "22004", "set_config needs a name and is_local")
+                    .await;
+            }
+        };
+        let Some(local) = parse_boolean_setting(&local) else {
+            return self
+                .send_error(
+                    "ERROR",
+                    "22P02",
+                    &format!("invalid input syntax for type boolean: \"{local}\""),
+                )
+                .await;
+        };
+        let value = match value {
+            Text(text) if name == SEARCH_PATH => match SearchPath::parse(&text) {
+                Ok(_) => NewValue::Text(text),
+                Err(refusal) => return self.send_relational_error(&refusal).await,
+            },
+            Text(text) => NewValue::Text(text),
+            _ => NewValue::Default,
+        };
+        if self.assign_parameter(&name, value, local).await? {
+            let value = self.session.read().await.reported(&name).to_string();
+            self.send_single_value_result(column, Some(&value)).await?;
+        }
+        Ok(())
+    }
+
+    /// Give a session parameter its value, for the transaction only when `local`.
+    /// `false`: the value was refused, and the client has the error.
+    async fn assign_parameter(&mut self, name: &str, value: NewValue, local: bool) -> Result<bool> {
+        if let NewValue::Text(value) = &value {
+            // TD-TENANT-1: the tenant session vars are the second pgwire
+            // assertion entry point (after the startup `database`). Gate them
+            // through the same policy — an ERROR, not a silent no-op, so the
+            // client knows the assertion did not take effect.
+            if matches!(
+                name,
+                "proximadb.write.tenant_id" | "proximadb.write_tenant_id"
+            ) && let Err(message) = self.check_pgwire_tenant_assertion(value)
+            {
+                self.send_error("ERROR", "28000", &message).await?;
+                return Ok(false);
+            }
+            // The wire speaks UTF-8 (the startup ParameterStatus says so). A
+            // `SET NAMES` / `client_encoding` for any other encoding would be a
+            // silent lie, so it is refused as PostgreSQL refuses an unknown one.
+            let encoding = value.trim().trim_matches('\'').to_ascii_uppercase();
+            if name == "client_encoding"
+                && !matches!(encoding.as_str(), "UTF8" | "UTF-8" | "UNICODE" | "DEFAULT")
+            {
+                self.send_error(
+                    "ERROR",
+                    "22023",
+                    &format!("invalid value for parameter \"client_encoding\": \"{value}\"; this server speaks UTF-8 only"),
+                )
+                .await?;
+                return Ok(false);
             }
         }
-        self.send_command_complete("SET").await
+        let value = match value {
+            NewValue::Text(value) if name == DEFAULT_TRANSACTION_READ_ONLY => {
+                let Some(on) = parse_boolean_setting(&value) else {
+                    self.send_error(
+                        "ERROR",
+                        "22023",
+                        &format!("parameter \"{name}\" requires a Boolean value"),
+                    )
+                    .await?;
+                    return Ok(false);
+                };
+                NewValue::Text(if on { "on" } else { "off" }.to_string())
+            }
+            value => value,
+        };
+        let mut session = self.session.write().await;
+        match (value, local) {
+            (NewValue::Default, false) => session.reset_parameter(name),
+            (NewValue::Default, true) => session.reset_local_parameter(name),
+            (NewValue::Text(value), true) => session.set_local_parameter(name, &value),
+            (NewValue::Text(value), false) => session.set_parameter(name, &value),
+        }
+        Ok(true)
     }
 
     fn parse_set_parameter(query: &str) -> Result<(String, String)> {
@@ -4073,6 +4268,16 @@ impl PostgresProtocol {
                 return Err(anyhow!("missing SET TIME ZONE value"));
             }
             return Ok(("timezone".to_string(), Self::strip_set_value_literal(value)));
+        }
+
+        // `SET SCHEMA 'value'` is PostgreSQL's spelling of `SET search_path = 'value'`.
+        if rest.len() > "SCHEMA ".len()
+            && rest.is_char_boundary("SCHEMA ".len())
+            && rest[.."SCHEMA ".len()].eq_ignore_ascii_case("SCHEMA ")
+            && rest["SCHEMA ".len()..].trim_start().starts_with('\'')
+        {
+            let value = rest["SCHEMA ".len()..].trim();
+            return Ok((SEARCH_PATH.to_string(), value.to_string()));
         }
 
         // `SET NAMES value` is PostgreSQL's spelling of `SET client_encoding = value`.
@@ -4107,6 +4312,10 @@ impl PostgresProtocol {
             return Err(anyhow!("missing SET parameter name"));
         }
 
+        // A list of names: what is quoted, and how, decides what each one is.
+        if name == SEARCH_PATH {
+            return Ok((name, value.trim().to_string()));
+        }
         Ok((name, Self::strip_set_value_literal(value)))
     }
 
@@ -4279,6 +4488,12 @@ impl PostgresProtocol {
             }
             None => {}
         }
+        let search_path = self.session.read().await.search_path();
+        match search_path.refusal(query) {
+            None => {}
+            Some(Refusal::NothingToDo(tag)) => return self.send_command_complete(tag).await,
+            Some(Refusal::Error(error)) => return self.send_relational_error(&error).await,
+        }
         {
             let upper_for_ddl = upper.trim().to_string();
             // COPY gates like DDL: un-buffered writes are un-rollbackable.
@@ -4329,7 +4544,29 @@ impl PostgresProtocol {
         if let Some((single, column)) =
             Self::single_value(query, &upper, origin == PgQueryOrigin::TranslatedShow)
         {
+            // Neither the pool's reset nor any other statement finds a lock to release:
+            // the server has no advisory locks.
             let value = match single {
+                SingleValueQuery::SetConfig => {
+                    return self.execute_set_config(query, &column).await;
+                }
+                SingleValueQuery::AdvisoryUnlockAll => String::new(),
+                SingleValueQuery::CurrentSchemas => {
+                    let implicit = match session_call_arguments(query).as_slice() {
+                        [SessionArgument::Text(implicit)] => parse_boolean_setting(implicit),
+                        // A NULL argument makes the answer NULL.
+                        [SessionArgument::Null] => {
+                            return self.send_single_value_result(&column, None).await;
+                        }
+                        _ => None,
+                    };
+                    let Some(implicit) = implicit else {
+                        return self
+                            .send_error("ERROR", "22P02", "current_schemas needs a boolean")
+                            .await;
+                    };
+                    format!("{{{}}}", search_path.schemas(implicit).join(","))
+                }
                 SingleValueQuery::ServerVersion | SingleValueQuery::Version => {
                     PGWIRE_SERVER_VERSION.to_string()
                 }
@@ -4337,10 +4574,10 @@ impl PostgresProtocol {
                     "UTF8".to_string()
                 }
                 SingleValueQuery::TimeZone => "UTC".to_string(),
-                // TD-064 S1: reflect the connection's effective schema
-                // (namespace), honoring `SET search_path`.
-                SingleValueQuery::SearchPath | SingleValueQuery::CurrentSchema => {
-                    self.session.read().await.current_schema()
+                SingleValueQuery::SearchPath => search_path.text().to_string(),
+                SingleValueQuery::CurrentSchema => {
+                    let schema = search_path.current_schema();
+                    return self.send_single_value_result(&column, schema).await;
                 }
                 // TD-064 S1: the connection's catalog (`database` == account
                 // == tenant), else the conventional `postgres`.
@@ -4356,7 +4593,7 @@ impl PostgresProtocol {
                 SingleValueQuery::MaxIndexKeys => "32".to_string(),
                 SingleValueQuery::DefaultTransactionIsolation => "read committed".to_string(),
             };
-            return self.send_single_value_result(&column, &value).await;
+            return self.send_single_value_result(&column, Some(&value)).await;
         }
 
         if upper.starts_with("EXPLAIN") {
@@ -4428,7 +4665,7 @@ impl PostgresProtocol {
                     )
                     .is_ok_and(|table| table.is_none()))
             {
-                return self.send_single_value_result(&column, &value).await;
+                return self.send_single_value_result(&column, Some(&value)).await;
             }
 
             // A SELECT with no FROM is the engine's when it names no relation
@@ -4974,10 +5211,11 @@ impl PostgresProtocol {
     }
 
     /// Send a single value result (for SHOW commands)
-    async fn send_single_value_result(&mut self, name: &str, value: &str) -> Result<()> {
+    async fn send_single_value_result(&mut self, name: &str, value: Option<&str>) -> Result<()> {
         let fields = vec![FieldDescription::new(name, PgType::Text)];
         self.send_row_description(&fields).await?;
-        self.send_data_row(&[value]).await?;
+        self.send_nullable_rows(std::iter::once([value.map(str::to_string)]))
+            .await?;
         self.send_command_complete("SELECT 1").await
     }
 
@@ -4987,8 +5225,10 @@ impl PostgresProtocol {
         };
 
         let tenant = self.pgwire_resolve_read_tenant().await;
+        let search_path = self.session.read().await.search_path();
         let result = crate::services::CatalogIntrospectionService::new(catalog_manager)
             .for_tenant(tenant)
+            .in_schema(search_path.current_schema().map(str::to_string))
             .execute_select(query)
             .await;
         let result = match result {
@@ -5078,11 +5318,11 @@ impl PostgresProtocol {
         query: &str,
         controls: ExecutionControls,
     ) -> Option<Result<(ExecutionPipelineResult, WireProjection), String>> {
-        // Namespace (pgwire `search_path`) + the shared OLAP result cache are a
-        // structural key component / a short-circuit. The cache is default-OFF
+        // The schema of the unqualified names + the shared OLAP result cache are a
+        // structural key component / a short-circuit. A path that does not show
+        // that schema has had its statement refused by now (`SearchPath::refusal`). The cache is default-OFF
         // (`PROXIMADB_QUERY_RESULT_CACHE`); `None` ⇒ this path is byte-identical
         // to the pre-cache behavior.
-        let namespace = self.session.read().await.current_schema();
         // ADR-018 amendment 2026-12-15: inside a transaction the read goes
         // through the unit's staged view (the connection reads its own
         // writes), and no shared cache may serve or learn the answer: a
@@ -5111,7 +5351,7 @@ impl PostgresProtocol {
             // pgwire keeps simple single-table SELECTs on its hardened legacy
             // path; only relational-engaging shapes go through this pipeline.
             true,
-            Some(namespace.as_str()),
+            Some(PUBLIC_SCHEMA),
             olap_cache.as_deref(),
             &mut projection,
         )
@@ -5222,7 +5462,6 @@ impl PostgresProtocol {
             let caller = self.select_identity().await;
             #[cfg(feature = "native-sql-tiles")]
             if let Some(dml) = self.dml_service.as_ref() {
-                let namespace = self.session.read().await.current_schema();
                 // The portal limit counts EXPLAIN rows (always one), not
                 // rows inside the instrumented SELECT. Keep hard error caps.
                 let mut controls = controls;
@@ -5235,7 +5474,7 @@ impl PostgresProtocol {
                     inner_query,
                     dml,
                     caller.clone(),
-                    &namespace,
+                    PUBLIC_SCHEMA,
                     controls,
                     is_analyze,
                     origin != PgQueryOrigin::OrdinaryParameters,
@@ -5653,8 +5892,10 @@ impl PostgresProtocol {
         screened_upper: &str,
         from_show: bool,
     ) -> Option<(SingleValueQuery, String)> {
-        const NAMES: [&str; 6] = [
+        const NAMES: [&str; 8] = [
             "VERSION",
+            "SET_CONFIG",
+            "PG_ADVISORY_UNLOCK_ALL",
             "CURRENT_SCHEMA",
             "CURRENT_DATABASE",
             "CURRENT_USER",
@@ -8069,9 +8310,7 @@ impl PostgresProtocol {
         let tenant = (!tenant.is_empty()).then_some(tenant.as_str());
 
         #[cfg(feature = "datafusion-integration")]
-        if self.session.read().await.current_schema() == "public"
-            && let Some(names) = super::relational_pipeline::pinned_query_table_names(query)
-        {
+        if let Some(names) = super::relational_pipeline::pinned_query_table_names(query) {
             let qualified = names.iter().any(|name| name.contains('.'));
             #[cfg(feature = "native-sql-tiles")]
             let mut pinned =
@@ -8214,10 +8453,6 @@ impl PostgresProtocol {
             return DescribedShape::Unknown;
         }
         if super::relational_pipeline::select_engages_relational_engine(query) {
-            // The pipeline resolves tables in the session's search-path namespace.
-            if self.session.read().await.current_schema() != "public" {
-                return DescribedShape::Unknown;
-            }
             let Some(projection) = super::describe::pipeline_projection(query) else {
                 return DescribedShape::Unknown;
             };
@@ -8637,6 +8872,15 @@ impl PostgresProtocol {
         // recursed once per operand.
         if let Some(message) = super::relational_pipeline::from_less_select_is_too_complex(&query) {
             return self.send_relational_error(&message).await;
+        }
+
+        // A name that the search path does not show is refused before its columns are read.
+        let statement = dispatchable_statement(&query);
+        if classify_transaction_statement(statement).is_none() {
+            let search_path = self.session.read().await.search_path();
+            if let Some(Refusal::Error(error)) = search_path.refusal(statement) {
+                return self.send_relational_error(&error).await;
+            }
         }
 
         // A parameter the client left open (no OID, or OID 0) is typed as
@@ -9652,6 +9896,11 @@ impl PostgresProtocol {
             return Ok(PortalFastPathOutcome::Declined);
         };
         let upper = screened.trim().to_uppercase();
+        let search_path = self.session.read().await.search_path();
+        if let Some(Refusal::Error(error)) = search_path.refusal(query) {
+            self.send_relational_error(&error).await?;
+            return Ok(PortalFastPathOutcome::Handled);
+        }
         if starts_as_select_or_with(&upper) && LegacySelect::has_only_source(query, &upper) {
             self.send_error("ERROR", "0A000", "FROM ONLY requires inheritance support")
                 .await?;

@@ -1263,11 +1263,10 @@ async fn startup_parameter_status_names_what_postgresql_names() {
     assert_eq!(status["standard_conforming_strings"], "on");
     assert_eq!(status["integer_datetimes"], "on");
     assert_eq!(status["IntervalStyle"], "postgres");
-    // PostgreSQL's search_path is `"$user", public`; this server has one
-    // namespace and no per-user schema, so it states `public`, which is also
-    // what `SHOW search_path` answers. The SCRAM iteration count is the one
-    // the server hashes verifiers with (PostgreSQL's default too).
-    assert_eq!(status["search_path"], "public");
+    // PostgreSQL's search_path, which `SHOW search_path` answers too. The SCRAM
+    // iteration count is the one the server hashes verifiers with (PostgreSQL's
+    // default too).
+    assert_eq!(status["search_path"], "\"$user\", public");
     assert_eq!(status["scram_iterations"], "4096");
     // `is_superuser` has no value the server can state: it is not sent.
     assert!(!status.contains_key("is_superuser"), "{status:?}");
