@@ -740,6 +740,9 @@ pub struct EmbeddedProximaDB {
     runtime: tokio::runtime::Runtime,
     /// Shared services containing all ProximaDB functionality
     shared_services: proximadb::network::multi_server::SharedServices,
+    /// The log state of THIS database (TD-EMB-4): its catalog, its write buffer and its
+    /// managers. No other database of the process has it.
+    wal_context: std::sync::Arc<proximadb::storage::persistence::write_ahead_log::WalContext>,
     /// Embedded catalog manager for pgwire-compatible schema DDL and metadata
     catalog_manager: std::sync::Arc<proximadb::catalog::CatalogManager>,
     /// Collection port for collection management (Phase 9: port-typed; concrete still available via `self.shared_services.collection_service` when port surface insufficient — see Task #76 deferral notes)
@@ -863,17 +866,6 @@ impl EmbeddedProximaDB {
             }
         };
 
-        // [AGENT_FIX]: Forcefully reset global static state to allow multiple
-        // embedded instances within the same process, which is critical for tests
-        // and benchmarks. This is an unsafe workaround for a design limitation
-        // where the engine relies on `OnceLock` globals.
-        unsafe {
-            proximadb::storage::persistence::write_ahead_log::reset_global_wal_state_for_tests();
-            tracing::info!(
-                "🧹 EMBEDDED: Unsafe reset of global state (manifest, write buffer, registry) complete."
-            );
-        }
-
         // Create tokio runtime for async operations.
         // 8MB worker stack: correlated subqueries (TPC-H Q2/Q20-Q22) produce
         // deep-but-finite async call chains through join/predicate evaluation
@@ -885,7 +877,7 @@ impl EmbeddedProximaDB {
             .build()?;
 
         // Initialize SharedServices using the runtime
-        let (shared_services, collection_port) =
+        let (shared_services, collection_port, wal_context) =
             runtime.block_on(async { Self::init_services(storage_config).await })?;
 
         // The vector log, before this handle exists and so before its first write. A replay
@@ -1050,6 +1042,7 @@ impl EmbeddedProximaDB {
             config,
             runtime,
             shared_services,
+            wal_context,
             catalog_manager,
             collection_port,
             rl_policy_path,
@@ -1169,6 +1162,7 @@ impl EmbeddedProximaDB {
         (
             proximadb::network::multi_server::SharedServices,
             std::sync::Arc<dyn proximadb_runtime::CollectionPort>,
+            std::sync::Arc<proximadb::storage::persistence::write_ahead_log::WalContext>,
         ),
         Box<dyn std::error::Error + Send + Sync>,
     > {
@@ -1193,6 +1187,12 @@ impl EmbeddedProximaDB {
         let cache_budget_bytes = (storage_config.cache_size_mb * 1024 * 1024) as usize;
         let orchestrator = Arc::new(CrossCacheOrchestrator::new(cache_budget_bytes));
 
+        // The log state of the database being opened (TD-EMB-4): its catalog, its write
+        // buffer and its managers. Made here, once, and handed to the shared services, so
+        // nothing of it is shared with another database of this process.
+        let wal_context =
+            Arc::new(proximadb::storage::persistence::write_ahead_log::WalContext::new());
+
         // Create SharedServices - this sets up all the internal components
         let (shared_services, collection_service) =
             proximadb::network::multi_server::SharedServices::new(
@@ -1202,23 +1202,25 @@ impl EmbeddedProximaDB {
                 None, // No full config needed
                 // Fused in-process: no Prometheus/billing/scrape background work.
                 proximadb::network::multi_server::ServiceProfile::Embedded,
+                Arc::clone(&wal_context),
             )
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                 Box::new(std::io::Error::other(e.to_string()))
             })?;
 
-        // Set the global catalog for WAL path resolution. The catalog is the
+        // Set the catalog of this database on its log state. The catalog is the
         // sole authority, so WAL operations resolve collection paths through it.
         if let Some(catalog_manager) = collection_service.catalog_manager() {
-            proximadb::storage::persistence::write_ahead_log::set_global_catalog(catalog_manager)
-                .await;
-            tracing::debug!("✅ Embedded: Global catalog set for WAL/recovery resolution");
+            wal_context.set_catalog(catalog_manager).await;
+            tracing::debug!(
+                "✅ Embedded: Catalog set on the log state for WAL/recovery resolution"
+            );
         }
 
         let collection_port: std::sync::Arc<dyn proximadb_runtime::CollectionPort> =
             collection_service;
-        Ok((shared_services, collection_port))
+        Ok((shared_services, collection_port, wal_context))
     }
 
     /// Apply the vector log, or only name the collections whose log a reader leaves alone.
@@ -2478,16 +2480,14 @@ impl EmbeddedProximaDB {
         // Explicitly typed as Result<u64, E> to capture bytes written for metrics
         let result: Result<u64, Box<dyn std::error::Error + Send + Sync>> =
             self.runtime.block_on(async {
-                use proximadb::storage::persistence::write_ahead_log::get_global_write_buffer_behavior;
-
                 tracing::info!("🛑 EMBEDDED: Flushing all unflushed data to storage engines...");
 
-                // Get the global write buffer to access unflushed data
-                let write_buffer = match get_global_write_buffer_behavior() {
+                // The write buffer of this database holds the unflushed data
+                let write_buffer = match self.wal_context.write_buffer() {
                     Some(wb) => wb,
                     None => {
                         tracing::info!(
-                            "📋 EMBEDDED: No global write buffer initialized, nothing to flush"
+                            "📋 EMBEDDED: No write buffer initialized, nothing to flush"
                         );
                         return Ok(0);
                     }
@@ -2711,14 +2711,12 @@ impl EmbeddedProximaDB {
         vector_id: &str,
     ) -> Result<Option<proximadb_records::ProximaRecord>, Box<dyn std::error::Error + Send + Sync>>
     {
-        use proximadb::storage::persistence::write_ahead_log::get_global_write_buffer_behavior;
-
         self.runtime.block_on(async {
             // Step 1: Check WAL/memtable for unflushed data using MVCC-aware lookup.
             // vector_by_id selects the latest version across all batches (version then
             // timestamp), so an UPDATE for the same ID always wins over an INSERT.
             // Tombstones (expires_at=0) are returned as None automatically.
-            if let Some(write_buffer) = get_global_write_buffer_behavior() {
+            if let Some(write_buffer) = self.wal_context.write_buffer() {
                 match write_buffer.vector_by_id(collection, vector_id).await {
                     Ok(Some(record)) => return Ok(Some(record)),
                     Ok(None) => {} // not in memtable; fall through to storage
@@ -3111,11 +3109,9 @@ impl EmbeddedProximaDB {
 
     /// Update WAL statistics
     fn update_wal_stats(&self) {
-        // Try to get WAL stats from the global write buffer
+        // Try to get WAL stats from the write buffer of this database
         self.runtime.block_on(async {
-            if let Some(write_buffer) =
-                proximadb::storage::persistence::write_ahead_log::get_global_write_buffer_behavior()
-            {
+            if let Some(write_buffer) = self.wal_context.write_buffer() {
                 let collections = write_buffer.list_collections_with_unflushed_data().await;
                 let mut total_pending_bytes = 0u64;
 
@@ -3402,7 +3398,7 @@ impl EmbeddedProximaDB {
             }
 
             // Clear the write buffer for affected collections
-            if let Some(write_buffer) = proximadb::storage::persistence::write_ahead_log::get_global_write_buffer_behavior() {
+            if let Some(write_buffer) = self.wal_context.write_buffer() {
                 for collection_name in &checkpoint_info.collections {
                     if let Err(e) = write_buffer.clear_flushed(collection_name).await {
                         tracing::warn!(
@@ -3446,8 +3442,6 @@ impl EmbeddedProximaDB {
         // Check write access before saving delta (requires flushing)
         self.check_write_access()?;
 
-        use proximadb::storage::persistence::write_ahead_log::get_global_write_buffer_behavior;
-
         self.runtime.block_on(async {
             // Get the last checkpoint LSN
             let base_checkpoint = self.checkpoint_manager.current_checkpoint_name().await;
@@ -3479,7 +3473,7 @@ impl EmbeddedProximaDB {
             // Collect changes from the write buffer
             let mut entries = Vec::new();
 
-            if let Some(write_buffer) = get_global_write_buffer_behavior() {
+            if let Some(write_buffer) = self.wal_context.write_buffer() {
                 let collections = write_buffer.list_collections_with_unflushed_data().await;
 
                 for collection_id in collections {
