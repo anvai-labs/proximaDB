@@ -1878,7 +1878,10 @@ fn shreds_losslessly(
         return false;
     };
     let rebuilt = match class {
-        ShredClass::Int => pv_to_i64(v).and_then(|x| i64_to_declared(x, t)),
+        // A stripe stores `i64::MIN` for a null, so it cannot give that number back.
+        ShredClass::Int => pv_to_i64(v)
+            .filter(|x| *x != i64::MIN)
+            .and_then(|x| i64_to_declared(x, t)),
         ShredClass::Float => pv_to_f64(v).and_then(|x| f64_to_declared(x, t)),
         ShredClass::Str => pv_to_str(v).and_then(|x| str_to_declared(x, t)),
     };
@@ -1952,11 +1955,12 @@ fn numeric_range<T: PartialOrd + Copy>(
 
 /// The integers that a filter on an integer range can look for when it means `v`. It cuts
 /// the fraction off its literal, so the same cut keeps their order. It compares an integer
-/// with a float as floats, so a large integer also stands for its rounded value.
+/// with a float as floats: a float is equal to the numbers near it, and a large integer
+/// also stands for its rounded value.
 fn i64_span(v: &proximadb_data_model::ProximaValue) -> Option<(i64, i64)> {
     use proximadb_data_model::ProximaValue as PV;
     if let Some(x) = pv_to_f64(v) {
-        return Some((x as i64, x as i64));
+        return Some(crate::prune::integers_near(x));
     }
     match v {
         PV::Boolean(_) => None,
@@ -2638,7 +2642,10 @@ mod tests {
             vec![min; 70],
             vec![-86_400_000_000_000, 3_600_000_000_000, -1],
             (-100..100).collect(),
+            (0..100).collect(),
         ];
+        let mut unused = std::collections::HashSet::new();
+        let mut in_use = std::collections::HashSet::new();
         for _ in 0..200 {
             let unused_bits = random() % 64;
             let len = 1 + random() % 300;
@@ -2679,7 +2686,12 @@ mod tests {
                 ProximaScheme::Adaptive,
             ] {
                 let asked = format!("{} {column:?}", scheme.name());
+                let name = scheme.name();
+                unused.insert(name);
                 let (used, data) = encode_i64_exact(column, scheme).expect(&asked);
+                if used.name() == name {
+                    in_use.insert(name);
+                }
                 let back = decode_i64_with_encoding(&data, used.to_marker(), column.len());
                 assert_eq!(&back.expect(&asked), column, "{asked}");
             }
@@ -2701,6 +2713,12 @@ mod tests {
                 assert_eq!(bits(&back.expect("decode")), bits(&floats));
             }
         }
+        // Raw takes the place of a scheme only where it must. Adaptive has no reader.
+        unused.retain(|name| !in_use.contains(name));
+        assert_eq!(
+            unused.into_iter().collect::<Vec<_>>(),
+            [ProximaScheme::Adaptive.name()]
+        );
     }
 
     fn make_record(oid: &str, tenant: &str, ts: i64) -> ProximaRecord {
@@ -3003,10 +3021,14 @@ mod tests {
         // Untyped column → never authoritative.
         rec.props
             .insert("tag".into(), Node::Value(PV::String("x".into())));
+        // The number that a stripe stores for NULL.
+        let smallest = Node::Value(PV::Int64(i64::MIN));
+        rec.props.insert("smallest".into(), smallest);
         let original = rec.props.clone();
 
         let mut w = PaxBlockWriter::new(BlockMode::Pax, BlockCompression::None, "c", 0, 0)
             .with_shred_columns(vec![
+                ShredColumn::typed("smallest", col_id::USER_BASE + 5, PT::Int64),
                 ShredColumn::typed("age", col_id::USER_BASE, PT::Int32),
                 ShredColumn::typed("score", col_id::USER_BASE + 1, PT::Float32),
                 ShredColumn::typed("name", col_id::USER_BASE + 2, PT::String),

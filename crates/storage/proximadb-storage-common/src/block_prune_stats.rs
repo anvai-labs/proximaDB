@@ -71,6 +71,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, bail};
+use proximadb_block_format::float_slack;
 use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
 use proximadb_records::ProximaTree;
 use proximadb_search_types::sql_value_filter::{evaluate_filter_resolved, resolve_filter_literal};
@@ -437,13 +438,6 @@ fn finite_number(v: &Value) -> Option<f64> {
         Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
         _ => None,
     }
-}
-
-/// Slack around a float bound: the evaluator's relative epsilon (`1 ×
-/// EPSILON × max(|a|, |b|, 1)`) plus rounding of an integer's `f64`
-/// projection, with margin.
-fn float_slack(a: f64, b: f64) -> f64 {
-    4.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
 }
 
 fn outside(l: f64, lo: f64, hi: f64) -> bool {

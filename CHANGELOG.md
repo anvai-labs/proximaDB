@@ -19,10 +19,14 @@ cannot hold are stored raw, so the flush succeeds. An encoding of integers is us
 its result reads back equal.
 
 **Fixed (filtered vector search, SST):** a search with a filter could leave out rows that
-match, once they were in a file. It happened with a column declared `integer`, `float` or
-`boolean` in two cases: the column held numbers of both kinds, whole and with a fraction (7 in
-a `float` column, as JavaScript writes 7.0), or text; or an integer column had 0 as its first
-value in a block and only positive or only negative numbers after it. Scans and SQL were right.
+match, once they were in a file. It happened with columns declared as numbers, dates or times or
+`boolean` in three cases: the column held numbers of both kinds, whole and with a fraction (7 in
+a `float` column, as JavaScript writes 7.0), or text; an integer column had 0 as its first
+value in a block and only positive or only negative numbers after it; or the filter was `=` with a
+number that differs from the row's in the last digits (0.1 + 0.2 for 0.3). Scans were right.
+
+**Fixed (SST):** the smallest 64-bit integer (-9223372036854775808) in a column declared `integer`
+became NULL when its row was written to a file.
 
 **Fixed (damaged segments):** a compaction merged a segment that had a damaged row block
 without the rows of that block, and then deleted it. A read of such a segment left those rows

@@ -3270,12 +3270,18 @@ mod tests {
             [ints(&[-1]), floats(&[-7.5])].concat(),
             [floats(&[1.5, 2.5]), ints(&[7, -7])].concat(),
             [floats(&[2.5]), ints(&[BIG])].concat(),
+            [ints(&[1]), floats(&[9_007_199_254_740_992.0])].concat(),
+            [ints(&[1]), floats(&[6.999_999_999_999_999])].concat(),
+            floats(&[0.1, 0.3]),
+            ints(&[BIG + 3]),
             [ints(&[5]), vec![V::UInt64(u64::MAX)]].concat(),
             [ints(&[1, 7]), text("abc")].concat(),
             [floats(&[1.5]), text("7"), vec![V::Boolean(true)]].concat(),
             [ints(&[3]), vec![V::Null], floats(&[f64::NAN])].concat(),
         ];
         let mut literals = vec![json!(u64::MAX), json!("7"), json!("abc"), json!(true)];
+        literals.extend([json!(0.1 + 0.2), json!(0.3), json!(6.999_999_999_999_999)]);
+        literals.push(json!(9_007_199_254_740_994.0));
         for x in [0, 1, 2, 3, 5, 7, 8, 9, BIG, BIG + 4, i64::MAX] {
             literals.extend([json!(x), json!(-x), json!(x as f64), json!(-x as f64)]);
             literals.extend([json!(x as f64 + 0.5), json!(-x as f64 - 0.5)]);

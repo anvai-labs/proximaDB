@@ -258,8 +258,8 @@ fn prune_i64_bounds(
     value: &Value,
 ) -> PruneResult {
     match op {
-        ComparisonOperator::Equals => match as_i64(value) {
-            Some(v) => keep_if(entry.i64_range_overlaps(v, v)),
+        ComparisonOperator::Equals => match integers_equal_to(value) {
+            Some((lo, hi)) => keep_if(entry.i64_range_overlaps(lo, hi)),
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::GreaterThan | ComparisonOperator::GreaterThanOrEqual => {
@@ -281,8 +281,8 @@ fn prune_i64_bounds(
                 let had_ints = arr.iter().any(|v| as_i64(v).is_some());
                 let any = arr
                     .iter()
-                    .filter_map(as_i64)
-                    .any(|v| entry.i64_range_overlaps(v, v));
+                    .filter_map(integers_equal_to)
+                    .any(|(lo, hi)| entry.i64_range_overlaps(lo, hi));
                 if had_ints {
                     keep_if(any)
                 } else {
@@ -301,8 +301,8 @@ fn prune_f64_bounds(
     value: &Value,
 ) -> PruneResult {
     match op {
-        ComparisonOperator::Equals => match as_f64(value) {
-            Some(v) => keep_if(entry.f64_range_overlaps(v, v)),
+        ComparisonOperator::Equals => match as_f64(value).map(floats_near) {
+            Some((lo, hi)) => keep_if(entry.f64_range_overlaps(lo, hi)),
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::GreaterThan | ComparisonOperator::GreaterThanOrEqual => {
@@ -364,6 +364,37 @@ fn as_f64(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_i64().map(|i| i as f64))
 }
 
+/// How far two floats may lie apart for the row filter to call them equal: its relative
+/// epsilon (`1 × EPSILON × max(|a|, |b|, 1)`) plus the rounding of an integer that is
+/// compared as a float, with margin.
+pub fn float_slack(a: f64, b: f64) -> f64 {
+    4.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
+}
+
+/// The floats that a filter may call equal to `x`.
+pub(crate) fn floats_near(x: f64) -> (f64, f64) {
+    if !x.is_finite() {
+        return (x, x);
+    }
+    let slack = float_slack(x, x);
+    (x - slack, x + slack)
+}
+
+/// The same on a range of integers, where the fraction is cut off.
+pub(crate) fn integers_near(x: f64) -> (i64, i64) {
+    let (low, high) = floats_near(x);
+    (low as i64, high as i64)
+}
+
+/// The integers that a filter may call equal to its literal. Two integers are compared
+/// exactly.
+fn integers_equal_to(v: &Value) -> Option<(i64, i64)> {
+    match v.as_i64() {
+        Some(x) => Some((x, x)),
+        None => v.as_f64().map(integers_near),
+    }
+}
+
 fn prune_i64(
     source: &dyn BlockZoneSource,
     col: i32,
@@ -371,8 +402,8 @@ fn prune_i64(
     value: &Value,
 ) -> PruneResult {
     match op {
-        ComparisonOperator::Equals => match as_i64(value) {
-            Some(v) => keep_if(source.may_contain_i64(col, v)),
+        ComparisonOperator::Equals => match integers_equal_to(value) {
+            Some((lo, hi)) => keep_if(source.range_overlaps_i64(col, lo, hi)),
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::GreaterThan | ComparisonOperator::GreaterThanOrEqual => {
@@ -394,8 +425,8 @@ fn prune_i64(
             Some(arr) => {
                 let any = arr
                     .iter()
-                    .filter_map(as_i64)
-                    .any(|v| source.may_contain_i64(col, v));
+                    .filter_map(integers_equal_to)
+                    .any(|(lo, hi)| source.range_overlaps_i64(col, lo, hi));
                 let had_ints = arr.iter().any(|v| as_i64(v).is_some());
                 if had_ints {
                     keep_if(any)
@@ -417,8 +448,8 @@ fn prune_f64(
     value: &Value,
 ) -> PruneResult {
     match op {
-        ComparisonOperator::Equals => match as_f64(value) {
-            Some(v) => keep_if(source.range_overlaps_f64(col, v, v)),
+        ComparisonOperator::Equals => match as_f64(value).map(floats_near) {
+            Some((lo, hi)) => keep_if(source.range_overlaps_f64(col, lo, hi)),
             None => PruneResult::MayMatch,
         },
         ComparisonOperator::GreaterThan | ComparisonOperator::GreaterThanOrEqual => {
