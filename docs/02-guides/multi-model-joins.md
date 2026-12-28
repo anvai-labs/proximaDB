@@ -11,6 +11,10 @@
     client; the examples on this page are not yet verified (TD-SDKDOC-1). Federated
     `VECTOR_SEARCH` repeats a collection's first result (TD-FEDVEC-1).
 
+    Since 0.8.1 `FROM` takes one source, sources joined by `JOIN ... ON a.id = b.id`, or, with `LATERAL`, sources
+    joined by a comma, `CROSS JOIN` or `JOIN ... ON true`. Every other shape is answered with 400. Before, another
+    `ON` was ignored and the sources were joined by `id`.
+
 ```mermaid
 %%{init: {"theme": "neutral"}}%%
 flowchart TB
@@ -86,35 +90,22 @@ Find friends-of-friends, then rank by similarity:
 
 ```sql
 SELECT
-    g2.friend_id,
-    g2.name,
+    g2.id,
     v.score AS similarity
 FROM GRAPH_QUERY(
-    'social',
-    'MATCH (me:User {id: 123})-[:FRIEND]->(friend:User)-[:FRIEND]->(fof:User)'
+    'MATCH (me:User {id: 123})-[:FRIEND]->(friend:User)-[:FRIEND]->(fof:User) RETURN fof.id'
 ) AS g2
-JOIN LATERAL VECTOR_SEARCH(
+JOIN VECTOR_SEARCH(
     'users',
     '[0.1, 0.2, ...]',
     5
-) AS v ON v.user_id = g2.fof_id
+) AS v ON v.id = g2.id
 ORDER BY v.score DESC;
 ```
 
 ### Logs + Metrics Join
 
-Find errors with high CPU:
-
-```sql
-SELECT
-    l.timestamp,
-    l.error_message,
-    m.cpu_usage
-FROM LOGS('app-logs', 'level = "ERROR"') AS l
-JOIN METRICS('app-metrics', 'cpu_usage > 80') AS m
-  ON m.timestamp BETWEEN l.timestamp - INTERVAL '1 minute'
-                     AND l.timestamp + INTERVAL '1 minute';
-```
+Refused since 0.8.1. Sources are joined by `id`, and a row of `LOGS` or `METRICS` has none. Query each on its own.
 
 ---
 
@@ -148,23 +139,14 @@ flowchart TB
   style D fill:#e74c3c,color:#fff
 ```
 
-### Intersection (AND)
+### Intersection and union
+
+`INTERSECT` and `UNION` are refused with 400. For results that are in both sources, join them by `id`:
 
 ```sql
--- Results must appear in BOTH searches
 SELECT *
 FROM VECTOR_SEARCH('items', ?1, 10) AS v
-INTERSECT
-SELECT * FROM DOCUMENT_QUERY('items', 'price < 100');
-```
-
-### Union (OR)
-
-```sql
--- Results from EITHER search
-SELECT * FROM VECTOR_SEARCH('items', ?1, 10)
-UNION
-SELECT * FROM DOCUMENT_QUERY('items', 'category = "sale"');
+JOIN DOCUMENT_QUERY('items', 'price < 100') AS d ON v.id = d.id;
 ```
 
 ### Reciprocal Rank Fusion (RRF)
@@ -204,14 +186,10 @@ results = client.fusion_search(
 ```sql
 -- Good: Filter at source
 SELECT *
-FROM VECTOR_SEARCH('items', ?1, 100, filter={'price': {'$lt': 50}}) AS v
-JOIN DOCUMENT_QUERY('docs', 'category = "tech"') AS d
+FROM VECTOR_SEARCH('items', ?1, 100) AS v
+JOIN DOCUMENT_QUERY('docs', 'category = "tech"') AS d ON v.id = d.id
 
--- Avoid: Filter after join
-SELECT * FROM (
-    SELECT * FROM VECTOR_SEARCH('items', ?1, 100)
-    JOIN DOCUMENT_QUERY('docs', 'true')
-) WHERE v.price < 50 AND d.category = 'tech'
+-- Refused since 0.8.1: a subquery in FROM
 ```
 
 ### 2. Limit Subquery Results
@@ -220,12 +198,12 @@ SELECT * FROM (
 -- Good: Limit each subquery
 SELECT *
 FROM VECTOR_SEARCH('items', ?1, 10) AS v
-JOIN DOCUMENT_QUERY('docs', 'true', 10) AS d
+JOIN DOCUMENT_QUERY('docs', 'category = "tech"') AS d ON v.id = d.id
 
 -- Avoid: Unbounded joins
 SELECT *
 FROM VECTOR_SEARCH('items', ?1, 1000) AS v
-JOIN DOCUMENT_QUERY('docs', 'true') AS d  -- Could be 1M rows!
+JOIN DOCUMENT_QUERY('docs') AS d ON v.id = d.id  -- Could be 1M rows!
 ```
 
 ### 3. Use LATERAL Joins
@@ -234,7 +212,7 @@ JOIN DOCUMENT_QUERY('docs', 'true') AS d  -- Could be 1M rows!
 -- Good: LATERAL for correlated subqueries
 SELECT v.item_id, d.content
 FROM VECTOR_SEARCH('items', ?1, 10) AS v
-JOIN LATERAL DOCUMENT_QUERY('docs', 'id = "' || v.item_id || '"') AS d
+JOIN LATERAL DOCUMENT_QUERY('docs', 'id = "' || v.item_id || '"') AS d ON true
 
 -- Better than: Cross join then filter
 ```
@@ -263,28 +241,19 @@ JOIN LATERAL DOCUMENT_QUERY(
 ```sql
 -- Friends' purchases + semantic similarity
 SELECT DISTINCT
-    p.product_id,
-    p.name,
+    p.id,
     v.score
 FROM GRAPH_QUERY(
-    'social',
-    'MATCH (me:User {id: 123})-[:FRIEND]->(f:User)-[:BOUGHT]->(p:Product)'
+    'MATCH (me:User {id: 123})-[:FRIEND]->(f:User)-[:BOUGHT]->(p:Product) RETURN p.id'
 ) AS p
-JOIN LATERAL VECTOR_SEARCH('products', ?1, 10) AS v
-  ON v.product_id = p.product_id;
+JOIN VECTOR_SEARCH('products', ?1, 10) AS v ON v.id = p.id;
 ```
 
 ### Anomaly Detection
 
 ```sql
--- Unusual log patterns + high metrics
-SELECT
-    l.error_message,
-    m.metric_value
-FROM LOGS('logs', 'level = "ERROR"') AS l
-JOIN METRICS('metrics', 'value > 99') AS m
-  ON m.timestamp = l.timestamp
-WHERE l.error_message LIKE '%timeout%';
+-- Unusual log patterns
+SELECT * FROM LOGS('logs') WHERE message LIKE '%timeout%';
 ```
 
 ### Knowledge Graph + Semantic Search
@@ -292,16 +261,12 @@ WHERE l.error_message LIKE '%timeout%';
 ```sql
 -- Find related entities by structure + meaning
 SELECT
-    e1.name AS entity1,
-    e2.name AS entity2,
-    rel.relation_type,
+    e2.id,
     v.score AS semantic_similarity
 FROM GRAPH_QUERY(
-    'kg',
-    'MATCH (e1:Entity)-[rel:RELATED_TO]->(e2:Entity)'
-) AS rel
-JOIN LATERAL VECTOR_SEARCH('entities', ?1, 5) AS v
-  ON (v.entity_id = rel.e1_id OR v.entity_id = rel.e2_id);
+    'MATCH (e1:Entity)-[rel:RELATED_TO]->(e2:Entity) RETURN e2.id'
+) AS e2
+JOIN VECTOR_SEARCH('entities', ?1, 5) AS v ON v.id = e2.id;
 ```
 
 ---

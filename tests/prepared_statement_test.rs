@@ -430,7 +430,6 @@ fn test_statement_reuse_preserves_parsed_query() {
 
     // Get the statement and verify parsed query is available
     let stmt1 = cache.get(&id).unwrap();
-    let plan1 = cache.get_plan(&id).unwrap();
 
     // Execute with parameters
     let _ = cache
@@ -445,12 +444,11 @@ fn test_statement_reuse_preserves_parsed_query() {
 
     // Get again and verify it's the same parsed query (Arc should be same)
     let stmt2 = cache.get(&id).unwrap();
-    let plan2 = cache.get_plan(&id).unwrap();
 
     // The original SQL should be identical
     assert_eq!(stmt1.original_sql, stmt2.original_sql);
     // The Arc pointers should point to the same data
-    assert!(Arc::ptr_eq(&plan1, &plan2));
+    assert!(Arc::ptr_eq(&stmt1.parsed_query, &stmt2.parsed_query));
 }
 
 /// Test getting parsed query and plan from cache
@@ -464,9 +462,29 @@ fn test_get_parsed_query_and_plan() {
     let parsed = cache.get_parsed_query(&id);
     assert!(parsed.is_ok());
 
-    // Should be able to get the optimized plan
-    let plan = cache.get_plan(&id);
-    assert!(plan.is_ok());
+    // A federated plan has no place for a condition without its value.
+    assert!(cache.get_plan(&id).is_err());
+    let search = "SELECT * FROM VECTOR_SEARCH($1, $2, 10)";
+    let id = cache.prepare(search).unwrap();
+    assert!(cache.get_plan(&id).is_ok());
+}
+
+/// Most prepared statements are ordinary SQL, which another engine runs: what the
+/// federated route refuses can be prepared.
+#[test]
+fn test_prepare_takes_what_the_federated_route_refuses() {
+    let cache = PreparedStatementCache::with_defaults();
+    for sql in [
+        "SELECT kind, COUNT(*) FROM t GROUP BY kind HAVING COUNT(*) > $1",
+        "SELECT * FROM t WHERE id = $1 OR id = $2",
+        "SELECT * FROM (SELECT * FROM t WHERE id = $1) x",
+        "SELECT * FROM t LEFT JOIN u ON t.kind = u.kind WHERE t.id = $1",
+        "SELECT * FROM t WHERE id = $1 UNION SELECT * FROM u",
+        "SELECT * FROM t LIMIT $1",
+    ] {
+        let id = cache.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(cache.get_plan(&id).is_err(), "{sql}");
+    }
 }
 
 /// Test execute on non-existent statement

@@ -270,7 +270,7 @@ impl ProximaDB {
     /// @param collection - Collection name
     /// @param query - Query vector
     /// @param topK - Number of results (default: 10)
-    /// @param filter - Optional filter expression
+    /// @param filter - Optional equality filter on metadata, e.g. "color = 'red' AND year = 2026"; text needs quotes, a number does not; anything else is an error
     /// @returns Array of search results
     ///
     /// @example

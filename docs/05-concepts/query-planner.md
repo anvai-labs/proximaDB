@@ -90,7 +90,7 @@ sequenceDiagram
 ```sql
 SELECT v.id, d.content
 FROM VECTOR_SEARCH('items', ?1, 10) AS v
-JOIN DOCUMENT_QUERY('docs', 'id = "' || v.id || '"') AS d
+JOIN DOCUMENT_QUERY('docs') AS d ON v.id = d.id
 ```
 
 ### Decomposition
@@ -333,6 +333,8 @@ max_concurrent_queries = 100
 
 ### Force Plan
 
+The federated route (`VECTOR_SEARCH(...)` and the like) answers 400 to a query with a hint.
+
 ```sql
 -- Force parallel execution
 SELECT /*+ PARALLEL */ * FROM ...
@@ -346,13 +348,8 @@ SELECT /*+ SEQUENTIAL */ * FROM ...
 
 ### Set Fusion Strategy
 
-```sql
--- Use RRF fusion
-SELECT /*+ FUSION(RRF) */ *
-FROM VECTOR_SEARCH(...)
-UNION
-SELECT * FROM DOCUMENT_QUERY(...);
-```
+The federated route answers 400 to `UNION` and `INTERSECT`. Fusion strategies belong to `fusion_search`; see
+[Multi-Model Joins](../02-guides/multi-model-joins.md).
 
 ---
 
@@ -470,15 +467,10 @@ result_cache.enabled = false  # Don't cache, just execute
    SELECT * FROM VECTOR_SEARCH('items', vec, 100) WHERE category="A"
    ```
 
-2. **Limit subquery results:**
+2. **Limit each source:**
    ```sql
-   -- Good: Limit each subquery
-   (SELECT * FROM VECTOR_SEARCH(...) LIMIT 10)
-   UNION
-   (SELECT * FROM DOCUMENT_QUERY(...) LIMIT 10)
-
-   -- Bad: Unbounded
-   SELECT * FROM VECTOR_SEARCH(...) UNION SELECT * FROM DOCUMENT_QUERY(...)
+   -- Good: the search returns ten rows to the join
+   SELECT * FROM VECTOR_SEARCH('items', vec, 10) v JOIN DOCUMENT_QUERY('docs') d ON v.id = d.id
    ```
 
 3. **Use appropriate fusion:**

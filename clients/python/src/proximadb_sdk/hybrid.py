@@ -37,10 +37,9 @@ Example:
         "SELECT v.id, v.score, n.properties, d.document "
         "FROM VECTOR_SEARCH('code_embeddings', ?, 10) v "
         "JOIN GRAPH_QUERY('call_graph', 'MATCH (n)-[r:CALLS]->(m) RETURN n, r, m') g "
-        "ON v.id = g.node_id "
+        "ON v.id = g.id "
         "JOIN DOCUMENT_QUERY('code_files', '{\"language\": \"python\"}') d "
-        "ON v.metadata.file_path = d.file_path "
-        "WHERE v.metadata.language = 'python'",
+        "ON v.id = d.id",
         query_vector,
     )
 """
@@ -879,9 +878,9 @@ class HybridQueryRepository:
             results = await hybrid.sql_async(
                 "SELECT v.id, v.score, n.properties, d.document "
                 "FROM VECTOR_SEARCH('code_embeddings', ?, 10) v "
-                "JOIN GRAPH_QUERY('call_graph', 'MATCH ...') g ON v.id = g.node_id "
+                "JOIN GRAPH_QUERY('call_graph', 'MATCH ...') g ON v.id = g.id "
                 "JOIN DOCUMENT_QUERY('code_files', '{"language": "python"}') d "
-                "ON v.metadata.file_path = d.file_path",
+                "ON v.id = d.id",
                 [query_vector],
             )
         """
@@ -1253,7 +1252,7 @@ class ProximaDBHybrid:
                 "SELECT v.id, v.score, d.document "
                 "FROM VECTOR_SEARCH('code_embeddings', ?, 10) v "
                 "JOIN DOCUMENT_QUERY('code_files', '{"language": "python"}') d "
-                "ON v.metadata.file_path = d.file_path",
+                "ON v.id = d.id",
                 [query_vector],
             )
         """

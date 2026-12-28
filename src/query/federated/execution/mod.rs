@@ -24,19 +24,18 @@ use arrow::compute::{concat, take};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow_buffer::NullBuffer;
 use proximadb_query::graph_runtime::{discover_default_graph_id, legacy_graph_row_to_node};
+use proximadb_runtime::InvalidQueryInput;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::optimizer::{
-    FederatedQueryPlan, JoinType, ObservabilityQueryType, PlanNode, PlanNodeType, PredicateOp,
-    PredicateValue, VectorSource,
+    FederatedQueryPlan, JoinType, ObservabilityQueryType, PlanNode, PlanNodeType, VectorSource,
 };
 use crate::core::search::SearchParams;
 use crate::graph::{Node, PropertyValue, property_value};
 use crate::proto::proximadb_v1::{
-    Collection, DocFilterCondition, DocFilterOperator, DocumentFilter, SqlObject, SqlValue,
-    sql_value,
+    Collection, DocFilterCondition, DocumentFilter, SqlObject, SqlValue, sql_value,
 };
 use crate::query::graph_lowering::lower_supported_graph_query_expr;
 use crate::query::graph_runtime::execute_graph_query_expr_with_start_nodes;
@@ -464,54 +463,30 @@ impl FederatedExecutor {
                 let doc_filter = if predicates.is_empty() {
                     None
                 } else {
-                    let conditions: Vec<DocFilterCondition> = predicates
+                    let conditions = predicates
                         .iter()
-                        .filter_map(|p| {
-                            let op = match p.op {
-                                PredicateOp::Eq => DocFilterOperator::Eq,
-                                PredicateOp::Ne => DocFilterOperator::Ne,
-                                PredicateOp::Lt => DocFilterOperator::Lt,
-                                PredicateOp::Le => DocFilterOperator::Lte,
-                                PredicateOp::Gt => DocFilterOperator::Gt,
-                                PredicateOp::Ge => DocFilterOperator::Gte,
-                                PredicateOp::Like => DocFilterOperator::Contains,
-                                // IsNull / IsNotNull / In / Between not yet mapped
-                                _ => return None,
-                            };
-                            let sql_val = match &p.value {
-                                PredicateValue::String(s) => Some(SqlValue {
-                                    value: Some(sql_value::Value::StringValue(s.clone())),
-                                }),
-                                PredicateValue::Int(i) => Some(SqlValue {
-                                    value: Some(sql_value::Value::Int64Value(*i)),
-                                }),
-                                PredicateValue::Float(f) => Some(SqlValue {
-                                    value: Some(sql_value::Value::NumberValue(*f)),
-                                }),
-                                PredicateValue::Bool(b) => Some(SqlValue {
-                                    value: Some(sql_value::Value::BoolValue(*b)),
-                                }),
-                                PredicateValue::Null => None,
-                                PredicateValue::List(_) => None,
-                            };
-                            Some(DocFilterCondition {
-                                path: p.column.clone(),
-                                operator: op as i32,
-                                value: sql_val,
+                        .map(|predicate| {
+                            let (operator, value) = super::optimizer::document_comparison(
+                                predicate,
+                            )
+                            .ok_or_else(|| {
+                                proximadb_runtime::InvalidQueryInput(format!(
+                                    "Unsupported condition over documents: {predicate:?}"
+                                ))
+                            })?;
+                            Ok(DocFilterCondition {
+                                path: predicate.column.clone(),
+                                operator: operator as i32,
+                                value: Some(SqlValue { value: Some(value) }),
                                 values: vec![],
                             })
                         })
-                        .collect();
-
-                    if conditions.is_empty() {
-                        None
-                    } else {
-                        Some(DocumentFilter {
-                            conditions,
-                            or_filters: vec![],
-                            and_filters: vec![],
-                        })
-                    }
+                        .collect::<Result<Vec<_>>>()?;
+                    Some(DocumentFilter {
+                        conditions,
+                        or_filters: vec![],
+                        and_filters: vec![],
+                    })
                 };
 
                 self.read_documents(target, doc_filter, None).await
@@ -1215,7 +1190,7 @@ impl FederatedExecutor {
         source_alias: Option<&str>,
     ) -> Result<FederatedExecutionResult> {
         let doc_filter = match filter {
-            Some(filter) => Self::parse_document_query_filter(filter)?,
+            Some(filter) => crate::query::federated::parse_document_filter(filter)?,
             None => None,
         };
 
@@ -1249,200 +1224,6 @@ impl FederatedExecutor {
         let batch = Self::build_document_record_batch(&documents, source_alias)?;
 
         Ok(FederatedExecutionResult::from_batch(batch))
-    }
-
-    fn parse_document_query_filter(filter: &str) -> Result<Option<DocumentFilter>> {
-        let trimmed = filter.trim();
-        if trimmed.is_empty() || trimmed == "1=1" {
-            return Ok(None);
-        }
-        if Self::split_document_filter_keyword(trimmed, "OR").len() > 1 {
-            return Err(anyhow!(
-                "Unsupported DOCUMENT_QUERY filter clause '{}'; OR filters are not yet supported",
-                trimmed
-            ));
-        }
-
-        let mut conditions = Vec::new();
-        for clause in Self::split_document_filter_and_clauses(trimmed) {
-            let Some(condition) = Self::parse_document_filter_condition(clause)? else {
-                return Err(anyhow!(
-                    "Unsupported DOCUMENT_QUERY filter clause '{}'; supported clauses are simple AND comparisons with =, !=, <, <=, >, >=, or CONTAINS",
-                    clause
-                ));
-            };
-            conditions.push(condition);
-        }
-
-        if conditions.is_empty() {
-            return Ok(None);
-        }
-
-        Ok(Some(DocumentFilter {
-            conditions,
-            or_filters: vec![],
-            and_filters: vec![],
-        }))
-    }
-
-    fn split_document_filter_and_clauses(filter: &str) -> Vec<&str> {
-        Self::split_document_filter_keyword(filter, "AND")
-            .into_iter()
-            .map(str::trim)
-            .filter(|clause| !clause.is_empty())
-            .collect()
-    }
-
-    fn split_document_filter_keyword<'a>(filter: &'a str, keyword: &str) -> Vec<&'a str> {
-        let mut clauses = Vec::new();
-        let mut start = 0usize;
-        let mut in_single_quote = false;
-        let mut in_double_quote = false;
-        let keyword_len = keyword.len();
-
-        for (idx, ch) in filter.char_indices() {
-            match ch {
-                '\'' if !in_double_quote => in_single_quote = !in_single_quote,
-                '"' if !in_single_quote => in_double_quote = !in_double_quote,
-                _ => {}
-            }
-
-            if in_single_quote || in_double_quote {
-                continue;
-            }
-
-            let Some(candidate) = filter.get(idx..idx + keyword_len) else {
-                continue;
-            };
-            if !candidate.eq_ignore_ascii_case(keyword) {
-                continue;
-            }
-
-            let before = filter[..idx].chars().next_back();
-            let after = filter[idx + keyword_len..].chars().next();
-            if before.is_some_and(|c| !c.is_ascii_whitespace())
-                || after.is_some_and(|c| !c.is_ascii_whitespace())
-            {
-                continue;
-            }
-
-            clauses.push(&filter[start..idx]);
-            start = idx + keyword_len;
-        }
-
-        clauses.push(&filter[start..]);
-        clauses
-    }
-
-    fn parse_document_filter_condition(clause: &str) -> Result<Option<DocFilterCondition>> {
-        for (operator_text, operator) in [
-            (" CONTAINS ", DocFilterOperator::Contains),
-            (">=", DocFilterOperator::Gte),
-            ("<=", DocFilterOperator::Lte),
-            ("!=", DocFilterOperator::Ne),
-            ("<>", DocFilterOperator::Ne),
-            (">", DocFilterOperator::Gt),
-            ("<", DocFilterOperator::Lt),
-            ("=", DocFilterOperator::Eq),
-        ] {
-            let Some((path, value)) = Self::split_document_filter_operator(clause, operator_text)
-            else {
-                continue;
-            };
-            let path = path.trim();
-            let value = value.trim();
-            if path.is_empty() || value.is_empty() {
-                return Ok(None);
-            }
-
-            return Ok(Some(DocFilterCondition {
-                path: path.strip_prefix("$.").unwrap_or(path).to_string(),
-                operator: operator as i32,
-                value: Some(Self::document_filter_sql_value(value)?),
-                values: vec![],
-            }));
-        }
-
-        Ok(None)
-    }
-
-    fn split_document_filter_operator<'a>(
-        clause: &'a str,
-        operator_text: &str,
-    ) -> Option<(&'a str, &'a str)> {
-        if operator_text
-            .chars()
-            .all(|ch| ch.is_ascii_alphabetic() || ch.is_ascii_whitespace())
-        {
-            let needle = operator_text.trim();
-            for (idx, _) in clause.char_indices() {
-                let candidate = clause.get(idx..idx + needle.len())?;
-                if !candidate.eq_ignore_ascii_case(needle) {
-                    continue;
-                }
-                let before = clause[..idx].chars().next_back();
-                let after = clause[idx + needle.len()..].chars().next();
-                if before.is_some_and(|c| !c.is_ascii_whitespace())
-                    || after.is_some_and(|c| !c.is_ascii_whitespace())
-                {
-                    continue;
-                }
-                return Some((&clause[..idx], &clause[idx + needle.len()..]));
-            }
-            return None;
-        }
-
-        clause.split_once(operator_text)
-    }
-
-    fn document_filter_sql_value(raw: &str) -> Result<SqlValue> {
-        let trimmed = raw.trim();
-        let unquoted = trimmed
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-            .or_else(|| {
-                trimmed
-                    .strip_prefix('\'')
-                    .and_then(|value| value.strip_suffix('\''))
-            });
-
-        if let Some(value) = unquoted {
-            // Decode SQL-standard doubled quotes (round 33 added this to
-            // the sibling parse_predicate_value — the filter value with an
-            // apostrophe silently matched 0 rows here).
-            let decoded = if trimmed.starts_with('\'') {
-                value.replace("''", "'")
-            } else {
-                value.replace("\"\"", "\"")
-            };
-            return Ok(SqlValue {
-                value: Some(sql_value::Value::StringValue(decoded)),
-            });
-        }
-
-        if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
-            return Ok(SqlValue {
-                value: Some(sql_value::Value::BoolValue(
-                    trimmed.eq_ignore_ascii_case("true"),
-                )),
-            });
-        }
-
-        if let Ok(value) = trimmed.parse::<i64>() {
-            return Ok(SqlValue {
-                value: Some(sql_value::Value::Int64Value(value)),
-            });
-        }
-
-        if let Ok(value) = trimmed.parse::<f64>() {
-            return Ok(SqlValue {
-                value: Some(sql_value::Value::NumberValue(value)),
-            });
-        }
-
-        Ok(SqlValue {
-            value: Some(sql_value::Value::StringValue(trimmed.to_string())),
-        })
     }
 
     fn document_query_schema(
@@ -2717,19 +2498,27 @@ impl FederatedExecutor {
         row: usize,
         predicate: &super::optimizer::Predicate,
     ) -> Result<bool> {
-        let column_index = Self::resolve_column_index(batch.schema().as_ref(), &predicate.column)
+        let unsupported = |message: String| -> anyhow::Error { InvalidQueryInput(message).into() };
+        let schema = batch.schema();
+        // `properties.id` is a part of the column `properties`, not the column `id`.
+        let is_inside_a_column = predicate.column.rsplit('.').skip(1).any(|part| {
+            let mut fields = schema.fields().iter();
+            fields.any(|field| Self::normalize_column_name(field.name()).eq_ignore_ascii_case(part))
+        });
+        let column_index = Self::resolve_column_index(schema.as_ref(), &predicate.column)
+            .filter(|_| !is_inside_a_column)
             .ok_or_else(|| {
-            anyhow!(
-                "Column '{}' was not found in schema {:?}",
-                predicate.column,
-                batch
-                    .schema()
-                    .fields()
-                    .iter()
-                    .map(|field| field.name().clone())
-                    .collect::<Vec<_>>()
-            )
-        })?;
+                unsupported(format!(
+                    "Column '{}' was not found in schema {:?}",
+                    predicate.column,
+                    batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|field| field.name().clone())
+                        .collect::<Vec<_>>()
+                ))
+            })?;
         let array = batch.column(column_index);
 
         if matches!(predicate.op, super::optimizer::PredicateOp::IsNull) {
@@ -2761,7 +2550,7 @@ impl FederatedExecutor {
                     (
                         super::optimizer::PredicateOp::Like,
                         super::optimizer::PredicateValue::String(expected),
-                    ) => Ok(Self::like_matches(value, expected)),
+                    ) => Ok(proximadb_catalog::run_store::like_match(value, expected)),
                     (
                         super::optimizer::PredicateOp::Gt,
                         super::optimizer::PredicateValue::String(expected),
@@ -2778,12 +2567,10 @@ impl FederatedExecutor {
                         super::optimizer::PredicateOp::Le,
                         super::optimizer::PredicateValue::String(expected),
                     ) => Ok(value <= expected.as_str()),
-                    _ => Err(anyhow!(
+                    _ => Err(unsupported(format!(
                         "Predicate {:?} with value {:?} is not supported for Utf8 column '{}'",
-                        predicate.op,
-                        predicate.value,
-                        predicate.column
-                    )),
+                        predicate.op, predicate.value, predicate.column
+                    ))),
                 }
             }
             DataType::Int64 => {
@@ -2849,19 +2636,16 @@ impl FederatedExecutor {
                         super::optimizer::PredicateOp::Ne,
                         super::optimizer::PredicateValue::Bool(expected),
                     ) => Ok(value != *expected),
-                    _ => Err(anyhow!(
+                    _ => Err(unsupported(format!(
                         "Predicate {:?} with value {:?} is not supported for Boolean column '{}'",
-                        predicate.op,
-                        predicate.value,
-                        predicate.column
-                    )),
+                        predicate.op, predicate.value, predicate.column
+                    ))),
                 }
             }
-            other => Err(anyhow!(
+            other => Err(unsupported(format!(
                 "Filtering on data type {:?} is not yet supported for column '{}'",
-                other,
-                predicate.column
-            )),
+                other, predicate.column
+            ))),
         }
     }
 
@@ -2869,15 +2653,15 @@ impl FederatedExecutor {
         actual: f64,
         predicate: &super::optimizer::Predicate,
     ) -> Result<bool> {
+        let unsupported = |message: String| -> anyhow::Error { InvalidQueryInput(message).into() };
         let expected = match &predicate.value {
             super::optimizer::PredicateValue::Int(value) => *value as f64,
             super::optimizer::PredicateValue::Float(value) => *value,
             _ => {
-                return Err(anyhow!(
+                return Err(unsupported(format!(
                     "Predicate {:?} requires a numeric literal for column '{}'",
-                    predicate.op,
-                    predicate.column
-                ));
+                    predicate.op, predicate.column
+                )));
             }
         };
 
@@ -2889,32 +2673,12 @@ impl FederatedExecutor {
             super::optimizer::PredicateOp::Gt => actual > expected,
             super::optimizer::PredicateOp::Ge => actual >= expected,
             _ => {
-                return Err(anyhow!(
+                return Err(unsupported(format!(
                     "Numeric predicate {:?} is not supported for column '{}'",
-                    predicate.op,
-                    predicate.column
-                ));
+                    predicate.op, predicate.column
+                )));
             }
         })
-    }
-
-    fn like_matches(value: &str, pattern: &str) -> bool {
-        if pattern == "%" {
-            return true;
-        }
-        if let Some(inner) = pattern
-            .strip_prefix('%')
-            .and_then(|trimmed| trimmed.strip_suffix('%'))
-        {
-            return value.contains(inner);
-        }
-        if let Some(suffix) = pattern.strip_prefix('%') {
-            return value.ends_with(suffix);
-        }
-        if let Some(prefix) = pattern.strip_suffix('%') {
-            return value.starts_with(prefix);
-        }
-        value == pattern
     }
 
     fn compare_rows(
@@ -4189,13 +3953,14 @@ impl FederatedExecutor {
             batches.push(batch);
         }
 
-        if batches.is_empty() {
+        let Some(first) = batches.first() else {
             return Ok(FederatedExecutionResult::empty_with_schema(joined_schema));
-        }
+        };
 
         Ok(FederatedExecutionResult {
+            // The planned schema has every column of the source, also one that nobody asked for.
+            schema: first.schema(),
             batches,
-            schema: joined_schema,
             stats: FederatedExecutionStats {
                 rows_produced,
                 ..Default::default()
@@ -4511,7 +4276,7 @@ impl FederatedExecutor {
             }
 
             let start = remaining_offset;
-            let end = (start + remaining_limit).min(batch.num_rows());
+            let end = start.saturating_add(remaining_limit).min(batch.num_rows());
             remaining_offset = 0;
 
             if end > start {

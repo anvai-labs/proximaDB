@@ -6,6 +6,7 @@ mod tests {
         self, FederatedQuery, QueryType, SqlExtension, TargetModelType, VectorQuery,
     };
     use crate::storage::multimodel::ModelType;
+    use proximadb_runtime::InvalidQueryInput;
     use std::collections::HashMap;
 
     #[test]
@@ -550,29 +551,371 @@ mod tests {
         assert!((optimizer.estimate_predicate_selectivity(&range_pred) - 0.33).abs() < 0.001);
     }
 
+    /// A joined row does not keep the names of its sources, so a filter above a join is
+    /// planned only if one source alone can have its column.
     #[test]
-    fn test_predicate_to_string() {
-        let optimizer = CrossModelOptimizer::new();
-
-        let pred = Predicate {
-            column: "name".to_string(),
-            op: PredicateOp::Eq,
-            value: PredicateValue::String("Alice".to_string()),
+    fn a_where_over_several_sources_needs_a_column_of_one_source() {
+        let plan = |sql: &str| {
+            let query = parser::FederatedParser::new().parse(sql).unwrap();
+            CrossModelOptimizer::new().optimize(&query).map(|_| ())
         };
-        assert_eq!(optimizer.predicate_to_string(&pred), "name = 'Alice'");
+        let a = "VECTOR_SEARCH('a', '[1,0]', 10) a";
+        let b = "VECTOR_SEARCH('b', '[0,1]', 10) b";
+        let notes = "DOCUMENT_QUERY('notes')";
+        let two = format!("{a} JOIN {b} ON a.id = b.id");
+        let three = format!("{two} JOIN {notes} c ON c.id = a.id");
+        let mixed = format!("{a} JOIN {notes} c ON c.id = a.id");
+        let graph = "SELECT * FROM GRAPH_QUERY('MATCH (a:P)-[:K]->(b:P) RETURN a.name, b.name')";
+        for (sql, column) in [
+            (format!("{graph} b WHERE b.name = 'x'"), "b.name"),
+            (format!("{graph} g WHERE g.b.name = 'x'"), "b.name"),
+        ] {
+            let query = parser::FederatedParser::new().parse(&sql).unwrap();
+            let plan = CrossModelOptimizer::new().optimize(&query).unwrap();
+            let filter = format!("Predicate {{ column: \"{column}\"");
+            assert!(
+                format!("{:?}", plan.root).contains(&filter),
+                "{sql}: {plan:?}"
+            );
+        }
+        for sql in [
+            format!("SELECT * FROM {mixed} WHERE a.score > 0.9"),
+            format!("SELECT a.id FROM {mixed} WHERE score > 0.9"),
+            format!("SELECT * FROM {three}"),
+            format!("-- größer\nSELECT * FROM\r\n  /* ü */ {notes} d\nWHERE d.n = 5"),
+        ] {
+            plan(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        for (sql, said) in [
+            (
+                format!("SELECT * FROM {two} WHERE b.score > 0.9"),
+                "'b.score'",
+            ),
+            (
+                format!("SELECT a.id FROM {two} WHERE b.score > 0.9"),
+                "'b.score'",
+            ),
+            (
+                format!("SELECT COUNT(*) AS n FROM {two} WHERE score > 0.9"),
+                "'score'",
+            ),
+            (
+                format!("SELECT * FROM {three} WHERE b.score > 0.9"),
+                "'b.score'",
+            ),
+            (format!("SELECT * FROM {mixed} WHERE c.id = 'd1'"), "'c.id'"),
+            (format!("SELECT * FROM {mixed} WHERE c.n = 5"), "'c.n'"),
+            (
+                format!("SELECT * FROM {notes} d JOIN users u ON u.id = d.id WHERE d.id != 'd1'"),
+                "FROM",
+            ),
+            (format!("{graph} WHERE name = 'x'"), "'name'"),
+            (format!("{graph} g WHERE g.name = 'x'"), "'name'"),
+            (
+                "SELECT * FROM GRAPH_QUERY('MATCH (a:P) RETURN a.x, a.X') WHERE a.x = 1"
+                    .to_string(),
+                "'a.x'",
+            ),
+            (
+                "/* was DOCUMENT_QUERY('old') */ SELECT * FROM DOCUMENT_QUERY ('new') WHERE n = 5"
+                    .to_string(),
+                "DOCUMENT_QUERY",
+            ),
+        ] {
+            let error = plan(&sql).unwrap_err();
+            assert!(error.is::<InvalidQueryInput>(), "{sql}: {error}");
+            assert!(error.to_string().contains(said), "{sql}: {error}");
+        }
+    }
 
-        let in_pred = Predicate {
-            column: "status".to_string(),
-            op: PredicateOp::In,
-            value: PredicateValue::List(vec![
-                PredicateValue::String("active".to_string()),
-                PredicateValue::String("pending".to_string()),
-            ]),
+    /// `FROM` takes the shapes that a plan can carry out, and nothing else.
+    #[test]
+    fn a_from_is_one_of_the_listed_shapes_or_an_error() {
+        let plan = |sql: &str| {
+            let query = parser::FederatedParser::new().parse(sql).unwrap();
+            CrossModelOptimizer::new().optimize(&query)
         };
-        assert_eq!(
-            optimizer.predicate_to_string(&in_pred),
-            "status IN ('active', 'pending')"
+        let v = "VECTOR_SEARCH('a', '[1,0]', 10)";
+        let d = "DOCUMENT_QUERY('notes')";
+        let near = "LATERAL VECTOR_SEARCH('a', d.document.e, 10) v";
+        for (from, pairs_every_row) in [
+            (format!("{v}"), false),
+            (format!("{v} AS v JOIN {d} d ON v.id = d.id"), false),
+            (format!("{v} v INNER JOIN {d} d ON D.ID = V.id"), false),
+            (
+                format!(
+                    "{v} v JOIN {d} d ON v.id = d.id JOIN DOCUMENT_QUERY('LATERAL') l ON l.id = v.id"
+                ),
+                false,
+            ),
+            (format!("{d} d JOIN {near} ON true"), true),
+            (format!("{d} d, {near}"), true),
+            (format!("{d} d CROSS JOIN {near}"), true),
+            (format!("{d} p, {d} d JOIN {near} ON true"), true),
+        ] {
+            let sql = format!("SELECT * FROM {from}");
+            let plan = plan(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            let plan = format!("{:?}", plan.root);
+            assert_eq!(
+                plan.contains("NestedLoopJoin"),
+                pairs_every_row,
+                "{sql}: {plan}"
+            );
+        }
+        for (returned, kept) in [
+            ("a", "node_id"),
+            ("a.id, a.name", "a.id"),
+            ("a.id, a.uid AS id", "id"),
+        ] {
+            let sql = format!(
+                "SELECT v.score FROM GRAPH_QUERY('MATCH (a:P) RETURN {returned}') g \
+                 JOIN {v} v ON g.id = v.id"
+            );
+            let plan = format!("{:?}", plan(&sql).unwrap().root);
+            // The cheaper source, the search, stands first in the plan.
+            let key = format!("join_keys: [(\"id\", \"{kept}\")]");
+            assert!(plan.contains(&key), "{sql}: {plan}");
+            assert!(
+                plan.contains(&format!("output_columns: [\"{kept}\"]")),
+                "{sql}: {plan}"
+            );
+        }
+        let graph = |name: &str| {
+            format!("GRAPH_QUERY('MATCH ({name}:P) RETURN {name}.id, {name}.name') {name}")
+        };
+        let three = format!(
+            "SELECT a.name FROM {} JOIN {} ON a.id = b.id JOIN {} ON c.id = b.id",
+            graph("a"),
+            graph("b"),
+            graph("c")
         );
+        let read = format!("{:?}", plan(&three).unwrap().root);
+        assert!(
+            !read.contains("(\"id\"") && !read.contains("\"id\")"),
+            "{three}: {read}"
+        );
+        for from in [
+            format!("{v} v, {d} d"),
+            format!("{v} v CROSS JOIN {d} d"),
+            format!("{v} v JOIN {d} d"),
+            format!("{v} v JOIN {d} d ON true"),
+            format!("{v} v JOIN {d} d USING (id)"),
+            format!("{v} v NATURAL JOIN {d} d"),
+            format!("{v} v LEFT JOIN {d} d ON v.id = d.id"),
+            format!("{v} v JOIN {d} d ON v.kind = d.kind"),
+            format!("{v} v JOIN {d} d ON v.id = d.id AND d.n = 5"),
+            format!("{v} v JOIN {d} d ON v.id != d.id"),
+            format!("{v} v JOIN {d} d ON v.id = v.id"),
+            format!("{v} v JOIN {d} d ON v.id = x.id"),
+            format!("{v} v JOIN {d} d ON v.id = d.id JOIN {d} e ON v.id = d.id"),
+            format!("({v} v JOIN {d} d ON v.id = d.id)"),
+            format!("{d} d LEFT JOIN {near} ON true"),
+            format!("{d} d JOIN {near} ON v.id = d.id"),
+            format!("{d} p JOIN {d} d ON p.id = d.id JOIN {near} ON true"),
+            format!("{d} d JOIN LATERAL (SELECT * FROM {v} LIMIT 1) v ON true"),
+            format!("(SELECT * FROM {d}) d"),
+            format!("{d} AS d(k, doc)"),
+            format!("{d} d JOIN users u ON u.id = d.id"),
+            format!("{v} v JOIN LOGS('app') l ON l.id = v.id"),
+            format!("{v} v JOIN {d} d ON v.id = d.node_id"),
+            format!("{v} \"V\" JOIN {d} v ON v.id = v.id"),
+            format!("{d} d, {d} d JOIN {near} ON true"),
+            format!(
+                "{v} v JOIN GRAPH_QUERY('MATCH (a:P)-[:K]->(b:P) RETURN a.id, b.id') g ON g.id = v.id"
+            ),
+            format!("{v} v JOIN GRAPH_QUERY('MATCH (a:P) RETURN a.node_id') g ON g.id = v.id"),
+            format!("{v} GROUP BY id HAVING COUNT(*) > 1"),
+            format!("{v} UNION SELECT * FROM {v}"),
+            format!("{v} INTERSECT SELECT * FROM {d}"),
+            format!("{v} WITH (NOLOCK)"),
+            format!("{v} TABLESAMPLE BERNOULLI (10)"),
+            format!("{v} WINDOW w AS (PARTITION BY id)"),
+            format!("{v} FOR UPDATE"),
+            format!("{v} QUALIFY score > 0.5"),
+            "DOCUMENT_QUERY ('notes') d /* DOCUMENT_QUERY('old') */".to_string(),
+        ] {
+            let sql = format!("SELECT * FROM {from}");
+            let error = plan(&sql).err().unwrap_or_else(|| panic!("{sql}: planned"));
+            assert!(error.is::<InvalidQueryInput>(), "{sql}: {error}");
+        }
+        for sql in [
+            format!("WITH x AS (SELECT * FROM {v}) SELECT * FROM x"),
+            format!("SELECT DISTINCT ON (id) * FROM {v}"),
+            format!("SELECT TOP 1 * FROM {v}"),
+            format!("SELECT * INTO t FROM {v}"),
+        ] {
+            // Some of these are no PostgreSQL, and the parser refuses them.
+            assert!(plan(&sql).is_err(), "{sql}");
+        }
+        let all = format!(
+            "SELECT DISTINCT id FROM {v} WHERE score > 0.5 GROUP BY id ORDER BY id LIMIT 1 OFFSET 1"
+        );
+        plan(&all).unwrap_or_else(|error| panic!("{all}: {error}"));
+    }
+
+    #[test]
+    fn a_document_predicate_is_pushed_only_as_text_that_reads_back() {
+        let plan = |sql: &str| {
+            let query = parser::FederatedParser::new().parse(sql).unwrap();
+            let optimizer = CrossModelOptimizer::new();
+            Ok::<_, anyhow::Error>(format!("{:?}", optimizer.optimize(&query)?.root))
+        };
+        let from = "SELECT * FROM DOCUMENT_QUERY('c')";
+        for (sql, filter, kept) in [
+            (
+                format!("{from} WHERE name = 'O''Brien'"),
+                "name = 'O''Brien'",
+                0,
+            ),
+            (
+                format!("{from} WHERE n >= 1 AND n <= 5"),
+                "n >= 1 AND n <= 5",
+                0,
+            ),
+            (format!("{from} WHERE id = 'd1' AND n = 5"), "n = 5", 1),
+            (format!("{from} WHERE n = 5 AND id = 'd1'"), "n = 5", 1),
+            (format!("{from} WHERE n = 5 AND ID LIKE 'A%'"), "n = 5", 1),
+            (format!("{from} WHERE c.id = 'd1' AND c.n = 5"), "n = 5", 1),
+            (format!("{from} o WHERE o.c.n = 5"), "c.n = 5", 0),
+            (
+                format!("{from} /* all */ größe WHERE größe.n = 5"),
+                "n = 5",
+                0,
+            ),
+            (
+                format!("{from} /* don't show all */ WHERE n = 5"),
+                "n = 5",
+                0,
+            ),
+            (
+                format!("{from} WHERE n >= 1 -- at least; see below\n AND n <= 1"),
+                "n >= 1 AND n <= 1",
+                0,
+            ),
+            (
+                format!("{from} AS d WHERE D.id = 'd1' AND d.n = -5"),
+                "n = -5",
+                1,
+            ),
+            (
+                format!("{from} d WHERE d.document.n = 5 AND document.id = 6"),
+                "n = 5 AND id = 6",
+                0,
+            ),
+            (
+                format!("{from} WHERE author.id = 'd1' AND tags[0] = 'x'"),
+                "author.id = 'd1' AND tags[0] = 'x'",
+                0,
+            ),
+            (
+                format!("{from} WHERE \"a:b\" = 'x' AND n = 1.5"),
+                "a:b = 'x' AND n = 1.5",
+                0,
+            ),
+            (
+                "SELECT * FROM DOCUMENT_QUERY('c', 'kind = \"x\"') WHERE n = 5".to_string(),
+                "kind = \"x\" AND n = 5",
+                0,
+            ),
+            (
+                "SELECT * FROM DOCUMENT_QUERY('c', '1=1') WHERE n = 5".to_string(),
+                "n = 5",
+                0,
+            ),
+        ] {
+            let plan = plan(&sql).unwrap();
+            assert!(
+                plan.contains(&format!("filter: Some({filter:?})")),
+                "{sql}: {plan}"
+            );
+            assert_eq!(plan.matches("Filter {").count(), kept, "{sql}: {plan}");
+        }
+        for condition in [
+            "n = 1 OR n = 5",
+            "n = 1 AND n = 5 OR n = 6",
+            "name IN ('a', 'b')",
+            "n BETWEEN 1 AND 5",
+            "(n = 5)",
+            "(n = 5) AND n = 6",
+            "n = 5 AND",
+            "NOT n = 5",
+            "NOT c.id = 'd1'",
+            "NOT c.id LIKE 'x'",
+            "NOT c.id IS NULL",
+            "-c.n > 0.5",
+            "1 - c.n > 0.5",
+            "n + 1 != 6",
+            "n*2 != 10",
+            "1 = 1 AND n = 5",
+            "'a' = n",
+            "n != 'a' || 'b'",
+            "id LIKE '10!%' ESCAPE '!'",
+            "id LIKE 'a\\_'",
+            "id NOT LIKE 'a'",
+            "id ILIKE 'a'",
+            "n = NULL",
+            "\"a.b\" = 1",
+            "\"a[0]\" = 1",
+            "\"*\" = 5",
+            "a.\"length()\" = 1",
+            "\"\".n = 1",
+            "n = 5; DROP TABLE t",
+            "name LIKE 'A%'",
+            "name IS NULL",
+            "day > '2026-01-01'",
+            "n = m",
+            "",
+        ] {
+            let error = plan(&format!("{from} WHERE {condition}")).unwrap_err();
+            assert!(error.is::<InvalidQueryInput>(), "{condition}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_limit_that_is_not_read_is_an_error() {
+        let read =
+            |tail: &str| sql_parsing::extract_limit_offset(&format!("SELECT * FROM t {tail}"));
+        for (tail, expected) in [
+            ("", (None, 0)),
+            ("LIMIT 5", (Some(5), 0)),
+            ("limit 5 offset 2;", (Some(5), 2)),
+            ("LIMIT 5;", (Some(5), 0)),
+            ("OFFSET 2 ROWS", (None, 2)),
+            ("LIMIT ALL", (None, 0)),
+            ("WHERE a = 1 FETCH FIRST 1 ROW ONLY", (Some(1), 0)),
+            (
+                "ORDER BY a OFFSET 3 ROWS FETCH NEXT 7 ROWS ONLY",
+                (Some(7), 3),
+            ),
+            ("WHERE a = 'LIMIT x'", (None, 0)),
+            ("FETCH FIRST ROW ONLY", (Some(1), 0)),
+            ("WHERE a = 5 -- LIMIT 1", (None, 0)),
+        ] {
+            assert_eq!(read(tail).unwrap(), expected, "{tail}");
+        }
+        for tail in [
+            "LIMIT -1",
+            "LIMIT 1.5",
+            "LIMIT '1'",
+            "LIMIT abc",
+            "LIMIT 1 + 1",
+            "LIMIT 99999999999999999999999",
+            "LIMIT 1 OFFSET x",
+            "OFFSET -1",
+            "LIMIT 1, 2",
+            "FETCH FIRST 1 ROW WITH TIES",
+            "FETCH FIRST 10 PERCENT ROWS ONLY",
+            "LIMIT 1 FETCH FIRST 2 ROWS ONLY",
+        ] {
+            assert!(read(tail).unwrap_err().is::<InvalidQueryInput>(), "{tail}");
+        }
+        for tail in ["FETCH FIRST 1 ROW ONLY", ";", "ORDER BY b;"] {
+            let sql = format!("SELECT * FROM t WHERE a = 1 {tail}").replace(" ;", ";");
+            let read = sql_parsing::extract_where(&sql).unwrap().2;
+            assert_eq!(read.len(), 1, "{sql}");
+        }
+        let order = sql_parsing::extract_order_by("SELECT * FROM t ORDER BY b;");
+        assert_eq!(order[0].column, "b");
     }
 
     #[test]

@@ -248,7 +248,7 @@ pub struct ParameterBinding {
     pub position: usize,
 }
 
-/// A prepared statement with parsed query and optimized plan
+/// A prepared statement with its parsed query
 #[derive(Debug)]
 pub struct PreparedStatement {
     /// Unique statement ID
@@ -257,8 +257,6 @@ pub struct PreparedStatement {
     pub original_sql: String,
     /// Parsed federated query (Arc for sharing without Clone)
     pub parsed_query: Arc<FederatedQuery>,
-    /// Optimized query plan (Arc for sharing without Clone)
-    pub optimized_plan: Arc<FederatedQueryPlan>,
     /// Parameter bindings extracted from the SQL
     pub parameter_bindings: Vec<ParameterBinding>,
     /// Creation timestamp
@@ -273,7 +271,6 @@ impl Clone for PreparedStatement {
             id: self.id.clone(),
             original_sql: self.original_sql.clone(),
             parsed_query: Arc::clone(&self.parsed_query),
-            optimized_plan: Arc::clone(&self.optimized_plan),
             parameter_bindings: self.parameter_bindings.clone(),
             created_at: self.created_at,
             execution_count: self.execution_count,
@@ -282,12 +279,12 @@ impl Clone for PreparedStatement {
 }
 
 impl PreparedStatement {
-    /// Create a new prepared statement
+    /// Create a new prepared statement. It is parsed here and planned when it runs: most
+    /// statements are no federated queries, and a plan needs the values of the parameters.
     pub fn new(
         id: PreparedStatementId,
         sql: &str,
         parser: &FederatedParser,
-        optimizer: &CrossModelOptimizer,
     ) -> PreparedResult<Self> {
         // Extract parameter bindings from the SQL
         let (parameter_bindings, normalized_sql) = Self::extract_parameters(sql)?;
@@ -297,16 +294,10 @@ impl PreparedStatement {
             .parse(&normalized_sql)
             .map_err(|e| PreparedStatementError::ParseError(e.to_string()))?;
 
-        // Optimize the query plan
-        let optimized_plan = optimizer
-            .optimize(&parsed_query)
-            .map_err(|e| PreparedStatementError::OptimizationError(e.to_string()))?;
-
         Ok(Self {
             id,
             original_sql: sql.to_string(),
             parsed_query: Arc::new(parsed_query),
-            optimized_plan: Arc::new(optimized_plan),
             parameter_bindings,
             created_at: Instant::now(),
             execution_count: 0,
@@ -551,7 +542,7 @@ impl PreparedStatementCache {
         }
 
         let id = self.generate_id();
-        let statement = PreparedStatement::new(id.clone(), sql, &self.parser, &self.optimizer)?;
+        let statement = PreparedStatement::new(id.clone(), sql, &self.parser)?;
 
         let cached = CachedStatement {
             statement,
@@ -697,20 +688,12 @@ impl PreparedStatementCache {
         }
     }
 
-    /// Get the optimized query plan for a prepared statement
+    /// The federated plan of a prepared statement as it stands, without values for its
+    /// parameters. An error if the federated route cannot plan it.
     pub fn get_plan(&self, id: &str) -> PreparedResult<Arc<FederatedQueryPlan>> {
-        let entry = self
-            .cache
-            .get(id)
-            .ok_or_else(|| PreparedStatementError::NotFound(id.to_string()))?;
-
-        if entry.is_expired() {
-            drop(entry);
-            self.cache.remove(id);
-            return Err(PreparedStatementError::Expired(id.to_string()));
-        }
-
-        Ok(Arc::clone(&entry.statement.optimized_plan))
+        let plan = self.optimizer.optimize(self.get_parsed_query(id)?.as_ref());
+        plan.map(Arc::new)
+            .map_err(|e| PreparedStatementError::OptimizationError(e.to_string()))
     }
 
     /// Get the parsed query for a prepared statement

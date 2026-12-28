@@ -634,8 +634,7 @@ query = """
 SELECT v.id, v.score, d.document
 FROM VECTOR_SEARCH('code_embeddings', ?, 10) v
 JOIN DOCUMENT_QUERY('code_files', '{"language": "python"}') d
-ON v.metadata.file_id = d.id
-WHERE v.metadata.language = 'python'
+ON v.id = d.id
 """
 
 results = client.execute_federated_sql(
@@ -660,9 +659,9 @@ SELECT
     d.document as doc_data
 FROM GRAPH_QUERY('code_graph', 'MATCH (n)-[r:IMPORTS]->(m) RETURN n, r, m') g
 JOIN VECTOR_SEARCH('code_embeddings', ?, 10) v
-ON g.node_id = v.id
+ON g.id = v.id
 JOIN DOCUMENT_QUERY('code_files', '{}') d
-ON v.metadata.file_path = d.id
+ON v.id = d.id
 """
 
 results = client.execute_federated_sql(

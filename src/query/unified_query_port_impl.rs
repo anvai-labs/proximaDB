@@ -36,8 +36,10 @@ use proximadb_search_types::sql_value_filter::proxima_value_to_filter_literal as
 use tracing::{debug, info};
 
 use crate::catalog::CatalogManager;
+use crate::proto::proximadb_v1::{DocFilterOperator, sql_value};
 use crate::query::authority_context::{AuthoritySource, resolve_catalog_authority_context};
 use crate::query::explain::StorageAuthorityExplanation;
+use crate::query::federated::write_document_condition;
 use crate::query::multimodal::plan::PlanContext;
 use crate::query::prepared::statement::{
     escape_sql_text, float_sql_literal, sql_quote, vector_literal_text,
@@ -243,26 +245,28 @@ fn bind_federated_sql_parameters(query: &str, parameters: &[ProximaValue]) -> Re
     Ok(bound)
 }
 
-fn value_to_filter_literal(value: &Value) -> Option<String> {
+fn value_to_filter_value(value: &Value) -> Option<sql_value::Value> {
     match value {
-        Value::String(value) => Some(format!("\"{}\"", value.replace('"', "\\\""))),
-        Value::Integer(value) => Some(value.to_string()),
-        Value::Number(value) => Some(value.to_string()),
-        Value::Boolean(value) => Some(value.to_string()),
-        Value::Null => Some("null".to_string()),
+        Value::String(text) => Some(sql_value::Value::StringValue(text.clone())),
+        Value::Integer(number) => Some(sql_value::Value::Int64Value(*number)),
+        Value::Number(number) => Some(sql_value::Value::NumberValue(*number)),
+        Value::Boolean(truth) => Some(sql_value::Value::BoolValue(*truth)),
+        Value::Null => Some(sql_value::Value::NullValue(0)),
         _ => None,
     }
 }
 
-fn comparison_operator_to_filter(operator: &ComparisonOperator) -> Option<&'static str> {
+fn comparison_operator_to_filter(operator: &ComparisonOperator) -> Option<DocFilterOperator> {
     match operator {
-        ComparisonOperator::Eq => Some("="),
-        ComparisonOperator::Ne => Some("!="),
-        ComparisonOperator::Lt => Some("<"),
-        ComparisonOperator::Lte => Some("<="),
-        ComparisonOperator::Gt => Some(">"),
-        ComparisonOperator::Gte => Some(">="),
-        ComparisonOperator::Like | ComparisonOperator::Contains => Some("CONTAINS"),
+        ComparisonOperator::Eq => Some(DocFilterOperator::Eq),
+        ComparisonOperator::Ne => Some(DocFilterOperator::Ne),
+        ComparisonOperator::Lt => Some(DocFilterOperator::Lt),
+        ComparisonOperator::Lte => Some(DocFilterOperator::Lte),
+        ComparisonOperator::Gt => Some(DocFilterOperator::Gt),
+        ComparisonOperator::Gte => Some(DocFilterOperator::Gte),
+        ComparisonOperator::Like | ComparisonOperator::Contains => {
+            Some(DocFilterOperator::Contains)
+        }
         _ => None,
     }
 }
@@ -297,11 +301,10 @@ fn document_filter_from_select(select: &SelectStatement) -> Result<String> {
                         operator
                     )
                 })?;
-                let value = value_to_filter_literal(value).ok_or_else(|| {
+                let value = value_to_filter_value(value).ok_or_else(|| {
                     anyhow!("UQL document lowering only supports scalar filter values")
                 })?;
-                let field = path.strip_prefix("$.").unwrap_or(path);
-                parts.push(format!("{field} {op} {value}"));
+                parts.push(write_document_condition(path, op, value)?);
             }
             other => {
                 return Err(anyhow!(
@@ -1914,7 +1917,7 @@ mod tests {
 
         assert_eq!(
             sql,
-            "SELECT * FROM DOCUMENT_QUERY('orders', 'status = \"pending\"') LIMIT 5"
+            "SELECT * FROM DOCUMENT_QUERY('orders', '$.status = ''pending''') LIMIT 5"
         );
     }
 
@@ -2108,6 +2111,34 @@ mod tests {
             sql,
             "SELECT * FROM VECTOR_SEARCH('embeddings', '[0.1,0.2,0.3]', 5)"
         );
+    }
+
+    /// The document filter that UQL writes reads back as the value it was given.
+    #[test]
+    fn a_uql_value_with_quotes_survives_the_document_filter() {
+        for (value, quote) in [
+            ("say \"x\"", '\''),
+            ("a <> \"b\" AND c", '\''),
+            ("it's", '"'),
+            ("back\\slash", '\''),
+        ] {
+            let sql = format!("SELECT * FROM document.notes WHERE title = {quote}{value}{quote}");
+            let UQLStatement::Select(select) = UQLParser::new().parse(&sql).expect(value) else {
+                panic!("{value}: no SELECT");
+            };
+            let written = document_filter_from_select(&select).expect(value);
+            let read = crate::query::federated::parse_document_filter(&written)
+                .unwrap_or_else(|error| panic!("{value}: {error}"))
+                .unwrap_or_else(|| panic!("{value}: no condition"));
+            let found = read.conditions[0]
+                .value
+                .as_ref()
+                .and_then(|v| v.value.as_ref());
+            assert!(
+                matches!(found, Some(crate::proto::proximadb_v1::sql_value::Value::StringValue(text)) if text == value),
+                "{value}: {found:?}"
+            );
+        }
     }
 
     #[test]

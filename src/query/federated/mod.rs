@@ -65,7 +65,7 @@
 //!
 //! ```sql
 //! -- Query recent logs
-//! SELECT * FROM LOGS('production') WHERE timestamp > now() - interval '1h';
+//! SELECT * FROM LOGS('production') WHERE level = 'ERROR';
 //!
 //! -- Query metrics
 //! SELECT * FROM METRICS('system') WHERE metric_name = 'cpu_usage';
@@ -119,11 +119,13 @@
 //!   -d '{"query": "SELECT * FROM VECTOR_SEARCH('embeddings', '[0.1, 0.2]', 10)"}'
 //! ```
 
+mod document_filter;
 pub mod execution;
 pub mod optimizer;
 pub use proximadb_query_fusion::parser;
 
 // Re-exports
+pub use document_filter::{parse_document_filter, write_document_condition};
 pub use execution::{ExecutionResult, FederatedExecutor};
 pub use optimizer::{CrossModelOptimizer, FederatedQueryPlan, PlanNode};
 pub use parser::{FederatedParser, FederatedQuery, QueryType};

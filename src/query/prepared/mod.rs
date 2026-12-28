@@ -18,8 +18,8 @@
 //! │  ┌─────────────────────────────────────────────────────┐    │
 //! │  │           DashMap<StatementId, CachedStatement>     │    │
 //! │  │                                                      │    │
-//! │  │  id_1: {parsed_query, optimized_plan, bindings, ttl}│    │
-//! │  │  id_2: {parsed_query, optimized_plan, bindings, ttl}│    │
+//! │  │  id_1: {parsed_query, bindings, ttl}                │    │
+//! │  │  id_2: {parsed_query, bindings, ttl}                │    │
 //! │  │  ...                                                 │    │
 //! │  └─────────────────────────────────────────────────────┘    │
 //! │                                                              │

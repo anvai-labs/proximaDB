@@ -11,16 +11,20 @@
 
 use anyhow::{Result, anyhow};
 use proximadb_query::graph_lowering::describe_supported_graph_query;
+use proximadb_runtime::InvalidQueryInput;
 use std::collections::HashMap;
 
+use super::document_filter::{parse_document_filter, write_document_condition};
 use super::parser::{
     FederatedQuery, QueryTarget, QueryType, SqlExtension, TargetModelType, VectorQuery,
 };
+use crate::proto::proximadb_v1::{DocFilterOperator, sql_value};
 use crate::query::capability::{Capability, CapabilitySet};
 use crate::storage::multimodel::ModelType;
 use proximadb_kernel::error::VectorDBError;
 
 mod sql_parsing;
+use sql_parsing::NamedSource;
 pub(crate) mod vector_query_parsing;
 
 pub mod cached_plan_builder;
@@ -2282,6 +2286,29 @@ pub struct CrossModelOptimizer {
     predicate_selectivity_policy: PredicateSelectivityPolicy,
 }
 
+/// The predicate as a comparison of a document filter; `None` when that has no form for it.
+pub(crate) fn document_comparison(
+    predicate: &Predicate,
+) -> Option<(DocFilterOperator, sql_value::Value)> {
+    let operator = match predicate.op {
+        PredicateOp::Eq => DocFilterOperator::Eq,
+        PredicateOp::Ne => DocFilterOperator::Ne,
+        PredicateOp::Lt => DocFilterOperator::Lt,
+        PredicateOp::Le => DocFilterOperator::Lte,
+        PredicateOp::Gt => DocFilterOperator::Gt,
+        PredicateOp::Ge => DocFilterOperator::Gte,
+        _ => return None,
+    };
+    let value = match &predicate.value {
+        PredicateValue::String(text) => sql_value::Value::StringValue(text.clone()),
+        PredicateValue::Int(number) => sql_value::Value::Int64Value(*number),
+        PredicateValue::Float(number) => sql_value::Value::NumberValue(*number),
+        PredicateValue::Bool(truth) => sql_value::Value::BoolValue(*truth),
+        PredicateValue::List(_) | PredicateValue::Null => return None,
+    };
+    Some((operator, value))
+}
+
 impl CrossModelOptimizer {
     /// Create a new optimizer
     pub fn new() -> Self {
@@ -3052,7 +3079,7 @@ impl CrossModelOptimizer {
             return Ok(sub_plans.remove(0));
         }
 
-        if query.sql.to_uppercase().contains("LATERAL") {
+        if sql_parsing::is_lateral(&query.sql)? {
             let mut result = sub_plans.remove(0);
             for right in sub_plans {
                 let correlation = Self::collect_correlations(&right);
@@ -3119,21 +3146,162 @@ impl CrossModelOptimizer {
         self.apply_sql_clauses(plan, query)
     }
 
+    /// The sources below the joins of `plan`.
+    fn collect_sources<'a>(plan: &'a PlanNode, sources: &mut Vec<&'a PlanNode>) {
+        match &plan.node_type {
+            PlanNodeType::HashJoin { left, right, .. }
+            | PlanNodeType::IndexJoin { left, right, .. }
+            | PlanNodeType::NestedLoopJoin {
+                outer: left,
+                inner: right,
+                ..
+            } => {
+                Self::collect_sources(left, sources);
+                Self::collect_sources(right, sources);
+            }
+            _ => sources.push(plan),
+        }
+    }
+
+    /// True if the plan reads what `FROM` names, each as often, and nothing else. The parser
+    /// finds the sources in the text: it misses a table, and takes a function in a comment
+    /// or a text. So the functions it found have to stand where `FROM` has them.
+    fn plan_reads(query: &FederatedQuery, sources: &[&PlanNode], named: &[NamedSource]) -> bool {
+        let found: Vec<_> = query
+            .extensions
+            .iter()
+            .zip(&query.extension_positions)
+            .filter(|(extension, _)| !matches!(extension, SqlExtension::VectorDistance { .. }))
+            .map(|(_, position)| sql_parsing::location(&query.sql, *position))
+            .collect();
+        let places = named.iter().filter_map(|name| match name {
+            NamedSource::Function(_, place) => Some(Some(*place)),
+            NamedSource::Table(_) => None,
+        });
+        if !places.eq(found) {
+            return false;
+        }
+        let mut named: Vec<_> = named.iter().collect();
+        sources.iter().all(|source| {
+            let (function, table) = match &source.node_type {
+                PlanNodeType::Scan { target, .. } => (None, Some(target)),
+                // A search by `<->` reads a table, one by the function names none.
+                PlanNodeType::VectorSearch { collection, .. } => {
+                    (Some("VECTOR_SEARCH"), Some(collection))
+                }
+                PlanNodeType::RerankSearch { .. } => (Some("RERANK"), None),
+                PlanNodeType::GraphTraversal { .. } => (Some("GRAPH_QUERY"), None),
+                PlanNodeType::DocumentQuery { .. } => (Some("DOCUMENT_QUERY"), None),
+                PlanNodeType::ObservabilityQuery { query_type, .. } => match query_type {
+                    ObservabilityQueryType::Logs => (Some("LOGS"), None),
+                    ObservabilityQueryType::Metrics => (Some("METRICS"), None),
+                    ObservabilityQueryType::Traces => (Some("TRACES"), None),
+                },
+                _ => return false,
+            };
+            let is_function =
+                |name: &&NamedSource| matches!(name, NamedSource::Function(name, _) if Some(name.as_str()) == function);
+            let is_table = |name: &&NamedSource| {
+                matches!((name, table), (NamedSource::Table(name), Some(table))
+                    if name.eq_ignore_ascii_case(table.trim_end_matches(';')))
+            };
+            let found = named.iter().position(is_function);
+            let found = found.or_else(|| named.iter().position(is_table));
+            found.map(|index| named.swap_remove(index)).is_some()
+        }) && named.is_empty()
+    }
+
+    /// The ones of `columns` that `column` could mean: those with this name in small or
+    /// capital letters, or else all that the executor can take for it. `*` is any column,
+    /// and the executor takes `node_id` for `id`.
+    fn columns_meant<'a>(columns: &'a [String], column: &str) -> Vec<&'a String> {
+        let is_exact = |known: &&String| known.eq_ignore_ascii_case(column);
+        let exact: Vec<_> = columns.iter().filter(is_exact).collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        let name = Self::normalize_column_name(column);
+        let is_meant = |known: &&String| {
+            let known_name = Self::normalize_column_name(known);
+            known_name == "*"
+                || known_name.eq_ignore_ascii_case(name)
+                || (name.eq_ignore_ascii_case("id") && known.eq_ignore_ascii_case("node_id"))
+        };
+        columns.iter().filter(is_meant).collect()
+    }
+
+    /// The name of the join key `key` in the source that `plan` reads, so that the source
+    /// keeps the column: a graph calls it `node_id` or `a.id`. Sources that are joined
+    /// already have one each, with the same value.
+    fn join_key_column(plan: &PlanNode, key: &str) -> String {
+        let meant = Self::columns_meant(&plan.output_columns, key);
+        let column = meant.into_iter().find(|column| *column != "*");
+        column.map_or_else(|| key.to_string(), Clone::clone)
+    }
+
+    fn has_exact_column(columns: &[String], column: &str) -> bool {
+        columns
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(column))
+    }
+
     #[allow(clippy::nonminimal_bool)]
     fn apply_sql_clauses(&self, mut plan: PlanNode, query: &FederatedQuery) -> Result<PlanNode> {
         let has_distinct = sql_parsing::select_has_distinct(&query.sql);
-        if sql_parsing::find_top_level_keyword(&query.sql, "UNION").is_some() {
-            return Err(anyhow!(
-                "UNION queries are not yet supported in federated SQL execution"
-            ));
+        let (named, name, predicates) = sql_parsing::extract_where(&query.sql)?;
+        let mut sources = Vec::new();
+        Self::collect_sources(&plan, &mut sources);
+        if !Self::plan_reads(query, &sources, &named) {
+            let named: Vec<_> = named.iter().map(ToString::to_string).collect();
+            return Err(InvalidQueryInput(format!(
+                "Unsupported FROM: the query would not read exactly what it names ({})",
+                named.join(", ")
+            ))
+            .into());
         }
-        if sql_parsing::find_top_level_keyword(&query.sql, "HAVING").is_some() {
-            return Err(anyhow!(
-                "HAVING is not yet supported in federated SQL execution"
-            ));
+        let columns: Vec<_> = sources.iter().map(|s| s.output_columns.clone()).collect();
+        // Without `LATERAL` the sources are joined by the `id` of each.
+        if columns.len() > 1
+            && !sql_parsing::is_lateral(&query.sql)?
+            && let Some(unclear) = columns
+                .iter()
+                .find(|c| Self::columns_meant(c, "id").len() != 1)
+        {
+            return Err(InvalidQueryInput(format!(
+                "Unsupported JOIN by id: the columns ({}) of one source have none, or more than one",
+                unclear.join(", ")
+            ))
+            .into());
         }
-
-        if let Some(predicate) = sql_parsing::extract_where_predicate(&query.sql) {
+        // The name of the one source of a query: `d.n` is its column `n`.
+        let source_name = match (name, query.extensions.as_slice()) {
+            (Some(name), _) => name,
+            (None, [SqlExtension::DocumentQuery { collection, .. }]) => collection.clone(),
+            _ => String::new(),
+        };
+        for mut predicate in predicates {
+            if let [columns] = columns.as_slice()
+                && !Self::has_exact_column(columns, &predicate.column)
+                && let Some((source, column)) = predicate.column.split_once('.')
+                && source.eq_ignore_ascii_case(&source_name)
+            {
+                predicate.column = column.to_string();
+            }
+            // A joined row does not keep the names of its sources, and a graph can return
+            // `a.name` and `b.name`. A field of a document is no column of its source.
+            let meant: usize = columns
+                .iter()
+                .map(|columns| Self::columns_meant(columns, &predicate.column).len())
+                .sum();
+            if meant > 1 || (meant == 0 && columns.len() > 1) {
+                return Err(InvalidQueryInput(format!(
+                    "Column '{}' in WHERE is ambiguous or unknown: {meant} columns of {} sources \
+                     may be meant",
+                    predicate.column,
+                    columns.len()
+                ))
+                .into());
+            }
             let output_columns = plan.output_columns.clone();
             let estimated_cost = plan.estimated_cost * 1.05;
             let estimated_rows = plan.estimated_rows;
@@ -3299,8 +3467,9 @@ impl CrossModelOptimizer {
             };
         }
 
-        let (limit, offset) = sql_parsing::extract_limit_offset(&query.sql);
-        if let Some(limit) = limit {
+        let (limit, offset) = sql_parsing::extract_limit_offset(&query.sql)?;
+        if limit.is_some() || offset > 0 {
+            let limit = limit.unwrap_or(usize::MAX);
             let output_columns = plan.output_columns.clone();
             let estimated_cost = plan.estimated_cost;
             let estimated_rows = plan.estimated_rows.min(limit as u64);
@@ -3616,7 +3785,7 @@ impl CrossModelOptimizer {
                 let correlation = Self::collect_correlations(&right);
                 result = PlanNode {
                     id: self.next_id(),
-                    node_type: if query.sql.to_uppercase().contains("LATERAL") {
+                    node_type: if sql_parsing::is_lateral(&query.sql)? {
                         PlanNodeType::NestedLoopJoin {
                             outer: Box::new(result),
                             inner: Box::new(right),
@@ -3666,17 +3835,16 @@ impl CrossModelOptimizer {
     fn push_predicates(&self, plan: PlanNode) -> Result<PlanNode> {
         match plan.node_type {
             PlanNodeType::Filter { input, predicate } => {
-                // Try to push the predicate into the input node
-                let pushed = self.try_push_predicate_into(*input, predicate.clone())?;
+                // The filters below go first, so that each can reach the scan.
+                let input = self.push_predicates(*input)?;
+                let pushed = self.try_push_predicate_into(input, predicate.clone())?;
                 if pushed.predicate_pushed {
                     Ok(pushed.node)
                 } else {
-                    // Could not push, keep filter as-is but optimize input
-                    let optimized_input = self.push_predicates(pushed.node)?;
                     Ok(PlanNode {
                         id: self.next_id(),
                         node_type: PlanNodeType::Filter {
-                            input: Box::new(optimized_input),
+                            input: Box::new(pushed.node),
                             predicate,
                         },
                         estimated_cost: plan.estimated_cost,
@@ -3909,23 +4077,45 @@ impl CrossModelOptimizer {
                 filter,
                 source_alias,
             } => {
-                // Document queries can have filters pushed into them
-                if self.predicate_references_target(&predicate, collection) {
-                    let new_filter = match filter {
-                        Some(existing) => Some(format!(
-                            "({}) AND ({})",
-                            existing,
-                            self.predicate_to_string(&predicate)
-                        )),
-                        None => Some(self.predicate_to_string(&predicate)),
-                    };
+                let column = predicate.column.as_str();
+                // `document.n` is the field `n` of the column `document`.
+                let field = match column.split_once('.') {
+                    Some((first, rest)) if first.eq_ignore_ascii_case("document") => rest,
+                    _ => column,
+                };
+                // Columns of the result, not fields of a document.
+                let is_result_column = ["id", "document"]
+                    .iter()
+                    .any(|name| column.eq_ignore_ascii_case(name));
+                let given = filter.as_deref().unwrap_or_default();
+                let joined = match parse_document_filter(given) {
+                    // The scan reports the filter that it cannot read.
+                    Err(_) => None,
+                    Ok(_) if is_result_column => None,
+                    Ok(read) => {
+                        // Only the source knows the field, so no filter above it can do this.
+                        let pushed =
+                            Self::document_filter_text(field, &predicate).ok_or_else(|| {
+                                InvalidQueryInput(format!(
+                                    "Unsupported WHERE condition on the document field '{field}': \
+                                     {:?} with {:?}",
+                                    predicate.op, predicate.value
+                                ))
+                            })?;
+                        Some(match read {
+                            None => pushed,
+                            Some(_) => format!("{given} AND {pushed}"),
+                        })
+                    }
+                };
+                if let Some(new_filter) = joined {
                     let selectivity = self.estimate_predicate_selectivity(&predicate);
                     Ok(PredicatePushResult {
                         node: PlanNode {
                             id: self.next_id(),
                             node_type: PlanNodeType::DocumentQuery {
                                 collection: collection.clone(),
-                                filter: new_filter,
+                                filter: Some(new_filter),
                                 source_alias: source_alias.clone(),
                             },
                             estimated_cost: node.estimated_cost * selectivity,
@@ -4004,6 +4194,23 @@ impl CrossModelOptimizer {
                     predicate_pushed: false,
                 })
             }
+            // Two filters in a row hold in any order.
+            PlanNodeType::Filter {
+                input,
+                predicate: kept,
+            } => {
+                let pushed = self.try_push_predicate_into(*input.clone(), predicate)?;
+                Ok(PredicatePushResult {
+                    predicate_pushed: pushed.predicate_pushed,
+                    node: PlanNode {
+                        node_type: PlanNodeType::Filter {
+                            input: Box::new(pushed.node),
+                            predicate: kept.clone(),
+                        },
+                        ..node
+                    },
+                })
+            }
             _ => Ok(PredicatePushResult {
                 node,
                 predicate_pushed: false,
@@ -4034,44 +4241,11 @@ impl CrossModelOptimizer {
         }
     }
 
-    /// Convert predicate to string representation
-    fn predicate_to_string(&self, predicate: &Predicate) -> String {
-        let op_str = match predicate.op {
-            PredicateOp::Eq => "=",
-            PredicateOp::Ne => "!=",
-            PredicateOp::Lt => "<",
-            PredicateOp::Le => "<=",
-            PredicateOp::Gt => ">",
-            PredicateOp::Ge => ">=",
-            PredicateOp::Like => "LIKE",
-            PredicateOp::In => "IN",
-            PredicateOp::IsNull => "IS NULL",
-            PredicateOp::IsNotNull => "IS NOT NULL",
-            PredicateOp::Between => "BETWEEN",
-        };
-
-        let value_str = match &predicate.value {
-            PredicateValue::String(s) => format!("'{}'", s),
-            PredicateValue::Int(i) => i.to_string(),
-            PredicateValue::Float(f) => f.to_string(),
-            PredicateValue::Bool(b) => b.to_string(),
-            PredicateValue::Null => "NULL".to_string(),
-            PredicateValue::List(values) => {
-                let items: Vec<String> = values
-                    .iter()
-                    .map(|v| match v {
-                        PredicateValue::String(s) => format!("'{}'", s),
-                        PredicateValue::Int(i) => i.to_string(),
-                        PredicateValue::Float(f) => f.to_string(),
-                        PredicateValue::Bool(b) => b.to_string(),
-                        _ => "?".to_string(),
-                    })
-                    .collect();
-                format!("({})", items.join(", "))
-            }
-        };
-
-        format!("{} {} {}", predicate.column, op_str, value_str)
+    /// The predicate on `field` as filter text of a document query; `None` when that
+    /// text has no form for it.
+    fn document_filter_text(field: &str, predicate: &Predicate) -> Option<String> {
+        let (operator, value) = document_comparison(predicate)?;
+        write_document_condition(field, operator, value).ok()
     }
 
     // ========================================================================
@@ -4460,6 +4634,15 @@ impl CrossModelOptimizer {
                 join_keys,
                 join_type,
             } => {
+                let join_keys: Vec<_> = join_keys
+                    .iter()
+                    .map(|(left_key, right_key)| {
+                        (
+                            Self::join_key_column(&left, left_key),
+                            Self::join_key_column(&right, right_key),
+                        )
+                    })
+                    .collect();
                 // Collect columns needed from each side
                 let mut left_required: Vec<String> = if required.contains(&"*".to_string()) {
                     left.output_columns.clone()
@@ -4527,8 +4710,12 @@ impl CrossModelOptimizer {
             PlanNodeType::Filter { input, predicate } => {
                 // Include columns from predicate in required set
                 let mut extended_required = required.to_vec();
-                if !extended_required.contains(&predicate.column) {
-                    extended_required.push(predicate.column.clone());
+                // `v.score` is the column `score` of a source below.
+                let name = Self::normalize_column_name(&predicate.column);
+                for column in [predicate.column.as_str(), name] {
+                    if !extended_required.iter().any(|known| known == column) {
+                        extended_required.push(column.to_string());
+                    }
                 }
 
                 let input = self.push_projections_with_required(*input, &extended_required)?;

@@ -1,0 +1,66 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-EMBFILTER-1: the filter of an embedded vector search takes equality only
+
+:status: Open
+:owner: embedded
+:created: 2026-12-27
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open. Nothing is built.** An unsupported filter is an error since 2026-12-27; before that it was ignored.
+| Component | `equality_filter` (`crates/binding/proximadb-embedded/src/equality_filter.rs`), `search_with_mode`
+|===
+
+== Defect
+
+`search` and `search_with_mode` of the embedded library take `field = value` joined with `AND`. A
+range, `!=` or `CONTAINS` is an error, although the parser reads it. `IN` and `OR` are errors in
+`query_documents` too. REST search takes typed filters with all of these except `OR`.
+
+== Forms still to reach
+
+The owner's rule (2026-12-27): a fault is fixed by the behaviour that the surface promises, not by a
+limit on the user. So each error below is a step, not the end. The error names the clause.
+
+[cols="2,2,3", options="header"]
+|===
+| Form | Today in `query_documents` and `DOCUMENT_QUERY` | What a user writes until then
+| `a IS NULL`, `a IS NOT NULL`, `a = NULL` | Error | There is no form yet for a field that is absent or NULL
+| `NOT a = 1` | Error | `a != 1`
+| `(a > 5)`, `a IN (1, 2)`, `a LIKE 'x%'` | Error | No parentheses, lists or patterns; `CONTAINS` looks for a member of a list, not for a part of a text
+| `a = 1 OR b = 2` | Error | Two queries
+| `day < '2026-12-27'`, `t > 'm'` | Error | `<` to `>=` compare numbers; there is no order of texts yet
+| `1=1 AND a = 2` | Read as a field named `1` | `a = 2`; only the whole text `1=1` means no condition
+| `a = two words`, `a = x(1)` | Error | `a = 'two words'`, `a = 'x(1)'`
+| Ranges, `!=`, `CONTAINS` in a vector search of the embedded library | Error | REST search takes them as typed filters
+|===
+
+== Direction
+
+The error is the interim state. The target is that the filter does what its text says.
+
+`parse_document_filter` (`src/query/federated/document_filter.rs`) reads the text for this search,
+for `query_documents` and for `DOCUMENT_QUERY`. It is its own reader: a JSON path is no SQL, and the
+tokenizer of the SQL frontend was tried and dropped. It refuses `$._id`, reads `/*! ... */` as text
+of the filter, and rewrites what stands in brackets. A larger grammar has to handle these three
+itself.
+
+`document_filter_to_filter_expression` turns its result into the filter that a search takes. The
+exact mode passes equality pairs today; it needs to pass the other operators as well.
+
+== Also open
+
+`EmbeddedAdapter.search` of the Python client logs any error of the library and answers with an empty
+list. A filter it cannot write is a `ValueError`; every other failure still looks like "no match".
+
+Found by reading, not run:
+
+* With `enable_axis_indexes` on (it is off by default), a filtered search without a hit may fall back to the
+  hits of an index lookup that did not apply the filter (`execute_unified_plan`,
+  `src/services/operations/vectors/legacy.rs`). `search_filter_test.rs` runs with the setting off.
+* `facade/strategies/distributed.rs` has a parser of its own for one comparison, used only with
+  `force_path = "distributed"`. It reads `a = 1 AND b = 2` as the text `1 AND b = 2`.
+* `parse_document_query_function` of the document strategy in the query facade cuts the quotes off its
+  arguments without decoding them, so a valid filter with quotes can be refused there.

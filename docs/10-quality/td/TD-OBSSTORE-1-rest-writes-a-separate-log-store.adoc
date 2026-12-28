@@ -23,6 +23,9 @@ Observed on 2026-12-22 by `table_functions_read_only_the_request_tenants_resourc
 (`tests/search_collection_tenant_scope_e2e.rs`), whose `LOGS` and AQL rows expect no data for the
 owner either.
 
+Observed again on 2026-12-27 through `POST /api/v2/query` with a namespace that does not exist: `LOGS` and
+`METRICS` answer 500, a server error for a caller's mistake, and `TRACES` answers an empty list.
+
 == Acceptance
 
 * REST uses `SharedServices::observability_service`, as the document routes use the shared

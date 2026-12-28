@@ -63,6 +63,7 @@
 
 // Multi-process coordination
 pub mod coordination;
+mod equality_filter;
 
 /// Read-only published-catalog bootstrap, independent of writer services.
 pub mod catalog_follower;
@@ -1804,9 +1805,9 @@ impl EmbeddedProximaDB {
         collection: &str,
         query_vector: Vec<f32>,
         top_k: usize,
-        _filter: Option<&str>,
+        filter: Option<&str>,
     ) -> Result<Vec<EmbeddedSearchResult>, Box<dyn std::error::Error + Send + Sync>> {
-        self.search_with_mode(collection, query_vector, top_k, _filter, None)
+        self.search_with_mode(collection, query_vector, top_k, filter, None)
     }
 
     /// Search for similar vectors with explicit search mode
@@ -1815,7 +1816,8 @@ impl EmbeddedProximaDB {
     /// * `collection` - Name of the collection to search
     /// * `query_vector` - Query vector
     /// * `top_k` - Number of results to return
-    /// * `filter` - Optional filter expression
+    /// * `filter` - Optional equality filter on metadata, e.g. `color = 'red' AND year = 2026`.
+    ///   Text needs quotes, a number does not. Anything else is an error
     /// * `search_mode` - Search mode: "exact", "approximate", or "adaptive"
     ///   - "exact": 100% recall, searches all partitions (default)
     ///   - "approximate": Faster search using IVF-style partition pruning
@@ -1842,55 +1844,37 @@ impl EmbeddedProximaDB {
         filter: Option<&str>,
         search_mode: Option<&str>,
     ) -> Result<Vec<EmbeddedSearchResult>, Box<dyn std::error::Error + Send + Sync>> {
-        // Parse filter into (field, value) predicate pairs and push them to the storage
-        // layer via VectorSearchRequest.filters — the SST engine applies predicate pushdown
-        // during ANN search, so top_k already reflects post-filter cardinality.
-        let predicates = filter
-            .map(proximadb_embedded_common::parse_vector_filter)
+        // One filter for every mode; the engine applies it, so `top_k` counts
+        // rows that match.
+        let filter = filter
+            .map(equality_filter::equality_filter)
+            .transpose()?
             .unwrap_or_default();
-        let fetch_k = top_k; // No over-fetch: filter is enforced at data layer by SST engine
+        // The collection the library's tenant resolves (TD-COLLNAME-1 PR-2: see
+        // `vector_ops_identifier`). The query adapter of the exact mode runs as
+        // internal execution, whose name lookup is the default tenant's.
+        let target = self
+            .runtime
+            .block_on(self.vector_ops_identifier(collection))
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                self.metrics_collector.record_error();
+                Box::new(std::io::Error::other(e.to_string()))
+            })?;
+        // Such a search still runs: a wrong collection or vector is an error.
+        let limit = if filter.contradicts_itself { 0 } else { top_k };
 
         if matches!(search_mode, None | Some("exact")) {
             let start = std::time::Instant::now();
 
-            // Build SqlValue filter map for the query adapter.
-            let filter_map: std::collections::HashMap<
-                String,
-                proximadb::proto::proximadb_v1::SqlValue,
-            > = predicates
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        proximadb::proto::proximadb_v1::SqlValue {
-                            value: Some(
-                                proximadb::proto::proximadb_v1::sql_value::Value::StringValue(
-                                    v.clone(),
-                                ),
-                            ),
-                        },
-                    )
-                })
-                .collect();
-
             let result = self.runtime.block_on(async {
-                // The collection the library's tenant resolves
-                // (TD-COLLNAME-1 PR-2: see `vector_ops_identifier`). The query
-                // adapter runs as internal execution below, whose name lookup
-                // is the default tenant's.
-                let target = self.vector_ops_identifier(collection).await.map_err(
-                    |e| -> Box<dyn std::error::Error + Send + Sync> {
-                        Box::new(std::io::Error::other(e.to_string()))
-                    },
-                )?;
                 let request = proximadb::proto::proximadb_v1::VectorSearchRequest {
                     collection_id: target.into_owned(),
                     queries: vec![proximadb::proto::proximadb_v1::SearchQuery {
                         vector: query_vector,
-                        filters: filter_map,
+                        filters: filter.equal,
                         advanced_filter: None,
                     }],
-                    top_k: fetch_k as u32,
+                    top_k: top_k as u32,
                     include_fields: None,
                     search_params: None,
                     distance_metric_override: None,
@@ -1913,6 +1897,7 @@ impl EmbeddedProximaDB {
                         result_set
                             .results
                             .into_iter()
+                            .take(limit)
                             .map(|r| EmbeddedSearchResult {
                                 id: r.id,
                                 score: r.score as f32,
@@ -1945,6 +1930,7 @@ impl EmbeddedProximaDB {
         }
 
         use proximadb::core::search::SearchMode;
+        use proximadb::core::search::protocol_conversions::from_v1_simple_filters;
         use proximadb::services::operations::vectors::UnifiedSearchConfig;
 
         // Start timing for metrics
@@ -1973,21 +1959,19 @@ impl EmbeddedProximaDB {
             search_mode: mode,
             ..Default::default()
         };
+        let expression = (!filter.equal.is_empty())
+            .then(|| from_v1_simple_filters(&filter.equal))
+            .transpose()?;
 
         let result = self.runtime.block_on(async {
-            let target = self.vector_ops_identifier(collection).await.map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::other(e.to_string()))
-                },
-            )?;
             let results = self
                 .shared_services
                 .vector_operations_service
                 .unified_search_native(
                     &target,
                     query_vector,
-                    fetch_k,
-                    None,
+                    top_k,
+                    expression,
                     Some(config),
                     #[cfg(feature = "abac-policy")]
                     &ReadContext::system(
@@ -2003,6 +1987,7 @@ impl EmbeddedProximaDB {
             // Convert to embedded EmbeddedSearchResult format
             Ok(results
                 .into_iter()
+                .take(limit)
                 .map(|r| EmbeddedSearchResult {
                     id: r.id,
                     score: r.score,
@@ -4310,30 +4295,19 @@ impl EmbeddedProximaDB {
         filter: Option<&str>,
         limit: u32,
     ) -> Result<Vec<(String, serde_json::Value)>, Box<dyn std::error::Error + Send + Sync>> {
-        use proximadb::proto::proximadb_v1::DocumentFilter;
+        use proximadb::query::federated::parse_document_filter;
         use proximadb::storage::document::DocumentQueryParams;
 
         self.runtime.block_on(async {
             let doc_service = self.shared_services.document_service.clone();
 
-            // Parse filter expression into DocumentFilter
-            let doc_filter = if let Some(filter_str) = filter {
-                let conditions = Self::parse_document_filter(filter_str);
-                if conditions.is_empty() {
-                    None
-                } else {
-                    Some(DocumentFilter {
-                        conditions,
-                        or_filters: vec![],
-                        and_filters: vec![],
-                    })
-                }
-            } else {
-                None
+            let filter = match filter {
+                Some(text) => parse_document_filter(text)?,
+                None => None,
             };
 
             let params = DocumentQueryParams {
-                filter: doc_filter,
+                filter,
                 limit,
                 ..Default::default()
             };
@@ -5150,106 +5124,6 @@ impl EmbeddedProximaDB {
             );
         }
         serde_json::Value::Object(map)
-    }
-
-    /// Parse a simple filter expression into DocumentFilter conditions
-    fn parse_document_filter(
-        filter: &str,
-    ) -> Vec<proximadb::proto::proximadb_v1::DocFilterCondition> {
-        use proximadb::proto::proximadb_v1::{DocFilterCondition, DocFilterOperator};
-
-        let mut conditions = Vec::new();
-        if filter.trim().is_empty() {
-            return conditions;
-        }
-
-        // Split by AND for now (simplified parser)
-        let parts: Vec<&str> = filter.split(" AND ").collect();
-        for part in parts {
-            let part = part.trim();
-
-            // Try to parse operators: >=, <=, !=, =, >, <, CONTAINS
-            let operators = [">=", "<=", "!=", "=", ">", "<", "CONTAINS"];
-            for op_str in operators {
-                if let Some(op_pos) = part.find(op_str) {
-                    let path = part[..op_pos].trim().to_string();
-                    let value_str = part[op_pos + op_str.len()..].trim();
-
-                    let operator = match op_str {
-                        "=" => DocFilterOperator::Eq as i32,
-                        "!=" => DocFilterOperator::Ne as i32,
-                        ">" => DocFilterOperator::Gt as i32,
-                        ">=" => DocFilterOperator::Gte as i32,
-                        "<" => DocFilterOperator::Lt as i32,
-                        "<=" => DocFilterOperator::Lte as i32,
-                        "CONTAINS" => DocFilterOperator::Contains as i32,
-                        _ => DocFilterOperator::Eq as i32,
-                    };
-
-                    // Parse value
-                    let value = Self::parse_filter_value(value_str);
-
-                    conditions.push(DocFilterCondition {
-                        path,
-                        operator,
-                        value: Some(value),
-                        values: vec![], // Empty for non-IN operators
-                    });
-                    break;
-                }
-            }
-        }
-
-        conditions
-    }
-
-    /// Parse a value string into SqlValue
-    fn parse_filter_value(value_str: &str) -> proximadb::proto::proximadb_v1::SqlValue {
-        use proximadb::proto::proximadb_v1::{SqlValue, sql_value::Value};
-
-        let value_str = value_str.trim();
-
-        // Check for quoted string
-        if (value_str.starts_with('\'') && value_str.ends_with('\''))
-            || (value_str.starts_with('"') && value_str.ends_with('"'))
-        {
-            return SqlValue {
-                value: Some(Value::StringValue(
-                    value_str[1..value_str.len() - 1].to_string(),
-                )),
-            };
-        }
-
-        // Check for boolean
-        if value_str == "true" {
-            return SqlValue {
-                value: Some(Value::BoolValue(true)),
-            };
-        }
-        if value_str == "false" {
-            return SqlValue {
-                value: Some(Value::BoolValue(false)),
-            };
-        }
-
-        // Check for integer
-        if let Ok(i) = value_str.parse::<i64>() {
-            return SqlValue {
-                value: Some(Value::Int64Value(i)),
-            };
-        }
-
-        // Check for float
-        if let Ok(f) = value_str.parse::<f64>() {
-            return SqlValue {
-                value: Some(Value::NumberValue(f)),
-            };
-        }
-
-        // Default to string
-        SqlValue {
-            value: Some(Value::StringValue(value_str.to_string())),
-        }
     }
 
     fn property_filters_from_map(

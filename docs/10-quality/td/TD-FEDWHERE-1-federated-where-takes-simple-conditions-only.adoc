@@ -1,0 +1,106 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-FEDWHERE-1: the outer WHERE of a federated query takes simple conditions only
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-27). What is not read is an error since then; before that it was ignored.
+| Priority | **MEDIUM** — the `WHERE` is applied or refused. The other clauses below can still answer wrongly.
+| Component | `src/query/federated/optimizer/sql_parsing.rs`
+| Relates to | ADR-105 D8, TD-EMBFILTER-1, TD-FEDPATH-1, TD-FEDCAP-1
+|===
+
+== What is refused
+
+A federated query is SQL over a source such as `DOCUMENT_QUERY(...)`, `VECTOR_SEARCH(...)`, `LOGS(...)`,
+`METRICS(...)`, `TRACES(...)` or `GRAPH_QUERY(...)`. Its outer `WHERE` takes comparisons of a column with one
+value, `LIKE`, `IS NULL` and `IS NOT NULL`, joined with `AND`. These are errors that name the condition:
+
+* `OR`, `NOT`, `IN`, `BETWEEN`, parentheses, arithmetic, a comparison of two columns, one of two constants such
+  as `1 = 1`, and one with `NULL`.
+* `LIKE` with `ESCAPE` or a backslash, `NOT LIKE` and `ILIKE`.
+* `LIKE`, `IS NULL` and `IS NOT NULL` on a field of a document. The outer `WHERE` knows the columns of the source,
+  `id` and `document`. Only a simple comparison of a field can be handed to the source.
+* A column that two sources, or two columns of a graph (`a.name`, `b.name`), may mean. `right_score`, the name that a join
+  gives the second `score` in its answer, is refused too; it worked with `SELECT *`.
+* A quoted name with a sign of a path in it, such as `"a.b"` or `"a[0]"`.
+* `LIMIT` and `OFFSET` with anything but one whole number, and `FETCH FIRST` with `PERCENT` or `WITH TIES`.
+
+== What `FROM` takes
+
+This is the whole list; everything else is a 400 that names the form, with or without a `WHERE`:
+
+* One source: a table or a source function, with an alias or none.
+* Sources joined by `JOIN ... ON a.id = b.id`, where one side is the joined source. The plan joins by `id`, so each source
+  needs one column that can be meant by it. `LOGS`, `METRICS` and `TRACES` have none. For a graph write `g.id`, also for `node_id`.
+* With `LATERAL` before a source function: sources joined by a comma, `CROSS JOIN` or `JOIN ... ON true`. The plan pairs
+  every row with every row.
+
+Two sources need two names. Beside `FROM` a query takes the select list, `WHERE`, `GROUP BY`, `ORDER BY`, `LIMIT`, `OFFSET`, `FETCH`
+and a plain `DISTINCT`.
+
+So `WITH`, subqueries, `LATERAL (SELECT ...)`, outer joins, `USING`, other conditions in `ON`, a comma without `LATERAL`,
+new names for columns, `TABLESAMPLE`, `DISTINCT ON`, `HAVING`, `UNION`, `INTERSECT`, `QUALIFY`, `WINDOW`, `INTO`, `FOR UPDATE` and joins in parentheses are errors. `HAVING` and `UNION` were errors
+before too. The plan ignored the others: it read the sources
+and dropped the rest (`ON`, outer joins and `TABLESAMPLE` by reading).
+
+The plan also has to read exactly the sources that `FROM` names. `DOCUMENT_QUERY(..) d JOIN users u` is planned without
+`users`; the name of a source inside a quoted text, as in `d.t = 'see LOGS(x)'`, or in a comment is read as one; and a function
+with a blank before its `(` is missed. Each is a 400 too.
+
+== Before
+
+A run on 2026-12-27 through `POST /api/v2/query` answered 200 with every row for `OR`, `IN`, `BETWEEN` and
+parentheses, also for `n >= 1 AND n <= 1`. `LIMIT -1`, `LIMIT 1.5` and `FETCH FIRST 1 ROW ONLY` returned every row.
+
+`WHERE embedding <-> '[1.0, 0.0, 0.0]' < 1.5` over a collection returned the ten nearest rows; so did `< 0` and `> 1`
+(run on e89125483, 17 rows). It is refused since. To apply it, the plan has to read every row within the distance, not the ten nearest.
+
+== Direction
+
+One SQL executor (ADR-105 D8): the source gives its rows and columns, and the SQL executor evaluates the
+`WHERE`, the select list and the limit with its own expressions. Then this file's readers go. The `WHERE` is
+already read by the parser of that executor; only the plan behind it knows simple conditions alone.
+
+== Also open, by reading
+
+* A `VECTOR_SEARCH` with a column of another source as its vector and no `LATERAL` is planned and then fails.
+* A wrong source name before a column is not noticed: `nosuch.id` reads the column `id`, and over a join
+  `a.score` reads the `score` of `b` if only `b` has one.
+* Whole numbers are compared as floating-point numbers, so above 2^53 two neighbours are equal.
+* An expression that ends in a column is taken for the column: `SUM(DISTINCT v.score)` sums every value, and
+  `ORDER BY -v.score` sorts ascending.
+* `optimize_with_statistics` leaves out the `WHERE` and the limit of most sources. It has no caller.
+
+== A name with its source is refused over a join
+
+`v.id` names its source, and SQL would not call it ambiguous. Over a join of two sources that both have an `id` it is
+a 400 that says so, because the joined row does not keep the name of the source. A plain table may have any column, so
+over a join with one the condition on a column of the other source is refused too. Before, the condition was applied to the
+column of the first source (by reading). The fix is to keep the source's name with the columns of a join.
+
+== The select list, `GROUP BY` and `ORDER BY` are cut from the text
+
+`WHERE`, `LIMIT`, `OFFSET` and `FETCH` are taken from the parsed statement. These three are not. A run on 2026-12-27
+over a `VECTOR_SEARCH` with six rows, on a build of e89125483 whose readers of the three are the same but for `FETCH`:
+
+[cols="3,3", options="header"]
+|===
+| Query | Answer
+| `ORDER BY id DESC LIMIT 2` | right
+| `ORDER  BY id DESC LIMIT 2`, two blanks | 200, not ordered
+| `/* don't */ ORDER BY id DESC` | 200, not ordered
+| `ORDER BY 1`, `ORDER BY score * -1`, `ORDER BY id DESC -- text` | 500
+| `SELECT id /* don't */ FROM ...` | 200, all columns
+| `SELECT COUNT(*) AS n /* don't */ FROM ...` | 200, six rows and no count
+| `SELECT score * 2`, `SELECT 1` | 500
+| `SELECT id, COUNT(*) AS n ... GROUP BY id` | right
+| The same with `GROUP  BY`, or with `/* don't */` before it | 200, one row with the count of all, without `id`
+|===
+
+== Also open: columns that do not exist
+
+`SELECT nosuch`, `SELECT name` (a field of the document) and `SELECT upper(id)` over `DOCUMENT_QUERY` answer 200.
+A run showed the right rows with the wrong columns: `id` and the whole `document`, as `SELECT *` gives them.
+`ORDER BY` and `GROUP BY` of a name that does not exist are errors.

@@ -1450,8 +1450,8 @@ async fn explain_unified_query_enforces_the_port_size_cap() {
 /// MED-1 (round 2): pgvector `<->` KNN SQL over a real vector collection
 /// gets, on EVERY port leg, exactly the authority body's outcome
 /// (`execute_sql_via_authority`) — the GenericDialect classifier rejected
-/// every `<->` form with a wrong "read-only" 400. The WHERE form is SERVED
-/// (same rows on every leg). The ORDER BY … LIMIT forms cannot execute on the
+/// every `<->` form with a wrong "read-only" 400. The WHERE form is refused, as
+/// the federated reader cannot apply a distance. The ORDER BY … LIMIT forms cannot execute on the
 /// SQL authority path on ANY server (it holds no vector search service); round
 /// 3 rejects them with a typed, actionable 400 on every leg.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1492,16 +1492,6 @@ async fn pgvector_knn_sql_on_every_port_leg_matches_the_authority_body() {
                 None,
             )
             .await;
-        let authority_ids: Option<Vec<String>> = authority.as_ref().ok().map(|result| {
-            let mut ids: Vec<String> = result
-                .rows
-                .iter()
-                .map(|row| proximadb_records::conversions::proxima_to_json(&row[0]).to_string())
-                .map(|id| id.trim_matches('"').to_string())
-                .collect();
-            ids.sort();
-            ids
-        });
         if !knn.contains("WHERE") {
             // LOW-2 (round 4): the typed rejection is scoped to the PORT's
             // read-only entry — the shared authority body (`/api/v2/sql`,
@@ -1522,15 +1512,14 @@ async fn pgvector_knn_sql_on_every_port_leg_matches_the_authority_body() {
                 "/api/v2/sql: {body}"
             );
         }
-        if knn.contains("WHERE") {
-            // Positive control (non-vacuous): the authority body SERVES the
-            // WHERE-form KNN read — the port legs must return these rows.
-            assert_eq!(
-                authority_ids,
-                Some(vec!["a".to_string(), "b".to_string(), "c".to_string()]),
-                "the authority body must serve the WHERE-form KNN: {authority:?}"
-            );
-        }
+        // The distance of a WHERE was left out: ten rows came back for `< 0` and for
+        // `> 1` alike.
+        let reason = if knn.contains("WHERE") {
+            "filter the score of VECTOR_SEARCH"
+        } else {
+            "not served on this surface"
+        };
+        assert!(authority.is_err(), "{knn}: {authority:?}");
         for leg in PORT_LEGS {
             let (status, body) = port_leg(&state, &services, leg, knn).await;
             let text = body.to_string();
@@ -1540,40 +1529,9 @@ async fn pgvector_knn_sql_on_every_port_leg_matches_the_authority_body() {
                 !text.contains("read-only") && !text.contains("cannot parse"),
                 "{leg}: a <-> read must not be rejected by the classifier: {knn} — {text}"
             );
-            match &authority_ids {
-                Some(expected) => {
-                    assert_eq!(status, StatusCode::OK, "{leg}: {knn} — {text}");
-                    let key = if *leg == "canonical /sql" {
-                        "rows"
-                    } else {
-                        "records"
-                    };
-                    // No ORDER BY on the WHERE form: compare as sets.
-                    let mut got: Vec<String> = rows_of(&body, key, &["id"])
-                        .into_iter()
-                        .map(|row| row.join("|"))
-                        .collect();
-                    got.sort();
-                    assert_eq!(
-                        &got, expected,
-                        "{leg}: rows differ from the authority body for {knn}"
-                    );
-                }
-                // Round 3 (L5): the authority path holds no vector search
-                // service, so it rejects the ORDER BY KNN form with a TYPED,
-                // actionable 400 (was an untyped 500) — every leg agrees.
-                None => {
-                    assert_eq!(
-                        status,
-                        StatusCode::BAD_REQUEST,
-                        "{leg}: typed rejection expected for {knn} — {text}"
-                    );
-                    assert!(
-                        text.contains("not served on this surface"),
-                        "{leg}: the rejection must be actionable: {text}"
-                    );
-                }
-            }
+            // A typed, actionable 400 on every leg.
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{leg}: {knn} — {text}");
+            assert!(text.contains(reason), "{leg}: {knn} — {text}");
         }
     }
 }
