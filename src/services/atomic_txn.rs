@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use proximadb_catalog::sql_name::SqlName;
 
 use crate::observability::io_trace;
 use crate::query::cache::invalidation_coordinator::CacheInvalidationCoordinator;
@@ -570,7 +571,7 @@ impl StagedDmlTransaction {
             if cache.is_some() {
                 cache_targets.insert(cache_target(
                     batch.tenant_context.as_ref(),
-                    &batch.table_schema.name,
+                    &SqlName::bare(&batch.table_schema.name).to_string(),
                 ));
             }
             if !written_tables.contains(&batch.table_schema.name) {

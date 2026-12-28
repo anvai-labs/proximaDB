@@ -23,6 +23,7 @@ use super::engine::{
     ExecutionEngine, ExecutionError, ExecutionPipelineResult, QueryExecutionContext,
 };
 use async_trait::async_trait;
+use proximadb_catalog::sql_name::SqlName;
 
 proximadb_config::env_gate! {
     /// ADR-059 rollout step 2 (production routing gate, default OFF): when
@@ -51,7 +52,14 @@ impl ExecutionEngine for DuckDbLocalEngine {
         // source here, before the blocking hop.
         let mut views = Vec::with_capacity(context.parquet_tables.len());
         for (name, location) in &context.parquet_tables {
-            views.push((name.clone(), read_parquet_view_source(location).await?));
+            let parsed = SqlName::parse(name).unwrap_or_else(|_| SqlName::bare(name));
+            let parts: Vec<_> = parsed
+                .parts()
+                .iter()
+                .map(|part| part.text.as_str())
+                .collect();
+            let view = parts.join(".").replace('"', "\"\"");
+            views.push((view, read_parquet_view_source(location).await?));
         }
         // DuckDB is synchronous + CPU-bound (CBO + vectorized joins). Run it on
         // the blocking pool so it never holds a tokio worker thread.

@@ -24,8 +24,7 @@ use crate::services::dml::{
 };
 
 use crate::query::table_write_plan::{
-    ConflictPolicy, CopyIntoPlan, DistributionMode, LogicalTableRef, ReadSource, SnapshotRef,
-    WriteMode,
+    ConflictPolicy, CopyIntoPlan, DistributionMode, ReadSource, SnapshotRef, WriteMode,
 };
 
 use crate::query::ast::{
@@ -1749,7 +1748,7 @@ impl SqlFrontendParser {
                     "INSERT ... SELECT with ON CONFLICT is not supported yet"
                 ));
             }
-            let target = LogicalTableRef::new(table_name.clone());
+            let target = SqlName::parse(&table_name)?;
             let source = self
                 .simple_catalog_table_source(source)
                 .unwrap_or_else(|| ReadSource::QuerySql(source.to_string()));
@@ -1892,18 +1891,8 @@ impl SqlFrontendParser {
             return None;
         }
 
-        let mut parts: Vec<String> = sql_name(name)
-            .ok()?
-            .parts()
-            .iter()
-            .map(|part| part.to_string())
-            .collect();
-        let table_name = parts.pop()?;
         Some(ReadSource::CatalogTable {
-            table: LogicalTableRef {
-                namespace: parts,
-                name: table_name,
-            },
+            table: sql_name(name).ok()?,
             snapshot: SnapshotRef::Latest,
         })
     }
@@ -4920,7 +4909,7 @@ mod tests {
         match statement {
             DmlStatement::InsertSelect { plan, columns } => {
                 assert_eq!(columns, vec!["id", "payload"]);
-                assert_eq!(plan.target.name, "facts");
+                assert_eq!(plan.target.to_string(), "facts");
                 assert!(matches!(
                     plan.write_mode,
                     crate::query::table_write_plan::WriteMode::Append
@@ -4948,14 +4937,13 @@ mod tests {
         match statement {
             DmlStatement::InsertSelect { plan, columns } => {
                 assert!(columns.is_empty());
-                assert_eq!(plan.target.name, "facts");
+                assert_eq!(plan.target.to_string(), "facts");
                 match plan.source {
                     crate::query::table_write_plan::ReadSource::CatalogTable {
                         table,
                         snapshot,
                     } => {
-                        assert_eq!(table.name, "staging");
-                        assert!(table.namespace.is_empty());
+                        assert_eq!(table.to_string(), "staging");
                         assert!(matches!(
                             snapshot,
                             crate::query::table_write_plan::SnapshotRef::Latest
@@ -4980,7 +4968,7 @@ mod tests {
         match statement {
             DmlStatement::InsertOverwrite { plan, columns } => {
                 assert!(columns.is_empty());
-                assert_eq!(plan.target.name, "facts");
+                assert_eq!(plan.target.to_string(), "facts");
                 assert!(matches!(
                     plan.write_mode,
                     crate::query::table_write_plan::WriteMode::OverwriteTable

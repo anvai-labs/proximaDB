@@ -185,6 +185,20 @@ impl SqlName {
         Self(self.0[usize::from(self.0.len() > 2)..].to_vec())
     }
 
+    /// This name without a written default schema: `public.t` and `t` name one table.
+    pub fn without_default_schema(&self) -> Self {
+        let written = self.0.len() == 2 && self.0[0].is_default_schema();
+        Self(self.0[usize::from(written)..].to_vec())
+    }
+
+    /// What tells the tables of one statement apart: the text form of `name` without a
+    /// written default schema. Two spellings of one table may be two keys; two tables
+    /// never are one.
+    pub fn statement_key(name: &str) -> String {
+        let name = Self::parse(name).unwrap_or_else(|_| Self::bare(name));
+        name.without_default_schema().to_string()
+    }
+
     /// Why a name whose first part names no catalog stands for no table.
     pub fn no_such_catalog(&self) -> SqlNameError {
         if self.0.len() == 3 {
@@ -314,6 +328,26 @@ mod tests {
             assert_eq!(name.table().matches(stored), matches, "{text} {stored}");
         }
         assert!(SqlName::exact(["Solo"]).expect("a name").table().quoted);
+    }
+
+    #[test]
+    fn two_tables_of_a_statement_have_two_keys() {
+        for (name, key) in [
+            ("orders", "orders"),
+            ("public.orders", "orders"),
+            ("PUBLIC.Orders", "Orders"),
+            (r#""public"."Orders""#, r#""Orders""#),
+            ("default.orders", "orders"),
+            ("shop.orders", "shop.orders"),
+            (r#""Shop".orders"#, r#""Shop".orders"#),
+            // `solo` may stand for "Solo"; `"solo"` may not.
+            ("solo", "solo"),
+            (r#""solo""#, r#""solo""#),
+            (r#""shop.orders""#, r#""shop.orders""#),
+            ("a.public.orders", "a.public.orders"),
+        ] {
+            assert_eq!(SqlName::statement_key(name), key, "{name}");
+        }
     }
 
     #[test]

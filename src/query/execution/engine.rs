@@ -233,7 +233,7 @@ pub struct QueryExecutionContext {
     /// missing entry errors instead of registering an unwrapped Parquet table.
     pub parquet_abac_required: bool,
     /// Per-table ABAC policies for `parquet_tables`, keyed by
-    /// `normalize_table_key(name)`.
+    /// `SqlName::statement_key(name)`.
     pub parquet_table_abac: std::collections::HashMap<String, ParquetTableAbacPolicy>,
     /// Optional vector operations service for cross-modal search.
     pub vector_ops: Option<Arc<dyn proximadb_runtime::VectorOpsPort>>,
@@ -256,82 +256,16 @@ pub struct QueryExecutionContext {
     /// behaviour). Default-OFF behind `PROXIMADB_NATIVE_TABLE_PROVIDER`.
     /// See [`super::native_table_provider`].
     pub native_tables: Option<super::native_table_provider::NativeTableConfig>,
+    /// Two names of the statement are two tables for the catalog and one for an engine
+    /// that reads a name without quotes in lower case. Such an engine's own SQL
+    /// planner is not asked then.
+    pub names_differ_only_in_case: bool,
     /// Escape hatch for SQL dialect gaps while the shared relational lowering
     /// catches up. Keep false for production routes that require one logical
     /// plane across Volcano and DataFusion.
     pub allow_engine_sql_fallback: bool,
     /// Request-scoped execution guardrails.
     pub controls: ExecutionControls,
-}
-
-/// The parts of a table name as the relational execution layer tells tables apart:
-/// the namespace as it is spelled (the catalog keeps `"Shop"` and `shop` apart), the
-/// table in lower case. `public` and `default` are the namespace of a bare name.
-fn table_key_parts(name: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let (mut start, mut quote) = (0, None);
-    for (at, c) in name.char_indices() {
-        match quote {
-            Some(open) if c == open => quote = None,
-            Some(_) => {}
-            None if at == start && (c == '"' || c == '`') => quote = Some(c),
-            None if c == '.' => {
-                parts.push(&name[start..at]);
-                start = at + 1;
-            }
-            None => {}
-        }
-    }
-    parts.push(&name[start..]);
-    if parts.len() == 2 {
-        let namespace = crate::core::utils::decode_identifier(parts[0]);
-        if namespace == "public" || namespace == "default" {
-            parts.remove(0);
-        }
-    }
-    let last = parts.len() - 1;
-    parts
-        .into_iter()
-        .enumerate()
-        .map(|(i, part)| {
-            let part = crate::core::utils::decode_identifier(part);
-            if i == last {
-                part.to_ascii_lowercase()
-            } else {
-                part.into_owned()
-            }
-        })
-        .collect()
-}
-
-/// The lookup key of a SQL table reference: two tables of one name in two
-/// namespaces are two keys. A part that holds a dot itself stays quoted.
-pub(crate) fn normalize_table_key(name: &str) -> String {
-    table_key_parts(name)
-        .into_iter()
-        .map(|part| {
-            if part.contains('.') {
-                format!("\"{part}\"")
-            } else {
-                part
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
-/// Where DataFusion holds the table that [`normalize_table_key`] names.
-#[cfg(feature = "datafusion-integration")]
-pub(crate) fn table_reference(name: &str) -> datafusion::common::TableReference {
-    use datafusion::common::TableReference;
-    match table_key_parts(name).as_slice() {
-        [table] => TableReference::bare(table.as_str()),
-        [schema, table] => TableReference::partial(schema.as_str(), table.as_str()),
-        [catalog, schema, table] => {
-            TableReference::full(catalog.as_str(), schema.as_str(), table.as_str())
-        }
-        _ => TableReference::from(name),
-    }
 }
 
 /// Dispatch a SQL query to a physical backend from the query layer. Protocol
@@ -651,24 +585,6 @@ mod tests {
                 )]),
                 rows: vec![vec![ProximaValue::Int64(7)], vec![ProximaValue::Int64(8)]],
             })
-        }
-    }
-
-    #[test]
-    fn a_table_key_keeps_the_namespace() {
-        for (name, key) in [
-            ("Inv", "inv"),
-            ("\"Mixed\"", "mixed"),
-            ("public.Orders", "orders"),
-            ("\"public\".\"Orders\"", "orders"),
-            ("default.orders", "orders"),
-            ("shop.Orders", "shop.orders"),
-            ("\"shop\".orders", "shop.orders"),
-            ("\"Shop\".orders", "Shop.orders"),
-            ("a.public.orders", "a.public.orders"),
-            ("\"shop.orders\"", "\"shop.orders\""),
-        ] {
-            assert_eq!(normalize_table_key(name), key, "{name}");
         }
     }
 

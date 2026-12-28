@@ -168,8 +168,7 @@ pub struct OlapDeltaTable {
 pub struct OlapDeltaConfig {
     /// Authoritative post-snapshot delta source (the `DmlService`).
     pub source: Arc<dyn OlapDeltaSource>,
-    /// Eligible tables keyed by normalized table key (see
-    /// [`normalize_table_key`](super::engine::normalize_table_key)).
+    /// Eligible tables by `SqlName::statement_key`.
     pub tables: HashMap<String, OlapDeltaTable>,
 }
 

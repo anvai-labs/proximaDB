@@ -164,9 +164,12 @@ fn lower<'a>(
         match node {
             LogicalNode::Scan { table, .. } => {
                 // Resolve the registered table provider by name and build a scan over it.
-                // The engine registers a table under the same reference, whatever its
-                // spelling in the statement (TD-OLAP-18).
-                let reference = crate::query::execution::table_reference(&table.name);
+                // The engine registers a table under the name that the statement writes; a
+                // pinned one only where the engine's own planner looks for it.
+                let mut reference = crate::query::execution::table_reference(&table.name);
+                if !ctx.table_exist(reference.clone())? {
+                    reference = crate::query::execution::planner_reference(&table.name);
+                }
                 let provider = ctx.table_provider(reference.clone()).await?;
                 let source = datafusion::datasource::provider_as_source(provider);
                 LogicalPlanBuilder::scan(reference, source, None)?.build()

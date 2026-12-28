@@ -600,7 +600,8 @@ pub(crate) fn collect_query_relations(query: &sqlparser::ast::Query, targets: &m
     collect_ast_relations(query, targets, false, None);
 }
 
-/// Collect paired catalog and SQL-engine names, preserving quoted identifiers.
+/// Collect paired names of the catalog's tables: the catalog's (`SqlName`'s text form) and
+/// the one under which an engine's own SQL planner looks for the table.
 pub(crate) fn collect_query_binding_names(
     query: &sqlparser::ast::Query,
 ) -> (Vec<String>, Vec<String>) {
@@ -665,50 +666,36 @@ fn collect_ast_relations(
             if self.is_cte_reference(relation) {
                 return;
             }
-            if !self.include_function_targets
-                && relation.0.iter().any(|part| {
-                    part.as_ident()
-                        .is_none_or(|ident| ident.value.contains('.'))
-                })
-            {
-                // The catalog resolver uses dots as separators. Keep the
-                // existing refusal behavior for identifiers it cannot represent.
-                let name = relation.to_string();
-                if let Some(sql_names) = &mut self.sql_names {
-                    sql_names.push(name.clone());
-                }
-                self.targets.push(name);
-            } else {
-                self.push_relation_unconditionally(relation);
-            }
+            self.push_relation_unconditionally(relation);
         }
 
         fn push_relation_unconditionally(&mut self, relation: &ObjectName) {
-            let components = relation
-                .0
-                .iter()
-                .map(|part| part.as_ident())
-                .collect::<Option<Vec<_>>>();
-            if let Some(components) = components
-                && !components.is_empty()
-            {
-                self.targets.push(
-                    components
-                        .iter()
-                        .map(|ident| ident.value.as_str())
-                        .collect::<Vec<_>>()
-                        .join("."),
-                );
-                if let Some(sql_names) = &mut self.sql_names {
-                    sql_names.push(
-                        components
-                            .into_iter()
-                            .map(Self::identifier_key)
-                            .collect::<Vec<_>>()
-                            .join("."),
-                    );
+            let Ok(name) = crate::query::sql_frontend::parser::table_name(relation) else {
+                // A name that no catalog can hold: the resolver refuses its text.
+                if !self.include_function_targets {
+                    let name = relation.to_string();
+                    if let Some(sql_names) = &mut self.sql_names {
+                        sql_names.push(name.clone());
+                    }
+                    self.targets.push(name);
                 }
+                return;
+            };
+            if let Some(sql_names) = &mut self.sql_names {
+                let parts: Vec<_> = relation
+                    .0
+                    .iter()
+                    .filter_map(|part| part.as_ident())
+                    .collect();
+                let has_dot = parts.iter().any(|ident| ident.value.contains('.'));
+                sql_names.push(if has_dot {
+                    name.clone()
+                } else {
+                    let parts: Vec<_> = parts.into_iter().map(Self::identifier_key).collect();
+                    parts.join(".")
+                });
             }
+            self.targets.push(name);
         }
 
         fn push_table_factor_unconditionally(&mut self, factor: &TableFactor) {
@@ -1108,11 +1095,18 @@ mod tests {
         assert_eq!(
             targets,
             [
-                "CapsTable",
-                "CaseTable",
-                "TRACES",
-                "UnionTable",
-                "a\"b",
+                r#""CapsTable""#,
+                r#""CaseTable""#,
+                r#""TRACES""#,
+                r#""UnionTable""#,
+                r#""a""b""#,
+                r#""commented"."table""#,
+                r#""events(2026)""#,
+                r#""left""#,
+                r#""right""#,
+                r#""schema"."orders""#,
+                r#""tenant"."spaced""#,
+                r#""é""#,
                 "actual",
                 "base",
                 "by_all_base",
@@ -1125,18 +1119,15 @@ mod tests {
                 "caps",
                 "caps_base",
                 "caps_table_seed",
-                "commented.table",
                 "conflict_sink",
                 "conflict_source",
                 "e_base",
                 "e_other",
-                "events(2026)",
                 "extra",
                 "identifier_other",
                 "insertion_sink",
                 "insertion_source",
                 "later",
-                "left",
                 "literal_base",
                 "literal_other",
                 "ops",
@@ -1149,11 +1140,8 @@ mod tests {
                 "quoted_table_seed",
                 "returning_sink",
                 "returning_source",
-                "right",
-                "schema.orders",
                 "seed",
                 "shorthand",
-                "tenant.spaced",
                 "terminated",
                 "u_base",
                 "u_other",
@@ -1162,7 +1150,6 @@ mod tests {
                 "write_seed",
                 "write_target",
                 "x",
-                "é",
             ]
         );
         assert!(!targets.contains(&"created_at".to_string()));
