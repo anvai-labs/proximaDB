@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::future::join_all;
 use proximadb_distance_kernel::DistanceMetric;
+use proximadb_distance_kernel::engine::SimilarityResult;
 use tracing::debug;
 
 use crate::core::search::results::OptimizedSearchRecord;
@@ -61,8 +62,8 @@ pub(crate) fn maybe_new(
     query: &[f32],
     metric: DistanceMetric,
 ) -> Option<std::sync::Arc<DeferredRehydrate>> {
-    // The shared result pipeline orders by normalized scores. Its dot-product
-    // normalization saturates, so unequal raw inner products can tie at the cut.
+    // The shared result pipeline orders by scores of 24 bits. Large inner products
+    // that differ little have the same score, so they can tie at the cut.
     let polish_factor = match metric {
         DistanceMetric::Euclidean | DistanceMetric::Cosine => {
             exact_polish::factor_for_collection(collection)
@@ -173,7 +174,7 @@ impl DeferredRehydrate {
         let mut hits = self.hits.lock().unwrap_or_else(|p| p.into_inner());
         let index = hits.len();
         hits.push((path.to_string(), hit.position));
-        let sim = OptimizedSearchRecord::standardized_distance_to_similarity(hit.distance, metric);
+        let sim = SimilarityResult::new(hit.distance, *metric).normalized_score;
         let mut record = OptimizedSearchRecord::new(format!("{}{index}", self.prefix), sim);
         record.similarity = Some(sim);
         record
@@ -261,16 +262,15 @@ impl DeferredRehydrate {
                 )));
             }
             for ((slot, _), row) in rows.into_iter().zip(exact) {
-                let Some((score, distance)) = row.as_deref().and_then(|row| polish.score(row))
-                else {
+                let Some(exact) = row.as_deref().and_then(|row| polish.score(row)) else {
                     continue;
                 };
                 let (record, exact_distance) = records.get_mut(slot).ok_or_else(|| {
                     DeferredResolveError(format!("merged slot {slot} out of range"))
                 })?;
-                *exact_distance = Some(distance);
-                record.score = score;
-                record.similarity = Some(score);
+                *exact_distance = Some(exact.distance);
+                record.score = exact.normalized_score;
+                record.similarity = Some(exact.normalized_score);
                 rescored += 1;
             }
         }
@@ -492,14 +492,21 @@ mod tests {
 
     #[test]
     fn exact_distance_breaks_a_tie_in_the_public_score_at_the_cut() {
-        let polish = ExactPolish::new(2, 1, &[0.0], DistanceMetric::Euclidean);
-        let mut candidates = Vec::new();
-        for (id, vector) in [("worse", [2e-8]), ("better", [1e-8])] {
-            let (score, distance) = polish.score(&vector).expect("valid exact row");
-            assert_eq!(score, 1.0);
-            candidates.push((OptimizedSearchRecord::new(id.into(), score), Some(distance)));
+        // An inner product above 2^24 scores 1.0, whatever it is; there the larger wins.
+        for (metric, tie, worse, better) in [
+            (DistanceMetric::Euclidean, 0.0, 2e-8, 1e-8),
+            (DistanceMetric::DotProduct, 1.0, 1e8, 2e8),
+        ] {
+            let polish = ExactPolish::new(2, 1, &[tie], metric);
+            let mut candidates = Vec::new();
+            for (id, value) in [("worse", worse), ("better", better)] {
+                let exact = polish.score(&[value]).expect("valid exact row");
+                assert_eq!(exact.normalized_score, 1.0);
+                let record = OptimizedSearchRecord::new(id.into(), exact.normalized_score);
+                candidates.push((record, Some(exact.distance)));
+            }
+            let winners = take_polished_winners(candidates, 1);
+            assert_eq!(winners[0].id, "better", "{metric:?}");
         }
-        let winners = take_polished_winners(candidates, 1);
-        assert_eq!(winners[0].id, "better");
     }
 }

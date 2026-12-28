@@ -441,9 +441,12 @@ impl BatchDistanceResults {
 }
 
 impl SimilarityResult {
-    /// Create a new similarity result with normalization
-    /// IMPORTANT: normalize_distance now returns normalized_similarity directly (0-1, higher = better)
-    /// No need for double inversion!
+    /// The score and the rank order of one metric value: the inner product for
+    /// `DotProduct`, a distance for every other metric.
+    ///
+    /// The one place that makes a search score. Rows of the write buffer, of the
+    /// files and of the indexes are merged by it, so a second formula puts rows
+    /// of one part before better rows of another (TD-SEARCH-1).
     pub fn new(raw_value: f32, metric: DistanceMetric) -> Self {
         let (distance, normalized_similarity) = Self::normalize_distance(raw_value, &metric);
         Self {
@@ -1582,18 +1585,6 @@ impl UnifiedDistanceCompute {
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             return 16; // Scalar: Small batches for cache locality
-        }
-    }
-
-    /// Normalize distance based on metric type
-    #[allow(dead_code)]
-    fn normalize_distance(&self, distance: f32, metric: &DistanceMetric) -> f32 {
-        match metric {
-            DistanceMetric::Cosine => 1.0 - distance,
-            DistanceMetric::DotProduct => -distance,
-            DistanceMetric::Euclidean => 1.0 / (1.0 + distance),
-            DistanceMetric::Manhattan => 1.0 / (1.0 + distance),
-            _ => distance,
         }
     }
 
@@ -2811,6 +2802,49 @@ mod tests {
         let ninf =
             SimilarityResult::new(f32::NEG_INFINITY, DistanceMetric::DotProduct).normalized_score;
         assert!((ninf - 0.0).abs() < 1e-6, "-inf → 0.0, got {}", ninf);
+    }
+
+    /// For every metric there is: a better value has the higher score and the
+    /// lower `distance`, and a score lies in 0..=1.
+    #[test]
+    fn every_metric_ranks_by_its_score_and_by_its_distance() {
+        let metrics = (0..=255).filter_map(|n| DistanceMetric::try_from(n).ok());
+        for metric in metrics {
+            // From the best to the worst. No wildcard: a new metric is decided here.
+            let values: &[f32] = match metric {
+                DistanceMetric::DotProduct => &[500.0, 9.0, 1.0, 0.6, 0.0, -0.6, -1.0, -50.0],
+                DistanceMetric::Unspecified | DistanceMetric::Cosine => {
+                    &[0.0, 0.1, 0.5, 1.0, 1.5, 1.9]
+                }
+                DistanceMetric::Euclidean
+                | DistanceMetric::Hamming
+                | DistanceMetric::Manhattan
+                | DistanceMetric::Jaccard
+                | DistanceMetric::Angular
+                | DistanceMetric::Chebyshev
+                | DistanceMetric::Canberra
+                | DistanceMetric::Minkowski
+                | DistanceMetric::BrayCurtis
+                | DistanceMetric::Hellinger
+                | DistanceMetric::Custom => &[0.0, 0.1, 0.5, 1.0, 1.9, 10.0, 100.0],
+            };
+            let results: Vec<_> = values
+                .iter()
+                .map(|&value| SimilarityResult::new(value, metric))
+                .collect();
+            for (value, result) in values.iter().zip(&results) {
+                let score = result.normalized_score;
+                assert!((0.0..=1.0).contains(&score), "{metric:?} {value}: {score}");
+            }
+            for (pair, value) in results.windows(2).zip(values) {
+                let (better, worse) = (&pair[0], &pair[1]);
+                assert!(
+                    better.normalized_score > worse.normalized_score
+                        && better.distance < worse.distance,
+                    "{metric:?} at {value}: {better:?} before {worse:?}"
+                );
+            }
+        }
     }
 
     #[test]

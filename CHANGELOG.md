@@ -24,6 +24,14 @@ column is refused with 23502. A NULL in `UPDATE … SET` or `DO UPDATE SET` that
 is not (`… ON CONFLICT … DO UPDATE SET c = NULL` without a conflict). Not covered: `ON
 DELETE SET NULL`, and the keyword `DEFAULT` for a column that has no default.
 
+**Fixed (vector search, SST with `dot_product`):** a search could leave out the best row. Rows
+in files had another score formula than rows in memory, so a flushed row could come before a
+better one that was not flushed, also with normalized vectors. Inner products of 1 and more all
+had the score 1.0 in files. Both now use `0.5 + 0.5 * x / (1 + |x|)`, as the other engines do.
+The score of a flushed row changes: an inner product of 1 has 0.75, not 1.0. Check a
+threshold that you compare with this score, and weights in a hybrid or rank expression that
+use it or the distance made from it.
+
 **Fixed (compaction on request):** a request to compact a collection of another engine than
 SST, such as NOVA or HELIX, answered that it was done, and did nothing. It is refused now, over REST (HTTP
 501), SQL (0A000), gRPC and Arrow Flight (`UNIMPLEMENTED`). A Flight put with
