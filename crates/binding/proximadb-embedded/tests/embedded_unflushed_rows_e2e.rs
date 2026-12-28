@@ -488,7 +488,7 @@ fn an_unreadable_log_file_stops_the_open() {
         "Err(",
         name,
         "'docs'",
-        "docs/04-operations/unreadable-wal.adoc",
+        "docs/04-operations/unreadable-wal.md",
     ] {
         assert!(refused.contains(part), "no {part}: {refused}");
     }
