@@ -506,8 +506,8 @@ impl ProximaDB {
             });
         }
 
-        // Step 3: Initialize global WAL manifest
-        tracing::info!("🌐 ProximaDB::new - Initializing global WAL manifest...");
+        // Step 3: Make the WAL manifest of this server's engine
+        tracing::info!("🌐 ProximaDB::new - Initializing the WAL manifest...");
         let mut wal_config = config.storage.wal_config.to_engine_config();
         // Set data directories from storage_locations
         wal_config.multi_disk.data_directories = config.storage.storage_urls();

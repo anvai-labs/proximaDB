@@ -34,8 +34,9 @@ Python package sets for a server it starts (TD-WAL-7).
 
 **Fixed (embedded library):** two databases that one process has open at the same time keep their
 rows apart. Before, what the first acknowledged after the second was opened was in the second's
-folder at the next start: the catalog, the log managers and the write buffer were kept for the whole
-process, and every open replaced them. Each database has its own now (TD-EMB-4).
+folder at the next start: the catalog, the log managers, the write buffer and the manifest of the
+log files were kept for the whole process, and every open replaced them. Each database has its own
+now (TD-EMB-4, TD-EMB-5).
 
 **Known limit:** on an S3-compatible store that does not enforce conditional writes, such
 as Garage v1.1.0, let only one server write to a table. See the supported surface.

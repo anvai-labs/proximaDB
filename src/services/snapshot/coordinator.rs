@@ -72,7 +72,7 @@ impl SnapshotPublishCoordinator {
 
     /// Read-only pin of the collection's current canonical WAL position.
     ///
-    /// Resilient: if the global manifest is not initialized (e.g. a minimal
+    /// Resilient: if the open of this engine made no manifest (e.g. a minimal
     /// embedded harness) the pin degrades to a zero range rather than failing,
     /// so the publish path stays testable without a live manifest.
     pub async fn pin(&self, collection_id: &str) -> Result<SnapshotPin> {
