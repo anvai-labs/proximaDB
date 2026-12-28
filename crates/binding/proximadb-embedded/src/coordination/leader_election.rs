@@ -337,6 +337,10 @@ impl LeaderElection {
     /// This attempts to acquire the leader lock. If successful, this node
     /// becomes the leader.
     ///
+    /// An open database never calls this: a follower becomes the leader when it is opened
+    /// again, and that open applies the vector log. A caller that promotes an open database
+    /// must apply the log before it accepts a write.
+    ///
     /// # Returns
     /// `true` if this node became the leader, `false` otherwise
     pub fn try_become_leader(
