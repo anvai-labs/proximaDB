@@ -343,3 +343,57 @@ async fn one_statement_reads_two_tables_of_one_name() {
     }
     server.shutdown().await;
 }
+
+/// Two databases are two tenants: a schema and a table of one name in both have their own
+/// rows, and each lists its own only, under the names that SQL gives them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_database_has_its_own_schemas_and_lists_no_other() {
+    let server = TestPgServer::start().await.expect("server start");
+    for (database, id) in [("one", "1"), ("two", "2")] {
+        let client = server.connect_to(database).await.expect("connect");
+        check(
+            &client,
+            &[
+                ("CREATE SCHEMA shop", None),
+                (&format!("CREATE SCHEMA only_{database}"), None),
+                ("CREATE TABLE shop.orders (id INT PRIMARY KEY)", None),
+                (&format!("INSERT INTO shop.orders VALUES ({id})"), None),
+                ("CREATE TABLE orders (id INT PRIMARY KEY)", None),
+                (&format!("INSERT INTO orders VALUES ({id}0)"), None),
+            ],
+        )
+        .await;
+    }
+    for (database, id) in [("one", "1"), ("two", "2")] {
+        let client = server.connect_to(database).await.expect("connect");
+        let schemas = format!("information_schema only_{database} pg_catalog public shop");
+        check(
+            &client,
+            &[
+                ("SELECT id FROM shop.orders", Some(id)),
+                ("SELECT id FROM public.orders", Some(&format!("{id}0"))),
+                (
+                    "SELECT schema_name FROM information_schema.schemata ORDER BY 1",
+                    Some(&schemas),
+                ),
+                (
+                    "SELECT nspname FROM pg_namespace ORDER BY nspname",
+                    Some(&schemas),
+                ),
+                (
+                    "SELECT table_schema, table_name FROM information_schema.tables ORDER BY 1",
+                    Some("public,orders shop,orders"),
+                ),
+                (
+                    "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()",
+                    Some("orders"),
+                ),
+                (
+                    "SELECT tablename FROM pg_tables WHERE tablename ~ 'o'",
+                    Some("ERROR 0A000"),
+                ),
+            ],
+        )
+        .await;
+    }
+}

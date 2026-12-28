@@ -30,7 +30,7 @@ use crate::query::execution::{ExecutionError, QueryExecutionContext, execute_sql
 use crate::services::ddl::is_pinned_external_layout;
 use async_trait::async_trait;
 use once_cell::sync::Lazy;
-use proximadb_catalog::sql_name::SqlName;
+use proximadb_catalog::sql_name::{Part, SqlName};
 use proximadb_data_model::{ProximaType, ProximaValue, StatsTrust};
 use proximadb_functions::builtins;
 use proximadb_relational_algebra::TableId;
@@ -1559,22 +1559,7 @@ pub(super) fn is_catalog_read(sql: &str) -> bool {
     impl sqlparser::ast::Visitor for CatalogRelations {
         type Break = ();
         fn pre_visit_relation(&mut self, table: &sqlparser::ast::ObjectName) -> ControlFlow<()> {
-            use sqlparser::ast::ObjectNamePart::Identifier;
-            let catalog = match table.0.as_slice() {
-                [Identifier(name)] => {
-                    name.quote_style.is_none() && name.value.eq_ignore_ascii_case("pg_class")
-                }
-                [Identifier(schema), Identifier(_)] if schema.quote_style.is_none() => [
-                    "pg_catalog",
-                    "information_schema",
-                    "xcatalog",
-                    "proximadb_catalog",
-                ]
-                .iter()
-                .any(|s| schema.value.eq_ignore_ascii_case(s)),
-                _ => false,
-            };
-            if !catalog {
+            if crate::services::catalog_introspection::system_relation(table).is_none() {
                 return ControlFlow::Break(());
             }
             self.0 = true;
@@ -1966,6 +1951,11 @@ pub(super) async fn try_run_select_typed(
     let mut pax_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (raw, sql_name) in names.iter().zip(sql_names) {
         if !seen_sql_names.insert((raw.as_str(), sql_name.clone())) {
+            continue;
+        }
+        // The catalog's own names stand for nothing else, whatever tables the user has.
+        if is_system_catalog_relation(raw) {
+            unresolved.get_or_insert_with(|| (raw, anyhow::anyhow!("a system relation")));
             continue;
         }
         let exact = dml.resolve_relational_schema_exact(&sql_name, tenant).await;
@@ -6065,11 +6055,21 @@ fn unresolved_window_decline(
     ))
 }
 
-/// `pg_catalog.*` / `information_schema.*` — served by pgwire's introspection
-/// stubs, never by the relational pipeline.
+/// `pg_catalog.*`, written with or without the schema, and `information_schema.*`:
+/// served by pgwire's introspection, never by the relational pipeline.
 fn is_system_catalog_relation(relation: &str) -> bool {
-    let lower = relation.trim().to_ascii_lowercase();
-    lower.starts_with("pg_catalog.") || lower.starts_with("information_schema.")
+    let Ok(name) = SqlName::parse(relation) else {
+        return false;
+    };
+    let folded = |part: &Part| match part.quoted {
+        true => part.text.clone(),
+        false => part.text.to_ascii_lowercase(),
+    };
+    match name.parts() {
+        [table] => crate::services::catalog_introspection::is_system_relation(&folded(table)),
+        [schema, _] => matches!(folded(schema).as_str(), "pg_catalog" | "information_schema"),
+        _ => false,
+    }
 }
 
 fn set_expr_engages(body: &SetExpr) -> bool {
@@ -6943,7 +6943,10 @@ mod tests {
         assert!(unresolved.contains("nosuch") && unresolved.contains("does not exist"));
         assert!(is_system_catalog_relation("PG_CATALOG.pg_proc"));
         assert!(is_system_catalog_relation("information_schema.columns"));
-        assert!(!is_system_catalog_relation("public.t"));
+        assert!(is_system_catalog_relation("PG_Type"));
+        for user in ["public.t", "public.pg_type", "pg_values", "\"PG_TYPE\""] {
+            assert!(!is_system_catalog_relation(user), "{user}");
+        }
         assert!(engages(
             "SELECT coalesce(lag(val) OVER (ORDER BY id), 0) FROM t"
         ));
@@ -8051,6 +8054,9 @@ mod tests {
             "SELECT * FROM /* introspect */ pg_catalog.pg_class",
             "SELECT * FROM information_schema.columns",
             "SELECT * FROM xcatalog.tables",
+            "SELECT * FROM pg_type",
+            "SELECT * FROM \"pg_catalog\".\"pg_type\"",
+            "SELECT * FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace",
         ] {
             assert!(is_catalog_read(sql), "{sql:?}");
         }
@@ -8058,6 +8064,8 @@ mod tests {
             "SELECT id FROM /* comment */ pg_catalog_backup",
             "SELECT id FROM t WHERE id IS DISTINCT FROM pg_catalog.version()",
             "SELECT * FROM pg_class, t",
+            "SELECT * FROM public.pg_type",
+            "SELECT * FROM pg_values",
             "WITH c AS (SELECT 1), d AS (SELECT 2) SELECT * FROM c, d",
             "SELECT 1 UNION SELECT id FROM t",
             "select * from t;",

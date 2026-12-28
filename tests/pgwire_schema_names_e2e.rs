@@ -33,6 +33,11 @@ const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[
         "an unquoted name is stored as written (TD-OLAP-18)",
     ),
     (
+        "SELECT table_name FROM information_schema.tables WHERE lower(table_name) = 'casetbl'",
+        r#"[["CaseTbl"]]"#,
+        "a table keeps the case it was created with (TD-OLAP-18)",
+    ),
+    (
         "SELECT count(*) FROM information_schema.schemata WHERE lower(schema_name) = 'twin'",
         r#"[["3"]]"#,
         "`CREATE SCHEMA IF NOT EXISTS TWIN` makes a schema beside `twin` (TD-OLAP-18)",
