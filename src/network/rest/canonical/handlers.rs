@@ -2023,7 +2023,13 @@ pub fn create_router(state: AppState) -> axum::Router {
         let catalog_router = {
             use crate::network::rest::canonical::catalog::{self, CatalogApiState};
 
-            let catalog_state = CatalogApiState::new(state.catalog_manager.clone());
+            let catalog_state = CatalogApiState::new(
+                state.catalog_manager.clone(),
+                state
+                    .query_adapter
+                    .as_ref()
+                    .and_then(|adapter| adapter.ddl_service().cloned()),
+            );
             catalog::configure_routes().with_state(catalog_state)
         };
         // Nested under /api/v2 (the sole canonical prefix, SUPPORTED_SURFACE):
