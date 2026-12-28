@@ -3367,6 +3367,9 @@ const fn sig(args: &'static [i32], result: i32) -> Signature {
 /// with an open parameter is resolved as PostgreSQL's `func_select_candidate`
 /// does. A function outside the table types nothing.
 const SIGNATURES: &[(&str, &[Signature])] = &[
+    // the session; `name[]` is 1003
+    ("set_config", &[sig(&[TEXT, TEXT, BOOL], TEXT)]),
+    ("current_schemas", &[sig(&[BOOL], 1003)]),
     // text -> text
     ("lower", &[sig(&[TEXT], TEXT)]),
     ("upper", &[sig(&[TEXT], TEXT)]),

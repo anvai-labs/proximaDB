@@ -2056,7 +2056,8 @@ fn unrouted_statements_are_errors_unless_drivers_send_them() {
         ("discard plans", "DISCARD"),
         ("DEALLOCATE ALL", "DEALLOCATE ALL"),
         ("DEALLOCATE s1", "DEALLOCATE"),
-        ("CLOSE ALL", "CLOSE CURSOR"),
+        ("CLOSE ALL", "CLOSE CURSOR ALL"),
+        ("CLOSE c1", "CLOSE CURSOR"),
         ("UNLISTEN *", "UNLISTEN"),
         ("ANALYZE", "ANALYZE"),
         ("VACUUM t", "VACUUM"),
@@ -2428,6 +2429,26 @@ fn single_value_queries_name_their_column_and_set_time_zone_parses() {
             "current_schema",
         ),
         (
+            "SELECT current_schemas(true)",
+            SingleValueQuery::CurrentSchemas,
+            "current_schemas",
+        ),
+        (
+            "SELECT pg_catalog.set_config('search_path', '', false)",
+            SingleValueQuery::SetConfig,
+            "set_config",
+        ),
+        (
+            "SELECT set_config($1, CAST(NULL AS TEXT), CAST('f' AS BOOLEAN)) AS c",
+            SingleValueQuery::SetConfig,
+            "c",
+        ),
+        (
+            "SELECT pg_advisory_unlock_all();",
+            SingleValueQuery::AdvisoryUnlockAll,
+            "pg_advisory_unlock_all",
+        ),
+        (
             "SELECT pg_catalog.current_schema() AS s",
             SingleValueQuery::CurrentSchema,
             "s",
@@ -2491,6 +2512,10 @@ fn single_value_queries_name_their_column_and_set_time_zone_parses() {
         "SELECT session_user()",
         "SELECT pg_catalog.current_user",
         "SELECT id FROM pg_settings",
+        "SELECT set_config('search_path', '')",
+        "SELECT set_config('search_path', name, false)",
+        "SELECT public.set_config('search_path', '', false)",
+        "SELECT current_schemas()",
         "SELECT pg_catalog.session_user() FROM",
         "SELECT pg_catalog.session_user() WHERE",
         "SELECT pg_catalog.session_user() UNION",
@@ -2504,6 +2529,14 @@ fn single_value_queries_name_their_column_and_set_time_zone_parses() {
     }
     assert_eq!(SingleValueQuery::classify("SELECT 1", true), None);
     assert_eq!(SingleValueQuery::classify("SELECT 1", false), None);
+    assert_eq!(
+        PostgresProtocol::parse_set_parameter("SET search_path TO \"$user\", 'public'").unwrap(),
+        ("search_path".to_string(), "\"$user\", 'public'".to_string())
+    );
+    assert_eq!(
+        PostgresProtocol::parse_set_parameter("SET SCHEMA 'public'").unwrap(),
+        ("search_path".to_string(), "'public'".to_string())
+    );
     assert_eq!(
         PostgresProtocol::parse_set_parameter("SET TIME ZONE 'UTC'").unwrap(),
         ("timezone".to_string(), "UTC".to_string())

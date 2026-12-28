@@ -138,3 +138,80 @@ async fn the_recorded_answers_about_schemas_hold() {
         wrong.join("\n")
     );
 }
+
+/// A path that names another schema is refused wherever it is given, and the path of the
+/// session stays as it was; the path of the startup packet is the one `RESET` restores.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_search_path_names_public_or_nothing() {
+    let server = TestPgServer::start().await.expect("server start");
+    let client = server.connect().await.expect("connect");
+    let text = async |client: &tokio_postgres::Client, sql: &str| match answer(client, sql).await {
+        Ok(rows) => rows
+            .and_then(|rows| rows.first()?.first()?.clone())
+            .unwrap_or_default(),
+        Err(error) => error,
+    };
+    for sql in [
+        "SET search_path TO sales",
+        "SET search_path TO sales, public",
+        "SET LOCAL search_path TO 'public, sales'",
+        "SET SCHEMA 'sales'",
+        "SELECT set_config('search_path', 'public, sales', false)",
+    ] {
+        assert_eq!(text(&client, sql).await, "ERROR 0A000", "{sql}");
+        assert_eq!(
+            text(&client, "SHOW search_path").await,
+            "\"$user\", public",
+            "{sql}"
+        );
+    }
+
+    // `SET LOCAL` and `set_config(…, true)` end with their transaction.
+    for sql in [
+        "SET LOCAL search_path TO pg_catalog",
+        "SELECT set_config('search_path', 'pg_catalog', true)",
+    ] {
+        client.batch_execute("BEGIN").await.expect("begin");
+        text(&client, sql).await;
+        let within = text(&client, "SELECT current_schema()").await;
+        assert_eq!(within, "pg_catalog", "{sql}");
+        client.batch_execute("COMMIT").await.expect("commit");
+        let after = text(&client, "SELECT current_schema()").await;
+        assert_eq!(after, "public", "{sql}");
+    }
+
+    // The extended protocol follows the path too, already where a statement is prepared.
+    client
+        .batch_execute("CREATE TABLE ext (id INT PRIMARY KEY); INSERT INTO ext VALUES (1)")
+        .await
+        .expect("a table");
+    let set = "SELECT set_config($1, $2, false)";
+    let row = client.query_one(set, &[&"search_path", &""]).await;
+    assert_eq!(row.expect(set).get::<_, String>(0), "");
+    let hidden = client.prepare("SELECT id FROM ext").await.err();
+    let code = hidden.and_then(|e| e.code().cloned());
+    assert_eq!(code, Some(tokio_postgres::error::SqlState::UNDEFINED_TABLE));
+    let rows = client.query("SELECT id FROM public.ext", &[]).await;
+    assert_eq!(rows.expect("a qualified name").len(), 1);
+
+    for (options, expected) in [
+        ("-c search_path=public", Ok("public")),
+        ("-c search_path=sales", Err("0A000")),
+    ] {
+        let dsn = format!("{} options='{options}'", server.conn_str());
+        match (
+            tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await,
+            expected,
+        ) {
+            (Ok((client, connection)), Ok(path)) => {
+                tokio::spawn(connection);
+                client.batch_execute("RESET ALL").await.expect("reset");
+                assert_eq!(text(&client, "SHOW search_path").await, path);
+            }
+            (Err(error), Err(code)) => {
+                assert_eq!(error.code().map(|c| c.code()), Some(code), "{options}");
+            }
+            (got, _) => panic!("{options}: connected {}", got.is_ok()),
+        }
+    }
+}
