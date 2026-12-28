@@ -367,9 +367,13 @@ mod tests {
     #[test]
     fn every_key_starts_with_its_tenant() {
         assert_eq!(collection_key("x", "acme"), id(&["acme", "default"], "x"));
-        assert_eq!(collection_key("x", "default"), id(&["default"], "x"));
+        assert_eq!(
+            collection_key("x", "default"),
+            id(&["default", "default"], "x")
+        );
         assert_eq!(collection_key("s.x", "default"), id(&["default", "s"], "x"));
-        assert_eq!(collection_key("acme.x", "acme"), id(&["acme"], "x"));
+        // A schema with the tenant's own name is an ordinary schema.
+        assert_eq!(collection_key("acme.x", "acme"), id(&["acme", "acme"], "x"));
         // Another tenant's name is never another tenant's key.
         assert_eq!(
             collection_key("acme.default.x", "globex"),
@@ -437,16 +441,17 @@ mod tests {
 
     /// The boot check refuses an entry keyed under another tenant's key and
     /// names the re-key command; the re-key moves it (keeping its object id)
-    /// and the check then passes. A default-tenant entry under `default.x`, a
-    /// SQL table without a collection, and an entry already keyed by its
-    /// tenant are left alone.
+    /// and the check then passes. A SQL table without a collection and an entry already
+    /// keyed by its tenant are left alone. A schema is always below the tenant, so an
+    /// entry of the default tenant under `default.y` is misplaced as well.
     #[tokio::test]
     async fn boot_check_refuses_an_unkeyed_entry_until_rekeyed() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let catalog = native_catalog(&tmp).await;
         let bare = id(&["default"], "x");
+        let bare_y = id(&["default"], "y");
         write_entry(&catalog, &bare, "x", "11", Some("tenant:acme")).await;
-        write_entry(&catalog, &id(&["default"], "y"), "y", "12", None).await;
+        write_entry(&catalog, &bare_y, "y", "12", None).await;
         write_entry(
             &catalog,
             &id(&["globex", "default"], "x"),
@@ -471,12 +476,20 @@ mod tests {
         let misplaced = misplaced_collection_entries(&catalog).await.expect("scan");
         assert_eq!(
             misplaced,
-            vec![MisplacedCollectionEntry {
-                at: bare.clone(),
-                belongs_at: Some(id(&["acme", "default"], "x")),
-                collection_id: "11".to_string(),
-                reason: MisplacedReason::KeyMismatch,
-            }]
+            vec![
+                MisplacedCollectionEntry {
+                    at: bare.clone(),
+                    belongs_at: Some(id(&["acme", "default"], "x")),
+                    collection_id: "11".to_string(),
+                    reason: MisplacedReason::KeyMismatch,
+                },
+                MisplacedCollectionEntry {
+                    at: bare_y.clone(),
+                    belongs_at: Some(id(&["default", "default"], "y")),
+                    collection_id: "12".to_string(),
+                    reason: MisplacedReason::KeyMismatch,
+                }
+            ]
         );
         let refused = ensure_collection_entries_keyed(&catalog)
             .await
@@ -485,7 +498,9 @@ mod tests {
             refused.to_string().contains(OLDER_DATA_NOT_READ),
             "{refused}"
         );
-        assert!(refused.to_string().contains("default.x"), "{refused}");
+        for at in ["default.x", "default.y"] {
+            assert!(refused.to_string().contains(at), "{refused}");
+        }
 
         let moved = rekey_collection_entries(&catalog).await.expect("rekey");
         assert_eq!(moved, misplaced);
@@ -493,6 +508,12 @@ mod tests {
             .await
             .expect("boots after the re-key");
         assert!(!catalog.table_exists(&bare).await.expect("exists"));
+        assert!(!catalog.table_exists(&bare_y).await.expect("exists"));
+        let after = catalog
+            .get_table(&id(&["default", "default"], "y"))
+            .await
+            .expect("moved entry of the default tenant");
+        assert_eq!(after.object_id, "12", "the move keeps the id");
         let after = catalog
             .get_table(&id(&["acme", "default"], "x"))
             .await
