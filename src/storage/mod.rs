@@ -196,6 +196,7 @@ pub mod write_fence;
 
 // Shared per-collection flush materialization (server shutdown + embedded)
 pub mod flush_materializer;
+pub mod log_replay;
 
 // ADR-069/TD-WAL-1: live auto-flush driver (policy-gated materialization).
 pub mod auto_flush_driver;
