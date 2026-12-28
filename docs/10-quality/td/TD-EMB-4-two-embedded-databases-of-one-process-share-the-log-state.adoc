@@ -1,0 +1,45 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-EMB-4: two embedded databases of one process do not keep their rows apart
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (2026-12-28).** The fix is decided and comes first in the release after 0.8.1; until then the limit below holds.
+| Priority | **HIGH**: rows that `insert` acknowledged are in another database's folder at the next start.
+| Component | `src/storage/persistence/write_ahead_log/mod.rs` (`GLOBAL_CATALOG`, `WAL_MANAGER_REGISTRY`, `GLOBAL_WRITE_BUFFER_BEHAVIOR`), `crates/binding/proximadb-embedded/src/lib.rs`
+| Relates to | TD-WAL-2 (one log for every kind of data), TD-WAL-7
+|===
+
+== Observed
+
+One process, two databases `v` and `w` of the embedded library on folders of their own, both open.
+Two vectors inserted into each, all four acknowledged. While both are open, `v` reads the four.
+After the process is killed, `v` has none and `w` has all four, under the ids of `v` (sst, helix and
+nova). Test: `two_databases_of_one_process_keep_their_own_vectors`, ignored until the fix.
+
+== Cause
+
+The engine keeps three things for the whole process, not for each database: the catalog slot, the log
+managers and the write-buffer settings. Every open of the embedded library resets them and sets them to
+the database being opened (`crates/binding/proximadb-embedded/src/lib.rs`, the block whose comment calls
+itself "an unsafe workaround for a design limitation"). The database opened first goes on writing through
+them, into the second one's log.
+
+== Fix
+
+One typed path. The three, and the counter of flushes in flight, become part of each engine instance: a
+`WalContext` made when the `StorageEngine` is made and handed to the log module, held by every log
+manager, the recovery manager, the flush driver and the embedded database. The module's free functions
+that read a static become its methods. The block that resets the statics is deleted, and
+`reset_global_wal_state_for_tests` with it. About 20 places inside the module and about 55 outside it, in
+17 files. The server sets the three once at boot, so its restart suites run with the change.
+
+Tests, red before the fix: the test above; the same after a clean stop of both; a database keeps its rows
+while another is opened, written to and closed.
+
+== The limit until then
+
+In the Rust library and in the native Python wheel `proximadb_embedded`, keep one database open in a
+process at a time. The package `proximadb_sdk` starts a server process for each object, so two of its
+objects cannot meet this.
