@@ -4142,6 +4142,7 @@ jobs:
               --test documents_convergence_bake \
               --test embedded_flush_recovery \
               --test embedded_port_free \
+              --test embedded_unflushed_rows_e2e \
               --test financial_option_pricing_test \
               --test flight_bulk_search_e2e \
               --test flight_v2_search_e2e \
