@@ -14,6 +14,12 @@ REST and gRPC too. A binary from before group frames (v0.4.1 and older) cannot r
 Rolling back across this change is unsupported: before upgrading, keep a copy of the data
 directory if you may need the older binary. There is no switch that turns it off.
 
+**Fixed (filtered vector search, SST):** a search with a filter could leave out rows that
+match, once they were in a file. It happened with a column declared `integer`, `float` or
+`boolean` in two cases: the column held numbers of both kinds, whole and with a fraction (7 in
+a `float` column, as JavaScript writes 7.0), or text; or an integer column had 0 as its first
+value in a block and only positive or only negative numbers after it. Scans and SQL were right.
+
 **Fixed (damaged segments):** a compaction merged a segment that had a damaged row block
 without the rows of that block, and then deleted it. A read of such a segment left those rows
 out too, and could give a row the vector of another. Both are errors now that name the block,
