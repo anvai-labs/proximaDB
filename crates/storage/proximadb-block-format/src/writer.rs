@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     header::{BlockCompression, BlockHeader, BlockMode, HEADER_SIZE, flags, fnv1a_hash},
-    record::{FlatRow, col_id, encode_str_col, update_i64_bounds},
+    record::{FlatRow, col_id, encode_str_col},
     row_dir::{RowDirectory, RowEntry},
     rowgroup::{RowGroupBlock, RowGroupEntry, f64_bounds, i64_bounds},
     stripe::{COLUMN_META_SIZE, ColumnMeta, ColumnRole, ColumnStripe},
@@ -1434,8 +1434,7 @@ impl PaxBlockWriter {
             });
         }
         if let Some((mn, mx)) = bounds {
-            meta.min_val[0..8].copy_from_slice(&mn.to_le_bytes());
-            meta.max_val[0..8].copy_from_slice(&mx.to_le_bytes());
+            set_bounds(&mut meta, mn.to_le_bytes(), mx.to_le_bytes());
         }
         Ok(ColumnStripe::new(meta, data))
     }
@@ -1453,9 +1452,10 @@ impl PaxBlockWriter {
     /// P-Shred: build ONE typed user-column stripe (`ColumnRole::UserDefined`) from the
     /// buffered `ProximaValue`s for a shredded prop key. The physical type is inferred from
     /// the first non-null value (int-family → i64, float-family → f64, else → string), and
-    /// every row is coerced to it (a value that doesn't fit the chosen type is `None`). This
-    /// is a best-effort PRUNING/PROJECTION index — imperfect coercion is safe because the
-    /// msgpack `PROPS` tail is the source of truth for reconstruction.
+    /// every row is coerced to it (a value that doesn't fit the chosen type is `None`). The
+    /// msgpack `PROPS` tail is the source of truth for reconstruction. A reader skips the
+    /// block by the stripe's range, so the range covers the values that the stripe does not
+    /// hold too, or there is none ([`numeric_range`]).
     fn build_shred_stripe(
         &self,
         id: i32,
@@ -1474,14 +1474,28 @@ impl PaxBlockWriter {
                     .iter()
                     .map(|o| o.as_ref().and_then(pv_to_i64))
                     .collect();
-                self.build_i64_stripe(id, ColumnRole::UserDefined, true, &col)
+                let mut stripe = self.build_i64_stripe(id, ColumnRole::UserDefined, true, &col)?;
+                match numeric_range(vals, i64_span) {
+                    Some((min, max)) => {
+                        set_bounds(&mut stripe.meta, min.to_le_bytes(), max.to_le_bytes())
+                    }
+                    None => stripe.meta.distinct_hint = 0,
+                }
+                Ok(stripe)
             }
             Some(ShredClass::Float) => {
                 let col: Vec<Option<f64>> = vals
                     .iter()
                     .map(|o| o.as_ref().and_then(pv_to_f64))
                     .collect();
-                self.build_f64_stripe(id, ColumnRole::UserDefined, true, &col)
+                let mut stripe = self.build_f64_stripe(id, ColumnRole::UserDefined, true, &col)?;
+                match numeric_range(vals, f64_span) {
+                    Some((min, max)) => {
+                        set_bounds(&mut stripe.meta, min.to_le_bytes(), max.to_le_bytes())
+                    }
+                    None => stripe.meta.distinct_hint = 0,
+                }
+                Ok(stripe)
             }
             // String class, or an all-null column (default to a nullable string stripe).
             _ => {
@@ -1549,8 +1563,8 @@ impl PaxBlockWriter {
             bloom_offset: 0,
             bloom_len: 0,
         };
-        for v in vals.iter().flatten() {
-            update_i64_bounds(&mut meta, *v);
+        if let (Some(min), Some(max)) = (vals.iter().flatten().min(), vals.iter().flatten().max()) {
+            set_bounds(&mut meta, min.to_le_bytes(), max.to_le_bytes());
         }
         Ok(ColumnStripe::new(meta, data))
     }
@@ -1928,6 +1942,64 @@ fn pv_to_str(v: &proximadb_data_model::ProximaValue) -> Option<String> {
         PV::String(s) | PV::Symbol(s) | PV::Decimal(s) => Some(s.clone()),
         _ => None,
     }
+}
+
+fn set_bounds(meta: &mut ColumnMeta, min: [u8; 8], max: [u8; 8]) {
+    meta.min_val[..8].copy_from_slice(&min);
+    meta.max_val[..8].copy_from_slice(&max);
+}
+
+/// The range that holds every value of a user column, by the `span` of each. `None` when
+/// one of them is not a number: a filter gives text and booleans a place in its order,
+/// and no range of numbers tells where. NULL and NaN are in no range.
+fn numeric_range<T: PartialOrd + Copy>(
+    vals: &[Option<proximadb_data_model::ProximaValue>],
+    span: fn(&proximadb_data_model::ProximaValue) -> Option<(T, T)>,
+) -> Option<(T, T)> {
+    use proximadb_data_model::ProximaValue as PV;
+    let mut range: Option<(T, T)> = None;
+    for value in vals.iter().flatten() {
+        if matches!(value, PV::Null) || pv_to_f64(value).is_some_and(f64::is_nan) {
+            continue;
+        }
+        let (low, high) = span(value)?;
+        range = Some(match range {
+            None => (low, high),
+            Some((min, max)) => (
+                if low < min { low } else { min },
+                if high > max { high } else { max },
+            ),
+        });
+    }
+    range
+}
+
+/// The integers that a filter on an integer range can look for when it means `v`. It cuts
+/// the fraction off its literal, and compares an integer with a float as floats.
+fn i64_span(v: &proximadb_data_model::ProximaValue) -> Option<(i64, i64)> {
+    use proximadb_data_model::ProximaValue as PV;
+    if let Some(x) = pv_to_f64(v) {
+        return Some((x.floor() as i64, x.ceil() as i64));
+    }
+    match v {
+        PV::Boolean(_) => None,
+        PV::UInt64(x) if i64::try_from(*x).is_err() => Some((i64::MAX, i64::MAX)),
+        _ => pv_to_i64(v).map(|x| {
+            let as_float = x as f64 as i64;
+            (x.min(as_float), x.max(as_float))
+        }),
+    }
+}
+
+/// The value as a float. Rounding keeps the order, and a filter's literal is rounded too.
+fn f64_span(v: &proximadb_data_model::ProximaValue) -> Option<(f64, f64)> {
+    use proximadb_data_model::ProximaValue as PV;
+    let x = match v {
+        PV::Boolean(_) => return None,
+        PV::UInt64(x) => *x as f64,
+        _ => pv_to_f64(v).or_else(|| pv_to_i64(v).map(|x| x as f64))?,
+    };
+    Some((x, x))
 }
 
 fn flatten_i64_values(values: &[Option<i64>]) -> (Vec<i64>, u32) {

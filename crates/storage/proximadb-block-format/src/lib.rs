@@ -111,7 +111,7 @@ pub use reader::{
 };
 pub use record::{
     ColumnDescriptor, FlatRow, canonical_columns, col_id, encode_f32_vec_col, encode_i64_col,
-    encode_str_col, update_i64_bounds,
+    encode_str_col,
 };
 pub use row_allow::RowAllow;
 pub use row_dir::{ROW_ENTRY_SIZE, RowDirectory, RowEntry, row_flags};

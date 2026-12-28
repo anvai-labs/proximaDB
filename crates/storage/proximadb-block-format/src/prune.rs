@@ -470,7 +470,6 @@ fn between_bounds(value: &Value) -> Option<(f64, f64)> {
 mod tests {
     use super::*;
     use crate::header::{BlockCompression, BlockMode};
-    use crate::reader::PaxBlockReader;
     use crate::record::col_id;
     use crate::writer::{PaxBlockWriter, ShredColumn};
     use proximadb_data_model::{ProximaType, ProximaValue};
