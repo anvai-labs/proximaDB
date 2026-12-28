@@ -15,7 +15,7 @@ use tracing::info;
 use proximadb_storage_filesystem_types::FileSystem;
 
 use crate::cache::CatalogCache;
-use crate::sql_name::SqlName;
+use crate::sql_name::{Part, SqlName, stored_schema};
 use crate::{Catalog, TableIdentifier};
 
 /// A table name that resolves, for the requesting tenant, to an entry it may
@@ -877,17 +877,7 @@ impl CatalogManager {
         tenant: Option<&str>,
     ) -> Result<(Arc<dyn Catalog>, TableIdentifier)> {
         let sql_name = SqlName::parse(name)?;
-        let tenant = tenant.filter(|tenant| !tenant.is_empty());
-        // The tenant is level 0 of the namespace, so it must never be one of the reserved
-        // subtrees (`_operator`, `_metering`, … — `DrPathBuilder::RESERVED_SYSTEM_SEGMENTS`).
-        if let Some(tenant) = tenant {
-            anyhow::ensure!(
-                !tenant.starts_with('_'),
-                "tenant '{tenant}' is invalid: tenant identifiers must not begin with '_' \
-                 (reserved for system/control-plane catalog subtrees)"
-            );
-            crate::collection_keys::validate_collection_tenant(tenant)?;
-        }
+        let tenant = Self::level_of_tenant(tenant)?;
         let (catalog, mut id) = self.key_of(&sql_name, tenant).await?;
         // Only `GraphCollectionService` reads and writes the graphs' own entries.
         if crate::is_internal_graph_namespace(&id.namespace) {
@@ -905,28 +895,89 @@ impl CatalogManager {
         Ok((catalog, id))
     }
 
+    /// The namespace at which `tenant`'s `schema` is, or would be made, in the default
+    /// catalog: the name as written.
+    pub async fn key_of_schema(
+        &self,
+        schema: &[Part],
+        tenant: Option<&str>,
+    ) -> Result<(Arc<dyn Catalog>, Vec<String>)> {
+        let tenant = Self::level_of_tenant(tenant)?;
+        let catalog = self.default_catalog().await?;
+        let mut namespace: Vec<String> = tenant.map(str::to_string).into_iter().collect();
+        namespace.extend(stored_schema(schema));
+        Ok((catalog, namespace))
+    }
+
+    /// [`Self::key_of_schema`], where a name that is missing as written may stand for one
+    /// in another case, by the rule of [`Self::resolve_table_scoped`].
+    pub async fn resolve_schema_scoped(
+        &self,
+        schema: &[Part],
+        tenant: Option<&str>,
+    ) -> Result<(Arc<dyn Catalog>, Vec<String>)> {
+        let (catalog, mut namespace) = self.key_of_schema(schema, tenant).await?;
+        if ident_case_fold_env_enabled()
+            && let Some(last) = schema.last()
+            && !catalog.namespace_exists(&namespace).await?
+        {
+            Self::fold_schema(catalog.as_ref(), last, &mut namespace).await?;
+        }
+        Ok((catalog, namespace))
+    }
+
+    /// The tenant as level 0 of a namespace, so it must never be one of the reserved
+    /// subtrees (`_operator`, `_metering`, … — `DrPathBuilder::RESERVED_SYSTEM_SEGMENTS`).
+    fn level_of_tenant(tenant: Option<&str>) -> Result<Option<&str>> {
+        let tenant = tenant.filter(|tenant| !tenant.is_empty());
+        if let Some(tenant) = tenant {
+            anyhow::ensure!(
+                !tenant.starts_with('_'),
+                "tenant '{tenant}' is invalid: tenant identifiers must not begin with '_' \
+                 (reserved for system/control-plane catalog subtrees)"
+            );
+            crate::collection_keys::validate_collection_tenant(tenant)?;
+        }
+        Ok(tenant)
+    }
+
+    /// Replace the missing `namespace`, whose last level is `schema`, by the only one that
+    /// differs from it in case. Returns whether there is one.
+    async fn fold_schema(
+        catalog: &dyn Catalog,
+        schema: &Part,
+        namespace: &mut Vec<String>,
+    ) -> Result<bool> {
+        let Some((_, parent)) = namespace.split_last() else {
+            return Ok(false);
+        };
+        if schema.quoted || catalog.identity_authority().is_none() {
+            return Ok(false);
+        }
+        let parent = (!parent.is_empty()).then_some(parent);
+        let mut found: Vec<_> = catalog.list_namespaces(parent).await?;
+        found.retain(|other| {
+            other.levels.len() == namespace.len()
+                && other.levels.last().is_some_and(|last| schema.matches(last))
+        });
+        let [one] = found.as_slice() else {
+            return Ok(false);
+        };
+        namespace.clone_from(&one.levels);
+        Ok(true)
+    }
+
     /// Replace the schema and the table of `id` by the only ones that `name` can stand for
     /// in another case. In a missing schema nothing is listed: some catalogs answer that
     /// with an error.
     async fn fold(catalog: &dyn Catalog, name: &SqlName, id: &mut TableIdentifier) -> Result<()> {
         if !catalog.namespace_exists(&id.namespace).await? {
-            let (Some(schema), Some((_, parent))) = (name.schema_part(), id.namespace.split_last())
-            else {
+            let Some(schema) = name.schema_part() else {
                 return Ok(());
             };
-            if schema.quoted || catalog.identity_authority().is_none() {
+            if !Self::fold_schema(catalog, schema, &mut id.namespace).await? {
                 return Ok(());
             }
-            let parent = (!parent.is_empty()).then_some(parent);
-            let mut found: Vec<_> = catalog.list_namespaces(parent).await?;
-            found.retain(|other| {
-                other.levels.len() == id.namespace.len()
-                    && other.levels.last().is_some_and(|last| schema.matches(last))
-            });
-            let [one] = found.as_slice() else {
-                return Ok(());
-            };
-            id.namespace.clone_from(&one.levels);
         }
         if name.table().quoted || catalog.table_exists(id).await? {
             return Ok(());

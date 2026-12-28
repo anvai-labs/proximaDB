@@ -959,7 +959,7 @@ impl EmbeddedProximaDB {
                 ddl_service
                     .execute_scoped(
                         proximadb::services::DdlStatement::CreateNamespace {
-                            namespace: vec!["default".to_string()],
+                            namespace: vec!["default".into()],
                             if_not_exists: true,
                             properties: std::collections::HashMap::new(),
                         },

@@ -1734,7 +1734,7 @@ mod tests {
 
         let ddl = DdlService::new(manager.clone());
         ddl.execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
+            namespace: vec!["default".into()],
             if_not_exists: true,
             properties: HashMap::new(),
         })
@@ -1861,7 +1861,7 @@ mod tests {
 
         let ddl = DdlService::new(manager.clone());
         ddl.execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
+            namespace: vec!["default".into()],
             if_not_exists: true,
             properties: HashMap::new(),
         })
@@ -1933,7 +1933,7 @@ mod tests {
 
         let ddl = DdlService::new(manager.clone());
         ddl.execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
+            namespace: vec!["default".into()],
             if_not_exists: true,
             properties: HashMap::new(),
         })

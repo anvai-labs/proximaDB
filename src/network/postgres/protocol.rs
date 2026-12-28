@@ -4595,17 +4595,29 @@ impl PostgresProtocol {
                         }
                         _ => None,
                     };
+                    // A DROP SCHEMA … CASCADE is a DROP of each of its tables. A name
+                    // that cannot be resolved is the statement's to report.
+                    let cascade_tables = ddl_service
+                        .tables_of_cascade(&statement, ddl_scope.as_deref())
+                        .await
+                        .unwrap_or_default();
                     // A DROP or ALTER waits for the transactions that have
                     // written the table, as PostgreSQL's table lock makes it.
-                    let ddl_lock = match (&statement, &ddl_table, self.dml_service.clone()) {
+                    let locked_tables = match (&statement, &ddl_table) {
                         (
                             crate::services::DdlStatement::DropTable { .. }
                             | crate::services::DdlStatement::AlterTable { .. },
                             Some(table),
-                            Some(dml),
-                        ) => {
+                        ) => std::slice::from_ref(table),
+                        _ => cascade_tables.as_slice(),
+                    };
+                    let ddl_lock = match self.dml_service.clone() {
+                        Some(dml) if !locked_tables.is_empty() => {
                             let tenant = ddl_scope.as_deref().map(TenantContext::for_tenant_id);
-                            let writes = [(table.clone(), tenant, TxnLockScope::Target)];
+                            let writes: Vec<_> = locked_tables
+                                .iter()
+                                .map(|table| (table.clone(), tenant.clone(), TxnLockScope::Target))
+                                .collect();
                             match self.lock_direct_write(&dml, &writes).await {
                                 Ok(locked) => Some(locked),
                                 // An unresolvable name is the statement's to report.
@@ -4627,6 +4639,14 @@ impl PostgresProtocol {
                         .execute_scoped(statement, ddl_scope.as_deref())
                         .await;
                     drop(ddl_lock);
+                    // Also after a cascade that stopped halfway: tables are gone.
+                    for table in &cascade_tables {
+                        super::relational_pipeline::invalidate_olap_result_cache_for(
+                            ddl_scope.as_deref().unwrap_or(""),
+                            table,
+                        )
+                        .await;
+                    }
                     match ddl_result {
                         Ok(result) => {
                             let result = result.finished().await;
@@ -4653,6 +4673,10 @@ impl PostgresProtocol {
                                 "DROP INDEX"
                             } else if upper.starts_with("COMPACT TABLE") {
                                 "COMPACT TABLE"
+                            } else if upper.starts_with("CREATE SCHEMA") {
+                                "CREATE SCHEMA"
+                            } else if upper.starts_with("DROP SCHEMA") {
+                                "DROP SCHEMA"
                             } else {
                                 "OK"
                             };
@@ -4725,7 +4749,11 @@ impl PostgresProtocol {
                         && (upper.starts_with("CREATE TABLE")
                             || upper.starts_with("CREATE INDEX")
                             || upper.starts_with("ALTER TABLE")
-                            || upper.starts_with("DROP TABLE"))
+                            || upper.starts_with("DROP TABLE")
+                            || upper.starts_with("CREATE SCHEMA")
+                            || upper.starts_with("DROP SCHEMA")
+                            || upper.starts_with("CREATE NAMESPACE")
+                            || upper.starts_with("DROP NAMESPACE"))
                     {
                         let text = e.to_string();
                         let (sqlstate, message) =
