@@ -148,6 +148,8 @@ fn evaluated(
                 || (cast.is_none() && matches!(data_type, ProximaType::Date))
             {
                 date()
+            } else if cast.is_none() && matches!(data_type, ProximaType::Time(_)) {
+                now.format("%H:%M:%S%.6f").to_string()
             } else {
                 now.format("%Y-%m-%d %H:%M:%S%.6f+00").to_string()
             }
@@ -165,6 +167,7 @@ fn evaluated(
             ProximaType::String
                 | ProximaType::Uuid
                 | ProximaType::Date
+                | ProximaType::Time(_)
                 | ProximaType::Timestamp(_)
                 | ProximaType::TimestampTz(_)
         ) {
