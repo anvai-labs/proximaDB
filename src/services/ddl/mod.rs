@@ -1537,7 +1537,7 @@ impl DdlService {
             .collect();
         // A change that is refused rewrites nothing: the schema the statement makes is
         // built on a copy first, with the function that applies it for real.
-        let (evolution, added) = self.build_schema_evolution(changes, &schema)?;
+        let evolution = self.build_schema_evolution(changes)?;
         let evolved = proximadb_catalog::schema::apply_evolution(&schema, &evolution)?;
         // A DEFAULT is read against the schema the statement makes: a SET DEFAULT is
         // taken with the TYPE the same statement gives the column.
@@ -1546,10 +1546,16 @@ impl DdlService {
                 column_default::check(column, text)?;
             }
         }
-        if !added.is_empty() {
-            let mut evolved = schema.clone();
-            evolved.columns.extend(added.iter().cloned());
-            let reset = column_default::ColumnReset::of(added);
+        // Each added column's DEFAULT fills the rows, read from the column as every
+        // later statement sees it.
+        if !added_names.is_empty() {
+            let reset = column_default::ColumnReset::of(
+                evolved
+                    .columns
+                    .iter()
+                    .filter(|column| added_names.contains(&column.name))
+                    .cloned(),
+            );
             self.reset_column_values(&evolved, &table_id.name, &reset, tenant)
                 .await?;
         }
@@ -2252,38 +2258,31 @@ impl DdlService {
     }
 
     /// Translate ALTER TABLE changes into a `CatalogSchemaEvolution` for the catalog layer.
-    /// Also returns the columns that `schema` does not have yet.
+    /// The schema it makes is had from `schema::apply_evolution`, which also refuses
+    /// what the catalog refuses.
     fn build_schema_evolution(
         &self,
         changes: Vec<AlterTableChange>,
-        schema: &CatalogTableSchema,
-    ) -> Result<(CatalogSchemaEvolution, Vec<CatalogColumn>)> {
+    ) -> Result<CatalogSchemaEvolution> {
         let mut schema_changes = Vec::new();
-        let mut added: Vec<CatalogColumn> = Vec::new();
 
         for change in changes {
             let catalog_change = match change {
                 AlterTableChange::AddColumn(col) => {
-                    let (data_type, properties) = self.sql_to_catalog_type(&col.data_type)?;
-                    let mut column = CatalogColumn::new(0, col.name.as_str(), data_type.clone());
-                    column.properties = properties;
-                    if let Some(text) = &col.default_value {
-                        if matches!(data_type, ProximaType::DenseVector { .. }) {
-                            return Err(RelationalConstraintViolation::new(
-                                RelationalConstraintKind::FeatureNotSupported,
-                                format!(
-                                    "ADD COLUMN \"{}\": a DEFAULT is not supported for a new \
-                                     vector column",
-                                    col.name
-                                ),
-                            )
-                            .into());
-                        }
-                        column = column.with_default(text);
+                    let (data_type, _properties) = self.sql_to_catalog_type(&col.data_type)?;
+                    if col.default_value.is_some()
+                        && matches!(data_type, ProximaType::DenseVector { .. })
+                    {
+                        return Err(RelationalConstraintViolation::new(
+                            RelationalConstraintKind::FeatureNotSupported,
+                            format!(
+                                "ADD COLUMN \"{}\": a DEFAULT is not supported for a new \
+                                 vector column",
+                                col.name
+                            ),
+                        )
+                        .into());
                     }
-                    // Also for a name the statement drops first: the copy that
-                    // `alter_table` applies refuses one that is still there.
-                    added.push(column);
                     SchemaChange::AddColumn {
                         name: col.name,
                         data_type,
@@ -2412,12 +2411,9 @@ impl DdlService {
             schema_changes.push(catalog_change);
         }
 
-        Ok((
-            CatalogSchemaEvolution {
-                changes: schema_changes,
-            },
-            added,
-        ))
+        Ok(CatalogSchemaEvolution {
+            changes: schema_changes,
+        })
     }
 
     /// Map a SQL-level index type to its catalog enum variant.
