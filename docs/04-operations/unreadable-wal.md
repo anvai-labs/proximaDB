@@ -1,7 +1,8 @@
 # A WAL file cannot be read
 
 The server does not start and exits with code 1. Its error names every WAL file that it
-cannot read.
+cannot read. Opening the directory for writing with the embedded library fails with the same
+error; the steps below are the same, with "open" in place of "start".
 
 ## The error
 
