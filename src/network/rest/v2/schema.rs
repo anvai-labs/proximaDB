@@ -117,10 +117,10 @@ pub async fn get_schema(
     let metadata = load_schema_metadata(&state, &collection_id, &tenant).await?;
 
     // TD-GRPCSCHEMA-1: serve the persisted schema regardless of the
-    // ProximaRecord flag (it gates record enforcement on writes, not the
-    // existence of a schema) — the same rule as gRPC GetSchema. The response
-    // does not expose the flag (see TD-GRPCSCHEMA-2); REST GET
-    // /collections/{id} carries `proxima_record_enabled`.
+    // ProximaRecord flag (it gates the rich-record flush layout, not record
+    // enforcement and not the existence of a schema) — the same rule as gRPC
+    // GetSchema. The response does not expose the flag (see TD-GRPCSCHEMA-2);
+    // REST GET /collections/{id} carries `proxima_record_enabled`.
     let schema_id = metadata
         .schema_id
         .clone()
@@ -164,7 +164,7 @@ pub async fn get_schema(
 /// 1. **Adding Columns**: New columns must be nullable or have defaults
 /// 2. **Type Changes**: Not allowed (except compatible widening like int32->int64)
 /// 3. **Removing Columns**: Not allowed (use deprecation instead)
-/// 4. **Enforcement Mode**: Can be changed, but strict->flexible may lose validation
+/// 4. **Enforcement Mode**: Can be changed; no mode has an effect on a write today
 ///
 /// ## Example JSON
 ///

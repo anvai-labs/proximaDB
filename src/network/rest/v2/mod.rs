@@ -33,9 +33,8 @@
 //! ## Key Features
 //!
 //! - **Typed Fields**: Full support for TEXT, INTEGER, FLOAT, DECIMAL, UUID, etc.
-//! - **Schema Enforcement**: Strict, Flexible, or Hybrid modes
 //! - **TEXT Column Storage**: Dedicated columnar storage for large text fields
-//! - **Typed Filtering**: Range, equality, and CONTAINS filters with type safety
+//! - **Typed Filtering**: Range, equality, and CONTAINS filters
 //!
 //! ## Migration from v1
 //!

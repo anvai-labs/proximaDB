@@ -2699,7 +2699,6 @@ export interface components {
              *
              *     When enabled:
              *     - Records can use rich props and text_fields
-             *     - Schema validation is applied at insert time
              *     - TEXT columns are stored in dedicated columnar format
              *
              *     Default: false (backward compatible with v1)
@@ -3205,7 +3204,10 @@ export interface components {
         InsertRecordsRequest: {
             /** @description Records to insert */
             records: components["schemas"]["ProximaRecordInput"][];
-            /** @description Whether to validate against collection schema (default: true) */
+            /**
+             * @description Accepted, but without an effect today: values are not checked against the
+             *     declared column types (TD-SCHEMA-TYPES-1).
+             */
             validate_schema?: boolean | null;
             /**
              * @description Whether existing records with the same ID should be replaced.
@@ -3474,6 +3476,12 @@ export interface components {
             /**
              * @description Data type
              *
+             *     A record write does not check a value against this type or convert it
+             *     (TD-SCHEMA-TYPES-1). A filter compares the values as they are stored: text as
+             *     text, and every text is greater than every number. For date-times, use one
+             *     form everywhere, in the values and in the filter: numbers of one unit, or
+             *     ISO 8601 text with the same offset and the same number of fraction digits.
+             *
              *     Supported types:
              *     - "text": Variable-length UTF-8 text
              *     - "text_large": Large text with sidecar storage
@@ -3481,7 +3489,7 @@ export interface components {
              *     - "float": 64-bit floating point
              *     - "decimal": 128-bit decimal (precision, scale)
              *     - "boolean": True/false
-             *     - "timestamp": Microseconds since epoch
+             *     - "timestamp": Point in time; a typed number is in nanoseconds unless it has a unit
              *     - "timestamp_tz": Timestamp with timezone
              *     - "date": Days since epoch
              *     - "time": Microseconds since midnight
@@ -3595,6 +3603,9 @@ export interface components {
             /**
              * @description Schema enforcement mode
              *
+             *     The mode is stored and returned. It has no effect on a write today: no mode
+             *     checks values or refuses fields (TD-SCHEMA-TYPES-1). The intended meaning:
+             *
              *     - "strict": All columns must match schema exactly
              *     - "flexible": Schema on read, no validation at insert
              *     - "hybrid": Core columns enforced, additional fields allowed (default)
@@ -3603,7 +3614,7 @@ export interface components {
             /**
              * @description Allow additional fields not defined in schema
              *
-             *     Only applies in "hybrid" mode.
+             *     Without an effect today, as `enforcement`.
              *     Default: true
              */
             allow_additional_fields?: boolean | null;
@@ -3758,7 +3769,7 @@ export interface components {
         /**
          * @description A typed filter for search operations
          *
-         *     Supports various comparison operators with type-safe values.
+         *     Supports various comparison operators.
          */
         TypedFilter: {
             /** @description Field name to filter on */
@@ -3910,7 +3921,7 @@ export interface components {
          *     1. **Adding Columns**: New columns must be nullable or have defaults
          *     2. **Type Changes**: Not allowed (except compatible widening like int32->int64)
          *     3. **Removing Columns**: Not allowed (use deprecation instead)
-         *     4. **Enforcement Mode**: Can be changed, but strict->flexible may lose validation
+         *     4. **Enforcement Mode**: Can be changed; no mode has an effect on a write today
          *
          *     ## Example JSON
          *

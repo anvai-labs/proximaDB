@@ -29,7 +29,6 @@
 //! ProximaRecord replaces VectorRecord with:
 //! - `props`: Canonical rich fields (INTEGER, FLOAT, DECIMAL, UUID, JSONB, etc.)
 //! - `text_fields`: Dedicated TEXT column storage with chunking support
-//! - Schema validation at insert time (when enabled)
 
 use axum::{
     Json,
@@ -313,7 +312,8 @@ fn convert_typed_filters_to_clauses(
 pub struct InsertRecordsRequest {
     /// Records to insert
     pub records: Vec<ProximaRecordInput>,
-    /// Whether to validate against collection schema (default: true)
+    /// Accepted, but without an effect today: values are not checked against the
+    /// declared column types (TD-SCHEMA-TYPES-1).
     pub validate_schema: Option<bool>,
     /// Whether existing records with the same ID should be replaced.
     ///
@@ -1451,7 +1451,7 @@ pub struct TypedSearchRequest {
 
 /// A typed filter for search operations
 ///
-/// Supports various comparison operators with type-safe values.
+/// Supports various comparison operators.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct TypedFilter {
     /// Field name to filter on

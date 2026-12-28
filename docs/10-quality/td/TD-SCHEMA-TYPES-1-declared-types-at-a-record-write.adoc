@@ -1,0 +1,56 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SCHEMA-TYPES-1: a declared column type does not check a value at a REST record write
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-27)
+| Priority | **P2** (proposed)
+| Component | `src/network/rest/v2/records.rs`, `DmlService::validate_record_batch_against_schema` in `src/services/dml/mod.rs`
+| Relates to | TD-CAT-6
+|===
+
+== Problem
+
+`POST /api/v2/collections` takes a schema with column types and an `enforcement` mode. `records/batch` takes `validate_schema`.
+Observed over REST on SST, 2026-12-27, in memory and in files:
+
+* With `enforcement: "strict"` and `validate_schema: true`, "not a date" is stored in a `timestamp` column and "abc" in a
+  `float` column, with status 200. With `allow_additional_fields: false`, a field that the schema does not name is stored too.
+* Filters order values across types: every text is greater than every number. `amount > 5` returns the rows with "abc" and "7".
+* Date-times given as text are compared as text. A range for December returns `2026-12-01T01:00:00+02:00`, an instant in November,
+  and leaves out `2026-11-30T23:30:00-02:00`, an instant in December.
+* `2026-12-01T00:00:00Z` and `2026-12-01T00:00:00+00:00` are one instant. `eq` with the first does not find the second, and
+  neither does `gte`.
+* A date-time given as a number is in no range that has text as both bounds.
+
+A range is right when all values and bounds have one form: observed with six fraction digits and the offset `+00:00`, on SST,
+NOVA and HELIX.
+
+Not run: gRPC, Arrow Flight, values with different numbers of fraction digits.
+
+== Cause
+
+By reading:
+
+* The REST handler writes `validate_schema` to the debug log and does not use it. No write reads `enforcement` or
+  `allow_additional_fields`; they are stored and returned.
+* The validator behind it returns early when every record of the batch has a vector or is labelled as a document. REST requires a vector.
+
+To remove that return is not the fix. The comment there says that the schema registered for a vector collection has only `id` and
+`vector`, so correct batches with other fields would be refused.
+
+== Fix
+
+A value written to a declared column is converted to its type or refused, at the boundary and on every surface. The bounds of a filter
+get the same conversion, so a range over a `timestamp` compares instants. The fix takes the type from the catalog
+and adds no second holder of a collection's schema.
+
+To decide first: the unit of a number in a `timestamp` column. A typed value (`{"type": "timestamp", "value": ...}`) without a `unit` is
+in nanoseconds, and so is the column that the REST route declares in the catalog. A plain number is stored as it is, without a unit.
+
+== Verification
+
+`filters::declared_types_are_kept` of the conformance matrix shows the wrong values, `amount > 5`, the range and the equality. The fix deletes its rows in
+`tests/conformance/known.rs`.

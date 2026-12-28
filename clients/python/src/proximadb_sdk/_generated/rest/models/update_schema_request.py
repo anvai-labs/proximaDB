@@ -29,7 +29,7 @@ class UpdateSchemaRequest:
     1. **Adding Columns**: New columns must be nullable or have defaults
     2. **Type Changes**: Not allowed (except compatible widening like int32->int64)
     3. **Removing Columns**: Not allowed (use deprecation instead)
-    4. **Enforcement Mode**: Can be changed, but strict->flexible may lose validation
+    4. **Enforcement Mode**: Can be changed; no mode has an effect on a write today
 
     ## Example JSON
 
@@ -49,12 +49,15 @@ class UpdateSchemaRequest:
             columns (list[RestColumnDefinition]): Column definitions
             enforcement (None | str | Unset): Schema enforcement mode
 
+                The mode is stored and returned. It has no effect on a write today: no mode
+                checks values or refuses fields (TD-SCHEMA-TYPES-1). The intended meaning:
+
                 - "strict": All columns must match schema exactly
                 - "flexible": Schema on read, no validation at insert
                 - "hybrid": Core columns enforced, additional fields allowed (default)
             allow_additional_fields (bool | None | Unset): Allow additional fields not defined in schema
 
-                Only applies in "hybrid" mode.
+                Without an effect today, as `enforcement`.
                 Default: true
             force (bool | None | Unset): Force update even if validation warnings exist
 

@@ -4255,7 +4255,7 @@ pub mod types {
     ///      ]
     ///    },
     ///    "enable_proxima_record": {
-    ///      "description": "Enable ProximaRecord support for this collection\n\nWhen enabled:\n- Records can use rich props and text_fields\n- Schema validation is applied at insert time\n- TEXT columns are stored in dedicated columnar format\n\nDefault: false (backward compatible with v1)",
+    ///      "description": "Enable ProximaRecord support for this collection\n\nWhen enabled:\n- Records can use rich props and text_fields\n- TEXT columns are stored in dedicated columnar format\n\nDefault: false (backward compatible with v1)",
     ///      "type": [
     ///        "boolean",
     ///        "null"
@@ -4393,7 +4393,6 @@ pub mod types {
         ///
         /// When enabled:
         /// - Records can use rich props and text_fields
-        /// - Schema validation is applied at insert time
         /// - TEXT columns are stored in dedicated columnar format
         ///
         /// Default: false (backward compatible with v1)
@@ -10148,7 +10147,7 @@ pub mod types {
     ///      ]
     ///    },
     ///    "validate_schema": {
-    ///      "description": "Whether to validate against collection schema (default: true)",
+    ///      "description": "Accepted, but without an effect today: values are not checked against the\ndeclared column types (TD-SCHEMA-TYPES-1).",
     ///      "type": [
     ///        "boolean",
     ///        "null"
@@ -10169,7 +10168,8 @@ pub mod types {
         /// leaving the OpenAPI contract.
         #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
         pub upsert: ::std::option::Option<bool>,
-        ///Whether to validate against collection schema (default: true)
+        /// Accepted, but without an effect today: values are not checked against the
+        /// declared column types (TD-SCHEMA-TYPES-1).
         #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
         pub validate_schema: ::std::option::Option<bool>,
     }
@@ -13451,7 +13451,7 @@ pub mod types {
     ///  ],
     ///  "properties": {
     ///    "data_type": {
-    ///      "description": "Data type\n\nSupported types:\n- \"text\": Variable-length UTF-8 text\n- \"text_large\": Large text with sidecar storage\n- \"integer\": 64-bit signed integer\n- \"float\": 64-bit floating point\n- \"decimal\": 128-bit decimal (precision, scale)\n- \"boolean\": True/false\n- \"timestamp\": Microseconds since epoch\n- \"timestamp_tz\": Timestamp with timezone\n- \"date\": Days since epoch\n- \"time\": Microseconds since midnight\n- \"uuid\": RFC 4122 UUID\n- \"binary\": Raw bytes\n- \"json\": Validated JSON\n- \"array_text\", \"array_integer\", \"array_float\", \"array_boolean\"\n- \"map_string_string\", \"map_string_any\"\n- \"geo_point\": Latitude/longitude point\n- \"vector\": Fixed-dimension vector (specify dimension)",
+    ///      "description": "Data type\n\nA record write does not check a value against this type or convert it\n(TD-SCHEMA-TYPES-1). A filter compares the values as they are stored: text as\ntext, and every text is greater than every number. For date-times, use one\nform everywhere, in the values and in the filter: numbers of one unit, or\nISO 8601 text with the same offset and the same number of fraction digits.\n\nSupported types:\n- \"text\": Variable-length UTF-8 text\n- \"text_large\": Large text with sidecar storage\n- \"integer\": 64-bit signed integer\n- \"float\": 64-bit floating point\n- \"decimal\": 128-bit decimal (precision, scale)\n- \"boolean\": True/false\n- \"timestamp\": Point in time; a typed number is in nanoseconds unless it has a unit\n- \"timestamp_tz\": Timestamp with timezone\n- \"date\": Days since epoch\n- \"time\": Microseconds since midnight\n- \"uuid\": RFC 4122 UUID\n- \"binary\": Raw bytes\n- \"json\": Validated JSON\n- \"array_text\", \"array_integer\", \"array_float\", \"array_boolean\"\n- \"map_string_string\", \"map_string_any\"\n- \"geo_point\": Latitude/longitude point\n- \"vector\": Fixed-dimension vector (specify dimension)",
     ///      "type": "string"
     ///    },
     ///    "filterable": {
@@ -13525,6 +13525,12 @@ pub mod types {
     pub struct RestColumnDefinition {
         /// Data type
         ///
+        /// A record write does not check a value against this type or convert it
+        /// (TD-SCHEMA-TYPES-1). A filter compares the values as they are stored: text as
+        /// text, and every text is greater than every number. For date-times, use one
+        /// form everywhere, in the values and in the filter: numbers of one unit, or
+        /// ISO 8601 text with the same offset and the same number of fraction digits.
+        ///
         /// Supported types:
         /// - "text": Variable-length UTF-8 text
         /// - "text_large": Large text with sidecar storage
@@ -13532,7 +13538,7 @@ pub mod types {
         /// - "float": 64-bit floating point
         /// - "decimal": 128-bit decimal (precision, scale)
         /// - "boolean": True/false
-        /// - "timestamp": Microseconds since epoch
+        /// - "timestamp": Point in time; a typed number is in nanoseconds unless it has a unit
         /// - "timestamp_tz": Timestamp with timezone
         /// - "date": Days since epoch
         /// - "time": Microseconds since midnight
@@ -13788,7 +13794,7 @@ pub mod types {
     ///  ],
     ///  "properties": {
     ///    "allow_additional_fields": {
-    ///      "description": "Allow additional fields not defined in schema\n\nOnly applies in \"hybrid\" mode.\nDefault: true",
+    ///      "description": "Allow additional fields not defined in schema\n\nWithout an effect today, as `enforcement`.\nDefault: true",
     ///      "type": [
     ///        "boolean",
     ///        "null"
@@ -13802,7 +13808,7 @@ pub mod types {
     ///      }
     ///    },
     ///    "enforcement": {
-    ///      "description": "Schema enforcement mode\n\n- \"strict\": All columns must match schema exactly\n- \"flexible\": Schema on read, no validation at insert\n- \"hybrid\": Core columns enforced, additional fields allowed (default)",
+    ///      "description": "Schema enforcement mode\n\nThe mode is stored and returned. It has no effect on a write today: no mode\nchecks values or refuses fields (TD-SCHEMA-TYPES-1). The intended meaning:\n\n- \"strict\": All columns must match schema exactly\n- \"flexible\": Schema on read, no validation at insert\n- \"hybrid\": Core columns enforced, additional fields allowed (default)",
     ///      "type": [
     ///        "string",
     ///        "null"
@@ -13816,13 +13822,16 @@ pub mod types {
     pub struct SchemaDefinition {
         /// Allow additional fields not defined in schema
         ///
-        /// Only applies in "hybrid" mode.
+        /// Without an effect today, as `enforcement`.
         /// Default: true
         #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
         pub allow_additional_fields: ::std::option::Option<bool>,
         ///Column definitions
         pub columns: ::std::vec::Vec<RestColumnDefinition>,
         /// Schema enforcement mode
+        ///
+        /// The mode is stored and returned. It has no effect on a write today: no mode
+        /// checks values or refuses fields (TD-SCHEMA-TYPES-1). The intended meaning:
         ///
         /// - "strict": All columns must match schema exactly
         /// - "flexible": Schema on read, no validation at insert
@@ -16062,13 +16071,13 @@ pub mod types {
     }
     /// A typed filter for search operations
     ///
-    /// Supports various comparison operators with type-safe values.
+    /// Supports various comparison operators.
     ///
     /// <details><summary>JSON schema</summary>
     ///
     /// ```json
     ///{
-    ///  "description": "A typed filter for search operations\n\nSupports various comparison operators with type-safe values.",
+    ///  "description": "A typed filter for search operations\n\nSupports various comparison operators.",
     ///  "type": "object",
     ///  "required": [
     ///    "field",
@@ -17201,7 +17210,7 @@ pub mod types {
     /// 1. **Adding Columns**: New columns must be nullable or have defaults
     /// 2. **Type Changes**: Not allowed (except compatible widening like int32->int64)
     /// 3. **Removing Columns**: Not allowed (use deprecation instead)
-    /// 4. **Enforcement Mode**: Can be changed, but strict->flexible may lose validation
+    /// 4. **Enforcement Mode**: Can be changed; no mode has an effect on a write today
     ///
     /// ## Example JSON
     ///
@@ -17221,7 +17230,7 @@ pub mod types {
     ///
     /// ```json
     ///{
-    ///  "description": "Request to update schema\n\n## Schema Evolution Rules\n\n1. **Adding Columns**: New columns must be nullable or have defaults\n2. **Type Changes**: Not allowed (except compatible widening like int32->int64)\n3. **Removing Columns**: Not allowed (use deprecation instead)\n4. **Enforcement Mode**: Can be changed, but strict->flexible may lose validation\n\n## Example JSON\n\n```json\n{\n    \"columns\": [\n        {\"name\": \"category\", \"data_type\": \"text\", \"indexed\": true},\n        {\"name\": \"price\", \"data_type\": \"float\", \"filterable\": true},\n        {\"name\": \"tags\", \"data_type\": \"array_text\", \"nullable\": true}\n    ],\n    \"enforcement\": \"hybrid\",\n    \"allow_additional_fields\": true\n}\n```",
+    ///  "description": "Request to update schema\n\n## Schema Evolution Rules\n\n1. **Adding Columns**: New columns must be nullable or have defaults\n2. **Type Changes**: Not allowed (except compatible widening like int32->int64)\n3. **Removing Columns**: Not allowed (use deprecation instead)\n4. **Enforcement Mode**: Can be changed; no mode has an effect on a write today\n\n## Example JSON\n\n```json\n{\n    \"columns\": [\n        {\"name\": \"category\", \"data_type\": \"text\", \"indexed\": true},\n        {\"name\": \"price\", \"data_type\": \"float\", \"filterable\": true},\n        {\"name\": \"tags\", \"data_type\": \"array_text\", \"nullable\": true}\n    ],\n    \"enforcement\": \"hybrid\",\n    \"allow_additional_fields\": true\n}\n```",
     ///  "allOf": [
     ///    {
     ///      "$ref": "#/components/schemas/SchemaDefinition"
@@ -17246,13 +17255,16 @@ pub mod types {
     pub struct UpdateSchemaRequest {
         /// Allow additional fields not defined in schema
         ///
-        /// Only applies in "hybrid" mode.
+        /// Without an effect today, as `enforcement`.
         /// Default: true
         #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
         pub allow_additional_fields: ::std::option::Option<bool>,
         ///Column definitions
         pub columns: ::std::vec::Vec<RestColumnDefinition>,
         /// Schema enforcement mode
+        ///
+        /// The mode is stored and returned. It has no effect on a write today: no mode
+        /// checks values or refuses fields (TD-SCHEMA-TYPES-1). The intended meaning:
         ///
         /// - "strict": All columns must match schema exactly
         /// - "flexible": Schema on read, no validation at insert

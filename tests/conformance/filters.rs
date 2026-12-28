@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Vector search with a filter: only rows that match may come back.
 
+use super::harness::{Cell, Engine, TABLE, TENANT};
+use crate::pg_server::db_err;
 use serde_json::{Value, json};
 use tokio_postgres::SimpleQueryMessage;
-
-use super::harness::{Cell, Engine, TABLE};
-use crate::pg_server::db_err;
 
 super::cells!(client_filter, super::ask_client_filter);
 super::cells!(@run numbers_of_both_kinds, async |cell| super::numbers_of_both_kinds(cell).await);
@@ -173,4 +172,70 @@ async fn ask_numbers(cell: &mut Cell, stage: &str, halves: usize) {
         .as_object()
         .and_then(|row| row.values().next()?.as_i64());
     cell.expect(format!("{stage}/sql IS NULL"), none, Some(0));
+}
+super::cells!(@run declared_types_are_kept, super::ask_declared_types);
+
+/// A value written to a declared column gets its type or is refused, and a filter
+/// over date-times compares instants, whichever offset they are written with.
+async fn ask_declared_types(cell: &mut Cell) {
+    let columns = json!([
+        {"name": "at", "data_type": "timestamp", "indexed": true},
+        {"name": "amount", "data_type": "float"},
+    ]);
+    let schema = json!({"columns": columns, "enforcement": "strict"});
+    let more = json!({"schema": schema, "enable_proxima_record": true});
+    cell.create_table("typed", more).await;
+
+    // The wrong values. Each is the only field, so nothing else can refuse the row.
+    for (column, value) in [("at", "not a date"), ("amount", "abc")] {
+        let stored = write_field(cell, &format!("wrong {column}"), column, value).await;
+        cell.expect(format!("write/{column}"), stored, false);
+    }
+    for (id, at) in [
+        ("first instant", "2026-12-01T00:00:00+00:00"),
+        ("inside", "2026-12-15T00:00:00Z"),
+        ("inside by its offset", "2026-11-30T23:30:00-02:00"),
+        ("outside by its offset", "2026-12-01T01:00:00+02:00"),
+    ] {
+        let stored = write_field(cell, id, "at", at).await;
+        assert!(stored, "a correct value was refused: {at}");
+    }
+
+    let from = json!({"field": "at", "op": "gte", "value": "2026-12-01T00:00:00Z"});
+    let to = json!({"field": "at", "op": "lt", "value": "2027-01-01T00:00:00Z"});
+    let same = json!({"field": "at", "op": "eq", "value": "2026-12-01T00:00:00Z"});
+    // The spelling it was written with finds a row today: `equal` fails by the spelling.
+    let as_written = json!({"field": "at", "op": "eq", "value": "2026-12-15T00:00:00Z"});
+    let above = json!({"field": "amount", "op": "gt", "value": 5});
+    let month = ["first instant", "inside", "inside by its offset"];
+    for stage in ["memory", "file"] {
+        for (question, filter, want) in [
+            ("range", json!([from, to]), &month[..]),
+            ("equal", json!([same]), &month[..1]),
+            ("as written", json!([as_written]), &month[1..2]),
+            // No number was written: only the wrong text can come back.
+            ("number", json!([above]), &[]),
+        ] {
+            let body = json!({"filter": filter});
+            let answer = cell.rest("POST", "/typed/records/scan", Some(body)).await;
+            let mut got = Cell::ids(answer, "records");
+            if let Ok(ids) = &mut got {
+                ids.sort();
+            }
+            let want = want.iter().map(|id| id.to_string()).collect();
+            cell.expect(format!("{stage}/{question}"), got, Ok(want));
+        }
+        if stage == "memory" {
+            cell.flush_table(TENANT, "typed").await;
+        }
+    }
+}
+
+/// Write a row with one field; true when it is stored.
+async fn write_field(cell: &Cell, id: &str, column: &str, value: &str) -> bool {
+    let record = json!({"id": id, "vector": [1.0, 0.0], "props": {column: value}});
+    let body = json!({"records": [record], "validate_schema": true});
+    let (status, answer) = cell.rest("POST", "/typed/records/batch", Some(body)).await;
+    assert!(status < 500, "{status} {answer}");
+    status < 300 && answer["inserted_count"] == 1
 }

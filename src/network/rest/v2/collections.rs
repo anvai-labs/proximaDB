@@ -26,9 +26,8 @@
 //!
 //! ## Schema Enforcement Modes
 //!
-//! - **Strict**: All columns must match schema exactly
-//! - **Flexible**: Schema on read, no validation at insert
-//! - **Hybrid**: Core columns enforced, additional fields allowed (default)
+//! "strict", "flexible" and "hybrid" (default) are stored and returned. No mode has
+//! an effect on a write today (TD-SCHEMA-TYPES-1).
 
 use axum::{
     Json,
@@ -230,7 +229,6 @@ pub struct CreateCollectionV2Request {
     ///
     /// When enabled:
     /// - Records can use rich props and text_fields
-    /// - Schema validation is applied at insert time
     /// - TEXT columns are stored in dedicated columnar format
     ///
     /// Default: false (backward compatible with v1)
@@ -511,13 +509,16 @@ pub struct SchemaDefinition {
     pub columns: Vec<RestColumnDefinition>,
     /// Schema enforcement mode
     ///
+    /// The mode is stored and returned. It has no effect on a write today: no mode
+    /// checks values or refuses fields (TD-SCHEMA-TYPES-1). The intended meaning:
+    ///
     /// - "strict": All columns must match schema exactly
     /// - "flexible": Schema on read, no validation at insert
     /// - "hybrid": Core columns enforced, additional fields allowed (default)
     pub enforcement: Option<String>,
     /// Allow additional fields not defined in schema
     ///
-    /// Only applies in "hybrid" mode.
+    /// Without an effect today, as `enforcement`.
     /// Default: true
     pub allow_additional_fields: Option<bool>,
 }
@@ -533,6 +534,12 @@ pub struct RestColumnDefinition {
     pub name: String,
     /// Data type
     ///
+    /// A record write does not check a value against this type or convert it
+    /// (TD-SCHEMA-TYPES-1). A filter compares the values as they are stored: text as
+    /// text, and every text is greater than every number. For date-times, use one
+    /// form everywhere, in the values and in the filter: numbers of one unit, or
+    /// ISO 8601 text with the same offset and the same number of fraction digits.
+    ///
     /// Supported types:
     /// - "text": Variable-length UTF-8 text
     /// - "text_large": Large text with sidecar storage
@@ -540,7 +547,7 @@ pub struct RestColumnDefinition {
     /// - "float": 64-bit floating point
     /// - "decimal": 128-bit decimal (precision, scale)
     /// - "boolean": True/false
-    /// - "timestamp": Microseconds since epoch
+    /// - "timestamp": Point in time; a typed number is in nanoseconds unless it has a unit
     /// - "timestamp_tz": Timestamp with timezone
     /// - "date": Days since epoch
     /// - "time": Microseconds since midnight

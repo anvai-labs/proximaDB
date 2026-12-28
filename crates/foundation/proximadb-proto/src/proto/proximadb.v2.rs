@@ -518,14 +518,14 @@ pub struct ProximaRecordBatch {
     pub collection_id: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "2")]
     pub records: ::prost::alloc::vec::Vec<ProximaRecord>,
-    /// Schema to validate against
+    /// Accepted, but without an effect today
     #[prost(string, optional, tag = "3")]
     pub schema_id: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(enumeration = "BatchWriteMode", tag = "4")]
     pub write_mode: i32,
     /// Options
     ///
-    /// Default: true
+    /// Accepted, but without an effect today
     #[prost(bool, tag = "5")]
     pub validate_schema: bool,
     /// Return generated IDs
@@ -814,10 +814,10 @@ pub struct BatchWriteStreamRequest {
     pub collection_id: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "2")]
     pub records: ::prost::alloc::vec::Vec<StreamWriteRecord>,
-    /// Schema to validate against
+    /// Accepted, but without an effect today
     #[prost(string, optional, tag = "3")]
     pub schema_id: ::core::option::Option<::prost::alloc::string::String>,
-    /// Default: true
+    /// Accepted, but without an effect today
     #[prost(bool, tag = "4")]
     pub validate_schema: bool,
 }
@@ -1335,17 +1335,17 @@ impl VectorElementType {
         }
     }
 }
-/// Schema enforcement modes
+/// Schema enforcement modes. Stored and returned; no mode has an effect on a write today.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum SchemaEnforcementMode {
     SchemaEnforcementUnspecified = 0,
-    /// All columns must match schema exactly
+    /// Intended: all columns must match schema exactly
     Strict = 1,
-    /// Schema on read, no validation at insert
+    /// Intended: schema on read, no validation at insert
     Flexible = 2,
-    /// Core columns enforced, additional fields allowed in props
+    /// Intended: core columns enforced, additional fields allowed in props
     Hybrid = 3,
 }
 impl SchemaEnforcementMode {

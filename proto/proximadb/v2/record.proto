@@ -330,12 +330,12 @@ message RecordSchema {
   map<string, string> annotations = 23;
 }
 
-// Schema enforcement modes
+// Schema enforcement modes. Stored and returned; no mode has an effect on a write today.
 enum SchemaEnforcementMode {
   SCHEMA_ENFORCEMENT_UNSPECIFIED = 0;
-  STRICT = 1;      // All columns must match schema exactly
-  FLEXIBLE = 2;    // Schema on read, no validation at insert
-  HYBRID = 3;      // Core columns enforced, additional fields allowed in props
+  STRICT = 1;      // Intended: all columns must match schema exactly
+  FLEXIBLE = 2;    // Intended: schema on read, no validation at insert
+  HYBRID = 3;      // Intended: core columns enforced, additional fields allowed in props
 }
 
 // Schema evolution rules for backward/forward compatibility
@@ -431,11 +431,11 @@ message ProximaRecord {
 message ProximaRecordBatch {
   string collection_id = 1;
   repeated ProximaRecord records = 2;
-  optional string schema_id = 3;  // Schema to validate against
+  optional string schema_id = 3;  // Accepted, but without an effect today
   BatchWriteMode write_mode = 4;
 
   // Options
-  bool validate_schema = 5;       // Default: true
+  bool validate_schema = 5;       // Accepted, but without an effect today
   bool return_ids = 6;            // Return generated IDs
   bool return_errors = 7;         // Return per-record errors
 }
@@ -680,8 +680,8 @@ message StreamWriteRecord {
 message BatchWriteStreamRequest {
   string collection_id = 1;
   repeated StreamWriteRecord records = 2;
-  optional string schema_id = 3;       // Schema to validate against
-  bool validate_schema = 4;            // Default: true
+  optional string schema_id = 3;       // Accepted, but without an effect today
+  bool validate_schema = 4;            // Accepted, but without an effect today
 }
 
 // Response message for BatchWriteStream RPC (streaming acks)

@@ -117,7 +117,7 @@ def sync_detailed(
             1. **Adding Columns**: New columns must be nullable or have defaults
             2. **Type Changes**: Not allowed (except compatible widening like int32->int64)
             3. **Removing Columns**: Not allowed (use deprecation instead)
-            4. **Enforcement Mode**: Can be changed, but strict->flexible may lose validation
+            4. **Enforcement Mode**: Can be changed; no mode has an effect on a write today
 
             ## Example JSON
 
@@ -199,7 +199,7 @@ def sync(
             1. **Adding Columns**: New columns must be nullable or have defaults
             2. **Type Changes**: Not allowed (except compatible widening like int32->int64)
             3. **Removing Columns**: Not allowed (use deprecation instead)
-            4. **Enforcement Mode**: Can be changed, but strict->flexible may lose validation
+            4. **Enforcement Mode**: Can be changed; no mode has an effect on a write today
 
             ## Example JSON
 
@@ -276,7 +276,7 @@ async def asyncio_detailed(
             1. **Adding Columns**: New columns must be nullable or have defaults
             2. **Type Changes**: Not allowed (except compatible widening like int32->int64)
             3. **Removing Columns**: Not allowed (use deprecation instead)
-            4. **Enforcement Mode**: Can be changed, but strict->flexible may lose validation
+            4. **Enforcement Mode**: Can be changed; no mode has an effect on a write today
 
             ## Example JSON
 
@@ -356,7 +356,7 @@ async def asyncio(
             1. **Adding Columns**: New columns must be nullable or have defaults
             2. **Type Changes**: Not allowed (except compatible widening like int32->int64)
             3. **Removing Columns**: Not allowed (use deprecation instead)
-            4. **Enforcement Mode**: Can be changed, but strict->flexible may lose validation
+            4. **Enforcement Mode**: Can be changed; no mode has an effect on a write today
 
             ## Example JSON
 

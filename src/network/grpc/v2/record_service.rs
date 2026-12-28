@@ -57,7 +57,7 @@ use proximadb_runtime::{
 ///
 /// This service provides the V2 API with:
 /// - Rich typed fields (TEXT, INTEGER, FLOAT, DECIMAL, UUID, etc.)
-/// - Schema enforcement modes (STRICT, FLEXIBLE, HYBRID)
+/// - Schema enforcement modes (STRICT, FLEXIBLE, HYBRID), stored and returned only
 /// - Typed filtering with range, equality, and CONTAINS operators
 pub struct ProximaRecordServiceImpl {
     /// Port-backed handler for collection lifecycle ops + tenant-scoped SQL.
@@ -2230,9 +2230,10 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
             })?;
 
         // TD-GRPCSCHEMA-1: the persisted schema is the authority (ADR-047) —
-        // serve it regardless of the ProximaRecord flag, which gates record
-        // ENFORCEMENT on writes, not the existence of a schema. The flag is
-        // settable at create and surfaced below since TD-GRPCSCHEMA-2.
+        // serve it regardless of the ProximaRecord flag, which gates the
+        // rich-record flush layout, not record enforcement and not the
+        // existence of a schema. The flag is settable at create and surfaced
+        // below since TD-GRPCSCHEMA-2.
         let schema = Some(runtime_metadata_to_grpc_schema(&metadata));
 
         Ok(Response::new(GetSchemaResponse {

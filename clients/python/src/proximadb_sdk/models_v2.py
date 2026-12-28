@@ -442,7 +442,8 @@ class TextColumnConfig(BaseModel):
 class SchemaEnforcement(str, Enum):
     """Schema enforcement mode for collections.
 
-    Controls how strictly the schema is enforced for records:
+    The server stores the mode, but it has no effect on a write today
+    (TD-SCHEMA-TYPES-1). The intended meaning:
     - STRICT: All columns must match schema exactly
     - FLEXIBLE: Schema on read, no enforcement on write
     - HYBRID: Core columns enforced, additional fields allowed
