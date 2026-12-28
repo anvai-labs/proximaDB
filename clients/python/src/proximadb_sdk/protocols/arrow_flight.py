@@ -330,7 +330,8 @@ class ArrowFlightClient:
             collection_id: Target collection ID
             data: Arrow Table with columns: id, vector, metadata (optional), timestamp (optional)
             write_mode: "wal" (safe) or "direct" (faster but less durable)
-            trigger_compaction: Whether to trigger compaction after insert
+            trigger_compaction: Whether to trigger compaction after insert (SST collections
+                only; for another engine the server refuses the whole write)
             batch_size: Number of rows per batch for streaming
             operation: "insert" or "upsert"
 
@@ -590,7 +591,8 @@ class ArrowFlightClient:
             batches: Iterator of Arrow RecordBatches
             schema: Arrow schema for the data
             write_mode: "wal" (safe) or "direct" (faster)
-            trigger_compaction: Whether to trigger compaction after insert
+            trigger_compaction: Whether to trigger compaction after insert (SST collections
+                only; for another engine the server refuses the whole write)
             operation: "insert", "upsert", or "delete"
 
         Returns:

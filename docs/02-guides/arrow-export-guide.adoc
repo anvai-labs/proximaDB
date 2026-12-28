@@ -200,7 +200,9 @@ DoExchange emits progress metadata messages and a final completion message:
 ----
 
 When `trigger_compaction` is true, DoPut triggers collection compaction after
-the batch write completes. The `compact_collection` action remains available
+the batch write completes. This is for collections of the SST engine. For
+another engine the whole put is refused with `UNIMPLEMENTED`, and no row is
+written. The `compact_collection` action remains available
 for explicit maintenance outside the write path.
 
 For tenant-scoped writes, send the tenant as Flight call metadata using

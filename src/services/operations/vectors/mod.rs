@@ -59,10 +59,13 @@ mod input_validation;
 // WAL write-primitive coordinator (Phase 2.1 decomposition)
 mod write;
 
+mod compaction;
+
 // Legacy main service implementation (being decomposed)
 mod legacy;
 
 // Public exports
+pub use compaction::{CompactionUnsupported, compaction_unsupported, ensure_takes_compaction};
 pub use config::{SearchPlanHints, UnifiedSearchConfig};
 #[cfg(feature = "axis")]
 pub use hybrid::build_axis_hybrid_query;

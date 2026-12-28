@@ -495,7 +495,9 @@ pub(super) fn not_found_sqlstate(message: &str) -> Option<&'static str> {
 /// Only the classification reads the chain; the client is sent the error's
 /// own message, never its internal causes.
 fn execution_error_sqlstate(error: &anyhow::Error) -> &'static str {
-    if error.is::<LegacySelectUnsupported>() {
+    if error.is::<LegacySelectUnsupported>()
+        || crate::services::operations::vectors::compaction_unsupported(error).is_some()
+    {
         return "0A000";
     }
     // A typed violation (a WHERE whose constant arithmetic overflows: 22003;

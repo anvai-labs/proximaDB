@@ -554,15 +554,15 @@ async fn properties_survive(test: &str, engine: &str) {
     let after = answers(&check.server).await;
     check.fails.extend(same(&before, &after, "written again"));
     check.flush("second flush").await;
-    let path = format!("/{TABLE}/compact");
-    let done = post(&check.server, &path, &json!({"full": true})).await;
-    // A request reaches the SST engine only (TD-COMPACT-18). The other two have a test of their own.
-    let files = (&done["segments_before"], &done["segments_after"]);
+    // The other two engines take no request (TD-COMPACT-18). Their compaction has a test of its own.
     if engine == "sst" {
+        let path = format!("/{TABLE}/compact");
+        let done = post(&check.server, &path, &json!({"full": true})).await;
+        let files = (&done["segments_before"], &done["segments_after"]);
         assert_eq!(files, (&json!(2), &json!(1)), "{done}");
+        let after = answers(&check.server).await;
+        check.fails.extend(same(&before, &after, "compacted"));
     }
-    let after = answers(&check.server).await;
-    check.fails.extend(same(&before, &after, "compacted"));
     check.end().await;
     pg_server::run_in_a_new_process(test, DIR, tmp.path(), "first restart");
 }

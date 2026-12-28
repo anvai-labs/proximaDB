@@ -8,7 +8,7 @@ use arrow_flight::{decode::FlightRecordBatchStream, error::FlightError};
 use futures::TryStreamExt;
 use serde_json::json;
 
-use super::harness::{Cell, TABLE, TENANT};
+use super::harness::{Cell, TABLE, as_tenant};
 
 super::cells!(
     no_deleted_row,
@@ -59,12 +59,7 @@ async fn ask_no_deleted_row(cell: &mut Cell, stage: &str) {
     if stage == "unflushed" {
         return;
     }
-    let channel = tonic::transport::Endpoint::from_shared(cell.server.flight_url())
-        .expect("a Flight address")
-        .connect()
-        .await
-        .expect("connect to Flight");
-    let mut flight = FlightServiceClient::new(channel);
+    let mut flight = cell.flight().await;
     let mut served: Result<Vec<String>, String> = Ok(Vec::new());
     for file in cell.files().await {
         let answer = export(&mut flight, &file).await;
@@ -109,11 +104,4 @@ async fn export(
         }
     }
     Ok(ids)
-}
-
-fn as_tenant<T>(message: T) -> tonic::Request<T> {
-    let mut request = tonic::Request::new(message);
-    let tenant = TENANT.parse().expect("tenant metadata");
-    request.metadata_mut().insert("x-tenant-id", tenant);
-    request
 }

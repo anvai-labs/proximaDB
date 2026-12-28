@@ -24,6 +24,12 @@ column is refused with 23502. A NULL in `UPDATE … SET` or `DO UPDATE SET` that
 is not (`… ON CONFLICT … DO UPDATE SET c = NULL` without a conflict). Not covered: `ON
 DELETE SET NULL`, and the keyword `DEFAULT` for a column that has no default.
 
+**Fixed (compaction on request):** a request to compact a collection of another engine than
+SST, such as NOVA or HELIX, answered that it was done, and did nothing. It is refused now, over REST (HTTP
+501), SQL (0A000), gRPC and Arrow Flight (`UNIMPLEMENTED`). A Flight put with
+`trigger_compaction` and the action `flush_and_compact` are refused before they write or
+flush. `COMPACT TABLE` over REST SQL is a syntax error for every engine, as before.
+
 **Changed (REST, gRPC writes):** an open pgwire transaction holds the tables it has
 written until it ends. A REST or gRPC write to one of them waits at most 10 s, then
 gets the retryable lock conflict (HTTP 409, gRPC `ABORTED`) and writes nothing.

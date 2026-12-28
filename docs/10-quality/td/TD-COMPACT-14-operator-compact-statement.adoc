@@ -22,7 +22,7 @@ Add an operator-triggered compaction with PostgreSQL-style permissioning:
 
 === Surfaces
 
-- **SQL (pgwire + REST/gRPC SQL):** `COMPACT TABLE <name> [FULL]` — a
+- **SQL (pgwire + gRPC SQL):** `COMPACT TABLE <name> [FULL]` — a
   pre-parser statement (the `ALTER TABLE ... MATERIALIZE` pattern) lowering
   to `DdlStatement::CompactTable`, executed via an injected
   `CollectionCompactor` capability on `DdlService`. CommandComplete tag

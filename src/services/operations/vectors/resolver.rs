@@ -14,9 +14,18 @@ use anyhow::Result;
 use dashmap::DashMap;
 use tracing::{debug, info};
 
-use crate::proto::proximadb_v1::Collection;
+use crate::proto::proximadb_v1::{Collection, StorageEngine};
 use crate::storage::persistence::write_ahead_log::WriteAheadLogManager;
 use crate::storage::traits::UnifiedStorageFormat;
+
+/// The engine in the collection's storage assignment; SST without one.
+pub(crate) fn assigned_engine(collection: &Collection) -> StorageEngine {
+    collection
+        .storage_assignment
+        .as_ref()
+        .and_then(|assignment| StorageEngine::try_from(assignment.engine).ok())
+        .unwrap_or(StorageEngine::Sst)
+}
 
 /// Owns the collection-metadata and per-collection storage-engine caches plus
 /// the ports needed to populate them. Holds only `Arc` handles; the caches are
@@ -192,13 +201,7 @@ impl CollectionResolver {
         }
 
         // Determine engine type from storage_assignment
-        let engine_type = collection.storage_assignment.as_ref().map_or(
-            crate::proto::proximadb_v1::StorageEngine::Sst,
-            |sa| {
-                crate::proto::proximadb_v1::StorageEngine::try_from(sa.engine)
-                    .unwrap_or(crate::proto::proximadb_v1::StorageEngine::Sst)
-            },
-        );
+        let engine_type = assigned_engine(collection);
 
         debug!(
             "🔧 Creating storage engine {:?} for collection {}",

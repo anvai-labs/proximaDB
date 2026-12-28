@@ -16,6 +16,7 @@
 //! `CONFORMANCE_S3_URL` (`s3://bucket/prefix`) and the `AWS_*` variables of the
 //! endpoint.
 
+mod compaction;
 mod damage;
 mod export;
 mod filters;

@@ -5606,9 +5606,7 @@ impl VectorOperationsService {
             .ok_or_else(|| {
                 anyhow::anyhow!("collection '{identifier}' does not exist for this tenant")
             })?;
-        self.unified_engine()
-            .compact_collection_full(&collection.id, Some(&collection), full, None)
-            .await
+        self.compact_on_request(&collection, full, None).await
     }
 
     /// Flush all pending WAL entries for a specific collection to durable storage.
