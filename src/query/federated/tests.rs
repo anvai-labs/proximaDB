@@ -24,6 +24,7 @@ use anyhow::Result;
 use arrow::array::{Float32Array, Float64Array, Int64Array, StringArray};
 use async_trait::async_trait;
 use proximadb_kernel::error::ProximaDBError;
+use proximadb_runtime::InvalidQueryInput;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -630,6 +631,43 @@ fn sql_object(fields: &[(&str, &str)]) -> SqlObject {
     }
 }
 
+/// `first` and `second` each keep a row of `source`, and no row meets both: every
+/// condition of the outer `WHERE` counts, in any order. One that is not read is refused.
+async fn assert_where_is_applied(
+    ctx: &FederatedQueryContext,
+    source: &str,
+    first: &str,
+    second: &str,
+) {
+    let run = async |condition: String| {
+        let sql = format!("SELECT * FROM {source} WHERE {condition}");
+        crate::query::request_scope::with_internal_scope("test", ctx.execute_uncached(&sql)).await
+    };
+    let all = run(format!("{first} AND {first}")).await;
+    assert_eq!(all.expect(first).row_count(), 1, "{source}: {first}");
+    for both in [
+        format!("{first} AND {second}"),
+        format!("{second} AND {first}"),
+    ] {
+        assert_eq!(
+            run(both.clone()).await.expect(&both).row_count(),
+            0,
+            "{source}: {both}"
+        );
+    }
+    for refused in [
+        format!("{first} OR {second}"),
+        format!("({first})"),
+        format!("NOT s.{first}"),
+    ] {
+        let error = run(refused.clone()).await.expect_err(&refused);
+        assert!(
+            error.is::<InvalidQueryInput>(),
+            "{source}: {refused}: {error}"
+        );
+    }
+}
+
 /// A federated query outside any request scope fails closed instead of
 /// running unscoped; an explicitly internal scope runs it.
 #[tokio::test]
@@ -1027,7 +1065,7 @@ async fn test_multi_source_join_executes_on_function_backed_sources() {
 
     let result = crate::query::request_scope::with_internal_scope("test", ctx
             .execute_uncached(
-                "SELECT * FROM VECTOR_SEARCH('products', '[0.1]', 1), DOCUMENT_QUERY('docs', 'status = \"active\"')",
+                "SELECT * FROM VECTOR_SEARCH('products', '[0.1]', 1) v JOIN DOCUMENT_QUERY('docs', 'status = \"active\"') d ON v.id = d.id",
             ))
             .await
             .expect("cross-source join should execute for function-backed sources");
@@ -1055,6 +1093,22 @@ async fn test_vector_search_supports_projection_filter_and_limit() {
         Arc::new(VectorStore::new(VectorStoreConfig::default()).with_sst_engine(vector_engine));
     let storage = Arc::new(MultiModelStorageFacade::new().with_vector_store(vector_store));
     let ctx = FederatedQueryContext::new(storage);
+
+    assert_where_is_applied(
+        &ctx,
+        "VECTOR_SEARCH('products', '[0.1]', 2)",
+        "score > 0.9",
+        "id = 'doc-2'",
+    )
+    .await;
+    for (pattern, rows) in [("doc-_", 2), ("d%-2", 1), ("%c-1%", 1), ("doc_", 0)] {
+        let sql = format!(
+            "SELECT * FROM VECTOR_SEARCH('products', '[0.1]', 2) WHERE id LIKE '{pattern}'"
+        );
+        let run = ctx.execute_uncached(&sql);
+        let found = crate::query::request_scope::with_internal_scope("test", run).await;
+        assert_eq!(found.unwrap().row_count(), rows, "{pattern}");
+    }
 
     let result = crate::query::request_scope::with_internal_scope(
         "test",
@@ -1455,6 +1509,22 @@ async fn test_lateral_join_executes_for_function_backed_correlated_vector_search
         vector_engine.recorded_queries(),
         vec![vec![0.1, 0.2], vec![0.3, 0.4]]
     );
+
+    let joined = async |columns: &str, condition: &str| {
+        let sql = format!(
+            "SELECT {columns} FROM DOCUMENT_QUERY('profiles') p JOIN LATERAL VECTOR_SEARCH('products', \
+             p.document.embedding, 1) v ON true WHERE {condition}"
+        );
+        crate::query::request_scope::with_internal_scope("test", ctx.execute_uncached(&sql)).await
+    };
+    // Both sources have an `id`, and the joined row does not know whose is meant.
+    let error = joined("*", "v.id = 'x'").await.unwrap_err();
+    assert!(error.is::<InvalidQueryInput>() && error.to_string().contains("ambiguous"));
+    for columns in ["*", "document", "score"] {
+        let found = joined(columns, "v.score > -1").await.unwrap();
+        assert!(found.row_count() > 0, "{columns}");
+    }
+    assert_eq!(joined("*", "v.score > 99").await.unwrap().row_count(), 0);
 }
 
 #[tokio::test]
@@ -1527,6 +1597,18 @@ async fn test_lateral_join_executes_for_graph_vector_property_path() {
         embedding_node("node-2", "Entity", &[0.2, 0.8], 2),
     ])
     .await;
+    assert_where_is_applied(
+        &ctx,
+        "GRAPH_QUERY('MATCH (n:Entity) RETURN n')",
+        "node_id = 'node-1'",
+        "node_id = 'node-2'",
+    )
+    .await;
+    // A part of the column `properties` is not the column `id` of the node.
+    let inside = "SELECT * FROM GRAPH_QUERY('MATCH (n:Entity) RETURN n') WHERE properties.id = 'x'";
+    let inside =
+        crate::query::request_scope::with_internal_scope("test", ctx.execute_uncached(inside));
+    assert!(inside.await.unwrap_err().is::<InvalidQueryInput>());
 
     let result = crate::query::request_scope::with_internal_scope("test", ctx
             .execute_uncached(
@@ -2074,6 +2156,14 @@ async fn test_document_query_filter_supports_comparison_and_and_clauses() {
     let storage = Arc::new(MultiModelStorageFacade::new().with_document_store(document_store));
     let ctx = FederatedQueryContext::new(storage);
 
+    assert_where_is_applied(
+        &ctx,
+        "DOCUMENT_QUERY('orders')",
+        "id = 'order-1'",
+        "price = 25",
+    )
+    .await;
+
     let result = crate::query::request_scope::with_internal_scope(
         "test",
         ctx.execute_uncached(
@@ -2174,11 +2264,7 @@ async fn test_document_query_filter_rejects_unsupported_or_clause() {
             .await
             .expect_err("unsupported OR filters should fail explicitly");
 
-    assert!(
-        error
-            .to_string()
-            .contains("Unsupported DOCUMENT_QUERY filter clause")
-    );
+    assert!(error.to_string().contains("Unsupported filter clause"));
 }
 
 #[tokio::test]
@@ -2317,6 +2403,14 @@ async fn test_observability_logs_query_executes_against_store() {
         Arc::new(MultiModelStorageFacade::new().with_observability_store(observability_store));
     let ctx = FederatedQueryContext::new(storage);
 
+    assert_where_is_applied(
+        &ctx,
+        "LOGS('production')",
+        "timestamp >= 42",
+        "level = 'INFO'",
+    )
+    .await;
+
     let result = crate::query::request_scope::with_internal_scope(
         "test",
         ctx.execute_uncached("SELECT * FROM LOGS('production')"),
@@ -2449,6 +2543,14 @@ async fn test_observability_metrics_query_applies_sql_filter() {
         Arc::new(MultiModelStorageFacade::new().with_observability_store(observability_store));
     let ctx = FederatedQueryContext::new(storage);
 
+    assert_where_is_applied(
+        &ctx,
+        "METRICS('production')",
+        "metric_name = 'cpu_usage'",
+        "timestamp > 100",
+    )
+    .await;
+
     let result = crate::query::request_scope::with_internal_scope(
         "test",
         ctx.execute_uncached("SELECT * FROM METRICS('production') WHERE metric_name = 'cpu_usage'"),
@@ -2576,6 +2678,14 @@ async fn test_observability_traces_query_applies_duration_filter() {
     let storage =
         Arc::new(MultiModelStorageFacade::new().with_observability_store(observability_store));
     let ctx = FederatedQueryContext::new(storage);
+
+    assert_where_is_applied(
+        &ctx,
+        "TRACES('production')",
+        "duration_ns >= 1000",
+        "operation = 'fast_path'",
+    )
+    .await;
 
     let result = crate::query::request_scope::with_internal_scope(
         "test",

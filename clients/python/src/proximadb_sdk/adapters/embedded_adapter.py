@@ -14,6 +14,9 @@ Licensed under the Apache License, Version 2.0
 """
 
 import logging
+import math
+import operator
+import re
 import time
 from typing import Any
 
@@ -40,6 +43,57 @@ from ..proto_conversion import ProtoConverter
 from .base import BaseProtocolAdapter, RecordOpsMixin
 
 logger = logging.getLogger(__name__)
+
+
+def _as_number(value: Any) -> int | float | None:
+    """The plain number that an int-like or float-like object stands for."""
+    try:
+        return operator.index(value)
+    except TypeError:
+        pass
+    if isinstance(value, bytes):  # float(b"12") is 12.0
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _filter_text(filter: dict[str, Any] | None) -> str | None:
+    """Write a filter mapping as the library's filter text (all must match).
+
+    Text is quoted, with a quote inside it doubled; numbers and booleans keep
+    their type; any other object is compared as its ``str()``. A key or a value
+    the text cannot carry is a ``ValueError``: a condition left out would widen
+    the search.
+    """
+    if not filter:
+        return None
+    if not isinstance(filter, dict):
+        raise ValueError(f"filter must be a mapping, not {type(filter).__name__}")
+    parts = []
+    for key, value in filter.items():
+        if not re.fullmatch(r"(\$\.)?[^\s'\"`=!<>(),;&|$\[\]]+", str(key)):
+            raise ValueError(f"filter key not supported: {key!r}")
+        if value is None or isinstance(
+            value, (list, tuple, dict, set, frozenset, np.ndarray)
+        ):
+            raise ValueError(f"filter value for {key!r} not supported: {value!r}")
+        literal = None
+        if isinstance(value, (bool, np.bool_)):
+            literal = "true" if value else "false"
+        elif not isinstance(value, str):
+            number = _as_number(value)
+            if number is not None:
+                if not math.isfinite(number):
+                    raise ValueError(f"filter value for {key!r} is not finite")
+                literal = repr(number)
+        if literal is None:
+            # The text of a ``str`` enum member is its value, not its name.
+            text = str.__str__(value) if isinstance(value, str) else str(value)
+            literal = "'" + text.replace("'", "''") + "'"
+        parts.append(f"{key} = {literal}")
+    return " AND ".join(parts)
 
 
 def _is_coroutine_fn(fn) -> bool:
@@ -871,13 +925,8 @@ class EmbeddedProtocolAdapter(RecordOpsMixin, BaseProtocolAdapter):
         The embedded API returns PyO3 objects or dictionaries from direct
         service calls. This method converts them to SearchResult objects.
         """
+        filter_expr = _filter_text(filter)
         try:
-            filter_expr = None
-            if isinstance(filter, dict) and filter:
-                filter_expr = " AND ".join(
-                    f"{key} = '{value}'" for key, value in filter.items()
-                )
-
             if isinstance(query_vector, np.ndarray):
                 query_array = np.asarray(query_vector, dtype=np.float32)
                 query_list = None
@@ -924,6 +973,7 @@ class EmbeddedProtocolAdapter(RecordOpsMixin, BaseProtocolAdapter):
                 normalized_queries.append(qv.tolist())
             else:
                 normalized_queries.append(list(qv))
+        _filter_text(filter)  # refuse here: the handler below answers empty
 
         try:
             if hasattr(self._db, "batch_search"):
@@ -1644,12 +1694,9 @@ class EmbeddedProtocolAdapter(RecordOpsMixin, BaseProtocolAdapter):
         """Query documents with filter via embedded API."""
         try:
             if hasattr(self._db, "query_documents"):
-                filter_expr = None
-                if isinstance(filter, dict) and filter:
-                    filter_expr = " AND ".join(
-                        f"{key} = '{value}'" for key, value in filter.items()
-                    )
-                result = self._db.query_documents(collection_name, filter_expr, limit)
+                result = self._db.query_documents(
+                    collection_name, _filter_text(filter), limit
+                )
                 documents = [
                     {"id": doc_id, "document": document}
                     for doc_id, document in (result or [])

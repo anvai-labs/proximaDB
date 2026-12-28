@@ -418,6 +418,141 @@ async fn pgvector_knn_read_is_not_rejected_by_the_port_classifier_e2e() {
     }
 }
 
+/// TD-FEDWHERE-1: the outer `WHERE` and the limit of a federated query are applied or
+/// refused. Each of these answered 200 with every row, or with none, before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_where_of_a_federated_query_is_applied_or_refused_e2e() {
+    let server = TestPgServer::start().await.expect("server start");
+    let (http, base) = server.rest_client().expect("rest client");
+    let send = async |path: String, body: serde_json::Value| {
+        let sent = http.post(format!("{base}{path}")).json(&body).send().await;
+        let response = sent.expect("the request is sent");
+        let status = response.status().as_u16();
+        let text = response.text().await.expect("a body");
+        (status, text)
+    };
+    let (notes, items) = (server.unique_name("notes"), server.unique_name("items"));
+    let (status, text) = send(
+        "/api/v2/document-collections".into(),
+        json!({"name": notes}),
+    )
+    .await;
+    assert!(status < 300, "{status}: {text}");
+    for (id, n, name, tags) in [
+        ("d1", 0, "O'Brien", vec!["a", "b", "c"]),
+        ("d2", 1, "Ann", vec!["a"]),
+        ("d3", 5, "Bob", vec![]),
+    ] {
+        let path = format!("/api/v2/document-collections/{notes}/documents");
+        let document = json!({"n": n, "name": name, "tags": tags});
+        let (status, text) = send(path, json!({"id": id, "document": document})).await;
+        assert!(status < 300, "{status}: {text}");
+    }
+    let collection = json!({"name": items, "dimension": 4, "engine": "sst"});
+    let (status, text) = send("/api/v2/collections".into(), collection).await;
+    assert!(status < 300, "{status}: {text}");
+    let records: Vec<_> = (1..=6)
+        .map(|i| json!({"id": format!("v{i}"), "vector": [1.0, f64::from(i) / 10.0, 0.0, 0.0]}))
+        .collect();
+    let path = format!("/api/v2/collections/{items}/records/batch");
+    let (status, text) = send(path, json!({"records": records})).await;
+    assert!(status < 300, "{status}: {text}");
+
+    let federated = async |source: &str, rest: &str| {
+        let sql = format!("SELECT * FROM {source} {rest}");
+        send(
+            "/api/v2/query".into(),
+            json!({"language": "federated", "query": sql}),
+        )
+        .await
+    };
+    let documents = format!("DOCUMENT_QUERY('{notes}')");
+    let filtered = format!("DOCUMENT_QUERY('{notes}', 'n >= 1')");
+    let counted = format!("DOCUMENT_QUERY('{notes}', '$.tags.length() > 2')");
+    let vectors = format!("VECTOR_SEARCH('{items}', '[1,0,0,0]', 10)");
+    for (source, rest, ids) in [
+        (&documents, "", vec!["d1", "d2", "d3"]),
+        (&documents, "WHERE n >= 1 AND n <= 1", vec!["d2"]),
+        (&documents, "WHERE name = 'O''Brien'", vec!["d1"]),
+        (&documents, "WHERE id = 'd1'", vec!["d1"]),
+        (&documents, "WHERE id = 'd1' AND n = 5", vec![]),
+        (&documents, "WHERE ID LIKE '_1'", vec!["d1"]),
+        (&documents, "/* don't */ WHERE n = 1 -- LIMIT 0", vec!["d2"]),
+        (
+            &documents,
+            "/* all */ d WHERE d.id != 'd1'",
+            vec!["d2", "d3"],
+        ),
+        (&documents, "d WHERE d.id != 'd1' AND d.n = 1;", vec!["d2"]),
+        (&documents, "WHERE n = 5 AND id = 'd3'", vec!["d3"]),
+        (&documents, "WHERE id != 'd1' AND id != 'd2'", vec!["d3"]),
+        (&filtered, "WHERE name = 'Ann'", vec!["d2"]),
+        (&filtered, "WHERE id = 'd3' LIMIT 1", vec!["d3"]),
+        (&counted, "", vec!["d1"]),
+        (&documents, "ORDER BY id LIMIT 1", vec!["d1"]),
+        (&documents, "ORDER BY id OFFSET 2", vec!["d3"]),
+        (
+            &documents,
+            "ORDER BY id FETCH FIRST 2 ROWS ONLY",
+            vec!["d1", "d2"],
+        ),
+        (&vectors, "WHERE score >= 0.96 AND id = 'v1'", vec!["v1"]),
+        (&vectors, "WHERE id = 'v1' AND score >= 0.96", vec!["v1"]),
+        // By cosine, v1 scores 0.9975, v2 0.9903 and v3 0.9789.
+        (
+            &vectors,
+            "WHERE score >= 0.97 AND score < 0.995",
+            vec!["v2", "v3"],
+        ),
+    ] {
+        let (status, text) = federated(source, rest).await;
+        let answer: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        let records = answer["records"].as_array().cloned().unwrap_or_default();
+        let mut found: Vec<_> = records.iter().filter_map(|r| r["id"].as_str()).collect();
+        found.sort_unstable();
+        assert_eq!((status, found), (200, ids), "{source} {rest}: {text}");
+    }
+    let inner = format!("(SELECT * FROM {documents} WHERE n = 5) x");
+    let limited = format!("(SELECT * FROM {documents} LIMIT 1) x");
+    let renamed = format!("{documents} AS d(k, doc)");
+    let joined_by_kind = format!("{documents} d JOIN {vectors} v ON d.kind = v.kind");
+    let paired = format!("{documents} d, {vectors} v");
+    for (source, rest, named) in [
+        (&inner, "", "WHERE n = 5) x"),
+        (&limited, "", "LIMIT 1) x"),
+        (&joined_by_kind, "", "ON d.kind = v.kind"),
+        (&paired, "", "comma"),
+        (&renamed, "WHERE d.k = 'd1'", "d (k, doc)"),
+        (&documents, "WHERE n = 1 OR n = 5", "n = 1 OR n = 5"),
+        (
+            &documents,
+            "WHERE name IN ('Ann', 'Bob')",
+            "name IN ('Ann', 'Bob')",
+        ),
+        (&documents, "WHERE n BETWEEN 1 AND 5", "n BETWEEN 1"),
+        (&documents, "WHERE (n = 5)", "(n = 5)"),
+        (&documents, "WHERE n + 1 != 6", "n + 1"),
+        (&documents, "WHERE name LIKE 'A%'", "'name'"),
+        (&vectors, "v WHERE NOT v.id = 'v1'", "NOT v.id"),
+        (&vectors, "WHERE nosuch = 1", "nosuch"),
+        (
+            &vectors,
+            "WHERE id = 'v1' OR id = 'v2'",
+            "id = 'v1' OR id = 'v2'",
+        ),
+        (&vectors, "WHERE (score >= 0.99)", "(score >= 0.99)"),
+        (&documents, "LIMIT -1", "-1"),
+        (&documents, "LIMIT 1.5", "1.5"),
+        (&documents, "LIMIT 1 OFFSET x", "OFFSET 'x'"),
+    ] {
+        let (status, text) = federated(source, rest).await;
+        assert!(
+            status == 400 && text.contains(named),
+            "{rest}: {status}: {text}"
+        );
+    }
+}
+
 /// HIGH-2 (round 2): `EXPLAIN (ANALYZE) <DML>` executes within the CALLER's
 /// tenant — tenant `acme`'s analyzed DELETE cannot touch tenant `default`'s
 /// rows in the same table name (pre-fix the analyzed write ran unscoped).

@@ -236,7 +236,7 @@ class TestHybridSearchAPI:
             SELECT v.id, v.score, d.document
             FROM VECTOR_SEARCH('{vector_collection}', ?, 10) v
             JOIN DOCUMENT_QUERY('{document_collection}', '{{"language": "python"}}') d
-            ON v.metadata.file_id = d.file_id
+            ON v.id = d.id
             """,
             query_vector=[0.1] * 384,  # Sample vector
         )

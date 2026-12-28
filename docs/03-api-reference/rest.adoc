@@ -352,9 +352,17 @@ result on every later call (TD-FEDVEC-1). The cross-model examples below are not
 | Vector Search | `VECTOR_SEARCH(collection, vector, top_k)` | `SELECT * FROM VECTOR_SEARCH('products', '[0.1,0.2]', 10)`
 | Graph Query | `GRAPH_QUERY('cypher')` | `SELECT * FROM GRAPH_QUERY('MATCH (a)-[:KNOWS]->(b) RETURN b.name')`
 | Document Query | `DOCUMENT_QUERY(collection, filter)` | `SELECT * FROM DOCUMENT_QUERY('orders', 'status = "pending"')`
-| Log Query | `LOGS(namespace)` | `SELECT * FROM LOGS('production') WHERE timestamp > now() - interval '1h'`
+| Log Query | `LOGS(namespace)` | `SELECT * FROM LOGS('production') WHERE level = 'ERROR'`
 | Metric Query | `METRICS(namespace)` | `SELECT * FROM METRICS('cpu') WHERE value > 90`
 |===
+
+==== What a federated query takes
+
+`FROM` takes one or more tables and extensions, each with an alias or none. They are joined by
+`JOIN ... ON a.id = b.id`; or, when an extension has `LATERAL` before it, by a comma, `CROSS JOIN` or
+`JOIN ... ON true`. `WHERE` takes comparisons of a column with one value, `LIKE`, `IS NULL` and `IS NOT NULL`, joined
+by `AND`. `DISTINCT`, `GROUP BY`, `ORDER BY`, `LIMIT` and `OFFSET` are taken too. Everything else, such as `WITH`, a subquery,
+`LEFT JOIN` or `OR`, is answered with 400 (TD-FEDWHERE-1). `LOGS`, `METRICS` and `TRACES` have no `id` to join by.
 
 ==== Cross-Model Join Examples
 
@@ -366,22 +374,13 @@ FROM VECTOR_SEARCH('products', '[0.1,0.2,0.3]', 10) v
 JOIN LATERAL DOCUMENT_QUERY('reviews', 'product_id = "' || v.product_id || '"') d ON true;
 ----
 
-**Vector + Graph: Filter by category relationships**
-[source,sql]
-----
-SELECT * FROM VECTOR_SEARCH('products', '[0.1,0.2]', 100)
-WHERE id IN (
-  SELECT target FROM GRAPH_QUERY('MATCH (:Category {name:"Electronics"})-[:CONTAINS]->(p) RETURN p.id')
-);
-----
-
 **Logs + Graph: Errors with service dependency context**
 [source,sql]
 ----
 SELECT l.timestamp, l.message, g.dependency
 FROM LOGS('errors') l
 JOIN LATERAL GRAPH_QUERY('MATCH (s:Service {name: "' || l.service || '"})-[:DEPENDS_ON]->(d) RETURN d.name as dependency') g ON true
-WHERE l.timestamp > now() - interval '5m';
+WHERE l.level = 'ERROR';
 ----
 
 ==== Response Format

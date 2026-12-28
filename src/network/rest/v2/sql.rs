@@ -118,6 +118,8 @@ fn validate_request(request: &SqlRequest) -> ApiResult<u64> {
 fn map_execution_error(error: anyhow::Error) -> ApiError {
     if let Some(error) = error.downcast_ref::<SqlAdmissionError>() {
         ApiError::InvalidArgument(format!("{error} (SQLSTATE {})", error.sqlstate()))
+    } else if let Some(refused) = error.downcast_ref::<proximadb_runtime::InvalidQueryInput>() {
+        ApiError::InvalidArgument(refused.to_string())
     } else if let Some((resource, holder)) = crate::errors::extract_dml_lock_conflict(&error) {
         let message = match holder {
             Some(holder) => format!("resource {resource} is held by {holder}"),
@@ -251,6 +253,19 @@ pub async fn execute_sql(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filter_the_server_does_not_read_is_the_callers_error() {
+        let Err(error) = crate::query::federated::parse_document_filter("t IS NULL") else {
+            panic!("`t IS NULL` was read");
+        };
+        match map_execution_error(error) {
+            ApiError::InvalidArgument(message) => {
+                assert!(message.contains("'t IS NULL'"), "{message}")
+            }
+            other => panic!("expected a 400, got {other:?}"),
+        }
+    }
 
     /// Round 5 (MED-A): typed causes map to their own message + 4xx; an
     /// internal failure never renders an inner cause to the client.

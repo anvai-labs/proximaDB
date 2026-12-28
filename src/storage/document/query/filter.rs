@@ -3,7 +3,7 @@
 // Evaluates filter conditions against documents at query time.
 // Used for conditions that cannot be accelerated by indexes.
 
-use jsonpath_rust::JsonPathQuery;
+use jsonpath_rust::{JsonPath, JsonPathQuery};
 use proximadb_data_model::ProximaValue;
 use proximadb_records::ProximaTree;
 use proximadb_records::conversions::{json_to_proxima, sql_value_to_proxima};
@@ -103,15 +103,8 @@ impl FilterEvaluator {
         let json_value =
             JsonValue::Object(proxima_tree_to_json_map(document).into_iter().collect());
 
-        // Normalize path: $.field or field -> $.field
-        let normalized_path = if path.starts_with("$.") || path.starts_with('$') {
-            path.to_string()
-        } else {
-            format!("$.{}", path)
-        };
-
-        // Execute JSON path query
-        match json_value.path(&normalized_path) {
+        let path = readable_path(path)?;
+        match json_value.path(&path) {
             Ok(results) => {
                 // Handle various result types from jsonpath
                 match &results {
@@ -307,6 +300,31 @@ impl FilterEvaluator {
     }
 }
 
+/// `path` as JSONPath: `a.b` is `$.a.b`. A name that JSONPath does not take as it
+/// stands, such as `größe` or `a:b`, is written in brackets: `$['a:b']`. `None`
+/// when that does not make it readable either.
+pub(crate) fn readable_path(path: &str) -> Option<String> {
+    let dotted = if path.starts_with('$') {
+        path.to_string()
+    } else {
+        format!("$.{path}")
+    };
+    let is_readable = |path: &str| JsonPath::<JsonValue>::try_from(path).is_ok();
+    // JSONPath takes `a$` for `a`, and `$.a$` for the whole document.
+    let is_misread = dotted
+        .strip_prefix("$.")
+        .is_some_and(|names| names.contains(['$', '@']) && !names.contains('['));
+    if !is_misread && is_readable(&dotted) {
+        return Some(dotted);
+    }
+    let names = dotted.strip_prefix("$.")?;
+    let quoted = names
+        .split('.')
+        .fold("$".to_string(), |path, name| format!("{path}['{name}']"));
+    let is_plain = !names.contains(['[', '\'']) && !names.split('.').any(str::is_empty);
+    (is_plain && is_readable(&quoted)).then_some(quoted)
+}
+
 impl Default for FilterEvaluator {
     fn default() -> Self {
         Self::new()
@@ -325,6 +343,25 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_string(), ProximaTreeNode::Value(v)))
             .collect()
+    }
+
+    /// A name that JSONPath does not take as it stands is a field all the same.
+    #[test]
+    fn a_field_with_any_name_is_found() {
+        let text = || ProximaValue::String("x".to_string());
+        for name in [
+            "plain", "my-field", "größe", "a:b", "a+1", "1", "_id", "$ref", "a$", "a@",
+        ] {
+            let props = tree(vec![(name, text())]);
+            for path in [name.to_string(), format!("$.{name}")] {
+                if name.starts_with('$') && path == name {
+                    continue; // `$ref` alone starts at the root
+                }
+                let found = FilterEvaluator::new().extract_path_value(&props, &path);
+                assert_eq!(found, Some(text()), "{path}");
+            }
+        }
+        assert_eq!(readable_path("a[?]"), None);
     }
 
     #[test]

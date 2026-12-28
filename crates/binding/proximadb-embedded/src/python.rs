@@ -1501,7 +1501,8 @@ impl PyProximaDB {
     ///     collection: Collection name
     ///     query: Query vector (can be NumPy array or list)
     ///     top_k: Number of results to return (default: 10)
-    ///     filter: Optional filter expression
+    ///     filter: Optional equality filter on metadata, e.g. "color = 'red' AND year = 2026".
+    ///         Text needs quotes, a number does not. Anything else is an error
     ///     search_mode: Optional search mode for accuracy vs speed tradeoff
     ///         - "exact": 100% recall, searches all partitions (default)
     ///         - "approximate": Faster search using IVF-style partition pruning (~95% recall)
@@ -1822,7 +1823,8 @@ impl PyProximaDB {
     ///     collection: Collection name
     ///     query: 1D numpy array of shape (dimension,) with dtype=float32
     ///     top_k: Number of results to return (default: 10)
-    ///     filter: Optional filter expression
+    ///     filter: Optional equality filter on metadata, e.g. "color = 'red' AND year = 2026".
+    ///         Text needs quotes, a number does not. Anything else is an error
     ///     search_mode: Optional search mode for accuracy vs speed tradeoff
     ///         - "exact": 100% recall, searches all partitions (default)
     ///         - "approximate": Faster search using IVF-style partition pruning (~95% recall)

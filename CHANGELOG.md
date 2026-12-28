@@ -21,6 +21,49 @@ and the compaction keeps every input. A wrong byte in the stored vectors, a head
 footer is still not noticed (TD-SEGSUM-1), and there is no command yet that reads the rest of
 a damaged segment (TD-SEGREPAIR-1).
 
+**Fixed (filters of the embedded library and of `DOCUMENT_QUERY`):** a vector search with
+`search_mode` "approximate" or "adaptive" ignored the filter and returned rows that do not
+match; the default mode, exact, applied it, except that of two conditions on one field only
+the last counted. A filter part that could not be read was ignored in the embedded library.
+Vector search, `query_documents` and `DOCUMENT_QUERY` now read a filter in one way:
+
+- What is not supported is an error that names it, such as `$.kind IS NULL`, `OR`, `NOT`,
+  parentheses, or a range in a vector search (TD-EMBFILTER-1). The SQL route of REST answers
+  400 for it, not 500.
+- An operator inside quotes is text. In `DOCUMENT_QUERY`, `$.t = 'a <> b'` returned every
+  document, and `==`, `NOT` and parentheses returned none.
+- A quote inside a quoted value is written twice (`'it''s'`), and a value with a blank or a
+  sign such as `(` or `=` needs quotes.
+- In a vector search, `year = 2026` compares with a number and `year = '2026'` with text;
+  before, both compared with text. The Python client writes each value with its own type.
+- `x = null` in a UQL document query is an error; it compared with the text `null`.
+- **The outer `WHERE` of a federated query** (`SELECT ... FROM DOCUMENT_QUERY(...)`,
+  `VECTOR_SEARCH(...)`, `LOGS(...)` and the others) was ignored unless it was one plain
+  comparison, and every row came back. Conditions joined with `AND` are applied now.
+  `OR`, `IN`, `BETWEEN`, `NOT` and parentheses are errors (TD-FEDWHERE-1). `LIMIT` and
+  `OFFSET` without a whole number are errors. `FETCH FIRST n ROWS ONLY` and an `OFFSET`
+  without a `LIMIT` are applied; both were ignored.
+  A column of the wrong name answers 400, not 500. So does one that more than one column
+  may mean, over a join also as `v.id` and `right_score`; the filter took the first.
+- A `LATERAL` join whose select list leaves out a column of the inner source no longer
+  panics when more than one outer row has a match.
+- **A join of a federated query returned wrong rows with a 200.** Without `LATERAL` the
+  sources were always joined by `id`: another condition in `ON`, `LEFT` and a comma were
+  ignored, and so were the clauses of a subquery or a `WITH`. These are answered with 400
+  now. `FROM` takes tables and source functions, joined by `JOIN ... ON a.id = b.id`, or,
+  with `LATERAL`, by a comma, `CROSS JOIN` or `JOIN ... ON true`. Clauses such as
+  `DISTINCT ON`, `QUALIFY`, `WINDOW` and `FOR UPDATE` were ignored too and are errors.
+- **`WHERE embedding <-> '[...]' < 0.5` over REST and MCP** returned the ten nearest rows,
+  whatever the distance said. It is answered with 400; filter the score of `VECTOR_SEARCH`.
+- **A federated join** could give a graph's column `a.id` the value of another source's `id`, seen with three sources.
+- **Preparing a statement only parses it.** It was planned as a federated query too, whatever
+  ran it later, so ordinary SQL with `HAVING` or `UNION` could not be prepared.
+- In the `WHERE`, a value stands in single quotes and a field with a sign in its name in
+  double quotes: `"my-field" = 'x'`. `LIKE` knows `_` and a `%` inside the pattern.
+- `WHERE id = '...'` over `DOCUMENT_QUERY` found nothing.
+- `<`, `<=`, `>` and `>=` with text is an error in a document filter; it never matched.
+- A field such as `größe` or `a:b` is found by its name; `!=` on it matched every document.
+
 **Fixed (NULL in JSON columns, SQL):** `NULL` written to a JSON or JSONB column was stored
 as the JSON value `null`, so `IS NULL` did not find the row and `DELETE … WHERE j IS NOT
 NULL` removed it. It is NULL now. Rows written before keep the JSON `null`; `UPDATE … SET j

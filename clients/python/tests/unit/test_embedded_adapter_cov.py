@@ -7,6 +7,10 @@ adapter's translation logic is exercised without any network / native binding.
 
 from __future__ import annotations
 
+import datetime
+import decimal
+import enum
+import uuid
 from typing import Any
 
 import numpy as np
@@ -654,6 +658,66 @@ def test_search_with_filter_and_numpy_query():
     assert "env = 'prod'" in captured["filter"]
     assert "team = 'x'" in captured["filter"]
     assert out[0].id == "a"
+
+
+@pytest.mark.parametrize(
+    ("filter", "text"),
+    [
+        ({"name": "O'Brien"}, "name = 'O''Brien'"),
+        ({"a": "it's", "b": "5"}, "a = 'it''s' AND b = '5'"),
+        ({"t": "x <> y"}, "t = 'x <> y'"),
+        ({"n": 5, "f": 1.5, "ok": True}, "n = 5 AND f = 1.5 AND ok = true"),
+        ({"n": np.int64(7), "f": np.float32(0.5)}, "n = 7 AND f = 0.5"),
+        ({"b": np.bool_(True)}, "b = true"),
+        ({"e": enum.IntEnum("E", "A").A}, "e = 1"),
+        ({"e": enum.Enum("E", {"A": "it's"}, type=str).A}, "e = 'it''s'"),
+        ({"b": b"12"}, "b = 'b''12'''"),
+        ({"t": np.datetime64("2026-01-02")}, "t = '2026-01-02'"),
+        ({"b": np.bytes_(b"ab")}, "b = 'b''ab'''"),
+        ({"d": decimal.Decimal("1.5")}, "d = 1.5"),
+        ({"d": datetime.date(2026, 1, 2)}, "d = '2026-01-02'"),
+        ({"u": uuid.UUID(int=1)}, "u = '00000000-0000-0000-0000-000000000001'"),
+        ({1: 1, "$.k": "v"}, "1 = 1 AND $.k = 'v'"),
+        ({}, None),
+        (None, None),
+    ],
+)
+def test_filter_mapping_is_written_as_filter_text(filter, text):
+    db = FakeDB()
+    captured = []
+    db.search_numpy = lambda cid, q, top_k, filter: captured.append(filter) or []
+    db.query_documents = lambda c, f, limit: captured.append(f) or []
+    a = make_adapter(db)
+    a.search(COLL, [1.0], filter=filter)
+    a.query_documents("docscoll", filter=filter)
+    assert captured == [text, text]
+
+
+@pytest.mark.parametrize(
+    "filter",
+    [
+        {"a": None},
+        {"a": [1]},
+        {"a": float("nan")},
+        {"a b": 1},
+        {"a[0]": 1},
+        {"`a`": 1},
+        {"$ref": 1},
+        "a = 1",
+    ],
+)
+def test_filter_that_cannot_be_written_is_an_error(filter):
+    db = FakeDB()
+    db.search_numpy = lambda cid, q, top_k, filter: []
+    db.query_documents = lambda c, f, limit: []
+    a = make_adapter(db)
+    for ask in (
+        lambda: a.search(COLL, [1.0], filter=filter),
+        lambda: a.batch_search(COLL, [[1.0]], filter=filter),
+        lambda: a.query_documents("docscoll", filter=filter),
+    ):
+        with pytest.raises(ValueError, match="filter"):
+            ask()
 
 
 def test_search_fallback_to_search_method_dicts():

@@ -211,7 +211,7 @@ SELECT * FROM DOCUMENT_QUERY('docs', 'category = "tech"')
 -- Cross-model join
 SELECT v.id, d.content
 FROM VECTOR_SEARCH('vectors', query, 10) v
-JOIN DOCUMENT_QUERY('docs', 'id = "' || v.id || '"') d
+JOIN DOCUMENT_QUERY('docs') d ON v.id = d.id
 ```
 
 **Why it matters:** Query across data models without ETL or joins between systems.
