@@ -241,7 +241,7 @@ impl CopyStatement {
             ));
         }
         Ok(Self {
-            table: sql_table_name(table_name)
+            table: sql_table_name(&table_name)
                 .map_err(|error| CopyError::new("42601", error.to_string()))?,
             columns: columns
                 .iter()

@@ -7072,7 +7072,7 @@ impl SqlFrontendParser {
                                             .map(|n| unquote_identifier_text(&n.to_string())),
                                         constraint: TableConstraint::ForeignKey {
                                             columns: cols,
-                                            references_table: table_name(foreign_table)?,
+                                            references_table: self::table_name(foreign_table)?,
                                             references_columns: ref_cols,
                                             on_delete: on_delete.map(map_referential_action),
                                             on_update: on_update.map(map_referential_action),
