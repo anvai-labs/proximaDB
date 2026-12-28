@@ -5284,6 +5284,19 @@ impl DmlService {
         Ok((table_schema, table_id_name, full_selected))
     }
 
+    /// Whether `table_name` is a table or collection that `tenant` can name.
+    pub async fn table_exists(&self, table_name: &str, tenant: Option<&str>) -> Result<bool> {
+        let resolved = self
+            .catalog_manager
+            .resolve_table_scoped(table_name, tenant)
+            .await;
+        match resolved {
+            Ok((catalog, table_id)) => catalog.table_exists(&table_id).await,
+            Err(error) if proximadb_catalog::TableNotVisible::is(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn resolve_select_table(
         &self,
         table_name: &str,

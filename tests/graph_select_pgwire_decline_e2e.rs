@@ -1,17 +1,16 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
-//! TD-GRAPH-PGWIRE-1: `SELECT * FROM <graph collection>` over pgwire used to
-//! fabricate a `(table_name, 0, 0)` row regardless of whether the collection
-//! existed or had data. It now declines honestly (SQLSTATE `0A000`) instead
-//! of returning a silent wrong answer — proven here for both a real,
-//! successfully-created graph collection and a name that was never created.
+//! What a table's name begins with means nothing: a name that is not in the catalog is
+//! 42P01, whatever store its beginning suggests and whatever else the statement asks for.
+//! A graph (TD-GRAPH-PGWIRE-1) and a log namespace are not tables; a document collection is
+//! found by its own name.
 
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
 use pg_server::TestPgServer;
 #[test]
-fn graph_select_over_pgwire_declines_honestly() {
+fn the_beginning_of_a_name_means_nothing() {
     std::thread::Builder::new()
         .name("graph-select-pgwire-decline-e2e".into())
         .stack_size(16 * 1024 * 1024)
@@ -36,50 +35,84 @@ async fn body() {
         let _ = conn.await;
     });
 
-    // A real graph collection, created successfully…
+    let code = async |sql: &str| {
+        let refused = client.simple_query(sql).await.err();
+        refused.and_then(|error| error.code().map(|code| code.code().to_string()))
+    };
+
+    for name in [
+        "log_x", "metric_x", "trace_x", "graph_x", "node_x", "edge_x", "doc_x", "nosuch",
+    ] {
+        for sql in [
+            format!("SELECT * FROM {name}"),
+            format!("SELECT count(*) FROM {name}"),
+            format!("SELECT a.id FROM {name} a JOIN {name} b ON a.id = b.id"),
+            format!("WITH w AS (SELECT * FROM {name}) SELECT * FROM w"),
+            format!("SELECT * FROM public.{name}"),
+        ] {
+            assert_eq!(code(&sql).await.as_deref(), Some("42P01"), "{sql}");
+            let prepared = client.query(&sql, &[]).await.expect_err(&sql);
+            let prepared = prepared.code().map(|code| code.code());
+            assert_eq!(prepared, Some("42P01"), "{sql}, extended protocol");
+        }
+        // A table may have such a name.
+        for sql in [
+            format!("CREATE TABLE {name} (id INT PRIMARY KEY)"),
+            format!("INSERT INTO {name} VALUES (7)"),
+        ] {
+            client.simple_query(&sql).await.expect(&sql);
+        }
+        let sql = format!("SELECT * FROM {name}");
+        assert_eq!(pg_server::rows(&client, &sql).await, [["7"]], "{sql}");
+    }
+
+    // A graph is not a table, and a SELECT makes none.
     client
         .simple_query("CREATE TABLE graph_social (id TEXT) USING GRAPH")
         .await
-        .expect("create graph table");
-
-    // …a plain SELECT against it must decline (SQLSTATE 0A000), never return
-    // the old fabricated (name, 0, 0) row.
-    let err = client
-        .simple_query("SELECT * FROM graph_social")
-        .await
-        .expect_err("SELECT over a graph collection must be declined, not served");
-    let msg = pg_server::db_err(&err);
-    assert!(msg.starts_with("[0A000]"), "unexpected error: {msg}");
-    assert!(
-        msg.contains("not supported over pgwire"),
-        "decline message should explain WHY: {msg}"
+        .expect("create a graph");
+    let sql = "SELECT * FROM graph_social";
+    assert_eq!(code(sql).await.as_deref(), Some("42P01"), "{sql}");
+    let sql = "DROP TABLE graph_never_created";
+    assert_eq!(
+        code("SELECT * FROM graph_never_created").await.as_deref(),
+        Some("42P01")
     );
-    assert!(
-        msg.contains("ProximaGraphService") || msg.contains("/api/v2/graphs"),
-        "decline message should point at the real graph surface: {msg}"
-    );
+    assert_eq!(code(sql).await.as_deref(), Some("42P01"), "{sql}");
 
-    // A graph-shaped name that was NEVER created declines identically — the
-    // SELECT-side classifier is syntactic (table-name prefix), so this must
-    // NOT differ from the "exists" case, and must NOT silently create
-    // anything (unlike a naive `GraphService::get_stats` call would).
-    let err2 = client
-        .simple_query("SELECT * FROM graph_never_created_xyz")
-        .await
-        .expect_err("SELECT over a nonexistent graph-shaped table must also decline");
-    let msg2 = pg_server::db_err(&err2);
-    assert!(msg2.starts_with("[0A000]"), "unexpected error: {msg2}");
+    // Log lines written by REST are not the rows of a table `log_app`.
+    let (http, url) = server.rest_client().expect("REST client");
+    let namespaces = format!("{url}/api/v2/observability/namespaces");
+    for (path, body) in [
+        (namespaces.clone(), serde_json::json!({ "name": "app" })),
+        (
+            format!("{namespaces}/app/logs"),
+            serde_json::json!({ "message": "a line", "severity": "info" }),
+        ),
+    ] {
+        let answer = http.post(&path).json(&body).send().await.expect("REST");
+        assert!(answer.status().is_success(), "{path}: {}", answer.status());
+    }
+    let sql = "SELECT * FROM log_app";
+    assert_eq!(code(sql).await.as_deref(), Some("42P01"), "{sql}");
 
-    // Confirm no phantom collection was silently provisioned as a side
-    // effect of the declined SELECT: DROP must fail "does not exist", not
-    // succeed against something the SELECT itself created.
-    let drop_err = client
-        .simple_query("DROP TABLE graph_never_created_xyz")
+    // A document collection is read by its own name.
+    client
+        .simple_query("CREATE TABLE doc_notes (id TEXT, data JSONB) USING DOCUMENT")
         .await
-        .expect_err("a declined SELECT must not have created a phantom collection");
-    let drop_msg = pg_server::db_err(&drop_err);
-    assert!(
-        drop_msg.contains("does not exist") || drop_msg.contains("42P01"),
-        "unexpected DROP outcome (phantom collection?): {drop_msg}"
-    );
+        .expect("create a document collection");
+    let path = format!("{url}/api/v2/document-collections/doc_notes/documents");
+    let body = serde_json::json!({ "id": "d1", "document": { "id": "d1", "x": 1 } });
+    let answer = http.post(&path).json(&body).send().await.expect("REST");
+    assert!(answer.status().is_success(), "{path}: {}", answer.status());
+    for sql in [
+        "SELECT * FROM doc_notes",
+        "SELECT id FROM doc_notes WHERE $.x > 0",
+    ] {
+        let rows = pg_server::rows(&client, sql).await;
+        assert_eq!(rows.len(), 1, "{sql}: {rows:?}");
+        assert_eq!(rows[0][0], "d1", "{sql}");
+    }
+    let sql = "SELECT * FROM notes";
+    assert_eq!(code(sql).await.as_deref(), Some("42P01"), "{sql}");
 }

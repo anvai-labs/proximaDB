@@ -15,7 +15,7 @@ use sqlparser::ast::{
     CopySource, Ident, ObjectName, ObjectNamePart, ObjectType, Query, Statement, TableFactor,
     Visit, Visitor,
 };
-use sqlparser::dialect::GenericDialect;
+use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
@@ -181,9 +181,7 @@ impl SearchPath {
         let shows_tables = self.schemas(false).contains(&PUBLIC_SCHEMA);
         let error =
             |code: &str, message: String| Some(Refusal::Error(format!("{code}: {message}")));
-        // The parser takes `COPY … FROM STDIN` only with its semicolon.
-        let parsed = Parser::parse_sql(&GenericDialect {}, &format!("{sql}\n;")).ok();
-        let Some([statement]) = parsed.as_deref() else {
+        let Some(statement) = parse_statement(sql) else {
             return if shows_tables || super::protocol::is_session_statement(sql) {
                 None
             } else {
@@ -195,7 +193,7 @@ impl SearchPath {
                 )
             };
         };
-        let created = match statement {
+        let created = match &statement {
             Statement::CreateTable(create) => Some(&create.name),
             Statement::CreateView(create) => Some(&create.name),
             _ => None,
@@ -216,7 +214,7 @@ impl SearchPath {
             return None;
         }
 
-        let (hidden, if_exists) = match statement {
+        let (hidden, if_exists) = match &statement {
             Statement::Drop {
                 object_type,
                 if_exists,
@@ -255,10 +253,8 @@ impl SearchPath {
             _ => (None, None),
         };
         let hidden = hidden.or_else(|| {
-            let mut names = Names::default();
-            let _ = statement.visit(&mut names);
-            let Names { tables, others } = names;
-            tables.into_iter().find(|name| !others.contains(name))
+            let relations = Relations::of(&statement);
+            relations.iter().find_map(unqualified)
         })?;
         match if_exists {
             Some(tag) => Some(Refusal::NothingToDo(tag)),
@@ -340,21 +336,58 @@ fn unqualified(name: &ObjectName) -> Option<String> {
     }
 }
 
-/// The unqualified names of a statement that stand where a table does.
-#[derive(Default)]
-struct Names {
-    tables: Vec<String>,
-    /// The names of `WITH` queries and of table functions, which no schema holds.
-    others: HashSet<String>,
+/// The one statement in `sql`, by either dialect: only PostgreSQL's reads a distance
+/// operator, and only the generic one some of this server's own syntax.
+fn parse_statement(sql: &str) -> Option<Statement> {
+    // The parser takes `COPY … FROM STDIN` only with its semicolon.
+    let sql = format!("{sql}\n;");
+    let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, &sql)
+        .or_else(|_| Parser::parse_sql(&GenericDialect {}, &sql))
+        .ok()?;
+    let statement = statements.pop()?;
+    statements.is_empty().then_some(statement)
 }
 
-impl Visitor for Names {
+/// The tables and collections that `sql` names. `None`: it is not one SQL statement.
+pub(super) fn user_relations(sql: &str) -> Option<Vec<ObjectName>> {
+    parse_statement(sql).map(|statement| Relations::of(&statement))
+}
+
+/// The names of a statement that stand where a relation does.
+#[derive(Default)]
+struct Relations {
+    named: Vec<ObjectName>,
+    /// The names of `WITH` queries, which no schema holds.
+    with_queries: HashSet<String>,
+    functions: HashSet<ObjectName>,
+}
+
+impl Relations {
+    /// The relations of users: no `WITH` query, table function or system relation.
+    fn of(statement: &Statement) -> Vec<ObjectName> {
+        let mut found = Self::default();
+        let _ = statement.visit(&mut found);
+        let Self {
+            mut named,
+            with_queries,
+            functions,
+        } = found;
+        named.retain(|name| {
+            system_relation(name).is_none()
+                && !functions.contains(name)
+                && !unqualified(name).is_some_and(|name| with_queries.contains(&name))
+        });
+        named
+    }
+}
+
+impl Visitor for Relations {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         if let Some(with) = &query.with {
             let names = with.cte_tables.iter().map(|cte| folded(&cte.alias.name));
-            self.others.extend(names);
+            self.with_queries.extend(names);
         }
         ControlFlow::Continue(())
     }
@@ -366,13 +399,13 @@ impl Visitor for Names {
             ..
         } = table
         {
-            self.others.extend(unqualified(name));
+            self.functions.insert(name.clone());
         }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<()> {
-        self.tables.extend(unqualified(name));
+        self.named.push(name.clone());
         ControlFlow::Continue(())
     }
 }
@@ -467,6 +500,11 @@ mod tests {
             ("SELECT * FROM t", "42P01"),
             ("SELECT * FROM public.t", "runs"),
             (
+                "SELECT id FROM public.t ORDER BY v <-> '[1]' LIMIT 1",
+                "runs",
+            ),
+            ("SELECT id FROM t ORDER BY v <=> '[1]' LIMIT 1", "42P01"),
+            (
                 "SELECT * FROM public.t WHERE a IN (SELECT a FROM u)",
                 "42P01",
             ),
@@ -518,5 +556,27 @@ mod tests {
         );
         let default = SearchPath::default();
         assert_eq!(default.refusal("CREATE TABLE t (id INT)"), None);
+    }
+
+    #[test]
+    fn the_relations_of_a_statement_are_the_users() {
+        for (sql, expected) in [
+            ("SELECT count(*) FROM t", Some("t")),
+            (
+                "SELECT * FROM a JOIN shop.\"B\" ON true WHERE x IN (SELECT y FROM c)",
+                Some("a shop.\"B\" c"),
+            ),
+            ("WITH w AS (SELECT * FROM t) SELECT * FROM W", Some("t")),
+            ("SELECT * FROM pg_catalog.generate_series(1, 2)", Some("")),
+            ("SELECT * FROM pg_type, information_schema.tables", Some("")),
+            ("SELECT 1", Some("")),
+            ("SELECT * FROM t WHERE", None),
+        ] {
+            let names = user_relations(sql).map(|names| {
+                let names: Vec<_> = names.iter().map(ToString::to_string).collect();
+                names.join(" ")
+            });
+            assert_eq!(names.as_deref(), expected, "{sql}");
+        }
     }
 }

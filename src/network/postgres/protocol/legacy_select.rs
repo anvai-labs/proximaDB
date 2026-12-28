@@ -204,6 +204,21 @@ impl LegacySelect {
         }) {
             return Err(LegacySelectUnsupported("this relation name").into());
         }
+        // The search has declined the statement, and nothing here evaluates the
+        // operator (TD-PGVEC-1).
+        let has_distance = visit_expressions(query, |expr| {
+            match crate::network::postgres::relational_pipeline::pgvector_distance_expr(expr) {
+                Some(_) => ControlFlow::Break(()),
+                None => ControlFlow::Continue(()),
+            }
+        });
+        if has_distance.is_break() {
+            return Err(LegacySelectUnsupported(
+                "a vector distance outside a nearest-neighbour search: project the distance \
+                 itself and ORDER BY it, ascending, by its operator, alias or position",
+            )
+            .into());
+        }
         // List every AST field so a parser upgrade cannot silently admit a
         // clause the record reader does not execute.
         let Query {

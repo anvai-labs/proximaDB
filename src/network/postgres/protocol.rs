@@ -1919,6 +1919,16 @@ struct Portal {
     execution_state: Option<PortalExecutionState>,
 }
 
+/// What a SELECT that the relational pipeline declined reads.
+enum SelectSource {
+    /// Tables of the catalog, or no relation at all.
+    Tables,
+    /// A collection of the DocumentService, by its key there.
+    Documents(Arc<crate::storage::document::DocumentService>, String),
+    /// What cannot be read: `<SQLSTATE>: <message>`.
+    Refused(String),
+}
+
 /// Outcome of [`PostgresProtocol::execute_portal_fast_paths`].
 enum PortalFastPathOutcome {
     /// A fast path claimed the Execute and fully served it.
@@ -4634,6 +4644,29 @@ impl PostgresProtocol {
                     Err(msg) => self.send_relational_error(&msg).await,
                 };
             }
+            // The translator can rewrite function-like text in quoted
+            // identifiers. Use the admitted original text for the readers below.
+            let legacy_sql = legacy_sql.map(dispatchable_statement).unwrap_or(query);
+            // A relation that does not exist is that error, whatever else the
+            // statement asks for.
+            match self.select_source(legacy_sql).await {
+                Ok(SelectSource::Tables) => {}
+                Ok(SelectSource::Documents(service, key)) => {
+                    return self.execute_document_query(&service, &key, query).await;
+                }
+                Ok(SelectSource::Refused(error)) => {
+                    return self.send_relational_error(&error).await;
+                }
+                Err(error) => {
+                    return self
+                        .send_error(
+                            "ERROR",
+                            execution_error_sqlstate(&error),
+                            &format!("{error:#}"),
+                        )
+                        .await;
+                }
+            }
             // TD-185a fail-closed: the pipeline declined a WITH query (the shared
             // frontend lowers no CTE over native storage, and a non-materialized
             // table set never reaches the DataFusion floor). Never hand a WITH to
@@ -4660,10 +4693,7 @@ impl PostgresProtocol {
                 && let Some((column, value)) = Self::extract_simple_constant_select(query)
                 && (origin == PgQueryOrigin::TranslatedShow
                     || super::relational_pipeline::is_from_less_select(query)
-                    || Self::legacy_table_from_query(
-                        legacy_sql.map(dispatchable_statement).unwrap_or(query),
-                    )
-                    .is_ok_and(|table| table.is_none()))
+                    || Self::legacy_table_from_query(legacy_sql).is_ok_and(|table| table.is_none()))
             {
                 return self.send_single_value_result(&column, Some(&value)).await;
             }
@@ -4692,9 +4722,6 @@ impl PostgresProtocol {
             // with a misleading "Table/Column does not exist". If the
             // relational pipeline declined a multi-table query, say so
             // specifically instead of dispatching it here.
-            // The translator can rewrite function-like text in quoted
-            // identifiers. Use the admitted original text for this reader.
-            let legacy_sql = legacy_sql.map(dispatchable_statement).unwrap_or(query);
             let table = match Self::legacy_table_from_query(legacy_sql) {
                 Ok(table) => table,
                 Err(shape) => {
@@ -4708,31 +4735,7 @@ impl PostgresProtocol {
                 }
             };
             if let Some(table_name) = table {
-                // Detect store type from table name or query content
-                let store_type = self.detect_select_store_type(&table_name, &upper);
-                return match store_type {
-                    DataModel::Document => self.execute_document_query(&table_name, query).await,
-                    DataModel::Observability | DataModel::TimeSeries => {
-                        self.execute_observability_query(&table_name, query).await
-                    }
-                    DataModel::Graph => self.execute_graph_query(&table_name, query).await,
-                    // The router reads "vector" from a distance operator in the
-                    // text, and the relational pipeline has declined to search:
-                    // nothing here evaluates the operator (TD-PGVEC-1).
-                    DataModel::Vector => {
-                        self.send_error(
-                            "ERROR",
-                            "0A000",
-                            "a vector distance is supported only in a nearest-neighbour search: \
-                             project the distance itself and ORDER BY it, ascending, by its \
-                             operator, alias or position",
-                        )
-                        .await
-                    }
-                    DataModel::Relational | DataModel::Event => {
-                        self.execute_relational_query(legacy_sql, &table_name).await
-                    }
-                };
+                return self.execute_relational_query(legacy_sql, &table_name).await;
             }
 
             // Nothing served this SELECT. The default used to be an empty
@@ -6111,9 +6114,72 @@ impl PostgresProtocol {
         crate::core::utils::decode_identifier(&trimmed[segment_start..]).to_string()
     }
 
-    /// Detect store type for SELECT queries
-    fn detect_select_store_type(&self, table_name: &str, query: &str) -> DataModel {
-        multimodal_router::detect_store_type_from_query(query, table_name, None)
+    /// Where a SELECT that the relational pipeline declined has its relations: each is one
+    /// the catalog knows, or the DocumentService holds the one collection it reads.
+    async fn select_source(&self, sql: &str) -> Result<SelectSource> {
+        let Some(relations) = super::search_path::user_relations(sql) else {
+            // Not SQL, as `… WHERE $.age > 25` over a document collection is.
+            let table = Self::legacy_table_from_query(sql).ok().flatten();
+            let documents = match &table {
+                Some(table) => self.document_collection(table).await?,
+                None => None,
+            };
+            return Ok(documents.unwrap_or(SelectSource::Tables));
+        };
+        let Some(dml_service) = &self.dml_service else {
+            return Ok(SelectSource::Tables);
+        };
+        let tenant = self.pgwire_resolve_read_tenant().await;
+        let tenant = (!tenant.is_empty()).then_some(tenant.as_str());
+        for relation in &relations {
+            let name = relation.to_string();
+            if dml_service.table_exists(&name, tenant).await? {
+                continue;
+            }
+            return Ok(match self.document_collection(&name).await? {
+                None => SelectSource::Refused(format!(
+                    "42P01: relation \"{}\" does not exist",
+                    name.replace('"', "")
+                )),
+                Some(documents) if relations.len() == 1 => documents,
+                Some(_) => SelectSource::Refused(format!(
+                    "0A000: document collection {name} cannot be read together with another \
+                     relation"
+                )),
+            });
+        }
+        Ok(SelectSource::Tables)
+    }
+
+    /// The document collection that `name` is, in the scope that `USING DOCUMENT` creates
+    /// it in (TD-METERDIR-1 step 14).
+    async fn document_collection(&self, name: &str) -> Result<Option<SelectSource>> {
+        use proximadb_catalog::sql_name::{DEFAULT_SCHEMA, SqlName};
+        let Some(service) = &self.document_service else {
+            return Ok(None);
+        };
+        let name = SqlName::parse(name)?;
+        let table = match name.parts() {
+            [table] => table,
+            [schema, table] if schema.matches(PUBLIC_SCHEMA) || schema.matches(DEFAULT_SCHEMA) => {
+                table
+            }
+            _ => return Ok(None),
+        };
+        let table = match table.quoted {
+            true => table.text.clone(),
+            false => table.text.to_ascii_lowercase(),
+        };
+        let Ok(key) = Self::legacy_document_key(
+            self.tenant_deployment_mode.is_multi_tenant(),
+            &self.pgwire_resolve_read_tenant().await,
+            &table,
+        ) else {
+            // No collection can have such a name.
+            return Ok(None);
+        };
+        let found = service.get_collection(&key).await?.is_some();
+        Ok(found.then(|| SelectSource::Documents(service.clone(), key)))
     }
 
     /// Execute a relational query against a cataloged table.
@@ -6331,37 +6397,19 @@ impl PostgresProtocol {
         }
         Ok((fields, result))
     }
-    /// Execute a document store query
-    /// Supports: SELECT * FROM doc_users WHERE $.age > 25
-    async fn execute_document_query(&mut self, table_name: &str, query: &str) -> Result<()> {
-        debug!("Executing document query on table: {}", table_name);
 
-        // Extract collection name (remove doc_ prefix if present)
-        let collection_name = table_name
-            .trim_start_matches("doc_")
-            .trim_start_matches("documents.");
-
-        // TD-METERDIR-1 step 14: on a multi-tenant server the collection
-        // resolves in the connection's tenant, the scope its `USING DOCUMENT`
-        // create uses, so a named tenant reads the table it created. On a
-        // single-tenant server every session uses the bare name, as before.
-        let scoped_collection = match Self::legacy_document_key(
-            self.tenant_deployment_mode.is_multi_tenant(),
-            &self.pgwire_resolve_read_tenant().await,
-            collection_name,
-        ) {
-            Ok(key) => key,
-            Err(message) => {
-                return self
-                    .send_error(
-                        "ERROR",
-                        "42602",
-                        &format!("invalid document collection: {message}"),
-                    )
-                    .await;
-            }
-        };
-        let collection_name = scoped_collection.as_str();
+    /// Execute a document store query on the collection with this key.
+    /// Supports: SELECT * FROM users WHERE $.age > 25
+    async fn execute_document_query(
+        &mut self,
+        doc_service: &crate::storage::document::DocumentService,
+        collection_name: &str,
+        query: &str,
+    ) -> Result<()> {
+        debug!(
+            "Executing document query on collection: {}",
+            collection_name
+        );
 
         // Parse WHERE clause for JSON path filters
         let filter = self.parse_document_where_clause(query);
@@ -6376,12 +6424,6 @@ impl PostgresProtocol {
             offset: 0,
             include_count: false,
         };
-
-        let doc_service = self.document_service.clone().unwrap_or_else(|| {
-            Arc::new(crate::storage::document::DocumentService::new(
-                self.vector_ops.unified_engine(),
-            ))
-        });
 
         match doc_service
             .query_documents(collection_name, query_params)
@@ -6411,9 +6453,13 @@ impl PostgresProtocol {
                 self.send_command_complete(&format!("SELECT {}", count))
                     .await
             }
-            Err(e) => {
-                warn!("Document query error: {}", e);
-                self.send_empty_result().await
+            Err(error) => {
+                self.send_error(
+                    "ERROR",
+                    execution_error_sqlstate(&error),
+                    &format!("document query failed: {error:#}"),
+                )
+                .await
             }
         }
     }
@@ -6552,372 +6598,6 @@ impl PostgresProtocol {
     /// Convert SqlObject to JSON string
     fn sql_object_to_json(&self, obj: &crate::proto::proximadb_v1::SqlObject) -> String {
         sql_object_to_json(obj)
-    }
-
-    /// Execute an observability store query (logs, metrics)
-    async fn execute_observability_query(&mut self, table_name: &str, query: &str) -> Result<()> {
-        use crate::observability::{LogQueryParams, ObservabilityService, ObservabilityStorage};
-
-        debug!("Executing observability query on table: {}", table_name);
-
-        let lower_table = table_name.to_lowercase();
-
-        // Determine if this is a log or metric query
-        if lower_table.contains("metric") {
-            return self.execute_metric_query(table_name, query).await;
-        }
-
-        // Log query
-        let obs_service = if let Some(service) = self.observability_service.clone() {
-            service
-        } else {
-            let data_dir = std::env::var("PROXIMADB_DATA_DIR")
-                .unwrap_or_else(|_| "/tmp/proximadb/data".to_string());
-            let storage = std::sync::Arc::new(ObservabilityStorage::new(&data_dir));
-
-            match ObservabilityService::new(storage).await {
-                Ok(service) => Arc::new(service),
-                Err(e) => {
-                    warn!("Failed to create observability service: {}", e);
-                    return self.send_empty_result().await;
-                }
-            }
-        };
-
-        // Parse query parameters
-        let namespace = table_name
-            .trim_start_matches("log_")
-            .trim_start_matches("logs.")
-            .trim_start_matches("observability.");
-        let namespace = if namespace.is_empty() {
-            "default"
-        } else {
-            namespace
-        };
-        // Observability namespaces are tenant-qualified (the same key the REST
-        // surface uses): the session reads only its own tenant's namespaces.
-        let session_tenant = self.pgwire_resolve_read_tenant().await;
-        let scoped_namespace =
-            match proximadb_tenant::tenant_qualified_key(&session_tenant, namespace) {
-                Ok(key) => key,
-                Err(error) => {
-                    return self
-                        .send_error("ERROR", "42602", &format!("invalid namespace: {error}"))
-                        .await;
-                }
-            };
-        let namespace = scoped_namespace.as_str();
-
-        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let one_hour_ns = 3_600_000_000_000_i64;
-
-        // Extract time range from WHERE clause
-        let (start_time, end_time) = self.extract_time_range(query, now_ns, one_hour_ns);
-        let limit = self.extract_limit(query).unwrap_or(100) as u32;
-
-        // Extract severity filter
-        let severities = self.extract_severity_filter(query);
-
-        // Extract service filter
-        let services = self.extract_service_filter(query);
-
-        let params = LogQueryParams {
-            start_time_ns: start_time,
-            end_time_ns: end_time,
-            query: None,
-            severities,
-            services,
-            sources: Vec::new(),
-            limit,
-            cursor: None,
-        };
-
-        match obs_service.query_logs(namespace, params).await {
-            Ok(result) => {
-                let fields = vec![
-                    FieldDescription::new("timestamp", PgType::Timestamptz),
-                    FieldDescription::new("severity", PgType::Text),
-                    FieldDescription::new("message", PgType::Text),
-                    FieldDescription::new("service", PgType::Text),
-                    FieldDescription::new("source", PgType::Text),
-                ];
-                self.send_row_description(&fields).await?;
-
-                let mut count = 0;
-                for log in result.logs {
-                    let ts = chrono::DateTime::from_timestamp_nanos(log.timestamp_ns)
-                        .format("%Y-%m-%d %H:%M:%S%.6f")
-                        .to_string();
-                    let severity = self.severity_to_string(log.severity);
-                    let message = log.message;
-                    let service = log.service.unwrap_or_default();
-                    let source = log.source.unwrap_or_default();
-
-                    self.send_data_row(&[&ts, &severity, &message, &service, &source])
-                        .await?;
-                    count += 1;
-                }
-
-                self.send_command_complete(&format!("SELECT {}", count))
-                    .await
-            }
-            Err(e) => {
-                warn!("Log query error: {}", e);
-                self.send_empty_result().await
-            }
-        }
-    }
-
-    /// Execute a metric query with aggregation
-    async fn execute_metric_query(&mut self, table_name: &str, query: &str) -> Result<()> {
-        use crate::observability::{MetricAggParams, ObservabilityService, ObservabilityStorage};
-
-        debug!("Executing metric query on table: {}", table_name);
-
-        let obs_service = if let Some(service) = self.observability_service.clone() {
-            service
-        } else {
-            let data_dir = std::env::var("PROXIMADB_DATA_DIR")
-                .unwrap_or_else(|_| "/tmp/proximadb/data".to_string());
-            let storage = std::sync::Arc::new(ObservabilityStorage::new(&data_dir));
-
-            match ObservabilityService::new(storage).await {
-                Ok(service) => Arc::new(service),
-                Err(e) => {
-                    warn!("Failed to create observability service: {}", e);
-                    return self.send_empty_result().await;
-                }
-            }
-        };
-
-        let namespace = table_name
-            .trim_start_matches("metric_")
-            .trim_start_matches("metrics.");
-        let namespace = if namespace.is_empty() {
-            "default"
-        } else {
-            namespace
-        };
-        // Observability namespaces are tenant-qualified (the same key the REST
-        // surface uses): the session reads only its own tenant's namespaces.
-        let session_tenant = self.pgwire_resolve_read_tenant().await;
-        let scoped_namespace =
-            match proximadb_tenant::tenant_qualified_key(&session_tenant, namespace) {
-                Ok(key) => key,
-                Err(error) => {
-                    return self
-                        .send_error("ERROR", "42602", &format!("invalid namespace: {error}"))
-                        .await;
-                }
-            };
-        let namespace = scoped_namespace.as_str();
-
-        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let one_hour_ns = 3_600_000_000_000_i64;
-
-        let (start_time, end_time) = self.extract_time_range(query, now_ns, one_hour_ns);
-
-        // Extract metric name from WHERE clause
-        let metric_name = self
-            .extract_metric_name(query)
-            .unwrap_or_else(|| "*".to_string());
-
-        // Detect aggregation function
-        let aggregation = self.detect_aggregation(query);
-
-        let params = MetricAggParams {
-            metric_name,
-            start_time_ns: start_time,
-            end_time_ns: end_time,
-            aggregation,
-            step_seconds: 60,
-            label_filters: std::collections::HashMap::new(),
-            group_by: Vec::new(),
-        };
-
-        match obs_service.aggregate_metrics(namespace, params).await {
-            Ok(result) => {
-                let fields = vec![
-                    FieldDescription::new("timestamp", PgType::Timestamptz),
-                    FieldDescription::new("value", PgType::Float8),
-                    FieldDescription::new("labels", PgType::Jsonb),
-                ];
-                self.send_row_description(&fields).await?;
-
-                let mut count = 0;
-                for series in result.series {
-                    let labels =
-                        serde_json::to_string(&series.labels).unwrap_or_else(|_| "{}".to_string());
-                    for point in series.points {
-                        let ts = chrono::DateTime::from_timestamp_nanos(point.timestamp_ns)
-                            .format("%Y-%m-%d %H:%M:%S%.6f")
-                            .to_string();
-                        let value = format!("{:.6}", point.value);
-
-                        self.send_data_row(&[&ts, &value, &labels]).await?;
-                        count += 1;
-                    }
-                }
-
-                self.send_command_complete(&format!("SELECT {}", count))
-                    .await
-            }
-            Err(e) => {
-                warn!("Metric query error: {}", e);
-                self.send_empty_result().await
-            }
-        }
-    }
-
-    /// Execute a graph query
-    /// TD-GRAPH-PGWIRE-1: a plain `SELECT * FROM <graph collection>` over
-    /// pgwire has no query semantics to serve — pgwire is documented as NOT
-    /// the graph query surface (`docs/SUPPORTED_SURFACE.adoc`: "unified query
-    /// port (`/api/v2/query`) or the graph service — they are not replaceable
-    /// by pgwire"). This used to fabricate a `(table_name, 0, 0)` row
-    /// regardless of whether the collection existed or had data — a silent
-    /// wrong answer, not a real query. Decline honestly instead: pgwire has
-    /// no graph query lowering, and since reads stopped provisioning graphs
-    /// (TD-LANECOV-1) even a bare stats lookup on a nonexistent/misspelled
-    /// name returns NOT_FOUND — still not a query answer, so the decline
-    /// stands on the no-lowering rationale.
-    async fn execute_graph_query(&mut self, table_name: &str, _query: &str) -> Result<()> {
-        debug!("Declining unsupported graph query on table: {}", table_name);
-        self.send_error(
-            "ERROR",
-            "0A000",
-            &format!(
-                "SELECT over graph collection '{table_name}' is not supported over pgwire — \
-                 the SQL/pgwire surface does not implement graph query or traversal semantics. \
-                 Use gRPC proximadb.v2.ProximaGraphService (node/edge/traversal/stats RPCs, or \
-                 the openCypher ExecuteQuery subset) or REST GET /api/v2/graphs/{table_name}."
-            ),
-        )
-        .await
-    }
-
-    /// Extract time range from WHERE clause
-    fn extract_time_range(
-        &self,
-        query: &str,
-        default_start: i64,
-        default_range: i64,
-    ) -> (i64, i64) {
-        // Look for BETWEEN ... AND ...
-        if let Some(_between_pos) = find_ascii_ci(query, "BETWEEN") {
-            // Complex parsing - for now use defaults
-            return (default_start - default_range, default_start);
-        }
-
-        // Look for timestamp > 'value' or timestamp >= 'value'
-        // For now, use last hour as default
-        (default_start - default_range, default_start)
-    }
-
-    /// Extract severity filter from query
-    fn extract_severity_filter(&self, query: &str) -> Vec<crate::proto::proximadb_v1::Severity> {
-        use crate::proto::proximadb_v1::Severity;
-
-        let upper = query.to_uppercase();
-        let mut severities = Vec::new();
-
-        if upper.contains("SEVERITY") {
-            if upper.contains("'ERROR'") || upper.contains("ERROR") && upper.contains(">=") {
-                severities.push(Severity::Error);
-                severities.push(Severity::Fatal);
-            } else if upper.contains("'WARN'") || upper.contains("'WARNING'") {
-                severities.push(Severity::Warn);
-            } else if upper.contains("'INFO'") {
-                severities.push(Severity::Info);
-            } else if upper.contains("'DEBUG'") {
-                severities.push(Severity::Debug);
-            }
-        }
-
-        severities
-    }
-
-    /// Extract service filter from query
-    fn extract_service_filter(&self, query: &str) -> Vec<String> {
-        let mut services = Vec::new();
-
-        if let Some(service_pos) = find_ascii_ci(query, "SERVICE") {
-            let after = &query[service_pos..];
-            // Look for = 'value' pattern
-            if let Some(eq_pos) = after.find('=') {
-                let value_start = after[eq_pos + 1..].trim();
-                if value_start.starts_with('\'')
-                    && let Some(end) = value_start[1..].find('\'')
-                {
-                    services.push(value_start[1..end + 1].to_string());
-                }
-            }
-        }
-
-        services
-    }
-
-    /// Extract metric name from WHERE clause
-    fn extract_metric_name(&self, query: &str) -> Option<String> {
-        if let Some(name_pos) = find_ascii_ci(query, "METRIC_NAME") {
-            let after = &query[name_pos..];
-            if let Some(eq_pos) = after.find('=') {
-                let value_start = after[eq_pos + 1..].trim();
-                if value_start.starts_with('\'')
-                    && let Some(end) = value_start[1..].find('\'')
-                {
-                    return Some(value_start[1..end + 1].to_string());
-                }
-            }
-        }
-
-        None
-    }
-
-    /// Detect aggregation function from query
-    fn detect_aggregation(&self, query: &str) -> crate::observability::MetricAggregation {
-        use crate::observability::MetricAggregation;
-
-        let upper = query.to_uppercase();
-
-        if upper.contains("AVG(") || upper.contains("AVERAGE(") {
-            MetricAggregation::Avg
-        } else if upper.contains("SUM(") {
-            MetricAggregation::Sum
-        } else if upper.contains("MIN(") {
-            MetricAggregation::Min
-        } else if upper.contains("MAX(") {
-            MetricAggregation::Max
-        } else if upper.contains("COUNT(") {
-            MetricAggregation::Count
-        } else if upper.contains("P99(") || upper.contains("PERCENTILE_99(") {
-            MetricAggregation::P99
-        } else if upper.contains("P95(") || upper.contains("PERCENTILE_95(") {
-            MetricAggregation::P95
-        } else if upper.contains("P90(") || upper.contains("PERCENTILE_90(") {
-            MetricAggregation::P90
-        } else if upper.contains("P50(")
-            || upper.contains("PERCENTILE_50(")
-            || upper.contains("MEDIAN(")
-        {
-            MetricAggregation::P50
-        } else {
-            MetricAggregation::Avg
-        }
-    }
-
-    /// Convert severity int to string
-    fn severity_to_string(&self, severity: i32) -> String {
-        use crate::proto::proximadb_v1::Severity;
-        match Severity::try_from(severity) {
-            Ok(Severity::Trace) => "TRACE".to_string(),
-            Ok(Severity::Debug) => "DEBUG".to_string(),
-            Ok(Severity::Info) => "INFO".to_string(),
-            Ok(Severity::Warn) => "WARN".to_string(),
-            Ok(Severity::Error) => "ERROR".to_string(),
-            Ok(Severity::Fatal) => "FATAL".to_string(),
-            _ => "INFO".to_string(),
-        }
     }
 
     fn extract_legacy_create_table_target(query: &str) -> Result<(String, bool)> {
@@ -8533,11 +8213,10 @@ impl PostgresProtocol {
         let Ok(Some(table_name)) = Self::legacy_table_from_query(query) else {
             return DescribedShape::Unknown;
         };
-        if !matches!(
-            self.detect_select_store_type(&table_name, &upper),
-            DataModel::Relational | DataModel::Event
-        ) {
-            return DescribedShape::Unknown;
+        match self.select_source(query).await {
+            Ok(SelectSource::Tables) => {}
+            Ok(SelectSource::Refused(error)) => return DescribedShape::Declined(error),
+            Ok(SelectSource::Documents(..)) | Err(_) => return DescribedShape::Unknown,
         }
         let legacy = match LegacySelect::parse(query) {
             Ok(legacy) => legacy,
@@ -9954,8 +9633,8 @@ impl PostgresProtocol {
         // TD-PGPORTAL-1: the LEGACY single-table reader materializes into
         // the portal too and pages with PortalSuspended — mirroring the
         // dispatch `execute_query` uses (legacy_table_from_query +
-        // detect_select_store_type), restricted to the Relational/Event
-        // stores this reader serves. Before, this shape fell through to
+        // select_source), restricted to the catalog's tables, which this
+        // reader serves. Before, this shape fell through to
         // `execute_query_with_controls`, which streamed EVERY row plus
         // CommandComplete regardless of the Execute budget and re-ran the
         // query on the next Execute.
@@ -9970,10 +9649,7 @@ impl PostgresProtocol {
             // (TD-PGEXT-1): this reader must not find its table in a comment.
             && !Self::from_less_select_is_refused(query)
             && let Ok(Some(table_name)) = Self::legacy_table_from_query(query)
-            && matches!(
-                self.detect_select_store_type(&table_name, &upper),
-                DataModel::Relational | DataModel::Event
-            )
+            && matches!(self.select_source(query).await, Ok(SelectSource::Tables))
         {
             // Edge-config parity (review finding 4): no DML service is a
             // silent empty result everywhere else on this surface.

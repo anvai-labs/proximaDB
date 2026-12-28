@@ -93,7 +93,7 @@ pub enum StoreType {
 | Typed PG rows
 
 | `SELECT * FROM docs WHERE $.name = 'Alice'`
-| JSON path in WHERE → StoreType::Document
+| `docs` is a collection of the DocumentService → StoreType::Document
 | `DocumentService.query_documents(col, filter)`
 | (id, document JSONB, version)
 
@@ -102,16 +102,11 @@ pub enum StoreType {
 | `VectorService.search(col, query_vec, k)`
 | (id, distance, metadata)
 
-| `SELECT * FROM graph_social WHERE label = 'Person'`
-| `graph_` prefix → StoreType::Graph
-| `GraphService.query_nodes(filter)`
-| (id, labels, properties)
-
-| `SELECT * FROM log_app WHERE severity >= 'ERROR'`
-| `log_` prefix → StoreType::Observability
-| `ObservabilityService.query_logs(filter)`
-| (timestamp, severity, message)
 |===
+
+A name that is neither in the catalog nor a document collection is an error (`42P01`),
+whatever it begins with. Graphs, logs, metrics and traces are read through their own REST and
+gRPC services, not by a `SELECT` over a table name.
 
 == RelationalStorageEngine Trait (SEQUOIA)
 

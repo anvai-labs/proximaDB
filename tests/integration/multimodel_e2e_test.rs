@@ -1,20 +1,10 @@
 //! # Multi-Model End-to-End Integration Tests
 //!
-//! Tests the full multi-model routing pipeline across all 7 data models
-//! and protocol layers:
-//!
-//! 1. SQL detection → DataModel routing
-//! 2. SQL lowering → model-specific SqlPlan
-//! 3. Protocol-layer match arm coverage (PG wire, REST, Arrow Flight)
-//! 4. Cross-protocol consistency (same SQL → same DataModel)
-//!
-//! These tests validate that a SQL statement entered via any protocol
-//! (REST, PG wire, Arrow Flight) is routed to the same engine.
+//! 1. The store type of a `CREATE TABLE`, by its `USING` clause and columns
+//! 2. SQL lowering of each store type → model-specific `SqlPlan`
 
 use proximadb::query::multimodel_executor::{SqlPlan, lower_sql_to_plan};
-use proximadb::query::multimodel_router::{
-    DataModel, detect_store_type_from_create, detect_store_type_from_query,
-};
+use proximadb::query::multimodel_router::{DataModel, detect_store_type_from_create};
 
 // =============================================================================
 // 1. DATA MODEL DETECTION — CREATE TABLE (all 7 models)
@@ -70,158 +60,13 @@ fn test_create_routes_to_vector_using_clause() {
 }
 
 // =============================================================================
-// 2. DATA MODEL DETECTION — QUERY (SELECT/INSERT/UPDATE/DELETE)
-// =============================================================================
-
-#[test]
-fn test_query_vector_operator_l2() {
-    let sql = "SELECT * FROM embeddings ORDER BY vec <-> '[0.1, 0.2, 0.3]' LIMIT 10";
-    assert_eq!(
-        detect_store_type_from_query(sql, "embeddings", None),
-        DataModel::Vector
-    );
-}
-
-#[test]
-fn test_query_vector_operator_cosine() {
-    let sql = "SELECT * FROM embeddings ORDER BY vec <=> '[0.1, 0.2, 0.3]' LIMIT 10";
-    assert_eq!(
-        detect_store_type_from_query(sql, "embeddings", None),
-        DataModel::Vector
-    );
-}
-
-#[test]
-fn test_query_vector_operator_dot_product() {
-    let sql = "SELECT * FROM embeddings ORDER BY vec <#> '[0.1, 0.2, 0.3]' LIMIT 10";
-    assert_eq!(
-        detect_store_type_from_query(sql, "embeddings", None),
-        DataModel::Vector
-    );
-}
-
-#[test]
-fn test_query_document_json_path() {
-    let sql = "SELECT * FROM products WHERE $.price > 100";
-    assert_eq!(
-        detect_store_type_from_query(sql, "products", None),
-        DataModel::Document
-    );
-}
-
-#[test]
-fn test_query_document_prefix() {
-    let sql = "SELECT * FROM doc_users WHERE id = 'u1'";
-    assert_eq!(
-        detect_store_type_from_query(sql, "doc_users", None),
-        DataModel::Document
-    );
-}
-
-#[test]
-fn test_query_graph_prefix() {
-    let sql = "SELECT * FROM graph_social WHERE label = 'Person'";
-    assert_eq!(
-        detect_store_type_from_query(sql, "graph_social", None),
-        DataModel::Graph
-    );
-}
-
-#[test]
-fn test_query_graph_node_prefix() {
-    let sql = "SELECT * FROM node_friends WHERE name = 'Alice'";
-    assert_eq!(
-        detect_store_type_from_query(sql, "node_friends", None),
-        DataModel::Graph
-    );
-}
-
-#[test]
-fn test_query_graph_edge_prefix() {
-    let sql = "SELECT * FROM edge_follows WHERE weight > 0.5";
-    assert_eq!(
-        detect_store_type_from_query(sql, "edge_follows", None),
-        DataModel::Graph
-    );
-}
-
-#[test]
-fn test_query_observability_log_prefix() {
-    let sql = "SELECT * FROM log_app WHERE severity = 'ERROR'";
-    assert_eq!(
-        detect_store_type_from_query(sql, "log_app", None),
-        DataModel::Observability
-    );
-}
-
-#[test]
-fn test_query_observability_metric_prefix() {
-    let sql = "SELECT * FROM metric_cpu WHERE host = 'prod-1'";
-    assert_eq!(
-        detect_store_type_from_query(sql, "metric_cpu", None),
-        DataModel::Observability
-    );
-}
-
-#[test]
-fn test_query_observability_trace_prefix() {
-    let sql = "SELECT * FROM trace_requests WHERE service = 'api'";
-    assert_eq!(
-        detect_store_type_from_query(sql, "trace_requests", None),
-        DataModel::Observability
-    );
-}
-
-#[test]
-fn test_query_relational_default() {
-    let sql = "SELECT * FROM users WHERE age > 25 ORDER BY name LIMIT 100";
-    assert_eq!(
-        detect_store_type_from_query(sql, "users", None),
-        DataModel::Relational
-    );
-}
-
-#[test]
-fn test_query_catalog_override() {
-    let catalog = |table: &str| -> Option<DataModel> {
-        match table {
-            "my_vectors" => Some(DataModel::Vector),
-            "my_docs" => Some(DataModel::Document),
-            _ => None,
-        }
-    };
-    assert_eq!(
-        detect_store_type_from_query(
-            "SELECT * FROM my_vectors LIMIT 5",
-            "my_vectors",
-            Some(&catalog)
-        ),
-        DataModel::Vector
-    );
-    assert_eq!(
-        detect_store_type_from_query(
-            "SELECT * FROM my_docs WHERE id = 1",
-            "my_docs",
-            Some(&catalog)
-        ),
-        DataModel::Document
-    );
-    // Catalog returns None → default to Relational
-    assert_eq!(
-        detect_store_type_from_query("SELECT * FROM other_table", "other_table", Some(&catalog)),
-        DataModel::Relational
-    );
-}
-
-// =============================================================================
-// 3. SQL LOWERING — detection → plan (end-to-end)
+// 2. SQL LOWERING — store type → plan
 // =============================================================================
 
 #[test]
 fn test_e2e_vector_select_lowers_to_vector_search() {
     let sql = "SELECT * FROM embeddings ORDER BY vec <-> '[0.1]' LIMIT 10";
-    let store_type = detect_store_type_from_query(sql, "embeddings", None);
-    assert_eq!(store_type, DataModel::Vector);
+    let store_type = DataModel::Vector;
 
     let plan = lower_sql_to_plan(sql, "embeddings", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::VectorSearch { collection, .. } if collection == "embeddings"));
@@ -230,8 +75,7 @@ fn test_e2e_vector_select_lowers_to_vector_search() {
 #[test]
 fn test_e2e_document_select_lowers_to_document_query() {
     let sql = "SELECT * FROM doc_products WHERE $.category = 'electronics'";
-    let store_type = detect_store_type_from_query(sql, "doc_products", None);
-    assert_eq!(store_type, DataModel::Document);
+    let store_type = DataModel::Document;
 
     let plan = lower_sql_to_plan(sql, "doc_products", store_type).unwrap();
     assert!(
@@ -242,8 +86,7 @@ fn test_e2e_document_select_lowers_to_document_query() {
 #[test]
 fn test_e2e_document_insert_lowers_to_document_insert() {
     let sql = "INSERT INTO doc_products (id, data) VALUES ('p1', '{\"name\": \"Widget\"}')";
-    let store_type = detect_store_type_from_query(sql, "doc_products", None);
-    assert_eq!(store_type, DataModel::Document);
+    let store_type = DataModel::Document;
 
     let plan = lower_sql_to_plan(sql, "doc_products", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::DocumentInsert { .. }));
@@ -252,8 +95,7 @@ fn test_e2e_document_insert_lowers_to_document_insert() {
 #[test]
 fn test_e2e_graph_node_select_lowers_to_graph_node_query() {
     let sql = "SELECT * FROM graph_social WHERE label = 'Person'";
-    let store_type = detect_store_type_from_query(sql, "graph_social", None);
-    assert_eq!(store_type, DataModel::Graph);
+    let store_type = DataModel::Graph;
 
     let plan = lower_sql_to_plan(sql, "graph_social", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::GraphNodeQuery { graph, .. } if graph == "social"));
@@ -262,8 +104,7 @@ fn test_e2e_graph_node_select_lowers_to_graph_node_query() {
 #[test]
 fn test_e2e_graph_edge_select_lowers_to_graph_edge_query() {
     let sql = "SELECT * FROM edge_follows WHERE weight > 0.5";
-    let store_type = detect_store_type_from_query(sql, "edge_follows", None);
-    assert_eq!(store_type, DataModel::Graph);
+    let store_type = DataModel::Graph;
 
     let plan = lower_sql_to_plan(sql, "edge_follows", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::GraphEdgeQuery { graph, .. } if graph == "follows"));
@@ -272,8 +113,7 @@ fn test_e2e_graph_edge_select_lowers_to_graph_edge_query() {
 #[test]
 fn test_e2e_graph_insert_node() {
     let sql = "INSERT INTO graph_social (id, labels, props) VALUES ('n1', 'Person', '{}')";
-    let store_type = detect_store_type_from_query(sql, "graph_social", None);
-    assert_eq!(store_type, DataModel::Graph);
+    let store_type = DataModel::Graph;
 
     let plan = lower_sql_to_plan(sql, "graph_social", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::GraphInsertNode { .. }));
@@ -282,8 +122,7 @@ fn test_e2e_graph_insert_node() {
 #[test]
 fn test_e2e_graph_insert_edge() {
     let sql = "INSERT INTO edge_follows (source, target, type) VALUES ('n1', 'n2', 'FOLLOWS')";
-    let store_type = detect_store_type_from_query(sql, "edge_follows", None);
-    assert_eq!(store_type, DataModel::Graph);
+    let store_type = DataModel::Graph;
 
     let plan = lower_sql_to_plan(sql, "edge_follows", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::GraphInsertEdge { .. }));
@@ -292,8 +131,7 @@ fn test_e2e_graph_insert_edge() {
 #[test]
 fn test_e2e_observability_log_query() {
     let sql = "SELECT * FROM log_app WHERE severity = 'ERROR' LIMIT 100";
-    let store_type = detect_store_type_from_query(sql, "log_app", None);
-    assert_eq!(store_type, DataModel::Observability);
+    let store_type = DataModel::Observability;
 
     let plan = lower_sql_to_plan(sql, "log_app", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::LogQuery { namespace, .. } if namespace == "app"));
@@ -302,8 +140,7 @@ fn test_e2e_observability_log_query() {
 #[test]
 fn test_e2e_observability_metric_query() {
     let sql = "SELECT * FROM metric_cpu WHERE host = 'prod-1'";
-    let store_type = detect_store_type_from_query(sql, "metric_cpu", None);
-    assert_eq!(store_type, DataModel::Observability);
+    let store_type = DataModel::Observability;
 
     let plan = lower_sql_to_plan(sql, "metric_cpu", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::MetricQuery { namespace, .. } if namespace == "cpu"));
@@ -312,8 +149,7 @@ fn test_e2e_observability_metric_query() {
 #[test]
 fn test_e2e_observability_metric_aggregate() {
     let sql = "SELECT AVG(value) FROM metric_cpu GROUP BY host";
-    let store_type = detect_store_type_from_query(sql, "metric_cpu", None);
-    assert_eq!(store_type, DataModel::Observability);
+    let store_type = DataModel::Observability;
 
     let plan = lower_sql_to_plan(sql, "metric_cpu", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::MetricAggregate { .. }));
@@ -322,8 +158,7 @@ fn test_e2e_observability_metric_aggregate() {
 #[test]
 fn test_e2e_observability_trace_query() {
     let sql = "SELECT * FROM trace_requests WHERE service = 'api-gateway'";
-    let store_type = detect_store_type_from_query(sql, "trace_requests", None);
-    assert_eq!(store_type, DataModel::Observability);
+    let store_type = DataModel::Observability;
 
     let plan = lower_sql_to_plan(sql, "trace_requests", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::TraceQuery { namespace, .. } if namespace == "requests"));
@@ -332,8 +167,7 @@ fn test_e2e_observability_trace_query() {
 #[test]
 fn test_e2e_relational_select() {
     let sql = "SELECT name, email FROM users WHERE age > 25 ORDER BY name";
-    let store_type = detect_store_type_from_query(sql, "users", None);
-    assert_eq!(store_type, DataModel::Relational);
+    let store_type = DataModel::Relational;
 
     let plan = lower_sql_to_plan(sql, "users", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::RelationalQuery { table, .. } if table == "users"));
@@ -342,8 +176,7 @@ fn test_e2e_relational_select() {
 #[test]
 fn test_e2e_relational_insert() {
     let sql = "INSERT INTO users (id, name, email) VALUES (1, 'Alice', 'alice@example.com')";
-    let store_type = detect_store_type_from_query(sql, "users", None);
-    assert_eq!(store_type, DataModel::Relational);
+    let store_type = DataModel::Relational;
 
     let plan = lower_sql_to_plan(sql, "users", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::RelationalInsert { table, .. } if table == "users"));
@@ -352,8 +185,7 @@ fn test_e2e_relational_insert() {
 #[test]
 fn test_e2e_relational_update() {
     let sql = "UPDATE users SET email = 'new@example.com' WHERE id = 1";
-    let store_type = detect_store_type_from_query(sql, "users", None);
-    assert_eq!(store_type, DataModel::Relational);
+    let store_type = DataModel::Relational;
 
     let plan = lower_sql_to_plan(sql, "users", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::RelationalUpdate { table, .. } if table == "users"));
@@ -362,8 +194,7 @@ fn test_e2e_relational_update() {
 #[test]
 fn test_e2e_relational_delete() {
     let sql = "DELETE FROM users WHERE id = 1";
-    let store_type = detect_store_type_from_query(sql, "users", None);
-    assert_eq!(store_type, DataModel::Relational);
+    let store_type = DataModel::Relational;
 
     let plan = lower_sql_to_plan(sql, "users", store_type).unwrap();
     assert!(matches!(plan, SqlPlan::RelationalDelete { table, .. } if table == "users"));
@@ -372,8 +203,7 @@ fn test_e2e_relational_delete() {
 #[test]
 fn test_e2e_relational_aggregate() {
     let sql = "SELECT department, AVG(salary) FROM employees GROUP BY department";
-    let store_type = detect_store_type_from_query(sql, "employees", None);
-    assert_eq!(store_type, DataModel::Relational);
+    let store_type = DataModel::Relational;
 
     let plan = lower_sql_to_plan(sql, "employees", store_type).unwrap();
     assert!(matches!(
@@ -386,7 +216,7 @@ fn test_e2e_relational_aggregate() {
 }
 
 // =============================================================================
-// 4. CREATE TABLE → SQL LOWERING (DDL path)
+// 3. CREATE TABLE → SQL LOWERING (DDL path)
 // =============================================================================
 
 #[test]
@@ -474,7 +304,7 @@ fn test_e2e_drop_table() {
 }
 
 // =============================================================================
-// 5. TIMESERIES and EVENT model routing
+// 4. TIMESERIES and EVENT model routing
 // =============================================================================
 
 #[test]
@@ -494,62 +324,8 @@ fn test_e2e_event_lowers_to_relational_query() {
 }
 
 // =============================================================================
-// 6. CROSS-PROTOCOL CONSISTENCY
+// 5. CREATE TABLE: EVERY USING CLAUSE
 // =============================================================================
-
-/// Verifies that the same SQL text produces the same DataModel regardless of
-/// which protocol entry point is used (REST, PG wire, Arrow Flight all call
-/// the same detect functions from multimodel_router).
-#[test]
-fn test_cross_protocol_store_type_consistency() {
-    let test_cases = vec![
-        // (SQL, table_name, expected DataModel)
-        (
-            "SELECT * FROM embeddings ORDER BY vec <-> '[0.1]' LIMIT 5",
-            "embeddings",
-            DataModel::Vector,
-        ),
-        (
-            "SELECT * FROM doc_products WHERE $.price > 10",
-            "doc_products",
-            DataModel::Document,
-        ),
-        (
-            "SELECT * FROM graph_social WHERE label = 'Person'",
-            "graph_social",
-            DataModel::Graph,
-        ),
-        (
-            "SELECT * FROM log_app WHERE severity = 'ERROR'",
-            "log_app",
-            DataModel::Observability,
-        ),
-        (
-            "SELECT * FROM metric_cpu WHERE host = 'prod'",
-            "metric_cpu",
-            DataModel::Observability,
-        ),
-        (
-            "SELECT * FROM trace_requests WHERE span_id = 'abc'",
-            "trace_requests",
-            DataModel::Observability,
-        ),
-        (
-            "SELECT * FROM users WHERE id = 1",
-            "users",
-            DataModel::Relational,
-        ),
-    ];
-
-    for (sql, table, expected) in &test_cases {
-        let detected = detect_store_type_from_query(sql, table, None);
-        assert_eq!(
-            detected, *expected,
-            "SQL '{}' with table '{}' should route to {:?}, got {:?}",
-            sql, table, expected, detected
-        );
-    }
-}
 
 /// Verifies that CREATE TABLE detection covers all explicit USING clauses.
 #[test]
@@ -582,7 +358,7 @@ fn test_all_using_clauses_recognized() {
 }
 
 // =============================================================================
-// 7. DATA MODEL DISPLAY & SERIALIZATION
+// 6. DATA MODEL DISPLAY & SERIALIZATION
 // =============================================================================
 
 #[test]
