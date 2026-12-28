@@ -513,7 +513,14 @@ mod tests {
             .get_table(&id(&["default", "default"], "y"))
             .await
             .expect("moved entry of the default tenant");
-        assert_eq!(after.object_id, "12", "the move keeps the id");
+        assert_eq!(
+            after
+                .properties
+                .get(COLLECTION_ID_PROPERTY)
+                .map(String::as_str),
+            Some("12"),
+            "the move keeps the collection id"
+        );
         let after = catalog
             .get_table(&id(&["acme", "default"], "x"))
             .await
