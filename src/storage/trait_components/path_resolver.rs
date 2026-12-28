@@ -29,8 +29,10 @@
 //!
 //! ```rust,ignore
 //! // At construction, inject the resolver
-//! let wal_manager = WriteAheadLogManager::new(
+//! let wal_manager = WriteAheadLogManager::new_with_path_resolver(
+//!     context,
 //!     config,
+//!     "my_collection".to_string(),
 //!     Arc::new(ConfigFallbackResolver::default()),
 //! )?;
 //! ```
