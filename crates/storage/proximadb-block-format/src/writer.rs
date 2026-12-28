@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     header::{BlockCompression, BlockHeader, BlockMode, HEADER_SIZE, flags, fnv1a_hash},
-    reader::{decode_f64_with_encoding, decode_i64_with_encoding},
+    reader::decode_i64_with_encoding,
     record::{FlatRow, col_id, encode_str_col},
     row_dir::{RowDirectory, RowEntry},
     rowgroup::{RowGroupBlock, RowGroupEntry, f64_bounds, i64_bounds},
@@ -1399,7 +1399,7 @@ impl PaxBlockWriter {
     ) -> Result<ColumnStripe> {
         let (raw_values, null_count) = flatten_f64_values(vals);
         let scheme = select_f64_scheme(role, nullable, vals);
-        let (scheme, data) = encode_f64_exact(&raw_values, scheme)?;
+        let data = encode_f64_with_scheme(&raw_values, &scheme)?;
         let (data, is_lz4_compressed) =
             self.encode_lossless_scalar(data, null_count as usize, vals.len());
         let mut meta = ColumnMeta {
@@ -1951,11 +1951,12 @@ fn numeric_range<T: PartialOrd + Copy>(
 }
 
 /// The integers that a filter on an integer range can look for when it means `v`. It cuts
-/// the fraction off its literal, and compares an integer with a float as floats.
+/// the fraction off its literal, so the same cut keeps their order. It compares an integer
+/// with a float as floats, so a large integer also stands for its rounded value.
 fn i64_span(v: &proximadb_data_model::ProximaValue) -> Option<(i64, i64)> {
     use proximadb_data_model::ProximaValue as PV;
     if let Some(x) = pv_to_f64(v) {
-        return Some((x.floor() as i64, x.ceil() as i64));
+        return Some((x as i64, x as i64));
     }
     match v {
         PV::Boolean(_) => None,
@@ -2578,19 +2579,6 @@ fn encode_i64_exact(values: &[i64], scheme: ProximaScheme) -> Result<(ProximaSch
     Ok((ProximaScheme::Raw, data))
 }
 
-/// The same for floats, compared by their bits.
-fn encode_f64_exact(values: &[f64], scheme: ProximaScheme) -> Result<(ProximaScheme, Vec<u8>)> {
-    let bits = |values: &[f64]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-    if let Ok(data) = encode_f64_with_scheme(values, &scheme)
-        && decode_f64_with_encoding(&data, scheme.to_marker(), values.len())
-            .is_ok_and(|back| bits(&back) == bits(values))
-    {
-        return Ok((scheme, data));
-    }
-    let data = encode_f64_with_scheme(values, &ProximaScheme::Raw)?;
-    Ok((ProximaScheme::Raw, data))
-}
-
 fn encode_i64_with_scheme(values: &[i64], scheme: &ProximaScheme) -> Result<Vec<u8>> {
     match scheme {
         ProximaScheme::Raw => functions::raw::encode_i64(values),
@@ -2706,8 +2694,9 @@ mod tests {
                 f64::MIN,
             ]);
             for scheme in [ProximaScheme::Raw, ProximaScheme::Gorilla] {
-                let (used, data) = encode_f64_exact(&floats, scheme).expect("encode");
-                let back = decode_f64_with_encoding(&data, used.to_marker(), floats.len());
+                let data = encode_f64_with_scheme(&floats, &scheme).expect("encode");
+                let marker = scheme.to_marker();
+                let back = crate::reader::decode_f64_with_encoding(&data, marker, floats.len());
                 let bits = |xs: &[f64]| xs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
                 assert_eq!(bits(&back.expect("decode")), bits(&floats));
             }

@@ -15,8 +15,8 @@ Rolling back across this change is unsupported: before upgrading, keep a copy of
 directory if you may need the older binary. There is no switch that turns it off.
 
 **Fixed (SST):** columns declared `integer`, `date` or `timestamp` whose values the chosen encoding
-cannot hold are stored raw, so the flush succeeds. An encoding is used only when its result reads
-back equal.
+cannot hold are stored raw, so the flush succeeds. An encoding of integers is used only when
+its result reads back equal.
 
 **Fixed (filtered vector search, SST):** a search with a filter could leave out rows that
 match, once they were in a file. It happened with a column declared `integer`, `float` or

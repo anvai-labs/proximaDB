@@ -3242,6 +3242,105 @@ mod tests {
         }
     }
 
+    /// When a filter matches a row, the row's block is kept: whatever the declared type of
+    /// the column, whatever else the block holds, however the filter writes its number.
+    #[test]
+    fn a_block_is_kept_for_every_row_that_a_filter_matches() -> Result<()> {
+        use ComparisonOperator as Op;
+        use proximadb_block_format::{PaxBlockReader, PaxBlockWriter, PruneResult, ShredColumn};
+        use proximadb_data_model::{ProximaType, ProximaValue as V};
+        use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
+        use proximadb_records::ProximaTreeNode;
+        use proximadb_search_types::sql_value_filter::evaluate_filter_proxima;
+        use serde_json::json;
+
+        const BIG: i64 = 9_007_199_254_740_993; // 2^53 + 1: as a float it is 2^53
+        let ints = |xs: &[i64]| xs.iter().map(|x| V::Int64(*x)).collect::<Vec<_>>();
+        let floats = |xs: &[f64]| xs.iter().map(|x| V::Float64(*x)).collect::<Vec<_>>();
+        let text = |x: &str| vec![V::String(x.into())];
+        let blocks = [
+            ints(&[0, 5, 7]),
+            ints(&[-3, 0, -9]),
+            ints(&[BIG, BIG + 4]),
+            ints(&[-BIG - 4, -BIG]),
+            ints(&[i64::MIN, i64::MAX]),
+            floats(&[-0.0, 5.5]),
+            floats(&[f64::NEG_INFINITY, 1.5]),
+            [ints(&[1]), floats(&[7.5])].concat(),
+            [ints(&[-1]), floats(&[-7.5])].concat(),
+            [floats(&[1.5, 2.5]), ints(&[7, -7])].concat(),
+            [floats(&[2.5]), ints(&[BIG])].concat(),
+            [ints(&[5]), vec![V::UInt64(u64::MAX)]].concat(),
+            [ints(&[1, 7]), text("abc")].concat(),
+            [floats(&[1.5]), text("7"), vec![V::Boolean(true)]].concat(),
+            [ints(&[3]), vec![V::Null], floats(&[f64::NAN])].concat(),
+        ];
+        let mut literals = vec![json!(u64::MAX), json!("7"), json!("abc"), json!(true)];
+        for x in [0, 1, 2, 3, 5, 7, 8, 9, BIG, BIG + 4, i64::MAX] {
+            literals.extend([json!(x), json!(-x), json!(x as f64), json!(-x as f64)]);
+            literals.extend([json!(x as f64 + 0.5), json!(-x as f64 - 0.5)]);
+        }
+        let column = 100;
+        let mut kept = 0;
+        for declared in [
+            ProximaType::Int64,
+            ProximaType::Float64,
+            ProximaType::Boolean,
+            ProximaType::String,
+        ] {
+            for values in &blocks {
+                let spec = ShredColumn::typed("price", column, declared.clone());
+                let mut writer =
+                    PaxBlockWriter::new(BlockMode::Pax, BlockCompression::None, "c", 0, 0)
+                        .with_shred_columns(vec![spec]);
+                let mut rows = Vec::new();
+                for (i, value) in values.iter().enumerate() {
+                    let mut row = make_record(&format!("r{i}"), "t", 1);
+                    let value = ProximaTreeNode::Value(value.clone());
+                    row.props.insert("price".into(), value);
+                    writer.add_record(&row)?;
+                    rows.push(row);
+                }
+                let block = writer.flush()?;
+                let reader = PaxBlockReader::open(&block)?;
+                for x in &literals {
+                    let questions = [
+                        (Op::Equals, x.clone()),
+                        (Op::NotEquals, x.clone()),
+                        (Op::GreaterThan, x.clone()),
+                        (Op::GreaterThanOrEqual, x.clone()),
+                        (Op::LessThan, x.clone()),
+                        (Op::LessThanOrEqual, x.clone()),
+                        (Op::In, json!([x, 2])),
+                        (Op::NotIn, json!([x, 2])),
+                        (Op::Between, json!([x, x])),
+                        (Op::Between, json!([2, x])),
+                    ];
+                    for (operator, value) in questions {
+                        let asked = format!("{declared:?} {values:?}: {operator:?} {value}");
+                        let filter = FilterExpression::Comparison {
+                            field: "price".into(),
+                            operator,
+                            value,
+                        };
+                        if rows
+                            .iter()
+                            .any(|r| evaluate_filter_proxima(&filter, &r.props))
+                        {
+                            let by_name = |field: &str| (field == "price").then_some(column);
+                            let decision =
+                                proximadb_block_format::evaluate_block(&reader, &filter, &by_name);
+                            assert_eq!(decision, PruneResult::MayMatch, "{asked}");
+                            kept += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(kept > 5_000, "only {kept} filters matched a row");
+        Ok(())
+    }
+
     /// A nullable integer shred stripe stores nulls as an `i64::MIN`
     /// sentinel, but its codec is chosen from the non-null values only. A
     /// block of small non-negative ints with a null picked Simple8b, which

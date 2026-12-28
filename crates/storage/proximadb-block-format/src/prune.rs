@@ -709,59 +709,6 @@ mod tests {
         }
     }
 
-    /// Wherever a value stands among the others and whatever the column's declared
-    /// type, a filter that the value satisfies keeps the block.
-    #[test]
-    fn a_block_is_kept_for_every_value_it_holds() {
-        use ProximaValue as V;
-        let big = 9_007_199_254_740_993_i64; // 2^53 + 1, no f64 holds it
-        let int = |x: i64| (V::Int64(x), json!(x));
-        let float = |x: f64| (V::Float64(x), json!(x));
-        let blocks: [Vec<(V, Value)>; 9] = [
-            vec![int(0), int(5), int(7)],
-            vec![int(-3), int(0), int(-9)],
-            vec![float(1.5), float(2.5), int(7), int(-7)],
-            vec![int(1), int(2), float(7.5), float(-7.5)],
-            vec![int(1), int(7), int(3)],
-            vec![float(-0.0), float(5.5)],
-            vec![int(big), int(5)],
-            vec![float(2.5), int(big)],
-            vec![(V::UInt64(u64::MAX), json!(u64::MAX)), int(5)],
-        ];
-        let by_price = |field: &str| (field == "price").then_some(col_id::USER_BASE);
-        for declared in [
-            ProximaType::Int64,
-            ProximaType::Float64,
-            ProximaType::Boolean,
-        ] {
-            for rows in &blocks {
-                let values: Vec<V> = rows.iter().map(|(value, _)| value.clone()).collect();
-                let block = block_with_prices(declared.clone(), &values);
-                let reader = PaxBlockReader::open(&block).unwrap();
-                for (value, literal) in rows {
-                    for (operator, literal) in [
-                        (ComparisonOperator::Equals, literal.clone()),
-                        (ComparisonOperator::GreaterThanOrEqual, literal.clone()),
-                        (ComparisonOperator::LessThanOrEqual, literal.clone()),
-                        (ComparisonOperator::In, json!([literal])),
-                        (ComparisonOperator::Between, json!([literal, literal])),
-                    ] {
-                        let filter = FilterExpression::Comparison {
-                            field: "price".into(),
-                            operator: operator.clone(),
-                            value: literal,
-                        };
-                        assert_eq!(
-                            evaluate_block(&reader, &filter, &by_price),
-                            PruneResult::MayMatch,
-                            "{declared:?} {values:?}: {value:?} by {operator:?}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     /// Text and booleans have a place in the order of a filter, but none in a range
     /// of numbers: a block that holds one is never skipped. NULL has no place at all,
     /// and NaN satisfies no range.
