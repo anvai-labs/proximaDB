@@ -1476,12 +1476,7 @@ impl PaxBlockWriter {
                     .map(|o| o.as_ref().and_then(pv_to_i64))
                     .collect();
                 let mut stripe = self.build_i64_stripe(id, ColumnRole::UserDefined, true, &col)?;
-                match numeric_range(vals, i64_span) {
-                    Some((min, max)) => {
-                        set_bounds(&mut stripe.meta, min.to_le_bytes(), max.to_le_bytes())
-                    }
-                    None => stripe.meta.distinct_hint = 0,
-                }
+                numeric_range(&mut stripe.meta, vals, i64_span, i64::to_le_bytes);
                 Ok(stripe)
             }
             Some(ShredClass::Float) => {
@@ -1490,12 +1485,7 @@ impl PaxBlockWriter {
                     .map(|o| o.as_ref().and_then(pv_to_f64))
                     .collect();
                 let mut stripe = self.build_f64_stripe(id, ColumnRole::UserDefined, true, &col)?;
-                match numeric_range(vals, f64_span) {
-                    Some((min, max)) => {
-                        set_bounds(&mut stripe.meta, min.to_le_bytes(), max.to_le_bytes())
-                    }
-                    None => stripe.meta.distinct_hint = 0,
-                }
+                numeric_range(&mut stripe.meta, vals, f64_span, f64::to_le_bytes);
                 Ok(stripe)
             }
             // String class, or an all-null column (default to a nullable string stripe).
@@ -1938,20 +1928,29 @@ fn set_bounds(meta: &mut ColumnMeta, min: [u8; 8], max: [u8; 8]) {
     meta.max_val[..8].copy_from_slice(&max);
 }
 
-/// The range that holds every value of a user column, by the `span` of each. `None` when
-/// one of them is not a number: a filter gives text and booleans a place in its order,
-/// and no range of numbers tells where. NULL and NaN are in no range.
+/// Writes into `meta` the range that holds every value of a user column, by the `span` of
+/// each; or that there is no range, when one of them is not a number: a filter gives text
+/// and booleans a place in its order, and no range of numbers tells where. NULL and NaN
+/// are in no range.
 fn numeric_range<T: PartialOrd + Copy>(
+    meta: &mut ColumnMeta,
     vals: &[Option<proximadb_data_model::ProximaValue>],
     span: fn(&proximadb_data_model::ProximaValue) -> Option<(T, T)>,
-) -> Option<(T, T)> {
+    bytes: fn(T) -> [u8; 8],
+) {
     use proximadb_data_model::ProximaValue as PV;
     let mut range: Option<(T, T)> = None;
     for value in vals.iter().flatten() {
         if matches!(value, PV::Null) || pv_to_f64(value).is_some_and(f64::is_nan) {
             continue;
         }
-        let (low, high) = span(value)?;
+        let (low, high) = match span(value) {
+            Some(span) => span,
+            None => {
+                meta.distinct_hint = 0;
+                return;
+            }
+        };
         range = Some(match range {
             None => (low, high),
             Some((min, max)) => (
@@ -1960,7 +1959,9 @@ fn numeric_range<T: PartialOrd + Copy>(
             ),
         });
     }
-    range
+    if let Some((min, max)) = range {
+        set_bounds(meta, bytes(min), bytes(max));
+    }
 }
 
 /// The integers that a filter on an integer range can look for when it means `v`. It cuts
