@@ -4,8 +4,9 @@
 //!
 //! One type and one rule, for every surface. `public`, `default` and no schema at all are
 //! one schema; every other schema lies below the tenant, also one that has the tenant's
-//! name. A quoted part is taken as written, dots included; any other part is folded to
-//! lower case, as PostgreSQL does.
+//! name. A quoted part is that name and no other, dots included. A part without quotes
+//! keeps its case too, but may stand for the one name that differs from it only in case
+//! (TD-OLAP-18): the catalog's lookup decides that, by [`Part::matches`].
 
 use crate::TableIdentifier;
 
@@ -28,17 +29,45 @@ pub enum SqlNameError {
     OtherDatabase(String),
 }
 
+/// One part of a name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Part {
+    /// The part as written, without its quotes.
+    pub text: String,
+    /// Whether it had quotes: then no name in another case is meant.
+    pub quoted: bool,
+}
+
+impl Part {
+    /// Whether this part may stand for the stored `name`.
+    pub fn matches(&self, name: &str) -> bool {
+        self.text == name || (!self.quoted && self.text.eq_ignore_ascii_case(name))
+    }
+}
+
 /// A table's name in parts: `[schema.]table`, or `catalog.schema.table`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SqlName(Vec<String>);
+pub struct SqlName(Vec<Part>);
 
 impl SqlName {
-    /// The name of these parts, each already as the catalog stores it.
-    pub fn from_parts(parts: Vec<String>) -> Result<Self, SqlNameError> {
-        if parts.is_empty() || parts.iter().any(String::is_empty) {
-            return Err(SqlNameError::Malformed(parts.join(".")));
+    /// The name of these parts.
+    pub fn new(parts: Vec<Part>) -> Result<Self, SqlNameError> {
+        if parts.is_empty() || parts.iter().any(|part| part.text.is_empty()) {
+            let texts: Vec<_> = parts.into_iter().map(|part| part.text).collect();
+            return Err(SqlNameError::Malformed(texts.join(".")));
         }
         Ok(Self(parts))
+    }
+
+    /// The name of these parts, each exactly as the catalog stores it.
+    pub fn exact<T: Into<String>>(
+        parts: impl IntoIterator<Item = T>,
+    ) -> Result<Self, SqlNameError> {
+        let part = |text: T| Part {
+            text: text.into(),
+            quoted: true,
+        };
+        Self::new(parts.into_iter().map(part).collect())
     }
 
     /// Read the text form: parts between dots, `"…"` for one that is taken as written,
@@ -49,6 +78,7 @@ impl SqlName {
         let mut rest = text.trim();
         loop {
             let part;
+            let is_quoted = rest.starts_with('"');
             if let Some(quoted) = rest.strip_prefix('"') {
                 let mut value = String::new();
                 let mut tail = quoted;
@@ -70,18 +100,21 @@ impl SqlName {
                 if rest[..end].contains('"') {
                     return Err(malformed());
                 }
-                (part, rest) = (rest[..end].to_lowercase(), &rest[end..]);
+                (part, rest) = (rest[..end].to_string(), &rest[end..]);
             }
-            parts.push(part);
+            parts.push(Part {
+                text: part,
+                quoted: is_quoted,
+            });
             if rest.is_empty() {
-                return Self::from_parts(parts).map_err(|_| malformed());
+                return Self::new(parts).map_err(|_| malformed());
             }
             rest = rest.strip_prefix('.').ok_or_else(malformed)?;
         }
     }
 
     /// The table itself.
-    pub fn table(&self) -> &str {
+    pub fn table(&self) -> &Part {
         &self.0[self.0.len() - 1]
     }
 
@@ -89,22 +122,32 @@ impl SqlName {
     pub fn schema(&self) -> &str {
         match self.0.len() {
             1 => DEFAULT_SCHEMA,
-            parts => stored_schema(&self.0[parts - 2]),
+            parts => match &self.0[parts - 2] {
+                part if part.matches(PUBLIC_SCHEMA) || part.matches(DEFAULT_SCHEMA) => {
+                    DEFAULT_SCHEMA
+                }
+                part => &part.text,
+            },
         }
+    }
+
+    /// The schema's part, if one is written.
+    pub fn schema_part(&self) -> Option<&Part> {
+        (self.0.len() > 1).then(|| &self.0[self.0.len() - 2])
     }
 
     /// The first part of a name with three or more: a catalog, or another database.
     pub fn catalog(&self) -> Option<&str> {
-        (self.0.len() > 2).then(|| self.0[0].as_str())
+        (self.0.len() > 2).then(|| self.0[0].text.as_str())
     }
 
-    /// The key of this name in the default catalog. A schema is always below the tenant,
+    /// The key of this name, as written, in the default catalog. A schema is always below the tenant,
     /// so no name of one tenant is the key of another's table.
     pub fn key(&self, tenant: &str) -> Result<TableIdentifier, SqlNameError> {
         match self.0.len() {
             1 | 2 => Ok(TableIdentifier::new(
                 vec![tenant.to_string(), self.schema().to_string()],
-                self.table().to_string(),
+                self.table().text.clone(),
             )),
             3 => Err(SqlNameError::OtherDatabase(self.to_string())),
             _ => Err(SqlNameError::TooManyParts(self.to_string())),
@@ -117,8 +160,11 @@ impl SqlName {
         self.catalog()?;
         let table = self.0.len() - 1;
         Some(TableIdentifier::new(
-            self.0[1..table].to_vec(),
-            self.0[table].clone(),
+            self.0[1..table]
+                .iter()
+                .map(|part| part.text.clone())
+                .collect(),
+            self.0[table].text.clone(),
         ))
     }
 }
@@ -141,7 +187,7 @@ pub fn shown_schema(schema: &str) -> &str {
     }
 }
 
-/// The text form, quoted where [`SqlName::parse`] would read another name without quotes.
+/// The text form: [`SqlName::parse`] reads the same name from it.
 impl std::fmt::Display for SqlName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (at, part) in self.0.iter().enumerate() {
@@ -149,13 +195,13 @@ impl std::fmt::Display for SqlName {
                 f.write_str(".")?;
             }
             let plain = part
+                .text
                 .chars()
-                .all(|c| c == '_' || c == '$' || c.is_ascii_lowercase() || c.is_ascii_digit())
-                && !part.starts_with(|c: char| c == '$' || c.is_ascii_digit());
-            if plain {
-                f.write_str(part)?;
+                .all(|c| c == '_' || c == '$' || c.is_ascii_alphanumeric());
+            if plain && !part.quoted {
+                f.write_str(&part.text)?;
             } else {
-                write!(f, "\"{}\"", part.replace('"', "\"\""))?;
+                write!(f, "\"{}\"", part.text.replace('"', "\"\""))?;
             }
         }
         Ok(())
@@ -183,10 +229,10 @@ mod tests {
         for (text, expected) in [
             ("t", r#"["acme", "default"] t"#),
             ("public.t", r#"["acme", "default"] t"#),
-            ("PUBLIC.T", r#"["acme", "default"] t"#),
+            ("PUBLIC.T", r#"["acme", "default"] T"#),
             ("default.t", r#"["acme", "default"] t"#),
             ("shop.t", r#"["acme", "shop"] t"#),
-            ("Shop.T", r#"["acme", "shop"] t"#),
+            ("Shop.T", r#"["acme", "Shop"] T"#),
             (r#""Shop"."T""#, r#"["acme", "Shop"] T"#),
             (r#""Public".t"#, r#"["acme", "Public"] t"#),
             (r#""a.b""#, r#"["acme", "default"] a.b"#),
@@ -212,26 +258,35 @@ mod tests {
 
     #[test]
     fn the_text_form_reads_back_as_the_same_name() {
-        for parts in [
-            vec!["t"],
-            vec!["shop", "t_1$"],
-            vec!["Shop", "T"],
-            vec!["a.b"],
-            vec!["a", "b.c"],
-            vec!["1st"],
-            vec!["say \"hi\""],
-            vec!["größe"],
-            vec!["with space"],
-            vec!["db", "s", "t"],
+        for text in [
+            "t",
+            "Shop.T_1$",
+            r#""Shop"."T""#,
+            r#""a.b""#,
+            r#"a."b.c""#,
+            r#""say ""hi""""#,
+            r#""größe""#,
+            r#""with space""#,
+            "db.s.t",
         ] {
-            let name = SqlName::from_parts(parts.iter().map(ToString::to_string).collect())
-                .expect("a name");
-            assert_eq!(
-                SqlName::parse(&name.to_string()),
-                Ok(name.clone()),
-                "{name}"
-            );
+            let name = SqlName::parse(text).expect("a name");
+            assert_eq!(name.to_string(), text);
         }
+    }
+
+    #[test]
+    fn only_a_name_without_quotes_matches_in_another_case() {
+        for (text, stored, matches) in [
+            ("solo", "Solo", true),
+            ("SOLO", "Solo", true),
+            (r#""solo""#, "Solo", false),
+            (r#""Solo""#, "Solo", true),
+            ("solo", "solos", false),
+        ] {
+            let name = SqlName::parse(text).expect("a name");
+            assert_eq!(name.table().matches(stored), matches, "{text} {stored}");
+        }
+        assert!(SqlName::exact(["Solo"]).expect("a name").table().quoted);
     }
 
     #[test]
