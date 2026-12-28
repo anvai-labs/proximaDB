@@ -1,0 +1,34 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-PGSCHEMA-1: schemas over pgwire: what still differs from PostgreSQL
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (2026-12-28).** A schema, its tables and its listings answer as PostgreSQL 19 does for the statements of `tests/fixtures/pgwire_schema_corpus.tsv`, but for the list `KNOWN_DIFFERENCES` in `tests/pgwire_schema_names_e2e.rs`.
+| Priority | **MEDIUM**
+| Component | `src/network/postgres/search_path.rs`, `crates/control/proximadb-catalog/src/sql_name.rs`, `crates/binding/proximadb-catalog-introspection/src/listing.rs`
+| Relates to | link:TD-OLAP-18-clickbench-identifier-case-folding-sql-conformance.adoc[TD-OLAP-18] (names in another case), link:TD-PGCLIENT-1-client-matrix-in-ci.adoc[TD-PGCLIENT-1]
+|===
+
+== What differs
+
+. **`search_path` can only mean `public`.** The parameter takes `public`, `pg_catalog`, `"$user"` and the
+  empty path. A path that names another schema is refused with 0A000, so an unqualified name is never
+  looked up in a second schema. Wanted: the first schema of the path that holds the name, for reads and
+  writes, and `CREATE` in the first one that exists.
+. **`public` has no entry of its own.** `CREATE SCHEMA public` succeeds on a new server, and a new table
+  makes `public` again after `DROP SCHEMA public`. PostgreSQL answers 42P06 and 3F000.
+. **Names keep the case they were created with.** `CREATE SCHEMA Shop` beside `shop` makes a second schema,
+  and `CREATE SCHEMA IF NOT EXISTS Shop` does so without a word. The decision belongs to TD-OLAP-18.
+. **A REST call that creates a collection also creates its schema** when that does not exist. In SQL,
+  `CREATE TABLE` in a missing schema is 3F000.
+. **The listings answer one relation without a join.** A join, `GROUP BY` or an operator that they do not
+  evaluate is 0A000. NULL is sent as an empty text, and `current_schemas()` is a text, not a `name[]`.
+. **Log, metric and trace namespaces are no relations.** They are read over REST. `CREATE TABLE … USING` one of
+  these stores answers success, and a `SELECT` of that name answers 42P01.
+
+== Acceptance
+
+* Every row that is closed leaves `KNOWN_DIFFERENCES`; the test fails while a row there no longer differs.
+* `search_path`: a second corpus, recorded from PostgreSQL 19, with two schemas that hold a table of one name.
