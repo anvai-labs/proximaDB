@@ -15,6 +15,7 @@ use tracing::info;
 use proximadb_storage_filesystem_types::FileSystem;
 
 use crate::cache::CatalogCache;
+use crate::sql_name::SqlName;
 use crate::{Catalog, TableIdentifier};
 
 /// A table name that resolves, for the requesting tenant, to an entry it may
@@ -835,151 +836,109 @@ impl CatalogManager {
         Ok(removed)
     }
 
-    /// Resolve a fully-qualified table name (catalog.namespace.table)
-    pub async fn resolve_table(&self, fqn: &str) -> Result<(Arc<dyn Catalog>, TableIdentifier)> {
-        let parts: Vec<&str> = fqn.split('.').collect();
-
-        match parts.len() {
-            1 => {
-                // Just table name - use default catalog and namespace
-                let catalog = self.default_catalog().await?;
-                let id = TableIdentifier::new(vec!["default".to_string()], parts[0].to_string());
-                Ok((catalog, id))
-            }
-            2 => {
-                // namespace.table - use default catalog
-                let catalog = self.default_catalog().await?;
-                let id = TableIdentifier::new(vec![parts[0].to_string()], parts[1].to_string());
-                Ok((catalog, id))
-            }
-            3 => {
-                // catalog.namespace.table
-                let catalog = self.get_catalog(parts[0]).await?;
-                let id = TableIdentifier::new(vec![parts[1].to_string()], parts[2].to_string());
-                Ok((catalog, id))
-            }
-            _ => {
-                // catalog.ns1.ns2...nsN.table
-                let catalog = self.get_catalog(parts[0]).await?;
-                let namespace: Vec<String> = parts[1..parts.len() - 1]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
-                let table = parts
-                    .last()
-                    .ok_or_else(|| anyhow!("Invalid table name: missing table component"))?
-                    .to_string();
-                let id = TableIdentifier::new(namespace, table);
-                Ok((catalog, id))
-            }
-        }
+    /// The catalog and key that `name` stands for as written, without a look whether a
+    /// table is there.
+    async fn key_of(
+        &self,
+        name: &SqlName,
+        tenant: Option<&str>,
+    ) -> Result<(Arc<dyn Catalog>, TableIdentifier)> {
+        let own = self.default_catalog().await?;
+        let Some(first) = name.catalog() else {
+            return Ok((own, name.key(tenant)));
+        };
+        let Ok(catalog) = self.get_catalog(first).await else {
+            return Err(name.no_such_catalog().into());
+        };
+        let name = name.without_catalog();
+        let key = if Arc::ptr_eq(&own, &catalog) {
+            name.key(tenant)
+        } else {
+            name.foreign_key(tenant)
+        };
+        Ok((catalog, key))
     }
 
-    /// Resolve a table name within a tenant scope (TD-064). Delegates to
-    /// [`Self::resolve_table`] for the catalog + base identifier, then
-    /// tenant-prefixes the namespace so each tenant's schema row is distinct
-    /// (`orders` → namespace `[tenant, "default"]`). An empty/None tenant
-    /// resolves identically to [`Self::resolve_table`] (single-tenant).
+    /// Resolve a table name as written, for no tenant.
+    pub async fn resolve_table(&self, name: &str) -> Result<(Arc<dyn Catalog>, TableIdentifier)> {
+        self.key_of(&SqlName::parse(name)?, None).await
+    }
+
+    /// Resolve a table's name ([`SqlName`]'s text form) for `tenant`, whose schemas are
+    /// apart from every other tenant's (TD-064). No or an empty tenant: a single-tenant
+    /// server's internal look.
     ///
-    /// TD-OLAP-18: after the exact resolution, an id that names no registered
-    /// table falls back to a *unique* case-insensitive match within the final
-    /// namespace (declared-case always wins; ambiguous case-variants stay
-    /// unresolved). This is the write-path mirror of the relational frontend's
-    /// read-path fold — `INSERT INTO casetbl` after `CREATE TABLE CaseTbl`
-    /// resolves. The gate is the shared `env_kill_switch!` invocation below
-    /// (foundation `proximadb-config`, legal from every layer — the former
-    /// no-query-layer-dependency concern is moot); the name and semantics
-    /// are those of the registered gate `PROXIMADB_IDENT_CASE_FOLD`
-    /// (see ENV_GATE_REGISTRY).
+    /// The name as written wins. A part WITHOUT quotes that names nothing may stand for the
+    /// one schema or table that differs from it only in case (TD-OLAP-18, gate
+    /// `PROXIMADB_IDENT_CASE_FOLD`); with several such names it stands for none.
     pub async fn resolve_table_scoped(
         &self,
-        fqn: &str,
+        name: &str,
         tenant: Option<&str>,
     ) -> Result<(Arc<dyn Catalog>, TableIdentifier)> {
-        self.resolve_table_scoped_with_case_fold(fqn, tenant, ident_case_fold_env_enabled())
-            .await
-    }
-
-    /// Resolve an already canonicalized SQL identifier without a case-fold fallback.
-    pub async fn resolve_table_scoped_exact(
-        &self,
-        fqn: &str,
-        tenant: Option<&str>,
-    ) -> Result<(Arc<dyn Catalog>, TableIdentifier)> {
-        self.resolve_table_scoped_with_case_fold(fqn, tenant, false)
-            .await
-    }
-
-    async fn resolve_table_scoped_with_case_fold(
-        &self,
-        fqn: &str,
-        tenant: Option<&str>,
-        case_fold_on_miss: bool,
-    ) -> Result<(Arc<dyn Catalog>, TableIdentifier)> {
-        // Structural system-catalog isolation (validate input first): the tenant
-        // id becomes `namespace[0]`, so a tenant must never shadow a reserved
-        // control-plane / per-tenant system subtree. Those are the
-        // underscore-prefixed segments (`_operator`, `_metering`, `_trace`,
-        // `_branches`, `_manifests` — see `DrPathBuilder::RESERVED_SYSTEM_SEGMENTS`).
-        // The physical path resolver already rejects them via `validate_id`;
-        // mirror that at the logical catalog-resolution boundary so DDL/DML cannot
-        // address the system catalog by passing a `_`-prefixed tenant.
-        if let Some(tenant) = tenant.filter(|tenant| !tenant.is_empty())
-            && tenant.starts_with('_')
-        {
-            anyhow::bail!(
+        let sql_name = SqlName::parse(name)?;
+        let tenant = tenant.filter(|tenant| !tenant.is_empty());
+        // The tenant is level 0 of the namespace, so it must never be one of the reserved
+        // subtrees (`_operator`, `_metering`, … — `DrPathBuilder::RESERVED_SYSTEM_SEGMENTS`).
+        if let Some(tenant) = tenant {
+            anyhow::ensure!(
+                !tenant.starts_with('_'),
                 "tenant '{tenant}' is invalid: tenant identifiers must not begin with '_' \
                  (reserved for system/control-plane catalog subtrees)"
             );
+            crate::collection_keys::validate_collection_tenant(tenant)?;
         }
-        let (catalog, id) = self.resolve_table(fqn).await?;
-        let id = match tenant {
-            Some(tenant) if !tenant.is_empty() => {
-                crate::collection_keys::validate_collection_tenant(tenant)?;
-                crate::collection_keys::scope_to_tenant(id, tenant)
-            }
-            _ => id,
-        };
-        // Internal graph collection descriptors live in `__graph_collections`
-        // namespaces and are owned exclusively by `GraphCollectionService`.
-        // Reject them at the canonical SQL/DML/DDL table-resolution boundary so
-        // `SELECT`, DML, and `ALTER TABLE ... MATERIALIZE` cannot read or mutate
-        // internal registry rows.
+        let (catalog, mut id) = self.key_of(&sql_name, tenant).await?;
+        // Only `GraphCollectionService` reads and writes the graphs' own entries.
         if crate::is_internal_graph_namespace(&id.namespace) {
             return Err(TableNotVisible {
-                table: fqn.to_string(),
+                table: name.to_string(),
             }
             .into());
         }
-        // TD-OLAP-18 fold-on-miss (see doc comment). `table_exists` is a
-        // CatalogCache hit on every path that would succeed exactly, so the
-        // common case pays one cached lookup, not a listing.
-        // In a missing namespace there is nothing to list: some catalogs answer
-        // the listing with an error.
-        if case_fold_on_miss
-            && !catalog.table_exists(&id).await?
-            && catalog.namespace_exists(&id.namespace).await?
-        {
-            let candidates: Vec<TableIdentifier> = catalog
-                .list_tables(&id.namespace)
-                .await?
-                .into_iter()
-                // Only a table in exactly this namespace: a listing must never
-                // hand back another tenant's table.
-                .filter(|t| t.namespace == id.namespace && t.name.eq_ignore_ascii_case(&id.name))
-                .collect();
-            if let [declared] = candidates.as_slice() {
-                let declared = declared.clone();
-                Self::ensure_visible_to(catalog.as_ref(), &declared, fqn, tenant).await?;
-                return Ok((catalog, declared));
-            }
+        // `table_exists` is a cache hit for every name that is right as written.
+        if ident_case_fold_env_enabled() && !catalog.table_exists(&id).await? {
+            Self::fold(catalog.as_ref(), &sql_name, &mut id).await?;
         }
-        // TD-COLLNAME-1: no fallback to an unprefixed key. A collection's
-        // entry is keyed by its owning tenant (`collection_keys`), so the
-        // tenant's own key is the only place its table can be; reading another
-        // key would be the cross-tenant name lookup that rule removes.
-        Self::ensure_visible_to(catalog.as_ref(), &id, fqn, tenant).await?;
+        // TD-COLLNAME-1: no fallback to a key outside the tenant.
+        Self::ensure_visible_to(catalog.as_ref(), &id, name, tenant).await?;
         Ok((catalog, id))
+    }
+
+    /// Replace the schema and the table of `id` by the only ones that `name` can stand for
+    /// in another case. In a missing schema nothing is listed: some catalogs answer that
+    /// with an error.
+    async fn fold(catalog: &dyn Catalog, name: &SqlName, id: &mut TableIdentifier) -> Result<()> {
+        if !catalog.namespace_exists(&id.namespace).await? {
+            let (Some(schema), Some((_, parent))) = (name.schema_part(), id.namespace.split_last())
+            else {
+                return Ok(());
+            };
+            if schema.quoted || catalog.identity_authority().is_none() {
+                return Ok(());
+            }
+            let parent = (!parent.is_empty()).then_some(parent);
+            let mut found: Vec<_> = catalog.list_namespaces(parent).await?;
+            found.retain(|other| {
+                other.levels.len() == id.namespace.len()
+                    && other.levels.last().is_some_and(|last| schema.matches(last))
+            });
+            let [one] = found.as_slice() else {
+                return Ok(());
+            };
+            id.namespace.clone_from(&one.levels);
+        }
+        if name.table().quoted || catalog.table_exists(id).await? {
+            return Ok(());
+        }
+        let mut found = catalog.list_tables(&id.namespace).await?;
+        // Only a table in exactly this namespace: a listing must never hand back another
+        // tenant's table.
+        found.retain(|other| other.namespace == id.namespace && name.table().matches(&other.name));
+        if let [one] = found.as_slice() {
+            id.name.clone_from(&one.name);
+        }
+        Ok(())
     }
 
     /// A request acting as `tenant` resolves a catalog entry that records a
@@ -1100,12 +1059,6 @@ mod tests {
         assert!(
             manager
                 .resolve_table_scoped("x", Some("a.b"))
-                .await
-                .is_err()
-        );
-        assert!(
-            manager
-                .resolve_table_scoped_exact("x", Some("a.b"))
                 .await
                 .is_err()
         );

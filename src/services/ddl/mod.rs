@@ -78,7 +78,6 @@ pub enum DdlStatement {
         /// Name of the table to drop.
         table_name: String,
         /// The name was quoted: another case of it is another table.
-        exact_name: bool,
         /// When `true`, silently succeeds if the table does not exist.
         if_exists: bool,
         /// When `true`, also removes all underlying data files.
@@ -846,13 +845,11 @@ impl DdlService {
             }
             DdlStatement::DropTable {
                 table_name,
-                exact_name,
                 if_exists,
                 purge,
             } => {
                 self.check_lease_for_write(tenant, &table_name).await?;
-                self.drop_table(&table_name, exact_name, if_exists, purge, tenant)
-                    .await
+                self.drop_table(&table_name, if_exists, purge, tenant).await
             }
             DdlStatement::AlterTable {
                 table_name,
@@ -1238,17 +1235,12 @@ impl DdlService {
     async fn drop_table(
         &self,
         table_name: &str,
-        exact_name: bool,
         if_exists: bool,
         purge: bool,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
         let manager = &self.catalog_manager;
-        let resolved = if exact_name {
-            manager.resolve_table_scoped_exact(table_name, tenant).await
-        } else {
-            manager.resolve_table_scoped(table_name, tenant).await
-        };
+        let resolved = manager.resolve_table_scoped(table_name, tenant).await;
         // An entry this tenant may not see is answered exactly as a missing one.
         if let Err(error) = &resolved
             && proximadb_catalog::TableNotVisible::is(error)

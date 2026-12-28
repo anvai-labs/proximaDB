@@ -8,9 +8,8 @@
 //! default one, so two tenants' collections called `x` are two entries and a
 //! lookup within one tenant reads exactly one key. The tenant is level 0 of
 //! the namespace, the same convention the DDL/DML path resolves SQL tables
-//! with ([`crate::CatalogManager::resolve_table_scoped`]); both call
-//! [`scope_to_tenant`], so a SQL table and the collection backing it share one
-//! key.
+//! with ([`crate::CatalogManager::resolve_table_scoped`]); both take it from
+//! [`SqlName::key`], so a SQL table and the collection backing it share one key.
 //!
 //! An entry written before this rule (under a key whose level 0 is not its
 //! owner, e.g. `default.x` for tenant `acme`) is *misplaced*. The server
@@ -20,7 +19,9 @@
 //! There is no read fallback to the old key: that fallback would be the
 //! cross-tenant name lookup this rule removes.
 
-use crate::{Catalog, TableIdentifier, table_properties::COLLECTION_ID_PROPERTY};
+use crate::{
+    Catalog, TableIdentifier, sql_name::SqlName, table_properties::COLLECTION_ID_PROPERTY,
+};
 use proximadb_tenant::{CollectionOwner, DEFAULT_TENANT, collection_entry_owner};
 
 /// Built-in SQL schema kinds for which pgwire can provision a backing.
@@ -46,38 +47,20 @@ pub const OLDER_DATA_NOT_READ: &str = "in a format that this version does not re
      was changed. Start with an empty data directory and load the data again, or run the version that \
      wrote it.";
 
-/// Scope `identifier` to `tenant`: prepend the tenant as namespace level 0,
-/// unless level 0 already names it (an explicitly tenant-qualified name is not
-/// prefixed twice). The result's level 0 is always `tenant`, so keys of
-/// different tenants never coincide.
-pub fn scope_to_tenant(identifier: TableIdentifier, tenant: &str) -> TableIdentifier {
-    if identifier
-        .namespace
-        .first()
-        .is_some_and(|segment| segment == tenant)
-    {
-        return identifier;
-    }
-    let mut namespace = Vec::with_capacity(identifier.namespace.len() + 1);
-    namespace.push(tenant.to_string());
-    namespace.extend(identifier.namespace);
-    TableIdentifier::new(namespace, identifier.name)
+/// The name of a collection. A text that is no SQL name is the bare name it spells.
+fn collection_sql_name(name: &str) -> SqlName {
+    SqlName::parse(name).unwrap_or_else(|_| SqlName::bare(name))
 }
 
-/// The tenant-relative identifier a collection name denotes: `ns.name` as
-/// written, a bare `name` in the `default` namespace.
+/// The identifier a collection name denotes, without its tenant: `ns.name` as written, a
+/// bare `name` in the default schema.
 pub fn collection_name_identifier(name: &str) -> TableIdentifier {
-    let parsed = TableIdentifier::parse(name);
-    if parsed.namespace.is_empty() {
-        TableIdentifier::new(vec!["default".to_string()], parsed.name)
-    } else {
-        parsed
-    }
+    collection_sql_name(name).key(None)
 }
 
 /// The catalog key of the collection `name` owned by `tenant`.
 pub fn collection_key(name: &str, tenant: &str) -> TableIdentifier {
-    scope_to_tenant(collection_name_identifier(name), tenant)
+    collection_sql_name(name).key(Some(tenant))
 }
 
 /// A tenant id must fit in one level of the dot-separated catalog key.
