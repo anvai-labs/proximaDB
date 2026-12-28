@@ -1,7 +1,7 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
 //! Vectors that `insert` acknowledged and nobody flushed are there when the directory is
-//! opened again: after `close()`, and after the process died.
+//! opened again, also a second time: after `close()`, after a drop, and after the process died.
 
 use proximadb_embedded::{EmbeddedConfig, EmbeddedProximaDB};
 
@@ -36,11 +36,14 @@ fn unflushed_vectors_survive() {
         if end == "killed" {
             std::process::abort();
         }
-        db.close();
+        if end == "closed" {
+            db.close();
+        }
+        drop(db);
         std::process::exit(0);
     }
     let mut after = Vec::new();
-    for end in ["closed", "killed"] {
+    for end in ["closed", "dropped", "killed"] {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("data");
         std::fs::create_dir_all(&path).expect("a directory");
@@ -56,7 +59,12 @@ fn unflushed_vectors_survive() {
             "{end}: {said}\n{}",
             String::from_utf8_lossy(&writer.stderr)
         );
-        after.push((end, found(&open(path))));
+        let first = found(&open(path));
+        after.push((end, first, found(&open(path))));
     }
-    assert_eq!(after, [("closed", (2, 2)), ("killed", (2, 2))]);
+    let kept = ["closed", "dropped", "killed"].map(|end| (end, (2, 2), (2, 2)));
+    assert_eq!(
+        after, kept,
+        "(end, first start, second start), each (search, scan)"
+    );
 }
