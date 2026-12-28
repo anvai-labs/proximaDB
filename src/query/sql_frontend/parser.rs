@@ -7124,15 +7124,17 @@ impl SqlFrontendParser {
                                 }
                             }
                         }
-                        AlterTableOperation::RenameTable { table_name } => {
+                        AlterTableOperation::RenameTable {
+                            table_name: renamed_to,
+                        } => {
                             // `ALTER TABLE t RENAME TO u`: the table keeps its schema.
                             // `RENAME AS u` is MySQL's spelling of the same thing.
-                            let name = match table_name {
+                            let new_name = match renamed_to {
                                 sqlparser::ast::RenameTableNameKind::To(name)
                                 | sqlparser::ast::RenameTableNameKind::As(name) => name,
                             };
                             changes.push(AlterTableChange::RenameTable {
-                                new_name: table_name(name)?,
+                                new_name: self::table_name(new_name)?,
                             });
                         }
                         AlterTableOperation::SetOptionsParens { options } => {
