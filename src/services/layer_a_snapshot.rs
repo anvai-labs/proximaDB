@@ -31,10 +31,10 @@ pub struct LayerASnapshot {
     /// Where `view.segments` are read from. Always `Some` when there are
     /// segments; a store that cannot name it returns no snapshot at all.
     pub filesystem: Option<Arc<dyn FileSystem>>,
-    /// A row belongs to the table iff its `variation_id` is unset or equals
-    /// this — the same membership rule every catalog-table scan applies (the
+    /// The table's row key. A row belongs to the table iff its `variation_id` is
+    /// unset or equals this — the same membership rule every catalog-table scan applies (the
     /// streaming provider evaluates it after newest-wins resolution).
-    pub table_name: String,
+    pub row_key: String,
 }
 
 impl std::fmt::Debug for LayerASnapshot {
@@ -43,7 +43,7 @@ impl std::fmt::Debug for LayerASnapshot {
             .field("resident", &self.view.resident.len())
             .field("tombstones", &self.view.tombstones.len())
             .field("segments", &self.view.segments)
-            .field("table_name", &self.table_name)
+            .field("row_key", &self.row_key)
             .finish_non_exhaustive()
     }
 }

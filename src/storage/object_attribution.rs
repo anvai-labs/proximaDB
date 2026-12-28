@@ -2241,9 +2241,12 @@ mod tests {
             collection_id: u32::MAX,
         };
         // The record store's root for a write that resolved no tenant.
-        let no_tenant =
-            object_store_write_base_path(&CatalogTableSchema::new("orders"), None).unwrap();
-        assert_eq!(no_tenant, "data/default_tenant/ns_default/orders/");
+        let no_tenant = object_store_write_base_path(
+            &CatalogTableSchema::new("orders").with_object_id(4242),
+            None,
+        )
+        .unwrap();
+        assert_eq!(no_tenant, "data/default_tenant/ns_default/4242/");
         #[cfg(feature = "axis")]
         let ivf = |collection: &str| {
             key(
@@ -2491,8 +2494,7 @@ mod tests {
                     "s3://b/warehouse",
                     &format!(
                         "{}/data/x.parquet",
-                        resolve_materialize_prefix("acme", "ns_1", None, pc(), "orders", None)
-                            .unwrap()
+                        resolve_materialize_prefix("acme", "ns_1", None, pc(), "orders").unwrap()
                     ),
                 ),
                 named("acme"),
@@ -4121,15 +4123,17 @@ mod tests {
         let view = view();
         // The record store's placeholder for "no tenant was resolved" is not a
         // tenant: the warehouse writes the same one.
-        let record_store =
-            object_store_write_base_path(&CatalogTableSchema::new("orders"), None).unwrap();
+        let record_store = object_store_write_base_path(
+            &CatalogTableSchema::new("orders").with_object_id(4242),
+            None,
+        )
+        .unwrap();
         let warehouse = resolve_materialize_prefix(
             crate::services::dml::DEFAULT_TENANT_PLACEHOLDER,
             "ns_1",
             None,
             pc(),
             "orders",
-            None,
         )
         .unwrap();
         assert!(record_store.starts_with("data/default_tenant/"));
@@ -4926,12 +4930,12 @@ mod tests {
                 .unwrap()
                 .metering_subprefix();
             let record_store = object_store_write_base_path(
-                &CatalogTableSchema::new("orders"),
+                &CatalogTableSchema::new("orders").with_object_id(4242),
                 Some(&TenantContext::for_tenant_id(tenant)),
             )
             .unwrap();
             let warehouse =
-                resolve_materialize_prefix(tenant, "ns_1", None, pc(), "orders", None).unwrap();
+                resolve_materialize_prefix(tenant, "ns_1", None, pc(), "orders").unwrap();
             let paths = [
                 (STORE, format!("{legacy}segments/x.pax")),
                 (STORE, format!("{account}segments/x.pax")),
@@ -5292,8 +5296,7 @@ mod tests {
             );
             assert_eq!(attribute(BUCKET, key, &no_rows), named("acme"), "{key}");
         }
-        // A MATERIALIZEd table keyed by its object id
-        // (`PROXIMADB_MATERIALIZE_OBJECT_ID_PATHS`) is the tenant-named
+        // A MATERIALIZEd table, keyed by its object id, is the tenant-named
         // layout `data/{tenant}/{namespace}/{oid}/…`, never a nested store.
         assert_eq!(
             attribute(
@@ -5458,7 +5461,7 @@ mod tests {
         );
         assert!(
             object_store_write_base_path(
-                &CatalogTableSchema::new("orders"),
+                &CatalogTableSchema::new("orders").with_object_id(4242),
                 Some(&TenantContext::for_tenant_id("."))
             )
             .is_err()
@@ -5786,16 +5789,19 @@ mod tests {
             &wal,
         );
         let globex_root = typed_root(globex_id);
-        let no_tenant =
-            object_store_write_base_path(&CatalogTableSchema::new("orders"), None).unwrap();
+        let no_tenant = object_store_write_base_path(
+            &CatalogTableSchema::new("orders").with_object_id(4242),
+            None,
+        )
+        .unwrap();
         let acme_sql = object_store_write_base_path(
-            &CatalogTableSchema::new("orders"),
+            &CatalogTableSchema::new("orders").with_object_id(4242),
             Some(&TenantContext::for_tenant_id("acme")),
         )
         .unwrap();
         let placeholder = crate::services::dml::DEFAULT_TENANT_PLACEHOLDER;
         let materialize = |t: &str, segment: &str| {
-            resolve_materialize_prefix(t, "ns_default", None, pc(), segment, None).unwrap()
+            resolve_materialize_prefix(t, "ns_default", None, pc(), segment).unwrap()
         };
         let mut inventory: Vec<(&str, String, Attribution)> = vec![
             // A tenant's vector collection: flush, WAL, index dir, event log.
@@ -5906,8 +5912,7 @@ mod tests {
                 fkey(&format!("{warehouse}/{acme_sql}data/part-0.parquet")),
                 named("acme"),
             ),
-            // MATERIALIZE, by name and (PROXIMADB_MATERIALIZE_OBJECT_ID_PATHS)
-            // by object id: the gate swaps the table segment for the oid.
+            // MATERIALIZE by object id, and by name as before 0.8.1.
             (
                 "MATERIALIZE, no tenant",
                 fkey(&format!(

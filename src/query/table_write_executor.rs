@@ -673,8 +673,8 @@ fn validate_datafusion_write_lane(
     ))
 }
 
-fn object_write_base_path(schema: &CatalogTableSchema, tenant: Option<&str>) -> String {
-    primary_layout(schema)
+fn object_write_base_path(schema: &CatalogTableSchema, tenant: Option<&str>) -> Result<String> {
+    let written = primary_layout(schema)
         .and_then(|layout| match layout.physical_format {
             CatalogPhysicalFormat::Iceberg | CatalogPhysicalFormat::Parquet => {
                 layout.location.as_deref()
@@ -683,29 +683,26 @@ fn object_write_base_path(schema: &CatalogTableSchema, tenant: Option<&str>) -> 
         })
         .or(schema.location.as_deref())
         .map(normalize_object_path_prefix)
-        .filter(|path| !path.is_empty())
-        .unwrap_or_else(|| {
-            // No explicit (materialize-set, already tenant-scoped) location → derive a
-            // fallback. Tenant-scope it (TD-113 family) so two tenants' same-named
-            // tables don't write/commit to a shared `tables/{name}` prefix. Route
-            // through DrPathBuilder (not a raw `data/{..}` literal) so the segments
-            // are validated and the path-resolver guard is satisfied; same shape
-            // (`data/{tenant}/tables/{name}`).
-            let table = sanitize_object_path_segment(&schema.name);
-            match tenant.filter(|t| !t.is_empty()) {
-                Some(t) => {
-                    crate::storage::trait_components::path_resolver::DrPathBuilder::build_from_parts(
-                        t,
-                        "tables",
-                        &table,
-                        Default::default(),
-                    )
-                    .map(|resolved| resolved.root_prefix().trim_end_matches('/').to_string())
-                    .unwrap_or_else(|_| format!("tables/{table}"))
-                }
-                None => format!("tables/{table}"),
-            }
-        })
+        .filter(|path| !path.is_empty());
+    if let Some(path) = written {
+        return Ok(path);
+    }
+    // No location set by MATERIALIZE: a prefix of the table's own, by its row key,
+    // below its tenant.
+    let table = schema
+        .row_key()
+        .ok_or_else(|| anyhow!("table '{}' has no object id in the catalog", schema.name))?;
+    let Some(tenant) = tenant.filter(|tenant| !tenant.is_empty()) else {
+        return Ok(format!("tables/{table}"));
+    };
+    let resolved =
+        crate::storage::trait_components::path_resolver::DrPathBuilder::build_from_parts(
+            tenant,
+            "tables",
+            &table,
+            Default::default(),
+        )?;
+    Ok(resolved.root_prefix().trim_end_matches('/').to_string())
 }
 
 fn normalize_object_path_prefix(location: &str) -> String {
@@ -806,17 +803,17 @@ fn object_write_path(
     routed_plan: &RoutedExecutionPlan,
     batch_index: usize,
     tenant: Option<&str>,
-) -> Path {
-    let base = object_write_base_path(schema, tenant);
+) -> Result<Path> {
+    let base = object_write_base_path(schema, tenant)?;
     let table = sanitize_object_path_segment(&schema.name);
     let sequence = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    Path::from(format!(
+    Ok(Path::from(format!(
         "{base}/data/{table}-{}-{sequence}-{batch_index:05}.parquet",
         write_mode_label(&routed_plan.plan.write_mode)
-    ))
+    )))
 }
 
 /// Upper bound on optimistic-concurrency manifest-commit retries. A healthy
@@ -888,7 +885,7 @@ impl TableWriteExecutor for DataFusionTableWriteExecutor {
                     &request.routed_plan,
                     batch_index,
                     request.tenant_context.map(|tc| tc.tenant_id.as_str()),
-                );
+                )?;
                 batch_index += 1;
                 part_keys.push(path.clone());
 
@@ -942,7 +939,7 @@ impl TableWriteExecutor for DataFusionTableWriteExecutor {
             let base = object_write_base_path(
                 request.target_schema,
                 request.tenant_context.map(|tc| tc.tenant_id.as_str()),
-            );
+            )?;
             // One Iceberg writer, one metadata log per table (ADR-097 D3 /
             // TD-SEAM-1 slice 2). The log key is the warehouse-root-relative
             // prefix MATERIALIZE publishes under when the caller resolved one
@@ -1124,20 +1121,20 @@ impl TableWriteExecutor for DataFusionTableWriteExecutor {
 mod tests {
     use super::*;
 
+    /// Without a published location each table has a prefix of its own: not that of
+    /// another tenant, nor of another table of its name.
     #[test]
-    fn object_write_base_path_tenant_isolates_the_fallback() {
-        // No explicit location → fallback; the tenant scopes it so two tenants'
-        // same-named tables don't share a `tables/{name}` prefix (TD-113 family).
-        let schema = CatalogTableSchema::new("facts");
-        assert_eq!(object_write_base_path(&schema, None), "tables/facts");
-        assert_eq!(
-            object_write_base_path(&schema, Some("acmecorp")),
-            "data/acmecorp/tables/facts"
-        );
-        assert_ne!(
-            object_write_base_path(&schema, Some("acmecorp")),
-            object_write_base_path(&schema, Some("globexco")),
-        );
+    fn a_table_without_a_location_writes_below_its_own_id() {
+        let mut schema = CatalogTableSchema::new("facts");
+        assert!(object_write_base_path(&schema, None).is_err(), "no id");
+        schema.object_id = Some(42);
+        for (tenant, path) in [
+            (None, "tables/42"),
+            (Some("acmecorp"), "data/acmecorp/tables/42"),
+            (Some("globexco"), "data/globexco/tables/42"),
+        ] {
+            assert_eq!(object_write_base_path(&schema, tenant).expect("path"), path);
+        }
     }
 
     use crate::query::table_write_plan::{
@@ -2253,6 +2250,7 @@ mod tests {
     #[tokio::test]
     async fn datafusion_bulk_append_requires_object_store_bridge() {
         let schema = CatalogTableSchema::new("facts")
+            .with_object_id(42)
             .with_workload_profile(CatalogWorkloadProfile::Olap)
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
         let plan =
@@ -2628,16 +2626,17 @@ mod tests {
         );
     }
 
-    /// A fallback base that merely ENDS in `/data` (a table named "data") is a
+    /// A table location that merely ENDS in `/data` is a
     /// table root, not a data directory: its log sits at `{root}/metadata`, never
     /// stripped to the parent — sibling tables must not share one log.
     #[tokio::test]
     async fn datafusion_bulk_append_does_not_strip_a_data_suffixed_fallback_root() {
-        let schema = CatalogTableSchema::new("data")
+        let mut schema = CatalogTableSchema::new("facts")
             .with_workload_profile(CatalogWorkloadProfile::Olap)
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
+        schema.location = Some("tables/data".to_string());
         let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("data"), "SELECT * FROM staging");
+            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
         let overrides = WriteIntentOverrides {
             row_count_hint: Some(DEFAULT_BULK_ROW_THRESHOLD),
             batch_local_constraints_sufficient: Some(true),
@@ -2657,14 +2656,10 @@ mod tests {
         .unwrap();
 
         let commits = bridge.iceberg_commits.lock().unwrap();
-        assert_eq!(
-            commits.len(),
-            1,
-            "the fallback table named 'data' commits exactly once"
-        );
+        assert_eq!(commits.len(), 1, "one statement commits exactly once");
         assert_eq!(
             commits[0].0, "tables/data/metadata",
-            "the fallback root is used as-is — no /data strip to the parent 'tables'"
+            "the table root is used as-is — no /data strip to the parent 'tables'"
         );
         assert!(
             commits[0]

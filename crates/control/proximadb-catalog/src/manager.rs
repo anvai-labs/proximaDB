@@ -954,11 +954,15 @@ impl CatalogManager {
         // TD-OLAP-18 fold-on-miss (see doc comment). `table_exists` is a
         // CatalogCache hit on every path that would succeed exactly, so the
         // common case pays one cached lookup, not a listing.
-        if case_fold_on_miss && !catalog.table_exists(&id).await.unwrap_or(false) {
+        // In a missing namespace there is nothing to list: some catalogs answer
+        // the listing with an error.
+        if case_fold_on_miss
+            && !catalog.table_exists(&id).await?
+            && catalog.namespace_exists(&id.namespace).await?
+        {
             let candidates: Vec<TableIdentifier> = catalog
                 .list_tables(&id.namespace)
-                .await
-                .unwrap_or_default()
+                .await?
                 .into_iter()
                 // Only a table in exactly this namespace: a listing must never
                 // hand back another tenant's table.
@@ -993,7 +997,7 @@ impl CatalogManager {
         let Some(tenant) = tenant.filter(|tenant| !tenant.is_empty()) else {
             return Ok(());
         };
-        if !catalog.table_exists(id).await.unwrap_or(false) {
+        if !catalog.table_exists(id).await? {
             return Ok(());
         }
         let schema = catalog.get_table(id).await?;

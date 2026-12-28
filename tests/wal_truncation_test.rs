@@ -280,19 +280,19 @@ async fn an_in_flight_write_holds_the_truncation_floor() -> Result<()> {
     let store = Arc::new(DirectWalTableRecordStore::new_partitioned(wal.clone()));
     assert_eq!(store.inflight_floor(), None);
 
-    let writer = {
+    let mut writer = {
         let store = store.clone();
-        tokio::spawn(async move {
-            store
-                .drop_table_records(&proximadb_catalog::CatalogTableSchema::new("t"), None)
-                .await
-        })
+        let table = proximadb_catalog::CatalogTableSchema::new("t").with_object_id(42);
+        tokio::spawn(async move { store.drop_table_records(&table, None).await })
     };
-    wal.reached.notified().await;
+    tokio::select! {
+        () = wal.reached.notified() => {}
+        ended = &mut writer => panic!("the write ended before its append: {ended:?}"),
+    }
     // Appended (seq 2) but not yet applied: the floor must not pass it.
     assert_eq!(store.inflight_floor(), Some(2));
     // A snapshot taken now must not claim seq 2: a scan cannot see it yet.
-    let snapshot = store.capture_snapshot_lsn("t").await?;
+    let snapshot = store.capture_snapshot_lsn("42").await?;
     assert_eq!(snapshot.lsn, 1, "lowered below the in-flight write");
     drop(snapshot);
     wal.release.notify_one();

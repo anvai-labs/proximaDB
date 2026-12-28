@@ -75,13 +75,23 @@ pub(crate) fn enabled_olap_cache_coordinator() -> Option<Arc<CacheInvalidationCo
 }
 
 /// Tenant-scoped invalidation of the OLAP result cache after a write/DDL. Drops
-/// every cached entry registered under `(tenant, normalize_table_key(table))`.
-/// The table name is normalized here (matching the read-side dependency keys,
-/// which are `snapshot.tables` keys) so callers can pass the raw parsed name.
+/// every cached entry registered under `(tenant, olap_dependency_key(table))`, the
+/// form in which a read registers its tables, so callers can pass the raw parsed name.
 /// Default-OFF: a cheap no-op when the cache flag is unset.
 pub async fn invalidate_olap_result_cache_for(tenant: &str, table: &str) {
     if let Some(coordinator) = enabled_olap_cache_coordinator() {
         invalidate_olap_dependency(&coordinator, tenant, table).await;
+    }
+}
+
+/// The name a cached result depends on: the table without its namespace, because a
+/// commit knows only that. A write to one of two tables of one name drops the results
+/// over both, never too few.
+pub(crate) fn olap_dependency_key(table: &str) -> String {
+    let key = normalize_table_key(table);
+    match key.strip_suffix('"').and_then(|k| k.rfind('"')) {
+        Some(quote) => key[quote..].to_owned(),
+        None => key.rsplit('.').next().unwrap_or(&key).to_owned(),
     }
 }
 
@@ -91,6 +101,6 @@ pub(crate) async fn invalidate_olap_dependency(
     table: &str,
 ) {
     coordinator
-        .invalidate_collection(tenant, &normalize_table_key(table), &[])
+        .invalidate_collection(tenant, &olap_dependency_key(table), &[])
         .await;
 }

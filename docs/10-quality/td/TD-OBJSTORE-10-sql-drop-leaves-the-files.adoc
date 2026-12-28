@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 = TD-OBJSTORE-10: `DROP TABLE` by SQL leaves the segment files of the table
 
-:status: Open
+:status: Resolved
 :owner: sql
 :created: 2026-12-27
 
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open. The fix goes into one drop function that every surface calls.**
+| Status | **Resolved 2026-12-27. `DROP TABLE` goes through the removal of the collection delete (`CollectionPort::drop_as_read`), on every SQL surface. What a drop can still leave is TD-OBJSTORE-7.**
 | Component | `DROP TABLE` over pgwire, `/api/v2/sql` and the embedded crate.
 | Relates to | TD-OBJSTORE-6 (the drop over REST, corrected), TD-OBJSTORE-7
 |===
@@ -20,14 +20,15 @@ A drop by SQL removes the catalog entry and not the collection behind it. Observ
 S3's emulator with flushed rows, for SST, NOVA and HELIX: after `DROP TABLE` over pgwire or `/api/v2/sql` the segment file is
 still there. The drop over REST deletes it.
 
-The embedded crate takes the same path by reading; it was not run.
+The embedded crate did the same: its test failed before the fix.
 
 After the pgwire drop a new table of the same name can be made, and `SELECT` returns no row of the old one.
 
 == Direction
 
-Resolve the collection before its catalog entry goes, and let every surface call one function that deletes
-both.
+Done: the DDL service reads the collection from the table's catalog entry. The collection service removes
+exactly that entry, under the lock that a rename takes and after a check of the collection's id, and
+then deletes the files. The name is not looked up again.
 
 == Done when
 

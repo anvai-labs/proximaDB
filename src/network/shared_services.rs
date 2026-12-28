@@ -821,7 +821,7 @@ impl SharedServices {
     /// TD-COLLNAME-1: collection names are unique per tenant and every
     /// collection's catalog entry is keyed by its owning tenant. An entry
     /// written under another key would be invisible to its owner (there is
-    /// no read fallback), so refuse to serve until it is re-keyed. Fail
+    /// no read fallback), so refuse to serve it. Fail
     /// closed (review F11): a catalog that cannot be opened at boot is a
     /// boot failure, not a skipped check.
     pub async fn ensure_collection_entries_keyed_at_boot(
@@ -1145,6 +1145,11 @@ impl SharedServices {
                 catalog_manager.clone(),
             ),
         );
+        // Before the catalog is opened: a refused directory stays as it is.
+        crate::services::storage_format::ensure_marked_dirs(
+            &storage_config.metadata_url,
+            opt_config.map(|config| config.server.data_dir.as_path()),
+        )?;
         Self::register_default_catalog(&catalog_manager, storage_config, opt_config).await?;
         Self::ensure_collection_entries_keyed_at_boot(&catalog_manager).await?;
 
@@ -2102,22 +2107,12 @@ impl SharedServices {
         // appender locally as it did before.
         let canonical_wal_appender: Option<Arc<crate::services::FramedTableWalAppender>> =
             if let Some(cfg) = opt_config {
-                let wal_path = cfg
-                    .server
-                    .data_dir
-                    .join("pgwire")
-                    .join("canonical-records.wal");
+                let wal_path =
+                    crate::services::storage_format::canonical_wal_path(&cfg.server.data_dir);
                 // ADR-095: with atomic commit on, this WAL is the transaction log of
                 // record; serving without it (the legacy warn-and-continue) would
                 // silently drop committed rows, so failures are fatal.
                 let atomic_commit = crate::services::oltp_gate::atomic_commit_enabled();
-                // ADR-097: record (or check) the data format before anything in
-                // this directory is opened. A directory written by a newer
-                // binary refuses here, whatever the other settings: serving it
-                // could silently drop data.
-                if let Some(dir) = wal_path.parent() {
-                    crate::services::storage_format::ensure_data_format(dir)?;
-                }
                 match crate::services::FramedTableWalAppender::open_shared(&wal_path).await {
                     Ok(appender) => {
                         if atomic_commit {
@@ -2185,7 +2180,7 @@ impl SharedServices {
             let spill_target = match opt_config {
                 Some(cfg) => {
                     crate::services::spill_placement::resolve_spill_target(
-                        &cfg.server.data_dir.join("pgwire"),
+                        &crate::services::storage_format::record_dir(&cfg.server.data_dir),
                         &filesystem_factory,
                         wal_truncated,
                     )
@@ -3113,6 +3108,7 @@ impl SharedServices {
         // so DDL and DML share one ownership view.
         let mut ddl = crate::services::DdlService::new(catalog_manager.clone())
             .with_record_store(dml_service_for_grpc.record_store())
+            .with_collections(collection_service.clone())
             // TD-COMPACT-14: COMPACT TABLE over the gRPC SQL facade.
             .with_collection_compactor(std::sync::Arc::new(
                 crate::services::operations::vectors::VectorOpsCollectionCompactor {
@@ -4498,7 +4494,7 @@ mod td_collname_boot_check_tests {
 
     /// TD-COLLNAME-1 review F11: the boot check fails closed. A catalog that
     /// cannot be opened is a boot failure, not a skipped check; a catalog with
-    /// a misplaced collection entry refuses boot naming the re-key command;
+    /// a misplaced collection entry refuses boot as older data;
     /// a clean catalog boots.
     #[tokio::test]
     async fn boot_check_fails_closed() {
@@ -4524,7 +4520,7 @@ mod td_collname_boot_check_tests {
             .await
             .expect("a clean catalog boots");
 
-        // A misplaced collection entry refuses, naming the remedy.
+        // A misplaced collection entry refuses.
         let catalog = manager.default_catalog().await.expect("catalog");
         catalog
             .create_namespace(&["default".to_string()], Default::default())
@@ -4560,7 +4556,7 @@ mod td_collname_boot_check_tests {
         assert!(
             refused
                 .to_string()
-                .contains("proximadb-migrate --config <server config> rekey-collections"),
+                .contains(proximadb_catalog::collection_keys::OLDER_DATA_NOT_READ),
             "{refused}"
         );
     }

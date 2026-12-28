@@ -751,7 +751,7 @@ mod tests {
         for tenant in tenants {
             txn.staging
                 .write_mutations(
-                    &CatalogTableSchema::new("orders"),
+                    &CatalogTableSchema::new("orders").with_object_id(42),
                     vec![TableRecordMutation::new(
                         TableRecordMutationKind::Insert,
                         ProximaRecord {

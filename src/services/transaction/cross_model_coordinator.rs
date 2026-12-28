@@ -122,8 +122,8 @@ pub struct CrossModelTransactionCoordinator {
     graph_engine: Arc<dyn GraphEngine>,
     /// Record store for embedding persistence
     record_store: Arc<dyn TableRecordStore>,
-    /// Collection ID where embeddings are stored (e.g., "embeddings" or a dedicated table)
-    embedding_collection_id: String,
+    /// The catalog entry of the table that holds the embeddings: its object id keys the rows
+    embedding_table: CatalogTableSchema,
     /// Flag indicating whether the coordinator is enabled
     enabled: bool,
 }
@@ -139,11 +139,11 @@ impl CrossModelTransactionCoordinator {
     ///
     /// * `graph_engine` - Graph engine for node/edge operations
     /// * `record_store` - Record store for embedding persistence
-    /// * `embedding_collection_id` - Collection/table ID where embeddings are stored
+    /// * `embedding_table` - Catalog entry of the table where embeddings are stored
     pub fn new(
         graph_engine: Arc<dyn GraphEngine>,
         record_store: Arc<dyn TableRecordStore>,
-        embedding_collection_id: String,
+        embedding_table: CatalogTableSchema,
     ) -> Self {
         let enabled = env::var(CROSS_MODEL_TX_FLAG)
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
@@ -161,7 +161,7 @@ impl CrossModelTransactionCoordinator {
         Self {
             graph_engine,
             record_store,
-            embedding_collection_id,
+            embedding_table,
             enabled,
         }
     }
@@ -391,18 +391,11 @@ impl CrossModelTransactionCoordinator {
             labels: Default::default(),
         };
 
-        // Create a minimal table schema for the embedding collection
-        // In production, this should be fetched from the catalog
-        let table_schema = CatalogTableSchema {
-            name: self.embedding_collection_id.clone(),
-            ..Default::default()
-        };
-
         // Write the embedding record via TableRecordStore
         let mutation = TableRecordMutation::new(TableRecordMutationKind::Insert, record);
         let result = self
             .record_store
-            .write_mutations(&table_schema, vec![mutation], Some(tenant_ctx))
+            .write_mutations(&self.embedding_table, vec![mutation], Some(tenant_ctx))
             .await
             .map_err(|e| anyhow!("Failed to write embedding record: {}", e))?;
 
@@ -484,12 +477,6 @@ impl CrossModelTransactionCoordinator {
     async fn rollback_embedding(&self, record_oid: &str) -> Result<()> {
         debug!("Rolling back embedding record: {}", record_oid);
 
-        // Create a minimal table schema for the embedding collection
-        let table_schema = CatalogTableSchema {
-            name: self.embedding_collection_id.clone(),
-            ..Default::default()
-        };
-
         // Create a delete mutation for the embedding record
         // Note: For rollback, we create a ProximaRecord with just the OID
         let record = ProximaRecord {
@@ -525,7 +512,7 @@ impl CrossModelTransactionCoordinator {
         // Execute the delete (ignore errors for rollback - best effort)
         if let Err(e) = self
             .record_store
-            .write_mutations(&table_schema, vec![mutation], None)
+            .write_mutations(&self.embedding_table, vec![mutation], None)
             .await
         {
             warn!("Failed to rollback embedding record {}: {}", record_oid, e);
@@ -581,7 +568,8 @@ mod tests {
     fn create_test_coordinator() -> CrossModelTransactionCoordinator {
         let engine = Arc::new(OrionGraphEngine::new());
         let record_store = Arc::new(MockTableRecordStore);
-        CrossModelTransactionCoordinator::new(engine, record_store, "test_embeddings".to_string())
+        let table = CatalogTableSchema::new("test_embeddings").with_object_id(42);
+        CrossModelTransactionCoordinator::new(engine, record_store, table)
     }
 
     /// Test that coordinator is disabled by default.

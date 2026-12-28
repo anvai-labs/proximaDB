@@ -1336,6 +1336,136 @@ async fn a_sql_table_may_have_columns_named_as_a_collections_own() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// The vector segments below the server's data directory.
+fn vector_segments(server: &TestPgServer) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![server.data_dir().to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == "pax") {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// `DROP TABLE` deletes the segments of the table and no other's, over pgwire
+/// and over REST SQL (ADR-106 D1). A table created with the name again is empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_table_leaves_no_segment() {
+    let server = TestPgServer::start().await.expect("server start");
+    let tenant = "proximadb";
+    let client = connect_db(&server, tenant).await;
+    let (http, rest) = server.rest_client().expect("client");
+    let kept = server.unique_name("kept");
+    let make = async |table: &str| {
+        for sql in [
+            format!("CREATE TABLE {table} (id VARCHAR PRIMARY KEY, embedding VECTOR(2))"),
+            format!("INSERT INTO {table} (id, embedding) VALUES ('a', '[1,0]'::vector)"),
+        ] {
+            client
+                .simple_query(&sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {}", pg_server::db_err(&e)));
+        }
+        server
+            .db()
+            .force_flush_tenant_collection(tenant, table)
+            .await
+            .expect("flush");
+    };
+    make(&kept).await;
+    let others = vector_segments(&server);
+    assert!(!others.is_empty(), "a flush writes a segment");
+
+    let mut failures = Vec::new();
+    for surface in ["pgwire", "REST SQL"] {
+        let table = server.unique_name("dropped");
+        make(&table).await;
+        assert!(vector_segments(&server).len() > others.len(), "{surface}");
+        let drop = format!("DROP TABLE {table}");
+        if surface == "pgwire" {
+            client.simple_query(&drop).await.expect("drop");
+        } else {
+            let answer = http
+                .post(format!("{rest}/api/v2/sql"))
+                .header("x-tenant-id", tenant)
+                .json(&serde_json::json!({ "query": drop }))
+                .send()
+                .await
+                .expect("request");
+            assert!(answer.status().is_success(), "{answer:?}");
+        }
+        let left = vector_segments(&server);
+        if left != others {
+            failures.push(format!("{surface}: {left:?}, only {others:?} should stay"));
+        }
+        client
+            .simple_query(&format!(
+                "CREATE TABLE {table} (id VARCHAR PRIMARY KEY, embedding VECTOR(2))"
+            ))
+            .await
+            .expect("create again");
+        assert_eq!(
+            count(&client, &format!("SELECT count(*) FROM {table}")).await,
+            0
+        );
+    }
+    assert_eq!(
+        count(&client, &format!("SELECT count(*) FROM {kept}")).await,
+        1
+    );
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// Tables of one name in two namespaces are two tables: dropping one leaves
+/// the segments and the rows of the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_table_leaves_the_segments_of_its_namesake() {
+    let server = TestPgServer::start().await.expect("server start");
+    let tenant = "proximadb";
+    let client = connect_db(&server, tenant).await;
+    let table = server.unique_name("vec");
+    let run = async |sql: String| {
+        client
+            .simple_query(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", pg_server::db_err(&e)));
+    };
+    let columns = "(id VARCHAR PRIMARY KEY, embedding VECTOR(2))";
+    run(format!("CREATE TABLE {table} {columns}")).await;
+    run(format!(
+        "INSERT INTO {table} (id, embedding) VALUES ('a', '[1,0]'::vector)"
+    ))
+    .await;
+    server
+        .db()
+        .force_flush_tenant_collection(tenant, &table)
+        .await
+        .expect("flush");
+    let segments = vector_segments(&server);
+    assert!(!segments.is_empty(), "a flush writes a segment");
+
+    for namespace in ["shop", "blog"] {
+        let drop = format!("DROP TABLE {namespace}.{table}");
+        run(format!("CREATE NAMESPACE {namespace}")).await;
+        run(format!("CREATE TABLE {namespace}.{table} {columns}")).await;
+        run(format!(
+            "INSERT INTO {namespace}.{table} (id, embedding) VALUES ('a', '[0,1]'::vector)"
+        ))
+        .await;
+        run(drop.clone()).await;
+        assert_eq!(vector_segments(&server), segments, "{drop}");
+        let rows = count(&client, &format!("SELECT count(*) FROM {table}")).await;
+        assert_eq!(rows, 1, "{drop}");
+    }
+}
+
 /// A vector table without a JSON column writes to the vector engine. Its rows
 /// stay readable from SQL after the engine flushes them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

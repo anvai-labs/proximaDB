@@ -2500,6 +2500,67 @@ impl CollectionService {
             .await
     }
 
+    /// The one drop of a collection, for each surface: remove exactly the row that
+    /// was read, under the same lock as updates and owner stamps, before deleting
+    /// any files. A stale drop must not follow a reused name into new storage, nor
+    /// delete the files of a collection that has been renamed.
+    async fn drop_exactly(
+        &self,
+        record: &Collection,
+    ) -> Result<proximadb_runtime::service_ports::StorageRemoval> {
+        let owns_storage = {
+            let _rmw = COLLECTION_CONFIG_RMW.lock().await;
+            self.drop_collection_catalog_asset(record).await?
+        };
+        Ok(self.finish_collection_drop(record, owns_storage).await)
+    }
+
+    /// Everything a drop does once the collection is out of the catalog. The removal of the files starts before anything is
+    /// awaited: a client that disconnects from here on does not leave them behind.
+    async fn finish_collection_drop(
+        &self,
+        record: &Collection,
+        owns_storage: bool,
+    ) -> proximadb_runtime::service_ports::StorageRemoval {
+        let name = record.config.as_ref().map(|config| config.name.as_str());
+        let cleanup = self.cleanup_storage_directories(
+            name.unwrap_or(&record.id),
+            owns_storage.then_some(record),
+        );
+        let owner = record
+            .config
+            .as_ref()
+            .and_then(|config| config.owner.as_deref())
+            .filter(|owner| !owner.is_empty());
+        for tenant in [Some(Self::DEFAULT_VERSION_TENANT), owner]
+            .into_iter()
+            .flatten()
+        {
+            for key in [Some(record.id.as_str()), name].into_iter().flatten() {
+                Self::bump_corpus_versions(tenant, key).await;
+            }
+            // TD-TIER-1 SC3-2 (review SF3): release the reservation HERE —
+            // keyed by the record THIS delete actually removed, so every
+            // caller is covered and a delete-vs-recreate race cannot key the
+            // wrong incarnation. Both the record's owner and the default
+            // tenant are released (idempotent): create folds its key the same
+            // way, and the tail billing interval parks for the metering tick.
+            if let Some(registry) = &self.reservations {
+                registry
+                    .release_for_collection(tenant, &record.id, chrono::Utc::now().timestamp())
+                    .await;
+            }
+        }
+        Box::pin(async move {
+            cleanup
+                .await
+                .err()
+                .map(|e| format!("{e:#}"))
+                .into_iter()
+                .collect()
+        })
+    }
+
     async fn delete_resolved_collection(
         &self,
         collection_identifier: &str,
@@ -2518,15 +2579,8 @@ impl CollectionService {
                 collection_uuid
             );
 
-            // Remove exactly the row the request resolved under the same
-            // lock as updates and owner stamps, before deleting any files.
-            // A stale delete must not follow a reused name into new storage.
-            let dropped = {
-                let _rmw = COLLECTION_CONFIG_RMW.lock().await;
-                self.drop_collection_catalog_asset(&record).await
-            };
-            let owns_storage = match dropped {
-                Ok(owns_storage) => owns_storage,
+            let removal = match self.drop_exactly(&record).await {
+                Ok(removal) => removal,
                 Err(e) => {
                     return Ok(CollectionServiceResponse::error(
                         format!("CATALOG_DELETE_FAILED: {}", e),
@@ -2535,59 +2589,9 @@ impl CollectionService {
                 }
             };
 
-            // The catalog removal above verified this exact record. Storage
-            // cleanup needs its assignment even when the name is taken again.
-            // Started before anything is awaited: a client that disconnects
-            // from here on does not leave the files behind.
-            let cleanup = self.cleanup_storage_directories(
-                collection_name.as_deref().unwrap_or(collection_identifier),
-                owns_storage.then_some(&record),
-            );
-
-            if let Some(name) = collection_name.as_deref() {
-                Self::bump_corpus_versions(Self::DEFAULT_VERSION_TENANT, name).await;
-            }
-            // TD-TIER-1 SC3-2 (review SF3): release the reservation HERE —
-            // keyed by the record THIS delete actually removed, so every
-            // caller (the tenant-aware wrapper, the embedded bindings) is
-            // covered and a delete-vs-recreate race cannot key the wrong
-            // incarnation. Both the record's owner and the default tenant are
-            // released (idempotent): create folds its key the same way, and
-            // the tail billing interval parks for the metering tick.
-            if let Some(registry) = &self.reservations {
-                let now = chrono::Utc::now().timestamp();
-                let owner = record
-                    .config
-                    .as_ref()
-                    .and_then(|cfg| cfg.owner.clone())
-                    .filter(|owner| !owner.is_empty());
-                if let Some(owner) = owner.as_deref() {
-                    registry
-                        .release_for_collection(owner, &collection_uuid, now)
-                        .await;
-                }
-                registry
-                    .release_for_collection(Self::DEFAULT_VERSION_TENANT, &collection_uuid, now)
-                    .await;
-            }
-
-            let cleanup_results = cleanup.await;
-            match cleanup_results {
-                Ok(cleaned_components) => {
-                    info!(
-                        "🧹 Cleaned up {} storage components for collection {}",
-                        cleaned_components,
-                        collection_name.as_deref().unwrap_or("<unnamed>")
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        "⚠️ Some storage cleanup failed for collection {}: {}",
-                        collection_name.as_deref().unwrap_or("<unnamed>"),
-                        e
-                    );
-                    // The catalog has already committed the deletion.
-                }
+            // The catalog has already committed the deletion.
+            for left in removal.await {
+                warn!("⚠️ Storage of collection {collection_uuid} not deleted: {left}");
             }
 
             let deleted = true;
@@ -3806,10 +3810,12 @@ impl CollectionService {
         collection_name: &str,
         collection: &Collection,
     ) -> Result<Option<tokio::task::JoinHandle<Vec<String>>>> {
-        // Without an id the root would be the directory of every collection.
+        // Any other id would name a directory that is not this collection's
+        // alone: the one of every collection, or one outside of it.
+        let id = collection.id.as_str();
         anyhow::ensure!(
-            !collection.id.trim_matches('/').is_empty(),
-            "collection {collection_name} has no id: its storage is not deleted"
+            !matches!(id, "" | "." | "..") && !id.contains(['/', '\\']),
+            "collection {collection_name}: {id:?} names no directory of its own, nothing is deleted"
         );
         let Some(assignment) = &collection.storage_assignment else {
             debug!("📂 No storage assignment found for collection {collection_name}");
@@ -4182,10 +4188,7 @@ impl CollectionService {
             catalog.drop_table(&identifier, false).await?,
             "collection no longer exists"
         );
-        Ok(current
-            .storage_layouts
-            .first()
-            .is_none_or(|layout| layout.authority.is_proxima_authoritative()))
+        Ok(crate::storage::metadata::collection_mapping::owns_collection_storage(&current))
     }
 
     async fn list_collections_from_catalog(&self) -> Result<Vec<Collection>> {
@@ -4725,6 +4728,227 @@ mod tests {
             None => service,
         };
         Ok((service, catalog_manager, temp_dir))
+    }
+
+    /// A collection of `acme` with one file in its storage: the service, the
+    /// collection, the file.
+    async fn collection_with_a_file(
+        service: &CollectionService,
+        name: &str,
+    ) -> Result<(Collection, std::path::PathBuf)> {
+        let created = service
+            .create_collection_for_request(
+                &collection_config(name),
+                proximadb_tenant::RequestTenant::Named("acme"),
+            )
+            .await?;
+        let record = created.collection.context("created")?;
+        let base = &record
+            .storage_assignment
+            .as_ref()
+            .context("base")?
+            .base_location;
+        let root = &collection_storage_roots(base, &record.id, None)[0];
+        let file = std::path::Path::new(root.trim_start_matches("file://")).join("data/L0_x.pax");
+        std::fs::create_dir_all(file.parent().context("parent")?)?;
+        std::fs::write(&file, b"segment")?;
+        Ok((record, file))
+    }
+
+    async fn sql_ddl(
+        service: &Arc<CollectionService>,
+        sql: &str,
+    ) -> Result<crate::services::DdlResult> {
+        let manager = service.catalog_manager.clone().context("catalog")?;
+        let statement = crate::query::sql_frontend::SqlFrontendParser::new()
+            .parse_ddl(sql)?
+            .context("a DDL statement")?;
+        Ok(crate::services::DdlService::new(manager)
+            .with_collections(service.clone())
+            .execute_scoped(statement, Some("acme"))
+            .await?
+            .finished()
+            .await)
+    }
+
+    /// A rename that commits between the drop's read of the entry and its
+    /// removal wins: the renamed collection keeps its entry and its files.
+    #[tokio::test]
+    async fn a_drop_that_meets_a_rename_deletes_nothing() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct RenameAfterTheRead {
+            service: Arc<CollectionService>,
+            reads: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl crate::testing::StatisticsHooks for RenameAfterTheRead {
+            async fn get_table(
+                &self,
+                inner: &Arc<dyn proximadb_catalog::Catalog>,
+                identifier: &TableIdentifier,
+            ) -> Result<proximadb_catalog::CatalogTableSchema> {
+                let read = inner.get_table(identifier).await?;
+                // The first read is the visibility check, the second the drop's.
+                if self.reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let renamed = CollectionConfig {
+                        name: "renamed".into(),
+                        ..Default::default()
+                    };
+                    let docs = self
+                        .service
+                        .collection_for_tenant("docs", Some("acme"))
+                        .await?;
+                    let id = docs.context("docs")?.id;
+                    anyhow::ensure!(
+                        self.service
+                            .update_collection(&id, Some(renamed))
+                            .await?
+                            .success
+                    );
+                }
+                Ok(read)
+            }
+        }
+        let (_temp_dir, service) = catalog_backed_service_with_local_data().await?;
+        let service = Arc::new(service);
+        let (record, file) = collection_with_a_file(&service, "docs").await?;
+        let manager = service.catalog_manager.clone().context("catalog")?;
+        let inner = manager.default_catalog().await?;
+        manager
+            .register(Arc::new(crate::testing::HookedCatalog {
+                inner,
+                hooks: RenameAfterTheRead {
+                    service: service.clone(),
+                    reads: AtomicUsize::new(0),
+                },
+            }))
+            .await?;
+
+        let dropped = sql_ddl(&service, "DROP TABLE docs").await;
+        let live = service
+            .collection_for_tenant("renamed", Some("acme"))
+            .await?;
+        let live = live.with_context(|| format!("the renamed collection: {dropped:?}"))?;
+        assert_eq!(live.id, record.id);
+        assert!(
+            file.exists(),
+            "the live collection lost its file: {dropped:?}"
+        );
+        assert!(dropped.is_err(), "nothing was dropped: {dropped:?}");
+        Ok(())
+    }
+
+    /// The entry of another catalog never leads to ProximaDB's own files, also
+    /// when it carries a collection's properties.
+    #[tokio::test]
+    async fn a_drop_in_another_catalog_deletes_no_files() -> Result<()> {
+        let (temp_dir, service) = catalog_backed_service_with_local_data().await?;
+        let service = Arc::new(service);
+        let (_, file) = collection_with_a_file(&service, "docs").await?;
+        let manager = service.catalog_manager.clone().context("catalog")?;
+        let id = manager.resolve_table_scoped("docs", Some("acme")).await?.1;
+        let entry = manager.default_catalog().await?.get_table(&id).await?;
+        manager
+            .create_native_catalog("ext", &format!("file://{}/ext", temp_dir.path().display()))
+            .await?;
+        let ext = manager.get_catalog("ext").await?;
+        ext.create_namespace(&id.namespace, Default::default())
+            .await?;
+        ext.create_table(&id, entry).await?;
+
+        let dropped = sql_ddl(&service, "DROP TABLE ext.default.docs").await?;
+        assert!(!ext.table_exists(&id).await?, "{dropped:?}");
+        assert!(file.exists(), "another catalog's drop deleted our file");
+        assert!(
+            dropped.warnings.iter().any(|w| w.contains("'ext'")),
+            "{dropped:?}"
+        );
+        Ok(())
+    }
+
+    /// A quoted name is exact, as in PostgreSQL, and a list of tables is not
+    /// answered as if every table on it were gone.
+    #[tokio::test]
+    async fn a_drop_takes_the_table_it_names_and_no_other() -> Result<()> {
+        let (_temp_dir, service) = catalog_backed_service_with_local_data().await?;
+        let service = Arc::new(service);
+        let (_, docs) = collection_with_a_file(&service, "docs").await?;
+        let (_, more) = collection_with_a_file(&service, "more").await?;
+        let mut wrong = Vec::new();
+        for sql in ["DROP TABLE docs, more", "DROP TABLE \"DOCS\""] {
+            let dropped = sql_ddl(&service, sql).await;
+            if dropped.is_ok() || !docs.exists() || !more.exists() {
+                wrong.push(format!(
+                    "{sql}: docs {}, more {}, {dropped:?}",
+                    docs.exists(),
+                    more.exists()
+                ));
+                collection_with_a_file(&service, "docs").await.ok();
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        sql_ddl(&service, "DROP TABLE DOCS").await?;
+        assert!(
+            !docs.exists() && more.exists(),
+            "a bare name folds its case"
+        );
+        Ok(())
+    }
+
+    /// An id that is not one plain directory name reaches no removal.
+    #[tokio::test]
+    async fn an_id_that_leaves_the_collections_directory_deletes_nothing() -> Result<()> {
+        let (_temp_dir, service) = catalog_backed_service_with_local_data().await?;
+        let (mut record, file) = collection_with_a_file(&service, "docs").await?;
+        for id in ["", "/", ".", "..", "../x", "a/b"] {
+            record.id = id.to_string();
+            let removal = service
+                .cleanup_storage_directories("docs", Some(&record))
+                .await;
+            assert!(removal.is_err(), "{id:?}: {removal:?}");
+            assert!(file.exists(), "{id:?}");
+        }
+        Ok(())
+    }
+
+    /// A catalog that cannot say whether a table exists has not said "no": the
+    /// resolution fails, and does not go on as for a table that is missing.
+    #[tokio::test]
+    async fn a_failed_existence_check_is_an_error_and_not_a_missing_table() -> Result<()> {
+        struct Unreachable;
+        #[async_trait::async_trait]
+        impl crate::testing::StatisticsHooks for Unreachable {
+            async fn table_exists(
+                &self,
+                _inner: &Arc<dyn proximadb_catalog::Catalog>,
+                _identifier: &TableIdentifier,
+            ) -> Result<bool> {
+                anyhow::bail!("the catalog is unreachable")
+            }
+        }
+        let (service, manager, _temp_dir) = catalog_service(None).await?;
+        <CollectionService as proximadb_runtime::CollectionPort>::create_collection(
+            &service,
+            collection_config("docs"),
+            Some("acme"),
+        )
+        .await?;
+        manager.resolve_table_scoped("docs", Some("acme")).await?;
+
+        let inner = manager.default_catalog().await?;
+        manager
+            .register(Arc::new(crate::testing::HookedCatalog {
+                inner,
+                hooks: Unreachable,
+            }))
+            .await?;
+        for name in ["docs", "DOCS", "absent"] {
+            match manager.resolve_table_scoped(name, Some("acme")).await {
+                Ok((_, id)) => panic!("{name}: resolved to {id:?}"),
+                Err(error) => assert!(format!("{error:#}").contains("unreachable"), "{error:#}"),
+            }
+        }
+        Ok(())
     }
 
     /// On a multi-tenant server every entry that learned no tenant refuses
@@ -8759,13 +8983,16 @@ mod tests {
     async fn catalog_backed_service_with_local_data()
     -> Result<(tempfile::TempDir, CollectionService)> {
         let temp_dir = tempfile::TempDir::new().context("temp dir")?;
-        let mgr = Arc::new(CatalogManager::new());
-        mgr.create_native_catalog(
+        // The server's own catalog. The file catalog finds `docs` under `DOCS`
+        // where the disk ignores case.
+        let catalog = crate::services::system_catalog::SystemCatalog::open(
             "default",
-            &format!("file://{}/catalog", temp_dir.path().display()),
+            temp_dir.path().join("catalog.wal"),
         )
         .await
         .context("create test catalog")?;
+        let mgr = Arc::new(CatalogManager::new());
+        mgr.register(Arc::new(catalog)).await?;
         let svc = CollectionService::new(StorageConfig {
             storage_locations: vec![crate::core::config::StorageLocation {
                 url: format!("file://{}/data", temp_dir.path().display()),
@@ -9991,6 +10218,13 @@ mod tests {
 
 #[async_trait::async_trait]
 impl proximadb_runtime::CollectionPort for CollectionService {
+    async fn drop_as_read(
+        &self,
+        read: &Collection,
+    ) -> anyhow::Result<proximadb_runtime::service_ports::StorageRemoval> {
+        self.drop_exactly(read).await
+    }
+
     async fn get_collection(
         &self,
         identifier: &str,
@@ -10185,7 +10419,7 @@ impl proximadb_runtime::CollectionPort for CollectionService {
         }
         let catalog = catalog_manager.default_catalog().await?;
         let identifier = Self::collection_asset_identifier(&collection)?;
-        if !catalog.table_exists(&identifier).await.unwrap_or(false) {
+        if !catalog.table_exists(&identifier).await? {
             return Ok(None);
         }
         let schema = catalog.get_table(&identifier).await?;

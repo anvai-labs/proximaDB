@@ -2822,6 +2822,22 @@ pub trait Catalog: Send + Sync {
         to: &TableIdentifier,
     ) -> anyhow::Result<()>;
 
+    /// Remove the entry of a table that was read before, and nothing when another
+    /// table has its name by now (`false`). ProximaDB's own catalogs check and remove
+    /// under their writer lock. No data is removed.
+    async fn drop_table_as_read(
+        &self,
+        identifier: &TableIdentifier,
+        object_id: Option<u64>,
+    ) -> anyhow::Result<bool> {
+        if !self.table_exists(identifier).await?
+            || self.get_table(identifier).await?.object_id != object_id
+        {
+            return Ok(false);
+        }
+        self.drop_table(identifier, false).await
+    }
+
     /// Publish a projection onto the current schema only if the observed
     /// table and backing collection are still present. Both checks and the
     /// update must execute under the catalog's writer lock.
@@ -3201,4 +3217,95 @@ impl std::fmt::Display for TableFormat {
             TableFormat::Parquet => write!(f, "parquet"),
         }
     }
+}
+
+/// An external catalog's HTTP answer that is not a success.
+#[cfg(any(feature = "polaris-catalog", feature = "unity-catalog"))]
+#[derive(Debug, thiserror::Error)]
+#[error("{catalog} API error ({status}): {body}")]
+pub(crate) struct ExternalCatalogError {
+    pub(crate) catalog: &'static str,
+    pub(crate) status: reqwest::StatusCode,
+    pub(crate) body: String,
+}
+
+/// The answer of an external catalog, or its refusal as a typed error.
+#[cfg(any(feature = "polaris-catalog", feature = "unity-catalog"))]
+pub(crate) async fn accepted(
+    catalog: &'static str,
+    response: reqwest::Response,
+) -> anyhow::Result<reqwest::Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    Err(ExternalCatalogError {
+        catalog,
+        status,
+        body: response.text().await.unwrap_or_default(),
+    }
+    .into())
+}
+
+/// Whether an external catalog holds what was asked for. Only its "not found"
+/// says that it does not: any other failure stays an error.
+#[cfg(any(feature = "polaris-catalog", feature = "unity-catalog"))]
+pub(crate) fn found<T>(answer: anyhow::Result<T>) -> anyhow::Result<bool> {
+    match answer {
+        Ok(_) => Ok(true),
+        Err(error)
+            if error
+                .downcast_ref::<ExternalCatalogError>()
+                .is_some_and(|e| e.status == reqwest::StatusCode::NOT_FOUND) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Only the "not found" of an HTTP catalog says that something is not there: its
+/// existence checks fail on any other failure, and so does the resolution of a name.
+/// A missing namespace is a missing table, so that a table can be created in it.
+#[cfg(all(test, any(feature = "polaris-catalog", feature = "unity-catalog")))]
+pub(crate) async fn absent_only_when_said<C: Catalog + 'static>(open: impl AsyncFn(String) -> C) {
+    for (status, absent) in [
+        ("404 Not Found", true),
+        ("403 Forbidden", false),
+        ("503 Service Unavailable", false),
+    ] {
+        let catalog: std::sync::Arc<dyn Catalog> =
+            std::sync::Arc::new(open(answering(status).await).await);
+        let id = TableIdentifier::new(vec!["db".to_string()], "t");
+        for found in [
+            catalog.table_exists(&id).await,
+            catalog.namespace_exists(&id.namespace).await,
+        ] {
+            assert_eq!(found.is_ok(), absent, "{status}: {found:?}");
+            assert!(!found.unwrap_or(false), "{status}");
+        }
+        let manager = CatalogManager::new();
+        manager.register(catalog).await.expect("register");
+        let resolved = manager.resolve_table_scoped("c.db.t", Some("acme")).await;
+        assert_eq!(resolved.is_ok(), absent, "{status}: {:?}", resolved.err());
+    }
+}
+
+/// An HTTP server that answers each request with one status and no table.
+#[cfg(all(test, any(feature = "polaris-catalog", feature = "unity-catalog")))]
+pub(crate) async fn answering(status: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.read(&mut [0u8; 4096]).await;
+            let answer =
+                format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}");
+            let _ = stream.write_all(answer.as_bytes()).await;
+        }
+    });
+    url
 }

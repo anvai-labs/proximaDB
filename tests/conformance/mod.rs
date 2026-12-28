@@ -25,6 +25,7 @@ mod insert;
 mod known;
 mod lifecycle;
 mod m1;
+mod names;
 mod read;
 mod search;
 

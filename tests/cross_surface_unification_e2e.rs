@@ -47,8 +47,9 @@ async fn pgwire_write_is_visible_on_the_shared_canonical_store() {
         .canonical_record_store()
         .expect("shared canonical record store must exist when config is provided");
 
+    let key = server.table_row_key("uacct").await;
     let changes = store
-        .read_changes_since("uacct", 0)
+        .read_changes_since(&key, 0)
         .await
         .expect("read changes");
 
@@ -61,7 +62,7 @@ async fn pgwire_write_is_visible_on_the_shared_canonical_store() {
     assert!(
         changes
             .iter()
-            .all(|c| c.op == "upsert" && c.collection == "uacct")
+            .all(|c| c.op == "upsert" && c.collection == key)
     );
     let keys: Vec<&str> = changes.iter().map(|c| c.key.as_str()).collect();
     assert!(keys.contains(&"1") && keys.contains(&"2"), "keys: {keys:?}");

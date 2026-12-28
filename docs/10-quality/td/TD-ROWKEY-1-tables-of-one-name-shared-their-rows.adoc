@@ -1,0 +1,84 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-ROWKEY-1: tables of one name in several namespaces shared their rows
+
+:status: Resolved
+:owner: sql
+:created: 2026-12-27
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved 2026-12-27. A table's rows are stored under its object id, a vector table's under the id of its own collection.**
+| Component | `src/services/record_store.rs`, `src/services/dml/mod.rs`, `src/query/table_write_executor.rs`, `src/services/storage_format.rs`, the embedded library.
+| Relates to | ADR-031 (object ids), TD-COLLNAME-1 (names of collections are per tenant), TD-OBJSTORE-10
+|===
+
+== Defect
+
+The record store and its log kept a table's rows under the tenant and the bare name of the table. Tables of one
+name in several namespaces of one tenant were one set of rows. Tenants never shared rows. Observed over pgwire on release 0.7.0 and on
+the development branch after the 0.8.0 candidate:
+
+[source,sql]
+----
+CREATE NAMESPACE shop;
+CREATE NAMESPACE blog;
+CREATE TABLE shop.orders (id INT PRIMARY KEY, n INT);
+CREATE TABLE blog.orders (id INT PRIMARY KEY, n INT);
+INSERT INTO shop.orders VALUES (1,10),(2,20),(3,30);
+SELECT count(*) FROM blog.orders;      -- 3
+DROP TABLE blog.orders;
+SELECT * FROM shop.orders;             -- no row
+----
+
+`UPDATE`, `DELETE` and `TRUNCATE` crossed over in the same way.
+
+A table with a `VECTOR` column had a collection of its own, `shop.vec`, but statements looked up `vec`. Without a
+table `vec` in the default namespace they failed with "Collection not found"; with one they read and changed its rows.
+
+A `SELECT` that named two such tables read the second as the first, also when each of them alone answered
+correctly: `SELECT id FROM solo WHERE id IN (SELECT id FROM shop.solo)`, `NOT IN`, `UNION ALL` and a count over a
+`LEFT JOIN` gave wrong rows. With both tables published the statement failed.
+
+In the embedded library with a configured tenant, a table and its collection were two catalog entries. `DROP TABLE`
+removed the first, left the files, and answered success.
+
+== Fix
+
+* One key, `CatalogTableSchema::row_key`: the object id. Rows, log, indexes, change feed, spilled segments and
+  published files use it, and each row carries it. The gates `PROXIMADB_WAL_OBJECT_ID_KEY` and
+  `PROXIMADB_MATERIALIZE_OBJECT_ID_PATHS`, which kept the name, are removed.
+* The primary-key fence of the feature `oltp-integrity` (off by default) uses the same key.
+* A vector table uses the collection that its own catalog entry records.
+* Within a statement a table's key keeps its namespace (`normalize_table_key`); DataFusion holds the table under the same
+  name (`table_reference`). Both split the name's text; the name resolver that replaces them takes the parser's parts.
+* A drop removes the entry only if it still has the id that was read, under the catalog's lock.
+* The embedded library runs SQL as the tenant that it acts as.
+
+== Older data directories
+
+Rows stored under a name are not read: which table a row belongs to is not recorded. This change therefore raises the
+number in the marker `DATA_FORMAT` to 5, and a server refuses to start on a directory with a lower one, whatever it holds. It
+does not look into the directory, says which version wrote it, and changes none of its data. There is no conversion:
+ProximaDB is before its first stable release.
+
+The same rule covers collections. Observed on a 0.7.0 directory after `proximadb-migrate rekey-collections`: HELIX collections
+answered; an SST search and everything of NOVA asked for the data to be loaded again; `SELECT count(*)` answered 0 for all three.
+
+The marker lies in `pgwire/` of the data directory and, new with this change, beside a local catalog, where the embedded library
+finds it: that library wrote none before. A log, a catalog's log or snapshot, or spilled segments without a marker are refused too.
+
+An old directory of the embedded library made with `PROXIMADB_CATALOG_DRPATH` or `PROXIMADB_DISABLE_SYSTEM_CATALOG`, and an old
+catalog on an object store beside a new data directory, are not recognised: the check does not look where those lie. Collection
+entries that are not keyed by their tenant (0.7.0) still give the second one away. A server with `direct_record_wal_path` keeps
+this log elsewhere; it is checked when that log is opened.
+
+== Not in this change
+
+* `t` and `public.t` are two tables where a namespace `public` was created; in PostgreSQL they are one. A `SELECT` that
+  names both reads the second as the first and answers wrong rows; each alone is right.
+* An aggregate over a published table by a three-part name, `default.shop.orders`, answers XX000.
+* `"Solo"` and `solo` are one table; in PostgreSQL they are two.
+* An unquoted `Shop.solo` reads the namespace `"Shop"`; PostgreSQL reads `shop`.
+* `DROP NAMESPACE … CASCADE` leaves the rows and files of its tables (TD-OBJSTORE-7).

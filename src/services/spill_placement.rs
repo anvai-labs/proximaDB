@@ -843,7 +843,7 @@ fn refuse_lost_placement(dir: &Path) -> Result<()> {
     {
         return refuse(format!(
             "{} is missing but this data directory once placed spill segments on an object \
-             store (data format 3); without the marker their location is unknown. Restore it",
+             store; without the marker their location is unknown. Restore it",
             dir.join(PLACEMENT_MARKER).display()
         ));
     }
@@ -997,7 +997,7 @@ impl Step<'_> {
                     // Our own claim, cut off before it was recorded here:
                     // record it, then claim afresh under a new nonce (a copy
                     // taken meanwhile carries the old one).
-                    // A non-local placement is never recorded below format 3.
+                    // A non-local placement is never recorded below format 6.
                     crate::services::storage_format::raise_data_format(
                         self.dir,
                         crate::services::storage_format::OBJECT_SPILL_FORMAT,
@@ -1551,7 +1551,7 @@ mod tests {
             .expect("off");
         assert_eq!(target.location(), url);
 
-        // A lost placement marker on a format-3 directory refuses here too:
+        // A lost placement marker on a format-6 directory refuses here too:
         // the spill-off store would otherwise probe only the local root.
         std::fs::remove_file(dir.join(PLACEMENT_MARKER)).expect("lose the marker");
         let err = resolve_spill_target_for(&dir, &factory, true, off(None))

@@ -411,6 +411,16 @@ fn typed_band_columns(
         .collect()
 }
 
+/// Whether the location of a table's collection is ProximaDB's own. It is not
+/// when the first layout is over files that another system owns: that layout
+/// keeps their location, also when a collection backs the table.
+pub(crate) fn owns_collection_storage(schema: &CatalogTableSchema) -> bool {
+    schema
+        .storage_layouts
+        .first()
+        .is_none_or(|layout| layout.authority.is_proxima_authoritative())
+}
+
 pub(crate) fn collection_from_catalog_schema(
     table_id: &TableIdentifier,
     schema: &CatalogTableSchema,

@@ -384,11 +384,8 @@ impl MultiServer {
             return Ok(None);
         }
 
-        let default_wal_path = self
-            .config
-            .data_dir
-            .join("pgwire")
-            .join("canonical-records.wal");
+        let default_wal_path =
+            crate::services::storage_format::canonical_wal_path(&self.config.data_dir);
         let wal_path = self
             .config
             .postgres_config

@@ -2057,8 +2057,9 @@ impl PostgresProtocol {
         catalog_manager: Arc<CatalogManager>,
         dml_service: Arc<DmlService>,
     ) -> Self {
-        let ddl_service =
-            DdlService::new(catalog_manager.clone()).with_record_store(dml_service.record_store());
+        let ddl_service = DdlService::new(catalog_manager.clone())
+            .with_record_store(dml_service.record_store())
+            .with_collections(collection_port.clone());
         Self {
             ddl_service: Some(Arc::new(ddl_service)),
             catalog_manager: Some(catalog_manager),
@@ -2352,6 +2353,17 @@ impl PostgresProtocol {
         self
     }
 
+    /// The DDL service of this connection, over its collections and vectors.
+    fn ddl_over(&self, catalog_manager: &Arc<CatalogManager>) -> DdlService {
+        DdlService::new(catalog_manager.clone())
+            .with_collections(self.collection_port.clone())
+            .with_collection_compactor(std::sync::Arc::new(
+                crate::services::operations::vectors::VectorOpsCollectionCompactor {
+                    vector_ops: self.vector_ops.clone(),
+                },
+            ))
+    }
+
     /// Attach catalog-backed DDL/DML services to an existing protocol handler.
     pub fn with_catalog_manager(mut self, catalog_manager: Arc<CatalogManager>) -> Self {
         let dml_service = Arc::new(DmlService::new(
@@ -2359,13 +2371,8 @@ impl PostgresProtocol {
             self.vector_ops.clone(),
         ));
         self.ddl_service = Some(Arc::new(
-            DdlService::new(catalog_manager.clone())
-                .with_record_store(dml_service.record_store())
-                .with_collection_compactor(std::sync::Arc::new(
-                    crate::services::operations::vectors::VectorOpsCollectionCompactor {
-                        vector_ops: self.vector_ops.clone(),
-                    },
-                )),
+            self.ddl_over(&catalog_manager)
+                .with_record_store(dml_service.record_store()),
         ));
         self.dml_service = Some(dml_service);
         self.catalog_manager = Some(catalog_manager);
@@ -2392,13 +2399,8 @@ impl PostgresProtocol {
         }
         let dml = Arc::new(dml);
         self.ddl_service = Some(Arc::new(
-            DdlService::new(catalog_manager.clone())
-                .with_record_store(dml.record_store())
-                .with_collection_compactor(std::sync::Arc::new(
-                    crate::services::operations::vectors::VectorOpsCollectionCompactor {
-                        vector_ops: self.vector_ops.clone(),
-                    },
-                )),
+            self.ddl_over(&catalog_manager)
+                .with_record_store(dml.record_store()),
         ));
         self.dml_service = Some(dml);
         self.catalog_manager = Some(catalog_manager);
@@ -2423,15 +2425,11 @@ impl PostgresProtocol {
         let Some(catalog_manager) = self.catalog_manager.clone() else {
             return self;
         };
-        let mut ddl = DdlService::new(catalog_manager)
+        let mut ddl = self
+            .ddl_over(&catalog_manager)
             .with_rank_profile_store(store)
             .with_rank_services(services)
-            .with_function_store(function_store)
-            .with_collection_compactor(std::sync::Arc::new(
-                crate::services::operations::vectors::VectorOpsCollectionCompactor {
-                    vector_ops: self.vector_ops.clone(),
-                },
-            ));
+            .with_function_store(function_store);
         if let Some(dml) = self.dml_service.as_ref() {
             ddl = ddl.with_record_store(dml.record_store());
         }
@@ -3874,6 +3872,8 @@ impl PostgresProtocol {
     /// with (a COMMIT outside a transaction, a nested BEGIN). Never touches
     /// the transaction state.
     async fn send_notice(&mut self, code: &str, message: &str) -> Result<()> {
+        // A NUL ends a field: one in the text would break the message.
+        let message = message.replace('\0', " ");
         let len = 4 + 1 + "WARNING".len() + 1 + 1 + code.len() + 1 + 1 + message.len() + 1 + 1;
         self.write_buffer.put_u8(b'N');
         self.write_buffer.put_i32(len as i32);
@@ -4629,6 +4629,7 @@ impl PostgresProtocol {
                     drop(ddl_lock);
                     match ddl_result {
                         Ok(result) => {
+                            let result = result.finished().await;
                             if result.provision_backing_collection
                                 && let Some(table_name) = &ddl_table
                             {
@@ -4664,6 +4665,11 @@ impl PostgresProtocol {
                                 )
                                 .await;
                             }
+                            if upper.starts_with("DROP ") {
+                                for warning in &result.warnings {
+                                    self.send_notice("01000", warning).await?;
+                                }
+                            }
                             info!(message = %result.message, "DDL executed via catalog service");
                             return self.send_command_complete(tag).await;
                         }
@@ -4689,13 +4695,13 @@ impl PostgresProtocol {
                             let (sqlstate, message) = if upper.starts_with("DROP TABLE")
                                 && upper.contains("IF EXISTS")
                             {
-                                // A failed drop still exists: IF EXISTS
+                                // A failed drop dropped nothing: IF EXISTS
                                 // must not read as success either.
                                 warn!("DROP TABLE failed: {e:#}");
                                 (
                                     "XX000",
                                     format!(
-                                        "could not drop table ({}); it still exists, retry",
+                                        "could not drop table ({}); retry",
                                         e.to_string().split(':').next().unwrap_or("error").trim()
                                     ),
                                 )
@@ -4718,10 +4724,15 @@ impl PostgresProtocol {
                     if !legacy_create_table
                         && (upper.starts_with("CREATE TABLE")
                             || upper.starts_with("CREATE INDEX")
-                            || upper.starts_with("ALTER TABLE"))
+                            || upper.starts_with("ALTER TABLE")
+                            || upper.starts_with("DROP TABLE"))
                     {
+                        let text = e.to_string();
+                        let (sqlstate, message) =
+                            super::relational_pipeline::split_coded_error(&text)
+                                .unwrap_or(("42601", text.as_str()));
                         return self
-                            .send_error("ERROR", "42601", &format!("Parse error: {}", e))
+                            .send_error("ERROR", sqlstate, &format!("Parse error: {message}"))
                             .await;
                     }
                 }

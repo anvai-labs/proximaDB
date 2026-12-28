@@ -366,6 +366,11 @@ async fn run(common: cli::CommonArgs, serve: cli::ServeArgs) -> anyhow::Result<(
             restore_marker.display()
         );
     }
+    // Before the first write: a directory this version cannot read is refused unchanged.
+    proximadb::services::storage_format::check_marked_dirs(
+        &config.storage.metadata_url,
+        Some(&config.server.data_dir),
+    )?;
     // Record where THIS process writes durable state outside the leased roots
     // (its env + config, absolute), so an offline backup run from another shell
     // can refuse instead of silently omitting it.

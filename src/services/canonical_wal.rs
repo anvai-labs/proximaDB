@@ -1488,7 +1488,7 @@ impl FramedTableWalAppender {
 
     async fn seal_active(&self, summary: SegmentSummary, sealed_path: PathBuf) -> Result<()> {
         // TD-WALBOOT-1: the summary section rides inside the segment (one
-        // object, one suffix read at boot). The format marker rises to 4
+        // object, one suffix read at boot). The format marker rises to 7
         // (WAL_SECTION_FORMAT) before the FIRST section a directory sees.
         self.fence.ensure_owner()?;
         // A torn trailer has no frame header. Lease-enforced writers seal
@@ -2718,6 +2718,8 @@ mod tests {
     /// Seal `segments` one-append segments into a tempdir WAL and return its
     /// path; shared by the summary-section tests.
     async fn seal_segments(dir: &tempfile::TempDir, segments: u32) -> PathBuf {
+        // As a server does before it opens the log.
+        crate::services::storage_format::ensure_data_format(dir.path()).unwrap();
         let wal_path = dir.path().join("sections.wal");
         let wal = FramedTableWalAppender::open(&wal_path).await.unwrap();
         wal.enable_segment_rotation(1);
@@ -3037,7 +3039,7 @@ mod tests {
         assert!(DmlLockGuard::validate_for_commit(std::slice::from_ref(&old)).await?);
         let batches = || {
             vec![StagedTableWrite {
-                table_schema: CatalogTableSchema::new("accounts"),
+                table_schema: CatalogTableSchema::new("accounts").with_object_id(42),
                 tenant_context: Some(TenantContext::for_tenant_id("tenant")),
                 mutations: vec![TableRecordMutation::new(
                     TableRecordMutationKind::Insert,

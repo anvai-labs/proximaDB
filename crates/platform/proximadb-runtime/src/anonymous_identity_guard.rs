@@ -14,11 +14,6 @@ mod tests {
     /// `file → (count, reason)`. Keep the reason specific.
     const ALLOWED: &[(&str, usize, &str)] = &[
         (
-            "crates/binding/proximadb-embedded/src/lib.rs",
-            1,
-            "embedded single-process library: no request tenant exists",
-        ),
-        (
             "crates/platform/proximadb-api/src/lib.rs",
             3,
             "unit tests of the API port wiring",
@@ -82,11 +77,6 @@ mod tests {
     /// paths resolve with `resolve_table_scoped` and the request tenant.
     const ALLOWED_UNSCOPED_RESOLVE: &[(&str, usize, &str)] = &[
         (
-            "crates/binding/proximadb-embedded/src/lib.rs",
-            1,
-            "embedded single-process library: no request tenant exists",
-        ),
-        (
             "crates/binding/proximadb-embedded/src/python_dataframe.rs",
             1,
             "embedded single-process library: no request tenant exists",
@@ -110,7 +100,7 @@ mod tests {
         ("src/services/ddl/mod.rs", 5, "unit tests"),
         (
             "src/services/dml/tests.rs",
-            28,
+            29,
             "unit tests; two resolve the statistics-cost table, and two the table their own \
              tenant-less statement wrote (INSERT … SELECT, a table replaced before COMMIT)",
         ),
@@ -186,7 +176,7 @@ mod tests {
         ),
         (
             "src/services/collection/manager.rs",
-            26,
+            29,
             "collection writer/reader internals including rename between two owner-derived keys; a request-scoped read goes through \
              resolve(CollectionScope::Tenant) and reads only that tenant's key (TD-COLLNAME-1); \
              the at-rest pass reads every row to write its byte figure (no request reaches it); \
@@ -194,8 +184,14 @@ mod tests {
         ),
         (
             "src/services/ddl/mod.rs",
-            7,
-            "namespace DDL scoped via tenant_scoped_namespace, and unit tests",
+            8,
+            "namespace DDL scoped via tenant_scoped_namespace; a drop compares its catalog with the \
+             default one and reads nothing from it; unit tests",
+        ),
+        (
+            "src/services/dml/mod.rs",
+            1,
+            "the startup sweep of primary-key claims, which name their table by its object id",
         ),
         (
             "src/services/dml/tests.rs",

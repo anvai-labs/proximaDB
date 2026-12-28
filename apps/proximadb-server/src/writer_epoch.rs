@@ -330,11 +330,7 @@ fn examine_deployment(
 /// storage whatever the WAL mode says: `object_store_serverless` moves only the
 /// vector WAL to the object store.
 fn relational_wal_path(config: &Config) -> PathBuf {
-    config
-        .server
-        .data_dir
-        .join("pgwire")
-        .join("canonical-records.wal")
+    proximadb::services::storage_format::canonical_wal_path(&config.server.data_dir)
 }
 
 /// Does the WAL root the writer will use resolve under the volume root?

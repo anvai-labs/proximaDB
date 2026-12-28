@@ -265,8 +265,8 @@ An append is attempted only when it is provably sound, and rewrites otherwise:
 * every carried file has exactly the columns this publication writes (a schema change since the
   last publication rewrites), carries the oid column (files from before slice 2a rewrite) and
   has oid statistics in every row group;
-* the change feed is read under the keys the writes use (`wal_collection_id`: the table's name
-  and, under `PROXIMADB_WAL_OBJECT_ID_KEY`, its `object_id`), taken from the table's own schema,
+* the change feed is read under the keys the writes use (the table's `object_id`,
+  `CatalogTableSchema::row_key`; until TD-ROWKEY-1 also its name), taken from the table's own schema,
   never by re-resolving its bare name (which would look in `default` and miss every
   object_id-keyed write of a table elsewhere);
 * the snapshot holds fewer than `APPEND_MAX_FILES` (64) files, so parts stay compacted and the

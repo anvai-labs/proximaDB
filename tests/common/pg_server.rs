@@ -355,6 +355,17 @@ impl TestPgServer {
         self.db.as_ref().expect("db alive until drop")
     }
 
+    /// The key of `table`'s rows in the log, the change feed and the published paths.
+    pub async fn table_row_key(&self, table: &str) -> String {
+        let catalogs = self.db().catalog_manager().expect("a catalog");
+        let resolved = catalogs
+            .resolve_table_scoped(table, Some("proximadb"))
+            .await;
+        let (catalog, id) = resolved.expect("a name");
+        let schema = catalog.get_table(&id).await.expect("the table");
+        schema.row_key().expect("its object id")
+    }
+
     /// Awaited shutdown, for harnesses that sequence server generations in one
     /// process (start → benchmark → shutdown → start) and need the shutdown to
     /// complete before proceeding. Consumes the server; the `Drop` impl then

@@ -92,6 +92,40 @@ with `0A000`; the first said `XX000`, the second
 returned no rows. An `INSERT` that leaves a `NOT NULL` column without a default empty is
 `23502`, not `XX000`.
 
+**Fixed (rows shared between tables):** two tables of one name in different namespaces of a tenant were one
+set of rows: an `INSERT` into `shop.orders` was seen in `blog.orders`, and dropping one emptied the other. A
+table with a `VECTOR` column outside the `default` namespace failed, or used the rows of its namesake in `default`. Each table
+has its own rows now. A `SELECT` that names two such tables reads each of them; it read the second as the first.
+`t` beside `public.t`, where a namespace `public` was created, is
+still read as one table there. Tenants never shared rows (TD-ROWKEY-1). An aggregate over a published table outside the
+`default` namespace answers; it failed with XX000.
+
+**Breaking (data directories):** a server does not start on a data directory that an earlier version wrote, release 0.7.0 and
+the 0.8.0 candidate included, whatever it holds. It says which version wrote it and changes none of its data. Start with an empty
+directory and load the data again. `PROXIMADB_WAL_OBJECT_ID_KEY` and
+`PROXIMADB_MATERIALIZE_OBJECT_ID_PATHS` are removed.
+
+**Changed (embedded library):** SQL runs as the library's configured tenant, else as the default tenant. A table that was made
+in a namespace of its own is not found under its old place.
+
+**Fixed (files left behind):** `DROP TABLE` over pgwire, REST SQL, gRPC and in the embedded
+library left the segment files of a table with a `VECTOR` column, or of a collection, on the disk
+or in the bucket. It deletes them now, as the collection delete
+of REST and gRPC does. `DROP NAMESPACE … CASCADE` still leaves them. Files of tables dropped before stay: delete them by hand. Files of an external
+catalog, files that a table only refers to, and a table's published or imported Parquet copy are
+kept, also with `PURGE`. pgwire and the embedded
+library answer with a warning when files are left; REST SQL and gRPC only log it (TD-CONN-1).
+
+**Changed (`DROP TABLE`):** a quoted name is exact, as in PostgreSQL: `DROP TABLE "Docs"` no longer
+drops `docs`. A list of tables is refused with `0A000`; before, only the first one was dropped and
+the answer said success. A drop fails, and removes nothing, when the table's catalog entry cannot be
+read or the collection was renamed or replaced meanwhile.
+
+**Fixed (catalog errors):** a catalog that cannot say whether a table exists was read as "it does
+not exist" when a name is resolved, in the check whether a tenant may see a collection, and for every
+error of a Unity, Polaris or Glue catalog. These now report the failure. A request that Polaris
+refuses for an expired token is repeated with its body, which was left out (a namespace delete is not repeated).
+
 **Fixed (lost rows):** `INSERT … SELECT` into a table with a `VECTOR` column, or into an
 SST, HELIX or NOVA collection, replaced the row that has a copied row's key and answered success. It is now
 refused with `23505` and writes nothing, like `INSERT … VALUES`. The 0.8.0 candidate

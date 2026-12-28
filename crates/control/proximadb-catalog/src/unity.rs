@@ -247,6 +247,22 @@ impl UnityCatalog {
         }
     }
 
+    /// Send an API request; a refusal is an error.
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<reqwest::Response> {
+        let mut request = self
+            .http_client
+            .request(method, format!("{}{}", self.api_url(), path));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        crate::accepted("Unity", request.send().await?).await
+    }
+
     /// Make an API request
     async fn api_request<T: for<'de> Deserialize<'de>>(
         &self,
@@ -254,24 +270,7 @@ impl UnityCatalog {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<T> {
-        let url = format!("{}{}", self.api_url(), path);
-
-        let mut request = self.http_client.request(method, &url);
-
-        if let Some(b) = body {
-            request = request.json(&b);
-        }
-
-        let response = request.send().await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_body = response.text().await.unwrap_or_default();
-            return Err(anyhow!("Unity API error ({}): {}", status, error_body));
-        }
-
-        let result: T = response.json().await?;
-        Ok(result)
+        Ok(self.send(method, path, body).await?.json().await?)
     }
 
     /// Make an API request that returns no content
@@ -281,23 +280,7 @@ impl UnityCatalog {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<()> {
-        let url = format!("{}{}", self.api_url(), path);
-
-        let mut request = self.http_client.request(method, &url);
-
-        if let Some(b) = body {
-            request = request.json(&b);
-        }
-
-        let response = request.send().await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_body = response.text().await.unwrap_or_default();
-            return Err(anyhow!("Unity API error ({}): {}", status, error_body));
-        }
-
-        Ok(())
+        self.send(method, path, body).await.map(drop)
     }
 }
 
@@ -421,13 +404,10 @@ impl Catalog for UnityCatalog {
 
         let path = format!("/schemas/{}.{}", catalog_name, schema_name);
 
-        match self
-            .api_request::<UnitySchemaInfo>(reqwest::Method::GET, &path, None)
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(_) => Ok(false),
-        }
+        crate::found(
+            self.api_request::<UnitySchemaInfo>(reqwest::Method::GET, &path, None)
+                .await,
+        )
     }
 
     async fn get_namespace(&self, namespace: &[String]) -> Result<CatalogNamespace> {
@@ -617,13 +597,9 @@ impl Catalog for UnityCatalog {
             catalog_name, schema_name, identifier.name
         );
 
-        match self
-            .api_request::<UnityTableInfo>(reqwest::Method::GET, &path, None)
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(_) => Ok(false),
-        }
+        let table: Result<UnityTableInfo> =
+            self.api_request(reqwest::Method::GET, &path, None).await;
+        crate::found(table)
     }
 
     async fn get_table(&self, identifier: &TableIdentifier) -> Result<CatalogTableSchema> {
@@ -860,6 +836,25 @@ impl Catalog for UnityCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the catalog's "not found" says that something is not there.
+    #[tokio::test]
+    async fn a_table_or_namespace_is_absent_only_when_the_catalog_says_so() {
+        crate::absent_only_when_said(async |url| {
+            let config = UnityCatalogConfig {
+                workspace_url: url,
+                token: "t".to_string(),
+                catalog_name: "main".to_string(),
+                metastore_id: String::new(),
+                use_external_locations: false,
+            };
+            let cache = Arc::new(CatalogCache::new(8, 60));
+            UnityCatalog::new("c".to_string(), config, cache)
+                .await
+                .expect("catalog")
+        })
+        .await;
+    }
 
     #[test]
     fn test_unity_type_conversion() {

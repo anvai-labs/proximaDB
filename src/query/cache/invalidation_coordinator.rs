@@ -199,6 +199,17 @@ impl Default for CacheInvalidationCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::search::VectorFreshnessMode;
+    use crate::query::cache::query_result_cache::{QueryKey, StructuralKey};
+
+    #[derive(Clone)]
+    struct DummyCacheable;
+    impl CacheableResult for DummyCacheable {
+        fn estimated_size_bytes(&self) -> usize {
+            1
+        }
+    }
+
     use crate::observability::search_plan_trace::{FilterStrategy, IndexRoute};
     use crate::query::cache::batch_group::{BatchGroupCache, GroupEntry, GroupKey};
     use crate::query::cache::plan_cache::{PlanCacheKey, digest_predicates};
@@ -361,18 +372,6 @@ mod tests {
     async fn result_cache_invalidation_is_tenant_scoped() {
         // Attach a structurally tenant-keyed result cache and confirm the
         // coordinator fan-out drops only the (tenant, collection) entries.
-        use crate::core::search::VectorFreshnessMode;
-        use crate::query::cache::query_result_cache::{
-            CacheableResult, QueryKey, QueryResultCache, StructuralKey,
-        };
-
-        #[derive(Clone)]
-        struct DummyCacheable;
-        impl CacheableResult for DummyCacheable {
-            fn estimated_size_bytes(&self) -> usize {
-                1
-            }
-        }
 
         let cache = Arc::new(QueryResultCache::<DummyCacheable>::with_defaults());
         let key_a = StructuralKey::new("tenant-a", "public", QueryKey::from_sql("SELECT 1"));
@@ -410,57 +409,39 @@ mod tests {
         );
     }
 
+    /// The read side registers `olap_dependency_key` of each table; the write side must
+    /// drop the entry for every spelling of the table, and for the bare name, which is
+    /// all a transaction's commit knows.
     #[tokio::test]
-    async fn write_side_table_name_normalizes_to_read_side_dep() {
-        // Pin the read↔write normalization match-up: the read path registers a
-        // cached entry's dependency under `normalize_table_key(raw)` (the
-        // `snapshot.tables` keys); the write path
-        // (`invalidate_olap_result_cache_for`) must apply the SAME
-        // `normalize_table_key` to the raw parsed table name or invalidation
-        // silently never fires for any quoted/qualified/mixed-case table.
-        use crate::core::search::VectorFreshnessMode;
-        use crate::query::cache::query_result_cache::{
-            CacheableResult, QueryKey, QueryResultCache, StructuralKey,
-        };
-        use crate::query::execution::normalize_table_key;
+    async fn a_write_drops_the_cached_results_over_its_table_in_any_spelling() {
+        use crate::query::cache::olap::{invalidate_olap_dependency, olap_dependency_key};
 
-        #[derive(Clone)]
-        struct DummyCacheable;
-        impl CacheableResult for DummyCacheable {
-            fn estimated_size_bytes(&self) -> usize {
-                1
-            }
-        }
-
-        // Sanity: the normalizer lowercases + de-qualifies (the contract the
-        // match-up depends on).
-        assert_eq!(normalize_table_key(r#""public"."Orders""#), "orders");
-
-        let cache = Arc::new(QueryResultCache::<DummyCacheable>::with_defaults());
-        // Read side registers the dependency under the NORMALIZED name.
-        let key = StructuralKey::new("t", "public", QueryKey::from_sql("SELECT * FROM Orders"));
-        cache
-            .insert_fresh(
-                key.clone(),
-                DummyCacheable,
-                vec![normalize_table_key("Orders")],
-                Some(1),
-            )
-            .expect("insert");
-
-        let coord = CacheInvalidationCoordinator::empty().with_result_cache(cache.clone());
-        // Write side passes the RAW parsed name; the production helper
-        // normalizes before reaching the coordinator. Simulate that here.
-        let raw_write_name = r#""public"."Orders""#;
-        let s = coord
-            .invalidate_collection("t", &normalize_table_key(raw_write_name), &[])
-            .await;
-        assert_eq!(s.result_cache_entries, 1, "raw write name must evict");
-        assert!(
+        for (read, written) in [
+            ("Orders", r#""public"."Orders""#),
+            ("shop.orders", "shop.orders"),
+            ("shop.orders", "orders"),
+            (r#""Shop".orders"#, "Orders"),
+            (r#""a.b""#, r#""a.b""#),
+        ] {
+            let cache = Arc::new(QueryResultCache::<DummyCacheable>::with_defaults());
+            let key = StructuralKey::new("t", "public", QueryKey::from_sql("SELECT 1"));
             cache
-                .get_fresh(&key, &VectorFreshnessMode::StaleOk, 0)
-                .is_none()
-        );
+                .insert_fresh(
+                    key.clone(),
+                    DummyCacheable,
+                    vec![olap_dependency_key(read)],
+                    Some(1),
+                )
+                .expect("insert");
+            let coord = CacheInvalidationCoordinator::empty().with_result_cache(cache.clone());
+            invalidate_olap_dependency(&coord, "t", written).await;
+            assert!(
+                cache
+                    .get_fresh(&key, &VectorFreshnessMode::StaleOk, 0)
+                    .is_none(),
+                "a write to {written} must drop a result over {read}"
+            );
+        }
     }
 
     // Bind one cache key digest to a stable u64 so the coordinator tests

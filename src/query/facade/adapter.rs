@@ -1070,7 +1070,9 @@ pub async fn try_sql_write_dispatch(
                             return e;
                         }
                         anyhow!("DDL failed: {e}")
-                    })?;
+                    })?
+                    .finished()
+                    .await;
                 return Ok(Some(result.affected_count as u64));
             }
             Ok(None) => {}

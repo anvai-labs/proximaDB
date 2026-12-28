@@ -1599,7 +1599,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
      whatever the catalog says (see the index-persistence row above). The opt-in
      layouts are read by their builders' inverses: an index under the catalog's
      `indexes/{projection}/` layout (`PROXIMADB_INDEX_CATALOG_PATHS`) by the root it lies
-     under, a MATERIALIZEd table keyed by object id (`PROXIMADB_MATERIALIZE_OBJECT_ID_PATHS`)
+     under, a MATERIALIZEd table, which is keyed by object id (always since 2026-12-27, TD-ROWKEY-1),
      as `data/{tenant}/…`. A key whose tenant segment decodes to two admissible tenants
      (`AmbiguousTenantEncoding`), a graph payload that reads both as a default-tenant and a
      named graph (`AmbiguousGraphScope`), and a key that reads both as tenant-named and as a

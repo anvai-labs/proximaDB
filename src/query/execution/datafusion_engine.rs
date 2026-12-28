@@ -6,13 +6,13 @@ use crate::query::execution::arrow_rows::{
     record_batches_to_pipeline_result,
 };
 #[cfg(feature = "datafusion-integration")]
-use crate::query::execution::engine::normalize_table_key;
-#[cfg(feature = "datafusion-integration")]
 use crate::query::execution::engine::{ExecutionControls, RowLimitMode};
 use crate::query::execution::engine::{
     ExecutionEngine, ExecutionError, ExecutionPipelineResult, ExecutionStreamResult,
     QueryExecutionContext,
 };
+#[cfg(feature = "datafusion-integration")]
+use crate::query::execution::engine::{normalize_table_key, table_reference};
 use async_trait::async_trait;
 #[cfg(feature = "datafusion-integration")]
 use futures::{StreamExt, stream};
@@ -309,7 +309,7 @@ impl DataFusionLocalEngine {
                     Some(policy) => wrap_parquet_provider_with_abac(name, table, policy)?,
                     None => table,
                 };
-            ctx.register_table(name, provider).map_err(|e| {
+            register_in_schema(&ctx, name, provider).map_err(|e| {
                 ExecutionError::Context(format!("register object-store parquet table {name}: {e}"))
             })?;
         }
@@ -344,7 +344,7 @@ impl DataFusionLocalEngine {
                 {
                     let provider =
                         crate::query::execution::layer_a::LayerATableProvider::new(snapshot);
-                    ctx.register_table(name.as_str(), std::sync::Arc::new(provider))
+                    register_in_schema(&ctx, name.as_str(), std::sync::Arc::new(provider))
                         .map_err(|e| {
                             ExecutionError::Context(format!("register native table {name}: {e}"))
                         })?;
@@ -391,10 +391,9 @@ impl DataFusionLocalEngine {
                         .map_err(|e| {
                             ExecutionError::Context(format!("native table memtable {name}: {e}"))
                         })?;
-                ctx.register_table(name.as_str(), std::sync::Arc::new(mem))
-                    .map_err(|e| {
-                        ExecutionError::Context(format!("register native table {name}: {e}"))
-                    })?;
+                register_in_schema(&ctx, name.as_str(), std::sync::Arc::new(mem)).map_err(|e| {
+                    ExecutionError::Context(format!("register native table {name}: {e}"))
+                })?;
                 tracing::debug!(
                     target: "proximadb::compute_route",
                     table = %name,
@@ -423,12 +422,7 @@ impl DataFusionLocalEngine {
         for (name, reference) in context
             .parquet_tables
             .iter()
-            .map(|(name, _)| {
-                (
-                    name,
-                    datafusion::common::TableReference::from(name.as_str()),
-                )
-            })
+            .map(|(name, _)| (name, table_reference(name)))
             .chain(context.pinned_external_tables.iter().map(|(name, _)| {
                 (
                     name,
@@ -535,7 +529,7 @@ impl DataFusionLocalEngine {
                     && let Some(native) = context.native_tables.as_ref()
                 {
                     for name in native.tables.values() {
-                        if let Ok(provider) = ctx.table_provider(name.as_str()).await {
+                        if let Ok(provider) = ctx.table_provider(table_reference(name)).await {
                             spellings.insert(
                                 normalize_table_key(name),
                                 std::sync::Arc::new(RelationalSchema::new(
@@ -1651,6 +1645,28 @@ fn wrap_parquet_provider_with_abac(
     })
 }
 
+/// Register a table under the name a statement writes. `shop.orders` needs the
+/// schema `shop` in this query's own catalog, which starts with the default one only.
+#[cfg(feature = "datafusion-integration")]
+fn register_in_schema(
+    ctx: &datafusion::prelude::SessionContext,
+    name: &str,
+    provider: std::sync::Arc<dyn datafusion::datasource::TableProvider>,
+) -> datafusion::error::Result<()> {
+    let reference = table_reference(name);
+    if let (Some(schema), Some(catalog)) = (
+        reference.schema(),
+        ctx.catalog(&ctx.state().config().options().catalog.default_catalog),
+    ) && catalog.schema(schema).is_none()
+    {
+        catalog.register_schema(
+            schema,
+            std::sync::Arc::new(datafusion::catalog::MemorySchemaProvider::new()),
+        )?;
+    }
+    ctx.register_table(reference, provider).map(|_| ())
+}
+
 #[cfg(feature = "datafusion-integration")]
 async fn register_merged_olap_table(
     ctx: &datafusion::prelude::SessionContext,
@@ -1679,7 +1695,7 @@ async fn register_merged_olap_table(
         .await
         .map_err(|e| ExecutionError::Context(format!("olap-merge denied base open {name}: {e}")))?;
         let provider = wrap_parquet_provider_with_abac(name, base, policy)?;
-        ctx.register_table(name, provider).map_err(|e| {
+        register_in_schema(ctx, name, provider).map_err(|e| {
             ExecutionError::Context(format!("olap-merge denied register {name}: {e}"))
         })?;
         return Ok(());
@@ -1707,7 +1723,7 @@ async fn register_merged_olap_table(
             Some(policy) => wrap_parquet_provider_with_abac(name, base, policy)?,
             None => base,
         };
-        ctx.register_table(name, provider).map_err(|e| {
+        register_in_schema(ctx, name, provider).map_err(|e| {
             ExecutionError::Context(format!("olap-merge bare register {name}: {e}"))
         })?;
         return Ok(());
@@ -1781,7 +1797,7 @@ async fn register_merged_olap_table(
         Some(policy) => wrap_parquet_provider_with_abac(name, Arc::new(merged), policy)?,
         None => Arc::new(merged),
     };
-    ctx.register_table(name, provider)
+    register_in_schema(ctx, name, provider)
         .map_err(|e| ExecutionError::Context(format!("olap-merge register {name}: {e}")))?;
     Ok(())
 }

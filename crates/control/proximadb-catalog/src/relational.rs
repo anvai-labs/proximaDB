@@ -470,7 +470,7 @@ impl CatalogRow {
         let mut record = ProximaRecord {
             oid: record_id.clone(),
             local_id: Some(record_id),
-            variation_id: Some(schema.name.clone()),
+            variation_id: schema.row_key(),
             tenant_id: options.tenant_id.clone().unwrap_or_default(),
             origin: options.origin.clone(),
             actor: options.actor.clone(),
@@ -1282,7 +1282,7 @@ mod tests {
             .expect("row should validate");
         let record = row
             .to_proxima_record(
-                &users_schema(),
+                &users_schema().with_object_id(42),
                 &RelationalRecordOptions {
                     method: Some("sql_dml".to_string()),
                     created_at_ns: Some(123),
@@ -1292,7 +1292,7 @@ mod tests {
             .expect("row should project to record");
 
         assert_eq!(record.oid, "42");
-        assert_eq!(record.variation_id.as_deref(), Some("users"));
+        assert_eq!(record.variation_id.as_deref(), Some("42"));
         assert_eq!(record.method.as_deref(), Some("sql_dml"));
         assert_eq!(record.created_at_ns, 123);
         assert_eq!(record.updated_at_ns, 123);

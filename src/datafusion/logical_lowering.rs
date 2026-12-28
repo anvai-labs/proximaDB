@@ -164,21 +164,12 @@ fn lower<'a>(
         match node {
             LogicalNode::Scan { table, .. } => {
                 // Resolve the registered table provider by name and build a scan over it.
-                // Tables register under their normalized key (lowercase, unquoted), so a
-                // differently-cased or quoted query spelling retries folded (TD-OLAP-18).
-                let (provider, scan_name) = match ctx.table_provider(table.name.as_str()).await {
-                    Ok(p) => (p, table.name.clone()),
-                    Err(e) => {
-                        let folded = table.name.trim_matches('"').to_ascii_lowercase();
-                        if folded == table.name {
-                            return Err(e);
-                        }
-                        let p = ctx.table_provider(folded.as_str()).await.map_err(|_| e)?;
-                        (p, folded)
-                    }
-                };
+                // The engine registers a table under the same reference, whatever its
+                // spelling in the statement (TD-OLAP-18).
+                let reference = crate::query::execution::table_reference(&table.name);
+                let provider = ctx.table_provider(reference.clone()).await?;
                 let source = datafusion::datasource::provider_as_source(provider);
-                LogicalPlanBuilder::scan(scan_name.as_str(), source, None)?.build()
+                LogicalPlanBuilder::scan(reference, source, None)?.build()
             }
             LogicalNode::Filter { input, predicate } => {
                 let input = lower(ctx, input).await?;

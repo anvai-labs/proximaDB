@@ -106,7 +106,7 @@ async fn spill_segments_round_trip_on_object_store() -> Result<()> {
         url: url.clone(),
         filesystem: filesystem.clone(),
     };
-    let schema = CatalogTableSchema::new("orders");
+    let schema = CatalogTableSchema::new("orders").with_object_id(42);
     let tenant = TenantContext::for_tenant_id("tenant-a");
     let snapshot = |store: DirectWalTableRecordStore| {
         let (schema, tenant) = (schema.clone(), tenant.clone());
@@ -132,10 +132,10 @@ async fn spill_segments_round_trip_on_object_store() -> Result<()> {
             CanonicalWalEntry::new(
                 index + 1,
                 CanonicalOperation::RecordUpsert {
-                    collection_id: "orders".to_owned(),
+                    collection_id: "42".to_owned(),
                     record: Box::new(ProximaRecord {
                         oid: format!("r{index}"),
-                        variation_id: Some("orders".to_owned()),
+                        variation_id: Some("42".to_owned()),
                         ..Default::default()
                     }),
                     projections: Vec::new(),
@@ -146,7 +146,7 @@ async fn spill_segments_round_trip_on_object_store() -> Result<()> {
         .await?;
     let written = snapshot(first).await?.view.segments.clone();
     assert!(!written.is_empty(), "rows past the threshold must spill");
-    let prefix = format!("{url}/tenant-a/orders/");
+    let prefix = format!("{url}/tenant-a/42/");
     assert!(
         written.iter().all(|path| path.starts_with(&prefix)),
         "segments under {prefix}: {written:?}"

@@ -3,10 +3,9 @@
 
 //! TD-OLAP-17 fast path: a never-written collection must not decode the WAL.
 //!
-//! The OLAP delta merge probes both the name-keyed and the object_id-keyed WAL
-//! collection (ADR-031 dual-read). The object_id key is never written, so before
-//! this fix its watermark was `None` ("unknown") and the whole canonical WAL was
-//! decoded for every table on every query.
+//! The OLAP delta merge asks for the changes of every table that a query reads. The
+//! watermark of a table without writes was `None` ("unknown") before this fix, and the
+//! whole canonical WAL was decoded for it on every query.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

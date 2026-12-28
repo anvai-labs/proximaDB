@@ -32,7 +32,7 @@ use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstrai
 use proximadb_catalog::{
     CatalogPhysicalFormat, CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile,
 };
-use proximadb_records::chunked::{RecordChunkStream, merge_newest_wins, once_then_chunks};
+use proximadb_records::chunked::{RecordChunkStream, once_then_chunks};
 use proximadb_records::{
     ProximaRecord, ProximaTreeNode, RecordKey, RecordScanOptions, RecordScanPredicate,
     RecordStorage,
@@ -751,7 +751,7 @@ pub(crate) fn object_store_write_base_path(
 
     let dr_path = crate::storage::trait_components::path_resolver::DrPathBuilder::build(
         &mock_namespace,
-        &schema.name,
+        &table_row_key(schema)?,
     )?;
 
     Ok(dr_path.root_prefix())
@@ -872,12 +872,12 @@ fn reconstruct_oid(record: &ProximaRecord, schema: &CatalogTableSchema) -> Strin
 /// single canonical inverse converter
 /// ([`proxima_arrow::record_batch_to_proxima_records`], the inverse of
 /// `proxima_records_to_record_batch`), then stamp the catalog-derived identity:
-/// `oid` recovered from the primary key and `variation_id` from the table name.
+/// `oid` recovered from the primary key and `variation_id`, the table's row key.
 fn record_batch_to_records(batch: &RecordBatch, schema: &CatalogTableSchema) -> Vec<ProximaRecord> {
     let mut records = proxima_arrow::record_batch_to_proxima_records(batch);
     for record in &mut records {
         record.oid = reconstruct_oid(record, schema);
-        record.variation_id = Some(schema.name.clone());
+        record.variation_id = schema.row_key();
     }
     records
 }
@@ -1453,28 +1453,15 @@ pub(crate) fn unix_now_ns() -> i64 {
         .unwrap_or(0)
 }
 
-/// Mandate #16a: whether `key` holds a LIVE row in `partition` (or the
-/// legacy cutover partition). A dead copy (TTL-expired) does not occupy the
+/// Mandate #16a: whether `key` holds a LIVE row in `partition`. A dead copy (TTL-expired) does not occupy the
 /// key, so an INSERT over it is not a conflict and an UPDATE of it finds
 /// nothing (TD-DML-3).
-async fn live_row_present(
-    partition: &Arc<dyn RecordStorage>,
-    legacy: Option<&Arc<dyn RecordStorage>>,
-    key: &RecordKey,
-) -> Result<bool> {
+async fn live_row_present(partition: &Arc<dyn RecordStorage>, key: &RecordKey) -> Result<bool> {
     let now_ns = unix_now_ns();
-    // The primary partition wins when it holds the key at all (a dead primary
-    // copy shadows an older legacy one), exactly as the reads resolve it.
-    if let Some(record) = partition.get_record(key).await? {
-        return Ok(!record.is_dead(now_ns));
-    }
-    Ok(match legacy {
-        Some(legacy) => legacy
-            .get_record(key)
-            .await?
-            .is_some_and(|record| !record.is_dead(now_ns)),
-        None => false,
-    })
+    Ok(partition
+        .get_record(key)
+        .await?
+        .is_some_and(|record| !record.is_dead(now_ns)))
 }
 
 /// One unique column set plus the candidate tuples a write intends to insert
@@ -1501,28 +1488,14 @@ pub struct UniqueConflict {
     pub oid: String,
 }
 
-/// Canonical comparable-text rendering of a scalar `ProximaValue` for UNIQUE/PK
-/// tuple comparison and predicate evaluation. Shared by the record store and
-/// `DmlService` so the value seen at write time (index maintenance) matches the
-/// value seen at check time.
-///
-/// ADR-031 O2: master gate for keying the WAL `collection_id` by the stable
-/// `object_id` (default OFF). Mixed-read-safe — readers dual-read (name OR id), so
-/// this rolls out per-writer/per-deployment without a flag-day cutover.
-fn wal_object_id_keying_enabled() -> bool {
-    std::env::var("PROXIMADB_WAL_OBJECT_ID_KEY")
-        .ok()
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"))
-}
-
-/// The WAL `collection_id` for a table: the stable `object_id` (decimal text) when
-/// `object_id_keying` is on and the table carries one, else the bare name (legacy).
-/// Pure (gate passed in) so it unit-tests without touching the process env.
-fn wal_collection_id(table_schema: &CatalogTableSchema, object_id_keying: bool) -> String {
-    if object_id_keying && let Some(oid) = table_schema.object_id {
-        return oid.to_string();
-    }
-    table_schema.name.clone()
+/// [`CatalogTableSchema::row_key`], which a table that holds rows here must have.
+pub(crate) fn table_row_key(table_schema: &CatalogTableSchema) -> Result<String> {
+    table_schema.row_key().ok_or_else(|| {
+        anyhow!(
+            "table '{}' has no object id in the catalog, so it cannot hold rows here",
+            table_schema.name
+        )
+    })
 }
 
 /// Count rows the canonical record WAL has accepted in `ingested_bytes_total`:
@@ -1558,52 +1531,10 @@ fn count_ingested_rows(
     );
 }
 
-/// ADR-031 O3: the in-memory record partition / index key(s) for a table, kept in
-/// LOCKSTEP with the WAL `collection_id` (same gate) so recovery — which routes
-/// replayed entries by their stamped `collection_id` — lands records in the same
-/// partition the live path reads. Returns `(primary, legacy)`:
-/// - gate ON and the table carries an `object_id` ⇒ `primary` = the oid (decimal,
-///   == [`wal_collection_id`]), `legacy` = `Some(name)`. Records written before the
-///   flip live under the name key; the read path dual-reads and writes
-///   migrate-on-touch (memtable deletes don't tombstone, so a stale legacy copy
-///   would otherwise resurrect). Mixed-read-safe across the flip.
-/// - otherwise ⇒ `(name, None)` — today's behavior, byte-identical, zero overhead.
-///
-/// `primary` always equals `wal_collection_id(table_schema, gate)`, so the memtable,
-/// its indexes, and the WAL are keyed identically within a gate state.
-pub(crate) fn memtable_partition_keys(
-    table_schema: &CatalogTableSchema,
-) -> (String, Option<String>) {
-    let keying = wal_object_id_keying_enabled();
-    let primary = wal_collection_id(table_schema, keying);
-    let legacy = if keying && primary != table_schema.name {
-        Some(table_schema.name.clone())
-    } else {
-        None
-    };
-    (primary, legacy)
-}
-
-/// Merge a primary + legacy partition scan during an oid cutover: the primary
-/// (post-flip) partition wins on `oid` collisions, then the union is truncated to
-/// `limit`. With the gate off there is no legacy partition and this is never called.
-fn merge_scan_primary_wins(
-    mut primary: Vec<ProximaRecord>,
-    legacy: Vec<ProximaRecord>,
-    limit: Option<usize>,
-) -> Vec<ProximaRecord> {
-    let seen: std::collections::HashSet<String> = primary.iter().map(|r| r.oid.clone()).collect();
-    for record in legacy {
-        if !seen.contains(&record.oid) {
-            primary.push(record);
-        }
-    }
-    if let Some(limit) = limit {
-        primary.truncate(limit);
-    }
-    primary
-}
-
+/// Canonical comparable-text rendering of a scalar `ProximaValue` for UNIQUE/PK
+/// tuple comparison and predicate evaluation. Shared by the record store and
+/// `DmlService` so the value seen at write time (index maintenance) matches the
+/// value seen at check time.
 pub(crate) fn proxima_value_to_unique_text(value: &proximadb_data_model::ProximaValue) -> String {
     use proximadb_data_model::ProximaValue;
     match value {
@@ -2136,6 +2067,21 @@ impl VectorOpsTableRecordStore {
     }
 }
 
+/// The collection that holds a vector table's rows: the one its own catalog entry
+/// records. The name is no answer, another schema's table can have it too.
+fn table_collection_id(table_schema: &CatalogTableSchema) -> Result<&str> {
+    table_schema
+        .properties
+        .get("collection.id")
+        .map(String::as_str)
+        .ok_or_else(|| {
+            anyhow!(
+                "Collection not found: table '{}' has none",
+                table_schema.name
+            )
+        })
+}
+
 #[async_trait]
 impl TableRecordStore for VectorOpsTableRecordStore {
     /// TD-DML-3: the full envelope from the vector store (dead copies
@@ -2149,7 +2095,11 @@ impl TableRecordStore for VectorOpsTableRecordStore {
     ) -> Result<RecordEnvelopeLookup> {
         Ok(RecordEnvelopeLookup::classify(
             self.vector_ops
-                .get_record_envelope_with_tenant_context(&table_schema.name, key, tenant_context)
+                .get_record_envelope_with_tenant_context(
+                    table_collection_id(table_schema)?,
+                    key,
+                    tenant_context,
+                )
                 .await?,
         ))
     }
@@ -2185,7 +2135,7 @@ impl TableRecordStore for VectorOpsTableRecordStore {
         let result = self
             .vector_ops
             .write_records_with_tenant_context(
-                &table_schema.name,
+                table_collection_id(table_schema).map_err(rejected_before_append)?,
                 records,
                 &new_ids,
                 tenant_context,
@@ -2196,7 +2146,7 @@ impl TableRecordStore for VectorOpsTableRecordStore {
 
     async fn get_by_key(
         &self,
-        _table_schema: &CatalogTableSchema,
+        table_schema: &CatalogTableSchema,
         request: TableRecordGetRequest,
         tenant_context: Option<&TenantContext>,
         #[cfg(feature = "abac-policy")] _read_context: &ReadContext,
@@ -2204,7 +2154,7 @@ impl TableRecordStore for VectorOpsTableRecordStore {
         self.vector_ops
             .get_record_with_tenant_context(
                 RichRecordGetRequest {
-                    collection_id: request.table_id,
+                    collection_id: table_collection_id(table_schema)?.to_string(),
                     record_id: request.key,
                     include_vector: request.include_vector,
                     include_props: request.include_props,
@@ -2224,7 +2174,7 @@ impl TableRecordStore for VectorOpsTableRecordStore {
     ) -> Result<TableRecordScanResponse> {
         self.vector_ops
             .scan_records_with_tenant_context(
-                &table_schema.name,
+                table_collection_id(table_schema)?,
                 request.limit,
                 request.include_vector,
                 request.include_props,
@@ -2293,7 +2243,7 @@ impl RecordStorageTableRecordStore {
     /// membership (`variation_id`) and vector/prop stripping as `scan_records`.
     fn partition_chunks(
         storage: Arc<dyn RecordStorage>,
-        table_name: String,
+        table_schema: CatalogTableSchema,
         request: &TableRecordScanRequest,
         chunk_rows: usize,
         tenant_id: Option<String>,
@@ -2307,12 +2257,7 @@ impl RecordStorageTableRecordStore {
             .scan_record_chunks(options, chunk_rows)
             .filter_map(move |chunk| {
                 let chunk = chunk.map(|mut records| {
-                    records.retain(|record| {
-                        record
-                            .variation_id
-                            .as_deref()
-                            .is_none_or(|variation| variation == table_name)
-                    });
+                    records.retain(|record| table_schema.owns_row(record.variation_id.as_deref()));
                     for record in &mut records {
                         if !include_vector {
                             record.embeddings.clear();
@@ -2349,7 +2294,7 @@ impl TableRecordStore for RecordStorageTableRecordStore {
 
             match kind {
                 TableRecordMutationKind::Insert => {
-                    if live_row_present(&self.storage, None, &key).await? {
+                    if live_row_present(&self.storage, &key).await? {
                         return Ok(TableRecordWriteResult::failure(
                             format!(
                                 "Record '{}' already exists in table '{}'",
@@ -2422,13 +2367,7 @@ impl TableRecordStore for RecordStorageTableRecordStore {
     ) -> Result<TableRecordScanResponse> {
         let options = table_scan_options(&request, tenant_context);
         let mut records = self.storage.scan_records_with_options(options).await?;
-        records.retain(|record| {
-            record
-                .variation_id
-                .as_deref()
-                .map(|variation| variation == table_schema.name)
-                .unwrap_or(true)
-        });
+        records.retain(|record| table_schema.owns_row(record.variation_id.as_deref()));
         truncate_and_project_scan(&mut records, &request);
         Ok(records)
     }
@@ -2442,7 +2381,7 @@ impl TableRecordStore for RecordStorageTableRecordStore {
     ) -> RecordChunkStream<'static> {
         Self::partition_chunks(
             self.storage.clone(),
-            table_schema.name,
+            table_schema,
             &request,
             chunk_rows,
             tenant_context.map(|t| t.tenant_id),
@@ -2462,14 +2401,9 @@ impl TableRecordStore for RecordStorageTableRecordStore {
         // Fold the table-membership (variation_id) check INTO the pushed-down
         // predicate so the store's early-stop counts only fully-matching rows —
         // a post-scan retain would under-return against the limit.
-        let table_name = table_schema.name.as_str();
         let combined = |record: &ProximaRecord| {
-            let belongs = record
-                .variation_id
-                .as_deref()
-                .map(|variation| variation == table_name)
-                .unwrap_or(true);
-            belongs && predicate.is_none_or(|p| p(record))
+            table_schema.owns_row(record.variation_id.as_deref())
+                && predicate.is_none_or(|p| p(record))
         };
         let mut records = self
             .storage
@@ -2691,7 +2625,7 @@ impl TableSecondaryIndex {
 }
 
 /// Catalog schemas the spill partitions encode with, keyed like the partitions
-/// (`(tenant, collection key)`). Filled by `partitions_for` on every write —
+/// (`(tenant, collection key)`). Filled by `partition_of` on every write —
 /// the one place the schema is in hand — and read by a partition at each flush
 /// through its [`SpillSchemaSource`](crate::services::record_spill::SpillSchemaSource).
 ///
@@ -3252,8 +3186,8 @@ impl DirectWalTableRecordStore {
         };
         let mut seeded = 0;
         for schema in schemas {
-            let (primary, legacy) = memtable_partition_keys(schema);
-            for key in std::iter::once(primary).chain(legacy) {
+            // A table without an object id holds no rows here.
+            if let Ok(key) = table_row_key(schema) {
                 hints.seed(&key, schema);
                 seeded += 1;
             }
@@ -3423,7 +3357,6 @@ impl DirectWalTableRecordStore {
         &self,
         table_schema: &CatalogTableSchema,
         partition: &Arc<dyn RecordStorage>,
-        legacy_partition: Option<&Arc<dyn RecordStorage>>,
         index_key: &(String, String),
         storage_actions: Vec<(TableRecordMutationKind, ProximaRecord)>,
         lsns: Option<&[u64]>,
@@ -3484,32 +3417,12 @@ impl DirectWalTableRecordStore {
                         };
                         record_ids.push(written.oid);
                     }
-                    // ADR-031 O3 migrate-on-write: drain any pre-flip copy from the
-                    // legacy name-keyed partition so it can't resurrect on a later
-                    // dual-read (memtable deletes don't tombstone). No-op when absent.
-                    if let Some(legacy) = &legacy_partition {
-                        legacy.delete_record(&key).await?;
-                    }
                 }
                 TableRecordMutationKind::Delete => {
                     match lsn {
                         Some(lsn) => partition.delete_record_at_lsn(&key, lsn).await?,
                         None => partition.delete_record(&key).await?,
                     };
-                    // Delete from BOTH partitions during the cutover window. The
-                    // legacy copy's delete is not this WAL entry's (replay routes
-                    // it to the primary), so it stays untracked: a tracked one
-                    // would let truncation drop the only evidence of it.
-                    //
-                    // Known cost, cutover only (`PROXIMADB_WAL_OBJECT_ID_KEY`,
-                    // default off): once the legacy partition has segments,
-                    // these untracked tombstones make the record tier refuse
-                    // truncation until that partition flushes them. The WAL
-                    // grows; nothing is lost. Finish the cutover (or flush the
-                    // legacy partitions) to let truncation resume.
-                    if let Some(legacy) = &legacy_partition {
-                        legacy.delete_record(&key).await?;
-                    }
                     if maintain_index
                         && let Some(index) = self.unique_index.write().get_mut(index_key)
                     {
@@ -3537,30 +3450,17 @@ impl DirectWalTableRecordStore {
         Ok(record_ids)
     }
 
-    /// ADR-031 O3: the primary record partition for a table, plus — during an oid
-    /// cutover with pre-flip data resident — the legacy name-keyed partition, so the
-    /// hot path is mixed-read-safe (dual-read + migrate-on-write). With the gate off,
-    /// `legacy` is `None` and this is exactly [`Self::partition`] by name.
-    fn partitions_for(
+    /// The partition that holds a table's rows ([`table_row_key`]).
+    fn partition_of(
         &self,
         tenant_id: &str,
         table_schema: &CatalogTableSchema,
-    ) -> (Arc<dyn RecordStorage>, Option<Arc<dyn RecordStorage>>) {
-        let (primary, legacy) = memtable_partition_keys(table_schema);
+    ) -> Result<Arc<dyn RecordStorage>> {
+        let key = table_row_key(table_schema)?;
         if let Some(hints) = &self.schema_hints {
-            hints.note(tenant_id, &primary, table_schema);
-            if let Some(legacy) = &legacy {
-                hints.note(tenant_id, legacy, table_schema);
-            }
+            hints.note(tenant_id, &key, table_schema);
         }
-        let primary_partition = self.partition(tenant_id, &primary);
-        let legacy_partition = legacy
-            .map(|key| self.partition(tenant_id, &key))
-            // A shared-storage store (`new`) routes every key to the same backing
-            // Arc; there is then no distinct legacy partition to dual-read/migrate
-            // (and migrate-on-write would otherwise delete what we just wrote).
-            .filter(|legacy| !Arc::ptr_eq(legacy, &primary_partition));
-        (primary_partition, legacy_partition)
+        Ok(self.partition(tenant_id, &key))
     }
 
     /// Replay canonical WAL entries into the correct `(tenant, table)` partitions
@@ -3657,16 +3557,13 @@ impl DirectWalTableRecordStore {
 
     /// Build the UNIQUE/PK index for `(tenant_id, table_schema)` if not already
     /// built, by scanning the tenant's current visible state (WAL recovery has
-    /// Scan the table's visible records across BOTH the current partition
-    /// and (TD-127 O3) any pre-flip legacy name-keyed partition, the current
-    /// partition winning on conflict — shared by the unique/secondary index
+    /// Scan the table's visible records: shared by the unique/secondary index
     /// builders below.
     async fn scan_visible_records_for_index(
         &self,
         table_schema: &CatalogTableSchema,
         tenant_id: &str,
         collection_id: &str,
-        legacy_key: &Option<String>,
     ) -> Result<Vec<ProximaRecord>> {
         let scan_request = TableRecordScanRequest {
             filter: None,
@@ -3675,32 +3572,18 @@ impl DirectWalTableRecordStore {
             include_vector: false,
             include_props: true,
         };
-        let mut existing =
-            RecordStorageTableRecordStore::new(self.partition(tenant_id, collection_id))
-                .scan_records(
-                    table_schema,
-                    scan_request.clone(),
-                    None,
-                    #[cfg(feature = "abac-policy")]
-                    &ReadContext::system(
-                        SystemReadReason::IndexBuild,
-                        "record_store::build_unique_index",
-                    ),
-                )
-                .await?;
-        if let Some(legacy) = legacy_key {
-            let legacy_recs = RecordStorageTableRecordStore::new(self.partition(tenant_id, legacy))
-                .scan_records(
-                    table_schema,
-                    scan_request,
-                    None,
-                    #[cfg(feature = "abac-policy")]
-                    &ReadContext::system(SystemReadReason::IndexBuild, "record_store::build_index"),
-                )
-                .await?;
-            existing = merge_scan_primary_wins(existing, legacy_recs, None);
-        }
-        Ok(existing)
+        RecordStorageTableRecordStore::new(self.partition(tenant_id, collection_id))
+            .scan_records(
+                table_schema,
+                scan_request.clone(),
+                None,
+                #[cfg(feature = "abac-policy")]
+                &ReadContext::system(
+                    SystemReadReason::IndexBuild,
+                    "record_store::build_unique_index",
+                ),
+            )
+            .await
     }
 
     /// rebuilt it). A no-op when the table has no UNIQUE/PK sets.
@@ -3709,7 +3592,7 @@ impl DirectWalTableRecordStore {
         table_schema: &CatalogTableSchema,
         tenant_id: &str,
     ) -> Result<()> {
-        let (collection_id, legacy_key) = memtable_partition_keys(table_schema);
+        let collection_id = table_row_key(table_schema)?;
         let index_key = (tenant_id.to_string(), collection_id.clone());
         if self.unique_index.read().contains_key(&index_key) {
             return Ok(());
@@ -3720,7 +3603,7 @@ impl DirectWalTableRecordStore {
         }
         let primary_key = schema_oid_key_column(table_schema);
         let existing = self
-            .scan_visible_records_for_index(table_schema, tenant_id, &collection_id, &legacy_key)
+            .scan_visible_records_for_index(table_schema, tenant_id, &collection_id)
             .await?;
         let mut index = TableUniqueIndex::with_sets(&set_columns);
         for record in &existing {
@@ -3743,7 +3626,7 @@ impl DirectWalTableRecordStore {
         if secondary_index_disabled() {
             return Ok(());
         }
-        let (collection_id, legacy_key) = memtable_partition_keys(table_schema);
+        let collection_id = table_row_key(table_schema)?;
         let index_key = (tenant_id.to_string(), collection_id.clone());
         if self.secondary_index.read().contains_key(&index_key) {
             return Ok(());
@@ -3753,7 +3636,7 @@ impl DirectWalTableRecordStore {
             return Ok(());
         }
         let existing = self
-            .scan_visible_records_for_index(table_schema, tenant_id, &collection_id, &legacy_key)
+            .scan_visible_records_for_index(table_schema, tenant_id, &collection_id)
             .await?;
         let mut index = TableSecondaryIndex::with_columns(&columns);
         for record in &existing {
@@ -3771,7 +3654,7 @@ impl DirectWalTableRecordStore {
 #[async_trait]
 impl TableRecordStore for DirectWalTableRecordStore {
     /// Record-tier DROP TABLE: purge the table's `(tenant, collection)`
-    /// partition (+ legacy cutover alias, + lazily built index state) and
+    /// partition (+ lazily built index state) and
     /// append the `RecordPartitionDrop` WAL marker FIRST so replay after a
     /// restart voids the partition too (crash between marker and purge is
     /// the fail-safe direction: the marker replays, the partition resets).
@@ -3781,7 +3664,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
         tenant_context: Option<&TenantContext>,
     ) -> Result<()> {
         let tenant_scope = Self::tenant_key(tenant_context);
-        let (collection_id, legacy_key) = memtable_partition_keys(table_schema);
+        let collection_id = table_row_key(table_schema)?;
 
         // Shared-storage mode (`new`): every partition key routes to ONE
         // backing Arc, so a partition-scoped purge is impossible. Fail soft (the
@@ -3803,14 +3686,9 @@ impl TableRecordStore for DirectWalTableRecordStore {
         // Restart-safety first: the marker must be durable before the live
         // purge, or a crash in between replays the dropped rows back.
         let tenant_id = tenant_context.map(|tenant| tenant.tenant_id.clone());
-        let mut operations = vec![CanonicalOperation::RecordPartitionDrop {
+        let operations = vec![CanonicalOperation::RecordPartitionDrop {
             collection_id: collection_id.clone(),
         }];
-        if let Some(legacy) = &legacy_key {
-            operations.push(CanonicalOperation::RecordPartitionDrop {
-                collection_id: legacy.clone(),
-            });
-        }
         // Held until the purge and state drop below have run (TD-SEAM-12).
         let _inflight = self.reserve_inflight();
         self.wal_appender
@@ -3842,24 +3720,17 @@ impl TableRecordStore for DirectWalTableRecordStore {
         // (nothing references them afterwards, so nothing retries). That gap needs
         // an orphan reaper and is the first Open item on TD-USUB-1 — it is not
         // closed by this change.
-        //
-        // `partitions_for` already drops a legacy partition that is the same `Arc`
-        // as the primary, so a shared-storage store is not purged twice.
-        let (primary_partition, legacy_partition) =
-            self.partitions_for(&tenant_scope, table_schema);
-        for partition in std::iter::once(primary_partition).chain(legacy_partition) {
-            partition.purge_durable_objects().await.with_context(|| {
+        self.partition_of(&tenant_scope, table_schema)?
+            .purge_durable_objects()
+            .await
+            .with_context(|| {
                 format!(
                     "dropping table '{}': purging durable objects for partition '{collection_id}'",
                     table_schema.name
                 )
             })?;
-        }
 
         self.drop_partition_state(&tenant_scope, &collection_id);
-        if let Some(legacy) = &legacy_key {
-            self.drop_partition_state(&tenant_scope, legacy);
-        }
         tracing::info!(
             table = %table_schema.name,
             collection = %collection_id,
@@ -3976,23 +3847,14 @@ impl TableRecordStore for DirectWalTableRecordStore {
         self.ensure_healthy().map_err(rejected_before_append)?;
         let mut operations = Vec::with_capacity(mutations.len());
         let mut storage_actions = Vec::with_capacity(mutations.len());
-        let projections = projection_directives_for_schema(table_schema);
+        // The WAL, the partition and the indexes share one key.
+        let collection_id = table_row_key(table_schema).map_err(rejected_before_append)?;
+        let projections = projection_directives_for_schema(table_schema, &collection_id);
         // TD-064: structural per-(tenant, collection) partition selection.
         let tenant_scope = Self::tenant_key(tenant_context);
-        // ADR-031 O2/O3: the WAL `collection_id` is the stable `object_id` (decimal)
-        // once the cutover gate is on and the table carries one; otherwise the bare
-        // name (legacy). The memtable partition + indexes key by the SAME id
-        // (lockstep), and during the mixed window writes also touch the legacy
-        // name-keyed partition (migrate-on-write) so a pre-flip copy can't resurrect
-        // (memtable deletes don't tombstone). Readers dual-read — mixed-read-safe.
-        let (collection_id, legacy_key) = memtable_partition_keys(table_schema);
-        let partition = self.partition(&tenant_scope, &collection_id);
-        let legacy_partition = legacy_key
-            .as_ref()
-            .map(|key| self.partition(&tenant_scope, key))
-            // Shared-storage stores route every key to one Arc — no distinct legacy
-            // partition, and migrate-on-write must NOT delete what we just wrote.
-            .filter(|legacy| !Arc::ptr_eq(legacy, &partition));
+        let partition = self
+            .partition_of(&tenant_scope, table_schema)
+            .map_err(rejected_before_append)?;
         let index_key = (tenant_scope.clone(), collection_id.clone());
 
         for mutation in mutations {
@@ -4002,7 +3864,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
 
             match kind {
                 TableRecordMutationKind::Insert => {
-                    let exists = live_row_present(&partition, legacy_partition.as_ref(), &key)
+                    let exists = live_row_present(&partition, &key)
                         .await
                         .map_err(rejected_before_append)?;
                     if exists {
@@ -4022,7 +3884,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
                     storage_actions.push((kind, record));
                 }
                 TableRecordMutationKind::Update => {
-                    let exists = live_row_present(&partition, legacy_partition.as_ref(), &key)
+                    let exists = live_row_present(&partition, &key)
                         .await
                         .map_err(rejected_before_append)?;
                     if !exists {
@@ -4071,11 +3933,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
 
         let tenant_id = tenant_context.map(|tenant| tenant.tenant_id.clone());
         // Backpressure while nothing is durable yet: a refusal here is truthful.
-        // The legacy partition takes this write's migrate-on-write deletes.
         partition.admit_writes().await?;
-        if let Some(legacy) = &legacy_partition {
-            legacy.admit_writes().await?;
-        }
         // Bind the result: each entry's `sequence_number` is the durable WAL LSN
         // of the corresponding operation, and until TD-USUB-1's 2b work it was
         // discarded here. `operations` and `storage_actions` are pushed in
@@ -4119,7 +3977,6 @@ impl TableRecordStore for DirectWalTableRecordStore {
             .apply_storage_actions(
                 table_schema,
                 &partition,
-                legacy_partition.as_ref(),
                 &index_key,
                 storage_actions,
                 lsns.as_deref(),
@@ -4163,7 +4020,6 @@ impl TableRecordStore for DirectWalTableRecordStore {
         struct PlannedBatch {
             table_schema: CatalogTableSchema,
             partition: Arc<dyn RecordStorage>,
-            legacy_partition: Option<Arc<dyn RecordStorage>>,
             index_key: (String, String),
             storage_actions: Vec<(TableRecordMutationKind, ProximaRecord)>,
         }
@@ -4178,10 +4034,12 @@ impl TableRecordStore for DirectWalTableRecordStore {
             let tenant_context = batch.tenant_context.as_ref();
             let tenant_scope = Self::tenant_key(tenant_context);
             let tenant_id = tenant_context.map(|tenant| tenant.tenant_id.clone());
-            let projections = projection_directives_for_schema(&batch.table_schema);
-            let (collection_id, _) = memtable_partition_keys(&batch.table_schema);
-            let (partition, legacy_partition) =
-                self.partitions_for(&tenant_scope, &batch.table_schema);
+            let projections = projection_directives_for_schema(
+                &batch.table_schema,
+                &table_row_key(&batch.table_schema)?,
+            );
+            let collection_id = table_row_key(&batch.table_schema)?;
+            let partition = self.partition_of(&tenant_scope, &batch.table_schema)?;
             let mut storage_actions = Vec::with_capacity(batch.mutations.len());
 
             for mutation in batch.mutations {
@@ -4195,7 +4053,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
                     Some(present) => *present,
                     None => {
                         let key = RecordKey::from(&record);
-                        live_row_present(&partition, legacy_partition.as_ref(), &key).await?
+                        live_row_present(&partition, &key).await?
                     }
                 };
                 match mutation.kind {
@@ -4254,7 +4112,6 @@ impl TableRecordStore for DirectWalTableRecordStore {
                 index_key: (tenant_scope, collection_id),
                 table_schema: batch.table_schema,
                 partition,
-                legacy_partition,
                 storage_actions,
             });
         }
@@ -4262,9 +4119,6 @@ impl TableRecordStore for DirectWalTableRecordStore {
         // Backpressure while nothing is durable yet: a refusal here is truthful.
         for batch in &planned {
             batch.partition.admit_writes().await?;
-            if let Some(legacy) = &batch.legacy_partition {
-                legacy.admit_writes().await?;
-            }
         }
         let expected = operations.len();
         // Held until the batch is applied (TD-SEAM-12).
@@ -4300,7 +4154,6 @@ impl TableRecordStore for DirectWalTableRecordStore {
                 .apply_storage_actions(
                     &batch.table_schema,
                     &batch.partition,
-                    batch.legacy_partition.as_ref(),
                     &batch.index_key,
                     batch.storage_actions,
                     Some(batch_lsns),
@@ -4325,33 +4178,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
         // Pass `None`: the partition already scopes the tenant structurally, so
         // no per-record tenant filter is needed (TD-064).
         let tenant = Self::tenant_key(tenant_context);
-        let (primary, legacy) = self.partitions_for(&tenant, table_schema);
-        let Some(legacy) = legacy else {
-            return RecordStorageTableRecordStore::new(primary)
-                .get_by_key(
-                    table_schema,
-                    request,
-                    None,
-                    #[cfg(feature = "abac-policy")]
-                    read_context,
-                )
-                .await;
-        };
-        // O3 cutover window: the primary (post-flip) partition wins; fall back to
-        // the legacy name-keyed partition for records not yet migrated-on-write.
-        let primary_res = RecordStorageTableRecordStore::new(primary)
-            .get_by_key(
-                table_schema,
-                request.clone(),
-                None,
-                #[cfg(feature = "abac-policy")]
-                read_context,
-            )
-            .await?;
-        if primary_res.is_some() {
-            return Ok(primary_res);
-        }
-        RecordStorageTableRecordStore::new(legacy)
+        RecordStorageTableRecordStore::new(self.partition_of(&tenant, table_schema)?)
             .get_by_key(
                 table_schema,
                 request,
@@ -4371,29 +4198,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
     ) -> Result<TableRecordScanResponse> {
         self.ensure_healthy()?;
         let tenant = Self::tenant_key(tenant_context);
-        let (primary, legacy) = self.partitions_for(&tenant, table_schema);
-        let Some(legacy) = legacy else {
-            return RecordStorageTableRecordStore::new(primary)
-                .scan_records(
-                    table_schema,
-                    request,
-                    None,
-                    #[cfg(feature = "abac-policy")]
-                    _read_context,
-                )
-                .await;
-        };
-        let limit = request.limit;
-        let primary_recs = RecordStorageTableRecordStore::new(primary)
-            .scan_records(
-                table_schema,
-                request.clone(),
-                None,
-                #[cfg(feature = "abac-policy")]
-                _read_context,
-            )
-            .await?;
-        let legacy_recs = RecordStorageTableRecordStore::new(legacy)
+        RecordStorageTableRecordStore::new(self.partition_of(&tenant, table_schema)?)
             .scan_records(
                 table_schema,
                 request,
@@ -4401,8 +4206,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
                 #[cfg(feature = "abac-policy")]
                 _read_context,
             )
-            .await?;
-        Ok(merge_scan_primary_wins(primary_recs, legacy_recs, limit))
+            .await
     }
 
     /// The primary partition's [`RecordScanView`] and the filesystem its
@@ -4429,35 +4233,20 @@ impl TableRecordStore for DirectWalTableRecordStore {
             return Ok(None);
         }
         let tenant = Self::tenant_key(tenant_context);
-        let (primary, legacy) = self.partitions_for(&tenant, table_schema);
-        if let Some(legacy) = legacy {
-            // Decided from the legacy partition's own view, so taking the
-            // snapshot still reads no segment: any segment, or any live
-            // resident row, declines.
-            let legacy = legacy.scan_view().await?;
-            let now_ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(0);
-            if !legacy.segments.is_empty() || legacy.resident.iter().any(|r| !r.is_dead(now_ns)) {
-                return Ok(None);
-            }
-        }
-        let view = primary.scan_view().await?;
+        let view = self
+            .partition_of(&tenant, table_schema)?
+            .scan_view()
+            .await?;
         if !view.segments.is_empty() && self.segment_filesystem.is_none() {
             return Ok(None);
         }
         Ok(Some(crate::services::layer_a_snapshot::LayerASnapshot {
             view,
             filesystem: self.segment_filesystem.clone(),
-            table_name: table_schema.name.clone(),
+            row_key: table_row_key(table_schema)?,
         }))
     }
 
-    /// Primary-over-legacy, like `scan_records`: during an oid-keying cutover the
-    /// legacy (name-keyed) partition is merged under the primary, and the primary
-    /// copy of an oid wins. Both partitions stream in oid order, so the merge holds
-    /// one chunk of each.
     fn scan_records_chunked(
         self: Arc<Self>,
         table_schema: CatalogTableSchema,
@@ -4469,29 +4258,19 @@ impl TableRecordStore for DirectWalTableRecordStore {
             return futures::stream::once(async move { Err(e) }).boxed();
         }
         let tenant = Self::tenant_key(tenant_context.as_ref());
-        let (primary, legacy) = self.partitions_for(&tenant, &table_schema);
-        let name = table_schema.name;
+        let partition = match self.partition_of(&tenant, &table_schema) {
+            Ok(partition) => partition,
+            Err(e) => return futures::stream::once(async move { Err(e) }).boxed(),
+        };
         // The partition is already the tenant's: no per-record tenant filter, as in
         // `scan_records` (which passes `None`).
-        let primary = RecordStorageTableRecordStore::partition_chunks(
-            primary,
-            name.clone(),
+        RecordStorageTableRecordStore::partition_chunks(
+            partition,
+            table_schema,
             &request,
             chunk_rows,
             None,
-        );
-        match legacy {
-            None => primary,
-            Some(legacy) => merge_newest_wins(
-                vec![
-                    RecordStorageTableRecordStore::partition_chunks(
-                        legacy, name, &request, chunk_rows, None,
-                    ),
-                    primary,
-                ],
-                chunk_rows,
-            ),
-        }
+        )
     }
 
     async fn scan_records_filtered(
@@ -4504,31 +4283,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
     ) -> Result<TableRecordScanResponse> {
         self.ensure_healthy()?;
         let tenant = Self::tenant_key(tenant_context);
-        let (primary, legacy) = self.partitions_for(&tenant, table_schema);
-        let Some(legacy) = legacy else {
-            return RecordStorageTableRecordStore::new(primary)
-                .scan_records_filtered(
-                    table_schema,
-                    request,
-                    predicate,
-                    None,
-                    #[cfg(feature = "abac-policy")]
-                    _read_context,
-                )
-                .await;
-        };
-        let limit = request.limit;
-        let primary_recs = RecordStorageTableRecordStore::new(primary)
-            .scan_records_filtered(
-                table_schema,
-                request.clone(),
-                predicate,
-                None,
-                #[cfg(feature = "abac-policy")]
-                _read_context,
-            )
-            .await?;
-        let legacy_recs = RecordStorageTableRecordStore::new(legacy)
+        RecordStorageTableRecordStore::new(self.partition_of(&tenant, table_schema)?)
             .scan_records_filtered(
                 table_schema,
                 request,
@@ -4537,8 +4292,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
                 #[cfg(feature = "abac-policy")]
                 _read_context,
             )
-            .await?;
-        Ok(merge_scan_primary_wins(primary_recs, legacy_recs, limit))
+            .await
     }
 
     /// TD-DML-3: the canonical WAL is this store's durable log — scan it for
@@ -4556,8 +4310,8 @@ impl TableRecordStore for DirectWalTableRecordStore {
         self.ensure_healthy()?;
         let tenant = Self::tenant_key(tenant_context);
         let want = (!tenant.is_empty()).then_some(tenant.as_str());
-        let (collection_id, legacy_key) = memtable_partition_keys(table_schema);
-        let ours = |c: &str| c == collection_id || legacy_key.as_deref() == Some(c);
+        let collection_id = table_row_key(table_schema)?;
+        let ours = |c: &str| c == collection_id;
         let now_ns = unix_now_ns();
         let mut last: Option<(u64, bool)> = None;
         for entry in self.wal_appender.read_all_entries().await? {
@@ -4589,8 +4343,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
         Ok(Some(last.is_some_and(|(_, live)| live)))
     }
 
-    /// TD-DML-3: the full envelope from the tenant's partition (primary, then
-    /// the legacy cutover partition), dead copies included so the caller can
+    /// TD-DML-3: the full envelope from the tenant's partition, dead copies included so the caller can
     /// tell dead from absent.
     async fn get_record_envelope(
         &self,
@@ -4600,14 +4353,10 @@ impl TableRecordStore for DirectWalTableRecordStore {
     ) -> Result<RecordEnvelopeLookup> {
         self.ensure_healthy()?;
         let tenant = Self::tenant_key(tenant_context);
-        let (primary, legacy) = self.partitions_for(&tenant, table_schema);
-        let key = RecordKey::new(key.to_string());
-        let mut record = primary.get_record_including_dead(&key).await?;
-        if record.is_none()
-            && let Some(legacy) = &legacy
-        {
-            record = legacy.get_record_including_dead(&key).await?;
-        }
+        let record = self
+            .partition_of(&tenant, table_schema)?
+            .get_record_including_dead(&RecordKey::new(key.to_string()))
+            .await?;
         Ok(RecordEnvelopeLookup::classify(record))
     }
 
@@ -4627,10 +4376,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
         let tenant_scope = Self::tenant_key(tenant_context);
         self.ensure_unique_index_built(table_schema, &tenant_scope)
             .await?;
-        let index_key = (
-            tenant_scope.clone(),
-            memtable_partition_keys(table_schema).0,
-        );
+        let index_key = (tenant_scope.clone(), table_row_key(table_schema)?);
         // Collect the indexed owners first: the index guard must not be held
         // across the liveness reads below.
         let owners: Vec<(Vec<String>, Vec<String>, String)> = {
@@ -4652,18 +4398,13 @@ impl TableRecordStore for DirectWalTableRecordStore {
         // An owner the partitions no longer return is kept as a conflict
         // (fail closed — the index is the authority for "held").
         let now_ns = unix_now_ns();
-        let (primary, legacy) = self.partitions_for(&tenant_scope, table_schema);
+        let partition = self.partition_of(&tenant_scope, table_schema)?;
         for (columns, tuple, oid) in owners {
             let key = RecordKey::new(oid.clone());
             // `get_record_including_dead`: a store that hides dead copies from
             // `get_record` (the spill store) would otherwise make an expired
             // owner read as ABSENT and fail closed as a conflict.
-            let mut record = primary.get_record_including_dead(&key).await?;
-            if record.is_none()
-                && let Some(legacy) = &legacy
-            {
-                record = legacy.get_record_including_dead(&key).await?;
-            }
+            let record = partition.get_record_including_dead(&key).await?;
             if record.is_some_and(|record| record.is_dead(now_ns)) {
                 continue;
             }
@@ -4700,7 +4441,7 @@ impl TableRecordStore for DirectWalTableRecordStore {
         let tenant_scope = Self::tenant_key(tenant_context);
         self.ensure_secondary_index_built(table_schema, &tenant_scope)
             .await?;
-        let index_key = (tenant_scope, memtable_partition_keys(table_schema).0);
+        let index_key = (tenant_scope, table_row_key(table_schema)?);
         let index = self.secondary_index.read();
         let Some(table_index) = index.get(&index_key) else {
             return Ok(None);
@@ -4711,7 +4452,11 @@ impl TableRecordStore for DirectWalTableRecordStore {
     }
 }
 
-fn projection_directives_for_schema(schema: &CatalogTableSchema) -> Vec<ProjectionDirective> {
+/// The directives of a row of the table whose rows are stored under `row_key`.
+fn projection_directives_for_schema(
+    schema: &CatalogTableSchema,
+    row_key: &str,
+) -> Vec<ProjectionDirective> {
     match schema.storage_specialization {
         CatalogStorageSpecialization::GenericRelational
         | CatalogStorageSpecialization::PaxRowFamily
@@ -4719,7 +4464,7 @@ fn projection_directives_for_schema(schema: &CatalogTableSchema) -> Vec<Projecti
         | CatalogStorageSpecialization::PaxOlap
         | CatalogStorageSpecialization::ColumnarAnalytics => {
             vec![ProjectionDirective::ColumnarVariation {
-                collection_id: schema.name.clone(),
+                collection_id: row_key.to_string(),
                 fields: schema
                     .columns
                     .iter()
@@ -4737,19 +4482,19 @@ fn projection_directives_for_schema(schema: &CatalogTableSchema) -> Vec<Projecti
                 )
             })
             .map(|column| ProjectionDirective::HnswIndex {
-                collection_id: schema.name.clone(),
+                collection_id: row_key.to_string(),
                 embedding_field: column.name.clone(),
             })
             .collect(),
         CatalogStorageSpecialization::DocumentJson => {
             vec![ProjectionDirective::DocumentJsonPathIndex {
-                collection_id: schema.name.clone(),
+                collection_id: row_key.to_string(),
                 indexed_paths: Vec::new(),
             }]
         }
         CatalogStorageSpecialization::GraphTopology => {
             vec![ProjectionDirective::CsrRebuild {
-                graph_id: schema.name.clone(),
+                graph_id: row_key.to_string(),
             }]
         }
         CatalogStorageSpecialization::ObservabilityTimeSeries => schema
@@ -4758,7 +4503,7 @@ fn projection_directives_for_schema(schema: &CatalogTableSchema) -> Vec<Projecti
             .find(|column| column.name == "trace_id")
             .map(|trace_column| {
                 vec![ProjectionDirective::ObservabilityTraceIndex {
-                    collection_id: schema.name.clone(),
+                    collection_id: row_key.to_string(),
                     service_name: None,
                     trace_id_field: trace_column.name.clone(),
                     span_id_field: "span_id".to_string(),
@@ -4844,7 +4589,7 @@ mod tests {
         CanonicalWalEntry::new(
             lsn,
             CanonicalOperation::RecordUpsert {
-                collection_id: collection.to_string(),
+                collection_id: key_of(collection),
                 record: Box::new(ProximaRecord {
                     oid: format!("r{lsn}"),
                     ..Default::default()
@@ -4883,10 +4628,10 @@ mod tests {
                 CanonicalWalEntry::new(
                     i + 1,
                     CanonicalOperation::RecordUpsert {
-                        collection_id: collection.to_string(),
+                        collection_id: key_of(collection),
                         record: Box::new(ProximaRecord {
                             oid: format!("r{i}"),
-                            variation_id: Some(collection.to_string()),
+                            variation_id: Some(key_of(collection)),
                             ..Default::default()
                         }),
                         projections: vec![],
@@ -4904,182 +4649,46 @@ mod tests {
         })
     }
     use super::*;
+
+    /// The object id of a test's table: another one for each name.
+    fn id_of(name: &str) -> u64 {
+        name.bytes()
+            .fold(7, |id, byte| (id * 131 + u64::from(byte)) % 1_000_003)
+    }
+
+    /// A table as the catalog holds it: with an object id.
+    fn table_of(name: &str) -> CatalogTableSchema {
+        let mut schema = CatalogTableSchema::new(name);
+        schema.object_id = Some(id_of(name));
+        schema
+    }
+
+    /// The row key of [`table_of`].
+    fn key_of(name: &str) -> String {
+        id_of(name).to_string()
+    }
     use arrow_array::RecordBatch;
     use arrow_schema::Schema as ArrowSchema;
     use futures::stream::BoxStream;
     use proximadb_catalog::{CatalogColumn, CatalogStorageLayout};
     use proximadb_data_model::ProximaValue;
 
-    /// ADR-031 O2: the WAL `collection_id` is the stable `object_id` (decimal) when
-    /// keying is on AND the table carries one, else the bare name (legacy). This is
-    /// what makes the cutover mixed-read-safe + rename-safe.
+    /// Rows belong to a table's id, so a rename keeps them; a table without an id
+    /// holds none, rather than sharing those of its name.
     #[test]
-    fn wal_collection_id_prefers_object_id_when_keying_on() {
+    fn the_row_key_is_the_object_id_and_never_the_name() {
         let mut schema = CatalogTableSchema::new("orders");
-        // No object_id yet → always the name, regardless of the gate.
-        assert_eq!(wal_collection_id(&schema, false), "orders");
-        assert_eq!(
-            wal_collection_id(&schema, true),
-            "orders",
-            "no object_id → name even when keying is on"
-        );
-        // With an object_id: keying off → name; keying on → the decimal id.
+        let refused = table_row_key(&schema).expect_err("no id").to_string();
+        assert!(refused.contains("'orders' has no object id"), "{refused}");
         schema.object_id = Some(42);
-        assert_eq!(
-            wal_collection_id(&schema, false),
-            "orders",
-            "keying off → name"
-        );
-        assert_eq!(
-            wal_collection_id(&schema, true),
-            "42",
-            "keying on + object_id → stable id, never the mutable name"
-        );
-    }
-
-    /// ADR-031 O3: with the WAL/memtable oid gate ON, the in-memory partition is
-    /// keyed by the stable object_id, but a pre-flip record recovered into the
-    /// legacy name-keyed partition stays visible (dual-read), migrates to the oid
-    /// partition on write, and is deleted from BOTH partitions on delete (memtable
-    /// deletes don't tombstone, so a stale legacy copy must not resurrect).
-    /// Process-isolated under nextest, so the env gate does not leak across tests.
-    #[tokio::test]
-    async fn memtable_oid_cutover_dual_reads_and_migrates_legacy_partition() {
-        unsafe { std::env::set_var("PROXIMADB_WAL_OBJECT_ID_KEY", "1") };
-
-        let wal = Arc::new(RecordingWalAppender::default());
-        let store = DirectWalTableRecordStore::new_partitioned(wal);
-        let mut schema = CatalogTableSchema::new("orders");
-        schema.object_id = Some(123);
-
-        let get = |oid: &str| TableRecordGetRequest {
-            table_id: "orders".to_string(),
-            key: oid.to_string(),
-            include_vector: false,
-            include_props: true,
-        };
-        let scan = || TableRecordScanRequest {
-            filter: None,
-            table_id: "orders".to_string(),
-            limit: None,
-            include_vector: false,
-            include_props: true,
-        };
-
-        // Seed a PRE-FLIP record into the legacy name-keyed partition via WAL replay
-        // (a name-stamped entry written before the gate flip).
-        let legacy_rec = ProximaRecord {
-            oid: "r1".to_string(),
-            variation_id: Some("orders".to_string()),
-            ..Default::default()
-        };
-        store
-            .replay_wal_entries(vec![CanonicalWalEntry::new(
-                1,
-                CanonicalOperation::RecordUpsert {
-                    collection_id: "orders".to_string(),
-                    record: Box::new(legacy_rec),
-                    projections: vec![],
-                },
-                None,
-            )])
-            .await
-            .unwrap();
-
-        // Dual-read: under the oid gate, get + scan still see the legacy record.
+        assert_eq!(table_row_key(&schema).expect("id"), "42");
+        schema.name = "invoices".to_string();
+        assert_eq!(table_row_key(&schema).expect("id"), "42");
         assert!(
-            store
-                .get_by_key(
-                    &schema,
-                    get("r1"),
-                    None,
-                    #[cfg(feature = "abac-policy")]
-                    &ReadContext::system(SystemReadReason::Statistics, "record_store::tests"),
-                )
-                .await
-                .unwrap()
-                .is_some(),
-            "legacy-partition record visible via dual-read"
+            schema.owns_row(Some("42")),
+            "the rows written before the rename"
         );
-        assert_eq!(
-            store
-                .scan_records(
-                    &schema,
-                    scan(),
-                    None,
-                    #[cfg(feature = "abac-policy")]
-                    &ReadContext::system(SystemReadReason::Statistics, "record_store::tests",),
-                )
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // Migrate-on-write: an Update moves r1 into the oid partition and drains the
-        // legacy copy — exactly one visible record, the migrated (v2) version.
-        let updated = ProximaRecord {
-            oid: "r1".to_string(),
-            variation_id: Some("orders".to_string()),
-            record_version: 2,
-            ..Default::default()
-        };
-        store
-            .write_mutations(
-                &schema,
-                vec![TableRecordMutation::new(
-                    TableRecordMutationKind::Update,
-                    updated,
-                )],
-                None,
-            )
-            .await
-            .unwrap();
-        let after = store
-            .scan_records(
-                &schema,
-                scan(),
-                None,
-                #[cfg(feature = "abac-policy")]
-                &ReadContext::system(SystemReadReason::Statistics, "record_store::tests"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            after.len(),
-            1,
-            "no duplicate across legacy + oid partitions"
-        );
-        assert_eq!(after[0].record_version, 2, "migrated primary copy wins");
-
-        // Delete drains BOTH partitions — no legacy resurrection on the next read.
-        store
-            .write_mutations(
-                &schema,
-                vec![TableRecordMutation::new(
-                    TableRecordMutationKind::Delete,
-                    after[0].clone(),
-                )],
-                None,
-            )
-            .await
-            .unwrap();
-        assert!(
-            store
-                .get_by_key(
-                    &schema,
-                    get("r1"),
-                    None,
-                    #[cfg(feature = "abac-policy")]
-                    &ReadContext::system(SystemReadReason::Statistics, "record_store::tests"),
-                )
-                .await
-                .unwrap()
-                .is_none(),
-            "deleted from both partitions — legacy copy did not resurrect"
-        );
-
-        unsafe { std::env::remove_var("PROXIMADB_WAL_OBJECT_ID_KEY") };
+        assert!(!schema.owns_row(Some("43")));
     }
     use proximadb_data_model::{ProximaType, VectorElement};
     use proximadb_kernel::error::StorageError;
@@ -5101,7 +4710,7 @@ mod tests {
             ("graph", CatalogStorageSpecialization::GraphTopology),
         ];
         for (label, spec) in cases_parquet {
-            let schema = CatalogTableSchema::new(label)
+            let schema = table_of(label)
                 .with_workload_profile(CatalogWorkloadProfile::Olap)
                 .with_storage_specialization(spec);
             assert_eq!(
@@ -5118,7 +4727,7 @@ mod tests {
             ("vector_ann", CatalogStorageSpecialization::VectorAnn),
         ];
         for (label, spec) in cases_pax_vector {
-            let schema = CatalogTableSchema::new(label)
+            let schema = table_of(label)
                 .with_workload_profile(CatalogWorkloadProfile::Vector)
                 .with_storage_specialization(spec);
             let expected = if spec == CatalogStorageSpecialization::VectorAnn {
@@ -5133,7 +4742,7 @@ mod tests {
             );
         }
 
-        let legacy_schema = CatalogTableSchema::new("legacy_lsm")
+        let legacy_schema = table_of("legacy_lsm")
             .with_workload_profile(CatalogWorkloadProfile::Htap)
             .with_storage_specialization(CatalogStorageSpecialization::LsmWriteOptimized);
         assert_eq!(
@@ -5356,7 +4965,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let schema = CatalogTableSchema::new("accounts");
+        let schema = table_of("accounts");
         let (before, after) = {
             let wal = Arc::new(FramedTableWalAppender::open(&path).await?);
             let store = DirectWalTableRecordStore::new_partitioned(wal);
@@ -5402,7 +5011,7 @@ mod tests {
         };
         let error = store
             .write_mutations(
-                &CatalogTableSchema::new("accounts"),
+                &table_of("accounts"),
                 vec![TableRecordMutation::new(
                     TableRecordMutationKind::Insert,
                     row,
@@ -5438,7 +5047,7 @@ mod tests {
                 });
                 let storage = Arc::new(MemoryRecordStorage::default());
                 let store = DirectWalTableRecordStore::new(storage.clone(), wal);
-                let schema = CatalogTableSchema::new("accounts");
+                let schema = table_of("accounts");
                 let row = ProximaRecord {
                     oid: "account-1".into(),
                     ..Default::default()
@@ -5467,11 +5076,21 @@ mod tests {
                 assert!(error.downcast_ref::<CommitOutcomeUnknown>().is_some());
                 assert!(!is_rejected_before_append(&error));
                 assert!(store.ensure_healthy().is_err());
-                assert!(store.capture_snapshot_lsn("accounts").await.is_err());
-                assert!(store.read_changes_since("accounts", 0).await.is_err());
                 assert!(
                     store
-                        .read_changes_since_scoped("accounts", None, 0)
+                        .capture_snapshot_lsn(&key_of("accounts"))
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    store
+                        .read_changes_since(&key_of("accounts"), 0)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    store
+                        .read_changes_since_scoped(&key_of("accounts"), None, 0)
                         .await
                         .is_err()
                 );
@@ -5488,7 +5107,7 @@ mod tests {
                 recovery.replay_wal_entries(entries).await?;
                 assert!(
                     recovery
-                        .partition("", "accounts")
+                        .partition("", &key_of("accounts"))
                         .get_record(&key)
                         .await?
                         .is_some()
@@ -5516,7 +5135,7 @@ mod tests {
     async fn record_storage_scan_records_filtered_pushes_predicate_and_table_membership() {
         let storage = Arc::new(MemoryRecordStorage::default());
         let store = RecordStorageTableRecordStore::new(storage.clone());
-        let schema = CatalogTableSchema::new("orders");
+        let schema = table_of("orders");
 
         for (oid, variation, version) in [
             ("keep-1", "orders", 1u64),
@@ -5527,7 +5146,7 @@ mod tests {
             storage
                 .upsert_record(ProximaRecord {
                     oid: oid.to_string(),
-                    variation_id: Some(variation.to_string()),
+                    variation_id: Some(key_of(variation)),
                     record_version: version,
                     ..Default::default()
                 })
@@ -5575,14 +5194,14 @@ mod tests {
     async fn drop_table_records_purges_partition_and_wal_marker_replays_the_drop() {
         let wal = Arc::new(RecordingWalAppender::default());
         let store = DirectWalTableRecordStore::new_partitioned(wal.clone());
-        let schema = CatalogTableSchema::new("region");
+        let schema = table_of("region");
         let insert = |oid: &str| {
             TableRecordMutation::new(
                 TableRecordMutationKind::Insert,
                 ProximaRecord {
                     oid: oid.to_string(),
                     local_id: Some(oid.to_string()),
-                    variation_id: Some("region".to_string()),
+                    variation_id: Some(key_of("region")),
                     ..Default::default()
                 },
             )
@@ -5607,7 +5226,7 @@ mod tests {
         assert!(
             entries.iter().any(|e| matches!(
                 &e.operation,
-                CanonicalOperation::RecordPartitionDrop { collection_id } if collection_id == "region"
+                CanonicalOperation::RecordPartitionDrop { collection_id } if *collection_id == key_of("region")
             )),
             "drop marker must be appended"
         );
@@ -5643,11 +5262,11 @@ mod tests {
     async fn record_storage_table_store_writes_reads_scans_and_deletes() {
         let storage = Arc::new(MemoryRecordStorage::default());
         let store = RecordStorageTableRecordStore::new(storage);
-        let schema = CatalogTableSchema::new("orders");
+        let schema = table_of("orders");
         let record = ProximaRecord {
             oid: "o1".to_string(),
             local_id: Some("o1".to_string()),
-            variation_id: Some("orders".to_string()),
+            variation_id: Some(key_of("orders")),
             ..Default::default()
         };
 
@@ -5758,7 +5377,7 @@ mod tests {
         );
         let snapshot = store
             .layer_a_snapshot(
-                &CatalogTableSchema::new("orders"),
+                &table_of("orders"),
                 Some(&TenantContext::for_tenant_id("tenant-a")),
                 #[cfg(feature = "abac-policy")]
                 &ReadContext::system(SystemReadReason::Statistics, "record_store::tests"),
@@ -5773,14 +5392,14 @@ mod tests {
         let storage = Arc::new(MemoryRecordStorage::default());
         let wal = Arc::new(RecordingWalAppender::default());
         let store = DirectWalTableRecordStore::new(storage.clone(), wal.clone());
-        let schema = CatalogTableSchema::new("orders")
+        let schema = table_of("orders")
             .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false))
             .with_column(CatalogColumn::new(2, "amount", ProximaType::Float64))
             .with_storage_specialization(CatalogStorageSpecialization::PaxRowFamily);
         let record = ProximaRecord {
             oid: "o1".to_string(),
             local_id: Some("o1".to_string()),
-            variation_id: Some("orders".to_string()),
+            variation_id: Some(key_of("orders")),
             ..Default::default()
         };
 
@@ -5815,7 +5434,7 @@ mod tests {
                 record,
                 projections,
             } => {
-                assert_eq!(collection_id, "orders");
+                assert_eq!(*collection_id, key_of("orders"));
                 assert_eq!(record.oid, "o1");
                 assert_eq!(projections.len(), 1);
                 match &projections[0] {
@@ -5823,7 +5442,7 @@ mod tests {
                         collection_id,
                         fields,
                     } => {
-                        assert_eq!(collection_id, "orders");
+                        assert_eq!(*collection_id, key_of("orders"));
                         assert_eq!(fields, &vec!["id".to_string(), "amount".to_string()]);
                     }
                     other => panic!("expected columnar/PAX projection directive, got {other:?}"),
@@ -5845,7 +5464,7 @@ mod tests {
 
         let wal = Arc::new(MemoryTableWalAppender::new());
         let upsert = |coll: &str| CanonicalOperation::RecordUpsert {
-            collection_id: coll.to_string(),
+            collection_id: key_of(coll),
             record: Box::new(ProximaRecord::default()),
             projections: vec![],
         };
@@ -5863,12 +5482,38 @@ mod tests {
         let store = DirectWalTableRecordStore::new_partitioned(wal);
 
         // Fast-path: high-water (2) <= since_lsn 2 ⇒ empty, no scan.
-        assert!(store.read_changes_since("t1", 2).await.unwrap().is_empty());
+        assert!(
+            store
+                .read_changes_since(&key_of("t1"), 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // Scan: high-water (2) > since_lsn 1 ⇒ the seq-2 entry.
-        assert_eq!(store.read_changes_since("t1", 1).await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .read_changes_since(&key_of("t1"), 1)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         // Fast-path for t2.
-        assert!(store.read_changes_since("t2", 3).await.unwrap().is_empty());
-        assert_eq!(store.read_changes_since("t2", 2).await.unwrap().len(), 1);
+        assert!(
+            store
+                .read_changes_since(&key_of("t2"), 3)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .read_changes_since(&key_of("t2"), 2)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         // Unknown collection ⇒ no high-water ⇒ scan ⇒ empty.
         assert!(
             store
@@ -5884,11 +5529,11 @@ mod tests {
         let storage = Arc::new(MemoryRecordStorage::default());
         let wal = Arc::new(RecordingWalAppender::default());
         let store = DirectWalTableRecordStore::new(storage, wal.clone());
-        let schema = CatalogTableSchema::new("orders")
-            .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
+        let schema =
+            table_of("orders").with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
         let record = ProximaRecord {
             oid: "o1".to_string(),
-            variation_id: Some("orders".to_string()),
+            variation_id: Some(key_of("orders")),
             ..Default::default()
         };
 
@@ -5933,7 +5578,7 @@ mod tests {
     /// `lang` column, PK `oid`.
     fn secondary_index_schema() -> CatalogTableSchema {
         use proximadb_catalog::{CatalogIndex, CatalogIndexType, RelationalCapabilities};
-        CatalogTableSchema::new("code_symbol")
+        table_of("code_symbol")
             .with_column(CatalogColumn::new(1, "oid", ProximaType::String).nullable(false))
             .with_column(CatalogColumn::new(2, "name", ProximaType::String))
             .with_column(CatalogColumn::new(3, "file", ProximaType::String))
@@ -5962,7 +5607,7 @@ mod tests {
         ProximaRecord {
             oid: oid.to_string(),
             local_id: Some(oid.to_string()),
-            variation_id: Some("code_symbol".to_string()),
+            variation_id: Some(key_of("code_symbol")),
             props: proximadb_records::ProximaTree::from([
                 (
                     "name".to_string(),
@@ -6136,8 +5781,8 @@ mod tests {
         let storage = Arc::new(MemoryRecordStorage::default());
         let wal = Arc::new(RecordingWalAppender::default());
         let store = DirectWalTableRecordStore::new(storage, wal);
-        let schema = CatalogTableSchema::new("events")
-            .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
+        let schema =
+            table_of("events").with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
 
         for id in ["e1", "e2", "e3"] {
             store
@@ -6147,7 +5792,7 @@ mod tests {
                         TableRecordMutationKind::Upsert,
                         ProximaRecord {
                             oid: id.to_string(),
-                            variation_id: Some("events".to_string()),
+                            variation_id: Some(key_of("events")),
                             ..Default::default()
                         },
                     )],
@@ -6164,7 +5809,7 @@ mod tests {
                     TableRecordMutationKind::Delete,
                     ProximaRecord {
                         oid: "e2".to_string(),
-                        variation_id: Some("events".to_string()),
+                        variation_id: Some(key_of("events")),
                         ..Default::default()
                     },
                 )],
@@ -6203,12 +5848,12 @@ mod tests {
         let storage = Arc::new(MemoryRecordStorage::default());
         let wal = Arc::new(RecordingWalAppender::default());
         let store = DirectWalTableRecordStore::new(storage, wal);
-        let schema = CatalogTableSchema::new("users")
-            .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
+        let schema =
+            table_of("users").with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
 
         let original = ProximaRecord {
             oid: "u1".to_string(),
-            variation_id: Some("users".to_string()),
+            variation_id: Some(key_of("users")),
             local_id: Some("alice".to_string()),
             props: [(
                 "display_name".to_string(),
@@ -6232,7 +5877,7 @@ mod tests {
 
         let updated = ProximaRecord {
             oid: "u1".to_string(),
-            variation_id: Some("users".to_string()),
+            variation_id: Some(key_of("users")),
             local_id: Some("alice-renamed".to_string()),
             props: [(
                 "display_name".to_string(),
@@ -6284,12 +5929,12 @@ mod tests {
         let storage = Arc::new(MemoryRecordStorage::default());
         let wal = Arc::new(RecordingWalAppender::default());
         let store = DirectWalTableRecordStore::new(storage, wal);
-        let schema = CatalogTableSchema::new("items")
-            .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
+        let schema =
+            table_of("items").with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
 
         let record = ProximaRecord {
             oid: "i1".to_string(),
-            variation_id: Some("items".to_string()),
+            variation_id: Some(key_of("items")),
             local_id: Some("first-generation".to_string()),
             ..Default::default()
         };
@@ -6312,7 +5957,7 @@ mod tests {
                     TableRecordMutationKind::Delete,
                     ProximaRecord {
                         oid: "i1".to_string(),
-                        variation_id: Some("items".to_string()),
+                        variation_id: Some(key_of("items")),
                         ..Default::default()
                     },
                 )],
@@ -6328,7 +5973,7 @@ mod tests {
                     TableRecordMutationKind::Insert,
                     ProximaRecord {
                         oid: "i1".to_string(),
-                        variation_id: Some("items".to_string()),
+                        variation_id: Some(key_of("items")),
                         local_id: Some("second-generation".to_string()),
                         props: [(
                             "generation".to_string(),
@@ -6382,7 +6027,7 @@ mod tests {
         let storage = Arc::new(MemoryRecordStorage::default());
         let wal = Arc::new(RecordingWalAppender::default());
         let store = DirectWalTableRecordStore::new(storage.clone(), wal.clone());
-        let schema = CatalogTableSchema::new("products")
+        let schema = table_of("products")
             .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false))
             .with_column(CatalogColumn::new(
                 2,
@@ -6396,7 +6041,7 @@ mod tests {
 
         let record = ProximaRecord {
             oid: "p1".to_string(),
-            variation_id: Some("products".to_string()),
+            variation_id: Some(key_of("products")),
             embeddings: vec![EmbeddingCell::new_fp32(
                 "default",
                 "dense_vector",
@@ -6462,11 +6107,11 @@ mod tests {
         let storage = Arc::new(MemoryRecordStorage::default());
         let wal = Arc::new(RecordingWalAppender::default());
         let store = DirectWalTableRecordStore::new(storage.clone(), wal.clone());
-        let schema = CatalogTableSchema::new("orders")
-            .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
+        let schema =
+            table_of("orders").with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
         let record = ProximaRecord {
             oid: "o1".to_string(),
-            variation_id: Some("orders".to_string()),
+            variation_id: Some(key_of("orders")),
             ..Default::default()
         };
 
@@ -6507,7 +6152,7 @@ mod tests {
             CanonicalOperation::RecordDelete {
                 collection_id, oid, ..
             } => {
-                assert_eq!(collection_id, "orders");
+                assert_eq!(*collection_id, key_of("orders"));
                 assert_eq!(oid, "o1");
             }
             other => panic!("expected delete WAL entry, got {other:?}"),
@@ -6518,22 +6163,21 @@ mod tests {
     async fn object_store_iceberg_record_store_writes_parquet_via_bridge() {
         let bridge = Arc::new(CapturingObjectStoreBridge::new());
         let store = ObjectStoreIcebergRecordStore::new(bridge.clone());
-        let schema = CatalogTableSchema::new("orders").with_storage_layout(
-            CatalogStorageLayout::projection_publication(
+        let schema =
+            table_of("orders").with_storage_layout(CatalogStorageLayout::projection_publication(
                 "primary",
                 CatalogPhysicalFormat::Iceberg,
                 "warehouse/orders",
-            ),
-        );
+            ));
         let records = vec![
             ProximaRecord {
                 oid: "o1".to_string(),
-                variation_id: Some("orders".to_string()),
+                variation_id: Some(key_of("orders")),
                 ..Default::default()
             },
             ProximaRecord {
                 oid: "o2".to_string(),
-                variation_id: Some("orders".to_string()),
+                variation_id: Some(key_of("orders")),
                 ..Default::default()
             },
         ];
@@ -6555,12 +6199,10 @@ mod tests {
         let writes = bridge.writes.lock().unwrap();
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].1, vec!["o1".to_string(), "o2".to_string()]);
-        assert!(
-            writes[0]
-                .0
-                .as_ref()
-                .starts_with("data/default_tenant/ns_default/orders/data/orders-insert-")
-        );
+        assert!(writes[0].0.as_ref().starts_with(&format!(
+            "data/default_tenant/ns_default/{}/data/orders-insert-",
+            key_of("orders")
+        )));
         assert!(writes[0].0.as_ref().ends_with(".parquet"));
     }
 
@@ -6568,12 +6210,12 @@ mod tests {
     async fn object_store_vector_record_store_persists_pax_segment_via_bridge() {
         let bridge = Arc::new(CapturingObjectStoreBridge::new());
         let store = ObjectStoreVectorRecordStore::new(bridge.clone());
-        let schema = CatalogTableSchema::new("vectors")
+        let schema = table_of("vectors")
             .with_workload_profile(CatalogWorkloadProfile::Vector)
             .with_storage_specialization(CatalogStorageSpecialization::VectorAnn);
         let records = vec![ProximaRecord {
             oid: "v1".to_string(),
-            variation_id: Some("vectors".to_string()),
+            variation_id: Some(key_of("vectors")),
             ..Default::default()
         }];
 
@@ -6594,12 +6236,10 @@ mod tests {
         assert!(bridge.writes.lock().unwrap().is_empty());
         let segments = bridge.segments.lock().unwrap();
         assert_eq!(segments.len(), 1);
-        assert!(
-            segments[0]
-                .0
-                .as_ref()
-                .starts_with("data/default_tenant/ns_default/vectors/segments/vectors-upsert-")
-        );
+        assert!(segments[0].0.as_ref().starts_with(&format!(
+            "data/default_tenant/ns_default/{}/segments/vectors-upsert-",
+            key_of("vectors")
+        )));
         assert!(segments[0].0.as_ref().ends_with(PAX_SEGMENT_EXT));
         assert!(
             segments[0].1.ends_with(SEGMENT_MAGIC),
@@ -6631,7 +6271,7 @@ mod tests {
         let bridge: Arc<dyn ObjectStoreBridge> =
             Arc::new(IcebergObjectStoreBridge::from_url("memory://").unwrap());
         let store = ObjectStoreIcebergRecordStore::new(bridge);
-        let mut schema = CatalogTableSchema::new("orders")
+        let mut schema = table_of("orders")
             .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false))
             .with_column(CatalogColumn::new(2, "amount", ProximaType::Int64));
         schema.primary_key = vec!["id".to_string()];
@@ -6732,7 +6372,7 @@ mod tests {
         let bridge: Arc<dyn ObjectStoreBridge> =
             Arc::new(IcebergObjectStoreBridge::from_url("memory://").unwrap());
         let store = ObjectStoreVectorRecordStore::new(bridge);
-        let schema = CatalogTableSchema::new("vectors")
+        let schema = table_of("vectors")
             .with_workload_profile(CatalogWorkloadProfile::Vector)
             .with_storage_specialization(CatalogStorageSpecialization::VectorAnn);
 
@@ -6743,7 +6383,7 @@ mod tests {
         );
         let record = ProximaRecord {
             oid: "v1".to_string(),
-            variation_id: Some("vectors".to_string()),
+            variation_id: Some(key_of("vectors")),
             created_at_ns: 1_700_000_000_000_000_000,
             props,
             embeddings: vec![EmbeddingCell::new_fp32(
@@ -6859,7 +6499,7 @@ mod tests {
         let bridge: Arc<dyn ObjectStoreBridge> =
             Arc::new(IcebergObjectStoreBridge::from_url("memory://").unwrap());
         let store = ObjectStoreVectorRecordStore::new(bridge);
-        let schema = CatalogTableSchema::new("docs")
+        let schema = table_of("docs")
             .with_workload_profile(CatalogWorkloadProfile::Vector)
             .with_storage_specialization(CatalogStorageSpecialization::VectorAnn);
 
@@ -6893,7 +6533,7 @@ mod tests {
             );
             let record = ProximaRecord {
                 oid: format!("doc-{i}"),
-                variation_id: Some("docs".to_string()),
+                variation_id: Some(key_of("docs")),
                 created_at_ns: 1_700_000_000_000_000_000 + i as i64,
                 props,
                 embeddings: vec![EmbeddingCell::new_fp32(
@@ -7032,10 +6672,10 @@ mod tests {
             .replay_wal_entries(vec![CanonicalWalEntry::new(
                 1,
                 CanonicalOperation::RecordUpsert {
-                    collection_id: "orders".to_string(),
+                    collection_id: key_of("orders"),
                     record: Box::new(ProximaRecord {
                         oid: "r1".to_string(),
-                        variation_id: Some("orders".to_string()),
+                        variation_id: Some(key_of("orders")),
                         ..Default::default()
                     }),
                     projections: vec![],
@@ -7047,7 +6687,7 @@ mod tests {
 
         let calls = seen.lock().clone();
         assert!(
-            calls.contains(&("tenant-a".to_string(), "orders".to_string())),
+            calls.contains(&("tenant-a".to_string(), key_of("orders"))),
             "the factory must be handed the partition's (tenant, collection); got {calls:?}"
         );
     }
@@ -7110,11 +6750,8 @@ mod tests {
             local_fs().await,
             tenant_path_resolver(base),
         );
-        let mut schema = CatalogTableSchema::new("users").with_column(CatalogColumn::new(
-            1,
-            "email",
-            ProximaType::String,
-        ));
+        let mut schema =
+            table_of("users").with_column(CatalogColumn::new(1, "email", ProximaType::String));
         schema.relational_capabilities.constraints.push(
             proximadb_catalog::ColumnConstraint::Unique {
                 columns: vec!["email".to_string()],
@@ -7196,11 +6833,11 @@ mod tests {
                 CanonicalWalEntry::new(
                     i + 1,
                     CanonicalOperation::RecordUpsert {
-                        collection_id: "orders".to_string(),
+                        collection_id: key_of("orders"),
                         record: Box::new(ProximaRecord {
                             oid: format!("r{i}"),
                             tenant_id: "tenant-a".to_string(),
-                            variation_id: Some("orders".to_string()),
+                            variation_id: Some(key_of("orders")),
                             ..Default::default()
                         }),
                         projections: vec![],
@@ -7214,7 +6851,7 @@ mod tests {
 
         let snapshot = store
             .layer_a_snapshot(
-                &CatalogTableSchema::new("orders"),
+                &table_of("orders"),
                 Some(&TenantContext::for_tenant_id("tenant-a")),
                 #[cfg(feature = "abac-policy")]
                 &ReadContext::system(SystemReadReason::Statistics, "record_store::tests"),
@@ -7222,7 +6859,7 @@ mod tests {
             .await
             .expect("snapshot")
             .expect("a spilling store offers a snapshot");
-        assert_eq!(snapshot.table_name, "orders");
+        assert_eq!(snapshot.row_key, key_of("orders"));
         assert!(
             !snapshot.view.segments.is_empty(),
             "rows past the threshold flushed"
@@ -7269,7 +6906,7 @@ mod tests {
                 .get_filesystem(&url)
                 .expect("filesystem for the url"),
         };
-        let schema = CatalogTableSchema::new("orders");
+        let schema = table_of("orders");
         let tenant = TenantContext::for_tenant_id("tenant-a");
         let segments_of = |store: DirectWalTableRecordStore| {
             let (schema, tenant) = (schema.clone(), tenant.clone());
@@ -7300,7 +6937,7 @@ mod tests {
             .expect("replay");
         let (written, _) = segments_of(first).await;
         assert!(!written.is_empty(), "rows past the threshold flushed");
-        let prefix = format!("{url}/tenant-a/orders/");
+        let prefix = format!("{url}/tenant-a/{}/", key_of("orders"));
         assert!(
             written.iter().all(|path| path.starts_with(&prefix)),
             "segments under {prefix}: {written:?}"
@@ -7362,7 +6999,7 @@ mod tests {
             tenant_path_resolver(base),
         );
         let decimal = |table: &str| {
-            CatalogTableSchema::new(table).with_column(proximadb_catalog::CatalogColumn::new(
+            table_of(table).with_column(proximadb_catalog::CatalogColumn::new(
                 1,
                 "price",
                 ProximaType::Decimal {
@@ -7371,9 +7008,11 @@ mod tests {
                 },
             ))
         };
-        let other_shape = CatalogTableSchema::new("shared").with_column(
-            proximadb_catalog::CatalogColumn::new(1, "price", ProximaType::String),
-        );
+        let other_shape = table_of("shared").with_column(proximadb_catalog::CatalogColumn::new(
+            1,
+            "price",
+            ProximaType::String,
+        ));
         let schemas = [decimal("orders"), decimal("shared"), other_shape];
         assert!(store.seed_schema_hints(&schemas) >= 3);
 
@@ -7390,7 +7029,7 @@ mod tests {
             CanonicalWalEntry::new(
                 lsn,
                 CanonicalOperation::RecordUpsert {
-                    collection_id: table.to_string(),
+                    collection_id: key_of(table),
                     record: Box::new(record),
                     projections: vec![],
                 },
@@ -7403,7 +7042,7 @@ mod tests {
             .expect("replay");
         store.flush_partitions().await.expect("flush");
 
-        let orders = store.partition("tenant-a", "orders");
+        let orders = store.partition("tenant-a", &key_of("orders"));
         assert_eq!(
             RecordStore::min_unflushed_lsn(orders.as_ref()).await.ok(),
             Some(None),
@@ -7411,14 +7050,14 @@ mod tests {
         );
         let hints = store.schema_hints.as_ref().expect("spilling store");
         assert!(
-            hints.get("tenant-a", "orders").is_some(),
+            hints.get("tenant-a", &key_of("orders")).is_some(),
             "the unambiguous key has a fallback"
         );
         assert!(
-            hints.get("tenant-a", "shared").is_none(),
+            hints.get("tenant-a", &key_of("shared")).is_none(),
             "an ambiguous key gets no fallback, so no schema is guessed"
         );
-        let shared = store.partition("tenant-a", "shared");
+        let shared = store.partition("tenant-a", &key_of("shared"));
         assert_eq!(
             RecordStore::min_unflushed_lsn(shared.as_ref()).await.ok(),
             Some(None),
@@ -7443,7 +7082,7 @@ mod tests {
     }
 
     /// The production factory encodes with the table's catalog schema: the
-    /// schema `partitions_for` sees on a write reaches the spill partition, so a
+    /// schema `partition_of` sees on a write reaches the spill partition, so a
     /// DECIMAL column — which inference cannot type — is flushed rather than
     /// held resident.
     ///
@@ -7460,17 +7099,16 @@ mod tests {
             fs,
             tenant_path_resolver(base),
         );
-        let schema =
-            CatalogTableSchema::new("orders").with_column(proximadb_catalog::CatalogColumn::new(
-                1,
-                "price",
-                ProximaType::Decimal {
-                    precision: 10,
-                    scale: 2,
-                },
-            ));
+        let schema = table_of("orders").with_column(proximadb_catalog::CatalogColumn::new(
+            1,
+            "price",
+            ProximaType::Decimal {
+                precision: 10,
+                scale: 2,
+            },
+        ));
 
-        let (partition, _) = store.partitions_for("tenant-a", &schema);
+        let partition = store.partition_of("tenant-a", &schema).expect("partition");
         for i in 0..3u64 {
             let mut row = ProximaRecord {
                 oid: format!("o{i}"),
@@ -7518,7 +7156,7 @@ mod tests {
         );
 
         // No tenant context at all — this is what `tenant_key(None)` produces.
-        let partition = store.partition("", "orders");
+        let partition = store.partition("", &key_of("orders"));
         for i in 0..8u64 {
             partition
                 .upsert_record_at_lsn(
@@ -7533,7 +7171,7 @@ mod tests {
                 .expect("upsert must succeed for an untenanted partition");
         }
         assert!(
-            std::fs::read_dir(root.join("untenanted").join("orders"))
+            std::fs::read_dir(root.join("untenanted").join(key_of("orders")))
                 .expect("the untenanted partition spilled")
                 .next()
                 .is_some(),
@@ -7597,10 +7235,10 @@ mod tests {
             CanonicalWalEntry::new(
                 i + 1,
                 CanonicalOperation::RecordUpsert {
-                    collection_id: "orders".to_string(),
+                    collection_id: key_of("orders"),
                     record: Box::new(ProximaRecord {
                         oid: format!("r{i}"),
-                        variation_id: Some("orders".to_string()),
+                        variation_id: Some(key_of("orders")),
                         ..Default::default()
                     }),
                     projections: vec![],
@@ -7615,7 +7253,7 @@ mod tests {
         entries.push(CanonicalWalEntry::new(
             9,
             CanonicalOperation::RecordDelete {
-                collection_id: "orders".to_string(),
+                collection_id: key_of("orders"),
                 oid: "r0".to_string(),
                 projections: vec![],
             },
@@ -7646,9 +7284,10 @@ mod tests {
         // Without it the tombstone stays in memory at LSN 9 and pins the floor
         // there. Asserted by VALUE rather than `is_ok()` so a refusal arm cannot
         // silently stand in for the right answer.
-        let floor = RecordStore::min_unflushed_lsn(store.partition("tenant-a", "orders").as_ref())
-            .await
-            .expect("every replayed write carries its LSN");
+        let floor =
+            RecordStore::min_unflushed_lsn(store.partition("tenant-a", &key_of("orders")).as_ref())
+                .await
+                .expect("every replayed write carries its LSN");
         assert!(
             floor.is_none_or(|lsn| lsn > 9),
             "the tombstone must be DURABLE — i.e. the production factory supplied a tenant; \
@@ -7656,7 +7295,7 @@ mod tests {
         );
 
         // And the deleted row stays gone through the read-merge.
-        let schema = CatalogTableSchema::new("orders");
+        let schema = table_of("orders");
         let scanned = store
             .scan_records(
                 &schema,
@@ -7717,10 +7356,10 @@ mod tests {
             CanonicalWalEntry::new(
                 lsn,
                 CanonicalOperation::RecordUpsert {
-                    collection_id: "orders".to_string(),
+                    collection_id: key_of("orders"),
                     record: Box::new(ProximaRecord {
                         oid: oid.to_string(),
-                        variation_id: Some("orders".to_string()),
+                        variation_id: Some(key_of("orders")),
                         ..Default::default()
                     }),
                     projections: vec![],
@@ -7734,14 +7373,14 @@ mod tests {
         entries.push(CanonicalWalEntry::new(
             9,
             CanonicalOperation::RecordPartitionDrop {
-                collection_id: "orders".to_string(),
+                collection_id: key_of("orders"),
             },
             tenant.clone(),
         ));
         entries.push(upsert(10, "new0"));
 
         let segment_files = || -> Vec<String> {
-            std::fs::read_dir(root.join("tenant-a").join("orders"))
+            std::fs::read_dir(root.join("tenant-a").join(key_of("orders")))
                 .map(|rd| {
                     rd.filter_map(|e| e.ok())
                         .map(|e| e.file_name().to_string_lossy().to_string())
@@ -7753,7 +7392,7 @@ mod tests {
         async fn scan_oids(store: &DirectWalTableRecordStore) -> Vec<String> {
             let mut oids: Vec<String> = store
                 .scan_records(
-                    &CatalogTableSchema::new("orders"),
+                    &table_of("orders"),
                     TableRecordScanRequest {
                         filter: None,
                         table_id: "orders".to_string(),
@@ -7811,7 +7450,7 @@ mod tests {
             .replay_wal_entries(vec![CanonicalWalEntry::new(
                 1,
                 CanonicalOperation::RecordUpsert {
-                    collection_id: "orders".to_string(),
+                    collection_id: key_of("orders"),
                     record: Box::new(ProximaRecord {
                         oid: "r1".to_string(),
                         ..Default::default()
@@ -7827,7 +7466,7 @@ mod tests {
             .await
             .expect_err("a memtable partition holds its rows only in memory");
         assert!(
-            format!("{err:#}").contains("collection 'orders'"),
+            format!("{err:#}").contains(&format!("collection '{}'", key_of("orders"))),
             "{err:#}"
         );
 
@@ -7878,7 +7517,7 @@ mod tests {
             Some(Some(7)),
             "the floor moves up to the next partition's oldest resident row"
         );
-        let dims = store.partition("tenant-a", "dims");
+        let dims = store.partition("tenant-a", &key_of("dims"));
         assert!(
             dims.get_record(&RecordKey::new("r1".to_string()))
                 .await
@@ -7969,7 +7608,7 @@ mod tests {
     async fn a_failed_lag_flush_is_retried_on_the_next_run() {
         let partition = Arc::new(LagProbePartition::new(1, 1, false));
         let store = lag_probe_store(partition.clone());
-        let _ = store.partition("t", "dims");
+        let _ = store.partition("t", &key_of("dims"));
         assert_eq!(
             store.flush_lagging_partitions(100, 10).await,
             0,
@@ -7991,7 +7630,7 @@ mod tests {
     async fn a_lag_flush_that_frees_nothing_waits_a_lag_window() {
         let partition = Arc::new(LagProbePartition::new(1, 0, true));
         let store = lag_probe_store(partition.clone());
-        let _ = store.partition("t", "dims");
+        let _ = store.partition("t", &key_of("dims"));
         assert_eq!(store.flush_lagging_partitions(100, 10).await, 1);
         assert_eq!(
             store.flush_lagging_partitions(110, 10).await,
@@ -8060,7 +7699,7 @@ mod tests {
         let mixed = DirectWalTableRecordStore::with_storage_factory(
             Arc::new(RecordingWalAppender::default()),
             Arc::new(move |tenant_id: &str, collection: &str| {
-                if collection == "legacy" {
+                if collection == key_of("legacy") {
                     Arc::new(crate::services::MemtableRecordStorage::new())
                         as Arc<dyn RecordStorage>
                 } else {
@@ -8140,7 +7779,7 @@ mod tests {
         unsafe { std::env::set_var(crate::services::record_spill::SPILL_MAX_RESIDENT_ENV, "0") };
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("record-spill");
-        let partition = root.join("tenant-a").join("orders");
+        let partition = root.join("tenant-a").join(key_of("orders"));
         std::fs::create_dir_all(&partition).expect("spill dir");
         std::fs::write(partition.join("spill-0000000000000001.parquet"), b"x").expect("segment");
         let wal = Arc::new(
@@ -8152,7 +7791,7 @@ mod tests {
         for i in 0..3 {
             wal.append_operations(
                 vec![CanonicalOperation::RecordUpsert {
-                    collection_id: "orders".to_string(),
+                    collection_id: key_of("orders"),
                     record: Box::new(ProximaRecord {
                         oid: format!("r{i}"),
                         ..Default::default()
@@ -8280,7 +7919,7 @@ mod tests {
         );
 
         // Half 2: the read-merge serves flushed + resident rows as one set.
-        let schema = CatalogTableSchema::new("orders");
+        let schema = table_of("orders");
         let scanned = store
             .scan_records(
                 &schema,
@@ -8337,7 +7976,7 @@ mod tests {
     /// (`CatalogRow::to_proxima_record`) produced.
     #[test]
     fn reconstruct_oid_matches_catalog_canonical_composite_key() {
-        let mut schema = CatalogTableSchema::new("orders")
+        let mut schema = table_of("orders")
             .with_column(CatalogColumn::new(1, "region", ProximaType::String).nullable(false))
             .with_column(CatalogColumn::new(2, "id", ProximaType::Int64).nullable(false));
         schema.primary_key = vec!["region".to_string(), "id".to_string()];
@@ -8872,7 +8511,7 @@ fn pax_segment_to_records(
         anyhow!("ObjectStoreVectorRecordStore failed to decode PAX segment: {err}")
     })?;
     for record in &mut records {
-        record.variation_id = Some(schema.name.clone());
+        record.variation_id = schema.row_key();
     }
     Ok(records)
 }
@@ -9098,7 +8737,7 @@ impl TableRecordStore for ObjectStoreVectorRecordStore {
                 st.bytes_read,
             );
             for mut record in recs {
-                record.variation_id = Some(table_schema.name.clone());
+                record.variation_id = table_schema.row_key();
                 if predicate.is_none_or(|p| p(&record)) {
                     if !request.include_vector {
                         record.embeddings.clear();

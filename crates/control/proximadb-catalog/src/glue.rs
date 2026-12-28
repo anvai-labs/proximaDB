@@ -252,6 +252,19 @@ impl GlueCatalog {
     }
 }
 
+/// Whether Glue holds what was asked for: only its "entity not found" says no.
+#[cfg(feature = "aws")]
+fn found<T, E: std::error::Error + Send + Sync + 'static>(
+    answer: std::result::Result<T, aws_sdk_glue::error::SdkError<E>>,
+    not_found: impl Fn(&E) -> bool,
+) -> Result<bool> {
+    match answer {
+        Ok(_) => Ok(true),
+        Err(error) if error.as_service_error().is_some_and(&not_found) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[async_trait]
 impl Catalog for GlueCatalog {
     fn name(&self) -> &str {
@@ -413,7 +426,8 @@ impl Catalog for GlueCatalog {
                 .send()
                 .await;
 
-            return Ok(result.is_ok());
+            use aws_sdk_glue::operation::get_database::GetDatabaseError;
+            return found(result, GetDatabaseError::is_entity_not_found_exception);
         }
 
         #[cfg(not(feature = "aws"))]
@@ -676,7 +690,8 @@ impl Catalog for GlueCatalog {
                 .send()
                 .await;
 
-            return Ok(result.is_ok());
+            use aws_sdk_glue::operation::get_table::GetTableError;
+            return found(result, GetTableError::is_entity_not_found_exception);
         }
 
         #[cfg(not(feature = "aws"))]

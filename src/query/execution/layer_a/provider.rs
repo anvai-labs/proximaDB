@@ -101,16 +101,15 @@ impl TableProvider for LayerATableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        // Table membership is the snapshot's (`LayerASnapshot::table_name`);
+        // Table membership is the snapshot's (`LayerASnapshot::row_key`);
         // a denied caller has no snapshot and no rows to test.
-        let table_name = self
-            .table
-            .snapshot
-            .as_ref()
-            .map_or_else(|| self.table.schema.name.clone(), |s| s.table_name.clone());
+        let row_key = self.table.snapshot.as_ref().map_or_else(
+            || self.table.schema.row_key().unwrap_or_default(),
+            |s| s.row_key.clone(),
+        );
         let ctx = ConformContext::new(
             self.table.schema.clone(),
-            table_name,
+            row_key,
             projection,
             self.table.access.clone(),
             crate::services::record_spill::now_ns(),
@@ -529,7 +528,7 @@ async fn open_merge(
     let LayerASnapshot {
         view,
         filesystem,
-        table_name: _,
+        row_key: _,
     } = snapshot;
     let tombstones: HashSet<&str> = view.tombstones.iter().map(String::as_str).collect();
     let resident: Vec<ProximaRecord> = view

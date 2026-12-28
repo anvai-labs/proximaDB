@@ -2423,6 +2423,24 @@ impl Catalog for SystemCatalog {
         Ok(true)
     }
 
+    async fn drop_table_as_read(
+        &self,
+        identifier: &TableIdentifier,
+        object_id: Option<u64>,
+    ) -> Result<bool> {
+        let _guard = self.write_lock.lock().await;
+        if !self.state.table_exists(identifier)
+            || self.require_table(identifier)?.object_id != object_id
+        {
+            return Ok(false);
+        }
+        self.commit_locked(CatalogDelta::DropTable {
+            identifier: identifier.clone(),
+        })
+        .await?;
+        Ok(true)
+    }
+
     async fn list_tables(&self, namespace: &[String]) -> Result<Vec<TableIdentifier>> {
         Ok(self.state.list_tables(namespace))
     }
