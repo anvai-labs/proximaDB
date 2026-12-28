@@ -1533,6 +1533,9 @@ async fn dropping_public_empties_one_tenant() {
         // and the tables start empty.
         fill("proximadb", &client).await;
         assert_eq!(rows(&client).await, [1, 1, 1]);
+        // The bare name of a collection made over REST is a name in `public`.
+        let sql = format!("SELECT count(*) FROM public.{rest}");
+        assert_eq!(count(&client, &sql).await, 1, "{sql}");
         let refused = client.simple_query("DROP SCHEMA public").await;
         let code = refused.err().and_then(|e| e.code().cloned());
         assert_eq!(code.map(|c| c.code().to_string()).as_deref(), Some("2BP01"));
