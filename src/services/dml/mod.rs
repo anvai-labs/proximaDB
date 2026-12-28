@@ -7084,7 +7084,10 @@ impl DmlService {
             .resolve_table_scoped(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
             .await?;
         if !catalog.table_exists(&table_id).await? {
-            return Err(anyhow!("Table '{table_name}' does not exist"));
+            return Err(anyhow!(
+                "Table '{}' does not exist",
+                table_name.replace('"', "")
+            ));
         }
         Ok((catalog, table_id))
     }

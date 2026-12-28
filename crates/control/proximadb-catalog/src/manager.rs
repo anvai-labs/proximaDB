@@ -15,7 +15,7 @@ use tracing::info;
 use proximadb_storage_filesystem_types::FileSystem;
 
 use crate::cache::CatalogCache;
-use crate::sql_name::{Part, SqlName, stored_schema, written_without_quotes};
+use crate::sql_name::{Part, SqlName, stored_schema};
 use crate::{Catalog, TableIdentifier};
 
 /// A table name that resolves, for the requesting tenant, to an entry it may
@@ -868,15 +868,9 @@ impl CatalogManager {
     /// apart from every other tenant's (TD-064). No or an empty tenant: a single-tenant
     /// server's internal look.
     ///
-    /// The name as written wins. Where a part WITHOUT quotes names nothing, it stands for the
-    /// one schema or table it names in another case ([`Part::names`]; TD-OLAP-18, gate
-    /// `PROXIMADB_IDENT_CASE_FOLD`): one written without quotes in any case, and one SQL
-    /// wrote with quotes only when the part is its lower case. With several such entries it
-    /// stands for none.
-    ///
-    /// An entry under the name as written that the name does not reach, because SQL wrote
-    /// that name with quotes, is [`TableNotVisible`]: it reads as a missing table, and as a
-    /// name that is taken for a CREATE.
+    /// The name as written wins. A part WITHOUT quotes that names nothing may stand for the
+    /// one schema or table that differs from it only in case (TD-OLAP-18, gate
+    /// `PROXIMADB_IDENT_CASE_FOLD`); with several such names it stands for none.
     pub async fn resolve_table_scoped(
         &self,
         name: &str,
@@ -892,13 +886,9 @@ impl CatalogManager {
             }
             .into());
         }
-        if ident_case_fold_env_enabled()
-            && Self::reach(catalog.as_ref(), &sql_name, &mut id).await? == Reach::Taken
-        {
-            return Err(TableNotVisible {
-                table: name.to_string(),
-            }
-            .into());
+        // `table_exists` is a cache hit for every name that is right as written.
+        if ident_case_fold_env_enabled() && !catalog.table_exists(&id).await? {
+            Self::fold(catalog.as_ref(), &sql_name, &mut id).await?;
         }
         // TD-COLLNAME-1: no fallback to a key outside the tenant.
         Self::ensure_visible_to(catalog.as_ref(), &id, name, tenant).await?;
@@ -919,9 +909,8 @@ impl CatalogManager {
         Ok((catalog, namespace))
     }
 
-    /// [`Self::key_of_schema`] for a schema that exists: the one `schema` stands for, by the
-    /// rule of [`Self::resolve_table_scoped`]. One the name does not reach is left as a
-    /// namespace that no entry has.
+    /// [`Self::key_of_schema`], where a name that is missing as written may stand for one
+    /// in another case, by the rule of [`Self::resolve_table_scoped`].
     pub async fn resolve_schema_scoped(
         &self,
         schema: &[Part],
@@ -930,9 +919,9 @@ impl CatalogManager {
         let (catalog, mut namespace) = self.key_of_schema(schema, tenant).await?;
         if ident_case_fold_env_enabled()
             && let Some(last) = schema.last()
-            && !last.quoted
+            && !catalog.namespace_exists(&namespace).await?
         {
-            Self::reach_schema(catalog.as_ref(), last, &mut namespace).await?;
+            Self::fold_schema(catalog.as_ref(), last, &mut namespace).await?;
         }
         Ok((catalog, namespace))
     }
@@ -952,119 +941,55 @@ impl CatalogManager {
         Ok(tenant)
     }
 
-    /// Make `namespace`, whose last level is `schema`, the schema that `schema` stands for:
-    /// as written; else the one named by the part's lower case, as PostgreSQL reads it; else
-    /// the only one the part names in another case. One the part does not reach is left as
-    /// a namespace of that lower case: no entry has it, or it would have been named.
-    async fn reach_schema(
+    /// Replace the missing `namespace`, whose last level is `schema`, by the only one that
+    /// differs from it in case. Returns whether there is one.
+    async fn fold_schema(
         catalog: &dyn Catalog,
         schema: &Part,
         namespace: &mut Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some((_, parent)) = namespace.split_last() else {
-            return Ok(());
+            return Ok(false);
         };
-        // Another catalog's entries do not record how SQL wrote them, and are not
-        // listed under a parent: there a name is right as written, in any case.
-        let own = catalog.identity_authority().is_some();
-        let written = catalog.namespace_exists(namespace).await?;
-        if written
-            && (!another_case(schema)
-                || schema.names(
-                    namespace.last().map_or("", String::as_str),
-                    written_without_quotes(&catalog.get_namespace(namespace).await?.properties),
-                ))
-        {
-            return Ok(());
+        if schema.quoted || catalog.identity_authority().is_none() {
+            return Ok(false);
         }
-        if own {
-            let parent = (!parent.is_empty()).then_some(parent);
-            let mut found: Vec<_> = catalog.list_namespaces(parent).await?;
-            found.retain(|other| {
-                other.levels.len() == namespace.len()
-                    && other.levels.last().is_some_and(|last| {
-                        schema.names(last, written_without_quotes(&other.properties))
-                    })
-            });
-            if let [one] = found.as_slice() {
-                namespace.clone_from(&one.levels);
+        let parent = (!parent.is_empty()).then_some(parent);
+        let mut found: Vec<_> = catalog.list_namespaces(parent).await?;
+        found.retain(|other| {
+            other.levels.len() == namespace.len()
+                && other.levels.last().is_some_and(|last| schema.matches(last))
+        });
+        let [one] = found.as_slice() else {
+            return Ok(false);
+        };
+        namespace.clone_from(&one.levels);
+        Ok(true)
+    }
+
+    /// Replace the schema and the table of `id` by the only ones that `name` can stand for
+    /// in another case. In a missing schema nothing is listed: some catalogs answer that
+    /// with an error.
+    async fn fold(catalog: &dyn Catalog, name: &SqlName, id: &mut TableIdentifier) -> Result<()> {
+        if !catalog.namespace_exists(&id.namespace).await? {
+            let Some(schema) = name.schema_part() else {
+                return Ok(());
+            };
+            if !Self::fold_schema(catalog, schema, &mut id.namespace).await? {
                 return Ok(());
             }
         }
-        if let Some(last) = namespace.last_mut() {
-            last.clone_from(&schema.text.to_ascii_lowercase());
+        if name.table().quoted || catalog.table_exists(id).await? {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    /// Make `id` the entry that `name` stands for where that is not the one as written.
-    /// In a missing schema nothing is listed: some catalogs answer that with an error.
-    async fn reach(
-        catalog: &dyn Catalog,
-        name: &SqlName,
-        id: &mut TableIdentifier,
-    ) -> Result<Reach> {
-        // The name as written is right when no part without quotes has an upper-case
-        // letter; `table_exists` is a cache hit for it.
-        if !name.parts().iter().any(another_case) && catalog.table_exists(id).await? {
-            return Ok(Reach::There);
-        }
-        let own = catalog.identity_authority().is_some();
-        if let Some(schema) = name.schema_part()
-            && !schema.quoted
-        {
-            Self::reach_schema(catalog, schema, &mut id.namespace).await?;
-        }
-        if !catalog.namespace_exists(&id.namespace).await? {
-            return Ok(Reach::Missing);
-        }
-        let table = name.table();
-        let written = catalog.table_exists(id).await?;
-        if written && (!another_case(table) || !own) {
-            return Ok(Reach::There);
-        }
-        if written
-            && table.names(
-                &id.name,
-                written_without_quotes(&catalog.get_table(id).await?.properties),
-            )
-        {
-            return Ok(Reach::There);
-        }
-        if table.quoted {
-            return Ok(Reach::Missing);
-        }
-        let mut found: Vec<String> = Vec::new();
-        let mut listed = catalog.list_tables(&id.namespace).await?;
+        let mut found = catalog.list_tables(&id.namespace).await?;
         // Only a table in exactly this namespace: a listing must never hand back another
         // tenant's table.
-        listed.retain(|other| {
-            other.namespace == id.namespace && table.text.eq_ignore_ascii_case(&other.name)
-        });
-        for other in listed {
-            let unquoted = if own {
-                written_without_quotes(&catalog.get_table(&other).await?.properties)
-            } else {
-                true
-            };
-            if table.names(&other.name, unquoted) {
-                found.push(other.name.clone());
-            }
+        found.retain(|other| other.namespace == id.namespace && name.table().matches(&other.name));
+        if let [one] = found.as_slice() {
+            id.name.clone_from(&one.name);
         }
-        // The part's lower case is the name PostgreSQL reads; else the only one it names.
-        if let Some(one) = found
-            .iter()
-            .find(|found| *found == table.text.to_ascii_lowercase().as_str())
-            .or_else(|| (found.len() == 1).then_some(&found[0]))
-        {
-            id.name.clone_from(one);
-            return Ok(Reach::There);
-        }
-        Ok(if written {
-            Reach::Taken
-        } else {
-            Reach::Missing
-        })
+        Ok(())
     }
 
     /// A request acting as `tenant` resolves a catalog entry that records a
@@ -1114,23 +1039,6 @@ impl CatalogManager {
     pub fn cache(&self) -> Arc<CatalogCache> {
         self.cache.clone()
     }
-}
-
-/// What a name stands for in a catalog, by [`Part::names`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reach {
-    /// The entry as written, or the one the name stands for.
-    There,
-    /// No entry is in the way of the name.
-    Missing,
-    /// The entry as written is one the name does not reach.
-    Taken,
-}
-
-/// Whether a part without quotes has an upper-case letter: only such a part can name
-/// something else than what it spells.
-fn another_case(part: &Part) -> bool {
-    !part.quoted && part.text.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 impl Default for CatalogManager {

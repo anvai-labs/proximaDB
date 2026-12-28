@@ -9,35 +9,11 @@
 //! (TD-OLAP-18): the catalog's lookup decides that, by [`Part::matches`].
 
 use crate::TableIdentifier;
-use std::collections::HashMap;
 
 /// The schema of a name that has none, as the catalog stores it.
 pub const DEFAULT_SCHEMA: &str = "default";
 /// The same schema, as PostgreSQL's clients call it.
 pub const PUBLIC_SCHEMA: &str = "public";
-
-/// Set on a table's or a schema's properties when SQL wrote its name with quotes. Only
-/// then does a statement's part without quotes fail to name it in the same spelling
-/// ([`Part::names`]). An entry without the property (a name SQL wrote without quotes, a
-/// collection's name, an older entry) is named by a part without quotes in any case.
-pub const NAME_WITH_QUOTES_PROPERTY: &str = "sql.name.quoted";
-
-/// Whether the entry with these properties had its name written without quotes, as
-/// [`record_how_the_name_was_written`] records it. An entry that records nothing has.
-pub fn written_without_quotes(properties: &HashMap<String, String>) -> bool {
-    !properties
-        .get(NAME_WITH_QUOTES_PROPERTY)
-        .is_some_and(|value| value == "true")
-}
-
-/// Record on `properties` whether the name was written with quotes.
-pub fn record_how_the_name_was_written(properties: &mut HashMap<String, String>, quoted: bool) {
-    if quoted {
-        properties.insert(NAME_WITH_QUOTES_PROPERTY.to_string(), "true".to_string());
-    } else {
-        properties.remove(NAME_WITH_QUOTES_PROPERTY);
-    }
-}
 
 /// Why a text or a list of parts is no table name.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -63,28 +39,9 @@ pub struct Part {
 }
 
 impl Part {
-    /// Whether this part, as a statement writes it, names the stored `name`.
-    ///
-    /// A quoted part is its text and no other. A part without quotes names a name that
-    /// was written without quotes in any case (TD-OLAP-18: `casetbl`, `CaseTbl` and
-    /// `CASETBL` name the table `CREATE TABLE CaseTbl` made). A name that was written with
-    /// quotes it names only when the part is that name's lower case, as in PostgreSQL:
-    /// `MyDocs` names neither the table `CREATE TABLE "MyDocs"` made nor one called
-    /// `mydocs`.
-    pub fn names(&self, name: &str, written_without_quotes: bool) -> bool {
-        if self.quoted {
-            self.text == name
-        } else if written_without_quotes {
-            self.text.eq_ignore_ascii_case(name)
-        } else {
-            self.text.to_ascii_lowercase() == name
-        }
-    }
-
-    /// [`Self::names`] for a name that no statement wrote without quotes: the system's
-    /// (`public`, `default`).
+    /// Whether this part may stand for the stored `name`.
     pub fn matches(&self, name: &str) -> bool {
-        self.names(name, false)
+        self.text == name || (!self.quoted && self.text.eq_ignore_ascii_case(name))
     }
 
     fn is_default_schema(&self) -> bool {
@@ -364,49 +321,17 @@ mod tests {
 
     #[test]
     fn only_a_name_without_quotes_matches_in_another_case() {
-        // (the part, the stored name, whether that was written without quotes, whether the part names it)
-        for (text, stored, unquoted, names) in [
-            ("solo", "Solo", true, true),
-            ("SOLO", "Solo", true, true),
-            ("solo", "Solo", false, false),
-            ("SOLO", "solo", false, true),
-            ("MyDocs", "MyDocs", false, false),
-            ("MyDocs", "MyDocs", true, true),
-            ("mydocs", "MyDocs", false, false),
-            ("mydocs", "mydocs", false, true),
-            (r#""solo""#, "Solo", true, false),
-            (r#""Solo""#, "Solo", false, true),
-            (r#""Solo""#, "Solo", true, true),
-            ("solo", "solos", true, false),
+        for (text, stored, matches) in [
+            ("solo", "Solo", true),
+            ("SOLO", "Solo", true),
+            (r#""solo""#, "Solo", false),
+            (r#""Solo""#, "Solo", true),
+            ("solo", "solos", false),
         ] {
             let name = SqlName::parse(text).expect("a name");
-            assert_eq!(
-                name.table().names(stored, unquoted),
-                names,
-                "{text} {stored}"
-            );
+            assert_eq!(name.table().matches(stored), matches, "{text} {stored}");
         }
         assert!(SqlName::exact(["Solo"]).expect("a name").table().quoted);
-    }
-
-    #[test]
-    fn a_name_is_reached_as_postgresql_reaches_it() {
-        // A part without quotes reaches a name written without quotes in any case,
-        // a name written with quotes only when it is the part's lower case, and a
-        // quoted part never reaches a name in another case.
-        let quoted = SqlName::parse(r#""MyDocs""#).expect("a name");
-        let unquoted = SqlName::parse("CaseTbl").expect("a name");
-        assert!(!quoted.table().names("mydocs", true));
-        assert!(quoted.table().names("MyDocs", true));
-        assert!(unquoted.table().names("casetbl", true));
-        assert!(!unquoted.table().names("casetbl", false));
-        // An entry that records nothing was written without quotes; a rename records anew.
-        let mut properties = HashMap::new();
-        assert!(written_without_quotes(&properties));
-        record_how_the_name_was_written(&mut properties, true);
-        assert!(!written_without_quotes(&properties));
-        record_how_the_name_was_written(&mut properties, false);
-        assert!(written_without_quotes(&properties));
     }
 
     #[test]

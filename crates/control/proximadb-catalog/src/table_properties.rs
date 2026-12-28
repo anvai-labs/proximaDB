@@ -62,12 +62,7 @@ pub const CREATED_BY_PROPERTY: &str = "created_by";
 pub const RESERVED_TABLE_PROPERTY_PREFIXES: &[&str] =
     &["asset.", "collection.", "graph.", "vector.", "stats."];
 /// Exact keys reserved for system-written table properties.
-pub const RESERVED_TABLE_PROPERTY_KEYS: &[&str] = &[
-    "owner",
-    "tags",
-    CREATED_BY_PROPERTY,
-    crate::sql_name::NAME_WITH_QUOTES_PROPERTY,
-];
+pub const RESERVED_TABLE_PROPERTY_KEYS: &[&str] = &["owner", "tags", CREATED_BY_PROPERTY];
 
 /// Whether `key` is a system-written table property a client may not set.
 /// Compared case-insensitively.

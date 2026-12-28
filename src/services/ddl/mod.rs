@@ -17,10 +17,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
-use proximadb_catalog::sql_name::{
-    DEFAULT_SCHEMA, NAME_WITH_QUOTES_PROPERTY, Part, SqlName, record_how_the_name_was_written,
-    shown_schema, written_without_quotes,
-};
+use proximadb_catalog::sql_name::{DEFAULT_SCHEMA, Part, SqlName, shown_schema};
 use proximadb_catalog::{
     CatalogAuthorityMode, CatalogColumn, CatalogIndex, CatalogIndexType, CatalogPhysicalFormat,
     CatalogProjection, CatalogProjectionKind, CatalogSchemaEvolution, CatalogStorageLayout,
@@ -1206,13 +1203,12 @@ impl DdlService {
         // namespace (`resolve_table_scoped`); no owner is written.
         self.catalog_manager
             .require_resolved_tenant(tenant, &format!("table '{table_name}'"))?;
-        let written = SqlName::parse(table_name)?;
         let resolved = self
             .catalog_manager
             .resolve_table_scoped(table_name, tenant)
             .await;
-        // The name is held by an entry this tenant may not see, or by one that SQL
-        // wrote with quotes: creating it is refused exactly as for a name that is there.
+        // The name is held by an entry this tenant may not see: creating it is
+        // refused exactly as for a name that already exists.
         if let Err(error) = &resolved
             && proximadb_catalog::TableNotVisible::is(error)
         {
@@ -1237,10 +1233,7 @@ impl DdlService {
         }
 
         // Build catalog schema
-        let mut schema =
-            self.build_catalog_schema(&table_id.name, columns, constraints, properties)?;
-        // How SQL wrote the name decides which spellings of it name the table later.
-        record_how_the_name_was_written(&mut schema.properties, written.table().quoted);
+        let schema = self.build_catalog_schema(&table_id.name, columns, constraints, properties)?;
         let provision_backing_collection = !is_catalog_only_external_table(&schema);
 
         Self::ensure_schema_of(catalog.as_ref(), &table_id, tenant).await?;
@@ -1255,13 +1248,11 @@ impl DdlService {
     }
 
     /// `ALTER TABLE … RENAME TO new_name`: the same table under another name, in the same
-    /// schema. Its rows, indexes and constraints stay; the entry's name changes, and
-    /// how SQL wrote the new name decides which spellings of it name the table.
+    /// schema. Its rows, indexes and constraints stay; only the entry's name changes.
     async fn rename_table(
         &self,
         catalog: &Arc<dyn proximadb_catalog::Catalog>,
         table_id: &proximadb_catalog::TableIdentifier,
-        schema: &proximadb_catalog::CatalogTableSchema,
         table_name: &str,
         new_name: &str,
     ) -> Result<DdlResult> {
@@ -1273,56 +1264,38 @@ impl DdlService {
             )
             .into());
         }
-        let quoted = new.table().quoted;
+        let spelled = |name: &str| name.replace('"', "");
         let mut to = table_id.clone();
         to.name = new.table().text.clone();
         if to == *table_id {
-            // The same spelling: only how SQL wrote it can change.
-            if written_without_quotes(&schema.properties) == !quoted {
-                return Ok(DdlResult::success(format!(
-                    "Table '{}' is already named '{}'",
-                    table_name.replace('"', ""),
-                    to.name
-                )));
-            }
-            catalog
-                .set_table_properties(&[proximadb_catalog::TablePropertyWrite {
-                    identifier: table_id.clone(),
-                    key: NAME_WITH_QUOTES_PROPERTY.to_string(),
-                    value: if quoted { "true" } else { "false" }.to_string(),
-                }])
-                .await?;
-        } else {
-            // The new name is not another table's in this schema, whichever way that
-            // table's name was written.
-            let mut taken: Option<String> = None;
-            for other in Self::tables_in(catalog.as_ref(), &table_id.namespace).await? {
-                if other.name == table_id.name {
-                    continue;
-                }
-                let written = catalog.get_table(&other).await?;
-                if new
-                    .table()
-                    .names(&other.name, written_without_quotes(&written.properties))
-                {
-                    taken = Some(other.name.clone());
-                    break;
-                }
-            }
-            if let Some(taken) = taken {
-                return Err(Self::table_is_taken(&taken));
-            }
-            let mut replacement = schema.clone();
-            replacement.name = to.name.clone();
-            record_how_the_name_was_written(&mut replacement.properties, quoted);
-            catalog
-                .rename_table_with_schema(table_id, &to, Some(replacement))
-                .await?;
+            // PostgreSQL renames a table to the name it has with success.
+            return Ok(DdlResult::success(format!(
+                "Table '{}' is already named '{}'",
+                spelled(table_name),
+                to.name
+            )));
         }
+        // The new name is not another table's in this schema, whichever way that table's
+        // name is written: an unquoted name stands for one in another case too.
+        let mut taken: Option<String> = None;
+        for other in Self::tables_in(catalog.as_ref(), &table_id.namespace).await? {
+            if other.name != table_id.name && new.table().matches(&other.name) {
+                taken = Some(other.name.clone());
+                break;
+            }
+        }
+        if let Some(taken) = taken {
+            return Err(Self::table_is_taken(&taken));
+        }
+        let mut replacement = catalog.get_table(table_id).await?;
+        replacement.name = to.name.clone();
+        catalog
+            .rename_table_with_schema(table_id, &to, Some(replacement))
+            .await?;
         info!(table = %table_name, new_name = %to.name, "Renamed table");
         Ok(DdlResult::success(format!(
             "Renamed table '{}' to '{}'",
-            table_name.replace('"', ""),
+            spelled(table_name),
             to.name
         )))
     }
@@ -1567,7 +1540,10 @@ impl DdlService {
 
         // Check if table exists
         if !catalog.table_exists(&table_id).await? {
-            return Err(anyhow!("Table '{}' does not exist", table_name));
+            return Err(anyhow!(
+                "Table '{}' does not exist",
+                table_name.replace('"', "")
+            ));
         }
         let schema = catalog.get_table(&table_id).await?;
         if schema.storage_layouts.iter().any(is_pinned_external_layout) {
@@ -1590,7 +1566,7 @@ impl DdlService {
                 .into());
             }
             return self
-                .rename_table(&catalog, &table_id, &schema, table_name, new_name)
+                .rename_table(&catalog, &table_id, table_name, new_name)
                 .await;
         }
 
@@ -1935,12 +1911,6 @@ impl DdlService {
             return Err(Self::schema_exists(&name));
         }
 
-        // How SQL wrote the name decides which spellings of it name the schema later.
-        let mut properties = properties;
-        record_how_the_name_was_written(
-            &mut properties,
-            schema.last().is_some_and(|part| part.quoted),
-        );
         // Create the namespace. In a tenant-scoped request, persist the owning
         // tenant so downstream DrPathBuilder users can fail closed on
         // cross-tenant materialize/read paths instead of treating the namespace

@@ -13,9 +13,9 @@ use tokio_postgres::{Client, SimpleQueryMessage};
 /// wherever it stands in the file fails the test until its entry is removed.
 ///
 /// A name in another case follows TD-OLAP-18: as written wins, a part without quotes
-/// names a name SQL wrote without quotes in any case, and a quoted part is exact. A
-/// table or a schema keeps the case it was created with, where PostgreSQL folds an
-/// unquoted name to lower case: that is every row below that names it.
+/// stands for the one name in another case, and a quoted part is exact. PostgreSQL folds
+/// an unquoted name to lower case, when it is created and when it is read; this server
+/// keeps the case it was given. That is every row below that names the entry.
 const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[
     (
         "CREATE SCHEMA public",
@@ -64,6 +64,60 @@ const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[
         "[]",
         "`CREATE SCHEMA CaseSchema` keeps the case it was written with: PostgreSQL made the \
          schema `caseschema`, which a quoted `\"CaseSchema\"` does not name (TD-OLAP-18)",
+    ),
+    (
+        "SELECT * FROM Shop.Solo",
+        r#"[["1"]]"#,
+        "an unquoted part stands for the one name in another case: the schema `\"Shop\"` and \
+         its table `solo` (TD-OLAP-18)",
+    ),
+    (
+        "SELECT * FROM SOLO",
+        "ERROR 42P01",
+        "two tables differ from the name only in case (`solo` and `\"Solo\"`), so it stands \
+         for neither (TD-OLAP-18)",
+    ),
+    (
+        "SELECT * FROM MyDocs",
+        "[]",
+        "`CREATE TABLE \"MyDocs\"` keeps the name as written, and an unquoted part stands for \
+         the one name in another case: PostgreSQL's unquoted `MyDocs` means `mydocs`, which \
+         is not the table's name (TD-OLAP-18)",
+    ),
+    (
+        "SELECT * FROM mydocs",
+        "[]",
+        "an unquoted part stands for the one name in another case, `MyDocs` (TD-OLAP-18)",
+    ),
+    (
+        "INSERT INTO MyDocs VALUES (1)",
+        "OK",
+        "an unquoted name stands for the table `\"MyDocs\"`, which PostgreSQL's `MyDocs` does \
+         not name (TD-OLAP-18)",
+    ),
+    (
+        "INSERT INTO \"MyDocs\" VALUES (1)",
+        "ERROR 23505",
+        "follows from the row before: the unquoted INSERT was taken, so the key is there \
+         (TD-OLAP-18)",
+    ),
+    (
+        "ALTER TABLE MyDocs RENAME TO other",
+        "OK",
+        "an unquoted name stands for the table `\"MyDocs\"`: it is renamed to `other` \
+         (TD-OLAP-18)",
+    ),
+    (
+        "SELECT * FROM \"MyDocs\"",
+        "ERROR 42P01",
+        "follows from `ALTER TABLE MyDocs RENAME TO other`: the table is called `other` \
+         now (TD-OLAP-18)",
+    ),
+    (
+        "ALTER TABLE \"MyDocs\" RENAME TO OtherDocs",
+        "ERROR 42P01",
+        "follows from `ALTER TABLE MyDocs RENAME TO other`: the table is called `other` \
+         now (TD-OLAP-18)",
     ),
 ];
 
