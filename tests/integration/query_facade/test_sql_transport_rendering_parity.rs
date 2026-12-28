@@ -92,6 +92,7 @@ async fn build_stack() -> (AppState, Arc<SharedServices>, tempfile::TempDir) {
         None,
         Some(&config),
         ServiceProfile::Embedded,
+        std::sync::Arc::new(proximadb::storage::persistence::write_ahead_log::WalContext::new()),
     )
     .await
     .expect("shared services");

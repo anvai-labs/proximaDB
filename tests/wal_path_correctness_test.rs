@@ -25,7 +25,7 @@ use proximadb::graph::engines::GraphEngine;
 // It exercised the global metadata-provider availability/wait API
 // (`is_global_metadata_provider_available` / `wait_for_global_metadata_provider`),
 // which was deleted in Phase 4c (#208) when collection resolution moved to the
-// catalog-first path (`set_global_catalog` + `resolve_collection_from_catalog`).
+// catalog-first path (the engine's log state + `WalContext::resolve_collection_from_catalog`).
 // The replacement has no availability-polling surface to assert against, so there
 // is no current-API analog to port this test to.
 

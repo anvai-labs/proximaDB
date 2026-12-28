@@ -111,10 +111,10 @@ fn ids(values: &[serde_json::Value]) -> BTreeSet<String> {
         .collect()
 }
 
-async fn unflushed_batch_count(collection_id: &str) -> usize {
-    let Some(write_buffer) =
-        proximadb::storage::persistence::write_ahead_log::get_global_write_buffer_behavior()
-    else {
+/// How many batches of the collection the write buffer of `server` holds and no flush retired.
+async fn unflushed_batch_count(server: &TestPgServer, collection_id: &str) -> usize {
+    let wal_context = server.db().wal_context().await;
+    let Some(write_buffer) = wal_context.write_buffer() else {
         return 0;
     };
     write_buffer.unflushed_batch_count(collection_id).await
@@ -221,14 +221,14 @@ async fn v2_vector_search_survives_flush() {
         "pre-flush top-1 should be rec-2: {pre_body}"
     );
     assert!(
-        unflushed_batch_count(collection_id).await > 0,
+        unflushed_batch_count(&server, collection_id).await > 0,
         "the regression setup must have a live WAL epoch before force-flush"
     );
 
     // Force the WAL→storage flush, then re-run the identical search.
     force_flush(&server, &name).await.expect("force flush");
     assert_eq!(
-        unflushed_batch_count(collection_id).await,
+        unflushed_batch_count(&server, collection_id).await,
         0,
         "force-flush must return only after retiring the published WAL epoch"
     );
@@ -340,14 +340,14 @@ async fn v2_filtered_scan_survives_flush() {
     let (pre_ids, pre_body) = scan(account_filter.clone()).await;
     assert_eq!(pre_ids, expected, "pre-flush filtered scan: {pre_body}");
     assert!(
-        unflushed_batch_count(collection_id).await > 0,
+        unflushed_batch_count(&server, collection_id).await > 0,
         "the metadata regression setup must have a live WAL epoch before force-flush"
     );
 
     // Force the WAL→storage flush, then re-run the identical filtered scan.
     force_flush(&server, &name).await.expect("force flush");
     assert_eq!(
-        unflushed_batch_count(collection_id).await,
+        unflushed_batch_count(&server, collection_id).await,
         0,
         "force-flush must retire the metadata path's published WAL epoch"
     );
@@ -756,7 +756,7 @@ async fn v2_fp32_point_read_is_byte_exact_after_flush() {
 
     force_flush(&server, &name).await.expect("force flush");
     assert_eq!(
-        unflushed_batch_count(&collection_id).await,
+        unflushed_batch_count(&server, &collection_id).await,
         0,
         "force-flush must drain the WAL so reads come from the segment"
     );
