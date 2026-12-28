@@ -2661,7 +2661,8 @@ mod tests {
                 ProximaScheme::Raw,
                 ProximaScheme::Delta { base: reference },
                 ProximaScheme::BitPacked { bits },
-                ProximaScheme::BitPacked { bits: 64 },
+                // A block does not hold the width; its reader takes 16 bits.
+                ProximaScheme::BitPacked { bits: 16 },
                 ProximaScheme::FrameOfReference { reference, bits },
                 ProximaScheme::PForDelta {
                     majority_bits: bits,
