@@ -51,6 +51,8 @@ pub enum RelationalConstraintKind {
     /// A column is qualified with a name the statement's table does not have —
     /// SQLSTATE `42P01` (undefined_table).
     MissingFromClauseEntry,
+    /// A table of this name exists — SQLSTATE `42P07` (duplicate_table).
+    DuplicateTable,
     /// A schema of this name exists — SQLSTATE `42P06` (duplicate_schema).
     DuplicateSchema,
     /// A new schema has a name that is the system's — SQLSTATE `42939`
@@ -120,6 +122,7 @@ impl RelationalConstraintKind {
             Self::UndefinedConstraint => "42704",
             Self::UndefinedColumn => "42703",
             Self::MissingFromClauseEntry => "42P01",
+            Self::DuplicateTable => "42P07",
             Self::DuplicateSchema => "42P06",
             Self::ReservedName => "42939",
             Self::UndefinedSchema => "3F000",

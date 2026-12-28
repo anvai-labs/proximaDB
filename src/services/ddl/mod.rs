@@ -17,7 +17,10 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
-use proximadb_catalog::sql_name::{DEFAULT_SCHEMA, Part, SqlName, shown_schema};
+use proximadb_catalog::sql_name::{
+    DEFAULT_SCHEMA, NAME_WITH_QUOTES_PROPERTY, Part, SqlName, record_how_the_name_was_written,
+    shown_schema, written_without_quotes,
+};
 use proximadb_catalog::{
     CatalogAuthorityMode, CatalogColumn, CatalogIndex, CatalogIndexType, CatalogPhysicalFormat,
     CatalogProjection, CatalogProjectionKind, CatalogSchemaEvolution, CatalogStorageLayout,
@@ -296,6 +299,12 @@ pub enum AlterTableChange {
         /// Current name of the column.
         old_name: String,
         /// New name for the column.
+        new_name: String,
+    },
+    /// RENAME TO new_name: the same table under another name, in the same schema. The
+    /// name is [`SqlName`]'s text form, so it keeps its quotes.
+    RenameTable {
+        /// The table's new name, alone.
         new_name: String,
     },
     /// ALTER COLUMN column_name SET DATA TYPE type
@@ -1197,19 +1206,20 @@ impl DdlService {
         // namespace (`resolve_table_scoped`); no owner is written.
         self.catalog_manager
             .require_resolved_tenant(tenant, &format!("table '{table_name}'"))?;
+        let written = SqlName::parse(table_name)?;
         let resolved = self
             .catalog_manager
             .resolve_table_scoped(table_name, tenant)
             .await;
-        // The name is held by an entry this tenant may not see: creating it is
-        // refused exactly as for a name that already exists.
+        // The name is held by an entry this tenant may not see, or by one that SQL
+        // wrote with quotes: creating it is refused exactly as for a name that is there.
         if let Err(error) = &resolved
             && proximadb_catalog::TableNotVisible::is(error)
         {
             if if_not_exists {
                 return Ok(DdlResult::already_exists("Table", table_name));
             }
-            return Err(anyhow!("Table '{}' already exists", table_name));
+            return Err(Self::table_is_taken(table_name));
         }
         let (catalog, table_id) = resolved?;
         Self::ensure_not_internal_graph_namespace(&table_id.namespace)?;
@@ -1222,12 +1232,15 @@ impl DdlService {
                 result.provision_backing_collection = !is_catalog_only_external_table(&schema);
                 return Ok(result);
             } else {
-                return Err(anyhow!("Table '{}' already exists", table_name));
+                return Err(Self::table_is_taken(table_name));
             }
         }
 
         // Build catalog schema
-        let schema = self.build_catalog_schema(&table_id.name, columns, constraints, properties)?;
+        let mut schema =
+            self.build_catalog_schema(&table_id.name, columns, constraints, properties)?;
+        // How SQL wrote the name decides which spellings of it name the table later.
+        record_how_the_name_was_written(&mut schema.properties, written.table().quoted);
         let provision_backing_collection = !is_catalog_only_external_table(&schema);
 
         Self::ensure_schema_of(catalog.as_ref(), &table_id, tenant).await?;
@@ -1239,6 +1252,79 @@ impl DdlService {
         let mut result = DdlResult::success(format!("Created table '{}'", table_name));
         result.provision_backing_collection = provision_backing_collection;
         Ok(result)
+    }
+
+    /// `ALTER TABLE … RENAME TO new_name`: the same table under another name, in the same
+    /// schema. Its rows, indexes and constraints stay; the entry's name changes, and
+    /// how SQL wrote the new name decides which spellings of it name the table.
+    async fn rename_table(
+        &self,
+        catalog: &Arc<dyn proximadb_catalog::Catalog>,
+        table_id: &proximadb_catalog::TableIdentifier,
+        schema: &proximadb_catalog::CatalogTableSchema,
+        table_name: &str,
+        new_name: &str,
+    ) -> Result<DdlResult> {
+        let new = SqlName::parse(new_name)?;
+        if new.parts().len() != 1 {
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::SyntaxError,
+                format!("improper relation name \"{}\"", new_name.replace('"', "")),
+            )
+            .into());
+        }
+        let quoted = new.table().quoted;
+        let mut to = table_id.clone();
+        to.name = new.table().text.clone();
+        if to == *table_id {
+            // The same spelling: only how SQL wrote it can change.
+            if written_without_quotes(&schema.properties) == !quoted {
+                return Ok(DdlResult::success(format!(
+                    "Table '{}' is already named '{}'",
+                    table_name.replace('"', ""),
+                    to.name
+                )));
+            }
+            catalog
+                .set_table_properties(&[proximadb_catalog::TablePropertyWrite {
+                    identifier: table_id.clone(),
+                    key: NAME_WITH_QUOTES_PROPERTY.to_string(),
+                    value: if quoted { "true" } else { "false" }.to_string(),
+                }])
+                .await?;
+        } else {
+            // The new name is not another table's in this schema, whichever way that
+            // table's name was written.
+            let mut taken: Option<String> = None;
+            for other in Self::tables_in(catalog.as_ref(), &table_id.namespace).await? {
+                if other.name == table_id.name {
+                    continue;
+                }
+                let written = catalog.get_table(&other).await?;
+                if new
+                    .table()
+                    .names(&other.name, written_without_quotes(&written.properties))
+                {
+                    taken = Some(other.name.clone());
+                    break;
+                }
+            }
+            if let Some(taken) = taken {
+                return Err(Self::table_is_taken(&taken));
+            }
+            let mut replacement = schema.clone();
+            replacement.name = to.name.clone();
+            record_how_the_name_was_written(&mut replacement.properties, quoted);
+            catalog
+                .rename_table_with_schema(table_id, &to, Some(replacement))
+                .await?;
+        }
+        info!(table = %table_name, new_name = %to.name, "Renamed table");
+        Ok(DdlResult::success(format!(
+            "Renamed table '{}' to '{}'",
+            table_name.replace('"', ""),
+            to.name
+        )))
     }
 
     /// Drop a table from the catalog, optionally purging its data.
@@ -1489,6 +1575,23 @@ impl DdlService {
                 "Pinned external table '{}' is read-only",
                 table_name
             ));
+        }
+
+        // RENAME TO is a statement of its own, as in PostgreSQL.
+        if let Some(new_name) = changes.iter().find_map(|change| match change {
+            AlterTableChange::RenameTable { new_name } => Some(new_name),
+            _ => None,
+        }) {
+            if changes.len() != 1 {
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::SyntaxError,
+                    "RENAME TO cannot be combined with other actions".to_string(),
+                )
+                .into());
+            }
+            return self
+                .rename_table(&catalog, &table_id, &schema, table_name, new_name)
+                .await;
         }
 
         // TD-DML-3: a dropped column's values must never come back. Rows keep
@@ -1743,6 +1846,15 @@ impl DdlService {
         .into()
     }
 
+    /// A table of that name is there: PostgreSQL's 42P07.
+    fn table_is_taken(name: &str) -> anyhow::Error {
+        RelationalConstraintViolation::new(
+            RelationalConstraintKind::DuplicateTable,
+            format!("relation \"{}\" already exists", name.replace('"', "")),
+        )
+        .into()
+    }
+
     fn schema_exists(name: &str) -> anyhow::Error {
         RelationalConstraintViolation::new(
             RelationalConstraintKind::DuplicateSchema,
@@ -1823,6 +1935,12 @@ impl DdlService {
             return Err(Self::schema_exists(&name));
         }
 
+        // How SQL wrote the name decides which spellings of it name the schema later.
+        let mut properties = properties;
+        record_how_the_name_was_written(
+            &mut properties,
+            schema.last().is_some_and(|part| part.quoted),
+        );
         // Create the namespace. In a tenant-scoped request, persist the owning
         // tenant so downstream DrPathBuilder users can fail closed on
         // cross-tenant materialize/read paths instead of treating the namespace
@@ -2555,6 +2673,10 @@ impl DdlService {
                         anyhow::bail!("invalid table property: {error}");
                     }
                     SchemaChange::SetTableOption { key, value }
+                }
+                // `alter_table` answers a RENAME before it comes here.
+                AlterTableChange::RenameTable { .. } => {
+                    anyhow::bail!("RENAME TO cannot be combined with other actions")
                 }
             };
             schema_changes.push(catalog_change);
