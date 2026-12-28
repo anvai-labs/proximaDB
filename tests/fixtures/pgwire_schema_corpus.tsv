@@ -124,6 +124,32 @@ INSERT INTO public.pg_type VALUES (1)	OK
 SELECT mine FROM public.pg_type	[["1"]]
 SELECT typname FROM pg_type WHERE oid = 23	[["int4"]]
 SELECT typname FROM pg_catalog.pg_type WHERE oid = 23	[["int4"]]
+CREATE TABLE CaseTbl (id INT PRIMARY KEY)	OK
+INSERT INTO CASETBL VALUES (1)	OK
+SELECT * FROM casetbl	[["1"]]
+SELECT * FROM CaseTbl	[["1"]]
+SELECT * FROM "casetbl"	[["1"]]
+SELECT * FROM "CaseTbl"	ERROR 42P01
+SELECT table_name FROM information_schema.tables WHERE lower(table_name) = 'casetbl'	[["casetbl"]]
+CREATE TABLE "MyDocs" (id INT PRIMARY KEY)	OK
+SELECT * FROM MyDocs	ERROR 42P01
+SELECT * FROM mydocs	ERROR 42P01
+SELECT * FROM "MyDocs"	[]
+INSERT INTO MyDocs VALUES (1)	ERROR 42P01
+INSERT INTO "MyDocs" VALUES (1)	OK
+SELECT count(*) FROM "MyDocs"	[["1"]]
+ALTER TABLE MyDocs RENAME TO other	ERROR 42P01
+DROP TABLE MyDocs	ERROR 42P01
+DROP TABLE IF EXISTS MyDocs	OK
+SELECT * FROM "MyDocs"	[["1"]]
+ALTER TABLE "MyDocs" RENAME TO OtherDocs	OK
+SELECT * FROM otherdocs	[["1"]]
+DROP TABLE OtherDocs	OK
+CREATE SCHEMA CaseSchema	OK
+CREATE TABLE caseschema.a (id INT PRIMARY KEY)	OK
+SELECT * FROM CASESCHEMA.A	[]
+SELECT * FROM "CaseSchema".a	ERROR 42P01
+DROP SCHEMA CaseSchema CASCADE	OK
 
 SET search_path TO "$user", public	OK
 SHOW search_path	[["\"$user\", public"]]
