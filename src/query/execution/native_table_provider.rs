@@ -131,7 +131,7 @@ pub trait NativeTableSource: Send + Sync {
 pub struct NativeTableConfig {
     /// Authoritative row source (the `DmlService`).
     pub source: Arc<dyn NativeTableSource>,
-    /// Table name as the SQL references it, keyed by normalized table key.
+    /// Table name as the SQL references it, by `SqlName::statement_key`.
     pub tables: HashMap<String, String>,
     /// Per-table cap on materialized rows.
     pub row_cap: usize,

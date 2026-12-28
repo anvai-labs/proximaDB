@@ -38,9 +38,8 @@ pub mod window_executor;
 
 // Re-export execution engine types
 pub use datafusion_engine::DataFusionLocalEngine;
-pub(crate) use engine::normalize_table_key;
 #[cfg(feature = "datafusion-integration")]
-pub(crate) use engine::table_reference;
+pub(crate) use datafusion_engine::{planner_reference, table_reference};
 pub use engine::{
     ExecutionControls, ExecutionEngine, ExecutionError, ExecutionPipelineResult,
     ExecutionRowStream, ExecutionStreamResult, NativeVolcanoEngine, QueryExecutionContext,

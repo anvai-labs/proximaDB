@@ -4810,7 +4810,7 @@ impl EmbeddedProximaDB {
         &self,
         statement: &proximadb::services::DmlStatement,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.ensure_vector_backing_collection_for_table(statement.target_table_name())
+        self.ensure_vector_backing_collection_for_table(&statement.target_table_name())
     }
 
     fn ensure_vector_backing_collection_for_table(

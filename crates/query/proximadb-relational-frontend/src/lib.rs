@@ -159,6 +159,9 @@ fn classify_unsupported(msg: &str) -> &'static str {
 /// Resolve a table name to its schema. The frontend stays pure
 /// — no catalog crate dependency — by taking this trait object.
 ///
+/// `name` is the text form of the catalog's `SqlName`: parts between dots, `"…"` around
+/// one that the statement has in quotes of any style.
+///
 /// Returns a shared `Arc` so hot implementors (per-connection snapshot
 /// catalogs) can serve lookups by refcount instead of deep-cloning the
 /// schema's column list per call.
@@ -1214,6 +1217,19 @@ fn lower_table_with_joins(
     Ok((plan, scope))
 }
 
+/// A table's name as [`CatalogLookup::lookup_table`] reads it, and without its quotes.
+fn table_text(name: &ObjectName) -> Result<(String, String), FrontendError> {
+    let idents: Option<Vec<_>> = name.0.iter().map(|part| part.as_ident()).collect();
+    let idents = idents.ok_or_else(|| FrontendError::Unsupported(format!("table name {name}")))?;
+    let quoted = |ident: &&sqlparser::ast::Ident| match ident.quote_style {
+        Some(_) => format!("\"{}\"", ident.value.replace('"', "\"\"")),
+        None => ident.value.clone(),
+    };
+    let text: Vec<_> = idents.iter().map(quoted).collect();
+    let spelled: Vec<_> = idents.iter().map(|ident| ident.value.as_str()).collect();
+    Ok((text.join("."), spelled.join(".")))
+}
+
 fn lower_table_factor(
     tf: &TableFactor,
     catalog: &dyn CatalogLookup,
@@ -1228,17 +1244,16 @@ fn lower_table_factor(
             Err(FrontendError::Unsupported("table-valued function".into()))
         }
         TableFactor::Table { name, alias, .. } => {
-            let table_name = name.to_string();
+            let (table_name, spelled) = table_text(name)?;
             let schema = catalog
                 .lookup_table(&table_name)
                 .ok_or_else(|| FrontendError::TableNotFound(table_name.clone()))?;
-            // Scope names carry no quote characters: a quoted `FROM "CaseTbl"`
-            // serializes with its quotes in `table_name`, but qualified column
-            // references compare against the bare identifier value.
+            // Scope names carry no quote characters: qualified column references
+            // compare against the bare identifier value.
             let scope_name = alias
                 .as_ref()
                 .map(|a| a.name.value.clone())
-                .unwrap_or_else(|| table_name.trim_matches('"').to_string());
+                .unwrap_or(spelled);
             let scope = Scope::from_table(&scope_name, &schema);
             let plan = LogicalNode::Scan {
                 table: TableId::new(table_name),
@@ -3522,7 +3537,7 @@ impl Scope {
     /// Resolve a qualified `table.column` reference. Exact match wins; when the
     /// COLUMN part was unquoted and nothing matched exactly, the pair resolves
     /// case-insensitively if unique (TD-OLAP-18 ANSI folding — the table/alias
-    /// part always folds, matching `normalize_table_key`'s table semantics).
+    /// part always folds).
     fn resolve_qualified(
         &self,
         table: &str,
