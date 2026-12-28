@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow, ensure};
 use proximadb_distance_kernel::DistanceMetric;
-use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
+use proximadb_distance_kernel::engine::{SimilarityResult, UnifiedDistanceCompute};
 use proximadb_storage_common::pax_block::{
     EXACT_REGION_PREFIX, decode_exact_region_prefix, decode_exact_region_row,
     exact_region_header_len, exact_region_len, exact_region_row_extent,
@@ -29,7 +29,6 @@ use proximadb_storage_common::pax_block::{
 };
 use proximadb_storage_common::segment_layout::{SegmentFooterIndex, SegmentHeaderPrefix};
 
-use crate::core::search::results::OptimizedSearchRecord;
 use crate::storage::engines::sst::segment_format::{
     CacheTier, RowFetch, SegmentInvariantsCache, default_probe_range_policy,
     estimate_coalesced_byte_ranges, get_trace_on, plan_coalesced_row_ranges,
@@ -136,13 +135,10 @@ impl ExactPolish {
         (!distance.is_nan()).then_some(distance)
     }
 
-    /// The record score of an exact row — what the merge orders by — from its
-    /// canonical distance, as a cascade hit's score is made.
-    pub(crate) fn score(&self, row: &[f32]) -> Option<(f32, f32)> {
-        let distance = self.distance(row)?;
-        let similarity =
-            OptimizedSearchRecord::standardized_distance_to_similarity(distance, &self.metric);
-        Some((similarity, distance))
+    /// The score of an exact row, which the merge orders by, and the `distance`
+    /// that orders rows of an equal score.
+    pub(crate) fn score(&self, row: &[f32]) -> Option<SimilarityResult> {
+        Some(SimilarityResult::new(self.distance(row)?, self.metric))
     }
 }
 
@@ -397,11 +393,12 @@ mod tests {
         let polish = ExactPolish::new(2, 10, &query, DistanceMetric::Cosine);
         // The vector kernel reports an undefined cosine distance as +inf.
         assert_eq!(polish.distance(&[0.0, 0.0]), Some(f32::INFINITY));
-        assert_eq!(polish.score(&[0.0, 0.0]), Some((0.0, f32::INFINITY)));
+        let zero = polish.score(&[0.0, 0.0]).expect("a score");
+        assert_eq!((zero.normalized_score, zero.distance), (0.0, f32::INFINITY));
         assert!(
             polish
                 .score(&[-1.0, 1.0])
-                .is_some_and(|(score, _)| score > 0.0)
+                .is_some_and(|row| row.normalized_score > 0.0)
         );
     }
 

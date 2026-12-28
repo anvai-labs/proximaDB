@@ -1280,11 +1280,11 @@ impl SstEngine {
                             let mut records = Vec::with_capacity(hits.len());
                             for (h, full) in hits.into_iter().zip(rehydrated) {
                                 let full = row_at(full, h.position, sstable_path)?;
-                                let sim =
-                                    OptimizedSearchRecord::standardized_distance_to_similarity(
-                                        h.distance,
-                                        &distance_metric,
-                                    );
+                                let sim = proximadb_distance_kernel::engine::SimilarityResult::new(
+                                    h.distance,
+                                    distance_metric,
+                                )
+                                .normalized_score;
                                 let mut r = OptimizedSearchRecord::new(h.oid, sim);
                                 // `new` leaves `similarity: None`, and the response
                                 // boundary displays `similarity.unwrap_or(0.0)` — set

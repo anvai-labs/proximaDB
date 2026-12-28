@@ -307,8 +307,8 @@ Keep the writer opt-in. The paired runs preserved recall and exceeded the ratche
   object stores.
 * Collect paired filtered recall at the required target before changing the
   Region E write default.
-* Carry an unclamped dot-product order through the service and MVCC merges before
-  enabling polish for dot-product queries. The public normalized score can stay bounded.
+* Carry the order of the inner products themselves through the service and MVCC merges before enabling polish for
+  dot-product queries: large products can have the same score (TD-SEARCH-8). The public score can stay bounded.
 * Measure polish quality when mixed segment generations leave some
   candidates without an exact row.
 * Let a polish that cannot read its rows within the budget keep the SQ8 order

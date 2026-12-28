@@ -1,0 +1,34 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SEARCH-8: score formulas outside the vector search, and scores that tie
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-27)
+| Priority | **P3** (proposed)
+| Component | `src/graph/hybrid/semantic_traversal.rs`, `src/index/edr/scoring.rs`, `src/storage/engines/nova/progressive_search.rs`, `SimilarityResult` in `crates/foundation/proximadb-distance-kernel/src/engine.rs`
+| Relates to | TD-SEARCH-1
+|===
+
+== Problem
+
+All by reading.
+
+* These make a score by a formula of their own, not by `SimilarityResult::new`. Their results are not merged with
+  those of a vector search.
+** `SemanticBFSTraversal::compute_similarity`: for `dot_product` it takes the negative of the inner product and cuts it at 0, so
+   every similar node has the score 0. Only tests use the type outside its module.
+** The EDR index: `1 / (1 + rank)`, where the rank of an inner product is negative. The order breaks at a product of 1.
+** The last stage of NOVA's progressive search takes a score, where higher is better, for a distance, and makes
+   `1 / (1 + score)` of it. That turns the order round for every metric. The stage reads simulated vectors, no stored ones.
+* A score has 24 bits. Inner products of some thousands and more that differ little have the same score, so a merge can
+  take the worse of two such rows, on every engine. The exact last ranking of SST does not run for an inner product.
+
+== Fix
+
+Use `SimilarityResult::new` in the first two, and the score as it is in the NOVA stage. In the merges, order rows of an equal score by `SimilarityResult::distance`.
+
+== Verification
+
+A test per caller, with `dot_product` and products above 1, for the NOVA stage with every metric. For the ties: two rows with products 100000 and 100001 in two files.

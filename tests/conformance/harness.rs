@@ -240,22 +240,34 @@ impl Cell {
     }
 
     pub async fn create(&self) {
+        self.create_table(TABLE, json!({})).await;
+    }
+
+    /// Create `table` of the cell's engine; `more` is added to the request.
+    pub async fn create_table(&self, table: &str, more: Value) {
         let engine = match self.engine {
             Engine::Sst => "sst",
             Engine::Nova => "nova",
             Engine::Helix => "helix",
         };
-        let create = json!({"name": TABLE, "dimension": 2, "engine": engine});
+        let mut create = json!({"name": table, "dimension": 2, "engine": engine});
+        for (name, value) in more.as_object().expect("an object") {
+            create[name] = value.clone();
+        }
         let (status, body) = self.rest("POST", "", Some(create)).await;
         assert!(status < 300, "create: {status} {body}");
     }
 
     pub async fn write(&self, rows: &[(&str, &str, [f32; 2])]) {
+        self.write_to(TABLE, rows).await;
+    }
+
+    pub async fn write_to(&self, table: &str, rows: &[(&str, &str, [f32; 2])]) {
         let records: Vec<Value> = rows
             .iter()
             .map(|(id, dept, v)| json!({"id": id, "vector": v, "props": {"dept": dept}}))
             .collect();
-        let path = format!("/{TABLE}/records/batch");
+        let path = format!("/{table}/records/batch");
         let (status, body) = self
             .rest("POST", &path, Some(json!({"records": records})))
             .await;
