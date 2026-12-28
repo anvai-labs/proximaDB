@@ -9,7 +9,6 @@
 | Priority | **MEDIUM**
 | Component | `src/network/postgres/search_path.rs`, `crates/control/proximadb-catalog/src/sql_name.rs`, `crates/control/proximadb-catalog/src/manager.rs` (`resolve_table_scoped`), `src/services/ddl/mod.rs`, `crates/binding/proximadb-catalog-introspection/src/listing.rs`
 | Relates to | link:TD-OLAP-18-clickbench-identifier-case-folding-sql-conformance.adoc[TD-OLAP-18] (names in another case), link:TD-PGCLIENT-1-client-matrix-in-ci.adoc[TD-PGCLIENT-1]
-| Tests | `tests/pgwire_schema_names_e2e.rs` (`the_recorded_answers_about_schemas_hold`: 207 statements recorded from PostgreSQL 19; `KNOWN_DIFFERENCES` lists those that differ on purpose)
 |===
 
 == What differs
@@ -21,11 +20,9 @@
 . **`public` has no entry of its own.** `CREATE SCHEMA public` succeeds on a new server, and a new table
   makes `public` again after `DROP SCHEMA public`. PostgreSQL answers 42P06 and 3F000.
 . **Names keep the case they were created with.** `CREATE SCHEMA Shop` beside `shop` makes a second schema,
-  and `CREATE SCHEMA IF NOT EXISTS Shop` does so without a word. A quoted name of another case names
-  nothing where PostgreSQL folded the created name. The rule and the remaining decision: TD-OLAP-18.
-. **A collection's name is named in any case.** A collection made through REST or gRPC records nothing
-  about how SQL wrote its name, so `MyDocs` and `mydocs` both name the collection `MyDocs`; PostgreSQL
-  would name neither. A table SQL made is named by the rule of TD-OLAP-18.
+  and `CREATE SCHEMA IF NOT EXISTS Shop` does so without a word. An unquoted name also finds a unique match
+  in another case, so a REST collection with a mixed-case name (`MyDocs`) is reached by `MyDocs` and by
+  `mydocs`, where PostgreSQL answers 42P01. The decision belongs to TD-OLAP-18.
 . **`ALTER TABLE … RENAME TO` renames the table's entry, not the collection behind it.** A table made
   over pgwire has a collection of its own, which keeps the old name: a listing over REST shows it there.
   The same statement on a table `USING DOCUMENT` renames its entry; whether its documents follow was

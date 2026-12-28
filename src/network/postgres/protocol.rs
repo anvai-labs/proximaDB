@@ -5164,15 +5164,24 @@ impl PostgresProtocol {
         }
     }
 
-    /// The name the catalog holds the table under, as `SqlName`'s text form. A name
-    /// that does not resolve is given back as it came.
+    /// The name the catalog holds the table under. A table the resolver put under
+    /// another spelling than the statement's (`CREATE TABLE caseschema.a` in the schema
+    /// `CaseSchema`) is named as the catalog spells it, exactly; every other name, and
+    /// one that does not resolve, is given back as it came.
     async fn name_in_the_catalog(&self, table_name: &str, tenant: Option<&str>) -> String {
+        use proximadb_catalog::sql_name::SqlName;
         let Some(manager) = self.catalog_manager.clone() else {
             return table_name.to_string();
         };
         let Ok((_, id)) = manager.resolve_table_scoped(table_name, tenant).await else {
             return table_name.to_string();
         };
+        let Ok(written) = SqlName::parse(table_name) else {
+            return table_name.to_string();
+        };
+        if written.key(tenant) == id {
+            return table_name.to_string();
+        }
         let below_tenant = usize::from(tenant.is_some_and(|tenant| !tenant.is_empty()));
         let parts = id
             .namespace
@@ -5181,7 +5190,7 @@ impl PostgresProtocol {
             .flatten()
             .map(String::as_str)
             .chain([id.name.as_str()]);
-        proximadb_catalog::sql_name::SqlName::exact(parts)
+        SqlName::exact(parts)
             .map(|name| name.to_string())
             .unwrap_or_else(|_| table_name.to_string())
     }
