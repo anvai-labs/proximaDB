@@ -1728,8 +1728,8 @@ impl DdlService {
         }
     }
 
-    /// Whether `namespace` is a tenant's `public`. It exists as in PostgreSQL, also before
-    /// the first table makes its entry.
+    /// Whether `namespace` is a tenant's `public`. The first table in it makes its entry,
+    /// so a statement that needs it, or drops it, finds it also without one.
     fn is_default_schema(namespace: &[String], tenant: Option<&str>) -> bool {
         let below_tenant = usize::from(tenant.is_some_and(|tenant| !tenant.is_empty()));
         matches!(&namespace[below_tenant..], [one] if one == DEFAULT_SCHEMA)
@@ -1751,8 +1751,8 @@ impl DdlService {
         .into()
     }
 
-    /// A table is made in a schema that exists. The default one gets its entry with the
-    /// first table: clients create tables without a schema of their own.
+    /// A table or collection is made in a schema that exists. The default one gets its entry
+    /// with the first table: clients create tables without a schema of their own.
     async fn ensure_schema_of(
         catalog: &dyn proximadb_catalog::Catalog,
         table_id: &proximadb_catalog::TableIdentifier,
@@ -1763,7 +1763,12 @@ impl DdlService {
             return Ok(());
         }
         if !Self::is_default_schema(namespace, tenant) {
-            return Err(Self::no_such_schema(&Self::schema_name(namespace, tenant)));
+            let name = Self::schema_name(namespace, tenant);
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::UndefinedSchema,
+                format!("schema \"{name}\" does not exist; run CREATE SCHEMA {name} first"),
+            )
+            .into());
         }
         // Record the owning tenant on the namespace (TD-113) so it is DR-addressable and
         // the warehouse path resolver can assert tenant ownership / route by storage pool.
@@ -1814,7 +1819,7 @@ impl DdlService {
         if has_entry && if_not_exists {
             return Ok(DdlResult::already_exists("Namespace", &name));
         }
-        if !if_not_exists && (has_entry || Self::is_default_schema(&namespace, tenant)) {
+        if has_entry {
             return Err(Self::schema_exists(&name));
         }
 
@@ -2111,11 +2116,7 @@ impl DdlService {
 
         let schema = self.build_catalog_schema(&table_id.name, columns, Vec::new(), properties)?;
 
-        if !catalog.namespace_exists(&table_id.namespace).await? {
-            catalog
-                .create_namespace_for_tenant(&table_id.namespace, HashMap::new(), tenant)
-                .await?;
-        }
+        Self::ensure_schema_of(catalog.as_ref(), &table_id, tenant).await?;
         // Create the collection/table
         catalog.create_table(&table_id, schema).await?;
 
@@ -3908,7 +3909,11 @@ mod tests {
             ("DROP SCHEMA BLOG", "3F000"),
             ("DROP SCHEMA \"Blog\", blog", "OK"),
             ("CREATE SCHEMA IF NOT EXISTS shop", "OK"),
+            // `public` has its entry from the first table on, or from here.
+            ("DROP SCHEMA public CASCADE", "OK"),
+            ("CREATE SCHEMA public", "OK"),
             ("CREATE SCHEMA public", "42P06"),
+            ("CREATE SCHEMA IF NOT EXISTS public", "OK"),
             ("CREATE SCHEMA pg_mine", "42939"),
             ("CREATE SCHEMA IF NOT EXISTS pg_catalog", "42939"),
             ("CREATE SCHEMA information_schema", "42P06"),
@@ -3931,7 +3936,12 @@ mod tests {
             ("DROP SCHEMA IF EXISTS shop CASCADE", "OK"),
             // The schema named like the tenant is not the tenant itself.
             ("DROP SCHEMA acmecorp CASCADE", "3F000"),
+            ("DROP SCHEMA public", "2BP01"),
+            ("DROP SCHEMA public CASCADE", "OK"),
+            ("CREATE TABLE t (id INT PRIMARY KEY)", "OK"),
+            ("CREATE SCHEMA public", "42P06"),
             ("DROP TABLE t", "OK"),
+            ("DROP SCHEMA public", "OK"),
         ] {
             let statement = parser.parse_ddl(sql).expect(sql).expect("a DDL statement");
             let answer = match ddl.execute_scoped(statement, Some("acmecorp")).await {
@@ -3943,6 +3953,28 @@ mod tests {
                 }
             };
             assert_eq!(answer, expected, "{sql}");
+        }
+
+        // A collection made by the DDL service follows the rule of a table.
+        for (collection_name, expected) in [("nosuch.docs", Some("3F000")), ("docs", None)] {
+            let statement = DdlStatement::CreateCollection {
+                collection_name: collection_name.to_string(),
+                dimension: 2,
+                engine: None,
+                if_not_exists: false,
+                properties: HashMap::new(),
+            };
+            let made = ddl.execute_scoped(statement, Some("acmecorp")).await;
+            let code = made.err().map(|error| {
+                assert!(
+                    error.to_string().contains("CREATE SCHEMA nosuch"),
+                    "{error}"
+                );
+                proximadb_catalog::relational::find_relational_constraint_violation(&error)
+                    .expect("a typed error")
+                    .sqlstate()
+            });
+            assert_eq!(code, expected, "{collection_name}");
         }
     }
 

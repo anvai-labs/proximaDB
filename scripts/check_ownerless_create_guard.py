@@ -410,9 +410,9 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
     (
         'Catalog::create_namespace_for_tenant',
         'src/services/ddl/mod.rs',
-        'create_table',
+        'ensure_schema_of',
         'catalog',
-    ): ('structural', 'SQL CREATE TABLE: the tenant is the namespace'),
+    ): ('structural', 'the default schema of SQL CREATE TABLE and CREATE COLLECTION, which refuse an unresolved tenant: the tenant is the namespace'),
     (
         'Catalog::create_table',
         'src/services/ddl/mod.rs',
@@ -431,12 +431,6 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
         'create_namespace',
         'catalog',
     ): ('structural', 'SQL CREATE NAMESPACE on a single-tenant server only: an unresolved tenant is refused before this'),
-    (
-        'Catalog::create_namespace_for_tenant',
-        'src/services/ddl/mod.rs',
-        'create_collection',
-        'catalog',
-    ): ('structural', 'SQL CREATE COLLECTION: the tenant is the namespace'),
     (
         'Catalog::create_table',
         'src/services/ddl/mod.rs',

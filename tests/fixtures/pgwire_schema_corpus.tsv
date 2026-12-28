@@ -1,3 +1,4 @@
+CREATE SCHEMA public	ERROR 42P06
 SHOW search_path	[["\"$user\", public"]]
 SELECT current_schema()	[["public"]]
 SELECT current_schemas(false)	[["{public}"]]
@@ -190,3 +191,19 @@ SHOW search_path	[["\"$user\", public"]]
 SELECT * FROM t	[["1", "1"], ["2", "2"]]
 SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL;	OK
 SELECT * FROM t	[["1", "1"], ["2", "2"]]
+
+CREATE SCHEMA twin	OK
+CREATE SCHEMA Twin	ERROR 42P06
+CREATE SCHEMA IF NOT EXISTS TWIN	OK
+SELECT count(*) FROM information_schema.schemata WHERE lower(schema_name) = 'twin'	[["1"]]
+DROP SCHEMA public	ERROR 2BP01
+DROP SCHEMA public CASCADE; CREATE SCHEMA public;	OK
+CREATE TABLE t (id INT PRIMARY KEY)	OK
+SELECT * FROM t	[]
+DROP SCHEMA public CASCADE	OK
+CREATE SCHEMA public	OK
+INSERT INTO t VALUES (1)	ERROR 42P01
+DROP SCHEMA public CASCADE	OK
+DROP SCHEMA public CASCADE	ERROR 3F000
+SELECT * FROM t	ERROR 42P01
+CREATE TABLE t (id INT PRIMARY KEY)	ERROR 3F000
