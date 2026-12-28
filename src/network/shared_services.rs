@@ -1519,9 +1519,9 @@ impl SharedServices {
         let wal_manager = {
             use crate::storage::persistence::write_ahead_log::WriteAheadLogManager;
 
-            // Create WAL manager directly. The batch-serialization strategy
-            // manager routes on `config.strategy_type`
-            // plus its engine's write buffer, never a `WALBatchStrategy` object.
+            // Create the manager directly. The batch-serialization strategy stack was
+            // removed: the manager routes on `config.strategy_type` plus its engine's write
+            // buffer, never a `WALBatchStrategy` object.
             Arc::new(
                 WriteAheadLogManager::new(std::sync::Arc::clone(&wal_context), wal_config.clone())
                     .await?,
