@@ -150,6 +150,11 @@ CREATE TABLE caseschema.a (id INT PRIMARY KEY)	OK
 SELECT * FROM CASESCHEMA.A	[]
 SELECT * FROM "CaseSchema".a	ERROR 42P01
 DROP SCHEMA CaseSchema CASCADE	OK
+CREATE TABLE "Three" (id INT PRIMARY KEY)	OK
+CREATE TABLE "THREE" (id INT PRIMARY KEY)	OK
+DROP TABLE three	ERROR 42P01
+SELECT * FROM "Three"	[]
+SELECT * FROM "THREE"	[]
 
 SET search_path TO "$user", public	OK
 SHOW search_path	[["\"$user\", public"]]
