@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open** (filed 2026-12-27). They are refused with `0A000` since the change that filed this; enforcing them is open.
+| Status | **Open** (filed 2026-12-27). `UNIQUE` on a column is enforced since 2026-12-28; `CHECK`, `REFERENCES`, `GENERATED` and `COLLATE` on a column are refused with `0A000`; enforcing them is open.
 | Priority | **MEDIUM**. Before the refusal it was HIGH: rows that break a declared constraint were stored, without an error or a warning.
 | Component | `convert_column_def` in `src/query/sql_frontend/parser.rs`; `evaluate_simple_check_expression` in `crates/control/proximadb-catalog/src/relational.rs`
 | Relates to | TD-110 (table constraints), TD-RELIDEQ-2 (what a FOREIGN KEY may reference), TD-PGOLTP-5 (sequences), TD-DEFAULT-1
@@ -19,17 +19,47 @@ same constraints written after the columns are kept.
 
 == What changed
 
-A column takes `NULL`, `NOT NULL`, `DEFAULT`, `PRIMARY KEY` and `COMMENT`. Any other option, `UNIQUE`, `CHECK`, `REFERENCES`, `GENERATED`
-(also `AS IDENTITY`), `COLLATE` and what the parser may learn later, is refused with `0A000`, which names the option.
-A table made before keeps no trace of a dropped constraint: add it with `ALTER TABLE … ADD CONSTRAINT`.
+A column takes `NULL`, `NOT NULL`, `DEFAULT`, `PRIMARY KEY`, `COMMENT` and `UNIQUE`. A `UNIQUE` written on a column is the table's
+`UNIQUE` constraint over that column, in `CREATE TABLE` and in `ADD COLUMN`, and is enforced as one written after the columns: a second
+row with a value that is there is refused with `23505`. Any other option, `CHECK`, `REFERENCES`, `FOREIGN KEY`, `GENERATED` (also
+`AS IDENTITY`), `COLLATE` and what the parser may learn later, is refused with `0A000`. The message names the option and sends the reader
+to no other form: one that looks like it would work is not enforced in every statement. `CREATE TABLE IF NOT EXISTS` of a table that is
+there answers its notice before the column list is read, as in PostgreSQL; a table that is made is refused. A table made before this
+change keeps no trace of an option it dropped.
+
+== What is enforced (by reading, 2026-12-28)
+
+[cols="1,2,3,2", options="header"]
+|===
+| Constraint | On a column | After the columns of `CREATE TABLE` | `ALTER TABLE … ADD CONSTRAINT`
+
+| `UNIQUE`
+| The table's constraint: `23505` at INSERT and UPDATE
+| Enforced (`relational_capabilities.unique_indexes`): `23505` at INSERT and UPDATE
+| Enforced (`relational_capabilities.constraints`): `23505` at INSERT and UPDATE
+
+| `CHECK`
+| Refused with `0A000`
+| Kept in `relational_capabilities.constraints` and read by `CatalogRow::validate` at INSERT, an upsert and the batch validation, for
+`column op literal` and `column op column` joined by AND and OR. By reading, any other form is accepted and then fails every write.
+| Kept in the table's properties under `constraint:check:…`, which no write reads: not enforced. A run showed it.
+
+| `FOREIGN KEY`
+| Refused with `0A000`
+| Kept in `relational_capabilities.constraints`. A single-column key: the referenced row must exist at INSERT, and the `ON DELETE`
+actions are enforced. A composite key and every `ON UPDATE` action are not.
+| Kept in the table's properties under `constraint:fk:…`, which no write reads: not enforced.
+|===
+
+The rule for what is accepted is that it is enforced, and what is not enforced is refused with `0A000`. The two forms in the last column
+are not refused yet: that is for the owner to decide.
 
 == Open
 
-. **Make a column's constraint the table's constraint** over that column. Before that:
-.. The CHECK evaluator knows `column op literal` and `column op column`, joined by AND and OR. By reading, any other form is
-   accepted by CREATE TABLE and then fails every write. The DDL has to refuse what it cannot evaluate.
-.. `ALTER TABLE … ADD CONSTRAINT` keeps a CHECK or a FOREIGN KEY where no write reads it; a run showed that an added CHECK is not
-   enforced. Two unnamed CHECKs share one key.
+. **Make a column's `CHECK` and `FOREIGN KEY` the table's constraints** over that column. Before that:
+.. The DDL has to refuse a CHECK it cannot evaluate.
+.. `ALTER TABLE … ADD CONSTRAINT` keeps a CHECK or a FOREIGN KEY where no write reads it (the table above). Two unnamed CHECKs share
+   one key.
 .. By reading: DROP COLUMN and RENAME COLUMN leave a CHECK and a FOREIGN KEY over the column as they were, and the rows of a table are
    not checked when a constraint is added.
 . **`GENERATED`** and **`COLLATE`**.

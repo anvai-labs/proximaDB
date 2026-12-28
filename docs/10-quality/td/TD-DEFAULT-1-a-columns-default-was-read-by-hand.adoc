@@ -31,5 +31,11 @@ The same constants written in `VALUES` were read correctly.
 * `now()`, `CURRENT_TIMESTAMP` and `CURRENT_DATE` are one instant for a statement, `gen_random_uuid()` is a value for each
   row; in `VALUES` and `UPDATE … SET` too.
 * `ADD COLUMN … DEFAULT` gives the rows of the table the value, as PostgreSQL does. They read NULL before.
+* A cast of a function's value is applied to it, in a DEFAULT and in a value that is written: `now()::date`, `now()::text`,
+  `gen_random_uuid()::varchar(8)`. A `TIME` column takes `now()`.
+* A DEFAULT is read against the type the same `ALTER TABLE` gives the column: `ALTER COLUMN c TYPE BIGINT, ALTER COLUMN c SET DEFAULT
+  3000000000` is taken.
+* A column that one `ALTER TABLE` drops and adds again is one it adds: the rows get the new DEFAULT, or NULL without one.
+* An `ALTER TABLE` with a change the catalog refuses rewrites no row: the schema the statement makes is applied to a copy first.
 * A table made before may keep a text that gives no value. A statement that needs it is refused with `0A000`, naming the
   column and the text; `SET DEFAULT` or `DROP DEFAULT` repairs it. Values stored wrongly before stay as they are.

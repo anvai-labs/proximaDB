@@ -205,13 +205,23 @@ whose properties could not be read came back without them. The counter
 `E'a\nb'`, `CHAR 'abc'` or `upper('a')` stored their own source text. Others, such as `now()` on a TIMESTAMP, `CURRENT_DATE`,
 `gen_random_uuid()` or `1 + 2`, made every insert fail that leaves the column out. A DEFAULT is now read as the same
 text in `VALUES`. Values stored wrongly before stay as they are. `ADD COLUMN … DEFAULT` now gives the rows of the table the value; they read
-NULL before, and still do in the embedded library. `now()` is one instant for a statement (TD-DEFAULT-1, TD-DEFAULT-2).
+NULL before, and still do in the embedded library. `now()` is one instant for a statement. A cast of a function's value is applied to
+it, in a DEFAULT and in a value that is written: `now()::date`, `now()::text`, `gen_random_uuid()::varchar(8)`; a `TIME` column takes
+`now()`. A DEFAULT is read against the type the same `ALTER TABLE` gives the column. A column that one `ALTER TABLE` drops and adds again
+is one it adds: the rows get the new DEFAULT. An `ALTER TABLE` with a change the catalog refuses rewrites no row (TD-DEFAULT-1,
+TD-DEFAULT-2).
 
 **Changed (`CREATE TABLE`, `ALTER TABLE`):** a DEFAULT that gives the column no value is refused when it is declared, with the
 value's code (`22P02`, `22003`, `42804`) or `0A000`: expressions such as `'a' || 'b'`, `upper('a')` and `current_user` are not supported yet. A table
-that has such a DEFAULT refuses an insert that needs it; `SET DEFAULT` or `DROP DEFAULT` repairs it. `UNIQUE`, `CHECK`, `REFERENCES`,
-`GENERATED` and `COLLATE` written on a column were dropped without a word; they are refused with `0A000`. Write
-the first three as constraints of the table (TD-DDL-1).
+that has such a DEFAULT refuses an insert that needs it; `SET DEFAULT` or `DROP DEFAULT` repairs it. `UNIQUE` written on a column is
+the table's `UNIQUE` constraint over that column, in `CREATE TABLE` and in `ADD COLUMN`: a second row with a value that is there is
+refused with `23505`. `CHECK`, `REFERENCES`, `GENERATED` and `COLLATE` written on a column were dropped without a word; they are refused
+with `0A000`. `CREATE TABLE IF NOT EXISTS` of a table that is there answers its notice before the column list is read, as in PostgreSQL
+(TD-DDL-1).
+
+**Changed (REST, gRPC and MCP: `DROP TABLE` and `ALTER TABLE`):** the statement waits, as it does over pgwire, for a transaction that
+has written the table and is still open. The wait ends after 10 s with the retryable lock conflict (HTTP 409, gRPC `ABORTED`).
+Before, the statement ran at once, and the rows it rewrote for an added column could overwrite a change made at the same moment.
 
 ## [0.8.0] - 2026-12-26
 

@@ -7,7 +7,7 @@
 | Field | Value
 | Status | **Open** (filed 2026-12-27, the remainder of TD-DEFAULT-1).
 | Priority | **MEDIUM**: most of it is refused with `0A000`; points 3 and 4 answer success.
-| Component | `src/services/dml/column_default.rs`; `alter_table` and `reset_column_values` in `src/services/ddl/mod.rs`
+| Component | `src/services/dml/column_default.rs`; `alter_table` and `reset_column_values` in `src/services/ddl/mod.rs`; `try_sql_write_dispatch` in `src/query/facade/adapter.rs`
 | Relates to | TD-DEFAULT-1, TD-DDL-1, TD-PGOLTP-5 (sequences)
 |===
 
@@ -19,4 +19,14 @@
   exist only in a published or imported Parquet copy.
 . **`ADD COLUMN … NOT NULL` without a DEFAULT** on a table with rows is accepted; PostgreSQL answers `23502`.
 . **`ADD COLUMN v VECTOR(n) DEFAULT …`** is refused.
-. **`ALTER COLUMN … TYPE`** does not check that the DEFAULT fits the new type.
+. **`ALTER COLUMN … TYPE`** does not check that the DEFAULT the column already has fits the new type; one that the same statement
+  sets with `SET DEFAULT` is checked.
+. **A cast of a function's value** is taken to a date, a timestamp, a character type and a uuid. To another type, and two casts around
+  one function (`now()::date::text`), are refused with `0A000`; PostgreSQL takes them.
+. **The lock of an `ALTER TABLE`.** REST, gRPC and MCP take the table's lock, as pgwire does, for every `ALTER TABLE` and `DROP TABLE`.
+  The embedded library takes none. An `UPDATE` over REST or gRPC reads the schema and checks its `SET` list before it waits for the
+  lock, so one that waited behind an `ALTER TABLE` is refused when it names a column that statement added; it writes nothing. An
+  `INSERT` reads the schema with the lock held.
+. **`ADD COLUMN IF NOT EXISTS`** of a column that is there is an error; PostgreSQL answers a notice.
+. **`ADD COLUMN`** does not keep the properties the column's type has in `CREATE TABLE`, a `JSONB` column's for example, so its DEFAULT
+  and its rows are read as the plain type. By reading.
