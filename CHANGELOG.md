@@ -14,6 +14,10 @@ REST and gRPC too. A binary from before group frames (v0.4.1 and older) cannot r
 Rolling back across this change is unsupported: before upgrading, keep a copy of the data
 directory if you may need the older binary. There is no switch that turns it off.
 
+**Fixed (SST):** columns declared `integer`, `date` or `timestamp` whose values the chosen encoding
+cannot hold are stored raw, so the flush succeeds. An encoding is used only when its result reads
+back equal.
+
 **Fixed (filtered vector search, SST):** a search with a filter could leave out rows that
 match, once they were in a file. It happened with a column declared `integer`, `float` or
 `boolean` in two cases: the column held numbers of both kinds, whole and with a fraction (7 in
