@@ -1965,8 +1965,7 @@ fn numeric_range<T: PartialOrd + Copy>(
 
 /// The integers that a filter on an integer range can look for when it means `v`. It cuts
 /// the fraction off its literal, so the same cut keeps their order. It compares an integer
-/// with a float as floats: a float is equal to the numbers near it, and a large integer
-/// also stands for its rounded value.
+/// with a float as floats, so a float is equal to the numbers near it.
 fn i64_span(v: &proximadb_data_model::ProximaValue) -> Option<(i64, i64)> {
     use proximadb_data_model::ProximaValue as PV;
     if let Some(x) = pv_to_f64(v) {
@@ -1975,10 +1974,7 @@ fn i64_span(v: &proximadb_data_model::ProximaValue) -> Option<(i64, i64)> {
     match v {
         PV::Boolean(_) => None,
         PV::UInt64(x) if i64::try_from(*x).is_err() => Some((i64::MAX, i64::MAX)),
-        _ => pv_to_i64(v).map(|x| {
-            let as_float = x as f64 as i64;
-            (x.min(as_float), x.max(as_float))
-        }),
+        _ => pv_to_i64(v).map(|x| (x, x)),
     }
 }
 
