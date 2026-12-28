@@ -2368,6 +2368,33 @@ impl DmlService {
         }
     }
 
+    /// The op-lock of the table a DDL statement of REST, gRPC or MCP names, held while the
+    /// statement runs: a DROP or ALTER waits for the transactions that have written the
+    /// table, as over pgwire, under the bound of [`Self::wait_for_op_locks`]. `Ok(None)`: the
+    /// name is not one a statement could lock; the statement reports it.
+    pub async fn lock_table_for_ddl(
+        &self,
+        table_name: &str,
+        tenant: Option<&TenantContext>,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let tables = self
+            .transaction_op_lock_set(&[(
+                table_name.to_string(),
+                tenant.cloned(),
+                TxnLockScope::Target,
+            )])
+            .await;
+        let Ok(tables) = tables else {
+            return Ok(None);
+        };
+        let mut permits = self.wait_for_op_locks(tables.into_iter().collect()).await?;
+        Ok(if permits.is_empty() {
+            None
+        } else {
+            Some(permits.remove(0))
+        })
+    }
+
     /// INSERT … SELECT reads its source with a system context, so a caller
     /// under a row or column access policy could copy what the policy hides
     /// into a table they may read: refused (TD-INSSEL-1).
@@ -6718,9 +6745,6 @@ impl DmlService {
             .resolve_existing_table(table_name, tenant_context)
             .await?;
 
-        // Get table schema for column mapping
-        let table_schema = catalog.get_table(&table_id).await?;
-        Self::ensure_writable_layout(&table_schema)?;
         let dml_lock_guard = self
             .acquire_table_dml_lock(&table_id, tenant_context, LockIntent::Write)
             .await?;
@@ -6729,6 +6753,10 @@ impl DmlService {
         // parent DELETE takes on its child set, so a child INSERT concurrent
         // with a parent DELETE serializes (blocks) rather than orphaning.
         let _op_lock = self.op_lock(&table_id).await?;
+        // The schema is read with the table locked: it is the one an ALTER TABLE that
+        // waited for the same lock has left, not the one from before the wait.
+        let table_schema = catalog.get_table(&table_id).await?;
+        Self::ensure_writable_layout(&table_schema)?;
         let (write_intent, write_lane_decision) = Self::route_row_dml_write_intent(
             &table_schema,
             WriteOperationKind::Insert,
