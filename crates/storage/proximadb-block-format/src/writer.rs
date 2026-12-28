@@ -30,6 +30,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     header::{BlockCompression, BlockHeader, BlockMode, HEADER_SIZE, flags, fnv1a_hash},
+    reader::{decode_f64_with_encoding, decode_i64_with_encoding},
     record::{FlatRow, col_id, encode_str_col},
     row_dir::{RowDirectory, RowEntry},
     rowgroup::{RowGroupBlock, RowGroupEntry, f64_bounds, i64_bounds},
@@ -1398,7 +1399,7 @@ impl PaxBlockWriter {
     ) -> Result<ColumnStripe> {
         let (raw_values, null_count) = flatten_f64_values(vals);
         let scheme = select_f64_scheme(role, nullable, vals);
-        let data = encode_f64_with_scheme(&raw_values, &scheme)?;
+        let (scheme, data) = encode_f64_exact(&raw_values, scheme)?;
         let (data, is_lz4_compressed) =
             self.encode_lossless_scalar(data, null_count as usize, vals.len());
         let mut meta = ColumnMeta {
@@ -1517,26 +1518,7 @@ impl PaxBlockWriter {
     ) -> Result<ColumnStripe> {
         let (raw_values, null_count) = flatten_i64_values(vals);
         let scheme = select_i64_scheme(role, nullable, vals);
-        // The chosen scheme may be unable to hold the values: Simple8b refuses a
-        // negative number, bit-packing keeps only the low bits, and the choice never
-        // sees the `i64::MIN` that stands for a null. So a stripe must read back
-        // exactly, else it is written Raw, which holds every i64. The stripe records
-        // its scheme, so readers are unaffected.
-        let exact = encode_i64_with_scheme(&raw_values, &scheme)
-            .ok()
-            .filter(|data| {
-                let marker = scheme.to_marker();
-                crate::reader::decode_i64_with_encoding(data, marker, raw_values.len())
-                    .is_ok_and(|back| back == raw_values)
-            });
-        let (scheme, data) = match exact {
-            Some(data) => (scheme, data),
-            None => {
-                let raw = ProximaScheme::Raw;
-                let data = encode_i64_with_scheme(&raw_values, &raw)?;
-                (raw, data)
-            }
-        };
+        let (scheme, data) = encode_i64_exact(&raw_values, scheme)?;
         let (data, is_lz4_compressed) =
             self.encode_lossless_scalar(data, null_count as usize, vals.len());
         let mut meta = ColumnMeta {
@@ -2580,6 +2562,35 @@ pub(crate) fn encode_f32_vec_raw_v2(vals: &[Option<&[f32]>], dim: u32) -> Vec<u8
     buf
 }
 
+/// `values` by `scheme`, if they read back equal, else as [`ProximaScheme::Raw`], which
+/// holds every i64. A scheme is chosen from a summary of the values, so it may be unable
+/// to hold one: Simple8b refuses a negative number, bit-packing keeps only the low bits,
+/// and the choice never sees the `i64::MIN` that stands for a null. The stripe records
+/// its scheme, so a reader needs to know nothing of this.
+fn encode_i64_exact(values: &[i64], scheme: ProximaScheme) -> Result<(ProximaScheme, Vec<u8>)> {
+    if let Ok(data) = encode_i64_with_scheme(values, &scheme)
+        && decode_i64_with_encoding(&data, scheme.to_marker(), values.len())
+            .is_ok_and(|back| back == values)
+    {
+        return Ok((scheme, data));
+    }
+    let data = encode_i64_with_scheme(values, &ProximaScheme::Raw)?;
+    Ok((ProximaScheme::Raw, data))
+}
+
+/// The same for floats, compared by their bits.
+fn encode_f64_exact(values: &[f64], scheme: ProximaScheme) -> Result<(ProximaScheme, Vec<u8>)> {
+    let bits = |values: &[f64]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    if let Ok(data) = encode_f64_with_scheme(values, &scheme)
+        && decode_f64_with_encoding(&data, scheme.to_marker(), values.len())
+            .is_ok_and(|back| bits(&back) == bits(values))
+    {
+        return Ok((scheme, data));
+    }
+    let data = encode_f64_with_scheme(values, &ProximaScheme::Raw)?;
+    Ok((ProximaScheme::Raw, data))
+}
+
 fn encode_i64_with_scheme(values: &[i64], scheme: &ProximaScheme) -> Result<Vec<u8>> {
     match scheme {
         ProximaScheme::Raw => functions::raw::encode_i64(values),
@@ -2620,6 +2631,88 @@ fn encode_f64_with_scheme(values: &[f64], scheme: &ProximaScheme) -> Result<Vec<
 mod tests {
     use super::*;
     use proximadb_records::ProximaRecord;
+
+    /// Whatever scheme is chosen for whatever values, a stripe reads back equal.
+    #[test]
+    fn a_number_column_reads_back_equal_by_every_scheme() {
+        let mut state = 7_u64;
+        let mut random = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mixed = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed ^ (mixed >> 31)
+        };
+        let (min, max) = (i64::MIN, i64::MAX);
+        let mut columns = vec![
+            vec![-3, 0, -9],
+            vec![-3],
+            vec![min, max],
+            vec![max, min, 0, -1, 1],
+            vec![min; 70],
+            vec![-86_400_000_000_000, 3_600_000_000_000, -1],
+            (-100..100).collect(),
+        ];
+        for _ in 0..200 {
+            let unused_bits = random() % 64;
+            let len = 1 + random() % 300;
+            let mut column: Vec<i64> = (0..len).map(|_| random() as i64 >> unused_bits).collect();
+            if random() % 3 == 0 {
+                column[0] = min; // the value that stands for a null
+            }
+            columns.push(column);
+        }
+        for column in &columns {
+            let (reference, bits) = (column[0], 8);
+            for scheme in [
+                ProximaScheme::Raw,
+                ProximaScheme::Delta { base: reference },
+                ProximaScheme::BitPacked { bits },
+                ProximaScheme::BitPacked { bits: 64 },
+                ProximaScheme::FrameOfReference { reference, bits },
+                ProximaScheme::PForDelta {
+                    majority_bits: bits,
+                    base: reference,
+                },
+                ProximaScheme::PForDoubleDelta {
+                    base: reference,
+                    first_delta: 1,
+                },
+                ProximaScheme::Zigzag { bits },
+                ProximaScheme::Simple8b,
+                ProximaScheme::VByte,
+                ProximaScheme::DoubleDelta {
+                    first_value: reference,
+                    first_delta: 1,
+                },
+                ProximaScheme::Gorilla,
+                ProximaScheme::SparseBitmap,
+                ProximaScheme::SparseCOO,
+                ProximaScheme::Dictionary,
+                ProximaScheme::RunLength,
+                ProximaScheme::Adaptive,
+            ] {
+                let asked = format!("{} {column:?}", scheme.name());
+                let (used, data) = encode_i64_exact(column, scheme).expect(&asked);
+                let back = decode_i64_with_encoding(&data, used.to_marker(), column.len());
+                assert_eq!(&back.expect(&asked), column, "{asked}");
+            }
+            // The same bits as floats: every kind of NaN, infinities and both zeros too.
+            let mut floats: Vec<f64> = column.iter().map(|x| f64::from_bits(*x as u64)).collect();
+            floats.extend([
+                -0.0,
+                0.0,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::MIN,
+            ]);
+            for scheme in [ProximaScheme::Raw, ProximaScheme::Gorilla] {
+                let (used, data) = encode_f64_exact(&floats, scheme).expect("encode");
+                let back = decode_f64_with_encoding(&data, used.to_marker(), floats.len());
+                let bits = |xs: &[f64]| xs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&back.expect("decode")), bits(&floats));
+            }
+        }
+    }
 
     fn make_record(oid: &str, tenant: &str, ts: i64) -> ProximaRecord {
         ProximaRecord {

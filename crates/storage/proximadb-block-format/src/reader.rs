@@ -1124,7 +1124,11 @@ pub(crate) fn decode_i64_with_encoding(
     }
 }
 
-fn decode_f64_with_encoding(data: &[u8], encoding_id: u8, count: usize) -> Result<Vec<f64>> {
+pub(crate) fn decode_f64_with_encoding(
+    data: &[u8],
+    encoding_id: u8,
+    count: usize,
+) -> Result<Vec<f64>> {
     let scheme = scheme_from_encoding_id(encoding_id)
         .ok_or_else(|| anyhow::anyhow!("unknown PAX f64 encoding id: {encoding_id}"))?;
     match scheme {
