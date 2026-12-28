@@ -49,6 +49,16 @@ impl Part {
     }
 }
 
+/// A part that is exactly this name.
+impl From<&str> for Part {
+    fn from(name: &str) -> Self {
+        Self {
+            text: name.to_string(),
+            quoted: true,
+        }
+    }
+}
+
 /// The text form: quoted where it had quotes, or where it could not be read without.
 impl std::fmt::Display for Part {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -153,16 +163,9 @@ impl SqlName {
         &self.0[self.0.len() - 1]
     }
 
-    /// The levels above the table, below the tenant, as the catalog stores them: none and
-    /// `public` are [`DEFAULT_SCHEMA`].
+    /// The levels above the table, below the tenant, as the catalog stores them.
     pub fn namespace(&self) -> Vec<String> {
-        match self.schema_part() {
-            None => vec![DEFAULT_SCHEMA.to_string()],
-            Some(schema) if self.0.len() == 2 && schema.is_default_schema() => {
-                vec![DEFAULT_SCHEMA.to_string()]
-            }
-            Some(_) => self.levels_as_written(),
-        }
+        stored_schema(&self.0[..self.0.len() - 1])
     }
 
     fn levels_as_written(&self) -> Vec<String> {
@@ -226,12 +229,13 @@ impl SqlName {
     }
 }
 
-/// How the catalog stores the schema that SQL calls `schema`.
-pub fn stored_schema(schema: &str) -> &str {
-    if schema == PUBLIC_SCHEMA {
-        DEFAULT_SCHEMA
-    } else {
-        schema
+/// The levels, below the tenant, at which the catalog stores the schema that SQL calls
+/// `schema`: none and `public` are [`DEFAULT_SCHEMA`].
+pub fn stored_schema(schema: &[Part]) -> Vec<String> {
+    match schema {
+        [] => vec![DEFAULT_SCHEMA.to_string()],
+        [one] if one.is_default_schema() => vec![DEFAULT_SCHEMA.to_string()],
+        levels => levels.iter().map(|part| part.text.clone()).collect(),
     }
 }
 

@@ -6324,94 +6324,61 @@ mod tests {
     }
 
     #[test]
-    fn parse_ddl_create_namespace_routes_through_pre_parser() {
+    fn schemas_and_namespaces_are_created_and_dropped_by_the_same_statements() {
         let parser = SqlFrontendParser::new();
-
-        let cases = [
-            ("CREATE NAMESPACE analytics", vec!["analytics"], false),
+        let read = |sql: &str| match parser.parse_ddl(sql) {
+            Ok(Some(DdlStatement::CreateNamespace {
+                namespace,
+                if_not_exists,
+                ..
+            })) => {
+                let name = SqlName::new(namespace).expect("a name");
+                format!("create {name} {if_not_exists}")
+            }
+            Ok(Some(DdlStatement::DropNamespace {
+                namespaces,
+                if_exists,
+                cascade,
+            })) => {
+                let names: Vec<_> = namespaces
+                    .into_iter()
+                    .map(|name| SqlName::new(name).expect("a name").to_string())
+                    .collect();
+                format!("drop {} {if_exists} {cascade}", names.join(" "))
+            }
+            Ok(other) => panic!("{sql}: {other:?}"),
+            Err(error) => error.to_string().chars().take(5).collect(),
+        };
+        for (sql, expected) in [
+            ("CREATE NAMESPACE analytics", "create analytics false"),
             (
                 "CREATE NAMESPACE IF NOT EXISTS acmecorp.analytics;",
-                vec!["acmecorp", "analytics"],
-                true,
+                "create acmecorp.analytics true",
             ),
             (
-                "create namespace if not exists \"Tenant One\".\"Event Store\"",
-                vec!["Tenant One", "Event Store"],
-                true,
+                r#"create namespace if not exists "Tenant One"."Event Store""#,
+                r#"create "Tenant One"."Event Store" true"#,
             ),
-        ];
-
-        for (sql, expected_namespace, expected_if_not_exists) in cases {
-            let statement = parser
-                .parse_ddl(sql)
-                .unwrap_or_else(|e| panic!("parse failed for `{sql}`: {e}"))
-                .expect("expected create namespace ddl");
-
-            match statement {
-                DdlStatement::CreateNamespace {
-                    namespace,
-                    if_not_exists,
-                    properties,
-                } => {
-                    assert_eq!(
-                        namespace, expected_namespace,
-                        "namespace mismatch for `{sql}`"
-                    );
-                    assert_eq!(
-                        if_not_exists, expected_if_not_exists,
-                        "IF NOT EXISTS mismatch for `{sql}`"
-                    );
-                    assert!(properties.is_empty());
-                }
-                other => panic!("expected CreateNamespace for `{sql}`, got {:?}", other),
-            }
-        }
-    }
-
-    #[test]
-    fn parse_ddl_drop_namespace_routes_through_pre_parser() {
-        let parser = SqlFrontendParser::new();
-
-        let cases = [
-            ("DROP NAMESPACE analytics", vec!["analytics"], false, false),
+            ("CREATE SCHEMA Shop", "create Shop false"),
+            (
+                r#"CREATE SCHEMA IF NOT EXISTS "a.b""#,
+                r#"create "a.b" true"#,
+            ),
+            ("CREATE SCHEMA a.b", "42601"),
+            ("CREATE SCHEMA shop AUTHORIZATION joe", "0A000"),
+            ("DROP NAMESPACE analytics", "drop analytics false false"),
             (
                 "DROP NAMESPACE IF EXISTS acmecorp.analytics CASCADE;",
-                vec!["acmecorp", "analytics"],
-                true,
-                true,
+                "drop acmecorp.analytics true true",
             ),
             (
-                "drop namespace if exists \"Tenant One\".\"Event Store\" restrict",
-                vec!["Tenant One", "Event Store"],
-                true,
-                false,
+                r#"drop schema if exists shop, "Shop" cascade"#,
+                r#"drop shop "Shop" true true"#,
             ),
-        ];
-
-        for (sql, expected_namespace, expected_if_exists, expected_cascade) in cases {
-            let statement = parser
-                .parse_ddl(sql)
-                .unwrap_or_else(|e| panic!("parse failed for `{sql}`: {e}"))
-                .expect("expected drop namespace ddl");
-
-            match statement {
-                DdlStatement::DropNamespace {
-                    namespace,
-                    if_exists,
-                    cascade,
-                } => {
-                    assert_eq!(
-                        namespace, expected_namespace,
-                        "namespace mismatch for `{sql}`"
-                    );
-                    assert_eq!(
-                        if_exists, expected_if_exists,
-                        "IF EXISTS mismatch for `{sql}`"
-                    );
-                    assert_eq!(cascade, expected_cascade, "CASCADE mismatch for `{sql}`");
-                }
-                other => panic!("expected DropNamespace for `{sql}`, got {:?}", other),
-            }
+            ("DROP SCHEMA shop RESTRICT", "drop shop false false"),
+            ("DROP SCHEMA a.b", "42601"),
+        ] {
+            assert_eq!(read(sql), expected, "{sql}");
         }
     }
 
@@ -6788,13 +6755,9 @@ impl SqlFrontendParser {
         if let Some(result) = try_parse_create_function(sql)? {
             return Ok(Some(result));
         }
-        // Pattern: CREATE NAMESPACE [IF NOT EXISTS] <qualified_namespace>
-        if let Some(result) = try_parse_create_namespace(sql)? {
-            return Ok(Some(result));
-        }
-        // Pattern: DROP NAMESPACE [IF EXISTS] <qualified_namespace> [CASCADE|RESTRICT]
-        if let Some(result) = try_parse_drop_namespace(sql)? {
-            return Ok(Some(result));
+        // Pattern: CREATE | DROP NAMESPACE, which may name a namespace inside another
+        if let Some(sql) = namespace_as_schema(sql) {
+            return self.schema_ddl(&self.only_statement(&sql)?, true);
         }
         // Pattern: ALTER TABLE <name> MATERIALIZE (warehouse publish → Parquet-backed)
         if let Some(result) = self.try_parse_materialize_table(sql)? {
@@ -6936,9 +6899,56 @@ impl SqlFrontendParser {
     }
 
     /// Try to convert a statement to DDL, returning None for non-DDL statements
+    /// `CREATE SCHEMA` and `DROP SCHEMA`, `None` for any other statement. A schema has one
+    /// name; with `nested` it may lie in another.
+    fn schema_ddl(&self, statement: &Statement, nested: bool) -> Result<Option<DdlStatement>> {
+        use sqlparser::ast::{ObjectType, SchemaName};
+
+        let parts = |name: &sqlparser::ast::ObjectName| -> Result<Vec<Part>> {
+            let parts = sql_name(name)?.parts().to_vec();
+            if parts.len() > 1 && !nested {
+                return Err(anyhow!("42601: a schema has one name: {name}"));
+            }
+            Ok(parts)
+        };
+        match statement {
+            Statement::CreateSchema {
+                schema_name: SchemaName::Simple(name),
+                or_replace: false,
+                if_not_exists,
+                with: None,
+                options: None,
+                default_collate_spec: None,
+                clone: None,
+            } => Ok(Some(DdlStatement::CreateNamespace {
+                namespace: parts(name)?,
+                if_not_exists: *if_not_exists,
+                properties: HashMap::new(),
+            })),
+            Statement::CreateSchema { .. } => Err(anyhow!(
+                "0A000: CREATE SCHEMA takes a name and IF NOT EXISTS, nothing else"
+            )),
+            Statement::Drop {
+                object_type: ObjectType::Schema,
+                if_exists,
+                names,
+                cascade,
+                ..
+            } => Ok(Some(DdlStatement::DropNamespace {
+                namespaces: names.iter().map(parts).collect::<Result<_>>()?,
+                if_exists: *if_exists,
+                cascade: *cascade,
+            })),
+            _ => Ok(None),
+        }
+    }
+
     fn try_convert_ddl(&self, statement: &Statement) -> Result<Option<DdlStatement>> {
         use sqlparser::ast::{AlterTableOperation, ColumnOption, ObjectType as SqlObjectType};
 
+        if let Some(ddl) = self.schema_ddl(statement, false)? {
+            return Ok(Some(ddl));
+        }
         match statement {
             Statement::AlterTable(alter) => {
                 let (name, operations) = (&alter.name, &alter.operations);
@@ -7630,79 +7640,14 @@ fn consume_keyword<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
     Some(rest)
 }
 
-fn parse_qualified_identifier_parts(input: &str, statement_name: &str) -> Result<Vec<String>> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut chars = input.trim().chars().peekable();
-    let mut in_quotes = false;
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                if in_quotes && chars.peek() == Some(&'"') {
-                    current.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = !in_quotes;
-                }
-            }
-            '.' if !in_quotes => {
-                let part = current.trim();
-                if part.is_empty() {
-                    return Err(anyhow!(
-                        "{statement_name} contains an empty identifier part"
-                    ));
-                }
-                parts.push(part.to_string());
-                current.clear();
-            }
-            ch if ch.is_whitespace() && !in_quotes => {
-                return Err(anyhow!(
-                    "{statement_name} expects a single qualified namespace identifier"
-                ));
-            }
-            _ => current.push(ch),
-        }
-    }
-
-    if in_quotes {
-        return Err(anyhow!(
-            "{statement_name} has an unterminated quoted identifier"
-        ));
-    }
-
-    let part = current.trim();
-    if part.is_empty() {
-        return Err(anyhow!("{statement_name} requires a namespace name"));
-    }
-    parts.push(part.to_string());
-    Ok(parts)
-}
-
-fn try_parse_create_namespace(sql: &str) -> Result<Option<DdlStatement>> {
-    let normalised = sql.trim().trim_end_matches(';').trim();
-    let Some(rest) = consume_keyword(normalised, "CREATE") else {
-        return Ok(None);
-    };
-    let Some(mut rest) = consume_keyword(rest, "NAMESPACE") else {
-        return Ok(None);
-    };
-
-    let mut if_not_exists = false;
-    if let Some(after_if) = consume_keyword(rest, "IF")
-        && let Some(after_not) = consume_keyword(after_if, "NOT")
-        && let Some(after_exists) = consume_keyword(after_not, "EXISTS")
-    {
-        if_not_exists = true;
-        rest = after_exists;
-    }
-
-    let namespace = parse_qualified_identifier_parts(rest, "CREATE NAMESPACE")?;
-    Ok(Some(DdlStatement::CreateNamespace {
-        namespace,
-        if_not_exists,
-        properties: HashMap::new(),
-    }))
+/// `CREATE | DROP NAMESPACE …`, which sqlparser does not have, as the same statement about
+/// a schema.
+fn namespace_as_schema(sql: &str) -> Option<String> {
+    let sql = crate::core::utils::skip_leading_ws_and_comments(sql);
+    ["CREATE", "DROP"].into_iter().find_map(|verb| {
+        let rest = consume_keyword(consume_keyword(sql, verb)?, "NAMESPACE")?;
+        Some(format!("{verb} SCHEMA {rest}"))
+    })
 }
 
 fn split_sql_words_respecting_quotes(input: &str, statement_name: &str) -> Result<Vec<String>> {
@@ -7740,52 +7685,6 @@ fn split_sql_words_respecting_quotes(input: &str, statement_name: &str) -> Resul
         words.push(current);
     }
     Ok(words)
-}
-
-fn try_parse_drop_namespace(sql: &str) -> Result<Option<DdlStatement>> {
-    let normalised = sql.trim().trim_end_matches(';').trim();
-    let Some(rest) = consume_keyword(normalised, "DROP") else {
-        return Ok(None);
-    };
-    let Some(mut rest) = consume_keyword(rest, "NAMESPACE") else {
-        return Ok(None);
-    };
-
-    let mut if_exists = false;
-    if let Some(after_if) = consume_keyword(rest, "IF")
-        && let Some(after_exists) = consume_keyword(after_if, "EXISTS")
-    {
-        if_exists = true;
-        rest = after_exists;
-    }
-
-    let mut words = split_sql_words_respecting_quotes(rest, "DROP NAMESPACE")?;
-    if words.is_empty() {
-        return Err(anyhow!("DROP NAMESPACE requires a namespace name"));
-    }
-
-    let mut cascade = false;
-    if let Some(last) = words.last() {
-        if last.eq_ignore_ascii_case("CASCADE") {
-            cascade = true;
-            words.pop();
-        } else if last.eq_ignore_ascii_case("RESTRICT") {
-            words.pop();
-        }
-    }
-
-    if words.len() != 1 {
-        return Err(anyhow!(
-            "DROP NAMESPACE expects a single qualified namespace identifier"
-        ));
-    }
-
-    let namespace = parse_qualified_identifier_parts(&words[0], "DROP NAMESPACE")?;
-    Ok(Some(DdlStatement::DropNamespace {
-        namespace,
-        if_exists,
-        cascade,
-    }))
 }
 
 // =========================================================================
