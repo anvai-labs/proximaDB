@@ -1,0 +1,43 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-EMB-5: the WAL manifest service is kept for the whole process
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open (2026-12-28).** Found by reading while TD-EMB-4 was fixed. No run has shown it yet.
+| Priority | HIGH: it is the fault TD-EMB-4 names, for the file that says which batches were written.
+| Component | `src/storage/persistence/write_ahead_log/manifest/singleton.rs` (`GLOBAL_MANIFEST`, `init`, `reset`, `get_service`); `init_global_manifest` in `crates/binding/proximadb-embedded/src/lib.rs`
+| Relates to | TD-EMB-4, TD-WAL-7, TD-OBJSTORE-8
+|===
+
+== By reading
+
+`GLOBAL_MANIFEST` is one `static` for the whole process. `init` returns the service that is already
+there, and `reset` shuts that service down and clears the slot. The embedded library calls `reset` and
+then `init` at every open (`init_global_manifest`; its comment: "always reset the manifest to support
+multiple database instances ... in the same process").
+
+So with two databases of one process, the open of the second shuts the manifest service of the first
+down and installs its own. The first goes on recording the batches it flushed through the manifest of
+the second, in the second's folder. Ten places outside test modules read the service through
+`manifest::get_service()`; the entry the write path records for a batch (`disk_manager.rs`) is among
+them.
+
+== What a run must show
+
+Two databases number their first collection alike (TD-EMB-4), so an entry that the first database
+writes about its collection `1` reads as one about the second's collection `1`. To observe, in one
+process with `v` and `w` both open: flush in `v` after `w` was opened, then kill the process.
+
+. Open `v` alone: is the batch it flushed marked as written in its own manifest, or is it written
+  again?
+. Open `w` alone: does its manifest hold an entry about a batch that is not its own, and does the
+  replay leave one of its own batches out because of it?
+
+Which of the two repeats or loses rows is what the run decides.
+
+== Wanted
+
+The manifest service belongs to the log state of the engine (`WalContext`), made at the open, as the
+catalog slot and the write buffer are since TD-EMB-4. Its readers take it from there.
