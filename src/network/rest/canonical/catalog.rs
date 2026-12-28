@@ -29,10 +29,13 @@ use axum::{
     extract::{Path, State},
     routing::{get, post},
 };
+use proximadb_catalog::relational::{
+    RelationalConstraintKind, find_relational_constraint_violation,
+};
 use proximadb_catalog::{CatalogColumn, CatalogNamespace, CatalogTableSchema};
 use proximadb_data_model::ProximaType;
 use std::sync::Arc;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::catalog::{CatalogManager, TableIdentifier};
 use crate::errors::{ApiError, ApiResult};
@@ -54,12 +57,20 @@ use axum::Extension;
 pub struct CatalogApiState {
     /// Catalog manager
     pub catalog_manager: Arc<CatalogManager>,
+    /// The service that drops tables with their rows and files, for SQL and for REST.
+    pub ddl_service: Option<Arc<crate::services::DdlService>>,
 }
 
 impl CatalogApiState {
     /// Create new catalog API state
-    pub fn new(catalog_manager: Arc<CatalogManager>) -> Self {
-        Self { catalog_manager }
+    pub fn new(
+        catalog_manager: Arc<CatalogManager>,
+        ddl_service: Option<Arc<crate::services::DdlService>>,
+    ) -> Self {
+        Self {
+            catalog_manager,
+            ddl_service,
+        }
     }
 }
 
@@ -294,7 +305,8 @@ pub async fn list_namespaces(
     }))
 }
 
-/// Drop a namespace
+/// Drop a namespace and the tables in it, each as `DROP TABLE` does. A namespace that
+/// holds another one is refused (409).
 ///
 /// DELETE /api/v1/catalogs/{catalog}/namespaces/{namespace}
 pub async fn drop_namespace(
@@ -307,18 +319,35 @@ pub async fn drop_namespace(
 
     let namespace: Vec<String> = namespace_str.split('.').map(String::from).collect();
 
-    let catalog = state
+    state
         .catalog_manager
         .get_catalog(&catalog)
         .await
         .map_err(|e| ApiError::NotFound(format!("Catalog '{}': {}", catalog, e)))?;
+    let ddl = state.ddl_service.as_ref().ok_or_else(|| {
+        ApiError::NotImplemented("this server has no service that drops tables".to_string())
+    })?;
 
-    let dropped = catalog
-        .drop_namespace(&namespace, true)
+    let result = ddl
+        .drop_catalog_namespace(&catalog, namespace)
         .await
-        .map_err(|e| ApiError::Internal(format!("Failed to drop namespace: {}", e)))?;
+        .map_err(
+            |error| match find_relational_constraint_violation(&error).map(|v| v.kind) {
+                Some(RelationalConstraintKind::DependentObjects) => {
+                    ApiError::Conflict(error.to_string())
+                }
+                _ => ApiError::Internal(format!("Failed to drop namespace: {error:#}")),
+            },
+        )?
+        .finished()
+        .await;
+    for warning in &result.warnings {
+        warn!(catalog = %catalog, namespace = %namespace_str, "namespace drop: {warning}");
+    }
 
-    Ok(Json(DropNamespaceResponse { dropped }))
+    Ok(Json(DropNamespaceResponse {
+        dropped: result.affected_count > 0,
+    }))
 }
 
 // =============================================================================
@@ -833,8 +862,10 @@ mod tests {
     /// rest/server.rs. The path collision lived here for weeks because no
     /// test ever SERVED this router — the CI feature lane only compiles it.)
     fn serving_router() -> axum::Router {
-        let state =
-            CatalogApiState::new(std::sync::Arc::new(crate::catalog::CatalogManager::new()));
+        let state = CatalogApiState::new(
+            std::sync::Arc::new(crate::catalog::CatalogManager::new()),
+            None,
+        );
         axum::Router::new().nest("/api/v2/catalogs", configure_routes().with_state(state))
     }
 

@@ -443,6 +443,24 @@ pub struct DdlResult {
         Vec<futures::future::Shared<proximadb_runtime::service_ports::StorageRemoval>>,
 }
 
+/// A namespace that is there, and the tables that go with it.
+struct NamespaceToDrop {
+    catalog: Arc<dyn proximadb_catalog::Catalog>,
+    namespace: Vec<String>,
+    name: String,
+    tables: Vec<proximadb_catalog::TableIdentifier>,
+}
+
+/// The schema of the database system that `schema` names: it has no entry in the catalog.
+fn system_schema(schema: &[Part]) -> Option<&'static str> {
+    let [part] = schema else {
+        return None;
+    };
+    ["information_schema", "pg_catalog"]
+        .into_iter()
+        .find(|name| part.matches(name))
+}
+
 impl DdlResult {
     /// Create a successful DDL result
     pub fn success(message: impl Into<String>) -> Self {
@@ -1725,6 +1743,14 @@ impl DdlService {
         .into()
     }
 
+    fn schema_exists(name: &str) -> anyhow::Error {
+        RelationalConstraintViolation::new(
+            RelationalConstraintKind::DuplicateSchema,
+            format!("schema \"{name}\" already exists"),
+        )
+        .into()
+    }
+
     /// A table is made in a schema that exists. The default one gets its entry with the
     /// first table: clients create tables without a schema of their own.
     async fn ensure_schema_of(
@@ -1773,6 +1799,12 @@ impl DdlService {
             )
             .into());
         }
+        if let Some(system) = system_schema(schema) {
+            if if_not_exists {
+                return Ok(DdlResult::already_exists("Namespace", system));
+            }
+            return Err(Self::schema_exists(system));
+        }
         // As written: `"Shop"` and `shop` are two schemas.
         let (catalog, namespace) = self.catalog_manager.key_of_schema(schema, tenant).await?;
         Self::ensure_not_internal_graph_namespace(&namespace)?;
@@ -1783,11 +1815,7 @@ impl DdlService {
             return Ok(DdlResult::already_exists("Namespace", &name));
         }
         if !if_not_exists && (has_entry || Self::is_default_schema(&namespace, tenant)) {
-            return Err(RelationalConstraintViolation::new(
-                RelationalConstraintKind::DuplicateSchema,
-                format!("schema \"{name}\" already exists"),
-            )
-            .into());
+            return Err(Self::schema_exists(&name));
         }
 
         // Create the namespace. In a tenant-scoped request, persist the owning
@@ -1821,7 +1849,7 @@ impl DdlService {
 
     /// The tables that a `DROP SCHEMA … CASCADE` drops, as SQL calls them: its caller locks
     /// them and clears their cached results, as for a `DROP TABLE`. None for any other
-    /// statement, or where the drop itself will fail.
+    /// statement, and none in a schema that does not exist: the drop itself reports that.
     pub async fn tables_of_cascade(
         &self,
         statement: &DdlStatement,
@@ -1835,27 +1863,65 @@ impl DdlService {
         else {
             return Ok(Vec::new());
         };
+        let below_tenant = usize::from(tenant.is_some_and(|tenant| !tenant.is_empty()));
         let mut names = Vec::new();
         for schema in namespaces {
             let manager = &self.catalog_manager;
             let (catalog, namespace) = manager.resolve_schema_scoped(schema, tenant).await?;
-            // SQL reaches no table in a namespace below a schema.
-            if schema.len() == 1 && catalog.namespace_exists(&namespace).await? {
-                for table in Self::tables_in(catalog.as_ref(), &namespace).await? {
-                    let schema = table
-                        .namespace
-                        .last()
-                        .map_or(DEFAULT_SCHEMA, |s| s.as_str());
-                    names.push(SqlName::exact([schema, &table.name])?.to_string());
-                }
+            if !catalog.namespace_exists(&namespace).await? {
+                continue;
+            }
+            // SQL names a table in a nested namespace only after its catalog.
+            let levels = &namespace[below_tenant..];
+            let nested_in = (levels.len() > 1).then(|| catalog.name());
+            for table in Self::tables_in(catalog.as_ref(), &namespace).await? {
+                let parts = nested_in
+                    .into_iter()
+                    .chain(levels.iter().map(String::as_str))
+                    .chain([table.name.as_str()]);
+                names.push(SqlName::exact(parts)?.to_string());
             }
         }
         Ok(names)
     }
 
+    /// What a drop of `namespace`, called `name`, removes. An error if it holds something
+    /// that stays: a table without `cascade`, or another namespace.
+    async fn namespace_to_drop(
+        catalog: Arc<dyn proximadb_catalog::Catalog>,
+        namespace: Vec<String>,
+        name: String,
+        cascade: bool,
+    ) -> Result<NamespaceToDrop> {
+        // Some catalogs ignore the parent that a listing is asked for.
+        let namespaces = catalog.list_namespaces(Some(&namespace)).await?;
+        let holds_namespace = namespaces.iter().any(|other| {
+            other.levels.len() > namespace.len() && other.levels.starts_with(&namespace)
+        });
+        let tables = Self::tables_in(catalog.as_ref(), &namespace).await?;
+        if holds_namespace || (!cascade && !tables.is_empty()) {
+            let what = if holds_namespace {
+                "another namespace".to_string()
+            } else {
+                format!("{} table(s)", tables.len())
+            };
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::DependentObjects,
+                format!("cannot drop schema \"{name}\": it holds {what}"),
+            )
+            .into());
+        }
+        Ok(NamespaceToDrop {
+            catalog,
+            namespace,
+            name,
+            tables,
+        })
+    }
+
     /// Drop namespaces of the default catalog, with `cascade` also the tables that lie in
     /// exactly these. Nothing is dropped when one of them is missing, or holds something
-    /// that stays: a table without `cascade`, or another namespace.
+    /// that stays.
     async fn drop_namespaces(
         &self,
         schemas: &[Vec<Part>],
@@ -1863,9 +1929,18 @@ impl DdlService {
         cascade: bool,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
-        let mut found = Vec::new();
+        let mut found: Vec<NamespaceToDrop> = Vec::new();
         let mut missing = Vec::new();
         for schema in schemas {
+            if let Some(system) = system_schema(schema) {
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::DependentObjects,
+                    format!(
+                        "cannot drop schema {system} because it is required by the database system"
+                    ),
+                )
+                .into());
+            }
             let manager = &self.catalog_manager;
             let (catalog, namespace) = manager.resolve_schema_scoped(schema, tenant).await?;
             Self::ensure_not_internal_graph_namespace(&namespace)?;
@@ -1875,68 +1950,73 @@ impl DdlService {
                     return Err(Self::no_such_schema(&name));
                 }
                 missing.push(name);
-                continue;
+            } else if found.iter().all(|other| other.namespace != namespace) {
+                found.push(Self::namespace_to_drop(catalog, namespace, name, cascade).await?);
             }
-            if found.iter().any(|(_, other, _, _)| *other == namespace) {
-                continue;
-            }
-            // Some catalogs ignore the parent that a listing is asked for.
-            let namespaces = catalog.list_namespaces(Some(&namespace)).await?;
-            let holds_namespace = namespaces.iter().any(|other| {
-                other.levels.len() > namespace.len() && other.levels.starts_with(&namespace)
-            });
-            let tables = Self::tables_in(catalog.as_ref(), &namespace).await?;
-            if holds_namespace || (!cascade && !tables.is_empty()) {
-                let what = if holds_namespace {
-                    "another namespace".to_string()
-                } else {
-                    format!("{} table(s)", tables.len())
-                };
-                return Err(RelationalConstraintViolation::new(
-                    RelationalConstraintKind::DependentObjects,
-                    format!("cannot drop schema \"{name}\": it holds {what}"),
-                )
-                .into());
-            }
-            found.push((catalog, namespace, name, tables));
         }
-
-        let mut dropped: Vec<String> = Vec::new();
-        let mut result = DdlResult::success(String::new());
-        for (catalog, namespace, name, tables) in &found {
-            let stopped = |what: String, dropped: &[String], error: anyhow::Error| {
-                let gone = if dropped.is_empty() {
-                    "nothing was dropped before it".to_string()
-                } else {
-                    format!("dropped before it: {}", dropped.join(", "))
-                };
-                let text = format!("the drop stopped at {what} ({gone}): {error:#}");
-                error.context(text)
-            };
-            for table in tables {
-                let table_name = format!("{name}.{}", table.name);
-                match self.drop_entry(catalog, table, true, tenant).await {
-                    Ok(one) => {
-                        result.warnings.extend(one.warnings);
-                        result.storage_removals.extend(one.storage_removals);
-                    }
-                    Err(error) => {
-                        return Err(stopped(format!("table {table_name}"), &dropped, error));
-                    }
-                }
-                dropped.push(format!("table {table_name}"));
-            }
-            // Never a cascade of the catalog's own: a table that came meanwhile stops it.
-            if let Err(error) = catalog.drop_namespace(namespace, false).await {
-                return Err(stopped(format!("schema {name}"), &dropped, error));
-            }
-            dropped.push(format!("schema {name}"));
-        }
-
-        info!(?dropped, cascade, "Dropped namespaces");
-        if dropped.is_empty() {
+        if found.is_empty() {
             return Ok(DdlResult::not_found("Namespace", &missing.join(", ")));
         }
+        self.drop_found(&found, tenant).await
+    }
+
+    /// Drop one namespace of any registered catalog and the tables in it: the operator's
+    /// drop over REST, whose namespace is the catalog's own key. The rows of a table in
+    /// ProximaDB's catalog belong to the tenant that the namespace's entry names.
+    pub async fn drop_catalog_namespace(
+        &self,
+        catalog: &str,
+        namespace: Vec<String>,
+    ) -> Result<DdlResult> {
+        Self::ensure_not_internal_graph_namespace(&namespace)?;
+        let catalog = self.catalog_manager.get_catalog(catalog).await?;
+        let name = namespace.join(".");
+        if !catalog.namespace_exists(&namespace).await? {
+            return Ok(DdlResult::not_found("Namespace", &name));
+        }
+        let tenant = catalog.get_namespace(&namespace).await?.tenant_id;
+        let found = Self::namespace_to_drop(catalog, namespace, name, true).await?;
+        self.drop_found(&[found], tenant.as_deref()).await
+    }
+
+    /// Each table by [`Self::drop_entry`], then its namespace. An error names what is
+    /// gone by then.
+    async fn drop_found(
+        &self,
+        found: &[NamespaceToDrop],
+        tenant: Option<&str>,
+    ) -> Result<DdlResult> {
+        let stopped = |what: String, dropped: &[String], error: anyhow::Error| {
+            let gone = if dropped.is_empty() {
+                "nothing was dropped before it".to_string()
+            } else {
+                format!("dropped before it: {}", dropped.join(", "))
+            };
+            let text = format!("the drop stopped at {what} ({gone}): {error:#}");
+            error.context(text)
+        };
+        let mut dropped: Vec<String> = Vec::new();
+        let mut result = DdlResult::success(String::new());
+        for one in found {
+            for table in &one.tables {
+                let what = format!("table {}.{}", one.name, table.name);
+                match self.drop_entry(&one.catalog, table, true, tenant).await {
+                    Ok(table) => {
+                        result.warnings.extend(table.warnings);
+                        result.storage_removals.extend(table.storage_removals);
+                    }
+                    Err(error) => return Err(stopped(what, &dropped, error)),
+                }
+                dropped.push(what);
+            }
+            let what = format!("schema {}", one.name);
+            // Never a cascade of the catalog's own: a table that came meanwhile stops it.
+            if let Err(error) = one.catalog.drop_namespace(&one.namespace, false).await {
+                return Err(stopped(what, &dropped, error));
+            }
+            dropped.push(what);
+        }
+        info!(?dropped, "Dropped namespaces");
         result.message = format!("Dropped {}", dropped.join(", "));
         result.affected_count = found.len() as u32;
         Ok(result)
@@ -3830,6 +3910,11 @@ mod tests {
             ("CREATE SCHEMA IF NOT EXISTS shop", "OK"),
             ("CREATE SCHEMA public", "42P06"),
             ("CREATE SCHEMA pg_mine", "42939"),
+            ("CREATE SCHEMA IF NOT EXISTS pg_catalog", "42939"),
+            ("CREATE SCHEMA information_schema", "42P06"),
+            ("CREATE SCHEMA IF NOT EXISTS information_schema", "OK"),
+            ("DROP SCHEMA information_schema CASCADE", "2BP01"),
+            ("DROP SCHEMA pg_catalog", "2BP01"),
             ("CREATE TABLE nosuch.t (id INT PRIMARY KEY)", "3F000"),
             ("CREATE TABLE shop.t (id INT PRIMARY KEY)", "OK"),
             ("CREATE TABLE t (id INT PRIMARY KEY)", "OK"),

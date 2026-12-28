@@ -6898,7 +6898,6 @@ impl SqlFrontendParser {
         }))
     }
 
-    /// Try to convert a statement to DDL, returning None for non-DDL statements
     /// `CREATE SCHEMA` and `DROP SCHEMA`, `None` for any other statement. A schema has one
     /// name; with `nested` it may lie in another.
     fn schema_ddl(&self, statement: &Statement, nested: bool) -> Result<Option<DdlStatement>> {
@@ -6943,6 +6942,7 @@ impl SqlFrontendParser {
         }
     }
 
+    /// Try to convert a statement to DDL, returning None for non-DDL statements
     fn try_convert_ddl(&self, statement: &Statement) -> Result<Option<DdlStatement>> {
         use sqlparser::ast::{AlterTableOperation, ColumnOption, ObjectType as SqlObjectType};
 

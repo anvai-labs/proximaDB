@@ -4595,12 +4595,22 @@ impl PostgresProtocol {
                         }
                         _ => None,
                     };
-                    // A DROP SCHEMA … CASCADE is a DROP of each of its tables. A name
-                    // that cannot be resolved is the statement's to report.
-                    let cascade_tables = ddl_service
+                    // A DROP SCHEMA … CASCADE is a DROP of each of its tables.
+                    let cascade_tables = match ddl_service
                         .tables_of_cascade(&statement, ddl_scope.as_deref())
                         .await
-                        .unwrap_or_default();
+                    {
+                        Ok(tables) => tables,
+                        Err(error) => {
+                            return self
+                                .send_error(
+                                    "ERROR",
+                                    execution_error_sqlstate(&error),
+                                    &format!("DDL failed: {error:#}"),
+                                )
+                                .await;
+                        }
+                    };
                     // A DROP or ALTER waits for the transactions that have
                     // written the table, as PostgreSQL's table lock makes it.
                     let locked_tables = match (&statement, &ddl_table) {
@@ -4620,8 +4630,17 @@ impl PostgresProtocol {
                                 .collect();
                             match self.lock_direct_write(&dml, &writes).await {
                                 Ok(locked) => Some(locked),
-                                // An unresolvable name is the statement's to report.
-                                Err(AtomicTxnError::Statement { .. }) => None,
+                                // One name that stands for no table is the statement's
+                                // to report. A cascade read its names from the catalog.
+                                Err(AtomicTxnError::Statement { error, .. })
+                                    if cascade_tables.is_empty()
+                                        && (proximadb_catalog::TableNotVisible::is(&error)
+                                            || error
+                                                .is::<proximadb_catalog::sql_name::SqlNameError>(
+                                                )) =>
+                                {
+                                    None
+                                }
                                 Err(error) => {
                                     return self
                                         .send_error(
