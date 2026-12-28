@@ -207,12 +207,10 @@ impl LegacySelect {
         {
             return Err(LegacySelectUnsupported("joins or column renaming in FROM").into());
         }
-        if name.0.iter().any(|part| {
-            part.as_ident()
-                .is_none_or(|ident| ident.value.contains('.'))
-        }) {
-            return Err(LegacySelectUnsupported("this relation name").into());
-        }
+        // A quoted identifier may hold a dot (`FROM "Shop.solo"`): it is one
+        // name, which the resolver reads from the text form that
+        // [`Self::source_table`] gives it. A name of several parts is the
+        // resolver's to answer too (another database, too many parts).
         // The search has declined the statement, and nothing here evaluates the
         // operator (TD-PGVEC-1).
         let has_distance = visit_expressions(query, |expr| {
