@@ -1513,7 +1513,7 @@ impl SharedServices {
         }
 
         // Create the WAL manager for two-stage search, on the log state of the storage
-        // engine, FIRST so the SST engine can read the manifest singleton when wiring the
+        // engine, FIRST so the SST engine can read the engine's manifest when wiring the
         // Phase 5 freshness LSN source.
         debug!("🔧 SharedServices::new - Creating WAL manager for two-stage search...");
         let wal_manager = {
@@ -1529,14 +1529,14 @@ impl SharedServices {
         };
         debug!("✅ SharedServices::new - WAL manager created successfully");
 
-        // Resolve the global manifest singleton as the engine's committed-LSN
+        // Resolve the engine's manifest as the committed-LSN
         // source. Only the `cold-deletion-vectors` search path reads it (as
         // the deletion-vector snapshot LSN); without a source that path sees
         // every delete (`u64::MAX`). It no longer feeds any directory
         // watermark (TD-OEDIRWM-1).
         let freshness_lsn_source: Option<
             Arc<dyn crate::storage::engines::sst::object_economy_directory::FreshnessLsnSource>,
-        > = crate::storage::persistence::write_ahead_log::manifest::get_service().map(|svc| {
+        > = wal_context.manifest_service().map(|svc| {
             Arc::new(
                 crate::storage::persistence::write_ahead_log::manifest::WalCursorLsnSource::new(
                     svc,
@@ -3124,7 +3124,8 @@ impl SharedServices {
         let query_adapter = Arc::new(
             QueryFacadeAdapter::new(query_facade.clone())
                 .with_dml_service(dml_service_for_grpc.clone())
-                .with_ddl_service(ddl_service.clone()),
+                .with_ddl_service(ddl_service.clone())
+                .with_wal_context(std::sync::Arc::clone(&wal_context)),
         );
         // TD-104 S3-f: DML/DDL services and the lease manager are wired onto the
         // shared RecordOpsService (their real owner — the root handler only
@@ -3168,9 +3169,11 @@ impl SharedServices {
         // executor's `shutdown.changed()` return Err and exit immediately.
         // Registry is durable below metadata_url when a full config is present;
         // embedded/test wiring without one remains in-memory.
-        let snapshot_coordinator = Arc::new(
-            crate::services::snapshot::SnapshotPublishCoordinator::new(catalog_manager.clone()),
-        );
+        let snapshot_coordinator =
+            Arc::new(crate::services::snapshot::SnapshotPublishCoordinator::new(
+                catalog_manager.clone(),
+                std::sync::Arc::clone(&wal_context),
+            ));
         // Phase 8 (F1): per-collection discovery-job registry. Durable when a
         // full config is present (jobs + states survive restart). Object-store
         // deployments route the sidecar through FileSystem below metadata_url;

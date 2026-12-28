@@ -512,11 +512,12 @@ impl ProximaDB {
         // Set data directories from storage_locations
         wal_config.multi_disk.data_directories = config.storage.storage_urls();
 
-        // Initialize global WAL manifest using WALConfig
-        let _manifest_service = storage::persistence::write_ahead_log::manifest::init(&wal_config)
+        // Make the manifest of this server's engine for its log folder
+        let _manifest_service = wal_context
+            .init_manifest(&wal_config)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to init WAL manifest: {}", e))?;
-        tracing::info!("✅ ProximaDB::new - Global WAL manifest initialized");
+        tracing::info!("✅ ProximaDB::new - WAL manifest initialized");
 
         // Step 4: Set the catalog on the engine's log state, BEFORE the engine starts.
         // The catalog is the sole authority for WAL/recovery collection

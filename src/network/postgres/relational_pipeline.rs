@@ -59,6 +59,8 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use crate::storage::persistence::write_ahead_log::WalContext;
+
 use crate::core::search::VectorFreshnessMode;
 pub use crate::query::cache::olap::{
     GLOBAL_OLAP_CACHE_COORDINATOR, GLOBAL_OLAP_RESULT_CACHE, invalidate_olap_result_cache_for,
@@ -1050,8 +1052,8 @@ fn bootstrap_demo_table(engine: &Arc<InMemoryRelationalEngine>) {
 /// ADR-046). Returns `0` when WAL-manifest tracking is unavailable, which makes
 /// Strong lookups bypass (never serve) — the safe default. Same source as the
 /// vector-search path (`services::operations::vectors::legacy`).
-async fn current_canonical_lsn() -> u64 {
-    match crate::storage::persistence::write_ahead_log::manifest::get_service() {
+async fn current_canonical_lsn(wal_context: Option<&Arc<WalContext>>) -> u64 {
+    match wal_context.and_then(|context| context.manifest_service()) {
         Some(svc) => svc.current_lsn().await,
         None => 0,
     }
@@ -1706,6 +1708,7 @@ pub async fn try_run_select(
     require_engagement: bool,
     namespace: Option<&str>,
     result_cache: Option<&QueryResultCache<ExecutionPipelineResult>>,
+    wal_context: Option<&Arc<WalContext>>,
 ) -> Option<Result<ExecutionPipelineResult, String>> {
     try_run_select_typed(
         sql,
@@ -1717,6 +1720,7 @@ pub async fn try_run_select(
         require_engagement,
         namespace,
         result_cache,
+        wal_context,
         &mut WireProjection::default(),
     )
     .await
@@ -1778,6 +1782,9 @@ pub(super) async fn try_run_select_typed(
     // execution; a miss falls through normally and the result is stamped on the
     // real-data success paths.
     result_cache: Option<&QueryResultCache<ExecutionPipelineResult>>,
+    // The log state of the engine whose manifest says how fresh a cached result is
+    // (TD-EMB-5); `None` when the caller has none, which is never a cache hit.
+    wal_context: Option<&Arc<WalContext>>,
     #[cfg_attr(not(feature = "native-sql-tiles"), allow(unused_variables))]
     projection: &mut WireProjection,
 ) -> Option<Result<ExecutionPipelineResult, String>> {
@@ -2157,7 +2164,7 @@ pub(super) async fn try_run_select_typed(
     {
         None
     } else if let Some(cache) = result_cache {
-        let current_lsn = current_canonical_lsn().await;
+        let current_lsn = current_canonical_lsn(wal_context).await;
         let skey = StructuralKey::new(
             tenant.unwrap_or(""),
             namespace.unwrap_or(""),
@@ -8189,6 +8196,7 @@ mod tests {
                             true,
                             None,
                             None,
+                            None,
                         )
                         .await;
                         let code = |error: &str| {
@@ -8561,6 +8569,7 @@ mod governed_parquet_abac_tests {
             false,
             None,
             None,
+            None,
         )
         .await
         .expect("pipeline must handle governed parquet query")
@@ -8577,6 +8586,7 @@ mod governed_parquet_abac_tests {
             alice,
             ExecutionControls::default(),
             true,
+            None,
             None,
             None,
         )
@@ -8596,6 +8606,7 @@ mod governed_parquet_abac_tests {
             mallory,
             ExecutionControls::default(),
             false,
+            None,
             None,
             None,
         )
@@ -8628,6 +8639,7 @@ mod governed_parquet_abac_tests {
             alice,
             ExecutionControls::default(),
             true,
+            None,
             None,
             None,
         )
@@ -8675,6 +8687,7 @@ mod governed_parquet_abac_tests {
             alice,
             ExecutionControls::default(),
             true,
+            None,
             None,
             None,
         )
@@ -8806,6 +8819,7 @@ mod governed_parquet_abac_tests {
                 alice,
                 ExecutionControls::default(),
                 true,
+                None,
                 None,
                 None,
             )

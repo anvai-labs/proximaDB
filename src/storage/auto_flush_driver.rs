@@ -218,6 +218,7 @@ impl AutoFlushDriver {
             // its per-collection gate collapses overlap with inline/shutdown
             // triggers.
             let task_write_buffer = write_buffer.clone();
+            let task_wal_context = Arc::clone(&self.wal_context);
             #[cfg(feature = "axis")]
             let task_axis = self.axis_index_manager.clone();
             let task_fence = self.storage_write_fence.clone();
@@ -229,6 +230,7 @@ impl AutoFlushDriver {
                 #[cfg(not(feature = "axis"))]
                 let axis_arg: Option<&()> = None;
                 let result = materialize_collection(
+                    &task_wal_context,
                     &task_write_buffer,
                     &plan,
                     task_fence.as_ref(),
@@ -301,11 +303,11 @@ impl AutoFlushDriver {
         }
 
         if any_flush_succeeded {
-            Self::reap_manifest_segments().await;
+            Self::reap_manifest_segments(&self.wal_context).await;
         }
     }
 
-    /// Checkpoint the global WAL manifest and reap fully-flushed segments.
+    /// Checkpoint this engine's WAL manifest and reap fully-flushed segments.
     ///
     /// The manifest writes one `manifest_*.jsonl` file per append AND per
     /// status update, and its reaper previously had NO production caller —
@@ -314,10 +316,12 @@ impl AutoFlushDriver {
     /// ingest). Running checkpoint+cleanup once per tick that completed at
     /// least one flush bounds the directory to roughly one flush-interval
     /// of files. Best-effort: reaping must never fail the flush tick.
-    pub(crate) async fn reap_manifest_segments() {
-        use crate::storage::persistence::write_ahead_log::manifest as manifest_singleton;
-        match manifest_singleton::create_checkpoint().await {
-            Ok(_) => match manifest_singleton::cleanup_checkpointed().await {
+    pub(crate) async fn reap_manifest_segments(wal_context: &WalContext) {
+        let Some(service) = wal_context.manifest_service() else {
+            return;
+        };
+        match service.create_checkpoint().await {
+            Ok(_) => match service.cleanup_checkpointed_entries().await {
                 Ok(removed) if removed > 0 => {
                     tracing::info!(
                         "🧹 manifest reaper: removed {} checkpointed entries",

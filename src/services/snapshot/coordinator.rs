@@ -46,11 +46,28 @@ impl SnapshotPin {
 /// state machine. Reused by F1 (discovery) and F5 (external collection).
 pub struct SnapshotPublishCoordinator {
     catalog_manager: Arc<CatalogManager>,
+    /// The log state of the engine whose snapshots are pinned (TD-EMB-5): where its
+    /// manifest is read from.
+    wal_context: std::sync::Arc<crate::storage::persistence::write_ahead_log::WalContext>,
 }
 
 impl SnapshotPublishCoordinator {
-    pub fn new(catalog_manager: Arc<CatalogManager>) -> Self {
-        Self { catalog_manager }
+    pub fn new(
+        catalog_manager: Arc<CatalogManager>,
+        wal_context: std::sync::Arc<crate::storage::persistence::write_ahead_log::WalContext>,
+    ) -> Self {
+        Self {
+            catalog_manager,
+            wal_context,
+        }
+    }
+
+    /// The manifest of this engine once its open made it.
+    fn manifest(
+        &self,
+    ) -> Option<Arc<crate::storage::persistence::write_ahead_log::manifest::GlobalManifestService>>
+    {
+        self.wal_context.manifest_service()
     }
 
     /// Read-only pin of the collection's current canonical WAL position.
@@ -59,23 +76,22 @@ impl SnapshotPublishCoordinator {
     /// embedded harness) the pin degrades to a zero range rather than failing,
     /// so the publish path stays testable without a live manifest.
     pub async fn pin(&self, collection_id: &str) -> Result<SnapshotPin> {
-        let (from_lsn, to_lsn, checkpoint_id) =
-            match crate::storage::persistence::write_ahead_log::manifest::get_service() {
-                Some(svc) => {
-                    let entries = svc.get_collection_entries(collection_id).await;
-                    let from_lsn = entries.iter().map(|e| e.global_lsn).min().unwrap_or(0);
-                    let max_entry = entries.iter().map(|e| e.global_lsn).max().unwrap_or(0);
-                    let current = svc.lsn_allocator().current().await;
-                    let to_lsn = max_entry.max(current);
-                    let checkpoint_id = svc
-                        .get_latest_checkpoint()
-                        .await
-                        .map(|c| c.checkpoint_id)
-                        .unwrap_or(0);
-                    (from_lsn, to_lsn, checkpoint_id)
-                }
-                None => (0, 0, 0),
-            };
+        let (from_lsn, to_lsn, checkpoint_id) = match self.manifest() {
+            Some(svc) => {
+                let entries = svc.get_collection_entries(collection_id).await;
+                let from_lsn = entries.iter().map(|e| e.global_lsn).min().unwrap_or(0);
+                let max_entry = entries.iter().map(|e| e.global_lsn).max().unwrap_or(0);
+                let current = svc.lsn_allocator().current().await;
+                let to_lsn = max_entry.max(current);
+                let checkpoint_id = svc
+                    .get_latest_checkpoint()
+                    .await
+                    .map(|c| c.checkpoint_id)
+                    .unwrap_or(0);
+                (from_lsn, to_lsn, checkpoint_id)
+            }
+            None => (0, 0, 0),
+        };
 
         Ok(SnapshotPin {
             collection_id: collection_id.to_string(),
@@ -103,7 +119,7 @@ impl SnapshotPublishCoordinator {
     ///
     /// [`collection_writes_since`]: Self::collection_writes_since
     pub async fn collection_write_lsn(&self, collection_id: &str) -> u64 {
-        match crate::storage::persistence::write_ahead_log::manifest::get_service() {
+        match self.manifest() {
             Some(svc) => svc
                 .get_collection_entries(collection_id)
                 .await
@@ -137,7 +153,7 @@ impl SnapshotPublishCoordinator {
     ///
     /// [`collection_write_lsn`]: Self::collection_write_lsn
     pub async fn collection_writes_since(&self, collection_id: &str, baseline_lsn: u64) -> u64 {
-        match crate::storage::persistence::write_ahead_log::manifest::get_service() {
+        match self.manifest() {
             Some(svc) => svc
                 .get_collection_entries(collection_id)
                 .await
@@ -334,7 +350,10 @@ mod tests {
             .await
             .unwrap();
 
-        SnapshotPublishCoordinator::new(manager)
+        SnapshotPublishCoordinator::new(
+            manager,
+            std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new()),
+        )
     }
 
     #[tokio::test]
@@ -345,11 +364,8 @@ mod tests {
         // The collection was just created with no writes, so it contributes no
         // WAL entries → from_lsn pins at 0.
         assert_eq!(pin.from_lsn, 0);
-        // `to_lsn`/`checkpoint_id` track the GLOBAL WAL manifest service, which
-        // is a process singleton other tests in this binary may have advanced
-        // (the LSN allocator is shared). Assert the range is well-formed and
-        // anchored at from_lsn rather than a fixed `wal:0..0`, which is only
-        // true when this test runs in isolation.
+        // `to_lsn`/`checkpoint_id` come from the WAL manifest of the coordinator's
+        // engine, and this coordinator's open made none (TD-EMB-5), so both are 0.
         assert!(pin.to_lsn >= pin.from_lsn, "range must be well-formed");
         assert!(pin.source_range().starts_with("wal:0.."));
     }

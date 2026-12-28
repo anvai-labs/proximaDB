@@ -2587,27 +2587,24 @@ impl VectorOperationsService {
             return Ok((None, None));
         }
 
-        // Without a global manifest service (embedded/test processes that
-        // never call `manifest::init`) this second scan is skipped, as on
+        // Without a manifest (an open that made none) this second scan is skipped, as on
         // develop. Unflushed rows are NOT lost: execution Stage 1
         // (`execute_unified_plan`) already scores the same WAL snapshot WITH
         // vectors and reconciles it against tombstones (mandate 16d) on every
         // query. Running this vector-less scan there would let its copy win
         // the exact-tie merge and strip the vector from an unflushed hit
         // (TD-DELTASCAN-1, which also covers the double scan on servers).
-        let current_lsn =
-            match crate::storage::persistence::write_ahead_log::manifest::get_service() {
-                Some(svc) => svc.current_lsn().await,
-                None => {
-                    tracing::warn!(
-                        target: "proximadb::services::vectors::delta_merge",
-                        collection_id = %collection_id,
-                        "WAL delta merge skipped: global manifest service is not registered. \
-                         In server mode call `manifest::init(&wal_config)` once at startup."
-                    );
-                    return Ok((None, None));
-                }
-            };
+        let current_lsn = match self.wal_manager.wal_context().manifest_service() {
+            Some(svc) => svc.current_lsn().await,
+            None => {
+                tracing::warn!(
+                    target: "proximadb::services::vectors::delta_merge",
+                    collection_id = %collection_id,
+                    "WAL delta merge skipped: the open of this engine made no WAL manifest."
+                );
+                return Ok((None, None));
+            }
+        };
 
         // Delta scan: oversample (top_k * 2) so the eventual merge step
         // still has enough candidates after dedupe + tombstone
@@ -3613,9 +3610,8 @@ impl VectorOperationsService {
         );
         // Snapshot the canonical-WAL LSN once, up front — the anchor for both
         // the Strong cache-read validity check and the cache-write stamp below.
-        // Cheap in-memory singleton read (same source the delta-merge uses).
-        let query_lsn = match crate::storage::persistence::write_ahead_log::manifest::get_service()
-        {
+        // Cheap in-memory read of this engine's manifest (same source the delta-merge uses).
+        let query_lsn = match self.wal_manager.wal_context().manifest_service() {
             Some(svc) => svc.current_lsn().await,
             None => 0,
         };
@@ -4894,8 +4890,7 @@ impl VectorOperationsService {
         );
         // Capture the canonical WAL cursor right before taking the snapshot so
         // EXPLAIN reports the LSN bound of this single WAL read (TD-DELTASCAN-1).
-        let stage1_lsn = match crate::storage::persistence::write_ahead_log::manifest::get_service()
-        {
+        let stage1_lsn = match self.wal_manager.wal_context().manifest_service() {
             Some(svc) => Some(svc.current_lsn().await),
             None => None,
         };
@@ -7417,7 +7412,7 @@ mod index_first_search_tests {
         let _ = proximadb_hardware::hardware_capabilities();
         let (service, temp_dir) = create_test_service().await?;
 
-        // Initialize the global WAL manifest singleton (server mode) so the
+        // Make the manifest of this service's engine, as an open does, so the
         // old second-scan path in `scan_wal_delta_if_needed` WOULD have fired.
         let mut manifest_wal_cfg =
             crate::storage::persistence::write_ahead_log::WALConfig::default();
@@ -7425,8 +7420,11 @@ mod index_first_search_tests {
             "file://{}",
             temp_dir.path().join("wal_manifest").display()
         ));
-        let _manifest =
-            crate::storage::persistence::write_ahead_log::manifest::init(&manifest_wal_cfg).await?;
+        let _manifest = service
+            .wal_manager
+            .wal_context()
+            .init_manifest(&manifest_wal_cfg)
+            .await?;
 
         let collection = service
             .collection_port

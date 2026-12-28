@@ -42,6 +42,7 @@ use crate::proto::proximadb_v1::{
     Collection, CollectionConfig, StorageAssignment, StorageEngine as ProtoStorageEngine,
 };
 use crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper;
+use crate::storage::persistence::write_ahead_log::WalContext;
 use crate::storage::traits::{FlushParameters, UnifiedStorageFormat};
 use crate::storage::write_fence::{
     FenceDecision, StorageWriteFence, evaluate_fence, write_fencing_enabled,
@@ -492,6 +493,7 @@ impl Drop for FlushClaimTicket {
 /// projection is then left as-is (caller's responsibility). Failure to reap is
 /// logged and non-fatal — the durable segment is the source of truth post-flush.
 pub async fn materialize_collection(
+    wal_context: &Arc<WalContext>,
     write_buffer: &Arc<WALBehaviorWrapper>,
     plan: &CollectionFlushPlan,
     fence: Option<&Arc<dyn StorageWriteFence>>,
@@ -500,6 +502,7 @@ pub async fn materialize_collection(
     axis_index_manager: AxisFlushArg<'_>,
 ) -> Result<Option<CollectionFlushOutcome>> {
     materialize_collection_with_coordinator_mode(
+        wal_context,
         flush_execution_coordinator(),
         write_buffer,
         plan,
@@ -516,6 +519,7 @@ pub async fn materialize_collection(
 /// has a materialization in progress. The same canonical coordinator owns the
 /// decision; no trigger-local semaphore or scheduling registry is involved.
 pub async fn materialize_collection_if_idle(
+    wal_context: &Arc<WalContext>,
     write_buffer: &Arc<WALBehaviorWrapper>,
     plan: &CollectionFlushPlan,
     fence: Option<&Arc<dyn StorageWriteFence>>,
@@ -524,6 +528,7 @@ pub async fn materialize_collection_if_idle(
     axis_index_manager: AxisFlushArg<'_>,
 ) -> Result<Option<CollectionFlushOutcome>> {
     materialize_collection_with_coordinator_mode(
+        wal_context,
         flush_execution_coordinator(),
         write_buffer,
         plan,
@@ -552,7 +557,10 @@ async fn materialize_collection_with_coordinator(
     free_wal: bool,
     axis_index_manager: AxisFlushArg<'_>,
 ) -> Result<Option<CollectionFlushOutcome>> {
+    // A test drives the flush without a manifest, as an open makes none.
+    let wal_context = Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new());
     materialize_collection_with_coordinator_mode(
+        &wal_context,
         coordinator,
         write_buffer,
         plan,
@@ -573,6 +581,7 @@ async fn materialize_collection_with_coordinator(
 /// (operator line, alertable). Never unscoped.
 #[allow(clippy::too_many_arguments)]
 async fn materialize_collection_with_coordinator_mode(
+    wal_context: &Arc<WalContext>,
     coordinator: &FlushExecutionCoordinator,
     write_buffer: &Arc<WALBehaviorWrapper>,
     plan: &CollectionFlushPlan,
@@ -586,6 +595,7 @@ async fn materialize_collection_with_coordinator_mode(
         plan.owner.as_deref(),
         "bg:flush",
         materialize_collection_scoped(
+            wal_context,
             coordinator,
             write_buffer,
             plan,
@@ -601,6 +611,7 @@ async fn materialize_collection_with_coordinator_mode(
 
 #[allow(clippy::too_many_arguments)]
 async fn materialize_collection_scoped(
+    wal_context: &Arc<WalContext>,
     coordinator: &FlushExecutionCoordinator,
     write_buffer: &Arc<WALBehaviorWrapper>,
     plan: &CollectionFlushPlan,
@@ -876,10 +887,10 @@ async fn materialize_collection_scoped(
         claim_ticket.complete();
 
         if !batch_id_strings.is_empty()
-            && let Err(e) = crate::storage::persistence::write_ahead_log::manifest::mark_flushed_and_delete_files(
-                &batch_id_strings,
-            )
-            .await
+            && let Some(service) = wal_context.manifest_service()
+            && let Err(e) = service
+                .mark_flushed_and_delete_files(&batch_id_strings)
+                .await
         {
             tracing::warn!(
                 "flush: failed to delete WAL files for '{}': {}",

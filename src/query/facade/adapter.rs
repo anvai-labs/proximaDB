@@ -91,6 +91,10 @@ pub struct QueryFacadeAdapter {
     /// degrades gracefully through the facade (parity with ROOT when its
     /// DmlService is unset). Part of TD-104 / seam S1 (single SQL authority).
     dml_service: Option<Arc<crate::services::dml::DmlService>>,
+    /// The log state of the engine this adapter answers for (TD-EMB-5): where the
+    /// manifest that says how fresh a cached result is read from. `None` ⇒ no cached
+    /// result is ever served on this path.
+    wal_context: Option<Arc<crate::storage::persistence::write_ahead_log::WalContext>>,
     /// Optional DdlService for relational DDL (CREATE/ALTER/DROP) on the SQL port
     /// path (TD-135). Wired in production via `SharedServices`; `None` ⇒ DDL
     /// falls through. Part of TD-104 / seam S1 (single SQL authority).
@@ -108,6 +112,7 @@ impl QueryFacadeAdapter {
             validation_enabled: true,
             dml_service: None,
             ddl_service: None,
+            wal_context: None,
         }
     }
 
@@ -123,6 +128,7 @@ impl QueryFacadeAdapter {
             validation_enabled: false,
             dml_service: None,
             ddl_service: None,
+            wal_context: None,
         }
     }
 
@@ -141,6 +147,16 @@ impl QueryFacadeAdapter {
     /// (CREATE/ALTER/DROP) tenant-scoped (TD-135) — parity with the ROOT handler.
     pub fn with_ddl_service(mut self, ddl_service: Arc<crate::services::DdlService>) -> Self {
         self.ddl_service = Some(ddl_service);
+        self
+    }
+
+    /// Say which engine's log state this adapter reads the manifest through, for the
+    /// freshness of cached OLAP results (TD-EMB-5). Wired in production via `SharedServices`.
+    pub fn with_wal_context(
+        mut self,
+        wal_context: Arc<crate::storage::persistence::write_ahead_log::WalContext>,
+    ) -> Self {
+        self.wal_context = Some(wal_context);
         self
     }
 
@@ -964,6 +980,7 @@ impl QueryFacadeAdapter {
                 false,
                 None,
                 result_cache,
+                self.wal_context.as_ref(),
             )
             .await
         {

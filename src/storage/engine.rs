@@ -333,10 +333,13 @@ impl StorageEngine {
             }
         }
 
-        // STEP 1b: Reap the global WAL manifest after the final flush — the
+        // STEP 1b: Reap the WAL manifest of this engine after the final flush — the
         // driver may never tick again, so this is what actually reclaims the
         // manifest files of an embedded run's last flush.
-        crate::storage::auto_flush_driver::AutoFlushDriver::reap_manifest_segments().await;
+        crate::storage::auto_flush_driver::AutoFlushDriver::reap_manifest_segments(
+            self.wal_context(),
+        )
+        .await;
 
         // STEP 2: Stop compaction manager (stop() is &self; no Arc::get_mut
         // needed — the workers hold clones but stop signals via shutdown_signal).
@@ -451,6 +454,7 @@ impl StorageEngine {
             #[cfg(not(feature = "axis"))]
             let axis_arg: Option<&()> = None;
             match materialize_collection(
+                self.wal_context(),
                 &write_buffer,
                 &plan,
                 self.storage_write_fence.as_ref(),
