@@ -169,33 +169,11 @@ pub struct FederatedExecutor {
     /// scorer; when `None`, RERANK degrades to first-phase retrieval
     /// only (the R-7c.4c.1 stub path).
     rank_services: Option<Arc<crate::network::rest::canonical::rank::RankServices>>,
-    /// Execution configuration
-    config: ExecutionConfig,
 }
 
-/// Execution configuration
-#[derive(Debug, Clone)]
-pub struct ExecutionConfig {
-    /// Maximum batch size
-    pub batch_size: usize,
-    /// Enable parallel execution
-    pub parallel_execution: bool,
-    /// Maximum parallel tasks
-    pub max_parallel_tasks: usize,
-    /// Spill threshold in bytes
-    pub spill_threshold_bytes: usize,
-}
-
-impl Default for ExecutionConfig {
-    fn default() -> Self {
-        Self {
-            batch_size: 10_000,
-            parallel_execution: true,
-            max_parallel_tasks: 4,
-            spill_threshold_bytes: 100 * 1024 * 1024, // 100MB
-        }
-    }
-}
+/// What a source asks the store for when no limit of the statement bounds the rows it can use.
+/// The store's page request takes a `u32` count.
+const EVERY_ROW: usize = u32::MAX as usize;
 
 /// The SQL vector-search node's result limit as the engine's `u16`
 /// `SearchParams::top_k`. Here `top_k` is the RESULT LIMIT, not a planning
@@ -220,18 +198,6 @@ impl FederatedExecutor {
             collection_port: None,
             vector_operations_service: None,
             rank_services: None,
-            config: ExecutionConfig::default(),
-        }
-    }
-
-    /// Create with custom configuration
-    pub fn with_config(storage: Arc<MultiModelStorageFacade>, config: ExecutionConfig) -> Self {
-        Self {
-            storage,
-            collection_port: None,
-            vector_operations_service: None,
-            rank_services: None,
-            config,
         }
     }
 
@@ -293,6 +259,21 @@ impl FederatedExecutor {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<FederatedExecutionResult>> + Send + 'a>,
     > {
+        self.execute_node_for(node, is_root, None)
+    }
+
+    /// Execute a single plan node. `demand` is how many rows the operators above can use. It is
+    /// known only while a `LIMIT` and projections stand between: a source then asks the store
+    /// for that many rows and no more. Every other operator may need another row, so it asks
+    /// for every row (TD-FEDCAP-1).
+    fn execute_node_for<'a>(
+        &'a self,
+        node: &'a PlanNode,
+        is_root: bool,
+        demand: Option<usize>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<FederatedExecutionResult>> + Send + 'a>,
+    > {
         Box::pin(async move {
             #[cfg(feature = "abac-policy")]
             self.require_policy_aware_reader(&node.node_type)?;
@@ -301,7 +282,10 @@ impl FederatedExecutor {
                     target,
                     model_type,
                     predicates,
-                } => self.execute_scan(target, model_type, predicates).await,
+                } => {
+                    self.execute_scan(target, model_type, predicates, demand)
+                        .await
+                }
                 PlanNodeType::VectorSearch {
                     collection,
                     top_k,
@@ -347,6 +331,7 @@ impl FederatedExecutor {
                         collection,
                         filter.as_ref(),
                         source_alias.as_deref(),
+                        demand,
                     )
                     .await
                 }
@@ -384,7 +369,7 @@ impl FederatedExecutor {
                     self.execute_filter(input, predicate).await
                 }
                 PlanNodeType::Project { input, columns } => {
-                    self.execute_project(input, columns, &node.output_columns)
+                    self.execute_project(input, columns, &node.output_columns, demand)
                         .await
                 }
                 PlanNodeType::Distinct { input } => self.execute_distinct(input).await,
@@ -456,6 +441,7 @@ impl FederatedExecutor {
         target: &str,
         model_type: &ModelType,
         predicates: &[super::optimizer::Predicate],
+        demand: Option<usize>,
     ) -> Result<FederatedExecutionResult> {
         match model_type {
             ModelType::Document => {
@@ -489,7 +475,8 @@ impl FederatedExecutor {
                     })
                 };
 
-                self.read_documents(target, doc_filter, None).await
+                // The conditions are the store's filter, so the rows that come back are the rows used.
+                self.read_documents(target, doc_filter, None, demand).await
             }
 
             ModelType::Graph => {
@@ -1188,23 +1175,33 @@ impl FederatedExecutor {
         collection: &str,
         filter: Option<&String>,
         source_alias: Option<&str>,
+        demand: Option<usize>,
     ) -> Result<FederatedExecutionResult> {
         let doc_filter = match filter {
             Some(filter) => crate::query::federated::parse_document_filter(filter)?,
             None => None,
         };
 
-        self.read_documents(collection, doc_filter, source_alias)
+        self.read_documents(collection, doc_filter, source_alias, demand)
             .await
     }
 
-    /// The request tenant's documents in `collection` that match `doc_filter`.
+    /// The request tenant's documents in `collection` that match `doc_filter`: as many as the
+    /// statement can use, or all of them. The store has no cursor: one call scans the
+    /// collection and returns a slice, so asking page by page would scan it once per page, over
+    /// offsets that a write can move between two scans.
     async fn read_documents(
         &self,
         collection: &str,
         doc_filter: Option<DocumentFilter>,
         source_alias: Option<&str>,
+        demand: Option<usize>,
     ) -> Result<FederatedExecutionResult> {
+        let schema = Self::document_query_schema(&[], source_alias);
+        // The store reads a limit of 0 as "every row", and `LIMIT 0` uses none.
+        if demand == Some(0) {
+            return Ok(FederatedExecutionResult::empty_with_schema(schema));
+        }
         let doc_store = self
             .storage
             .get_document_store()
@@ -1212,13 +1209,11 @@ impl FederatedExecutor {
 
         let storage_key = Self::request_key(collection, proximadb_tenant::scoped_resource_key)?;
         let documents = doc_store
-            .query_documents(&storage_key, doc_filter, self.config.batch_size, 0)
+            .query_documents(&storage_key, doc_filter, demand.unwrap_or(EVERY_ROW), 0)
             .await?;
 
         if documents.is_empty() {
-            return Ok(FederatedExecutionResult::empty_with_schema(
-                Self::document_query_schema(&[], source_alias),
-            ));
+            return Ok(FederatedExecutionResult::empty_with_schema(schema));
         }
 
         let batch = Self::build_document_record_batch(&documents, source_alias)?;
@@ -4024,8 +4019,9 @@ impl FederatedExecutor {
         input: &PlanNode,
         columns: &[String],
         output_columns: &[String],
+        demand: Option<usize>,
     ) -> Result<FederatedExecutionResult> {
-        let result = self.execute_node(input, false).await?;
+        let result = self.execute_node_for(input, false, demand).await?;
         if columns.iter().any(|column| column == "*") {
             return Ok(result);
         }
@@ -4262,7 +4258,9 @@ impl FederatedExecutor {
         limit: usize,
         offset: usize,
     ) -> Result<FederatedExecutionResult> {
-        let result = self.execute_node(input, false).await?;
+        // The rows past `limit + offset` are never shown; a source below reads that many.
+        let demand = Some(limit.saturating_add(offset));
+        let result = self.execute_node_for(input, false, demand).await?;
 
         // Apply limit/offset to batches
         let mut remaining_offset = offset;

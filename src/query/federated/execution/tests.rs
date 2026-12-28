@@ -7,7 +7,7 @@ mod tests {
 
     // Import required types from parent module
     use crate::query::federated::execution::{
-        ExecutionConfig, ExecutionResult, FederatedExecutionResult, FederatedExecutor,
+        ExecutionResult, FederatedExecutionResult, FederatedExecutor,
     };
     use crate::storage::MultiModelStorageFacade;
     use crate::storage::traits::DocumentRecord;
@@ -21,13 +21,6 @@ mod tests {
         let result = ExecutionResult::empty();
         assert_eq!(result.row_count(), 0);
         assert!(result.batches.is_empty());
-    }
-
-    #[test]
-    fn test_execution_config_default() {
-        let config = ExecutionConfig::default();
-        assert_eq!(config.batch_size, 10_000);
-        assert!(config.parallel_execution);
     }
 
     #[test]
@@ -76,13 +69,6 @@ mod tests {
             "\"RightAlias\"",
             "RightAlias"
         ));
-    }
-
-    #[tokio::test]
-    async fn test_executor_creation() {
-        let storage = Arc::new(MultiModelStorageFacade::new());
-        let executor = FederatedExecutor::new(storage);
-        assert!(executor.config.parallel_execution);
     }
 
     // ---------------- R-7c.4c.2: rerank hits → Arrow batch ----------------

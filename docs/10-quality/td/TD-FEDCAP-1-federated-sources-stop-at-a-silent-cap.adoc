@@ -4,32 +4,65 @@
 
 [cols="1,3", options="header"]
 |===
-| Field | Value
-| Status | **Open** (filed 2026-12-27). Found by reading; not run.
-| Priority | **To be set by the run below.** HIGH if rows are missing behind a success.
+| Status | **Partial** (filed 2026-12-27). The document source is fixed since 2026-12-28; logs and traces are open.
+| Priority | **HIGH**: rows and a count were lost behind a success.
 | Component | `src/query/federated/execution/mod.rs`
 | Relates to | TD-FEDWHERE-1, TD-OBSSTORE-1
 |===
 
-== Defect, by reading
+== Defect
 
 Three sources of a federated query read a fixed number of rows before the outer `WHERE`, `ORDER BY` and `LIMIT` run:
 
-* `DOCUMENT_QUERY`: `read_documents` asks for `batch_size` documents, 10,000 by default.
+* `DOCUMENT_QUERY`: `read_documents` asked for `batch_size` documents, 10,000 by default.
 * `LOGS`: 1,000 rows.
 * `TRACES`: 100 rows.
 
 `LOGS`, `METRICS` and `TRACES` also start one hour before the query runs, whatever the `WHERE` says about `timestamp`.
+A condition on a field of a document is handed to the source, so the cap did not cut it.
 
-In a larger collection `WHERE id = 'x'` could find nothing although the document exists, and `SELECT *` could end at
-10,000 documents. A condition on a field of a document is handed to the source, so the cap does not cut it.
+== The run (2026-12-28)
 
-== First step: the run that decides
+`POST /api/v2/query`, language `federated`, on a server built from 0e04e168f, with 10,001 documents of one field,
+none of them flushed:
 
-Write 10,001 documents. Ask for the last one with `SELECT * FROM DOCUMENT_QUERY('c') WHERE id = '...'`, and count the
-rows of `SELECT * FROM DOCUMENT_QUERY('c')`.
+[cols="3,2", options="header"]
+|===
+| Query | Answer, with status 200
+| `SELECT * FROM DOCUMENT_QUERY('cap')` | 10,000 ids; `d02301` is missing
+| The same with `LIMIT 20000`, and with `ORDER BY id LIMIT 20000` | 10,000 ids
+| `SELECT COUNT(*) AS n` | 10000
+| `WHERE n >= 9000` | 1001 rows, none missing
+| Every query above, over 9,999 documents | all 9,999, and the count 9999
+|===
 
-== Direction
+== Fixed: the document source
 
-. If rows are missing behind a success: an error that says that the cap was reached, never a silent stop.
-. Then the fix: hand `id` and the limit to the source, or read in pages.
+The executor hands down how many rows the statement can use, and the source asks the store once for that many:
+
+* `LIMIT n OFFSET m` reads n + m rows, through projections.
+* With no `LIMIT`, or with a filter, a sort, a join, an aggregate or `DISTINCT` between the source and the `LIMIT`,
+  the source reads every row.
+* `LIMIT 0` reads none.
+
+`ORDER BY` holds the whole source for the sort, with a `LIMIT` after it as well as without one.
+
+Not page by page: the store's call has no cursor. One call scans the collection, filters and sorts in memory and returns
+a slice, so pages would mean one scan for every 10,000 rows, over offsets that a write can move between two scans.
+
+`ExecutionConfig` of the executor is gone with the cap: `batch_size` was its only field that anything read, and its
+constructor `with_config` had no caller.
+
+Tests: `a_document_source_is_read_to_the_end_of_what_the_statement_needs`,
+`a_document_source_asks_the_store_for_what_the_statement_can_use` and
+`a_document_source_is_answered_whole_over_http_e2e`. Each was red on develop 77a752c84 before the change.
+
+== Open
+
+* `LOGS` reads 1,000 rows of the last hour and `TRACES` 100, whatever the statement says, and the store's call has no
+  offset and no cursor. `a_log_source_is_read_to_the_end_of_what_the_statement_needs` is red and ignored until the
+  store can continue a read. The row is in TD-OBSSTORE-1.
+* The document store's own call scans at most 100,000 records of a collection that is on the canonical record route,
+  and writes a warning when it stops there (`CANONICAL_DOC_SCAN_LIMIT`, `src/storage/document/service.rs`). The
+  federated source asks for every row and returns what that call gives, so it has fewer rows without an error.
+  Read on 2026-12-28, not seen in a run yet.

@@ -80,6 +80,8 @@ Vector search, `query_documents` and `DOCUMENT_QUERY` now read a filter in one w
 - **`WHERE embedding <-> '[...]' < 0.5` over REST and MCP** returned the ten nearest rows,
   whatever the distance said. It is answered with 400; filter the score of `VECTOR_SEARCH`.
 - **A federated join** could give a graph's column `a.id` the value of another source's `id`, seen with three sources.
+- **A federated query over a document collection with more than 10,000 documents** returned 10,000 of them, and
+  `COUNT(*)` said 10,000, both with a success. The document source is read to the end of what the statement needs.
 - **Preparing a statement only parses it.** It was planned as a federated query too, whatever
   ran it later, so ordinary SQL with `HAVING` or `UNION` could not be prepared.
 - In the `WHERE`, a value stands in single quotes and a field with a sign in its name in
