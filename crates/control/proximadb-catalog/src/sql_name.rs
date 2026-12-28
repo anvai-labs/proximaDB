@@ -43,6 +43,22 @@ impl Part {
     pub fn matches(&self, name: &str) -> bool {
         self.text == name || (!self.quoted && self.text.eq_ignore_ascii_case(name))
     }
+
+    fn is_default_schema(&self) -> bool {
+        self.matches(PUBLIC_SCHEMA) || self.matches(DEFAULT_SCHEMA)
+    }
+}
+
+/// The text form: quoted where it had quotes, or where it could not be read without.
+impl std::fmt::Display for Part {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let plain = |c: char| c == '_' || c == '$' || c.is_ascii_alphanumeric();
+        if !self.quoted && self.text.chars().all(plain) {
+            f.write_str(&self.text)
+        } else {
+            write!(f, "\"{}\"", self.text.replace('"', "\"\""))
+        }
+    }
 }
 
 /// A table's name in parts: `[schema.]table`, or `catalog.schema.table`.
@@ -68,6 +84,25 @@ impl SqlName {
             quoted: true,
         };
         Self::new(parts.into_iter().map(part).collect())
+    }
+
+    /// This name with quotes: no other case is meant.
+    pub fn into_exact(mut self) -> Self {
+        self.0.iter_mut().for_each(|part| part.quoted = true);
+        self
+    }
+
+    /// The parts, the table last.
+    pub fn parts(&self) -> &[Part] {
+        &self.0
+    }
+
+    /// The name that is `text`, whatever is in it.
+    pub fn bare(text: &str) -> Self {
+        Self(vec![Part {
+            text: text.to_string(),
+            quoted: true,
+        }])
     }
 
     /// Read the text form: parts between dots, `"…"` for one that is taken as written,
@@ -118,17 +153,21 @@ impl SqlName {
         &self.0[self.0.len() - 1]
     }
 
-    /// The schema as the catalog stores it: `public` and none are [`DEFAULT_SCHEMA`].
-    pub fn schema(&self) -> &str {
-        match self.0.len() {
-            1 => DEFAULT_SCHEMA,
-            parts => match &self.0[parts - 2] {
-                part if part.matches(PUBLIC_SCHEMA) || part.matches(DEFAULT_SCHEMA) => {
-                    DEFAULT_SCHEMA
-                }
-                part => &part.text,
-            },
+    /// The levels above the table, below the tenant, as the catalog stores them: none and
+    /// `public` are [`DEFAULT_SCHEMA`].
+    pub fn namespace(&self) -> Vec<String> {
+        match self.schema_part() {
+            None => vec![DEFAULT_SCHEMA.to_string()],
+            Some(schema) if self.0.len() == 2 && schema.is_default_schema() => {
+                vec![DEFAULT_SCHEMA.to_string()]
+            }
+            Some(_) => self.levels_as_written(),
         }
+    }
+
+    fn levels_as_written(&self) -> Vec<String> {
+        let levels = &self.0[..self.0.len() - 1];
+        levels.iter().map(|part| part.text.clone()).collect()
     }
 
     /// The schema's part, if one is written.
@@ -141,31 +180,35 @@ impl SqlName {
         (self.0.len() > 2).then(|| self.0[0].text.as_str())
     }
 
-    /// The key of this name, as written, in the default catalog. A schema is always below the tenant,
-    /// so no name of one tenant is the key of another's table.
-    pub fn key(&self, tenant: &str) -> Result<TableIdentifier, SqlNameError> {
-        match self.0.len() {
-            1 | 2 => Ok(TableIdentifier::new(
-                vec![tenant.to_string(), self.schema().to_string()],
-                self.table().text.clone(),
-            )),
-            3 => Err(SqlNameError::OtherDatabase(self.to_string())),
-            _ => Err(SqlNameError::TooManyParts(self.to_string())),
+    /// This name without the catalog that its first part names.
+    pub fn without_catalog(&self) -> Self {
+        Self(self.0[usize::from(self.0.len() > 2)..].to_vec())
+    }
+
+    /// Why a name whose first part names no catalog stands for no table.
+    pub fn no_such_catalog(&self) -> SqlNameError {
+        if self.0.len() == 3 {
+            SqlNameError::OtherDatabase(self.to_string())
+        } else {
+            SqlNameError::TooManyParts(self.to_string())
         }
     }
 
-    /// The key of this name in the catalog that its first part names. That catalog has
-    /// its own namespaces: nothing is renamed or put below a tenant.
-    pub fn key_in_named_catalog(&self) -> Option<TableIdentifier> {
-        self.catalog()?;
-        let table = self.0.len() - 1;
-        Some(TableIdentifier::new(
-            self.0[1..table]
-                .iter()
-                .map(|part| part.text.clone())
-                .collect(),
-            self.0[table].text.clone(),
-        ))
+    /// The key of this name, as written. A schema is always below the tenant, so no name
+    /// of one tenant is the key of another's table.
+    pub fn key(&self, tenant: Option<&str>) -> TableIdentifier {
+        self.below(tenant, self.namespace())
+    }
+
+    /// The key in a catalog that is not ProximaDB's own: `public` is not renamed there.
+    pub fn foreign_key(&self, tenant: Option<&str>) -> TableIdentifier {
+        self.below(tenant, self.levels_as_written())
+    }
+
+    fn below(&self, tenant: Option<&str>, levels: Vec<String>) -> TableIdentifier {
+        let tenant = tenant.filter(|tenant| !tenant.is_empty());
+        let namespace = tenant.map(str::to_string).into_iter().chain(levels);
+        TableIdentifier::new(namespace.collect(), self.table().text.clone())
     }
 }
 
@@ -194,15 +237,7 @@ impl std::fmt::Display for SqlName {
             if at > 0 {
                 f.write_str(".")?;
             }
-            let plain = part
-                .text
-                .chars()
-                .all(|c| c == '_' || c == '$' || c.is_ascii_alphanumeric());
-            if plain && !part.quoted {
-                f.write_str(&part.text)?;
-            } else {
-                write!(f, "\"{}\"", part.text.replace('"', "\"\""))?;
-            }
+            write!(f, "{part}")?;
         }
         Ok(())
     }
@@ -213,14 +248,12 @@ mod tests {
     use super::*;
 
     fn key(text: &str) -> String {
-        match SqlName::parse(text).and_then(|name| name.key("acme")) {
-            Ok(key) => format!("{:?} {}", key.namespace, key.name),
-            Err(error) => error
-                .to_string()
-                .split(':')
-                .next()
-                .unwrap_or("")
-                .to_string(),
+        match SqlName::parse(text) {
+            Ok(name) => {
+                let key = name.key(Some("acme"));
+                format!("{:?} {}", key.namespace, key.name)
+            }
+            Err(error) => error.to_string(),
         }
     }
 
@@ -240,20 +273,14 @@ mod tests {
             (r#""say ""hi""""#, r#"["acme", "default"] say "hi""#),
             // A schema with the tenant's name is a schema like any other.
             ("acme.t", r#"["acme", "acme"] t"#),
-            (
-                "db.public.t",
-                "cross-database references are not implemented",
-            ),
-            ("a.b.c.d", "improper qualified name (too many dotted names)"),
-            ("", "improper name"),
-            ("a..b", "improper name"),
-            ("a.", "improper name"),
-            (r#""open"#, "improper name"),
-            (r#"a"b"#, "improper name"),
-            (r#""a"b"#, "improper name"),
         ] {
             assert_eq!(key(text), expected, "{text}");
         }
+        for text in ["", "a..b", "a.", r#""open"#, r#"a"b"#, r#""a"b"#] {
+            assert_eq!(key(text), format!("improper name: {text}"));
+        }
+        let name = SqlName::parse("shop.t").expect("a name");
+        assert_eq!(name.key(None).namespace, ["shop"]);
     }
 
     #[test]
@@ -290,21 +317,21 @@ mod tests {
     }
 
     #[test]
-    fn a_named_catalog_keeps_its_own_namespaces() {
-        let name = SqlName::parse("lake.public.sales.orders").expect("a name");
+    fn the_first_of_three_parts_is_a_catalog() {
+        let name = SqlName::parse("lake.public.orders").expect("a name");
         assert_eq!(name.catalog(), Some("lake"));
+        assert_eq!(name.without_catalog().to_string(), "public.orders");
+        let foreign = name.without_catalog().foreign_key(Some("acme"));
+        assert_eq!(foreign.namespace, ["acme", "public"]);
+        let error = name.no_such_catalog();
+        assert!(matches!(error, SqlNameError::OtherDatabase(_)));
+        let name = SqlName::parse("a.b.c.d").expect("a name");
+        let error = name.no_such_catalog();
+        assert!(matches!(error, SqlNameError::TooManyParts(_)));
+        let name = SqlName::parse("shop.t").expect("a name");
         assert_eq!(
-            name.key_in_named_catalog(),
-            Some(TableIdentifier::new(
-                vec!["public".to_string(), "sales".to_string()],
-                "orders".to_string()
-            ))
-        );
-        assert_eq!(
-            SqlName::parse("shop.t")
-                .expect("a name")
-                .key_in_named_catalog(),
-            None
+            (name.catalog(), name.without_catalog()),
+            (None, name.clone())
         );
     }
 }

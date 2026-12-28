@@ -88,6 +88,7 @@ use crate::services::{
 use crate::storage::tenant::context::TenantContext;
 use crate::storage::trait_components::path_resolver::DrPathBuilder;
 use proximadb_catalog::TableIdentifier;
+use proximadb_catalog::sql_name::SqlName;
 use proximadb_catalog::table_properties::is_collection;
 use proximadb_data_model::numeric_order::DecimalRef;
 use proximadb_data_model::value_order::order_within_kind;
@@ -3154,9 +3155,10 @@ impl DmlService {
         sql_name: &str,
         tenant: Option<&str>,
     ) -> Result<CatalogTableSchema> {
+        let exact = SqlName::parse(sql_name)?.into_exact().to_string();
         let (catalog, table_id) = self
             .catalog_manager
-            .resolve_table_scoped_exact(sql_name, tenant)
+            .resolve_table_scoped(&exact, tenant)
             .await?;
         catalog.get_table(&table_id).await
     }

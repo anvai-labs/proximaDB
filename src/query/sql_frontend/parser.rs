@@ -4,6 +4,7 @@ use super::admission::parse_admitted;
 use crate::core::pg_numeric::{PgNumeric, float4_digits, float8_digits};
 use anyhow::{Result, anyhow};
 use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
+use proximadb_catalog::sql_name::{Part, SqlName};
 use sqlparser::ast::{
     BinaryOperator, ConflictTarget, CreateTableOptions, Cte as SqlCte, Expr as SqlExpr,
     FunctionArg, FunctionArgExpr, GroupByExpr, Join as SqlJoin, JoinConstraint, JoinOperator,
@@ -1609,10 +1610,10 @@ impl SqlFrontendParser {
         // The target table, and the name `RETURNING` qualifies its columns by.
         let target = |factor: &TableFactor| match factor {
             TableFactor::Table { name, alias, .. } => {
-                let table = unquote_object_name(&name.to_string());
+                let table = table_name(name).ok()?;
                 let qualifier = alias
                     .as_ref()
-                    .map_or_else(|| table.clone(), |alias| alias.name.value.clone());
+                    .map_or_else(|| spelled(&table), |alias| alias.name.value.clone());
                 Some((table, qualifier))
             }
             _ => None,
@@ -1620,8 +1621,8 @@ impl SqlFrontendParser {
         let ((table, qualifier), returning): ((String, String), &Option<Vec<SelectItem>>) =
             match statement {
                 Statement::Insert(insert) => {
-                    let table = unquote_object_name(&insert.table.to_string());
-                    ((table.clone(), table), &insert.returning)
+                    let table = insert_target(insert)?;
+                    ((table.clone(), spelled(&table)), &insert.returning)
                 }
                 Statement::Update(update) => (
                     target(&update.table.relation)
@@ -1729,7 +1730,7 @@ impl SqlFrontendParser {
     /// Convert INSERT statement to DmlStatement
     fn convert_insert(&self, insert: &sqlparser::ast::Insert) -> Result<DmlStatement> {
         // Get table name
-        let table_name = unquote_object_name(&insert.table.to_string());
+        let table_name = insert_target(insert)?;
 
         // Get column names
         let columns: Vec<String> = insert
@@ -1891,10 +1892,12 @@ impl SqlFrontendParser {
             return None;
         }
 
-        let mut parts = unquote_object_name(&name.to_string())
-            .split('.')
+        let mut parts: Vec<String> = sql_name(name)
+            .ok()?
+            .parts()
+            .iter()
             .map(|part| part.to_string())
-            .collect::<Vec<_>>();
+            .collect();
         let table_name = parts.pop()?;
         Some(ReadSource::CatalogTable {
             table: LogicalTableRef {
@@ -1944,7 +1947,7 @@ impl SqlFrontendParser {
                             .collect(),
                     ),
                     Some(ConflictTarget::OnConstraint(name)) => {
-                        OnConflictTarget::Constraint(unquote_object_name(&name.to_string()))
+                        OnConflictTarget::Constraint(spelled(&name.to_string()))
                     }
                     None => OnConflictTarget::AnyUnique,
                 };
@@ -2772,7 +2775,7 @@ impl SqlFrontendParser {
     ) -> Result<DmlStatement> {
         // Get table name
         let table_name = match &table.relation {
-            TableFactor::Table { name, .. } => unquote_object_name(&name.to_string()),
+            TableFactor::Table { name, .. } => table_name(name)?,
             _ => return Err(anyhow!("UPDATE requires a table name")),
         };
 
@@ -2870,7 +2873,7 @@ impl SqlFrontendParser {
             FromTable::WithFromKeyword(tables) => {
                 if let Some(first) = tables.first() {
                     match &first.relation {
-                        TableFactor::Table { name, .. } => unquote_object_name(&name.to_string()),
+                        TableFactor::Table { name, .. } => table_name(name)?,
                         _ => return Err(anyhow!("DELETE requires a table name")),
                     }
                 } else {
@@ -2880,7 +2883,7 @@ impl SqlFrontendParser {
             FromTable::WithoutKeyword(tables) => {
                 if let Some(first) = tables.first() {
                     match &first.relation {
-                        TableFactor::Table { name, .. } => unquote_object_name(&name.to_string()),
+                        TableFactor::Table { name, .. } => table_name(name)?,
                         _ => return Err(anyhow!("DELETE requires a table name")),
                     }
                 } else {
@@ -6299,7 +6302,7 @@ mod tests {
             ("DROP TABLE demo;", "demo", false, false),
             (
                 "DROP TABLE IF EXISTS \"Tenant One\".\"Event Store\";",
-                "Tenant One.Event Store",
+                "\"Tenant One\".\"Event Store\"",
                 true,
                 false,
             ),
@@ -6313,7 +6316,6 @@ mod tests {
 
             if let DdlStatement::DropTable {
                 table_name,
-                exact_name,
                 if_exists,
                 purge,
             } = statement
@@ -6327,7 +6329,6 @@ mod tests {
                     "IF EXISTS mismatch for `{sql}`"
                 );
                 assert_eq!(purge, expected_purge, "PURGE mismatch for `{sql}`");
-                assert_eq!(exact_name, sql.contains('"'), "`{sql}`");
             } else {
                 panic!("expected drop table statement");
             }
@@ -6845,7 +6846,7 @@ impl SqlFrontendParser {
         if tokens.len() == 4 && !full {
             return Ok(None);
         }
-        let name = unquote_object_name(&tokens[2]);
+        let name = SqlName::parse(&tokens[2])?.to_string();
         if name.is_empty() {
             return Ok(None);
         }
@@ -6874,7 +6875,7 @@ impl SqlFrontendParser {
             return Ok(None);
         }
 
-        let name = unquote_object_name(&tokens[2]);
+        let name = SqlName::parse(&tokens[2])?.to_string();
         if name.is_empty() {
             return Ok(None);
         }
@@ -6915,7 +6916,7 @@ impl SqlFrontendParser {
             return Ok(None);
         }
 
-        let table_name = unquote_object_name(&tokens[2]);
+        let table_name = SqlName::parse(&tokens[2])?.to_string();
         let key = unquote_identifier_text(&tokens[6]);
         // Remaining tokens after TYPE form the type string (e.g. "VARCHAR(255)").
         let type_str = tokens[8..].join(" ");
@@ -6953,7 +6954,7 @@ impl SqlFrontendParser {
         match statement {
             Statement::AlterTable(alter) => {
                 let (name, operations) = (&alter.name, &alter.operations);
-                let table_name = unquote_object_name(&name.to_string());
+                let table_name = table_name(name)?;
                 let mut changes = Vec::new();
 
                 for op in operations {
@@ -7073,9 +7074,7 @@ impl SqlFrontendParser {
                                             .map(|n| unquote_identifier_text(&n.to_string())),
                                         constraint: TableConstraint::ForeignKey {
                                             columns: cols,
-                                            references_table: unquote_object_name(
-                                                &foreign_table.to_string(),
-                                            ),
+                                            references_table: table_name(foreign_table)?,
                                             references_columns: ref_cols,
                                             on_delete: on_delete.map(map_referential_action),
                                             on_update: on_update.map(map_referential_action),
@@ -7173,7 +7172,7 @@ impl SqlFrontendParser {
                     ));
                 }
 
-                let table_name = unquote_object_name(&create_table.name.to_string());
+                let table_name = table_name(&create_table.name)?;
                 let if_not_exists = create_table.if_not_exists;
                 let mut columns = create_table
                     .columns
@@ -7198,7 +7197,7 @@ impl SqlFrontendParser {
                     .map(|name| name.to_string())
                     .ok_or_else(|| anyhow!("CREATE INDEX requires an index name"))?;
                 let index_name = unquote_identifier_text(&index_name);
-                let table_name = unquote_object_name(&create_index.table_name.to_string());
+                let table_name = table_name(&create_index.table_name)?;
                 let columns = create_index
                     .columns
                     .iter()
@@ -7227,15 +7226,9 @@ impl SqlFrontendParser {
                     let [name] = names.as_slice() else {
                         return Err(anyhow!("0A000: DROP TABLE takes one table"));
                     };
-                    let table_name = unquote_object_name(&name.to_string());
-                    let exact_name = name
-                        .0
-                        .iter()
-                        .filter_map(|part| part.as_ident())
-                        .any(|part| part.quote_style.is_some());
+                    let table_name = table_name(name)?;
                     Ok(Some(DdlStatement::DropTable {
                         table_name,
-                        exact_name,
                         if_exists: *if_exists,
                         purge: *purge,
                     }))
@@ -7246,11 +7239,10 @@ impl SqlFrontendParser {
                         .ok_or_else(|| anyhow!("DROP INDEX requires an index name"))?
                         .to_string();
                     let index_name = unquote_identifier_text(&index_name);
-                    let table_name = table
+                    let table = table
                         .as_ref()
-                        .map(|table_name| table_name.to_string())
                         .ok_or_else(|| anyhow!("DROP INDEX requires a table name"))?;
-                    let table_name = unquote_object_name(&table_name);
+                    let table_name = table_name(table)?;
 
                     Ok(Some(DdlStatement::DropIndex {
                         index_name,
@@ -7530,7 +7522,7 @@ fn apply_table_constraints(
 
                 table_constraints.push(TableConstraint::ForeignKey {
                     columns: fk_columns,
-                    references_table: unquote_object_name(&foreign_table.to_string()),
+                    references_table: table_name(foreign_table)?,
                     references_columns,
                     on_delete: on_delete.map(map_referential_action),
                     on_update: on_update.map(map_referential_action),
@@ -7587,16 +7579,42 @@ fn sql_option_value_to_string(value: &SqlExpr) -> String {
     }
 }
 
-pub fn unquote_object_name(value: &str) -> String {
-    parse_qualified_identifier_parts(value, "qualified identifier")
-        .map(|parts| parts.join("."))
-        .unwrap_or_else(|_| {
-            value
-                .split('.')
-                .map(unquote_identifier_text)
-                .collect::<Vec<_>>()
-                .join(".")
+/// The table that a parsed name names, with what was in quotes.
+fn sql_name(name: &sqlparser::ast::ObjectName) -> Result<SqlName> {
+    let part = |part: &sqlparser::ast::ObjectNamePart| {
+        let ident = part
+            .as_ident()
+            .ok_or_else(|| anyhow!("42601: improper name: {name}"))?;
+        Ok(Part {
+            text: ident.value.clone(),
+            quoted: ident.quote_style.is_some(),
         })
+    };
+    let parts = name.0.iter().map(part).collect::<Result<Vec<_>>>()?;
+    Ok(SqlName::new(parts)?)
+}
+
+/// [`sql_name`] as the text that the layers below read back.
+pub(crate) fn table_name(name: &sqlparser::ast::ObjectName) -> Result<String> {
+    Ok(sql_name(name)?.to_string())
+}
+
+fn insert_target(insert: &sqlparser::ast::Insert) -> Result<String> {
+    match &insert.table {
+        sqlparser::ast::TableObject::TableName(name) => table_name(name),
+        _ => Err(anyhow!("INSERT requires a table name")),
+    }
+}
+
+/// A name without its quotes, as a column's qualifier spells it.
+fn spelled(name: &str) -> String {
+    SqlName::parse(name).map_or_else(
+        |_| name.to_string(),
+        |name| {
+            let parts: Vec<_> = name.parts().iter().map(|part| part.text.as_str()).collect();
+            parts.join(".")
+        },
+    )
 }
 
 pub fn unquote_identifier_text(value: &str) -> String {
