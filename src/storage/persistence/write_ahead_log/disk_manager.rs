@@ -31,6 +31,9 @@ pub struct WriteAheadLogDiskManager {
     /// Injected ordering-token provider. The default constructors use the
     /// process provider populated by the canonical partition-lease manager.
     recovery_token_provider: Arc<RecoveryTokenProvider>,
+    /// The log state of the engine this manager writes for (TD-EMB-5): where the batches it
+    /// writes are registered. The manager of the engine that made this one says which, once.
+    wal_context: std::sync::OnceLock<std::sync::Arc<super::WalContext>>,
     /// Statistics
     stats: Arc<tokio::sync::RwLock<WalDiskManagerStats>>,
 }
@@ -134,8 +137,15 @@ impl WriteAheadLogDiskManager {
             wal_base_url,
             encryption_layer,
             recovery_token_provider,
+            wal_context: std::sync::OnceLock::new(),
             stats: Arc::new(tokio::sync::RwLock::new(WalDiskManagerStats::default())),
         }
+    }
+
+    /// Say which engine's log state this manager registers the batches it writes in
+    /// (TD-EMB-5). `false` when one was set before; that one stays.
+    pub fn set_wal_context(&self, wal_context: std::sync::Arc<super::WalContext>) -> bool {
+        self.wal_context.set(wal_context).is_ok()
     }
 
     /// Helper: join URL segments preserving scheme and avoiding duplicate slashes
@@ -328,7 +338,7 @@ impl WriteAheadLogDiskManager {
             debug!("✅ WriteBuffer batch synced to disk for durability");
         }
 
-        // Register in global manifest
+        // Register in the manifest of this engine
         let file_name = file_url.split('/').next_back().unwrap_or("").to_string();
 
         use crate::storage::persistence::write_ahead_log::manifest;
@@ -337,7 +347,11 @@ impl WriteAheadLogDiskManager {
         // for deletion-vector bit keying. Stays `0` if there is no manifest service
         // or the (non-fatal) append failed — callers fall back to the memtable seq.
         let mut global_lsn = 0u64;
-        if let Some(manifest_service) = manifest::get_service() {
+        if let Some(manifest_service) = self
+            .wal_context
+            .get()
+            .and_then(|context| context.manifest_service())
+        {
             let format_str = match format {
                 SerializationFormat::ProtocolBuffers => "proto",
                 SerializationFormat::Bincode => "bincode",
@@ -356,7 +370,7 @@ impl WriteAheadLogDiskManager {
                 self.wal_base_url.clone(),  // storage_url
             );
             // Async append (non-blocking, high performance); non-fatal if manifest
-            // channel is closed (e.g. singleton background worker from a prior run).
+            // channel is closed (the worker of a service whose runtime is gone).
             match manifest_service.append_async(entry).await {
                 Ok(lsn) => global_lsn = lsn,
                 Err(e) => warn!("⚠️  Manifest append failed (non-fatal): {}", e),

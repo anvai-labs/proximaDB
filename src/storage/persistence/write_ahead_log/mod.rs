@@ -206,7 +206,7 @@ pub use crate::storage::trait_components::path_resolver::{
 // Re-export serialization module
 pub use serialization::{SerializationFormat, SerializerFactory, VectorBatchSerializer};
 
-// Re-export manifest module (unified global manifest)
+// Re-export manifest module (one manifest per engine)
 pub use manifest::{
     CheckpointCollectionState,
     GlobalCheckpoint,
@@ -217,10 +217,6 @@ pub use manifest::{
     GlobalManifestService,
     GlobalManifestServiceConfig,
     WalEntryStatus,
-    get_service as get_global_manifest,
-    // Singleton functions (convenience)
-    init as init_global_manifest,
-    shutdown as shutdown_global_manifest,
 };
 
 /// Modern WAL operation - binary payload for batch operations (Proto-first architecture)
@@ -982,10 +978,11 @@ impl Default for WriteAheadLogManagerRegistry {
 }
 
 /// What the log of ONE engine needs from elsewhere (TD-EMB-4): the catalog it resolves
-/// collections from, the write buffer its managers write into, its managers, and the flushes
-/// its size trigger started. It is made when the `StorageEngine` is made and handed to every
-/// manager and to the recovery of that engine. Nothing in it is shared between two engines,
-/// so two databases of one process keep their rows apart.
+/// collections from, the write buffer its managers write into, its managers, the flushes its
+/// size trigger started, and the manifest of its log folder (TD-EMB-5). It is made when the
+/// `StorageEngine` is made and handed to every manager and to the recovery of that engine.
+/// Nothing in it is shared between two engines, so two databases of one process keep their
+/// rows apart.
 pub struct WalContext {
     /// The catalog WAL/recovery resolve collections from: the system of record. Set once at
     /// the open of the engine (boot for the server, `new` for the embedded library), before
@@ -999,6 +996,12 @@ pub struct WalContext {
     registry: std::sync::OnceLock<WriteAheadLogManagerRegistry>,
     /// Materializations the size trigger started and nobody has waited for yet (TD-FLUSH-4).
     inline_flushes_in_flight: std::sync::atomic::AtomicUsize,
+    /// The manifest of this engine's log folder (TD-EMB-5): it says which batch files were
+    /// written to the collections' storage, or rolled back, and must not be written again.
+    /// It holds no rows. The open of the engine makes it, once.
+    manifest: std::sync::RwLock<Option<Arc<manifest::GlobalManifestService>>>,
+    /// Held while the manifest is being made, so that two opens of one engine make one.
+    manifest_opening: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for WalContext {
@@ -1014,6 +1017,14 @@ impl std::fmt::Debug for WalContext {
             )
             .field("write_buffer", &self.write_buffer.get().is_some())
             .field("registry", &self.registry.get().is_some())
+            .field(
+                "manifest",
+                &self
+                    .manifest
+                    .read()
+                    .map(|slot| slot.is_some())
+                    .unwrap_or(false),
+            )
             .field(
                 "inline_flushes_in_flight",
                 &self
@@ -1042,13 +1053,15 @@ impl Drop for InlineFlushCount<'_> {
 }
 
 impl WalContext {
-    /// An empty context: no catalog yet, no write buffer, no manager.
+    /// An empty context: no catalog yet, no write buffer, no manager, no manifest.
     pub fn new() -> Self {
         Self {
             catalog: tokio::sync::RwLock::new(None),
             write_buffer: std::sync::OnceLock::new(),
             registry: std::sync::OnceLock::new(),
             inline_flushes_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            manifest: std::sync::RwLock::new(None),
+            manifest_opening: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1110,6 +1123,42 @@ impl WalContext {
             );
             WriteAheadLogManagerRegistry::new()
         })
+    }
+
+    /// Make the manifest of this engine for the log folder that `config` names, or give the
+    /// one its open made already. The open of an engine calls it once, before any write and
+    /// before any recovery (TD-EMB-5).
+    pub async fn init_manifest(
+        &self,
+        config: &WALConfig,
+    ) -> Result<Arc<manifest::GlobalManifestService>> {
+        // Two opens of one engine make one manifest between them.
+        let _opening = self.manifest_opening.lock().await;
+        if let Some(service) = self.manifest_service() {
+            tracing::debug!("the manifest of this engine is made already");
+            return Ok(service);
+        }
+        let service = manifest::open(config).await?;
+        let mut slot = self
+            .manifest
+            .write()
+            .map_err(|_| anyhow::anyhow!("the manifest slot of this engine cannot be locked"))?;
+        // Read again under the lock, for an open that made it meanwhile.
+        Ok(match slot.as_ref() {
+            Some(first) => Arc::clone(first),
+            None => {
+                *slot = Some(Arc::clone(&service));
+                service
+            }
+        })
+    }
+
+    /// The manifest of this engine once its open made it; `None` before that.
+    pub fn manifest_service(&self) -> Option<Arc<manifest::GlobalManifestService>> {
+        self.manifest
+            .read()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned())
     }
 
     /// TD-FLUSH-4: await in-flight inline flushes (bounded). Called from
@@ -1203,8 +1252,16 @@ impl WalContext {
             let axis_arg = axis.as_deref();
             #[cfg(not(feature = "axis"))]
             let axis_arg: Option<&()> = None;
-            match materialize_collection_if_idle(&write_buffer, &plan, None, None, true, axis_arg)
-                .await
+            match materialize_collection_if_idle(
+                &context,
+                &write_buffer,
+                &plan,
+                None,
+                None,
+                true,
+                axis_arg,
+            )
+            .await
             {
                 Ok(Some(outcome)) => tracing::info!(
                     "✅ inline size-flush '{}': {} entries, {} bytes in {:.3}s",
@@ -2238,8 +2295,16 @@ impl WriteAheadLogManager {
         #[cfg(not(feature = "axis"))]
         let axis_arg: Option<&()> = None;
         let started = std::time::Instant::now();
-        let outcome =
-            materialize_collection(&write_buffer, &plan, None, None, true, axis_arg).await?;
+        let outcome = materialize_collection(
+            &self.wal_context,
+            &write_buffer,
+            &plan,
+            None,
+            None,
+            true,
+            axis_arg,
+        )
+        .await?;
 
         let (entries_flushed, bytes_written) = outcome
             .map(|outcome| (outcome.entries_flushed, outcome.bytes))
@@ -2529,6 +2594,8 @@ impl WriteAheadLogManager {
                 base_location
             );
             let disk_manager = WriteAheadLogDiskManager::new(filesystem_factory, &base_location);
+            // The batches this manager writes are registered in the manifest of its engine.
+            disk_manager.set_wal_context(Arc::clone(&self.context));
 
             info!(
                 "🔄 DEBUG: Calling write_batch_with_sync - collection_id={}, batch_id={}, data_len={}, format={:?}, sync={}",
@@ -2697,6 +2764,8 @@ impl WriteAheadLogManager {
             // Create disk manager and write batch
             let filesystem_factory = Arc::new(FilesystemFactory::create_default().await?);
             let disk_manager = WriteAheadLogDiskManager::new(filesystem_factory, &base_location);
+            // The batches this manager writes are registered in the manifest of its engine.
+            disk_manager.set_wal_context(Arc::clone(&self.context));
 
             disk_manager
                 .write_batch_with_sync(
