@@ -5164,7 +5164,7 @@ impl PostgresProtocol {
         }
     }
 
-    /// The name the catalog holds the table under, as [`SqlName`]'s text form. A name
+    /// The name the catalog holds the table under, as `SqlName`'s text form. A name
     /// that does not resolve is given back as it came.
     async fn name_in_the_catalog(&self, table_name: &str, tenant: Option<&str>) -> String {
         let Some(manager) = self.catalog_manager.clone() else {
