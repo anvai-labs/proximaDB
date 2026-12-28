@@ -687,6 +687,28 @@ mod tests {
         writer.flush().unwrap()
     }
 
+    /// An integer column is written, and read back from its stripe, whatever integers it
+    /// holds. Only the smallest of all is left out: it stands for NULL there.
+    #[test]
+    fn an_integer_column_is_written_whatever_integers_it_holds() {
+        let columns: [Vec<i64>; 6] = [
+            vec![-3, 0, -9],
+            vec![5, -3, 7],
+            vec![-86_400, 3_600, -7_200],
+            vec![i64::MIN + 1, 0, i64::MAX],
+            (0..200).map(|i| (i * 37) % 61 - 20).collect(),
+            (0..200).map(|i| (i * 737) % 2001 - 1000).collect(),
+        ];
+        for column in columns {
+            let values: Vec<_> = column.iter().map(|x| ProximaValue::Int64(*x)).collect();
+            let block = block_with_prices(ProximaType::Int64, &values);
+            let reader = PaxBlockReader::open(&block).unwrap();
+            let stored = reader.decode_i64_stripe(col_id::USER_BASE);
+            let expected: Vec<_> = column.into_iter().map(Some).collect();
+            assert_eq!(stored, Some(expected));
+        }
+    }
+
     /// Wherever a value stands among the others and whatever the column's declared
     /// type, a filter that the value satisfies keeps the block.
     #[test]

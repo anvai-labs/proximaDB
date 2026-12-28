@@ -36,18 +36,19 @@ async fn ask_client_filter(cell: &mut Cell, stage: &str) {
 /// Id, `price` (declared `float`) and `quantity` (declared `integer`). JSON has one kind
 /// of number, so either column gets whole numbers and fractions. In each half `price` has
 /// its largest number whole, and `quantity` starts with 0 and has its largest a fraction.
-const HALVES: [[(&str, &str, &str); 4]; 2] = [
+/// The last is `change` (declared `integer`): whole numbers on both sides of 0.
+const HALVES: [[(&str, &str, &str, &str); 4]; 2] = [
     [
-        ("a", "1.5", "0"),
-        ("b", "2.5", "5"),
-        ("c", "7", "7.5"),
-        ("d", "3", "6"),
+        ("a", "1.5", "0", "-3"),
+        ("b", "2.5", "5", "0"),
+        ("c", "7", "7.5", "-9"),
+        ("d", "3", "6", "4"),
     ],
     [
-        ("e", "0.5", "0"),
-        ("f", "4.5", "1"),
-        ("g", "90", "80.5"),
-        ("h", "-3", "2"),
+        ("e", "0.5", "0", "5"),
+        ("f", "4.5", "1", "-3"),
+        ("g", "90", "80.5", "7"),
+        ("h", "-3", "2", "-1"),
     ],
 ];
 
@@ -55,7 +56,11 @@ const HALVES: [[(&str, &str, &str); 4]; 2] = [
 /// the rows are.
 async fn numbers_of_both_kinds(cell: &mut Cell) {
     let column = |name: &str, kind: &str| json!({"name": name, "data_type": kind, "indexed": true});
-    let columns = json!([column("price", "float"), column("quantity", "integer")]);
+    let columns = json!([
+        column("price", "float"),
+        column("quantity", "integer"),
+        column("change", "integer"),
+    ]);
     let schema = json!({"schema": {"columns": columns}});
     cell.create_table(TABLE, schema).await;
 
@@ -79,8 +84,12 @@ async fn write_numbers(cell: &Cell, half: usize) {
     let number = |text: &str| serde_json::from_str::<Value>(text).expect("a number");
     let records: Vec<Value> = HALVES[half]
         .iter()
-        .map(|(id, price, quantity)| {
-            let props = json!({"price": number(price), "quantity": number(quantity)});
+        .map(|(id, price, quantity, change)| {
+            let props = json!({
+                "price": number(price),
+                "quantity": number(quantity),
+                "change": number(change),
+            });
             json!({"id": id, "vector": Cell::near_hr1(), "props": props})
         })
         .collect();
@@ -101,9 +110,15 @@ async fn ask_numbers(cell: &mut Cell, stage: &str, halves: usize) {
         ("quantity", "lt", "<", 1.0),
         ("quantity", "gte", ">=", 7.0),
         ("quantity", "eq", "=", 7.5),
+        ("change", "lt", "<", 0.0),
+        ("change", "eq", "=", -9.0),
     ] {
-        let holds = |(_, price, quantity): &&&(&str, &str, &str)| {
-            let text = if field == "price" { price } else { quantity };
+        let holds = |(_, price, quantity, change): &&&(&str, &str, &str, &str)| {
+            let text = match field {
+                "price" => price,
+                "quantity" => quantity,
+                _ => change,
+            };
             let value: f64 = text.parse().expect("a number");
             match op {
                 "gt" => value > bound,
