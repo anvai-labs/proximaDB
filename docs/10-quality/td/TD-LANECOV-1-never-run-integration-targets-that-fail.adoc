@@ -414,3 +414,9 @@ a silent no-op. They must keep resolving (TD-COLLNAME-1: the search acts on the 
 
 Exit criterion unchanged: a row closes when the engine or the test is fixed
 and the target runs in a lane.
+
+== Python tests of the embedded wheel (added 2026-12-28)
+
+No workflow step names `clients/python-embedded/tests`. The folder holds
+`test_a_killed_process_loses_no_vector`, the only test that a killed Python process keeps its
+acknowledged vectors. Wanted: a lane that builds the wheel and runs the folder.
