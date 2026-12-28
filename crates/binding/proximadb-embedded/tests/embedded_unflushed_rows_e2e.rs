@@ -365,7 +365,6 @@ fn check_two(test: &str, engine: &str, path: &str, own: [&str; 2], wrong: &mut V
 
 /// Two databases that one process has open keep their own rows, while it runs and after it
 /// died.
-#[ignore = "TD-EMB-4: the log's state is kept for the whole process; red until its fix"]
 #[test]
 fn two_databases_of_one_process_keep_their_own_vectors() {
     let test = "two_databases_of_one_process_keep_their_own_vectors";

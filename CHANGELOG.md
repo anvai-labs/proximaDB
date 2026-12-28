@@ -10,10 +10,11 @@ left of the log: the graph has its writes since the last checkpoint, not the one
 the two apart. [What to do when a WAL file cannot be read](docs/04-operations/unreadable-wal.md#a-graphs-snapshot)
 says not to move or delete a snapshot. Checkpoints are on with `PROXIMADB_GRAPH_CANONICAL_REPLAY_SCOPE`, which the
 Python package sets for a server it starts (TD-WAL-7).
-**Known limit (embedded library):** two databases that one process has open at the same time do
-not keep their rows apart. What the first acknowledges after the second is opened is in the second's
-folder at the next start. Keep one database open in a process. The Python package `proximadb_sdk`
-starts a server process for each object and is not affected (TD-EMB-4).
+
+**Fixed (embedded library):** two databases that one process has open at the same time keep their
+rows apart. Before, what the first acknowledged after the second was opened was in the second's
+folder at the next start: the catalog, the log managers and the write buffer were kept for the whole
+process, and every open replaced them. Each database has its own now (TD-EMB-4).
 
 **Known limit:** on an S3-compatible store that does not enforce conditional writes, such
 as Garage v1.1.0, let only one server write to a table. See the supported surface.
