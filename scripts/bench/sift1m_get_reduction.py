@@ -4578,6 +4578,7 @@ def main() -> int:
         )
     if query_dimension != base_dimension:
         raise RuntimeError("base/query dimensions differ")
+    run_started = time.monotonic()
     widest = max([args.top_k, *(point["top_k"] for point in grid)])
     if widest > truth_width:
         raise RuntimeError(f"top_k={widest} exceeds ground-truth width {truth_width}")
@@ -5267,11 +5268,13 @@ def main() -> int:
             if not grid:
                 raise RuntimeError("; ".join(failures))
         active.stop()
+        result["seconds_before_grid"] = round(time.monotonic() - run_started, 1)
         result["grid"] = []
         for number, point in enumerate(grid):
           # A point that runs again (--grid-repeat) starts from its own server: a repeat measures
           # how far one setting differs from itself.
           for repetition in range(1, args.grid_repeat + 1):
+            point_started = time.monotonic()
             warm = point["state"] == "warm"
             if warm:
                 restore_directory(cache_snapshot, cache_directory)
@@ -5313,8 +5316,16 @@ def main() -> int:
             # (null where it registered no such counter); before it, ten times k, as the code was read.
             planner["candidates_by_counter"] = (measured.get("candidates") or {}).get("per_search")
             planner["candidates_before_derived"] = point["top_k"] * 10
+            seconds = round(time.monotonic() - point_started, 1)
             result["grid"].append(
-                {**point, **measured, "startup": startup, "planner": planner, "repetition": repetition}
+                {
+                    **point,
+                    **measured,
+                    "startup": startup,
+                    "elapsed_seconds": seconds,
+                    "planner": planner,
+                    "repetition": repetition,
+                }
             )
         result["status"] = "measured" if failures else "pass"
     except Exception as error:

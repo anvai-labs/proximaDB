@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -343,19 +345,128 @@ def test_runs_under_different_cpu_limits_are_not_compared() -> None:
         FRONTIER.require_comparable(runs)
 
 
-def test_a_point_without_cpu_time_or_request_counts_is_refused(tmp_path: Path) -> None:
-    path = tmp_path / "run" / "result.json"
-    prices = ("--vcpu-hour", "1", "--utilization", "1")
-    write_run(path, [grid_point({}, recall=1, p95=1, cpu=None, kinds={"get": 1})])
-    with pytest.raises(SystemExit, match="no CPU time"):
-        frontier(str(path), *prices)
+def test_a_point_without_cpu_time_or_request_counts_is_missing_and_not_ranked(
+    tmp_path: Path, capsys
+) -> None:
+    path, out = tmp_path / "run" / "result.json", tmp_path / "rows.json"
+    prices = ("--vcpu-hour", "1", "--utilization", "1", "--json", str(out))
     uncounted = grid_point({}, recall=1, p95=1, cpu=1.0, kinds={})
-    write_run(path, [uncounted])
-    assert frontier(str(path), *prices) == 0  # all from the disk cache
+    from_the_disk_cache = grid_point({}, recall=1, p95=1, cpu=1.0, kinds={})
     uncounted["startup"] = {"requests_by_kind": {}}
-    write_run(path, [uncounted])
-    with pytest.raises(SystemExit, match="no provider requests"):
-        frontier(str(path), *prices)
+    no_cpu = grid_point({}, recall=1, p95=1, cpu=None, kinds={"get": 1})
+    write_run(path, [no_cpu, uncounted, from_the_disk_cache])
+    assert frontier(str(path), *prices) == 0
+    good, first, second = json.loads(out.read_text())
+    assert good["dominated_by"] is None and good["usd_requests"] == 0
+    assert first["dominated_by"] == "not ranked: no CPU time"
+    assert first["usd_compute"] is first["usd_per_million_queries"] is None
+    assert second["dominated_by"] == "not ranked: no request counts"
+    assert second["usd_requests"] is second["reads_per_query"] is None
+    # This made-up run has no segment sizes and no times either.
+    assert good["bytes_per_vector"] is good["elapsed_seconds"] is None
+    assert capsys.readouterr().out.count("missing") >= 6
+
+
+def test_storage_and_store_come_from_the_run(tmp_path: Path) -> None:
+    path = write_run(
+        tmp_path / "run" / "result.json",
+        [grid_point({}, recall=1, p95=1, cpu=1.0, kinds={"get": 1})],
+    )
+    run = json.loads(path.read_text())
+    run["settled_geometry"] = {"bytes": 36_000, "row_count": 9}
+    run["filesystem_profile"]["s3_endpoint"] = "http://emulator:9000"
+    path.write_text(json.dumps(run))
+    out = tmp_path / "rows.json"
+    frontier(str(path), "--vcpu-hour", "1", "--utilization", "1", "--json", str(out))
+    (row,) = json.loads(out.read_text())
+    assert row["bytes_per_vector"] == 4000
+    assert row["usd_storage_per_million_vectors_month"] == pytest.approx(0.092)
+    assert row["store"] == "S3 API at emulator:9000"
+
+
+def test_the_plan_scales_the_load_and_not_the_point(tmp_path: Path) -> None:
+    grid = [{"elapsed_seconds": 30.0}, {"elapsed_seconds": 50.0}]
+    run = {
+        "grid": grid,
+        "rows": 1000,
+        "dimension": 10,
+        "seconds_before_grid": 360.0,
+        "seconds_from": "the harness",
+    }
+    text = FRONTIER.eta([run], [FRONTIER.plan_item("big:20000:10:90:2")])
+    assert "| big | 20000 | 10 | 90 | 2 | 4.0 | 1.0 | 5.0 |" in text
+    assert "missing" in FRONTIER.eta(
+        [{**run, "seconds_before_grid": None}], [("big", 1, 1, 1, 1)]
+    )
+
+
+def test_times_of_an_older_run_come_from_its_logs_or_are_missing(
+    tmp_path: Path,
+) -> None:
+    names = ("benchmark.toml", "server-object-cold.log", "server-grid-000-warm.log")
+    for name, written in zip(names, (100, 700, 725), strict=True):
+        (tmp_path / name).write_text("")
+        os.utime(tmp_path / name, (written, written))
+    result = {"grid": [{}]}
+    assert "logs" in FRONTIER.add_seconds_from_logs(result, tmp_path)
+    assert result["seconds_before_grid"] == 600
+    assert result["grid"][0]["elapsed_seconds"] == 25
+    os.utime(tmp_path / names[0], (800, 800))
+    assert FRONTIER.add_seconds_from_logs({"grid": [{}]}, tmp_path) == "missing"
+
+
+def small_bed_result(compactions: float) -> dict:
+    """A made-up result: two collections, two flushes of 50 rows each."""
+
+    def stage(kinds: dict, flushes: int = 0, merges: float = 0) -> dict:
+        return {
+            "requests_by_kind": kinds,
+            "flushes_by_result": {"success": flushes} if flushes else {},
+            "compactions": merges,
+            "compaction_bytes_read": merges,
+            "cpu_seconds": 1.0,
+        }
+
+    return {
+        "collections": 2,
+        "rounds": 2,
+        "rows_per_flush": 50,
+        "storage": {"segment_bytes": 800_000},
+        "write_stages": {
+            "start": stage({"list_page": 99}),
+            "create": stage({"get": 99}),
+            "insert_0": stage({}),
+            "flush_0": stage({"put": 4, "get": 2}, flushes=2),
+            "insert_1": stage({}),
+            "flush_1": stage({"put": 4, "get": 2}, flushes=2),
+            "settle": stage({"put": compactions}, merges=compactions),
+        },
+    }
+
+
+def test_small_collections_count_merges_per_row_and_never_per_flush() -> None:
+    bed = load("small_collections_bed")
+    quiet = small_bed_result(0)
+    assert bed.requests_per_flush(quiet) == {"get": 1.0, "put": 2.0}
+    costs = bed.write_costs(quiet, 0.4, 5.0)
+    assert costs["requests_by_kind"] == {"get": 20_000, "put": 40_000}
+    assert costs["usd_requests"] == pytest.approx(0.208)
+    assert costs["cpu_seconds"] == 25_000 and costs["stored_bytes_per_row"] == 4000
+
+    merged = small_bed_result(2)
+    assert bed.requests_per_flush(merged) is None
+    assert bed.write_costs(merged, 0.4, 5.0)["requests_by_kind"]["put"] == 50_000
+    merged["write_stages"]["flush_0"]["flushes_by_result"] = {"success": 1}
+    with pytest.raises(RuntimeError, match="3 of 4 flushes"):
+        bed.requests_per_flush(merged)
+
+
+def test_flush_sizes_are_different_whole_numbers() -> None:
+    bed = load("small_collections_bed")
+    assert bed.flush_sizes("100,250,1000") == [100, 250, 1000]
+    for wrong in ("", "0,5", "5,5", "a"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            bed.flush_sizes(wrong)
 
 
 def test_small_collections_share_no_row_and_leave_none_out() -> None:
