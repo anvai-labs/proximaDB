@@ -1155,6 +1155,9 @@ mod precision_resolution_tests {
         let sst_engine = Arc::new(crate::storage::engines::sst::SstEngine::new().await?);
         let wal_manager = Arc::new(
             crate::storage::persistence::write_ahead_log::WriteAheadLogManager::new(
+                std::sync::Arc::new(
+                    crate::storage::persistence::write_ahead_log::WalContext::new(),
+                ),
                 crate::storage::persistence::write_ahead_log::WALConfig::default(),
             )
             .await?,

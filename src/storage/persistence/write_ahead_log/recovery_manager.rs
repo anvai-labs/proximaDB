@@ -60,6 +60,9 @@ pub struct RecoveryManager {
     /// entry happened to record their base — a crash right after the ack lost
     /// acknowledged writes.
     local_wal_dir: Option<String>,
+    /// The log state of the engine this recovery belongs to (TD-EMB-4): the catalog a
+    /// collection, its base and its owner are read from.
+    wal_context: Arc<super::WalContext>,
 }
 
 /// Backwards-compat alias for [`WalRecoveryStats`].
@@ -97,6 +100,7 @@ impl Clone for RecoveryManager {
             recovery_mode: self.recovery_mode,
             stats: self.stats.clone(),
             local_wal_dir: self.local_wal_dir.clone(),
+            wal_context: self.wal_context.clone(),
         }
     }
 }
@@ -105,6 +109,7 @@ impl Clone for RecoveryManager {
 impl RecoveryManager {
     /// Create a new recovery manager with direct-to-storage recovery
     pub fn new(
+        wal_context: Arc<super::WalContext>,
         config: crate::storage::persistence::write_ahead_log::config::WALConfig,
         _wal_behavior: Arc<crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper>,
         filesystem_factory: Arc<crate::storage::persistence::filesystem::FilesystemFactory>,
@@ -149,6 +154,7 @@ impl RecoveryManager {
         ));
 
         Self {
+            wal_context,
             disk_manager,
             storage_engines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             flush_coordinator: Arc::new(WALFlushCoordinator::new()), // Flush coordinator is internal to recovery
@@ -269,6 +275,7 @@ impl RecoveryManager {
             let flush_coordinator = self.flush_coordinator.clone();
             let recovery_mode = self.recovery_mode;
             let local_wal_dir = self.local_wal_dir.clone();
+            let wal_context = self.wal_context.clone();
 
             // Execute recovery task through thread pool
             let task = thread_pool.execute_recovery_task("recover_collection", async move {
@@ -278,6 +285,7 @@ impl RecoveryManager {
                 );
 
                 let result = Self::recover_collection_internal(
+                    &wal_context,
                     &collection_id_clone,
                     disk_manager,
                     storage_engines,
@@ -388,6 +396,7 @@ impl RecoveryManager {
     /// Returns WalRecoveryStats with detailed recovery information
     pub async fn recover_collection(&self, collection_id: &str) -> Result<WalRecoveryStats> {
         let (vectors_recovered, files_recovered) = Self::recover_collection_internal(
+            &self.wal_context,
             collection_id,
             self.disk_manager.clone(),
             self.storage_engines.clone(),
@@ -423,6 +432,7 @@ impl RecoveryManager {
         progress_callback: Option<RecoveryProgressCallback>,
     ) -> Result<u64> {
         let (vectors_recovered, files_recovered) = Self::recover_collection_internal(
+            &self.wal_context,
             collection_id,
             self.disk_manager.clone(),
             self.storage_engines.clone(),
@@ -446,6 +456,7 @@ impl RecoveryManager {
 
     /// Internal collection recovery logic (can be called from parallel tasks)
     async fn recover_collection_internal(
+        wal_context: &Arc<super::WalContext>,
         collection_id: &str,
         disk_manager: Arc<WriteAheadLogDiskManager>,
         storage_engines: Arc<tokio::sync::RwLock<HashMap<String, Arc<dyn UnifiedStorageFormat>>>>,
@@ -460,6 +471,7 @@ impl RecoveryManager {
         );
 
         Self::recover_collection_authoritative(
+            wal_context,
             collection_id,
             disk_manager.clone(),
             storage_engines.clone(),
@@ -473,6 +485,7 @@ impl RecoveryManager {
     /// Every log file of a collection, wherever it lies, with what the catalog and the
     /// manifest say about it.
     async fn collection_log(
+        wal_context: &Arc<super::WalContext>,
         collection_id: &str,
         disk_manager: &Arc<WriteAheadLogDiskManager>,
         local_wal_dir: Option<&str>,
@@ -491,12 +504,12 @@ impl RecoveryManager {
         // (restart data loss: "0 vectors from 0 files" with the .bcwal on disk).
         // List every candidate base — the catalog assignment, every distinct
         // manifest storage_url, and the configured base — and union the results.
-        let collection =
-            crate::storage::persistence::write_ahead_log::list_collections_from_catalog()
-                .await
-                .into_iter()
-                .map(|meta| meta.collection)
-                .find(|collection| collection.id == collection_id);
+        let collection = wal_context
+            .list_collections_from_catalog()
+            .await
+            .into_iter()
+            .map(|meta| meta.collection)
+            .find(|collection| collection.id == collection_id);
         let catalog_base = collection
             .as_ref()
             .and_then(|collection| collection.storage_assignment.as_ref())
@@ -521,9 +534,15 @@ impl RecoveryManager {
         })
     }
 
+    /// The log state of the engine this recovery belongs to (TD-EMB-4).
+    pub(super) fn wal_context(&self) -> &Arc<super::WalContext> {
+        &self.wal_context
+    }
+
     /// Whether the collection's log holds a file that no segment has yet. Changes nothing.
     pub(crate) async fn has_unapplied_files(&self, collection_id: &str) -> Result<bool> {
         let log = Self::collection_log(
+            &self.wal_context,
             collection_id,
             &self.disk_manager,
             self.local_wal_dir.as_deref(),
@@ -546,6 +565,7 @@ impl RecoveryManager {
     }
 
     async fn recover_collection_authoritative(
+        wal_context: &Arc<super::WalContext>,
         collection_id: &str,
         disk_manager: Arc<WriteAheadLogDiskManager>,
         storage_engines: Arc<tokio::sync::RwLock<HashMap<String, Arc<dyn UnifiedStorageFormat>>>>,
@@ -562,7 +582,7 @@ impl RecoveryManager {
             collection,
             manifest_entries,
             files: listed,
-        } = Self::collection_log(collection_id, &disk_manager, local_wal_dir).await?;
+        } = Self::collection_log(wal_context, collection_id, &disk_manager, local_wal_dir).await?;
         if listed.is_empty() {
             return Ok((0, 0));
         }
@@ -787,6 +807,7 @@ impl RecoveryManager {
             allow(unused_variables, reason = "only the deletion vectors read the paths")
         )]
         let result = Self::flush_recovered_range(
+            wal_context,
             collection_id,
             vectors.clone(),
             batch_ids,
@@ -1029,6 +1050,7 @@ impl RecoveryManager {
     /// Recover a single WAL file (public API)
     async fn recover_file(&self, file_info: &WalFileInfo) -> Result<u64> {
         Self::recover_file_internal(
+            &self.wal_context,
             file_info,
             &self.disk_manager,
             &self.storage_engines,
@@ -1039,6 +1061,7 @@ impl RecoveryManager {
 
     /// Internal file recovery logic (can be called from parallel tasks)
     async fn recover_file_internal(
+        wal_context: &Arc<super::WalContext>,
         file_info: &WalFileInfo,
         disk_manager: &Arc<WriteAheadLogDiskManager>,
         storage_engines: &Arc<tokio::sync::RwLock<HashMap<String, Arc<dyn UnifiedStorageFormat>>>>,
@@ -1083,6 +1106,7 @@ impl RecoveryManager {
         // Pass recovered vectors to flush coordinator
         // It will use the storage engine's do_flush method properly.
         let flush_result = Self::flush_recovered_vectors(
+            wal_context,
             file_info,
             vectors,
             disk_manager,
@@ -1149,6 +1173,7 @@ impl RecoveryManager {
     }
 
     async fn flush_recovered_range(
+        wal_context: &Arc<super::WalContext>,
         collection_id: &str,
         vectors: Vec<proximadb_records::ProximaRecord>,
         batch_ids: Vec<BatchId>,
@@ -1162,7 +1187,7 @@ impl RecoveryManager {
             anyhow::anyhow!("No storage engine registered for collection {collection_id}")
         })?;
         let (collection_config, owner) =
-            Self::recovery_collection_config(collection_id, storage_url)
+            Self::recovery_collection_config(wal_context, collection_id, storage_url)
                 .await
                 .map(|(collection, owner)| (Some(collection), owner))
                 .unwrap_or_default();
@@ -1206,10 +1231,14 @@ impl RecoveryManager {
     /// catalog does not know has no owner at all (`None`, so its flush is the
     /// operator line's `ownerless_collection`).
     async fn recovery_collection_config(
+        wal_context: &Arc<super::WalContext>,
         collection_id: &str,
         storage_url: &str,
     ) -> Option<(crate::proto::proximadb_v1::Collection, Option<String>)> {
-        if let Some(meta) = super::resolve_collection_meta_by_id_from_catalog(collection_id).await {
+        if let Some(meta) = wal_context
+            .resolve_collection_meta_by_id_from_catalog(collection_id)
+            .await
+        {
             let owner = proximadb_tenant::effective_owner(&meta.collection);
             return Some((meta.collection, owner));
         }
@@ -1265,6 +1294,7 @@ impl RecoveryManager {
 
     /// Flush recovered vectors to storage engine
     async fn flush_recovered_vectors(
+        wal_context: &Arc<super::WalContext>,
         file_info: &WalFileInfo,
         vectors: Vec<proximadb_records::ProximaRecord>,
         _disk_manager: &Arc<WriteAheadLogDiskManager>,
@@ -1282,7 +1312,7 @@ impl RecoveryManager {
         })?;
 
         let (collection_config, owner) =
-            Self::recovery_collection_config(&file_info.collection_id, storage_url)
+            Self::recovery_collection_config(wal_context, &file_info.collection_id, storage_url)
                 .await
                 .map(|(collection, owner)| (Some(collection), owner))
                 .unwrap_or_default();
@@ -1414,6 +1444,7 @@ impl ParallelRecoveryManager {
         );
 
         let recovery_manager = Arc::new(RecoveryManager::new(
+            Arc::new(super::WalContext::new()),
             config,
             wal_behavior,
             filesystem_factory,
@@ -1504,6 +1535,7 @@ impl ParallelRecoveryManager {
 
                 for file_info in chunk {
                     match RecoveryManager::recover_file_internal(
+                        &recovery_manager.wal_context,
                         &file_info,
                         &recovery_manager.disk_manager,
                         &recovery_manager.storage_engines,
@@ -1646,8 +1678,12 @@ mod tests {
                 crate::storage::memtable::MemtableConfig::default(),
             ),
         );
-        let recovery_manager =
-            RecoveryManager::new(config, wal_behavior, filesystem_factory.clone());
+        let recovery_manager = RecoveryManager::new(
+            std::sync::Arc::new(super::WalContext::new()),
+            config,
+            wal_behavior,
+            filesystem_factory.clone(),
+        );
 
         (disk_manager, flush_coordinator, recovery_manager, temp_dir)
     }
@@ -1783,8 +1819,7 @@ mod tests {
         }
         let manager = Arc::new(crate::catalog::CatalogManager::new());
         manager.register(catalog).await.unwrap();
-        let slot = super::super::get_global_catalog();
-        let previous = slot.write().await.replace(manager);
+        recovery_manager.wal_context().set_catalog(manager).await;
 
         // Recover the collection (should go to storage engine)
         let recovered = recovery_manager
@@ -1830,7 +1865,6 @@ mod tests {
             num_workers: 2,
         };
         let result = parallel.recover_collection_parallel(collection_id).await;
-        *slot.write().await = previous;
         assert_eq!(result.unwrap(), 1, "the per-file worker reached do_flush");
         let hints = flush_hints.lock().await;
         assert_eq!(hints.len(), 2);
@@ -2003,7 +2037,12 @@ mod tests {
                 .await
                 .expect("filesystem factory"),
         );
-        let manager = RecoveryManager::new(config, wal_behavior, filesystem);
+        let manager = RecoveryManager::new(
+            std::sync::Arc::new(super::WalContext::new()),
+            config,
+            wal_behavior,
+            filesystem,
+        );
         assert_eq!(manager.local_wal_dir.as_deref(), Some("file:///waldisk"));
 
         let bases = RecoveryManager::wal_candidate_bases(
@@ -2181,7 +2220,12 @@ mod tests {
                 crate::storage::memtable::MemtableConfig::default(),
             ),
         );
-        let recovery_manager = RecoveryManager::new(config, wal_behavior, filesystem.clone());
+        let recovery_manager = RecoveryManager::new(
+            std::sync::Arc::new(super::WalContext::new()),
+            config,
+            wal_behavior,
+            filesystem.clone(),
+        );
         assert_eq!(
             recovery_manager.local_wal_dir.as_deref(),
             Some(new_root.as_str()),
@@ -2391,6 +2435,7 @@ mod tests {
         // The catalog does not resolve this collection in a unit test, so this
         // drives exactly the minimal-config fallback the residual describes.
         RecoveryManager::flush_recovered_vectors(
+            &std::sync::Arc::new(super::WalContext::new()),
             &file_info,
             Vec::new(),
             &disk_manager,

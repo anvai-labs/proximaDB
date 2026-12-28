@@ -158,17 +158,16 @@ impl CollectionPathResolver for ConfigFallbackResolver {
 /// `get_collection_storage_url` placeholder — the catalog as the single source
 /// of truth for storage location. (No `CollectionService` dependency: the
 /// schema→assignment mapping `collection_from_catalog_schema` is storage-layer.)
-pub struct CatalogResolver;
-
-impl CatalogResolver {
-    pub fn new() -> Self {
-        Self
-    }
+pub struct CatalogResolver {
+    /// The log state of the engine whose catalog is read (TD-EMB-4).
+    wal_context: std::sync::Arc<crate::storage::persistence::write_ahead_log::WalContext>,
 }
 
-impl Default for CatalogResolver {
-    fn default() -> Self {
-        Self::new()
+impl CatalogResolver {
+    pub fn new(
+        wal_context: std::sync::Arc<crate::storage::persistence::write_ahead_log::WalContext>,
+    ) -> Self {
+        Self { wal_context }
     }
 }
 
@@ -179,10 +178,9 @@ impl CollectionPathResolver for CatalogResolver {
     }
 
     async fn resolve_base_location(&self, collection_id: &str) -> Result<String> {
-        let collection =
-            crate::storage::persistence::write_ahead_log::resolve_collection_from_catalog(
-                collection_id,
-            )
+        let collection = self
+            .wal_context
+            .resolve_collection_from_catalog(collection_id)
             .await
             .ok_or_else(|| {
                 anyhow::anyhow!("CatalogResolver: collection {collection_id} not found in catalog")
@@ -213,13 +211,11 @@ impl CollectionPathResolver for CatalogResolver {
     }
 
     async fn collection_exists(&self, collection_id: &str) -> Result<bool> {
-        Ok(
-            crate::storage::persistence::write_ahead_log::resolve_collection_from_catalog(
-                collection_id,
-            )
+        Ok(self
+            .wal_context
+            .resolve_collection_from_catalog(collection_id)
             .await
-            .is_some(),
-        )
+            .is_some())
     }
 }
 

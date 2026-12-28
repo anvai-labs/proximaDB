@@ -344,8 +344,13 @@ mod tests {
         let temp_dir = TempDir::new()?;
         let wal_config = crate::storage::persistence::write_ahead_log::WALConfig::default();
         let wal_manager = Arc::new(
-            crate::storage::persistence::write_ahead_log::WriteAheadLogManager::new(wal_config)
-                .await?,
+            crate::storage::persistence::write_ahead_log::WriteAheadLogManager::new(
+                std::sync::Arc::new(
+                    crate::storage::persistence::write_ahead_log::WalContext::new(),
+                ),
+                wal_config,
+            )
+            .await?,
         );
 
         let metadata_url = format!("file://{}", temp_dir.path().join("metadata").display());

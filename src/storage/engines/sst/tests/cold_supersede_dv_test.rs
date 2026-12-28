@@ -118,7 +118,13 @@ mod tests {
         let metadata_url = format!("file://{}", temp_dir.path().join("metadata").display());
         config.storage.metadata_url = metadata_url.clone();
 
-        let wal_manager = Arc::new(WriteAheadLogManager::new(WALConfig::default()).await?);
+        let wal_manager = Arc::new(
+            WriteAheadLogManager::new(
+                Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new()),
+                WALConfig::default(),
+            )
+            .await?,
+        );
         let catalog_manager = Arc::new(crate::catalog::CatalogManager::new());
         catalog_manager
             .create_native_catalog("default", &metadata_url)
