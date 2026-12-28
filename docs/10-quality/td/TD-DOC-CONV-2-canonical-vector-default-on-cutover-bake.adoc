@@ -41,6 +41,11 @@
 . *Production widen/watch*, then retire the legacy `document_wal` write path once all collections are
   converged — see TD-DOC-RETIRE-1.
 
+* The document query over the canonical record route scans at most `CANONICAL_DOC_SCAN_LIMIT` (100,000) records of a
+  collection and writes a warning when it stops there (`src/storage/document/service.rs`). The federated source asks for every
+  row and returns what that call gives, so its answer has fewer rows without an error. Read on 2026-12-28; a run with 100,001
+  documents of a collection on that route is in progress (TD-FEDCAP-1).
+
 == Constraints
 
 * **Mixed-read-safe, no flag-day.** Old (legacy `document_wal`) and new (vector store) coexist,

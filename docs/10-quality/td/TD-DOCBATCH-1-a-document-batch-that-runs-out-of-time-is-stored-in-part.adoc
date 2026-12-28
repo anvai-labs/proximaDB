@@ -1,0 +1,40 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-DOCBATCH-1: a document batch that runs out of time is stored in part
+
+[cols="1,3", options="header"]
+|===
+| Status | **Open** (filed 2026-12-28). Seen once, in a debug build.
+| Priority | **For the next release.** To be set by a run with a release build and a small batch.
+| Component | `crates/platform/proximadb-api/src/rest/canonical/document.rs` (`batch_insert_documents`)
+| Relates to | TD-FEDCAP-1, TD-DOC-CONV-2
+|===
+
+== What was seen (2026-12-28)
+
+`POST /api/v2/document-collections/cap/documents/batch` with 2,000 documents, each of one small field, on a server built in
+the debug profile from 22a9a7e08 with the change of TD-FEDCAP-1. `cap` is also a vector collection, so its documents are
+written through the canonical record route.
+
+* The server answered 408 after about 30 seconds, with an empty body.
+* 1,950 of the 2,000 documents were stored: `GET /api/v2/document-collections/cap/documents` answered `total_count` 1950,
+  and `COUNT(*)` over `DOCUMENT_QUERY('cap')` said 1950.
+* The API timeout of that server was 300 seconds, so the 408 did not come from it; what answered the 408 was not found.
+
+== Write rate on that route
+
+About 65 documents a second in that build (1,950 in 30 seconds). On the legacy document path the same kind of document was
+stored at about 190 a second (100,001 in 537 seconds, batches of 2,000, a debug server built from 0e04e168f).
+
+== What is wrong, by reading
+
+`batch_insert_documents` writes the documents one after another and answers `inserted` and `failed` as counts. When the
+request ends before the last one, the client is told that the request failed, and the part that is stored stays. A client
+that sends the batch again writes that part twice, and a client that does not send it again has a batch whose end it does
+not know. The answer of a batch that partly fails names no document either (`DocBatchInsertResponse`: counts only).
+
+== Direction
+
+. A run with a release build and a batch of ordinary size, to learn whether a caller can reach this at all.
+. The batch is all or nothing, or an answer that ran out of time names the documents that were stored.
+. A limit on the size of one batch that the route states in its answer.
