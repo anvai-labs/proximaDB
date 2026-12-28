@@ -7401,11 +7401,12 @@ impl SqlFrontendParser {
                     primary_key = true;
                     nullable = false;
                 }
-                // Dropping one would create a table without what it asks for.
+                // Dropping one would create a table without what it asks for. The
+                // message names the option and sends the reader nowhere: a form that
+                // looks like it would work is not enforced in every statement.
                 other => {
                     return Err(anyhow!(
-                        "0A000: column \"{name}\": {other} is not supported on a column; \
-                         write UNIQUE, CHECK and FOREIGN KEY as constraints of the table"
+                        "0A000: column \"{name}\": {other} is not supported on a column"
                     ));
                 }
             }
