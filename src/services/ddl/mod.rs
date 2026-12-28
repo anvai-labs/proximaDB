@@ -1507,8 +1507,10 @@ impl DdlService {
                 _ => None,
             })
             .collect();
-        // A change that is refused rewrites nothing.
+        // A change that is refused rewrites nothing: the schema the statement makes is
+        // built on a copy first, with the function that applies it for real.
         let (evolution, added) = self.build_schema_evolution(changes, &schema)?;
+        let evolved = proximadb_catalog::schema::apply_evolution(&schema, &evolution)?;
         if !added.is_empty() {
             let mut evolved = schema.clone();
             evolved.columns.extend(added.iter().cloned());
