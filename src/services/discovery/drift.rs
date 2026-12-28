@@ -251,9 +251,10 @@ mod tests {
     async fn watcher() -> (Arc<DriftWatcher>, Arc<DiscoveryRegistry>) {
         // consider_with_writes never touches the manifest, so an empty in-memory
         // catalog suffices for the pure threshold/coalescing core.
-        let coordinator = Arc::new(SnapshotPublishCoordinator::new(Arc::new(
-            CatalogManager::new(),
-        )));
+        let coordinator = Arc::new(SnapshotPublishCoordinator::new(
+            Arc::new(CatalogManager::new()),
+            std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new()),
+        ));
         let registry = Arc::new(DiscoveryRegistry::new());
         let service = Arc::new(DiscoveryService::new(registry.clone(), coordinator.clone()));
         // Threshold = 10 record writes.
@@ -417,9 +418,10 @@ mod tests {
     /// watcher unable to pick up a new collection.
     #[tokio::test]
     async fn sweep_targets_include_internal_catalog_ids() {
-        let coordinator = Arc::new(SnapshotPublishCoordinator::new(Arc::new(
-            CatalogManager::new(),
-        )));
+        let coordinator = Arc::new(SnapshotPublishCoordinator::new(
+            Arc::new(CatalogManager::new()),
+            std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new()),
+        ));
         let service = Arc::new(DiscoveryService::new(
             Arc::new(DiscoveryRegistry::new()),
             coordinator.clone(),
@@ -434,9 +436,10 @@ mod tests {
 
     #[tokio::test]
     async fn same_named_collections_have_independent_drift_jobs() {
-        let coordinator = Arc::new(SnapshotPublishCoordinator::new(Arc::new(
-            CatalogManager::new(),
-        )));
+        let coordinator = Arc::new(SnapshotPublishCoordinator::new(
+            Arc::new(CatalogManager::new()),
+            std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new()),
+        ));
         let service = Arc::new(DiscoveryService::new(
             Arc::new(DiscoveryRegistry::new()),
             coordinator.clone(),

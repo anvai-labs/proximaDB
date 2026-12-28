@@ -223,7 +223,10 @@ mod tests {
         schema.object_id = Some(COLLECTION_ID.parse().unwrap());
         catalog.create_table(&identifier, schema).await.unwrap();
 
-        let coordinator = Arc::new(SnapshotPublishCoordinator::new(manager));
+        let coordinator = Arc::new(SnapshotPublishCoordinator::new(
+            manager,
+            std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new()),
+        ));
         let registry = Arc::new(DiscoveryRegistry::new());
         let executor = Arc::new(DiscoveryJobExecutor::new(
             registry.clone(),
