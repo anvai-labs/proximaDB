@@ -12,8 +12,7 @@
 //!   3. asserts a SECOND recluster job appears and completes *on its own* — the
 //!      flywheel: writes -> drift -> on_signal -> recluster -> republish.
 //!
-//! Shared pg_server harness (one ProximaDB boot per process — the global WAL
-//! manifest is a process singleton).
+//! Shared pg_server harness (one ProximaDB boot per process).
 
 use std::time::{Duration, Instant};
 

@@ -177,10 +177,7 @@ async fn discovery_dedup_and_recluster_e2e() {
     } // for engine
 
     // ── Recluster phase — runs against the SAME server. There is one ProximaDB
-    // boot per process on purpose: the global WAL manifest is a process-wide
-    // singleton (`manifest::init` is a no-op once set), so a second boot in the
-    // same test binary would silently reuse the first server's manifest and read
-    // an empty/stale collection. Insert enough varied vectors to cluster and
+    // boot in this test. Insert enough varied vectors to cluster and
     // assert the recluster pass reports cluster-quality metrics.
     //
     // PRE-EXISTING DEFECT (NOT caused by the ADR-093 S2 change): the recluster

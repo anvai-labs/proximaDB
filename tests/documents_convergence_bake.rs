@@ -22,7 +22,7 @@
 //!   4. Restart recovery    — a populated canonical collection recovers fully from the vector WAL
 //!                            after a full restart; measures recovery time + count. (TD criterion 5)
 //!
-//! One ProximaDB boot per test process (WAL manifest is a set-once singleton); nextest isolates
+//! One ProximaDB boot per test process; nextest isolates
 //! each test in its own process, so the per-test env gate + boot are isolated.
 //!
 //!   PROXIMADB_DOC_CANONICAL_VECTOR is set per-test via GateGuard (do NOT set it globally).
