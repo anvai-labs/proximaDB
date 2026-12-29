@@ -115,8 +115,9 @@ gates it. This keeps "shredded value == tail value" and "tail is source of truth
 relational schema, so documents are exposed as a SQL relation (a `documents(collection)` table
 function, ADR-053 cross-modal) whose filters/projection push into a **PAX-native scan → Arrow
 `RecordBatch`** (ADR-052 / TD-OLAP-1) — filtered scans and aggregation run data-local in the engine
-via `ComputeScheduler::route_select`, retiring the in-memory bounded-scan
-(`CANONICAL_DOC_SCAN_LIMIT`) path. Point-get and vector search keep their PAX-native paths.
+via `ComputeScheduler::route_select`, retiring the in-memory whole-collection scan
+(its bound of 100,000 records was lifted on 2026-12-29; TD-DOC-CONV-2). Point-get and vector search
+keep their PAX-native paths.
 
 This is the co-design win: one format gives documents *shredded columnar metadata + optional vectors +
 a dynamic tail* under a single metered, tenant-isolated, ranged-read substrate that is both

@@ -244,6 +244,9 @@ struct MockRecordRoute {
     /// with `Debug` (TD-METERDIR-1 step 14): lets a test assert which tenant a
     /// document collection was created for.
     provision_tenants: std::sync::Mutex<HashMap<String, String>>,
+    /// The count of records each scan asked for, in order: a test can say that the
+    /// store asked for every record, not only for more than it holds.
+    scan_limits: std::sync::Mutex<Vec<usize>>,
 }
 
 #[async_trait::async_trait]
@@ -281,6 +284,10 @@ impl proximadb_runtime::RecordRoutePort for MockRecordRoute {
         limit: usize,
         _tenant: Option<&str>,
     ) -> anyhow::Result<Vec<proximadb_records::ProximaRecord>> {
+        self.scan_limits
+            .lock()
+            .expect("mock route lock")
+            .push(limit);
         let store = self.store.lock().expect("mock route lock");
         let mut records: Vec<_> = store
             .get(collection_id)
@@ -2078,7 +2085,7 @@ async fn a_failed_local_document_write_is_not_persisted_later() {
 }
 
 // =========================================================================
-// The scan of the canonical record route stops at 100,000 records (TD-DOC-CONV-2)
+// A document query and an aggregate over the canonical record route (TD-DOC-CONV-2)
 // =========================================================================
 
 /// Put `documents` documents and `vectors` other records of `collection` on the route, as the
@@ -2177,6 +2184,63 @@ async fn a_document_query_over_the_record_route_reads_the_whole_collection() {
         .await
         .expect("the query past the end");
     assert!(past.documents.is_empty());
+}
+
+/// The aggregate path reads through the same call as the query, so it counts every document too;
+/// and both ask the route for every record, not for a number that is merely large.
+#[tokio::test]
+async fn an_aggregate_over_the_record_route_counts_the_whole_collection() {
+    use crate::proto::proximadb_v1::{
+        Aggregation, AggregationStage, AggregationType, GroupStage, aggregation_stage,
+    };
+
+    let _gate = GateGuard::on("cap_route");
+    let svc = service_with_collection("cap_route").await;
+    let route = Arc::new(MockRecordRoute::default());
+    svc.set_record_route(route.clone());
+    records_on_the_route(&route, "cap_route", 100_001, 1).await;
+    route.scan_limits.lock().expect("mock route lock").clear();
+
+    let count = AggregationStage {
+        stage: Some(aggregation_stage::Stage::Group(GroupStage {
+            key: "title".to_string(),
+            aggregations: vec![Aggregation {
+                output_field: "count".to_string(),
+                r#type: AggregationType::Count as i32,
+                input_path: "*".to_string(),
+            }],
+        })),
+    };
+    let answer = svc
+        .aggregate_documents("cap_route", None, vec![count])
+        .await
+        .expect("the aggregate");
+    assert_eq!(answer.results.len(), 1, "one group");
+    let counted = answer.results[0].fields.get("count");
+    assert!(
+        matches!(
+            counted,
+            Some(SqlValue {
+                value: Some(sql_value::Value::Int64Value(100_001))
+            })
+        ),
+        "the aggregate counts every document: {counted:?}"
+    );
+
+    let every = DocumentQueryParams {
+        limit: 200_000,
+        ..Default::default()
+    };
+    let answer = svc
+        .query_documents("cap_route", every)
+        .await
+        .expect("the query");
+    assert_eq!(answer.documents.len(), 100_001, "every document");
+    assert_eq!(
+        *route.scan_limits.lock().expect("mock route lock"),
+        vec![usize::MAX; 2],
+        "the aggregate and the query each ask the route for every record"
+    );
 }
 
 /// The controls of the test above: a collection under the limit and one exactly at it are
