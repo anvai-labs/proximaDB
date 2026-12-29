@@ -15,7 +15,11 @@ class TenantIngressTest(unittest.TestCase):
         source = read(path)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(guard.main(), 0)
-        for call in ("self.spawn_flight(", ".with_tenant_deployment_mode("):
+        for call in (
+            "self.spawn_flight(",
+            "self.spawn_postgres_server(",
+            ".with_tenant_deployment_mode(",
+        ):
             pieces = source.split(call)
             self.assertGreater(len(pieces), 1)
             for i in range(1, len(pieces)):

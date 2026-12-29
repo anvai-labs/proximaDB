@@ -90,10 +90,12 @@ def main() -> int:
         for name in ("start", "start_with_cluster"):
             if "self.spawn_flight(" not in function_body(multi_server, name):
                 errors.append(f"{name} skips the shared Flight listener")
+        shared_pg = function_body(multi_server, "spawn_postgres_server", asynchronous=True)
+        if "server.with_tenant_deployment_mode(tenant_deployment_mode)" not in shared_pg:
+            errors.append("shared pgwire listener drops tenant deployment mode")
         for name in ("start", "start_unified"):
-            body = function_body(multi_server, name)
-            if "server.with_tenant_deployment_mode(tenant_deployment_mode)" not in body:
-                errors.append(f"{name} drops pgwire tenant deployment mode")
+            if "self.spawn_postgres_server(" not in function_body(multi_server, name):
+                errors.append(f"{name} skips the shared pgwire listener")
         unified = function_body(multi_server, "start_unified")
         if ".with_tenant_deployment_mode(self.tenant_deployment_mode.clone())" not in unified:
             errors.append("unified Flight listener drops tenant deployment mode")
