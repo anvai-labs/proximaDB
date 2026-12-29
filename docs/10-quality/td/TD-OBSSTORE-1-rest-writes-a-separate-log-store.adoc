@@ -38,5 +38,7 @@ Observed again on 2026-12-27 through `POST /api/v2/query` with a namespace that 
 A federated `LOGS` source reads 1,000 rows of the last hour and no more, whatever the statement says, and answers
 with a success: seen on 2026-12-28 in process with 1,001 rows, where 1,000 came back. The store's call
 (`query_logs`) takes a time range and a limit, no offset and no cursor, so the source cannot read on.
+`TRACES` reads 100 rows of the same hour, and `METRICS` starts one hour before the query as well, whatever the statement says
+about `timestamp` (`execute_observability_query`).
 `a_log_source_is_read_to_the_end_of_what_the_statement_needs` in `src/query/federated/tests.rs` is red and ignored
 until a read can be continued.

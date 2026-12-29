@@ -1089,8 +1089,9 @@ async fn a_document_source_is_answered_whole_over_http_e2e() {
     let (status, text) = send("/api/v2/document-collections".into(), json!({"name": name})).await;
     assert!(status < 300, "{status}: {text}");
     const TOTAL: usize = 10_001;
-    for start in (0..TOTAL).step_by(2_000) {
-        let documents: Vec<_> = (start..(start + 2_000).min(TOTAL))
+    // Batches of 500: about 2.5 s each on a debug server, well inside the 30 s request timeout.
+    for start in (0..TOTAL).step_by(500) {
+        let documents: Vec<_> = (start..(start + 500).min(TOTAL))
             .map(|i| json!({"id": format!("d{i:05}"), "document": {"n": i}}))
             .collect();
         let path = format!("/api/v2/document-collections/{name}/documents/batch");

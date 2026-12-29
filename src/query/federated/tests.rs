@@ -3034,6 +3034,17 @@ async fn a_document_source_asks_the_store_for_what_the_statement_can_use() {
             1,
             vec![("these rows", 0)],
         ),
+        // A limit past the store's largest count is every row, not a small number after narrowing.
+        (
+            format!("SELECT id FROM {source} LIMIT 4294967297"),
+            30,
+            vec![("every row", 0)],
+        ),
+        (
+            format!("SELECT id FROM {source} LIMIT 4294967290 OFFSET 10"),
+            20,
+            vec![("every row", 0)],
+        ),
     ] {
         assert_eq!(
             document_reads(&ctx, &service, &sql).await,
@@ -3041,6 +3052,17 @@ async fn a_document_source_asks_the_store_for_what_the_statement_can_use() {
             "{sql}"
         );
     }
+    document_reads(
+        &ctx,
+        &service,
+        &format!("SELECT id FROM {source} LIMIT 4294967297"),
+    )
+    .await;
+    assert_eq!(
+        *service.reads.lock().expect("the mock's reads"),
+        vec![(u32::MAX as usize, 0)],
+        "a limit past the store's count asks for the store's largest count"
+    );
     // The count asked for is the limit and the offset together.
     for (sql, asked) in [
         (format!("SELECT id FROM {source} LIMIT 10"), vec![(10, 0)]),

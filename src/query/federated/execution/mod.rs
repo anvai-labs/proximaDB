@@ -282,10 +282,7 @@ impl FederatedExecutor {
                     target,
                     model_type,
                     predicates,
-                } => {
-                    self.execute_scan(target, model_type, predicates, demand)
-                        .await
-                }
+                } => self.execute_scan(target, model_type, predicates).await,
                 PlanNodeType::VectorSearch {
                     collection,
                     top_k,
@@ -441,7 +438,6 @@ impl FederatedExecutor {
         target: &str,
         model_type: &ModelType,
         predicates: &[super::optimizer::Predicate],
-        demand: Option<usize>,
     ) -> Result<FederatedExecutionResult> {
         match model_type {
             ModelType::Document => {
@@ -475,8 +471,8 @@ impl FederatedExecutor {
                     })
                 };
 
-                // The conditions are the store's filter, so the rows that come back are the rows used.
-                self.read_documents(target, doc_filter, None, demand).await
+                // The planner builds no document scan today; if it does, the rows are read whole.
+                self.read_documents(target, doc_filter, None, None).await
             }
 
             ModelType::Graph => {
@@ -1209,7 +1205,14 @@ impl FederatedExecutor {
 
         let storage_key = Self::request_key(collection, proximadb_tenant::scoped_resource_key)?;
         let documents = doc_store
-            .query_documents(&storage_key, doc_filter, demand.unwrap_or(EVERY_ROW), 0)
+            // The store takes a `u32` count and narrows a larger one, so a limit past every row is
+            // cut to every row here, where the narrowing cannot turn it into a small number.
+            .query_documents(
+                &storage_key,
+                doc_filter,
+                demand.map_or(EVERY_ROW, |rows| rows.min(EVERY_ROW)),
+                0,
+            )
             .await?;
 
         if documents.is_empty() {

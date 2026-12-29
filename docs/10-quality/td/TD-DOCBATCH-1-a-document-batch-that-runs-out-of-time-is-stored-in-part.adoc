@@ -19,7 +19,9 @@ written through the canonical record route.
 * The server answered 408 after about 30 seconds, with an empty body.
 * 1,950 of the 2,000 documents were stored: `GET /api/v2/document-collections/cap/documents` answered `total_count` 1950,
   and `COUNT(*)` over `DOCUMENT_QUERY('cap')` said 1950.
-* The API timeout of that server was 300 seconds, so the 408 did not come from it; what answered the 408 was not found.
+* The 408 is the REST layer's request timeout, 30 seconds by default (`TimeoutConfig::default` and
+  `create_timeout_layer` in `crates/platform/proximadb-network-middleware/src/timeout.rs`), not the API timeout of 300 seconds
+  of that server's configuration.
 
 == Write rate on that route
 

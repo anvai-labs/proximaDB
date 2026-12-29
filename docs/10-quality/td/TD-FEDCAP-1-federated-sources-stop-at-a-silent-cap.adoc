@@ -37,13 +37,14 @@ this resolution and are filed under "Where the rest is".
 
 The executor hands down how many rows the statement can use (`execute_node_for`), and the source asks the store once for that many:
 
-* `LIMIT n OFFSET m` reads n + m rows, through projections.
+* `LIMIT n OFFSET m` reads n + m rows, through projections; a limit past the store's largest count is cut to every row,
+  because the store narrows the count and a narrowed large number would be a small one.
 * With no `LIMIT`, or with a filter, a sort, a join, an aggregate or `DISTINCT` between the source and the `LIMIT`, the source
   reads every row.
 * `LIMIT 0` reads none.
 
-The scan of a document table reads through the same function and takes the same count: its conditions are the store's own
-filter.
+The planner builds no scan of a document table today (`TargetModelType::DocumentCollection` is never made), so that branch
+of the table-scan node is not reached; it reads through the same function with no limit.
 
 `ORDER BY` holds the whole source for the sort, with a `LIMIT` after it as well as without one. A query without `LIMIT` over
 a document collection answers with every row, where it answered with the first 10,000.
