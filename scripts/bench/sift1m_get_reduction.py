@@ -3208,9 +3208,12 @@ def ingest(
     )
 
 
-def query_grid(nprobes: str, shortlists: str, top_ks: str, states: str) -> list[dict]:
+def query_grid(
+    nprobes: str, shortlists: str, top_ks: str, states: str, clients: str = "1"
+) -> list[dict]:
     """The points of ``--grid-*``: every combination, in the order given.
-    ``default`` leaves the setting out of the request."""
+    ``default`` leaves the setting out of the request. ``clients`` lists the
+    numbers of clients that send at once."""
 
     def values(raw: str, flag: str, default_allowed: bool = True) -> list[int | None]:
         parsed: list[int | None] = []
@@ -3230,10 +3233,12 @@ def query_grid(nprobes: str, shortlists: str, top_ks: str, states: str) -> list[
         raise SystemExit("--grid-states takes warm, cold or both")
     probes = values(nprobes, "--grid-nprobe")
     multipliers = values(shortlists, "--grid-shortlist")
+    client_counts = values(clients, "--grid-clients", default_allowed=False)
     return [
         {
             "state": state,
             "top_k": top_k,
+            "clients": client_count,
             "settings": {
                 key: value
                 for key, value in (("nprobe", nprobe), ("shortlist_multiplier", multiplier))
@@ -3242,6 +3247,7 @@ def query_grid(nprobes: str, shortlists: str, top_ks: str, states: str) -> list[
         }
         for state in state_names
         for top_k in values(top_ks, "--grid-top-k", default_allowed=False)
+        for client_count in client_counts
         for nprobe in probes
         for multiplier in multipliers
     ]
@@ -3569,6 +3575,13 @@ def main() -> int:
     )
     parser.add_argument("--grid-top-k", help="the grid's top_k values; 10 when not given")
     parser.add_argument(
+        "--grid-clients",
+        help=(
+            "the grid's numbers of clients that send at once, for example 1,2,4,8; "
+            "each point is measured for each; 1 when not given"
+        ),
+    )
+    parser.add_argument(
         "--grid-states",
         help=(
             "warm: the disk cache as the ingest server left it, restored for each "
@@ -3795,8 +3808,15 @@ def main() -> int:
             args.grid_shortlist or "default",
             args.grid_top_k or "10",
             args.grid_states or "warm,cold",
+            args.grid_clients or "1",
         )
-        if args.grid_nprobe or args.grid_shortlist or args.grid_top_k or args.grid_states
+        if (
+            args.grid_nprobe
+            or args.grid_shortlist
+            or args.grid_top_k
+            or args.grid_states
+            or args.grid_clients
+        )
         else []
     )
     if args.default_coalescing and any(
@@ -4602,7 +4622,9 @@ def main() -> int:
         }
         # The three phase sweeps share every argument except the window and
         # name; one closure keeps them from drifting apart (dup-ratchet).
-        def phase_sweep(phase: str, start: int, top_k=args.top_k, settings=None):
+        def phase_sweep(
+            phase: str, start: int, top_k=args.top_k, settings=None, clients: int = 1
+        ):
             filters = None
             if args.search_filters:
                 field, op, raw_value = args.search_filters.split(":", 2)
@@ -4626,6 +4648,7 @@ def main() -> int:
                 server_pid=active_pid,
                 search_filters=filters,
                 request_settings=settings,
+                concurrency=clients,
             )
 
         post_write = phase_sweep("post_write", 0)
@@ -4749,7 +4772,11 @@ def main() -> int:
             active_pid = active.process.pid if active.process is not None else None
             startup = active.startup()
             measured = phase_sweep(
-                label, args.queries * 2, point["top_k"], point["settings"]
+                label,
+                args.queries * 2,
+                point["top_k"],
+                point["settings"],
+                point["clients"],
             )
             active.stop()
             result["grid"].append({**point, **measured, "startup": startup})
