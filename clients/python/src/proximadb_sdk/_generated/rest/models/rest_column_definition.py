@@ -24,6 +24,12 @@ class RestColumnDefinition:
         name (str): Column name
         data_type (str): Data type
 
+            A record write does not check a value against this type or convert it
+            (TD-SCHEMA-TYPES-1). A filter compares the values as they are stored: text as
+            text, and every text is greater than every number. For date-times, use one
+            form everywhere, in the values and in the filter: numbers of one unit, or
+            ISO 8601 text with the same offset and the same number of fraction digits.
+
             Supported types:
             - "text": Variable-length UTF-8 text
             - "text_large": Large text with sidecar storage
@@ -31,7 +37,7 @@ class RestColumnDefinition:
             - "float": 64-bit floating point
             - "decimal": 128-bit decimal (precision, scale)
             - "boolean": True/false
-            - "timestamp": Microseconds since epoch
+            - "timestamp": Point in time; a typed number is in nanoseconds unless it has a unit
             - "timestamp_tz": Timestamp with timezone
             - "date": Days since epoch
             - "time": Microseconds since midnight

@@ -71,6 +71,62 @@ pub const KNOWN: &[Known] = &[
         td: "TD-XMODAL-4",
         seen: "[0A000] pgvector operator JOINs must use vector_search",
     },
+    Known {
+        cells: &[
+            "filters::declared_types_are_kept::sst_local",
+            "filters::declared_types_are_kept::nova_local",
+            "filters::declared_types_are_kept::helix_local",
+            "filters::declared_types_are_kept::sst_s3",
+            "filters::declared_types_are_kept::nova_s3",
+            "filters::declared_types_are_kept::helix_s3",
+        ],
+        at: &["write/at", "write/amount"],
+        kind: Kind::Red,
+        td: "TD-SCHEMA-TYPES-1",
+        seen: r#"got true, want false"#,
+    },
+    Known {
+        cells: &[
+            "filters::declared_types_are_kept::sst_local",
+            "filters::declared_types_are_kept::nova_local",
+            "filters::declared_types_are_kept::helix_local",
+            "filters::declared_types_are_kept::sst_s3",
+            "filters::declared_types_are_kept::nova_s3",
+            "filters::declared_types_are_kept::helix_s3",
+        ],
+        at: &["memory/range", "file/range"],
+        kind: Kind::Red,
+        td: "TD-SCHEMA-TYPES-1",
+        seen: r#"got Ok(["inside", "outside by its offset"])"#,
+    },
+    Known {
+        cells: &[
+            "filters::declared_types_are_kept::sst_local",
+            "filters::declared_types_are_kept::nova_local",
+            "filters::declared_types_are_kept::helix_local",
+            "filters::declared_types_are_kept::sst_s3",
+            "filters::declared_types_are_kept::nova_s3",
+            "filters::declared_types_are_kept::helix_s3",
+        ],
+        at: &["memory/equal", "file/equal"],
+        kind: Kind::Red,
+        td: "TD-SCHEMA-TYPES-1",
+        seen: r#"got Ok([])"#,
+    },
+    Known {
+        cells: &[
+            "filters::declared_types_are_kept::sst_local",
+            "filters::declared_types_are_kept::nova_local",
+            "filters::declared_types_are_kept::helix_local",
+            "filters::declared_types_are_kept::sst_s3",
+            "filters::declared_types_are_kept::nova_s3",
+            "filters::declared_types_are_kept::helix_s3",
+        ],
+        at: &["memory/number", "file/number"],
+        kind: Kind::Red,
+        td: "TD-SCHEMA-TYPES-1",
+        seen: r#"got Ok(["wrong amount"])"#,
+    },
 ];
 
 /// `scripts/check_td_cited_tests.py` checks the debt entries.

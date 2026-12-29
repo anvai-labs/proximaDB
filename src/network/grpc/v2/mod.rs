@@ -7,7 +7,7 @@
 //!
 //! This module provides gRPC handlers for the V2 API, which introduces:
 //! - ProximaRecord with typed fields (TEXT, INTEGER, FLOAT, DECIMAL, UUID, etc.)
-//! - Schema enforcement (STRICT, FLEXIBLE, HYBRID modes)
+//! - Schema enforcement modes (STRICT, FLEXIBLE, HYBRID): stored and returned, without an effect on a write today
 //! - Dedicated TEXT column storage with chunking support
 //! - Typed filtering with range, equality, and CONTAINS operators
 //!

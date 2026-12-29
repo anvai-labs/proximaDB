@@ -240,7 +240,8 @@ Pgwire writes share the same catalog identifier as REST/gRPC v2 record writes.
 A row inserted via SQL is readable via REST v2 (and vice versa). Both protocols
 go through the same `UnifiedHandlers::handle_record_batch_for_tenant` path
 (`src/api_handlers/request_handlers.rs:903`) after parsing, so precision
-coercion, schema validation, and freshness modes apply uniformly.
+coercion and freshness modes apply uniformly. A REST record
+write does not check a value against its declared column type (TD-SCHEMA-TYPES-1).
 
 See also:
 

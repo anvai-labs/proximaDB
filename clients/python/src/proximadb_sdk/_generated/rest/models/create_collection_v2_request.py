@@ -66,7 +66,6 @@ class CreateCollectionV2Request:
 
                 When enabled:
                 - Records can use rich props and text_fields
-                - Schema validation is applied at insert time
                 - TEXT columns are stored in dedicated columnar format
 
                 Default: false (backward compatible with v1)

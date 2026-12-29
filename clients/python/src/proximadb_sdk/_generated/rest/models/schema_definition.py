@@ -30,12 +30,15 @@ class SchemaDefinition:
             columns (list[RestColumnDefinition]): Column definitions
             enforcement (None | str | Unset): Schema enforcement mode
 
+                The mode is stored and returned. It has no effect on a write today: no mode
+                checks values or refuses fields (TD-SCHEMA-TYPES-1). The intended meaning:
+
                 - "strict": All columns must match schema exactly
                 - "flexible": Schema on read, no validation at insert
                 - "hybrid": Core columns enforced, additional fields allowed (default)
             allow_additional_fields (bool | None | Unset): Allow additional fields not defined in schema
 
-                Only applies in "hybrid" mode.
+                Without an effect today, as `enforcement`.
                 Default: true
     """
 

@@ -20,7 +20,7 @@ T = TypeVar("T", bound="TypedFilter")
 class TypedFilter:
     """A typed filter for search operations
 
-    Supports various comparison operators with type-safe values.
+    Supports various comparison operators.
 
         Attributes:
             field (str): Field name to filter on

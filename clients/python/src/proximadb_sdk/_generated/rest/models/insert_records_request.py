@@ -62,7 +62,8 @@ class InsertRecordsRequest:
 
         Attributes:
             records (list[ProximaRecordInput]): Records to insert
-            validate_schema (bool | None | Unset): Whether to validate against collection schema (default: true)
+            validate_schema (bool | None | Unset): Accepted, but without an effect today: values are not checked against the
+                declared column types (TD-SCHEMA-TYPES-1).
             upsert (bool | None | Unset): Whether existing records with the same ID should be replaced.
 
                 The current durable record write path is idempotent/upsert-oriented; this
