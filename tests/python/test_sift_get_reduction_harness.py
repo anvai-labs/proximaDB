@@ -886,6 +886,52 @@ def test_a_server_without_the_candidates_counter_says_so() -> None:
     assert "registered no counter" in result["candidates"]["note"]
 
 
+def test_config_names_the_size_of_the_survivor_cache(tmp_path: Path) -> None:
+    # The cache of rebuilt rows is sized in the server's configuration: with
+    # the server's default when the option is not given, with the option's
+    # value otherwise.
+    config_path = tmp_path / "benchmark.toml"
+
+    HARNESS.write_config(config_path, tmp_path, 5690, 128, 20_000, "s3://bench/cache")
+    config = config_path.read_text()
+    assert "survivor_cache_mb = 1024\n" in config
+    assert "segment_invariants_cache_mb = 256\n" in config
+
+    HARNESS.write_config(
+        config_path,
+        tmp_path,
+        5690,
+        128,
+        20_000,
+        "s3://bench/cache",
+        survivor_cache_mb=8192,
+    )
+    config = config_path.read_text()
+    assert "survivor_cache_mb = 8192\n" in config
+    assert "survivor_cache_mb = 1024" not in config
+
+
+def test_survivor_cache_size_must_be_positive() -> None:
+    # Refused before a server boots, like the other options.
+    import subprocess, sys as _sys
+
+    proc = subprocess.run(
+        [
+            _sys.executable,
+            str(REPOSITORY_ROOT / "scripts" / "bench" / "sift1m_get_reduction.py"),
+            "--root",
+            "/tmp/whatever",
+            "--survivor-cache-mb",
+            "0",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode != 0
+    assert "--survivor-cache-mb must be positive" in (proc.stderr or proc.stdout)
+
+
 def test_config_arms_bounded_local_spill_explicitly(tmp_path: Path) -> None:
     config_path = tmp_path / "benchmark.toml"
     scratch = tmp_path / "managed-disk" / "compaction"

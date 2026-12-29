@@ -2603,6 +2603,7 @@ def write_config(
     compaction_spill_max_disk_mb: int = 0,
     reservation_pool: tuple[str, int, int] | None = None,
     rl_planner_enabled: bool = True,
+    survivor_cache_mb: int = 1024,
 ) -> None:
     data = root / "data"
     # The server's learning query planner is on by default. Off, it is said in its configuration:
@@ -2681,7 +2682,7 @@ flush_floor_predicted_mb = {flush_floor_predicted_mb}
 data_directory = "{data / "sst"}"
 mmap_enabled = false
 segment_invariants_cache_mb = 256
-survivor_cache_mb = 1024
+survivor_cache_mb = {survivor_cache_mb}
 
 {pool_section}[api]
 # TD-TIER-1 SC6: a query that stacks many object-store round
@@ -4095,6 +4096,15 @@ def main() -> int:
         help="how many times each grid point runs, each from its own server (default 1)",
     )
     parser.add_argument(
+        "--survivor-cache-mb",
+        type=int,
+        default=1024,
+        help=(
+            "size in MB of the SST survivor cache, the cache of rows a search "
+            "rebuilds; the server's default is 1024"
+        ),
+    )
+    parser.add_argument(
         "--default-local-disk",
         action="store_true",
         help="leave the disk cache's path and budget unset, to measure the server's default",
@@ -4334,6 +4344,8 @@ def main() -> int:
         raise RuntimeError("--write-buffer-mb must be positive")
     if args.compaction_max_memory_mb < 0:
         raise RuntimeError("--compaction-max-memory-mb must be non-negative")
+    if args.survivor_cache_mb <= 0:
+        raise RuntimeError("--survivor-cache-mb must be positive")
     if args.compaction_spill_directory is not None and not args.compaction_spill:
         raise RuntimeError("--compaction-spill-directory requires --compaction-spill")
     if args.compaction_spill_working_memory_mb <= 0:
@@ -4654,6 +4666,7 @@ def main() -> int:
             else None
         ),
         rl_planner_enabled=args.rl_planner == "on",
+        survivor_cache_mb=args.survivor_cache_mb,
     )
     server_url = f"http://127.0.0.1:{args.port}"
     local_disk = (
@@ -4833,6 +4846,10 @@ def main() -> int:
             "distinct_queries": args.distinct_queries,
             "mark_cache": args.mark_cache,
             "repeat": args.grid_repeat,
+        },
+        "cache_config": {
+            "survivor_cache_mb": args.survivor_cache_mb,
+            "segment_invariants_cache_mb": 256,
         },
         "compaction_memory_policy": {
             "memory_amplification_factor": 12.0,
