@@ -282,7 +282,8 @@ def compute_profile(machine: str | None = None) -> dict:
         dispatch = "portable_fallback"
     return {
         "architecture": architecture,
-        "distance_metric": "euclidean_l2",
+        # The label follows the option: it was fixed to euclidean_l2 while the collection could be cosine.
+        "distance_metric": "cosine" if DISTANCE_METRIC == "cosine" else "euclidean_l2",
         "region_a_filter_kernel": "rabitq_query_bound_lookup_table",
         "region_b_sq8_l2_kernel": sq8_kernel,
         "dispatch": dispatch,
