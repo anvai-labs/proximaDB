@@ -2109,12 +2109,12 @@ async fn records_on_the_route(
         .expect("the records are written to the route");
 }
 
-/// TD-DOC-CONV-2: the document query over the canonical record route asks the route for at
-/// most 100,000 records, so a larger collection answers with rows missing behind a success.
+/// TD-DOC-CONV-2: the document query over the canonical record route asked the route for at
+/// most 100,000 records, so a larger collection answered with rows missing behind a success.
 /// Measured on 2026-12-28 with 100,001 documents: 99,999 came back on the store's own route and
-/// on the federated route. Red until the scan can continue or the limit is lifted.
+/// on the federated route. The query reads the whole collection now; that note says what one
+/// such query holds.
 #[tokio::test]
-#[ignore = "TD-DOC-CONV-2: the query over the record route stops at 100,000 records"]
 async fn a_document_query_over_the_record_route_reads_the_whole_collection() {
     let _gate = GateGuard::on("cap_route");
     let svc = service_with_collection("cap_route").await;
