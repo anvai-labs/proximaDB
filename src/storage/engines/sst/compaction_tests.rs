@@ -3058,7 +3058,8 @@ async fn a_compaction_task_without_a_captured_owner_takes_its_collections_owner(
     let factory = Arc::new(factory);
     let coordinator = Arc::new(TransactionCoordinator::new(factory, None).await?);
     let compaction = Arc::new(
-        Compaction::with_atomic_coordinator(SstConfig::default(), Some(coordinator)).await?,
+        Compaction::with_atomic_coordinator(SstConfig::default(), Some(Arc::clone(&coordinator)))
+            .await?,
     );
     // The worker reads the owner through the log state the catalog is in.
     coordinator.set_wal_context(std::sync::Arc::clone(&wal_context));
