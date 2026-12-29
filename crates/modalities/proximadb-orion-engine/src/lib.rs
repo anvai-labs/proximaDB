@@ -614,52 +614,27 @@ impl OrionGraphEngine {
                 );
             }
 
-            // Step 1: Load latest snapshot (if available). TD-066 (c) Part 2:
-            // when the feature is enabled, discover + load the newest engine
-            // snapshot (tagged with its checkpoint LSN) so WAL replay can be
-            // scoped to frames after the snapshot's marker. With the feature off
-            // (or no snapshot), `snapshot_lsn` stays `None` → full replay (the
-            // prior behavior).
-            let snapshot_lsn = if std::env::var("PROXIMADB_GRAPH_CANONICAL_REPLAY_SCOPE").as_deref()
-                == Ok("1")
-            {
-                match persistence.latest_snapshot_path().await {
-                    Ok(Some(path)) => match persistence.load_snapshot(self, &path).await {
-                        Ok(lsn) => {
-                            tracing::info!(
-                                graph_id = persistence.graph_id(),
-                                snapshot_checkpoint_lsn = lsn,
-                                "loaded engine snapshot for scoped WAL replay"
-                            );
-                            Some(lsn)
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                graph_id = persistence.graph_id(),
-                                error = %e,
-                                "failed to load latest snapshot; falling back to full WAL replay"
-                            );
-                            None
-                        }
-                    },
-                    Ok(None) => {
-                        tracing::debug!(
-                            graph_id = persistence.graph_id(),
-                            "no engine snapshot found; full WAL replay"
-                        );
-                        None
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            graph_id = persistence.graph_id(),
-                            error = %e,
-                            "snapshot discovery failed; full WAL replay"
-                        );
-                        None
-                    }
+            // Step 1: load the newest snapshot. Its checkpoint deleted the log before it, so
+            // without it the rest of the log is not the graph: a failure ends the recovery.
+            // `PROXIMADB_GRAPH_CANONICAL_REPLAY_SCOPE` decides whether checkpoints are
+            // written, not whether an existing one is read. Its LSN scopes the replay.
+            let snapshot_lsn = match persistence.latest_snapshot_path().await? {
+                Some(path) => {
+                    let lsn = persistence.load_snapshot(self, &path).await.map_err(|e| {
+                        ProximaDBError::Internal(format!(
+                            "the snapshot {path} cannot be read: {e}. It was not changed. What to \
+                             do: {}",
+                            proximadb_storage_ports::UNREADABLE_WAL_PAGE
+                        ))
+                    })?;
+                    tracing::info!(
+                        graph_id = persistence.graph_id(),
+                        snapshot_checkpoint_lsn = lsn,
+                        "loaded engine snapshot for scoped WAL replay"
+                    );
+                    Some(lsn)
                 }
-            } else {
-                None
+                None => None,
             };
 
             // Step 2: Replay WAL operations (scoped to the snapshot if loaded).

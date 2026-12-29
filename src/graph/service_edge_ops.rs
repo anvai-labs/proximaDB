@@ -1039,6 +1039,7 @@ mod tests {
     /// would silently leave the buffer unflushed (lost on crash/stop). Verified by
     /// reopening a fresh store over the same object backing and finding the record.
     #[tokio::test]
+    #[serial_test::serial]
     async fn flush_wal_flushes_buffered_cold_store_in_both_gate_states() {
         use crate::graph::ColdGraphSegmentStore;
         use proximadb_object_store::ProximaObjectStore;

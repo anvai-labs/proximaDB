@@ -17,6 +17,7 @@ mod td066_replay_scope_tests {
     //! the snapshot's node count, then only post-marker CreateNodes bump it.
     use crate::graph::engines::orion::OrionGraphEngine;
     use proximadb_graph_model::Node;
+    use serial_test::serial;
     use std::collections::HashMap;
 
     fn node(id: &str) -> Node {
@@ -31,11 +32,10 @@ mod td066_replay_scope_tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn recovery_scopes_engine_wal_replay_to_post_checkpoint_frames() {
-        // SAFETY: env mutation is process-local; this test asserts the
-        // TD-066 Part 2 behavior under the feature flag. nextest isolates
-        // processes, and no other in-process graph recovery test writes
-        // snapshots, so the global flip is observationally isolated.
+        // SAFETY: this test asserts the TD-066 Part 2 behavior under the feature
+        // flag. `serial` keeps the tests that change or need it apart.
         unsafe {
             std::env::set_var("PROXIMADB_GRAPH_CANONICAL_REPLAY_SCOPE", "1");
         }
@@ -144,8 +144,9 @@ mod td066_replay_scope_tests {
     /// scoped replay. This guards the `flush_wal` Step-2 ordering
     /// (marker → flush → snapshot → truncate) as an end-to-end no-op-safe path.
     #[tokio::test]
+    #[serial]
     async fn truncate_after_snapshot_preserves_recovery() {
-        // SAFETY: process-local feature flag; nextest isolates processes.
+        // SAFETY: `serial` keeps the tests that change or need this flag apart.
         unsafe {
             std::env::set_var("PROXIMADB_GRAPH_CANONICAL_REPLAY_SCOPE", "1");
         }
@@ -252,6 +253,7 @@ mod read_after_restart_tests {
     use crate::graph::service::GraphOperationsService;
     use crate::proto::proximadb_v1::CreateGraphRequest;
     use proximadb_graph_model::{Edge, EdgeQuery, Node};
+    use serial_test::serial;
     use std::sync::Arc;
 
     fn node(id: &str) -> Node {
@@ -288,6 +290,7 @@ mod read_after_restart_tests {
     /// first. Before the fix the second recovery replayed a doubled WAL and
     /// aborted on its own duplicate `CreateEdge` frame.
     #[tokio::test]
+    #[serial]
     async fn repeated_recovery_does_not_amplify_wal() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let base_url = format!("file://{}", tmp.path().display());
@@ -331,6 +334,7 @@ mod read_after_restart_tests {
     /// `CreateEdge` frames. Replay must treat them as no-ops instead of
     /// aborting recovery and leaving the graph empty.
     #[tokio::test]
+    #[serial]
     async fn recovery_tolerates_poisoned_wal_with_duplicate_edge_frames() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let base_url = format!("file://{}", tmp.path().display());
@@ -364,12 +368,252 @@ mod read_after_restart_tests {
         );
     }
 
+    const SCOPE: &str = "PROXIMADB_GRAPH_CANONICAL_REPLAY_SCOPE";
+    const LOGGED: [&str; 3] = ["n1", "n2", "n3"];
+
+    /// A graph whose nodes are in its log, from a process that ended before a checkpoint.
+    /// The services that `open` gives write checkpoints, as the Python package's server does.
+    struct Logged {
+        _tmp: tempfile::TempDir,
+        base_url: String,
+        collections: Arc<crate::services::graph_collection::GraphCollectionService>,
+        segment: std::path::PathBuf,
+    }
+
+    impl Drop for Logged {
+        fn drop(&mut self) {
+            // SAFETY: as in `new`.
+            unsafe { std::env::remove_var(SCOPE) };
+        }
+    }
+
+    impl Logged {
+        async fn new(gid: &str) -> Self {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let collections =
+                crate::services::graph_collection::GraphCollectionService::new_with_path(
+                    tmp.path().join("graph_collections.json"),
+                );
+            let mut logged = Self {
+                base_url: format!("file://{}", tmp.path().display()),
+                collections: Arc::new(collections),
+                segment: std::path::PathBuf::new(),
+                _tmp: tmp,
+            };
+            // SAFETY: `serial` keeps the tests that change or need this flag apart.
+            unsafe { std::env::remove_var(SCOPE) };
+            let svc = logged.open();
+            let request = CreateGraphRequest {
+                graph_id: gid.to_string(),
+                name: None,
+                description: None,
+                schema: None,
+                storage_config: None,
+                engine_config: None,
+                access_control: None,
+            };
+            svc.create_graph_collection(request).await.expect("create");
+            for id in LOGGED {
+                svc.create_node(gid, node(id)).await.expect("node");
+            }
+            svc.flush_wal(gid).await.expect("flush");
+            unsafe { std::env::set_var(SCOPE, "1") };
+            let mut folders = vec![logged._tmp.path().to_path_buf()];
+            while let Some(folder) = folders.pop() {
+                for entry in std::fs::read_dir(folder).expect("a folder") {
+                    let path = entry.expect("an entry").path();
+                    let name = path.file_name().expect("a name").to_string_lossy();
+                    if name.starts_with("wal_") {
+                        logged.segment = path;
+                    } else if path.is_dir() {
+                        folders.push(path);
+                    }
+                }
+            }
+            logged
+        }
+
+        fn open(&self) -> GraphOperationsService {
+            let mut svc =
+                GraphOperationsService::new_with_collection_service(self.collections.clone());
+            svc.set_base_storage_url(self.base_url.clone());
+            svc
+        }
+
+        /// Damages the logged entry number `at`: its length stays, one byte of it changes.
+        fn damage(&self, at: usize) {
+            let mut bytes = std::fs::read(&self.segment).expect("the segment");
+            let mut entries = Vec::new();
+            let mut start = 0;
+            while start < bytes.len() {
+                let length = bytes[start..start + 4].try_into().expect("four bytes");
+                let end = start + 4 + u32::from_le_bytes(length) as usize;
+                entries.push(end);
+                start = end;
+            }
+            assert_eq!(entries.len(), LOGGED.len());
+            bytes[entries[at] - 1] ^= 0xff;
+            std::fs::write(&self.segment, bytes).expect("the damaged segment");
+        }
+    }
+
+    /// Two nodes, an edge and a checkpoint; which of them succeeded.
+    async fn write_and_checkpoint(svc: &GraphOperationsService, gid: &str) -> Vec<bool> {
+        vec![
+            svc.create_node(gid, node("n4")).await.is_ok(),
+            svc.create_node(gid, node("n5")).await.is_ok(),
+            svc.create_edge(gid, edge("e", "n4", "n5")).await.is_ok(),
+            svc.flush_wal(gid).await.is_ok(),
+        ]
+    }
+
+    async fn nodes_there(svc: &GraphOperationsService, gid: &str) -> Vec<&'static str> {
+        let mut there = Vec::new();
+        for id in LOGGED {
+            if let Ok(Some(_)) = svc.get_node(gid, &id.to_string()).await {
+                there.push(id);
+            }
+        }
+        there
+    }
+
+    /// A graph whose log could not be read at the start is not an empty graph: the start
+    /// fails, no read says that a node is missing, and no write and checkpoint delete it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_graph_that_was_not_recovered_keeps_its_nodes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let gid = "not_recovered";
+        let logged = Logged::new(gid).await;
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&logged.segment, mode).expect("permissions");
+        };
+
+        // The log cannot be read once, at the start.
+        let svc = logged.open();
+        allow(0o000);
+        assert!(std::fs::read(&logged.segment).is_err(), "run by root");
+        let started = svc.recover_all_graphs().await;
+        allow(0o644);
+        let read = svc.get_node(gid, &"n1".to_string()).await;
+        let read = read.map(|found| found.is_some());
+        let written = write_and_checkpoint(&svc, gid).await;
+        drop(svc);
+
+        let svc = logged.open();
+        svc.recover_all_graphs().await.expect("the next start");
+        let said = format!(
+            "start {started:?}, read of n1 {read:?}, writes and checkpoint {written:?}, \
+             the old segment is there: {}",
+            logged.segment.exists()
+        );
+        assert_eq!(nodes_there(&svc, gid).await, LOGGED, "{said}");
+        let error = started.expect_err(&said).to_string();
+        for part in [gid, "wal_00000000.log", "unreadable-wal.md"] {
+            assert!(error.contains(part), "{part} is not in: {error}");
+        }
+        assert!(!matches!(read, Ok(false)), "{said}");
+    }
+
+    /// The page about logs that cannot be read says what to do about those, and about no
+    /// other cause.
+    #[tokio::test]
+    #[serial]
+    async fn a_graph_that_fails_for_another_cause_is_not_called_unreadable() {
+        use crate::proto::proximadb_v1::GraphStorageConfig;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("file"), "no folder").expect("a file");
+        for (engine_type, base, cause) in
+            [("PULSAR", "", "retired"), ("ORION", "/file", "os error")]
+        {
+            let json = tmp.path().join(format!("{engine_type}.json"));
+            let collections =
+                crate::services::graph_collection::GraphCollectionService::new_with_path(json);
+            let request = CreateGraphRequest {
+                graph_id: "g".to_string(),
+                storage_config: Some(GraphStorageConfig {
+                    engine_type: engine_type.to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            collections.create_graph(request).await.expect("a graph");
+            let mut svc =
+                GraphOperationsService::new_with_collection_service(Arc::new(collections));
+            svc.set_base_storage_url(format!("file://{}{base}", tmp.path().display()));
+            let error = svc.recover_all_graphs().await.expect_err(engine_type);
+            let error = error.to_string();
+            assert!(error.contains(cause), "{cause} is not in: {error}");
+            assert!(!error.contains("unreadable-wal"), "{error}");
+        }
+    }
+
+    /// A damaged entry with others after it stops the start, and the segment stays. Once it
+    /// is moved aside the graph starts without the writes in it.
+    #[tokio::test]
+    #[serial]
+    async fn a_damaged_entry_stops_the_start_and_its_segment_stays() {
+        let gid = "damaged";
+        let logged = Logged::new(gid).await;
+        logged.damage(1);
+        let before = std::fs::read(&logged.segment).expect("the segment");
+        let svc = logged.open();
+        let started = svc.recover_all_graphs().await;
+        let written = write_and_checkpoint(&svc, gid).await;
+        let after = std::fs::read(&logged.segment).ok();
+        let said = format!("start {started:?}, writes and checkpoint {written:?}");
+        assert!(
+            after == Some(before),
+            "the segment changed or is gone: {said}"
+        );
+        assert!(started.is_err(), "{said}");
+        drop(svc);
+
+        std::fs::rename(&logged.segment, logged._tmp.path().join("aside")).expect("moved");
+        let svc = logged.open();
+        svc.recover_all_graphs().await.expect("a start without it");
+        assert!(nodes_there(&svc, gid).await.is_empty());
+        assert_eq!(write_and_checkpoint(&svc, gid).await, [true; 4]);
+    }
+
+    /// A last entry that cannot be read is what a power loss leaves: the start succeeds
+    /// without it. It may be damage as well, so no checkpoint deletes the segment.
+    #[tokio::test]
+    #[serial]
+    async fn an_unreadable_last_entry_stops_nothing_and_its_segment_stays() {
+        let gid = "torn";
+        let logged = Logged::new(gid).await;
+        logged.damage(2);
+        let svc = logged.open();
+        svc.recover_all_graphs().await.expect("the start");
+        assert_eq!(nodes_there(&svc, gid).await, LOGGED[..2]);
+        assert_eq!(write_and_checkpoint(&svc, gid).await, [true; 4]);
+        assert!(logged.segment.exists(), "the checkpoint deleted it");
+        drop(svc);
+        // It is an older segment now. One old crash stops no later start.
+        for start in 2..=4 {
+            let svc = logged.open();
+            svc.recover_all_graphs().await.expect("a later start");
+            assert_eq!(nodes_there(&svc, gid).await, LOGGED[..2], "start {start}");
+            assert!(
+                svc.create_node(gid, node(&format!("m{start}")))
+                    .await
+                    .is_ok()
+            );
+            svc.flush_wal(gid).await.expect("a checkpoint");
+            assert!(logged.segment.exists(), "start {start}: deleted");
+        }
+    }
+
     /// Defect 3 at the service layer: after recovery, endpoint-bound edge
     /// queries, the adjacency projection, and the stats counters must see the
     /// recovered edges. Before the fix all three answered zero while the
     /// engine held the data (and re-creating the edge was rejected as a
     /// duplicate — no client-side repair path).
     #[tokio::test]
+    #[serial]
     async fn recovered_graph_serves_edge_reads_and_counts() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let base_url = format!("file://{}", tmp.path().display());
@@ -473,6 +717,7 @@ mod wal_segment_reclaim_tests {
     //! and a fresh engine must recover the exact graph from snapshot + tail.
     use crate::graph::engines::orion::OrionGraphEngine;
     use proximadb_graph_model::{Edge, Node, PropertyValue, property_value};
+    use serial_test::serial;
     use std::collections::HashMap;
 
     fn fat_node(i: u32) -> Node {
@@ -494,8 +739,9 @@ mod wal_segment_reclaim_tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn checkpoint_truncate_reclaims_segments_and_recovery_is_exact() {
-        // SAFETY: process-local env; nextest isolates test processes. The
+        // SAFETY: `serial` keeps the tests that change or need these flags apart. The
         // canonical-replay scope enables the snapshot-load half of recovery.
         unsafe {
             std::env::set_var("PROXIMADB_GRAPH_WAL_SEGMENT_MB", "1");

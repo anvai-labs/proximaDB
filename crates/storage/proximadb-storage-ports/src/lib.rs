@@ -332,6 +332,9 @@ pub trait GraphWalPort: Send + Sync {
     async fn truncate_through_canonical_marker(&mut self, checkpoint_lsn: u64) -> Result<u64>;
 }
 
+/// The page that says what an operator may do about a log or a snapshot that cannot be read.
+pub const UNREADABLE_WAL_PAGE: &str = "docs/04-operations/unreadable-wal.md";
+
 /// Dependency-inversion port for a graph engine's WAL *reader* (ORION
 /// extraction) — the read-side counterpart to [`GraphWalPort`].
 ///

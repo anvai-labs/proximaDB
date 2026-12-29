@@ -229,7 +229,58 @@ impl<'de> Deserialize<'de> for SqlValue {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(SqlValueVisitor)
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_any(SqlValueVisitor)
+        } else {
+            deserializer.deserialize_map(TaggedSqlValueVisitor)
+        }
+    }
+}
+
+/// Reads what `Serialize` writes in a binary format, where only the tag says what type its
+/// value has: bincode stores no types, so [`SqlValueVisitor`] cannot ask for one.
+struct TaggedSqlValueVisitor;
+
+impl<'de> serde::de::Visitor<'de> for TaggedSqlValueVisitor {
+    type Value = SqlValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("one value under the tag of its type")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<SqlValue, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        use serde::de::Error as _;
+        if map.size_hint().is_some_and(|entries| entries != 1) {
+            return Err(A::Error::custom("a value has one tag"));
+        }
+        let tag: String = map
+            .next_key()?
+            .ok_or_else(|| A::Error::custom("a value without a tag"))?;
+        let value = match tag.as_str() {
+            "string_value" => SqlValueVariant::StringValue(map.next_value()?),
+            "number_value" => SqlValueVariant::NumberValue(map.next_value()?),
+            "bool_value" => SqlValueVariant::BoolValue(map.next_value()?),
+            "int64_value" => SqlValueVariant::Int64Value(map.next_value()?),
+            "null_value" => {
+                map.next_value::<()>()?;
+                SqlValueVariant::NullValue(0)
+            }
+            "array_value" => SqlValueVariant::ArrayValue(map.next_value()?),
+            "object_value" => SqlValueVariant::ObjectValue(map.next_value()?),
+            "bytes_value" | "jsonb_value" => {
+                let text: String = map.next_value()?;
+                let bytes = base64_decode(&text).map_err(A::Error::custom)?;
+                match tag.as_str() {
+                    "bytes_value" => SqlValueVariant::BytesValue(bytes),
+                    _ => SqlValueVariant::JsonbValue(bytes),
+                }
+            }
+            other => return Err(A::Error::custom(format!("a value of unknown type {other}"))),
+        };
+        Ok(SqlValue { value: Some(value) })
     }
 }
 
@@ -1598,5 +1649,35 @@ mod sql_value_visitor_differential_tests {
         let from_value: SqlValue =
             serde_json::from_value(serde_json::from_str(doc).unwrap()).unwrap();
         assert_eq!(from_slice, from_value);
+    }
+}
+
+#[cfg(test)]
+mod sql_value_binary_tests {
+    use super::*;
+
+    /// Bincode is covered where it is used: `every_operation_is_read_back` in the root crate.
+    #[test]
+    fn a_value_in_messagepack_is_read_back() {
+        let of = |tagged: &str| sql_value_from_slice(tagged.as_bytes()).expect("a value");
+        // Bytes that are no MessagePack: the older reader made an object of the tag.
+        let jsonb = SqlValue {
+            value: Some(SqlValueVariant::JsonbValue(vec![0xff, 0xfe])),
+        };
+        for value in [
+            of(r#"{"string_value":"\u00e9"}"#),
+            of(r#"{"int64_value":-9223372036854775808}"#),
+            of(r#"{"number_value":2.0}"#),
+            of(r#"{"bytes_value":"AP8="}"#),
+            of(r#"{"null_value":null}"#),
+            of(r#"{"array_value":{"values":[{"bool_value":true},{"number_value":0.5}]}}"#),
+            of(r#"{"object_value":{"fields":{"string_value":{"int64_value":1}}}}"#),
+            jsonb,
+        ] {
+            for bytes in [rmp_serde::to_vec(&value), rmp_serde::to_vec_named(&value)] {
+                let read: SqlValue = rmp_serde::from_slice(&bytes.expect("write")).expect("read");
+                assert_eq!(read, value, "{value:?}");
+            }
+        }
     }
 }

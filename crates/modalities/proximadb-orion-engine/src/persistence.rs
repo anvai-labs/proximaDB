@@ -837,7 +837,14 @@ impl OrionPersistence {
         let snapshots_dir = graph_snapshots_dir(&self.base_url, &self.graph_id);
         let entries = match self.filesystem_factory.list(&snapshots_dir).await {
             Ok(e) => e,
-            Err(_) => return Ok(None),
+            Err(e) if e.is_not_found() => return Ok(None),
+            Err(e) => {
+                return Err(ProximaDBError::Internal(format!(
+                    "the snapshots in {snapshots_dir} cannot be listed: {e}. They were not \
+                     changed. What to do: {}",
+                    proximadb_storage_ports::UNREADABLE_WAL_PAGE
+                )));
+            }
         };
         let mut paths: Vec<String> = entries
             .into_iter()

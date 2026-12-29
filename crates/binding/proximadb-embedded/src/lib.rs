@@ -893,16 +893,10 @@ impl EmbeddedProximaDB {
         // edges answered `edges=0`, indistinguishable from data loss.
         //
         // Both halves of durability were attached to the network server, so a
-        // transport choice silently decided whether data survived. Recovery is
-        // best-effort here for the same reason the server treats it that way:
-        // a corrupt or partial WAL should degrade to an empty graph with a
-        // warning, not prevent the database from opening at all.
-        runtime.block_on(async {
-            match shared_services.graph_service.recover_all_graphs().await {
-                Ok(()) => tracing::info!("EMBEDDED: graphs recovered from persistent storage"),
-                Err(e) => tracing::warn!("EMBEDDED: graph recovery failed (continuing): {}", e),
-            }
-        });
+        // transport choice silently decided whether data survived. As in the
+        // server, a graph that cannot be recovered stops the open: served empty,
+        // it would look like data loss, and a checkpoint would make it one.
+        runtime.block_on(shared_services.graph_service.recover_all_graphs())?;
 
         // Initialize RL planner if enabled
         let rl_policy_path = if config.enable_rl_planner {
@@ -1244,21 +1238,13 @@ impl EmbeddedProximaDB {
             wal_config.global_manifest_url = Some(format!("{}/manifest", base_url));
         }
 
-        // Initialize the global manifest
-        match manifest::init(&wal_config).await {
-            Ok(_) => {
-                tracing::info!("🗂️  Initialized global WAL manifest for embedded mode");
-                Ok(())
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "⚠️  Failed to initialize global WAL manifest: {}. WAL files may not be cleaned up after flush.",
-                    e
-                );
-                // Don't fail - embedded mode can still work, just with duplicate data
-                Ok(())
-            }
-        }
+        // Initialize the global manifest. Without it flushed batches would be written again
+        // and a checkpoint would record position 0, so the open fails, as the server does.
+        manifest::init(&wal_config)
+            .await
+            .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
+        tracing::info!("🗂️  Initialized global WAL manifest for embedded mode");
+        Ok(())
     }
 
     // ========================================================================

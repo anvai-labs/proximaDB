@@ -37,7 +37,7 @@
 //!   cargo nextest run --test wal_fsync_crash_recovery -- --ignored
 //!   cargo test --test wal_fsync_crash_recovery -- --ignored --nocapture
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -107,18 +107,61 @@ struct ServerProcess {
     base_url: String,
 }
 
+/// The server binary on `config_path`, not started yet.
+fn server_command(config_path: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proximadb-server"));
+    command
+        .arg("--config")
+        .arg(config_path)
+        .env("RUST_LOG", "info");
+    command
+}
+
+/// Start a server that must refuse to serve: its exit code, and what it wrote to stderr
+/// and to stdout, where its log goes.
+async fn refused_start(
+    root: &str,
+    data_dir: &Path,
+    config_path: &Path,
+) -> anyhow::Result<(Option<i32>, String, String)> {
+    let ports = support::reserve_loopback_ports::<4>()?;
+    write_config(config_path, data_dir, root, ports.ports());
+    let (stderr, stdout) = (
+        config_path.with_extension("stderr"),
+        config_path.with_extension("stdout"),
+    );
+    let mut command = server_command(config_path);
+    command
+        .stdout(std::fs::File::create(&stdout)?)
+        .stderr(std::fs::File::create(&stderr)?);
+    drop(ports);
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            anyhow::bail!("the server did not refuse to start");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    Ok((
+        status.code(),
+        std::fs::read_to_string(stderr)?,
+        std::fs::read_to_string(stdout)?,
+    ))
+}
+
 impl ServerProcess {
     async fn start(root: &str, data_dir: &Path, config_path: &Path) -> anyhow::Result<Self> {
         let port_reservation = support::reserve_loopback_ports::<4>()?;
         let ports = port_reservation.ports();
         write_config(config_path, data_dir, root, ports);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_proximadb-server"));
-        command
-            .arg("--config")
-            .arg(config_path)
-            .env("RUST_LOG", "info")
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+        let mut command = server_command(config_path);
+        command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
         drop(port_reservation);
         let child = command.spawn()?;
         let server = Self {
@@ -192,12 +235,21 @@ impl Drop for ServerProcess {
     }
 }
 
-/// Create a dim-8 SST collection.
-async fn create_collection(base: &str, collection: &str) -> anyhow::Result<()> {
-    let http = Client::builder()
+/// A client whose requests name `tenant`, or none.
+fn client(tenant: Option<&str>) -> anyhow::Result<Client> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(tenant) = tenant {
+        headers.insert("X-Tenant-ID", tenant.parse()?);
+    }
+    Ok(Client::builder()
         .no_proxy()
+        .default_headers(headers)
         .timeout(Duration::from_secs(30))
-        .build()?;
+        .build()?)
+}
+
+/// Create a dim-8 SST collection.
+async fn create_collection(http: &Client, base: &str, collection: &str) -> anyhow::Result<()> {
     let response = http
         .post(format!("{base}/api/v2/collections"))
         .json(&json!({
@@ -222,15 +274,12 @@ async fn create_collection(base: &str, collection: &str) -> anyhow::Result<()> {
 /// `write_ahead_log/mod.rs:2163-2167`) — so a 200 here means the batch is
 /// durable on the local disk and MUST survive a subsequent SIGKILL.
 async fn insert_batch(
+    http: &Client,
     base: &str,
     collection: &str,
     batch_id: usize,
     records: &[(String, Vec<f32>)],
 ) -> anyhow::Result<()> {
-    let http = Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(30))
-        .build()?;
     let payload: Vec<Value> = records
         .iter()
         .map(|(id, vec)| json!({ "id": id, "vector": vec }))
@@ -256,15 +305,12 @@ async fn insert_batch(
 /// The collection must also recover from the catalog (which itself must have
 /// survived the SIGKILL on the same `file://` volume).
 async fn assert_records_readable(
+    http: &Client,
     base: &str,
     collection: &str,
     phase: &str,
     ids: &[&str],
 ) -> anyhow::Result<()> {
-    let http = Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(30))
-        .build()?;
     // Collection must recover from the catalog first.
     let response = http
         .get(format!("{base}/api/v2/collections/{collection}"))
@@ -341,12 +387,12 @@ async fn perbatch_fsync_survives_sigkill_rpo_zero() -> anyhow::Result<()> {
 
     // ---- Phase 1: boot, seed N fsynced batches, fire crash bait, SIGKILL ----
     let server = ServerProcess::start(&storage_root, &data_dir, &config_a).await?;
-    create_collection(&server.base_url, &collection).await?;
+    create_collection(&client(None)?, &server.base_url, &collection).await?;
 
     // Each awaited insert returns ONLY after `PerBatch` fsync → guaranteed
     // RPO 0 for these N batches even under a hard SIGKILL.
     for (b, records) in batches.iter().enumerate() {
-        insert_batch(&server.base_url, &collection, b, records).await?;
+        insert_batch(&client(None)?, &server.base_url, &collection, b, records).await?;
     }
 
     // Fire the crash-bait batch WITHOUT awaiting — genuinely in-flight at kill
@@ -388,6 +434,7 @@ async fn perbatch_fsync_survives_sigkill_rpo_zero() -> anyhow::Result<()> {
         .map(|(id, _)| id.as_str())
         .collect();
     assert_records_readable(
+        &client(None)?,
         &restarted.base_url,
         &collection,
         "post-SIGKILL WAL replay",
@@ -409,8 +456,9 @@ async fn graceful_restart_keeps_unmaintained_collection_count_unknown() -> anyho
     let config = temp.path().join("server.toml");
     let collection = "flushed_count";
     let server = ServerProcess::start(&root, &data, &config).await?;
-    create_collection(&server.base_url, collection).await?;
+    create_collection(&client(None)?, &server.base_url, collection).await?;
     insert_batch(
+        &client(None)?,
         &server.base_url,
         collection,
         0,
@@ -421,7 +469,14 @@ async fn graceful_restart_keeps_unmaintained_collection_count_unknown() -> anyho
 
     let restarted = ServerProcess::start(&root, &data, &config).await?;
     let base = &restarted.base_url;
-    assert_records_readable(base, collection, "post-drain restart", &["flushed-0"]).await?;
+    assert_records_readable(
+        &client(None)?,
+        base,
+        collection,
+        "post-drain restart",
+        &["flushed-0"],
+    )
+    .await?;
     let client = Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(10))
@@ -456,5 +511,234 @@ async fn graceful_restart_keeps_unmaintained_collection_count_unknown() -> anyho
     assert_eq!(details["stats"].get("record_count"), Some(&Value::Null));
     assert_eq!(listed_count, Some(&Value::Null));
     restarted.graceful()?;
+    Ok(())
+}
+
+/// The vector WAL's batch files below `dir`, in order.
+fn batch_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            files.extend(batch_files(&path)?);
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext == "bcwal" || ext == "pbwal" || ext == "avwal")
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// TD-WAL-7: a WAL file that cannot be read stops the start. The error names every such
+/// file, its collection and its tenant; the files are as they were. After the operator
+/// moved them aside (`docs/04-operations/unreadable-wal.md`), the server starts, and only
+/// the writes in those files are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_wal_files_are_named_and_can_be_moved_aside() -> anyhow::Result<()> {
+    unreadable_wal_files(Repair::MoveAside).await
+}
+
+/// The other step of that page: with a whole copy of each file back in its place, no write
+/// is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_copy_of_an_unreadable_wal_file_can_be_put_back() -> anyhow::Result<()> {
+    unreadable_wal_files(Repair::PutBack).await
+}
+
+#[derive(PartialEq)]
+enum Repair {
+    MoveAside,
+    PutBack,
+}
+
+/// The folder of a server of this test: its storage, its data directory and its configuration.
+struct Sandbox {
+    _temp: tempfile::TempDir,
+    root: String,
+    data: std::path::PathBuf,
+    config: std::path::PathBuf,
+}
+
+impl Sandbox {
+    /// The folder that holds the three.
+    fn path(&self) -> &std::path::Path {
+        self._temp.path()
+    }
+
+    fn new() -> anyhow::Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let root = format!("file://{}", temp.path().join("storage").display());
+        let data = temp.path().join("server_data");
+        std::fs::create_dir_all(&data)?;
+        let config = temp.path().join("server.toml");
+        Ok(Self {
+            _temp: temp,
+            root,
+            data,
+            config,
+        })
+    }
+}
+
+/// The commands of docs/04-operations/unreadable-wal.md, run as written by the shell, with
+/// their two paths replaced: the folder outside every storage root and the file.
+fn move_aside_as_the_page_says(file: &Path, outside: &Path, number: usize) -> anyhow::Result<()> {
+    let page = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/04-operations/unreadable-wal.md"),
+    )?;
+    let Some(commands) = page
+        .split("```bash\n")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+    else {
+        anyhow::bail!("the page has no commands");
+    };
+    let folder = outside.join(format!("{number}"));
+    let file = file.display().to_string();
+    for line in commands.lines().filter(|line| !line.trim().is_empty()) {
+        let line = line
+            .replace("/srv/proximadb-unreadable", &folder.display().to_string())
+            .replace("'/data/wal/42/wal/<name>.bcwal'", &format!("'{file}'"));
+        anyhow::ensure!(
+            !line.contains('<'),
+            "a path of the page was not replaced: {line}"
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &line])
+            .output()?;
+        if line.starts_with("ls ") {
+            // The page: `ls` reports the old path as missing and lists the file in the new one.
+            let listed = String::from_utf8_lossy(&out.stdout);
+            anyhow::ensure!(
+                listed.contains(&folder.display().to_string()) && !listed.contains(&file),
+                "{line}: {listed}"
+            );
+        } else {
+            anyhow::ensure!(
+                out.status.success(),
+                "{line}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    anyhow::ensure!(!Path::new(&file).exists(), "the file is still where it was");
+    let moved = folder
+        .join("collection-42")
+        .join(Path::new(&file).file_name().expect("a file"));
+    anyhow::ensure!(moved.is_file(), "the file is not in the new folder");
+    Ok(())
+}
+
+async fn unreadable_wal_files(repair: Repair) -> anyhow::Result<()> {
+    let sandbox = Sandbox::new()?;
+    let (acme, globex) = (client(Some("acme"))?, client(Some("globex"))?);
+    let batch = |id: &str| [(id.to_string(), vec![0.5_f32; 8])];
+
+    let server = ServerProcess::start(&sandbox.root, &sandbox.data, &sandbox.config).await?;
+    let base = &server.base_url;
+    create_collection(&acme, base, "docs").await?;
+    for (at, id) in ["lost-0", "lost-1", "kept"].into_iter().enumerate() {
+        insert_batch(&acme, base, "docs", at, &batch(id)).await?;
+    }
+    let of_acme = batch_files(sandbox.path())?;
+    assert_eq!(of_acme.len(), 3, "one file for each batch: {of_acme:?}");
+    create_collection(&globex, base, "docs").await?;
+    insert_batch(&globex, base, "docs", 0, &batch("other-tenant")).await?;
+    server.crash()?;
+
+    // The names begin with the order of the writes, so these are the first two batches.
+    let damaged = &of_acme[..2];
+    let (mut contents, mut copies) = (Vec::new(), Vec::new());
+    for file in damaged {
+        let whole = std::fs::read(file)?;
+        std::fs::write(file, &whole[..whole.len() - 5])?;
+        contents.push(std::fs::read(file)?);
+        copies.push(whole);
+    }
+
+    // Twice: a start that failed leaves the next one the same files and the same answer.
+    for _ in 0..2 {
+        let (code, stderr, log) =
+            refused_start(&sandbox.root, &sandbox.data, &sandbox.config).await?;
+        assert_eq!(code, Some(1), "{stderr}");
+        let id = damaged[0]
+            .ancestors()
+            .nth(2)
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .expect("{collection id}/wal/{file}");
+        for part in [
+            format!("collection 'docs' (id {id}), tenant 'acme'").as_str(),
+            "were not changed",
+            "docs/04-operations/unreadable-wal.md",
+        ] {
+            assert!(stderr.contains(part), "{part} is not in: {stderr}");
+        }
+        for (file, content) in damaged.iter().zip(&contents) {
+            let name = file.display().to_string();
+            assert!(stderr.contains(&name), "{name} is not in: {stderr}");
+            assert!(log.contains(&name), "{name} is not in the log");
+            assert_eq!(&std::fs::read(file)?, content, "{name} was changed");
+        }
+        assert!(!stderr.contains("globex"), "not a damaged one: {stderr}");
+    }
+
+    let aside = sandbox.path().join("aside");
+    std::fs::create_dir(&aside)?;
+    for (number, (file, copy)) in damaged.iter().zip(&copies).enumerate() {
+        match repair {
+            Repair::MoveAside => move_aside_as_the_page_says(file, &aside, number)?,
+            Repair::PutBack => std::fs::write(file, copy)?,
+        }
+    }
+    let restarted = ServerProcess::start(&sandbox.root, &sandbox.data, &sandbox.config).await?;
+    let base = &restarted.base_url;
+    assert_records_readable(&globex, base, "docs", "the other tenant", &["other-tenant"]).await?;
+    assert_records_readable(&acme, base, "docs", "the file that was whole", &["kept"]).await?;
+    let expected = if repair == Repair::PutBack { 200 } else { 404 };
+    for id in ["lost-0", "lost-1"] {
+        let url = format!("{base}/api/v2/collections/docs/records/{id}");
+        assert_eq!(acme.get(url).send().await?.status(), expected, "{id}");
+    }
+    restarted.graceful()
+}
+
+/// The logs that all tenants' documents, logs and metrics share: damage stops the start. The
+/// server did start, with a store that wrote nothing to disk. Moved aside, it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_shared_log_stops_the_start() -> anyhow::Result<()> {
+    for log in [
+        "storage/metadata/document_wal",
+        "storage/metadata/observability_wal",
+        // The one that REST writes.
+        "server_data/observability/observability_wal",
+    ] {
+        let sandbox = Sandbox::new()?;
+        let server = ServerProcess::start(&sandbox.root, &sandbox.data, &sandbox.config).await?;
+        server.graceful()?;
+
+        let folder = sandbox.path().join(log);
+        std::fs::create_dir_all(&folder)?;
+        let segment = folder.join("wal_00000000.log");
+        // Two entries of eight bytes that are none.
+        let entry = [&8_u32.to_le_bytes()[..], &[0xff; 8]].concat();
+        let damaged = entry.repeat(2);
+        std::fs::write(&segment, &damaged)?;
+        let (code, stderr, _) =
+            refused_start(&sandbox.root, &sandbox.data, &sandbox.config).await?;
+        assert_eq!(code, Some(1), "{stderr}");
+        for part in [segment.to_str().expect("utf-8"), "unreadable-wal.md"] {
+            assert!(stderr.contains(part), "{part} is not in: {stderr}");
+        }
+        assert_eq!(std::fs::read(&segment)?, damaged);
+
+        std::fs::rename(&segment, sandbox.path().join("aside"))?;
+        ServerProcess::start(&sandbox.root, &sandbox.data, &sandbox.config)
+            .await?
+            .graceful()?;
+    }
     Ok(())
 }

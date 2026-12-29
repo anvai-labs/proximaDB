@@ -161,9 +161,19 @@ impl TestObjectStore {
         self.failing_upload.store(number, Ordering::SeqCst);
     }
 
-    /// Reject the next single-request `write` before any bytes become visible.
+    /// Reject the next single-request `write` or `write_if_absent` before any bytes become visible.
     pub(crate) fn fail_next_write(&self) {
         self.fail_next_write.store(true, Ordering::SeqCst);
+    }
+
+    fn injected_write_failure(&self, path: &str) -> FsResult<()> {
+        if self.fail_next_write.swap(false, Ordering::SeqCst) {
+            self.record(RequestKind::FailedUpload, path, 0);
+            return Err(FilesystemError::Network(format!(
+                "test object store: write of {path} failed before it completed"
+            )));
+        }
+        Ok(())
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -241,12 +251,7 @@ impl FileSystem for TestObjectStore {
     }
 
     async fn write(&self, path: &str, data: &[u8], _options: Option<FileOptions>) -> FsResult<()> {
-        if self.fail_next_write.swap(false, Ordering::SeqCst) {
-            self.record(RequestKind::FailedUpload, path, 0);
-            return Err(FilesystemError::Network(format!(
-                "test object store: write of {path} failed before it completed"
-            )));
-        }
+        self.injected_write_failure(path)?;
         let bytes = data.len() as u64;
         self.state().objects.insert(path.to_string(), data.to_vec());
         self.record(RequestKind::Put, path, bytes);
@@ -279,6 +284,7 @@ impl FileSystem for TestObjectStore {
         data: &[u8],
         _options: Option<FileOptions>,
     ) -> FsResult<()> {
+        self.injected_write_failure(path)?;
         let mut state = self.state();
         if state.objects.contains_key(path) {
             return Err(FilesystemError::AlreadyExists(path.to_string()));
