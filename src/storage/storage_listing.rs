@@ -34,7 +34,7 @@
 //! | `storage.metadata_url` | `src/core/config.rs:929` | [`BaseRole::Other`] | the graph registry (`src/services/graph_collection.rs:161`), the shared document WAL (`src/storage/document/service.rs:2503`), the observability WAL (`src/observability/storage/mod.rs:44`), the tenant catalog shard (`src/storage/trait_components/path_resolver.rs:1523`) |
 //! | `storage.wal_config.write_buffer_directory` | `src/core/config.rs:1293` | [`BaseRole::Other`] | the first data directory when no storage location is set (`src/core/config.rs:1518`); the coordination lock (`apps/proximadb-server/src/storage_ownership.rs:99`) |
 //! | the WAL root: `PROXIMADB_WAL_LOCAL_DIR`, else `wal_local_dir`, else `file://{data_dir}/wal` in `local_volume` | `src/storage/persistence/write_ahead_log/mod.rs:133`, `:152`; the default at `write_ahead_log/config.rs:142` | [`BaseRole::CollectionWal`] | `WriteAheadLogDiskManager::collection_wal_url` and `manifest_url` (`write_ahead_log/disk_manager.rs:175`, `:220`) |
-//! | `wal_config.global_manifest_url`, else `{first data directory}/wal` | `src/core/config.rs:1297`; `write_ahead_log/manifest/singleton.rs:40-53` | [`BaseRole::Other`] | the global WAL manifest's log, segments and checkpoint (`write_ahead_log/manifest/service.rs:45`, `:51`, `:57`) |
+//! | `wal_config.global_manifest_url`, else `{first data directory}/wal` | `src/core/config.rs:1297`; `write_ahead_log/manifest/mod.rs`, `open` | [`BaseRole::Other`] | the global WAL manifest's log, segments and checkpoint (`write_ahead_log/manifest/service.rs:45`, `:51`, `:57`) |
 //! | the warehouse root: `PROXIMADB_WAREHOUSE_ROOT_URL`, else `file://{data_dir}/warehouse` | `src/network/shared_services.rs:132-186` (the variable at `:141`) | [`BaseRole::Other`] | the record store (`src/services/record_store.rs:678`), MATERIALIZE (`src/services/dml/mod.rs:350`) |
 //! | the queue root and the object archive: `PROXIMADB_QUEUE_ROOT`, `PROXIMADB_QUEUE_OBJECT_ARCHIVE`, else `[queue]` | `src/core/config.rs:412`, `:418` | [`BaseRole::Queue`] | `proximadb_queue::layout::segment_key` (`crates/horizontal/proximadb-queue/src/layout.rs:59`) |
 //! | the trace sink: `PROXIMADB_IO_TRACE_SINK_OBJECT_STORE_URI`, else `[observability.io_trace_sink].object_store_uri` | `src/core/config.rs:306` | [`BaseRole::Other`] | `src/observability/io_trace_sink.rs:298`, `io_trace_warehouse.rs:124` |
@@ -727,7 +727,7 @@ impl StorageRoots {
         }
 
         // The global WAL manifest's base: the explicit location, else the
-        // first data directory with `/wal` (`manifest/singleton.rs:40-53`).
+        // first data directory with `/wal` (`manifest/mod.rs`, `open`).
         // The first data directory is `storage_locations[0]`, else the write
         // buffer directory (`shared_services.rs:1301-1320`).
         let first_data_directory = storage

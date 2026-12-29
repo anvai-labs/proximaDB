@@ -1680,6 +1680,9 @@ mod tests {
             wal_behavior,
             filesystem_factory.clone(),
         );
+        // The disk manager belongs to the same engine as the recovery manager: what it
+        // writes is registered in the manifest of that engine, once a test made one.
+        disk_manager.set_wal_context(std::sync::Arc::clone(&recovery_manager.wal_context));
 
         (disk_manager, flush_coordinator, recovery_manager, temp_dir)
     }
