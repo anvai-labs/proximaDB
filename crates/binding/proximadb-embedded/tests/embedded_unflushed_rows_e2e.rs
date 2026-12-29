@@ -554,8 +554,9 @@ fn each_database_s_manifest_speaks_of_its_own_batches() {
             wrong.push(format!("{engine}, open: {seen}"));
         }
         for (name, other) in [("v", "w"), ("w", "v")] {
-            let folder = std::path::Path::new(&format!("{path}/{name}"));
-            let own = manifest_entries_for(folder, &format!("file://{path}/{name}"));
+            let own_path = format!("{path}/{name}");
+            let folder = std::path::Path::new(&own_path);
+            let own = manifest_entries_for(folder, &format!("file://{own_path}"));
             let foreign = manifest_entries_for(folder, &format!("file://{path}/{other}"));
             if own == 0 || foreign != 0 {
                 wrong.push(format!(
