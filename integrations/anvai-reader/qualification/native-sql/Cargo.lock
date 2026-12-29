@@ -183,7 +183,7 @@ dependencies = [
 [[package]]
 name = "anvai-io-contracts"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=b6df788b94204a1e24393e887f2da236fb6e5c88#b6df788b94204a1e24393e887f2da236fb6e5c88"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=15ebbaefec0888642dfc7d902f3f49abb2e08db5#15ebbaefec0888642dfc7d902f3f49abb2e08db5"
 dependencies = [
  "serde",
  "serde_json",
@@ -193,7 +193,7 @@ dependencies = [
 [[package]]
 name = "anvai-io-plan"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=b6df788b94204a1e24393e887f2da236fb6e5c88#b6df788b94204a1e24393e887f2da236fb6e5c88"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=15ebbaefec0888642dfc7d902f3f49abb2e08db5#15ebbaefec0888642dfc7d902f3f49abb2e08db5"
 
 [[package]]
 name = "anyhow"
@@ -4791,7 +4791,7 @@ dependencies = [
 [[package]]
 name = "pgdatalake-core"
 version = "0.1.0"
-source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=b6df788b94204a1e24393e887f2da236fb6e5c88#b6df788b94204a1e24393e887f2da236fb6e5c88"
+source = "git+https://github.com/anvai-labs/pgdatalake.git?rev=15ebbaefec0888642dfc7d902f3f49abb2e08db5#15ebbaefec0888642dfc7d902f3f49abb2e08db5"
 dependencies = [
  "anvai-io-contracts",
  "anvai-io-plan",
