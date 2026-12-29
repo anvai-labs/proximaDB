@@ -1071,3 +1071,63 @@ async fn a_part_of_uql_that_is_not_applied_is_refused_e2e() {
     let body = json!({"language": "uql", "query": columns});
     server.answers(body, vec!["d1"]).await;
 }
+
+/// TD-FEDCAP-1: a document source was read for one page of 10,000 rows. Over HTTP, 10,001
+/// documents answered 10,000 and `COUNT(*)` said 10,000, both with a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_document_source_is_answered_whole_over_http_e2e() {
+    let server = TestPgServer::start().await.expect("server start");
+    let (http, base) = server.rest_client().expect("rest client");
+    let send = async |path: String, body: serde_json::Value| {
+        let sent = http.post(format!("{base}{path}")).json(&body).send().await;
+        let response = sent.expect("the request is sent");
+        let status = response.status().as_u16();
+        let text = response.text().await.expect("a body");
+        (status, text)
+    };
+    let name = server.unique_name("cap");
+    let (status, text) = send("/api/v2/document-collections".into(), json!({"name": name})).await;
+    assert!(status < 300, "{status}: {text}");
+    const TOTAL: usize = 10_001;
+    // Batches of 500: about 2.5 s each on a debug server, well inside the 30 s request timeout.
+    for start in (0..TOTAL).step_by(500) {
+        let documents: Vec<_> = (start..(start + 500).min(TOTAL))
+            .map(|i| json!({"id": format!("d{i:05}"), "document": {"n": i}}))
+            .collect();
+        let path = format!("/api/v2/document-collections/{name}/documents/batch");
+        let (status, text) = send(path, json!({"documents": documents})).await;
+        assert!(status < 300, "{status}: {text}");
+    }
+    let source = format!("DOCUMENT_QUERY('{name}')");
+    let mut expected: Vec<String> = (0..TOTAL).map(|i| format!("d{i:05}")).collect();
+    expected.sort_unstable();
+    for (language, sql) in [
+        ("federated", format!("SELECT id FROM {source}")),
+        ("federated", format!("SELECT id FROM {source} LIMIT 20000")),
+        ("federated", format!("SELECT id FROM {source} ORDER BY id")),
+        ("uql", format!("SELECT id FROM document.{name} LIMIT 20000")),
+    ] {
+        let body = json!({"language": language, "query": sql});
+        let (status, text) = send("/api/v2/query".into(), body).await;
+        assert_eq!(status, 200, "{language} {sql}: {text}");
+        let answer: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        let mut ids: Vec<String> = answer["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .map(|row| row["id"].as_str().expect("an id").to_string())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, expected, "{language} {sql}");
+    }
+    let body =
+        json!({"language": "federated", "query": format!("SELECT COUNT(*) AS n FROM {source}")});
+    let (status, text) = send("/api/v2/query".into(), body).await;
+    assert_eq!(status, 200, "{text}");
+    let answer: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    let counted = &answer["records"][0]["n"];
+    assert!(
+        counted.as_u64() == Some(TOTAL as u64) || counted.as_i64() == Some(TOTAL as i64),
+        "{text}"
+    );
+}

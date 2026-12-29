@@ -1,35 +1,69 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
-= TD-FEDCAP-1: a federated source stops at a fixed number of rows without saying so
+= TD-FEDCAP-1: a federated document source stopped at 10,000 rows without saying so
 
 [cols="1,3", options="header"]
 |===
-| Field | Value
-| Status | **Open** (filed 2026-12-27). Found by reading; not run.
-| Priority | **To be set by the run below.** HIGH if rows are missing behind a success.
+| Status | **Resolved** (filed 2026-12-27, fixed 2026-12-28). The log and trace sources are TD-OBSSTORE-1; the store's scan limit of the canonical route is TD-DOC-CONV-2.
+| Priority | **HIGH**: rows and a count were lost behind a success.
 | Component | `src/query/federated/execution/mod.rs`
-| Relates to | TD-FEDWHERE-1, TD-OBSSTORE-1
+| Relates to | TD-FEDWHERE-1, TD-OBSSTORE-1, TD-DOC-CONV-2, TD-DOCBATCH-1
 |===
 
-== Defect, by reading
+== Defect
 
-Three sources of a federated query read a fixed number of rows before the outer `WHERE`, `ORDER BY` and `LIMIT` run:
+`DOCUMENT_QUERY` asked the document store for one page of `batch_size` documents, 10,000 by default, and never for the next.
+The page was read before the outer `WHERE`, `ORDER BY` and `LIMIT` ran. A condition on a field of a document is handed to the
+source, so the page did not cut it.
 
-* `DOCUMENT_QUERY`: `read_documents` asks for `batch_size` documents, 10,000 by default.
-* `LOGS`: 1,000 rows.
-* `TRACES`: 100 rows.
+The TD was filed by reading on 2026-12-27 with two more sources of the same kind, `LOGS` and `TRACES`; they are not part of
+this resolution and are filed under "Where the rest is".
 
-`LOGS`, `METRICS` and `TRACES` also start one hour before the query runs, whatever the `WHERE` says about `timestamp`.
+== The run (2026-12-28)
 
-In a larger collection `WHERE id = 'x'` could find nothing although the document exists, and `SELECT *` could end at
-10,000 documents. A condition on a field of a document is handed to the source, so the cap does not cut it.
+`POST /api/v2/query`, language `federated`, on a server built from 0e04e168f, with 10,001 documents of one field, none flushed:
 
-== First step: the run that decides
+[cols="3,2", options="header"]
+|===
+| Query | Answer, with status 200
+| `SELECT * FROM DOCUMENT_QUERY('cap')` | 10,000 ids; `d02301` is missing
+| The same with `LIMIT 20000`, and with `ORDER BY id LIMIT 20000` | 10,000 ids
+| `SELECT COUNT(*) AS n` | 10000
+| `WHERE n >= 9000` | 1001 rows, none missing
+| Every query above, over 9,999 documents | all 9,999, and the count 9999
+|===
 
-Write 10,001 documents. Ask for the last one with `SELECT * FROM DOCUMENT_QUERY('c') WHERE id = '...'`, and count the
-rows of `SELECT * FROM DOCUMENT_QUERY('c')`.
+== The fix
 
-== Direction
+The executor hands down how many rows the statement can use (`execute_node_for`), and the source asks the store once for that many:
 
-. If rows are missing behind a success: an error that says that the cap was reached, never a silent stop.
-. Then the fix: hand `id` and the limit to the source, or read in pages.
+* `LIMIT n OFFSET m` reads n + m rows, through projections; a limit past the store's largest count is cut to every row,
+  because the store narrows the count and a narrowed large number would be a small one.
+* With no `LIMIT`, or with a filter, a sort, a join, an aggregate or `DISTINCT` between the source and the `LIMIT`, the source
+  reads every row.
+* `LIMIT 0` reads none.
+
+The planner builds no scan of a document table today (`TargetModelType::DocumentCollection` is never made), so that branch
+of the table-scan node is not reached; it reads through the same function with no limit.
+
+`ORDER BY` holds the whole source for the sort, with a `LIMIT` after it as well as without one. A query without `LIMIT` over
+a document collection answers with every row, where it answered with the first 10,000.
+
+Not page by page: the store's call has no cursor. One call scans the collection, filters and sorts in memory and returns a
+slice, so pages would mean one scan for every 10,000 rows, over offsets that a write can move between two scans.
+
+`ExecutionConfig` of the executor is gone with the cap: `batch_size` was its only field that anything read, and `with_config`
+had no caller.
+
+== Tests
+
+`a_document_source_is_read_to_the_end_of_what_the_statement_needs`,
+`a_document_source_asks_the_store_for_what_the_statement_can_use` and
+`a_document_source_is_answered_whole_over_http_e2e`. Each was red on develop before the change, at its own assertion.
+
+== Where the rest is filed
+
+* `LOGS` reads 1,000 rows of the last hour and `TRACES` 100, whatever the statement says, and the store's call has no offset
+  and no cursor. The row, and a test that is red until a read can be continued, are in TD-OBSSTORE-1.
+* The document store's own call scans at most 100,000 records of a collection that is on the canonical record route, and
+  rows are lost there behind a success (measured the same night with 100,001 documents). The row is in TD-DOC-CONV-2.

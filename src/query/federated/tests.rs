@@ -257,11 +257,16 @@ impl GraphEngine for MockGraphEngine {
 
 struct MockDocumentService {
     collections: HashMap<String, Vec<DocumentRecord>>,
+    /// The `(limit, offset)` of every read, in order: a test states what the source asked for.
+    reads: Mutex<Vec<(usize, usize)>>,
 }
 
 impl MockDocumentService {
     fn new(collections: HashMap<String, Vec<DocumentRecord>>) -> Self {
-        Self { collections }
+        Self {
+            collections,
+            reads: Mutex::new(Vec::new()),
+        }
     }
 
     fn matches_filter(document: &DocumentRecord, filter: &DocumentFilter) -> bool {
@@ -386,6 +391,10 @@ impl DocumentStorageOperations for MockDocumentService {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<DocumentRecord>> {
+        self.reads
+            .lock()
+            .expect("the reads of the document mock")
+            .push((limit, offset));
         let mut documents = self
             .collections
             .get(collection)
@@ -2824,4 +2833,283 @@ async fn federated_query_context_rejects_execution_when_legacy_gate_disabled() {
             "{label}: unexpected message: {msg}"
         );
     }
+}
+/// `count` documents `d00000…`; the last one is `doc-1`, which the fixture's vector search finds.
+fn numbered_documents(count: usize) -> Vec<DocumentRecord> {
+    (0..count)
+        .map(|i| DocumentRecord {
+            id: if i + 1 == count {
+                "doc-1".to_string()
+            } else {
+                format!("d{i:05}")
+            },
+            document: SqlObject {
+                fields: HashMap::from([("n".to_string(), int_value(i as i64))]),
+            },
+            version: 1,
+            created_at_ns: i as i64,
+            updated_at_ns: i as i64,
+        })
+        .collect()
+}
+
+/// The `id` of every row, in the order the executor returns them.
+fn ids_of(result: &crate::query::federated::ExecutionResult) -> Vec<String> {
+    result
+        .batches
+        .iter()
+        .flat_map(|batch| {
+            let column = batch.column(batch.schema().index_of("id").expect("an id column"));
+            let column = arrow::compute::cast(column.as_ref(), &arrow::datatypes::DataType::Utf8)
+                .expect("ids as text");
+            column
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("ids are text")
+                .iter()
+                .map(|id| id.expect("an id").to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// A document source was read for one page of 10,000 rows and never for the rest: 10,001
+/// documents answered 10,000, and `COUNT(*)` said 10,000, both with a success.
+#[tokio::test]
+async fn a_document_source_is_read_to_the_end_of_what_the_statement_needs() {
+    for count in [10_001, 9_999] {
+        let (ctx, _) = document_lateral_ctx(vec![("cap", numbered_documents(count))]).await;
+        let ctx = &ctx;
+        let query = |sql: String| async move {
+            crate::query::request_scope::with_internal_scope("test", ctx.execute_uncached(&sql))
+                .await
+                .unwrap_or_else(|error| panic!("{count} documents, {sql}: {error:#}"))
+        };
+        let source = "DOCUMENT_QUERY('cap')";
+        let mut expected: Vec<String> = (0..count - 1).map(|i| format!("d{i:05}")).collect();
+        expected.push("doc-1".to_string());
+        let last = || expected[count - 1].clone();
+
+        let mut all = ids_of(&query(format!("SELECT id FROM {source}")).await);
+        all.sort_unstable();
+        assert_eq!(all, expected, "{count} documents: every id once");
+
+        let counted = query(format!("SELECT COUNT(*) AS n FROM {source}")).await;
+        let n = counted.batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("a count")
+            .value(0);
+        assert_eq!(n, count as i64, "{count} documents: COUNT(*)");
+
+        assert_eq!(
+            query(format!("SELECT id FROM {source} LIMIT 5"))
+                .await
+                .row_count(),
+            5,
+            "{count}: LIMIT under one page"
+        );
+        let mut over = ids_of(&query(format!("SELECT id FROM {source} LIMIT 20000")).await);
+        over.sort_unstable();
+        assert_eq!(over, expected, "{count}: LIMIT over every row");
+        assert_eq!(
+            ids_of(&query(format!("SELECT id FROM {source} LIMIT 20000 OFFSET 9998")).await),
+            expected[9998..],
+            "{count}: the rows behind OFFSET 9998"
+        );
+
+        assert_eq!(
+            ids_of(&query(format!("SELECT id FROM {source} ORDER BY id")).await),
+            expected,
+            "{count}: ORDER BY"
+        );
+        assert_eq!(
+            ids_of(&query(format!("SELECT id FROM {source} ORDER BY id LIMIT 2")).await),
+            expected[..2],
+            "{count}: ORDER BY with LIMIT"
+        );
+
+        assert_eq!(
+            ids_of(&query(format!("SELECT id FROM {source} WHERE id = '{}'", last())).await),
+            vec![last()],
+            "{count}: the last row behind a filter"
+        );
+        assert_eq!(
+            query("SELECT id FROM DOCUMENT_QUERY('cap', 'n >= 9000')".to_string())
+                .await
+                .row_count(),
+            count - 9000,
+            "{count}: the source's own filter"
+        );
+        assert_eq!(
+            ids_of(
+                &query(
+                    "SELECT * FROM VECTOR_SEARCH('products', '[0.1]', 5) v JOIN DOCUMENT_QUERY('cap') d ON v.id = d.id"
+                        .to_string()
+                )
+                .await
+            ),
+            vec![last()],
+            "{count}: the last row behind a join"
+        );
+    }
+}
+
+/// What the source asks the store for, as `(rows, reads)`: a read is "every row" or "these rows".
+async fn document_reads(
+    ctx: &FederatedQueryContext,
+    service: &MockDocumentService,
+    sql: &str,
+) -> (usize, Vec<(&'static str, usize)>) {
+    service.reads.lock().expect("the mock's reads").clear();
+    let rows = crate::query::request_scope::with_internal_scope("test", ctx.execute_uncached(sql))
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error:#}"))
+        .row_count();
+    let reads = service
+        .reads
+        .lock()
+        .expect("the mock's reads")
+        .iter()
+        .map(|(limit, offset)| {
+            (
+                if *limit >= 30 {
+                    "every row"
+                } else {
+                    "these rows"
+                },
+                *offset,
+            )
+        })
+        .collect::<Vec<_>>();
+    (rows, reads)
+}
+
+/// What the source asks the store for: as many rows as the statement can use, in one read; every
+/// row when an operator between the source and the LIMIT may need more.
+#[tokio::test]
+async fn a_document_source_asks_the_store_for_what_the_statement_can_use() {
+    let service = Arc::new(MockDocumentService::new(HashMap::from([(
+        "cap".to_string(),
+        numbered_documents(30),
+    )])));
+    let document_store = Arc::new(
+        DocumentStore::new(DocumentStoreConfig::default())
+            .with_service(service.clone() as Arc<dyn DocumentStorageOperations>),
+    );
+    let ctx = FederatedQueryContext::new(Arc::new(
+        MultiModelStorageFacade::new().with_document_store(document_store),
+    ));
+    let source = "DOCUMENT_QUERY('cap')";
+    for (sql, rows, reads) in [
+        (
+            format!("SELECT id FROM {source}"),
+            30,
+            vec![("every row", 0)],
+        ),
+        (
+            format!("SELECT id FROM {source} LIMIT 10"),
+            10,
+            vec![("these rows", 0)],
+        ),
+        (
+            format!("SELECT id FROM {source} LIMIT 10 OFFSET 5"),
+            10,
+            vec![("these rows", 0)],
+        ),
+        (format!("SELECT id FROM {source} LIMIT 0"), 0, vec![]),
+        (
+            format!("SELECT id FROM {source} ORDER BY id LIMIT 3"),
+            3,
+            vec![("every row", 0)],
+        ),
+        (
+            format!("SELECT id FROM {source} WHERE id = 'doc-1' LIMIT 1"),
+            1,
+            vec![("every row", 0)],
+        ),
+        (
+            "SELECT id FROM DOCUMENT_QUERY('cap', 'n >= 28') LIMIT 1".to_string(),
+            1,
+            vec![("these rows", 0)],
+        ),
+        // A limit past the store's largest count is every row, not a small number after narrowing.
+        (
+            format!("SELECT id FROM {source} LIMIT 4294967297"),
+            30,
+            vec![("every row", 0)],
+        ),
+        (
+            format!("SELECT id FROM {source} LIMIT 4294967290 OFFSET 10"),
+            20,
+            vec![("every row", 0)],
+        ),
+    ] {
+        assert_eq!(
+            document_reads(&ctx, &service, &sql).await,
+            (rows, reads),
+            "{sql}"
+        );
+    }
+    document_reads(
+        &ctx,
+        &service,
+        &format!("SELECT id FROM {source} LIMIT 4294967297"),
+    )
+    .await;
+    assert_eq!(
+        *service.reads.lock().expect("the mock's reads"),
+        vec![(u32::MAX as usize, 0)],
+        "a limit past the store's count asks for the store's largest count"
+    );
+    // The count asked for is the limit and the offset together.
+    for (sql, asked) in [
+        (format!("SELECT id FROM {source} LIMIT 10"), vec![(10, 0)]),
+        (
+            format!("SELECT id FROM {source} LIMIT 10 OFFSET 5"),
+            vec![(15, 0)],
+        ),
+    ] {
+        document_reads(&ctx, &service, &sql).await;
+        assert_eq!(
+            *service.reads.lock().expect("the mock's reads"),
+            asked,
+            "{sql}"
+        );
+    }
+}
+
+/// TD-FEDCAP-1: a log source reads 1,000 rows of the last hour and no more, and the store's call
+/// has no offset and no cursor. Red on 2026-12-28 with 1,001 rows: 1,000 came back. The row is in
+/// TD-OBSSTORE-1; until it is fixed the test is run only with `--run-ignored`.
+#[tokio::test]
+#[ignore = "TD-FEDCAP-1: the log source reads one page of 1,000 rows (TD-OBSSTORE-1)"]
+async fn a_log_source_is_read_to_the_end_of_what_the_statement_needs() {
+    let logs: Vec<LogEntry> = (0..1_001)
+        .map(|i| LogEntry {
+            timestamp_ns: i,
+            severity: Severity::Info as i32,
+            message: format!("line {i}"),
+            fields: HashMap::new(),
+            source: None,
+            service: None,
+        })
+        .collect();
+    let service = Arc::new(MockObservabilityService::new(
+        HashMap::from([("default/production".to_string(), logs)]),
+        HashMap::new(),
+    ));
+    let store = ObservabilityStore::new(ObservabilityStoreConfig::default())
+        .with_service(service as Arc<dyn ObservabilityStorageOperations>);
+    let ctx = FederatedQueryContext::new(Arc::new(
+        MultiModelStorageFacade::new().with_observability_store(Arc::new(store)),
+    ));
+    let result = crate::query::request_scope::with_request_tenant(
+        "default",
+        ctx.execute_uncached("SELECT * FROM LOGS('production')"),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("the logs of the tenant: {error:#}"));
+    assert_eq!(result.row_count(), 1_001, "every row of the namespace");
 }
