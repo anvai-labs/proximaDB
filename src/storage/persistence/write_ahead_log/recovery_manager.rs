@@ -1675,7 +1675,7 @@ mod tests {
             ),
         );
         let recovery_manager = RecoveryManager::new(
-            std::sync::Arc::new(super::WalContext::new()),
+            std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new()),
             config,
             wal_behavior,
             filesystem_factory.clone(),
@@ -2029,7 +2029,7 @@ mod tests {
                 .expect("filesystem factory"),
         );
         let manager = RecoveryManager::new(
-            std::sync::Arc::new(super::WalContext::new()),
+            std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new()),
             config,
             wal_behavior,
             filesystem,
@@ -2158,7 +2158,8 @@ mod tests {
         );
 
         // The manifest of this test's engine, rooted at the legacy dir.
-        let wal_context = std::sync::Arc::new(super::WalContext::new());
+        let wal_context =
+            std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new());
         {
             let mut wal_config =
                 crate::storage::persistence::write_ahead_log::config::WALConfig::default();
@@ -2425,7 +2426,7 @@ mod tests {
         // The catalog does not resolve this collection in a unit test, so this
         // drives exactly the minimal-config fallback the residual describes.
         RecoveryManager::flush_recovered_vectors(
-            &std::sync::Arc::new(super::WalContext::new()),
+            &std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new()),
             &file_info,
             Vec::new(),
             &disk_manager,
