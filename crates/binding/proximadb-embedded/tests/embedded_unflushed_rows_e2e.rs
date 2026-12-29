@@ -534,8 +534,9 @@ fn manifest_entries_for(folder: &std::path::Path, url: &str) -> usize {
 }
 
 /// Two databases of one process, one of them flushing: the manifest of each speaks of the
-/// batches of its own folder only. When each is opened alone it has its own rows, and the
-/// log file the other still holds is not taken from it.
+/// batches of its own folder only. When each is opened alone it has its own rows. An open of
+/// the other database leaves the log file that the first still holds alone; the open of the
+/// first applies it: the replay writes segments and removes what it applied.
 #[test]
 fn each_database_s_manifest_speaks_of_its_own_batches() {
     let test = "each_database_s_manifest_speaks_of_its_own_batches";
@@ -573,17 +574,22 @@ fn each_database_s_manifest_speaks_of_its_own_batches() {
             ));
         }
         for start in 1..=2 {
-            for (name, own) in ["v", "w"].into_iter().zip(kept) {
-                let seen = run(test, format!("rows:{engine}:{path}/{name}"));
-                if seen != own {
-                    wrong.push(format!("{engine}, {name}, start {start}: {seen}"));
+            let seen = run(test, format!("rows:{engine}:{path}/w"));
+            if seen != kept[1] {
+                wrong.push(format!("{engine}, w, start {start}: {seen}"));
+            }
+            // An open of the other database leaves the log files of v to v.
+            if start == 1 {
+                let gone = held.iter().filter(|file| !file.exists()).count();
+                if gone != 0 {
+                    wrong.push(format!(
+                        "{engine}, start {start}: {gone} of the log files of v are gone after w was opened"
+                    ));
                 }
             }
-            let gone = held.iter().filter(|file| !file.exists()).count();
-            if gone != 0 {
-                wrong.push(format!(
-                    "{engine}, start {start}: {gone} of the log files of v are gone"
-                ));
+            let seen = run(test, format!("rows:{engine}:{path}/v"));
+            if seen != kept[0] {
+                wrong.push(format!("{engine}, v, start {start}: {seen}"));
             }
         }
     }
