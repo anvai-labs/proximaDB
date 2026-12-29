@@ -7,8 +7,8 @@ All notable changes to ProximaDB will be documented in this file.
 **Known limit (graphs with checkpoints on):** a checkpoint of a graph writes a snapshot and then
 deletes the log before it. If that snapshot is missing at the next start, the server starts with what is
 left of the log: the graph has its writes since the last checkpoint, not the ones before, and nothing tells
-the two apart. [What to do when a WAL file cannot be read](docs/04-operations/unreadable-wal.md) says not
-to move or delete a snapshot. Checkpoints are on with `PROXIMADB_GRAPH_CANONICAL_REPLAY_SCOPE`, which the
+the two apart. [What to do when a WAL file cannot be read](docs/04-operations/unreadable-wal.md#a-graphs-snapshot)
+says not to move or delete a snapshot. Checkpoints are on with `PROXIMADB_GRAPH_CANONICAL_REPLAY_SCOPE`, which the
 Python package sets for a server it starts (TD-WAL-7).
 
 **Known limit:** on an S3-compatible store that does not enforce conditional writes, such

@@ -144,9 +144,10 @@ With graph checkpoints on, each checkpoint writes a snapshot of the graph and th
 before it. From then on the snapshot is the only copy of those writes. A snapshot that cannot be
 read, or a snapshots folder that cannot be listed, stops the start.
 
-If you have a copy of the snapshot, put it back under the same name. **Do not move it aside:** the
-server would start with a graph that lacks every write before the last checkpoint, and answer
-success. Without a copy, restore the data directory from a backup, or ask for help.
+If you have a copy of the snapshot, put it back under the same name. **Do not move it aside and
+do not delete it:** without it the server would start with a graph that lacks every write before
+the last checkpoint, and answer success. Without a copy, restore the data directory from a backup,
+or ask for help.
 
 ### A cut-off last entry
 
@@ -183,6 +184,8 @@ help.
   you moved a batch file or a segment aside: the server needs no change there when one is gone.
 - Do not use these steps for other files, such as `system-catalog.wal` or the `*.wal`
   segments of SQL tables. Those hold data of many tables and tenants.
+- Do not move or delete a graph's `snapshots` folder, or a file in it. After a checkpoint it is
+  the only copy of the writes before that checkpoint.
 
 ## Check afterwards
 
