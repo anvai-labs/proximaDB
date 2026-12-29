@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -29,7 +30,8 @@ from urllib.parse import urlparse
 READ_KINDS = {"get", "get_range", "head"}
 FREE_KINDS = {"delete", "multipart_abort", "credential"}
 AXES = ("usd_per_million_queries", "recall", "p95_ms")
-COMPARED_WITHIN = ("corpus", "rows", "workload", "store", "state", "top_k")
+# A point is compared with points under the same load: the number of clients is part of the group.
+COMPARED_WITHIN = ("corpus", "rows", "workload", "store", "state", "top_k", "clients")
 
 
 def request_usd(
@@ -66,6 +68,7 @@ def price_point(point: dict, run: dict, prices: argparse.Namespace) -> dict:
         **{key: run[key] for key in ("run", "corpus", "rows", "workload", "store")},
         "state": point["state"],
         "top_k": point["top_k"],
+        "clients": point.get("clients", 1),
         "nprobe": point["settings"].get("nprobe"),
         "shortlist_multiplier": point["settings"].get("shortlist_multiplier"),
         "recall": point["recall_at_k"],
@@ -136,9 +139,12 @@ def mark_frontier(rows: list[dict], tolerance: dict[str, float]) -> None:
 
 
 def settings_label(row: dict) -> str:
-    return "{}: nprobe {} / shortlist {}".format(
+    label = "{}: nprobe {} / shortlist {}".format(
         row["run"], row["nprobe"] or "default", row["shortlist_multiplier"] or "default"
     )
+    if row["clients"] != 1:
+        label += f" / {row['clients']} clients"
+    return label
 
 
 def load_run(path: Path) -> dict:
@@ -230,7 +236,22 @@ def main() -> int:
         raise SystemExit("--utilization must be above 0 and at most 1")
     runs = [load_run(path) for path in args.results]
     require_comparable(runs)
-    rows = [price_point(point, run, args) for run in runs for point in run["grid"]]
+    # A point of a route whose server counters are not fed (the SQL route, TD-METCOST-1) has
+    # no request count to price: it is left out here, and that is said. It is read by its
+    # processor time, the calls at the store's client and the trace of its answers.
+    fed, unfed = [], []
+    for run in runs:
+        for point in run["grid"]:
+            counters = point.get("counters", {}).get("server_counters", "read")
+            (unfed if counters != "read" else fed).append((point, run))
+    if unfed:
+        routes = sorted({str(point.get("route", "rest")) for point, _ in unfed})
+        print(
+            f"{len(unfed)} point(s) left out: the server's counters are not fed on their "
+            f"route ({routes}), so they have no request count to price",
+            file=sys.stderr,
+        )
+    rows = [price_point(point, run, args) for point, run in fed]
     mark_frontier(
         rows,
         dict(

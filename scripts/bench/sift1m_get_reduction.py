@@ -2322,25 +2322,65 @@ def run_query_sweep(
             ),
         },
     }
-    print(
-        f"{phase}: recall@{top_k}={result['recall_at_k']:.4f} "
-        f"GET/q={result['gets_per_query']:.2f} "
-        f"req/q={result['requests_per_query']:.2f} "
-        f"waves p50={result['waves']['p50']} "
-        f"bytes/q={result['bytes_per_query'] / 1_000_000:.2f}MB "
-        f"p50={result['latency_ms']['p50']:.2f}ms "
-        f"p95={result['latency_ms']['p95']:.2f}ms "
-        f"c={concurrency} qps={result['load']['qps']:.2f} "
-        f"cells/q={result['ivf']['cells_probed_per_query']:.2f} "
-        f"rows/q={result['ivf']['probed_rows_per_query']:.0f} "
-        f"rounds/q={result['ivf']['fetch_rounds_per_query']:.2f} "
-        f"local_hits={local_hits:.0f} "
-        f"regionD/q={result['tier_split']['region_d_bytes_per_query'] / 1_000_000:.2f}MB "
-        f"stageF fetch/decode ms/q={result['stage_f']['fetch_ms_per_query']:.1f}/"
-        f"{result['stage_f']['decode_ms_per_query']:.1f} "
-        f"$/Mq={request_cost['usd_per_million_queries']:.2f}",
-        flush=True,
-    )
+    # Where a point's numbers come from. The server's counters are fed when a query's trace
+    # scope closes, and the SQL route's vector step runs outside any such scope (TD-METCOST-1):
+    # there they read 0, which is no measurement. Such a point is read by the processor time
+    # of the process, the calls at the store's client (`provider`, with an S3-shaped store),
+    # the trace of its answers (`tier_split`) and the latency at the client.
+    counters_read = route == "rest"
+    result["counters"] = {
+        "server_counters": (
+            "read"
+            if counters_read
+            else "not fed on this route: a 0 in requests, bytes, cells, rows, waves or caches is no measurement"
+        ),
+        "reason": None
+        if counters_read
+        else "TD-METCOST-1: the federated vector step runs outside a query trace scope",
+        "sources": {
+            "processor_time": "server_process.cpu_seconds, the whole process",
+            "latency": "latency_ms, at the client",
+            "requests": "the server's counters"
+            if counters_read
+            else "provider.requests_by_kind, the calls at the store's client (an S3-shaped store)",
+            "bytes": "the server's counters and tier_split"
+            if counters_read
+            else "tier_split, the trace of the answers",
+            "cells_and_rows": "the server's counters"
+            if counters_read
+            else "not measured on this route",
+        },
+    }
+    if counters_read:
+        print(
+            f"{phase}: recall@{top_k}={result['recall_at_k']:.4f} "
+            f"GET/q={result['gets_per_query']:.2f} "
+            f"req/q={result['requests_per_query']:.2f} "
+            f"waves p50={result['waves']['p50']} "
+            f"bytes/q={result['bytes_per_query'] / 1_000_000:.2f}MB "
+            f"p50={result['latency_ms']['p50']:.2f}ms "
+            f"p95={result['latency_ms']['p95']:.2f}ms "
+            f"c={concurrency} qps={result['load']['qps']:.2f} "
+            f"cells/q={result['ivf']['cells_probed_per_query']:.2f} "
+            f"rows/q={result['ivf']['probed_rows_per_query']:.0f} "
+            f"rounds/q={result['ivf']['fetch_rounds_per_query']:.2f} "
+            f"local_hits={local_hits:.0f} "
+            f"regionD/q={result['tier_split']['region_d_bytes_per_query'] / 1_000_000:.2f}MB "
+            f"stageF fetch/decode ms/q={result['stage_f']['fetch_ms_per_query']:.1f}/"
+            f"{result['stage_f']['decode_ms_per_query']:.1f} "
+            f"$/Mq={request_cost['usd_per_million_queries']:.2f}",
+            flush=True,
+        )
+    else:
+        print(
+            f"{phase}: recall@{top_k}={result['recall_at_k']:.4f} "
+            f"regionD/q={result['tier_split']['region_d_bytes_per_query'] / 1_000_000:.2f}MB "
+            f"p50={result['latency_ms']['p50']:.2f}ms "
+            f"p95={result['latency_ms']['p95']:.2f}ms "
+            f"c={concurrency} qps={result['load']['qps']:.2f} "
+            f"route=sql; the server's counters are not fed on this route (TD-METCOST-1)",
+            flush=True,
+        )
     return result
 
 
