@@ -7,6 +7,11 @@ REST, gRPC, Arrow Flight, and the PostgreSQL wire protocol.
 - **Distribution:** `proximadb` (PyPI) · **import:** `proximadb_sdk`
 - **In-process engine:** `proximadb_embedded` (native PyO3 wheels) — `pip install 'proximadb[embedded]'`
 
+> **Versions 0.6.1 and 0.7.0 can lose acknowledged writes, and 0.7.0 can leave rows
+> out of a filtered search.** Read
+> [the 0.7.0 data-loss warning](https://github.com/anvai-labs/proximaDB/issues/2851)
+> before you store data you cannot load again.
+
 ## Install
 
 ```bash
