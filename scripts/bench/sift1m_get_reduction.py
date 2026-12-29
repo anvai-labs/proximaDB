@@ -1977,6 +1977,13 @@ def query_result_identity(returned_ids: list[str]) -> dict[str, object]:
     }
 
 
+# The search of the REST route as one statement of the federated SQL route. The statement
+# carries its own k and its own limit; the route takes no request setting.
+SQL_ROUTE_STATEMENT = (
+    "SELECT id, score FROM VECTOR_SEARCH('{collection}', '{literal}', {k}) LIMIT {k}"
+)
+
+
 def run_query_sweep(
     server: str,
     collection_id: str,
@@ -1993,9 +2000,14 @@ def run_query_sweep(
     server_pid: int | None = None,
     search_filters: list[dict] | None = None,
     request_settings: dict[str, int] | None = None,
+    route: str = "rest",
 ) -> dict:
     if concurrency <= 0:
         raise RuntimeError("query concurrency must be positive")
+    if route not in ("rest", "sql"):
+        raise SystemExit("a sweep runs on the route rest or sql")
+    if route == "sql" and (request_settings or search_filters):
+        raise SystemExit("the SQL route takes no request setting and no filter")
     sampler = ServerProcSampler(server_pid) if server_pid is not None else None
     if sampler is not None:
         sampler.start()
@@ -2020,19 +2032,33 @@ def run_query_sweep(
             peak_in_flight = max(peak_in_flight, in_flight)
         try:
             started = time.perf_counter()
-            body = {"vector": query, "top_k": top_k, **(request_settings or {})}
-            if search_filters:
-                # TD-TIER-1 E1 filter arm: the typed-filter clause is the
-                # ONLY difference from the unfiltered phases — the probe
-                # showed filter presence (not selectivity) switches the
-                # read path, so the clause must be identical across phases.
-                body["filters"] = search_filters
-            response = request_json(
-                f"{server}/api/v2/collections/{collection_id}/search",
-                method="POST",
-                body=body,
-                timeout=300,
-            )
+            if route == "sql":
+                literal = "[" + ",".join(repr(float(value)) for value in query) + "]"
+                statement = SQL_ROUTE_STATEMENT.format(
+                    collection=collection_id, literal=literal, k=top_k
+                )
+                answer = request_json(
+                    f"{server}/api/v2/sql",
+                    method="POST",
+                    body={"query": statement},
+                    timeout=300,
+                )
+                # The statement's rows stand where the search route lists its results.
+                response = {"results": answer["rows"]}
+            else:
+                body = {"vector": query, "top_k": top_k, **(request_settings or {})}
+                if search_filters:
+                    # TD-TIER-1 E1 filter arm: the typed-filter clause is the
+                    # ONLY difference from the unfiltered phases — the probe
+                    # showed filter presence (not selectivity) switches the
+                    # read path, so the clause must be identical across phases.
+                    body["filters"] = search_filters
+                response = request_json(
+                    f"{server}/api/v2/collections/{collection_id}/search",
+                    method="POST",
+                    body=body,
+                    timeout=300,
+                )
             latency_ms = (time.perf_counter() - started) * 1000
             return offset, latency_ms, response
         finally:
@@ -2111,6 +2137,14 @@ def run_query_sweep(
     bytes_read = metric_delta(before, after, "proximadb_object_store_bytes_read_total")
     survivor_hits = metric_delta(before, after, "proximadb_survivor_cache_hits")
     survivor_misses = metric_delta(before, after, "proximadb_survivor_cache_misses")
+    # The server's own count of the rows it hands to the second stage of a search: the
+    # pool, as the route made it. Their quotient is the candidates of one search.
+    deferred_candidates = metric_delta(
+        before, after, "proximadb_pax_deferred_candidates_agg_total"
+    )
+    deferred_searches = metric_delta(
+        before, after, "proximadb_pax_deferred_searches_agg_total"
+    )
     invariant_hits = metric_delta(
         before, after, "proximadb_segment_invariants_cache_hits_total"
     )
@@ -2163,6 +2197,8 @@ def run_query_sweep(
     request_cost = request_cost_per_million_queries(gets, requests, lists, query_count)
     result = {
         "phase": phase,
+        "route": route,
+        "statement": SQL_ROUTE_STATEMENT if route == "sql" else None,
         "query_start": query_start,
         "query_count": query_count,
         "load": {
@@ -2240,6 +2276,14 @@ def run_query_sweep(
             "fetch_rounds": ivf_fetch_rounds,
             "fetch_rounds_per_query": ivf_fetch_rounds / query_count,
             "whole_region_fallbacks": ivf_whole_region_fallbacks,
+        },
+        "candidates": {
+            # Rows handed to the second stage of a search, by the server's counters.
+            "deferred_searches": deferred_searches,
+            "deferred_candidates": deferred_candidates,
+            "per_search": (
+                deferred_candidates / deferred_searches if deferred_searches else None
+            ),
         },
         "rank_and_head": {
             "metadata_ops_per_query": metadata_ops / query_count,
@@ -3209,11 +3253,17 @@ def ingest(
 
 
 def query_grid(
-    nprobes: str, shortlists: str, top_ks: str, states: str, clients: str = "1"
+    nprobes: str,
+    shortlists: str,
+    top_ks: str,
+    states: str,
+    clients: str = "1",
+    routes: str = "rest",
 ) -> list[dict]:
     """The points of ``--grid-*``: every combination, in the order given.
     ``default`` leaves the setting out of the request. ``clients`` lists the
-    numbers of clients that send at once."""
+    numbers of clients that send at once; ``routes`` the routes a point is
+    sent on."""
 
     def values(raw: str, flag: str, default_allowed: bool = True) -> list[int | None]:
         parsed: list[int | None] = []
@@ -3234,11 +3284,27 @@ def query_grid(
     probes = values(nprobes, "--grid-nprobe")
     multipliers = values(shortlists, "--grid-shortlist")
     client_counts = values(clients, "--grid-clients", default_allowed=False)
+    route_names = [part.strip() for part in routes.split(",")]
+    if (
+        not route_names
+        or not set(route_names) <= {"rest", "sql"}
+        or len(set(route_names)) != len(route_names)
+    ):
+        raise SystemExit("--grid-route takes rest, sql or both")
+    if "sql" in route_names and (
+        any(probe is not None for probe in probes)
+        or any(multiplier is not None for multiplier in multipliers)
+    ):
+        raise SystemExit(
+            "the SQL route takes no request setting: with --grid-route sql, "
+            "--grid-nprobe and --grid-shortlist name default only"
+        )
     return [
         {
             "state": state,
             "top_k": top_k,
             "clients": client_count,
+            "route": route_name,
             "settings": {
                 key: value
                 for key, value in (("nprobe", nprobe), ("shortlist_multiplier", multiplier))
@@ -3248,6 +3314,7 @@ def query_grid(
         for state in state_names
         for top_k in values(top_ks, "--grid-top-k", default_allowed=False)
         for client_count in client_counts
+        for route_name in route_names
         for nprobe in probes
         for multiplier in multipliers
     ]
@@ -3582,6 +3649,14 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--grid-route",
+        help=(
+            "the routes a point is sent on: rest (the search route) and sql (one "
+            "statement of the federated SQL route, with its own limit); each point is "
+            "measured on each; rest when not given"
+        ),
+    )
+    parser.add_argument(
         "--grid-states",
         help=(
             "warm: the disk cache as the ingest server left it, restored for each "
@@ -3809,6 +3884,7 @@ def main() -> int:
             args.grid_top_k or "10",
             args.grid_states or "warm,cold",
             args.grid_clients or "1",
+            args.grid_route or "rest",
         )
         if (
             args.grid_nprobe
@@ -3816,6 +3892,7 @@ def main() -> int:
             or args.grid_top_k
             or args.grid_states
             or args.grid_clients
+            or args.grid_route
         )
         else []
     )
@@ -4623,7 +4700,12 @@ def main() -> int:
         # The three phase sweeps share every argument except the window and
         # name; one closure keeps them from drifting apart (dup-ratchet).
         def phase_sweep(
-            phase: str, start: int, top_k=args.top_k, settings=None, clients: int = 1
+            phase: str,
+            start: int,
+            top_k=args.top_k,
+            settings=None,
+            clients: int = 1,
+            route: str = "rest",
         ):
             filters = None
             if args.search_filters:
@@ -4649,6 +4731,7 @@ def main() -> int:
                 search_filters=filters,
                 request_settings=settings,
                 concurrency=clients,
+                route=route,
             )
 
         post_write = phase_sweep("post_write", 0)
@@ -4777,6 +4860,7 @@ def main() -> int:
                 point["top_k"],
                 point["settings"],
                 point["clients"],
+                point["route"],
             )
             active.stop()
             result["grid"].append({**point, **measured, "startup": startup})
