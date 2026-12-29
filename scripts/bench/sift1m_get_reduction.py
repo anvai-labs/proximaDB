@@ -1942,6 +1942,31 @@ PLANNER_FACTOR = re.compile(r"Approximate\(exp=(?P<factor>\d+(?:\.\d+)?)\)")
 ANSI_COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 
 
+def query_fingerprint(vectors: list[list[float]]) -> dict:
+    """The fingerprint of a window of query vectors, over the 32-bit floats the corpus file holds,
+    and how many of its vectors are distinct."""
+    digest = hashlib.sha256()
+    seen: set[bytes] = set()
+    for vector in vectors:
+        packed = struct.pack(f"<{len(vector)}f", *vector)
+        digest.update(packed)
+        seen.add(packed)
+    return {"sha256": digest.hexdigest(), "vectors": len(vectors), "distinct": len(seen)}
+
+
+def distinct_first(vectors: list[list[float]]) -> tuple[list[list[float]], list[int]]:
+    """The vectors with every later copy of one already seen left out, and the positions kept."""
+    seen: set[bytes] = set()
+    kept: list[int] = []
+    for position, vector in enumerate(vectors):
+        packed = struct.pack(f"<{len(vector)}f", *vector)
+        if packed in seen:
+            continue
+        seen.add(packed)
+        kept.append(position)
+    return [vectors[position] for position in kept], kept
+
+
 def planner_note(log: str, setting: str, traced: bool, top_k: int, queries: int) -> dict:
     """What the planner did in one grid point, read from the server's log of that point.
 
@@ -2079,6 +2104,8 @@ def run_query_sweep(
     search_filters: list[dict] | None = None,
     request_settings: dict[str, int] | None = None,
     route: str = "rest",
+    distinct_queries: bool = False,
+    mark_cache: bool = False,
 ) -> dict:
     if concurrency <= 0:
         raise RuntimeError("query concurrency must be positive")
@@ -2133,6 +2160,11 @@ def run_query_sweep(
                     # showed filter presence (not selectivity) switches the
                     # read path, so the clause must be identical across phases.
                     body["filters"] = search_filters
+                if mark_cache:
+                    # The search's trace says whether its answer came from the result cache
+                    # (`search_plan_trace.cache_result`). The server has no counter for that
+                    # cache; the answer is the only place it is named.
+                    body["debug"] = True
                 response = request_json(
                     f"{server}/api/v2/collections/{collection_id}/search",
                     method="POST",
@@ -2155,6 +2187,14 @@ def run_query_sweep(
         groundtruth = read_truth_ids(
             groundtruth_path, groundtruth_format, query_start, query_count
         )
+        # Which vectors the window holds: its fingerprint, and how many are distinct. A corpus
+        # whose queries repeat sends a vector twice; the second time the engine does not rank.
+        fingerprint = query_fingerprint(queries)
+        if distinct_queries:
+            queries, kept = distinct_first(queries)
+            groundtruth = [groundtruth[position] for position in kept]
+            query_count = len(queries)
+        fingerprint["used"] = query_count
         before = scrape(server)
         wall_started = time.perf_counter()
         indexed_queries = list(enumerate(queries))
@@ -2291,6 +2331,9 @@ def run_query_sweep(
         ),
         "query_start": query_start,
         "query_count": query_count,
+        # The vectors of the window this point sent: their fingerprint, how many are distinct, how many were used.
+        "query_fingerprint": fingerprint,
+        "distinct_only": distinct_queries,
         "load": {
             "model": "closed_loop_bounded",
             "configured_concurrency": concurrency,
@@ -2422,6 +2465,30 @@ def run_query_sweep(
     # were not fed has null, not 0, in every key that comes from them (UNFED_KEYS). It is read by
     # the processor time of the process, the calls at the store's client (`provider`, with an
     # S3-shaped store), the trace of its answers (`tier_split`) and the latency at the client.
+    # How many of the submitted queries the engine ranked: the server counts each ranking, and a
+    # query that came again in the window is answered without one.
+    result["executions"] = {
+        "queries": query_count,
+        "engine_ranked": rank_calls,
+        "not_ranked": query_count - rank_calls,
+        "cells_per_ranking": ivf_cells_probed / rank_calls if rank_calls else None,
+        "rows_per_ranking": ivf_probed_rows / rank_calls if rank_calls else None,
+    }
+    # The result cache's part, where each search's answer was asked for it (--mark-cache, the search route).
+    marks = [
+        (response.get("search_plan_trace") or {}).get("cache_result")
+        for _, _, response in outcomes
+    ]
+    marking = mark_cache and route == "rest"
+    result["result_cache"] = {
+        "marked": marking,
+        "hits": marks.count("hit") if marking else None,
+        "misses": marks.count("miss") if marking else None,
+        "unmarked": sum(mark not in ("hit", "miss") for mark in marks) if marking else None,
+        "note": None
+        if marking
+        else "not asked: the server has no counter of the result cache; --mark-cache reads each search's trace",
+    }
     moved = gets > 0 or requests > 0 or bytes_read > 0
     counters_read = route == "rest" or moved
     result["counters"] = {
@@ -2450,9 +2517,22 @@ def run_query_sweep(
     if not counters_read:
         for key in UNFED_KEYS:
             result[key] = None
+        result["executions"] = None
         for cache in ("survivor", "invariants", "local_disk"):
             # The size of a cache is read from the server after the window; its hits and misses are counted in the window.
             result[cache].update(hits=None, misses=None, hit_ratio=None)
+    elif not any(
+        "proximadb_pax_deferred_candidates_agg_total" in (side.get("_present") or [])
+        for side in (before, after)
+    ):
+        # The searches were counted and the candidates were not: this server registered no counter
+        # for them, which is not a count of 0.
+        result["candidates"] = {
+            "deferred_searches": deferred_searches,
+            "deferred_candidates": None,
+            "per_search": None,
+            "note": "this server registered no counter of the candidates",
+        }
     if counters_read:
         print(
             f"{phase}: recall@{top_k}={result['recall_at_k']:.4f} "
@@ -3539,9 +3619,11 @@ def query_grid(
             },
         }
         for state in state_names
-        for top_k in values(top_ks, "--grid-top-k", default_allowed=False)
+        for top_k_index, top_k in enumerate(values(top_ks, "--grid-top-k", default_allowed=False))
         for client_count in client_counts
-        for route_name in route_names
+        # With two routes and several k, the routes change places from one k to the next, so that
+        # neither is always the first to run after the points before it.
+        for route_name in (route_names if top_k_index % 2 == 0 else route_names[::-1])
         for nprobe in probes
         for multiplier in multipliers
     ]
@@ -3991,6 +4073,28 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--distinct-queries",
+        action="store_true",
+        help=(
+            "grid points send only the distinct vectors of their window (the first copy of each): "
+            "a corpus whose queries repeat otherwise has some answers made without the engine"
+        ),
+    )
+    parser.add_argument(
+        "--mark-cache",
+        action="store_true",
+        help=(
+            "grid points on the search route ask each answer whether it came from the result "
+            "cache (the search is sent with debug); the point then counts the hits and the misses"
+        ),
+    )
+    parser.add_argument(
+        "--grid-repeat",
+        type=int,
+        default=1,
+        help="how many times each grid point runs, each from its own server (default 1)",
+    )
+    parser.add_argument(
         "--default-local-disk",
         action="store_true",
         help="leave the disk cache's path and budget unset, to measure the server's default",
@@ -4142,6 +4246,8 @@ def main() -> int:
     DISTANCE_METRIC = args.distance_metric
     if args.skip_ingest and not args.collection_id:
         raise SystemExit("--skip-ingest requires --collection-id")
+    if args.grid_repeat < 1:
+        raise SystemExit("--grid-repeat must be at least 1")
     grid = (
         query_grid(
             args.grid_nprobe or "default",
@@ -4721,6 +4827,12 @@ def main() -> int:
             ),
             "trace": args.planner_trace,
         },
+        # How the grid's points were run.
+        "grid_options": {
+            "distinct_queries": args.distinct_queries,
+            "mark_cache": args.mark_cache,
+            "repeat": args.grid_repeat,
+        },
         "compaction_memory_policy": {
             "memory_amplification_factor": 12.0,
             "memory_budget_fraction": 0.25,
@@ -4850,6 +4962,9 @@ def main() -> int:
                     f"{args.collection_id}, this catalog assigned {collection_id}"
                 )
             result["collection_id"] = collection_id
+            # Read from the server after the collection was made; the result's blocks were built before.
+            result["collection_distance"] = COLLECTION_METRIC
+            result["compute_profile"] = compute_profile()
             result["ingest"] = {"skipped": True, "source_collection_id": collection_id}
             geometry = settle(pre_compact_max_segments)
             result["settled_geometry"] = geometry
@@ -4883,6 +4998,9 @@ def main() -> int:
                 storage_class=args.storage_class,
             )
             result["collection_id"] = collection_id
+            # Read from the server after the collection was made; the result's blocks were built before.
+            result["collection_distance"] = COLLECTION_METRIC
+            result["compute_profile"] = compute_profile()
             result["ingest"] = {
                 "seconds": ingest_seconds,
                 "vectors_per_second": args.rows / ingest_seconds,
@@ -5007,6 +5125,8 @@ def main() -> int:
             settings=None,
             clients: int = 1,
             route: str = "rest",
+            distinct: bool = False,
+            mark: bool = False,
         ):
             filters = None
             if args.search_filters:
@@ -5033,6 +5153,10 @@ def main() -> int:
                 request_settings=settings,
                 concurrency=clients,
                 route=route,
+                # The three phases keep the window as it is and ask nothing of the answers; a grid point
+                # may send only the distinct vectors and ask each answer about the result cache.
+                distinct_queries=distinct,
+                mark_cache=mark,
             )
 
         post_write = phase_sweep("post_write", 0)
@@ -5145,6 +5269,9 @@ def main() -> int:
         active.stop()
         result["grid"] = []
         for number, point in enumerate(grid):
+          # A point that runs again (--grid-repeat) starts from its own server: a repeat measures
+          # how far one setting differs from itself.
+          for repetition in range(1, args.grid_repeat + 1):
             warm = point["state"] == "warm"
             if warm:
                 restore_directory(cache_snapshot, cache_directory)
@@ -5154,6 +5281,8 @@ def main() -> int:
                 named += f"-{point['route']}"
             if point["clients"] != 1:
                 named += f"-c{point['clients']}"
+            if args.grid_repeat > 1:
+                named += f"-r{repetition}"
             label = f"grid-{number:03d}-{named}"
             active = spawn_server(
                 f"server-{label}.log", local_disk if warm else None, replay_hot_ranges=False
@@ -5168,6 +5297,8 @@ def main() -> int:
                 point["settings"],
                 point["clients"],
                 point["route"],
+                distinct=args.distinct_queries,
+                mark=args.mark_cache,
             )
             active.stop()
             # Read after the server stopped, so its log of this point is whole.
@@ -5178,8 +5309,12 @@ def main() -> int:
                 top_k=point["top_k"],
                 queries=measured["query_count"],
             )
+            # The engine's k after the planner's action, as the server counted the candidates of a search
+            # (null where it registered no such counter); before it, ten times k, as the code was read.
+            planner["candidates_by_counter"] = (measured.get("candidates") or {}).get("per_search")
+            planner["candidates_before_derived"] = point["top_k"] * 10
             result["grid"].append(
-                {**point, **measured, "startup": startup, "planner": planner}
+                {**point, **measured, "startup": startup, "planner": planner, "repetition": repetition}
             )
         result["status"] = "measured" if failures else "pass"
     except Exception as error:

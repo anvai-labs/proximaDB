@@ -281,6 +281,20 @@ def test_a_point_whose_counters_are_not_fed_is_left_out_and_said(
     assert len(rows) == 1 and rows[0].get("route", "rest") == "rest"
 
 
+def test_two_routes_change_places_from_one_k_to_the_next() -> None:
+    # Neither route is always the first to run after the points before it.
+    grid = HARNESS.query_grid("default", "default", "10,100", "warm", routes="rest,sql")
+    assert [(point["top_k"], point["route"]) for point in grid] == [
+        (10, "rest"), (10, "sql"), (100, "sql"), (100, "rest"),
+    ]
+    one_k = HARNESS.query_grid("default", "default", "10", "warm", clients="1,2", routes="rest,sql")
+    assert [(point["clients"], point["route"]) for point in one_k] == [
+        (1, "rest"), (1, "sql"), (2, "rest"), (2, "sql"),
+    ]
+    alone = HARNESS.query_grid("default", "default", "10,100", "warm", routes="sql")
+    assert [point["route"] for point in alone] == ["sql", "sql"]
+
+
 def test_the_table_prices_the_points_and_names_the_run_that_beats_one(
     tmp_path: Path, capsys
 ) -> None:

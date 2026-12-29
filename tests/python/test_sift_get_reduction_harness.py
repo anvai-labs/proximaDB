@@ -768,6 +768,124 @@ def test_the_collection_is_asked_for_its_distance_after_it_is_made() -> None:
         HARNESS.COLLECTION_METRIC = None
 
 
+def test_the_window_s_fingerprint_and_its_distinct_vectors() -> None:
+    vectors = [[1.0, 2.0], [3.0, 4.0], [1.0, 2.0]]
+    fingerprint = HARNESS.query_fingerprint(vectors)
+    assert fingerprint["vectors"] == 3 and fingerprint["distinct"] == 2
+    assert len(fingerprint["sha256"]) == 64
+    # The fingerprint is over the 32-bit floats of the corpus file, in their order.
+    import hashlib, struct
+
+    packed = b"".join(struct.pack("<2f", *vector) for vector in vectors)
+    assert fingerprint["sha256"] == hashlib.sha256(packed).hexdigest()
+    kept, positions = HARNESS.distinct_first(vectors)
+    assert positions == [0, 1] and kept == vectors[:2]
+
+
+def sweep_with(scrapes, answers, **options):
+    """One sweep of three queries over patched reads; returns the result."""
+    with (
+        patch.object(HARNESS, "read_vectors", return_value=[[1.0], [2.0], [1.0]]),
+        patch.object(HARNESS, "read_truth_ids", return_value=[[1], [2], [3]]),
+        patch.object(HARNESS, "scrape", side_effect=scrapes),
+        patch.object(HARNESS, "request_json", side_effect=answers),
+    ):
+        return HARNESS.run_query_sweep(
+            "http://s", "7", Path("q"), Path("t"), 0, 3, 1, "p", concurrency=1, **options
+        )
+
+
+def test_only_the_distinct_vectors_are_sent_when_asked() -> None:
+    metrics = dict.fromkeys(HARNESS.METRICS, 0.0)
+    bodies = []
+
+    def request(_url, *, method, body, timeout):
+        bodies.append(body)
+        return {"results": [{"id": "v1"}]}
+
+    natural = sweep_with([metrics, metrics], request)
+    assert len(bodies) == 3 and natural["query_count"] == 3
+    assert natural["query_fingerprint"]["distinct"] == 2 and natural["query_fingerprint"]["used"] == 3
+    assert natural["distinct_only"] is False
+    bodies.clear()
+    distinct = sweep_with([metrics, metrics], request, distinct_queries=True)
+    # The third vector is the first again: it is not sent, and its truth is left out with it.
+    assert len(bodies) == 2 and distinct["query_count"] == 2
+    assert distinct["distinct_only"] is True
+    assert distinct["query_fingerprint"] == {"sha256": natural["query_fingerprint"]["sha256"], "vectors": 3, "distinct": 2, "used": 2}
+    assert distinct["recall_denominator"] == 2
+
+
+def test_executions_are_counted_against_the_queries_submitted() -> None:
+    name = "proximadb_ivf_probe_rank_calls_agg_total"
+    before = {**dict.fromkeys(HARNESS.METRICS, 0.0), name: 10.0, "_present": [name]}
+    after = {**dict.fromkeys(HARNESS.METRICS, 0.0), name: 12.0, "_present": [name]}
+
+    def request(_url, *, method, body, timeout):
+        return {"results": [{"id": "v1"}]}
+
+    result = sweep_with([before, after], request)
+    # Three queries, two rankings by the engine: one query was answered without it.
+    assert result["executions"]["queries"] == 3
+    assert result["executions"]["engine_ranked"] == 2.0
+    assert result["executions"]["not_ranked"] == 1.0
+
+
+def test_the_answers_are_asked_about_the_result_cache_only_when_asked() -> None:
+    metrics = dict.fromkeys(HARNESS.METRICS, 0.0)
+    seen = []
+    asked = set()
+
+    def answer(url, *, method, body, timeout):
+        seen.append(body)
+        # A vector's first answer is computed; when it comes again, the cache's answers it.
+        first = body["vector"][0] not in asked
+        asked.add(body["vector"][0])
+        return {
+            "results": [{"id": "v1"}],
+            "search_plan_trace": {"cache_result": "miss" if first else "hit"},
+        }
+
+    unmarked = sweep_with([metrics, metrics], answer)
+    assert all("debug" not in body for body in seen)
+    assert unmarked["result_cache"]["marked"] is False
+    assert unmarked["result_cache"]["hits"] is None
+    seen.clear()
+    asked.clear()
+    marked = sweep_with([metrics, metrics], answer, mark_cache=True)
+    assert all(body["debug"] is True for body in seen)
+    assert marked["result_cache"] == {
+        "marked": True, "hits": 1, "misses": 2, "unmarked": 0, "note": None,
+    }
+    # The SQL route's answers carry no trace: nothing is claimed there.
+    with (
+        patch.object(HARNESS, "read_vectors", return_value=[[1.0]]),
+        patch.object(HARNESS, "read_truth_ids", return_value=[[1]]),
+        patch.object(HARNESS, "scrape", side_effect=[metrics, metrics]),
+        patch.object(HARNESS, "request_json", return_value={"rows": [{"id": "v1"}]}),
+    ):
+        sql = HARNESS.run_query_sweep("http://s", "7", Path("q"), Path("t"), 0, 1, 1, "p", concurrency=1, route="sql", mark_cache=True)
+    assert sql["result_cache"]["marked"] is False and sql["result_cache"]["hits"] is None
+    assert sql["executions"] is None
+
+
+def test_a_server_without_the_candidates_counter_says_so() -> None:
+    searches = "proximadb_pax_deferred_searches_agg_total"
+    metrics = dict.fromkeys(HARNESS.METRICS, 0.0)
+    before = {**metrics, searches: 5.0, "_present": [searches]}
+    after = {**metrics, searches: 8.0, "_present": [searches]}
+
+    def request(_url, *, method, body, timeout):
+        return {"results": [{"id": "v1"}]}
+
+    result = sweep_with([before, after], request)
+    # The searches were counted and the candidates never were: that is not a count of 0.
+    assert result["candidates"]["deferred_searches"] == 3.0
+    assert result["candidates"]["deferred_candidates"] is None
+    assert result["candidates"]["per_search"] is None
+    assert "registered no counter" in result["candidates"]["note"]
+
+
 def test_config_arms_bounded_local_spill_explicitly(tmp_path: Path) -> None:
     config_path = tmp_path / "benchmark.toml"
     scratch = tmp_path / "managed-disk" / "compaction"
