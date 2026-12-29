@@ -127,13 +127,6 @@ pub struct DocumentService {
     record_route: std::sync::OnceLock<Arc<dyn proximadb_runtime::RecordRoutePort>>,
 }
 
-/// Bound on the canonical-vector read scan for document point/query reads. The point-get
-/// is currently satisfied by a bounded scan (the shared record surface exposes scan, not a
-/// labelled point-get); a follow-up can push an `oid`/`local_id` predicate into the scan for
-/// O(1) point reads. Documents are a beta surface behind a default-OFF gate, so the bound is
-/// generous but finite — a silent truncation past it would drop reads, so it is logged.
-const CANONICAL_DOC_SCAN_LIMIT: usize = 100_000;
-
 /// Runtime gate for the canonical-vector document route (ADR-009), **DEFAULT-ON**
 /// (post-bake cutover, TD-DOC-CONV-2). The bake proved recall / single-store /
 /// restart-recovery, and the write path now meters per-tenant; the default is flipped ON
@@ -1924,16 +1917,12 @@ impl DocumentService {
         // served by `get_document`'s legacy fallback.
         if let Some(route) = self.canonical_route(collection).await {
             let (tenant, clean_collection) = unscope_document_collection(collection);
+            // The whole collection. A bound here lost rows behind a success (TD-DOC-CONV-2);
+            // what one such query holds is written there.
             let records = route
-                .scan_records(clean_collection, CANONICAL_DOC_SCAN_LIMIT, tenant)
+                .scan_records(clean_collection, usize::MAX, tenant)
                 .await
                 .context("canonical-vector document scan failed")?;
-            if records.len() == CANONICAL_DOC_SCAN_LIMIT {
-                warn!(
-                    "canonical-vector query scan hit the {} cap for collection {}; results may be incomplete",
-                    CANONICAL_DOC_SCAN_LIMIT, clean_collection
-                );
-            }
             let documents: Vec<DocumentRecord> = records
                 .iter()
                 .filter_map(proxima_record_to_legacy_document)
@@ -2008,35 +1997,28 @@ impl DocumentService {
 
         // Get all documents from the collection — the shared vector store when routed
         // (ADR-009 cross-surface visibility), else the legacy in-memory map.
-        let documents: Vec<DocumentRecord> = if let Some(route) =
-            self.canonical_route(collection).await
-        {
-            let (tenant, clean_collection) = unscope_document_collection(collection);
-            let records = route
-                .scan_records(clean_collection, CANONICAL_DOC_SCAN_LIMIT, tenant)
-                .await
-                .context("canonical-vector document scan failed")?;
-            if records.len() == CANONICAL_DOC_SCAN_LIMIT {
-                warn!(
-                    "canonical-vector aggregate scan hit the {} cap for collection {}; results may be incomplete",
-                    CANONICAL_DOC_SCAN_LIMIT, clean_collection
-                );
-            }
-            records
-                .iter()
-                .filter_map(proxima_record_to_legacy_document)
-                .collect()
-        } else {
-            // Verify collection exists (legacy path only)
-            self.get_collection(collection)
-                .await?
-                .ok_or_else(|| anyhow!("Collection '{}' not found", collection))?;
-            let docs = &*self.documents;
-            match docs.get(collection) {
-                Some(collection_docs) => collection_docs.values().cloned().collect(),
-                None => Vec::new(),
-            }
-        };
+        let documents: Vec<DocumentRecord> =
+            if let Some(route) = self.canonical_route(collection).await {
+                let (tenant, clean_collection) = unscope_document_collection(collection);
+                let records = route
+                    .scan_records(clean_collection, usize::MAX, tenant)
+                    .await
+                    .context("canonical-vector document scan failed")?;
+                records
+                    .iter()
+                    .filter_map(proxima_record_to_legacy_document)
+                    .collect()
+            } else {
+                // Verify collection exists (legacy path only)
+                self.get_collection(collection)
+                    .await?
+                    .ok_or_else(|| anyhow!("Collection '{}' not found", collection))?;
+                let docs = &*self.documents;
+                match docs.get(collection) {
+                    Some(collection_docs) => collection_docs.values().cloned().collect(),
+                    None => Vec::new(),
+                }
+            };
 
         // Execute the aggregation pipeline
         let executor = AggregationExecutor::new();

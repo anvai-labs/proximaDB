@@ -244,6 +244,9 @@ struct MockRecordRoute {
     /// with `Debug` (TD-METERDIR-1 step 14): lets a test assert which tenant a
     /// document collection was created for.
     provision_tenants: std::sync::Mutex<HashMap<String, String>>,
+    /// The count of records each scan asked for, in order: a test can say that the
+    /// store asked for every record, not only for more than it holds.
+    scan_limits: std::sync::Mutex<Vec<usize>>,
 }
 
 #[async_trait::async_trait]
@@ -281,11 +284,19 @@ impl proximadb_runtime::RecordRoutePort for MockRecordRoute {
         limit: usize,
         _tenant: Option<&str>,
     ) -> anyhow::Result<Vec<proximadb_records::ProximaRecord>> {
+        self.scan_limits
+            .lock()
+            .expect("mock route lock")
+            .push(limit);
         let store = self.store.lock().expect("mock route lock");
-        Ok(store
+        let mut records: Vec<_> = store
             .get(collection_id)
-            .map(|c| c.values().take(limit).cloned().collect())
-            .unwrap_or_default())
+            .map(|c| c.values().cloned().collect())
+            .unwrap_or_default();
+        // One order from one store, so that a page and an offset mean the same rows in every run.
+        records.sort_by(|left, right| left.oid.cmp(&right.oid));
+        records.truncate(limit);
+        Ok(records)
     }
 
     async fn delete_records(
@@ -2071,4 +2082,198 @@ async fn a_failed_local_document_write_is_not_persisted_later() {
             .is_none(),
         "a write reported as failed came back after the restart"
     );
+}
+
+// =========================================================================
+// A document query and an aggregate over the canonical record route (TD-DOC-CONV-2)
+// =========================================================================
+
+/// Put `documents` documents and `vectors` other records of `collection` on the route, as the
+/// service stamps them at a write.
+async fn records_on_the_route(
+    route: &Arc<MockRecordRoute>,
+    collection: &str,
+    documents: usize,
+    vectors: usize,
+) {
+    let mut records = Vec::with_capacity(documents + vectors);
+    for i in 0..documents {
+        let record = doc_record(&format!("d{i:06}"), collection, "note");
+        records.push(DocumentService::canonical_document_record(
+            &record, collection, None,
+        ));
+    }
+    for i in 0..vectors {
+        // A record of the collection that is no document: the scan counts it, the answer does not.
+        let record = doc_record(&format!("v{i}"), collection, "vector");
+        let mut record = DocumentService::canonical_document_record(&record, collection, None);
+        record.labels = Default::default();
+        records.push(record);
+    }
+    route
+        .insert_records(collection, records, None)
+        .await
+        .expect("the records are written to the route");
+}
+
+/// A service whose `collection` is on the record route, with `documents` documents and
+/// `vectors` other records in it. The gate guard comes back with it: it must live as long as
+/// the test.
+async fn service_on_the_route(
+    collection: &str,
+    documents: usize,
+    vectors: usize,
+) -> (GateGuard, DocumentService, Arc<MockRecordRoute>) {
+    let gate = GateGuard::on(collection);
+    let svc = service_with_collection(collection).await;
+    let route = Arc::new(MockRecordRoute::default());
+    svc.set_record_route(route.clone());
+    records_on_the_route(&route, collection, documents, vectors).await;
+    (gate, svc, route)
+}
+
+/// The ids the query returns for one page, in the order of the store.
+async fn queried_ids(
+    svc: &DocumentService,
+    collection: &str,
+    limit: u32,
+    offset: u32,
+) -> Vec<String> {
+    let page = DocumentQueryParams {
+        limit,
+        offset,
+        ..Default::default()
+    };
+    svc.query_documents(collection, page)
+        .await
+        .expect("the query")
+        .documents
+        .into_iter()
+        .map(|document| document.id)
+        .collect()
+}
+
+/// How many documents a query for every document returns, and what it says the total is.
+async fn every_document(svc: &DocumentService, collection: &str) -> (usize, Option<u64>) {
+    let every = DocumentQueryParams {
+        limit: 200_000,
+        include_count: true,
+        ..Default::default()
+    };
+    let answer = svc
+        .query_documents(collection, every)
+        .await
+        .expect("the query");
+    (answer.documents.len(), answer.total_count)
+}
+
+/// TD-DOC-CONV-2: the document query over the canonical record route asked the route for at
+/// most 100,000 records, so a larger collection answered with rows missing behind a success.
+/// Measured on 2026-12-28 with 100,001 documents: 99,999 came back on the store's own route and
+/// on the federated route, before the limit was lifted. The query reads the whole collection
+/// now; TD-DOC-CONV-2 says what that costs and what remains.
+#[tokio::test]
+async fn a_document_query_over_the_record_route_reads_the_whole_collection() {
+    let (_gate, svc, _route) = service_on_the_route("cap_route", 100_001, 1).await;
+    assert_eq!(
+        every_document(&svc, "cap_route").await,
+        (100_001, Some(100_001)),
+        "every document, and the count of every document"
+    );
+
+    let every = DocumentQueryParams {
+        limit: 200_000,
+        ..Default::default()
+    };
+    let answer = svc
+        .query_documents("cap_route", every)
+        .await
+        .expect("the query");
+    let mut ids: Vec<String> = answer.documents.into_iter().map(|d| d.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids.first().map(String::as_str), Some("d000000"));
+    assert_eq!(
+        ids.last().map(String::as_str),
+        Some("d100000"),
+        "the last document written"
+    );
+    assert!(
+        ids.iter().all(|id| !id.starts_with('v')),
+        "a record that is no document"
+    );
+    assert_eq!(
+        queried_ids(&svc, "cap_route", 5, 100_000).await,
+        vec!["d100000"],
+        "the row behind an offset at the limit"
+    );
+    assert!(
+        queried_ids(&svc, "cap_route", 10, 100_001).await.is_empty(),
+        "the query past the end"
+    );
+}
+
+/// The aggregate path reads through the same call as the query, so it counts every document too;
+/// and both ask the route for every record, not for a number that is merely large.
+#[tokio::test]
+async fn an_aggregate_over_the_record_route_counts_the_whole_collection() {
+    use crate::proto::proximadb_v1::{
+        Aggregation, AggregationStage, AggregationType, GroupStage, aggregation_stage,
+    };
+
+    let (_gate, svc, route) = service_on_the_route("cap_route", 100_001, 1).await;
+    route.scan_limits.lock().expect("mock route lock").clear();
+
+    let count = AggregationStage {
+        stage: Some(aggregation_stage::Stage::Group(GroupStage {
+            key: "title".to_string(),
+            aggregations: vec![Aggregation {
+                output_field: "count".to_string(),
+                r#type: AggregationType::Count as i32,
+                input_path: "*".to_string(),
+            }],
+        })),
+    };
+    let answer = svc
+        .aggregate_documents("cap_route", None, vec![count])
+        .await
+        .expect("the aggregate");
+    assert_eq!(answer.results.len(), 1, "one group");
+    let counted = answer.results[0].fields.get("count");
+    assert!(
+        matches!(
+            counted,
+            Some(SqlValue {
+                value: Some(sql_value::Value::Int64Value(100_001))
+            })
+        ),
+        "the aggregate counts every document: {counted:?}"
+    );
+
+    assert_eq!(
+        every_document(&svc, "cap_route").await,
+        (100_001, Some(100_001)),
+        "and the query returns every document"
+    );
+    assert_eq!(
+        *route.scan_limits.lock().expect("mock route lock"),
+        vec![usize::MAX; 2],
+        "the aggregate and the query each ask the route for every record"
+    );
+}
+
+/// The controls of the two tests above: a collection under the old limit and one exactly at it
+/// are answered whole.
+#[tokio::test]
+async fn a_document_query_over_the_record_route_under_the_limit_is_whole() {
+    for (documents, name) in [
+        (9_999_usize, "cap_route_small"),
+        (99_999, "cap_route_at_limit"),
+    ] {
+        let (_gate, svc, _route) = service_on_the_route(name, documents, 1).await;
+        assert_eq!(
+            every_document(&svc, name).await,
+            (documents, Some(documents as u64)),
+            "{name}"
+        );
+    }
 }

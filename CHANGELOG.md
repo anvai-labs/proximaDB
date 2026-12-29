@@ -89,6 +89,9 @@ Vector search, `query_documents` and `DOCUMENT_QUERY` now read a filter in one w
 - **A federated join** could give a graph's column `a.id` the value of another source's `id`, seen with three sources.
 - **A federated query over a document collection with more than 10,000 documents** returned 10,000 of them, and
   `COUNT(*)` said 10,000, both with a success. The document source is read to the end of what the statement needs.
+- **A document query or aggregate over a collection that is also a vector collection with more than 100,000 records**
+  returned fewer rows behind a success. Both read the whole collection now; what that holds in memory is written in
+  TD-DOC-CONV-2.
 - **A document batch that ran out of time was stored in part**: seen once, in a debug build, with 2,000 documents
   sent and 1,950 stored after a 408. Not changed; TD-DOCBATCH-1.
 - **Preparing a statement only parses it.** It was planned as a federated query too, whatever

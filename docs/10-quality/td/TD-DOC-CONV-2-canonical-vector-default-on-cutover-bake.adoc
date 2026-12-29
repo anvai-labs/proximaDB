@@ -31,31 +31,43 @@
 . *Tenant attribution audit before widening.* The write meter attributes to
   `proximadb_tenant::tenant_id_of(catalog_meta)`; confirm production catalogs carry the real owning
   tenant for canonical document collections (unset ⇒ "default").
-. *100k-scale projection-cost test* against `CANONICAL_DOC_SCAN_LIMIT` (criterion 4 at real scale).
-  `query_documents`/`aggregate_documents` still bounded-scan; the `DocumentService` DashMap/`IndexManager`
-  is a hot projection — bound its rebuild-from-scan cost for large collections.
-. *Access tier* is billed as `hot` (the write-time default); when tiered flush/compaction lands,
-  thread the real `ObjectAccessTier` into the meter instead of the literal.
-. *KOU/read-side billing* for document reads is unchanged here (reads served from memtable/cache in
-  these tests emit no `fetch_pax`); covered where the object-store read path is exercised.
+. *Projection cost at scale.* `query_documents` and `aggregate_documents` read the whole collection on the
+  canonical route since their scan limit was lifted (see below); the `DocumentService` DashMap/`IndexManager` is a hot
+  projection: bound its rebuild-from-scan cost for large collections.
+. *Access tier* and *KOU/read-side billing*: as the bake results state them (their "remaining
+  follow-ups"), not copied here.
 . *Production widen/watch*, then retire the legacy `document_wal` write path once all collections are
   converged — see TD-DOC-RETIRE-1.
 
-* **Rows are lost behind a success at more than 100,000 records of a collection.** The document query over the canonical
-  record route scans at most `CANONICAL_DOC_SCAN_LIMIT` (100,000) records and writes a warning when it stops there
-  (`src/storage/document/service.rs`); the answer is a success with fewer rows and a total that counts only what was scanned.
-  Measured 2026-12-28 on a debug server built from 22a9a7e08 with the change of TD-FEDCAP-1, with 100,001 documents of one
-  small field in a collection that is also a vector collection (one vector in it), none flushed:
-  the store's own route (`GET /api/v2/document-collections/cap/documents?limit=200000`) answered `total_count` 99999 with
-  99,999 ids; `SELECT id FROM DOCUMENT_QUERY('cap') LIMIT 200000` and `COUNT(*)` answered the same 99,999. The two missing
-  ids are the last two documents written. The scan's 100,000 records are the 99,999 documents and the vector. The server
-  wrote `canonical-vector query scan hit the 100000 cap for collection cap; results may be incomplete` for each of the three
-  requests. Size: the process held 3.3 GB at the end of the write and peaked at 1.03 GB over the three queries, for documents
-  of one small field; `COUNT(*)` took 968 ms. Every query on that route scans and materializes the whole collection, and
-  `RecordRoutePort::scan_records` takes a limit only: no offset, cursor or after-id, so nothing can continue a scan today.
-  Writing on that route: 100,001 documents in 2,592 s in batches of 200 (39 a second) in this build, against 186 a second on
-  the legacy path. The fix is the owner's choice: lift the limit, or a read that can continue. A collection that is not on that route is not capped: 100,001 documents came back whole (same night,
-  server built from 0e04e168f).
+* **The scan limit of the canonical record route is lifted (2026-12-28, item 18).** Until then the document query and the
+  aggregate path over that route scanned at most 100,000 records of a collection (`CANONICAL_DOC_SCAN_LIMIT`) and wrote a
+  warning when they stopped there; the answer was a success with fewer rows. Measured on a debug server with 100,001
+  documents of one small field in a collection that is also a vector collection (one vector in it): the store's own route
+  (`GET /api/v2/document-collections/cap/documents?limit=200000`) answered `total_count` 99999 with 99,999 ids, and
+  `SELECT id FROM DOCUMENT_QUERY('cap') LIMIT 200000` and `COUNT(*)` answered the same; the two missing ids were the last two
+  documents written, and the server wrote `canonical-vector query scan hit the 100000 cap for collection cap; results may be
+  incomplete` for each request. Both calls ask for every record now, as the path for collections that are not on the route
+  always did (it answered 100,001 of 100,001 in the same night). Tests:
+  `a_document_query_over_the_record_route_reads_the_whole_collection`, red at 100,000 against 100,001 before the lift;
+  `an_aggregate_over_the_record_route_counts_the_whole_collection`, which also says that the aggregate and the query each ask
+  the route for every record; and `a_document_query_over_the_record_route_under_the_limit_is_whole`, the controls.
+* **What such a query holds.** The whole collection. In that run the process peaked at 3.3 GB over the write. After the
+  write its peak was 0.72 GB up to the end of the store's own query and 1.03 GB at the end of the two federated queries
+  that followed (three queries in all): about 0.3 GB more for the queries after the first, by a difference of two peaks of the whole process, and about
+  one second per 100,000 small documents for one query (`COUNT(*)` took 968 ms). What one such query costs above an idle
+  server was not read. Each query that runs at the same time holds its own copy. No guard bounds it: the document store, the record route and
+  the document REST routes have no limit on the size of a query, on the number that run at once, or on memory; the REST
+  layer's optional limit on requests a minute (`REST_RATE_LIMIT_RPM_ENV`) bounds how many such queries start.
+* **Open, the first storage item of the next release (the owner's decision of 2026-12-28): a read that bounds what such a
+  query holds.** It needs a scan at the record store that starts after `(updated_at_ns, oid)` and stops at a count, with a
+  filter. `RecordScanOptions` (`crates/foundation/proximadb-records/src/store.rs`) has a limit, a required label, a tenant and
+  required properties, and neither a start key nor an offset; and the scan under the route,
+  `VectorOperationsService::scan_records_paginated` (`src/services/operations/vectors/legacy.rs`), lists every record of the
+  collection on each call and then sorts, filters and cuts a page, so its cursor and its filter give pages of the answer, not
+  pages of the work. Owners: the engines for the scan, where the records are laid out; the storage session for the document
+  store's two call sites. Bounded by the collection alone afterwards: a sort or an aggregate over the whole of it, as on the
+  path for document-only collections. Writing on that route, for the record: 100,001 documents in 2,592 s in batches of 200
+  in that debug build (39 a second), against 186 a second on the legacy path.
 
 == Constraints
 
