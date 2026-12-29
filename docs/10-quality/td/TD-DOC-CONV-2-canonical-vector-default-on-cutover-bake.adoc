@@ -34,10 +34,8 @@
 . *Projection cost at scale.* `query_documents` and `aggregate_documents` read the whole collection on the
   canonical route since their scan limit was lifted (see below); the `DocumentService` DashMap/`IndexManager` is a hot
   projection: bound its rebuild-from-scan cost for large collections.
-. *Access tier* is billed as `hot` (the write-time default); when tiered flush/compaction lands,
-  thread the real `ObjectAccessTier` into the meter instead of the literal.
-. *KOU/read-side billing* for document reads is unchanged here (reads served from memtable/cache in
-  these tests emit no `fetch_pax`); covered where the object-store read path is exercised.
+. *Access tier* and *KOU/read-side billing*: as the bake results state them (their "remaining
+  follow-ups"), not copied here.
 . *Production widen/watch*, then retire the legacy `document_wal` write path once all collections are
   converged — see TD-DOC-RETIRE-1.
 
@@ -50,11 +48,13 @@
   documents written, and the server wrote `canonical-vector query scan hit the 100000 cap for collection cap; results may be
   incomplete` for each request. Both calls ask for every record now, as the path for collections that are not on the route
   always did (it answered 100,001 of 100,001 in the same night). Tests:
-  `a_document_query_over_the_record_route_reads_the_whole_collection`, red at 100,000 against 100,001 before the lift, and
-  `a_document_query_over_the_record_route_under_the_limit_is_whole`.
-* **What such a query holds.** The whole collection: about 0.3 GB and one second per 100,000 small documents for one query in
-  that run (the process held 3.3 GB at the end of the write and peaked at 1.03 GB over three queries; `COUNT(*)` took 968 ms),
-  and each query that runs at the same time holds its own copy. No guard bounds it: the document store, the record route and
+  `a_document_query_over_the_record_route_reads_the_whole_collection`, red at 100,000 against 100,001 before the lift;
+  `an_aggregate_over_the_record_route_counts_the_whole_collection`, which also says that the aggregate and the query each ask
+  the route for every record; and `a_document_query_over_the_record_route_under_the_limit_is_whole`, the controls.
+* **What such a query holds.** The whole collection. In that run the process stood at 0.72 GB just after the write and
+  peaked at 1.03 GB over three queries: about 0.3 GB by that difference of two readings of the whole process, which is no more
+  than an order of size, and about one second per 100,000 small documents for one query (`COUNT(*)` took 968 ms). Each query
+  that runs at the same time holds its own copy. No guard bounds it: the document store, the record route and
   the document REST routes have no limit on the size of a query, on the number that run at once, or on memory; the REST
   layer's optional limit on requests a minute (`REST_RATE_LIMIT_RPM_ENV`) bounds how many such queries start.
 * **Open, the first storage item of the next release (the owner's decision of 2026-12-28): a read that bounds what such a

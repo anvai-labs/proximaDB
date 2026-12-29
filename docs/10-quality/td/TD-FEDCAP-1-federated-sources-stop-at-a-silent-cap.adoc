@@ -65,5 +65,6 @@ had no caller.
 
 * `LOGS` reads 1,000 rows of the last hour and `TRACES` 100, whatever the statement says, and the store's call has no offset
   and no cursor. The row, and a test that is red until a read can be continued, are in TD-OBSSTORE-1.
-* The document store's own call scans at most 100,000 records of a collection that is on the canonical record route, and
-  rows are lost there behind a success (measured the same night with 100,001 documents). The row is in TD-DOC-CONV-2; the limit is lifted since (item 18).
+* The document store's own call scanned at most 100,000 records of a collection that is on the canonical record route, and
+  rows were lost there behind a success (measured the same night with 100,001 documents), until the limit was lifted (item 18).
+  The row is in TD-DOC-CONV-2.

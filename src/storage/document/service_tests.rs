@@ -2116,74 +2116,100 @@ async fn records_on_the_route(
         .expect("the records are written to the route");
 }
 
-/// TD-DOC-CONV-2: the document query over the canonical record route asked the route for at
-/// most 100,000 records, so a larger collection answered with rows missing behind a success.
-/// Measured on 2026-12-28 with 100,001 documents: 99,999 came back on the store's own route and
-/// on the federated route. The query reads the whole collection now; that note says what one
-/// such query holds.
-#[tokio::test]
-async fn a_document_query_over_the_record_route_reads_the_whole_collection() {
-    let _gate = GateGuard::on("cap_route");
-    let svc = service_with_collection("cap_route").await;
+/// A service whose `collection` is on the record route, with `documents` documents and
+/// `vectors` other records in it. The gate guard comes back with it: it must live as long as
+/// the test.
+async fn service_on_the_route(
+    collection: &str,
+    documents: usize,
+    vectors: usize,
+) -> (GateGuard, DocumentService, Arc<MockRecordRoute>) {
+    let gate = GateGuard::on(collection);
+    let svc = service_with_collection(collection).await;
     let route = Arc::new(MockRecordRoute::default());
     svc.set_record_route(route.clone());
-    records_on_the_route(&route, "cap_route", 100_001, 1).await;
+    records_on_the_route(&route, collection, documents, vectors).await;
+    (gate, svc, route)
+}
 
+/// The ids the query returns for one page, in the order of the store.
+async fn queried_ids(
+    svc: &DocumentService,
+    collection: &str,
+    limit: u32,
+    offset: u32,
+) -> Vec<String> {
+    let page = DocumentQueryParams {
+        limit,
+        offset,
+        ..Default::default()
+    };
+    svc.query_documents(collection, page)
+        .await
+        .expect("the query")
+        .documents
+        .into_iter()
+        .map(|document| document.id)
+        .collect()
+}
+
+/// How many documents a query for every document returns, and what it says the total is.
+async fn every_document(svc: &DocumentService, collection: &str) -> (usize, Option<u64>) {
     let every = DocumentQueryParams {
         limit: 200_000,
         include_count: true,
         ..Default::default()
     };
     let answer = svc
+        .query_documents(collection, every)
+        .await
+        .expect("the query");
+    (answer.documents.len(), answer.total_count)
+}
+
+/// TD-DOC-CONV-2: the document query over the canonical record route asked the route for at
+/// most 100,000 records, so a larger collection answered with rows missing behind a success.
+/// Measured on 2026-12-28 with 100,001 documents: 99,999 came back on the store's own route and
+/// on the federated route, before the limit was lifted. The query reads the whole collection
+/// now; TD-DOC-CONV-2 says what that costs and what remains.
+#[tokio::test]
+async fn a_document_query_over_the_record_route_reads_the_whole_collection() {
+    let (_gate, svc, _route) = service_on_the_route("cap_route", 100_001, 1).await;
+    assert_eq!(
+        every_document(&svc, "cap_route").await,
+        (100_001, Some(100_001)),
+        "every document, and the count of every document"
+    );
+
+    let every = DocumentQueryParams {
+        limit: 200_000,
+        ..Default::default()
+    };
+    let answer = svc
         .query_documents("cap_route", every)
         .await
         .expect("the query");
-    assert_eq!(answer.documents.len(), 100_001, "every document");
-    assert_eq!(
-        answer.total_count,
-        Some(100_001),
-        "the count of every document"
-    );
-    let mut ids: Vec<&str> = answer.documents.iter().map(|d| d.id.as_str()).collect();
+    let mut ids: Vec<String> = answer.documents.into_iter().map(|d| d.id).collect();
     ids.sort_unstable();
-    assert_eq!(ids.first(), Some(&"d000000"));
-    assert_eq!(ids.last(), Some(&"d100000"), "the last document written");
+    assert_eq!(ids.first().map(String::as_str), Some("d000000"));
+    assert_eq!(
+        ids.last().map(String::as_str),
+        Some("d100000"),
+        "the last document written"
+    );
     assert!(
-        !ids.iter().any(|id| id.starts_with('v')),
+        ids.iter().all(|id| !id.starts_with('v')),
         "a record that is no document"
     );
-
-    let tail = svc
-        .query_documents(
-            "cap_route",
-            DocumentQueryParams {
-                limit: 5,
-                offset: 100_000,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("the query with an offset");
     assert_eq!(
-        tail.documents
-            .iter()
-            .map(|d| d.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["d100000"],
+        queried_ids(&svc, "cap_route", 5, 100_000).await,
+        vec!["d10000"],
         "the row behind an offset at the limit"
     );
-    let past = svc
-        .query_documents(
-            "cap_route",
-            DocumentQueryParams {
-                limit: 10,
-                offset: 100_001,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("the query past the end");
-    assert!(past.documents.is_empty());
+    assert!(
+        queried_ids(&svc, "cap_route", 10, 100_001).await.is_empty(),
+        "the query past the end"
+    );
 }
 
 /// The aggregate path reads through the same call as the query, so it counts every document too;
@@ -2194,11 +2220,7 @@ async fn an_aggregate_over_the_record_route_counts_the_whole_collection() {
         Aggregation, AggregationStage, AggregationType, GroupStage, aggregation_stage,
     };
 
-    let _gate = GateGuard::on("cap_route");
-    let svc = service_with_collection("cap_route").await;
-    let route = Arc::new(MockRecordRoute::default());
-    svc.set_record_route(route.clone());
-    records_on_the_route(&route, "cap_route", 100_001, 1).await;
+    let (_gate, svc, route) = service_on_the_route("cap_route", 100_001, 1).await;
     route.scan_limits.lock().expect("mock route lock").clear();
 
     let count = AggregationStage {
@@ -2227,15 +2249,11 @@ async fn an_aggregate_over_the_record_route_counts_the_whole_collection() {
         "the aggregate counts every document: {counted:?}"
     );
 
-    let every = DocumentQueryParams {
-        limit: 200_000,
-        ..Default::default()
-    };
-    let answer = svc
-        .query_documents("cap_route", every)
-        .await
-        .expect("the query");
-    assert_eq!(answer.documents.len(), 100_001, "every document");
+    assert_eq!(
+        every_document(&svc, "cap_route").await,
+        (100_001, Some(100_001)),
+        "and the query returns every document"
+    );
     assert_eq!(
         *route.scan_limits.lock().expect("mock route lock"),
         vec![usize::MAX; 2],
@@ -2243,31 +2261,19 @@ async fn an_aggregate_over_the_record_route_counts_the_whole_collection() {
     );
 }
 
-/// The controls of the test above: a collection under the limit and one exactly at it are
-/// answered whole.
+/// The controls of the two tests above: a collection under the old limit and one exactly at it
+/// are answered whole.
 #[tokio::test]
 async fn a_document_query_over_the_record_route_under_the_limit_is_whole() {
     for (documents, name) in [
         (9_999_usize, "cap_route_small"),
         (99_999, "cap_route_at_limit"),
     ] {
-        let _gate = GateGuard::on(name);
-        let svc = service_with_collection(name).await;
-        let route = Arc::new(MockRecordRoute::default());
-        svc.set_record_route(route.clone());
-        records_on_the_route(&route, name, documents, 1).await;
-        let answer = svc
-            .query_documents(
-                name,
-                DocumentQueryParams {
-                    limit: 200_000,
-                    include_count: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("the query");
-        assert_eq!(answer.documents.len(), documents, "{name}");
-        assert_eq!(answer.total_count, Some(documents as u64), "{name}");
+        let (_gate, svc, _route) = service_on_the_route(name, documents, 1).await;
+        assert_eq!(
+            every_document(&svc, name).await,
+            (documents, Some(documents as u64)),
+            "{name}"
+        );
     }
 }
