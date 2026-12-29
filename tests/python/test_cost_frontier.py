@@ -249,6 +249,38 @@ def test_points_of_another_store_state_or_query_set_are_not_compared() -> None:
         assert [point["dominated_by"] for point in rows] == [None, None], name
 
 
+def test_points_under_another_number_of_clients_are_not_compared() -> None:
+    # The list is asked by its content, not only looped over: with the name dropped from it the
+    # loop above visits nothing, and two such rows are then compared.
+    assert "clients" in FRONTIER.COMPARED_WITHIN
+    one_client = row(5, 0.98, 100, clients=1)
+    sixteen = row(10, 0.98, 100, clients=16)
+    assert (one_client["clients"], sixteen["clients"]) == (1, 16)
+    FRONTIER.mark_frontier([one_client, sixteen], TOLERANCE)
+    # A point measured under sixteen clients is not beaten by one measured under one.
+    assert [point["dominated_by"] for point in (one_client, sixteen)] == [None, None]
+
+
+def test_a_point_whose_counters_are_not_fed_is_left_out_and_said(
+    tmp_path: Path, capsys
+) -> None:
+    fed = grid_point({}, recall=0.98, p95=100, cpu=1.0, kinds={"get": 200})
+    unfed = {
+        **grid_point({}, recall=0.98, p95=90, cpu=0.5, kinds={"get": 100}),
+        "route": "sql",
+        "counters": {"server_counters": "not fed: null, not 0"},
+    }
+    path = write_run(tmp_path / "routes" / "result.json", [fed, unfed])
+    out = tmp_path / "rows.json"
+    assert frontier(str(path), "--vcpu-hour", "1", "--utilization", "1", "--json", str(out)) == 0
+    said = capsys.readouterr().err
+    assert "1 point(s) left out" in said and "'sql'" in said
+    rows = json.loads(out.read_text())
+    # Only the point whose counters were fed is priced: with zeros in place of its bytes and
+    # requests the other would beat it on every axis.
+    assert len(rows) == 1 and rows[0].get("route", "rest") == "rest"
+
+
 def test_the_table_prices_the_points_and_names_the_run_that_beats_one(
     tmp_path: Path, capsys
 ) -> None:

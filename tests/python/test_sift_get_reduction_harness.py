@@ -205,6 +205,8 @@ def test_query_sweep_runs_bounded_concurrency_and_preserves_query_order() -> Non
         "peak_in_flight": 2,
         "wall_seconds": pytest.approx(result["load"]["wall_seconds"]),
         "qps": pytest.approx(4 / result["load"]["wall_seconds"]),
+        # With several clients the latencies are taken in threads of this one process.
+        "latency_measured_in": "threads of one process",
     }
 
 
@@ -487,6 +489,283 @@ def test_config_preserves_object_store_url(tmp_path: Path) -> None:
     assert "memory_budget_fraction = 0.25" in config
     assert "available_memory_fraction = 0.5" in config
     assert "max_memory_mb = 4096" in config
+
+
+def test_the_sql_route_sends_the_statement_and_says_its_counters_are_not_fed() -> None:
+    metrics = dict.fromkeys(HARNESS.METRICS, 0.0)
+    calls = []
+
+    def request(url, *, method, body, timeout):
+        calls.append((url, method, body, timeout))
+        return {"rows": [{"id": "v0"}]}
+
+    with (
+        patch.object(HARNESS, "read_vectors", return_value=[[0.25, 0.5]]),
+        patch.object(HARNESS, "read_truth_ids", return_value=[[0]]),
+        patch.object(HARNESS, "scrape", side_effect=[metrics, metrics]),
+        patch.object(HARNESS, "request_json", side_effect=request),
+    ):
+        result = HARNESS.run_query_sweep(
+            "http://s",
+            "7",
+            Path("q"),
+            Path("t"),
+            0,
+            1,
+            1,
+            "sql-point",
+            concurrency=1,
+            route="sql",
+        )
+
+    # One call, to the SQL endpoint, with the statement and one time for the route.
+    assert len(calls) == 1
+    url, method, body, timeout = calls[0]
+    assert (url, method, timeout) == ("http://s/api/v2/sql", "POST", 300)
+    assert body == {
+        "query": "SELECT id, score FROM VECTOR_SEARCH('7', '[0.25,0.5]', 1) LIMIT 1",
+        "timeout_ms": 300_000,
+    }
+    assert result["route"] == "sql"
+    assert result["recall_at_k"] == 1.0
+    # The statement as it was sent, with the vector's numbers left out and their number named.
+    assert (
+        result["statement"]
+        == "SELECT id, score FROM VECTOR_SEARCH('7', '<2 numbers>', 1) LIMIT 1"
+    )
+    assert result["counters"]["server_counters"] != "read"
+    assert "TD-METCOST-1" in result["counters"]["reason"]
+    # Every key that comes from the server's counters is null there: a 0 would read as measured.
+    for key in HARNESS.UNFED_KEYS:
+        assert result[key] is None, key
+    assert result["survivor"]["hits"] is None
+    assert result["survivor"]["hit_ratio"] is None
+    # What is read on this route stays a number.
+    assert result["survivor"]["resident_bytes"] == 0.0
+    assert result["latency_ms"]["p50"] >= 0.0
+    assert result["tier_split"]["attributed_bytes_per_query"] == 0.0
+
+
+def test_counters_that_moved_on_the_sql_route_are_read() -> None:
+    # The route alone does not decide: when the server's counters move during the window they are
+    # measured, whatever the route (they will, once TD-METCOST-1 is closed).
+    name = "proximadb_object_store_requests_total"
+    before = {**dict.fromkeys(HARNESS.METRICS, 0.0), name: 100.0, "_present": [name]}
+    after = {**dict.fromkeys(HARNESS.METRICS, 0.0), name: 300.0, "_present": [name]}
+
+    def request(_url, *, method, body, timeout):
+        return {"rows": [{"id": "v0"}]}
+
+    with (
+        patch.object(HARNESS, "read_vectors", return_value=[[0.25]]),
+        patch.object(HARNESS, "read_truth_ids", return_value=[[0]]),
+        patch.object(HARNESS, "scrape", side_effect=[before, after]),
+        patch.object(HARNESS, "request_json", side_effect=request),
+    ):
+        result = HARNESS.run_query_sweep(
+            "http://s", "7", Path("q"), Path("t"), 0, 1, 1, "p", concurrency=1, route="sql"
+        )
+    assert result["counters"]["server_counters"] == "read"
+    assert result["requests_per_query"] == 200.0
+    assert isinstance(result["ivf"], dict)
+
+
+def test_the_candidates_block_holds_the_servers_own_counts() -> None:
+    # The two counters were not among the metrics the parser kept, so the block read 0 on every
+    # point while it looked like a measurement.
+    candidates = "proximadb_pax_deferred_candidates_agg_total"
+    searches = "proximadb_pax_deferred_searches_agg_total"
+    assert candidates in HARNESS.METRICS and searches in HARNESS.METRICS
+    text = f"{candidates} 25000\n{searches} 300\n"
+    parsed = HARNESS.parse_prometheus(text)
+    assert (parsed[candidates], parsed[searches]) == (25000.0, 300.0)
+    before = {**dict.fromkeys(HARNESS.METRICS, 0.0), candidates: 5000.0, searches: 100.0, "_present": [candidates, searches]}
+    after = {**dict.fromkeys(HARNESS.METRICS, 0.0), candidates: 25000.0, searches: 300.0, "_present": [candidates, searches]}
+
+    def request(_url, *, method, body, timeout):
+        return {"results": [{"id": "v0"}]}
+
+    with (
+        patch.object(HARNESS, "read_vectors", return_value=[[0.25]]),
+        patch.object(HARNESS, "read_truth_ids", return_value=[[0]]),
+        patch.object(HARNESS, "scrape", side_effect=[before, after]),
+        patch.object(HARNESS, "request_json", side_effect=request),
+    ):
+        result = HARNESS.run_query_sweep(
+            "http://s", "7", Path("q"), Path("t"), 0, 1, 1, "p", concurrency=1
+        )
+    assert result["candidates"] == {
+        "deferred_searches": 200.0,
+        "deferred_candidates": 20000.0,
+        "per_search": 100.0,
+    }
+
+
+def test_the_cold_cohort_is_the_first_queries_not_the_fastest() -> None:
+    # The list of latencies is sorted for the percentiles; the cohort was taken after that, so it
+    # held the ten fastest queries of the point and not its first ten.
+    metrics = dict.fromkeys(HARNESS.METRICS, 0.0)
+
+    def request(_url, *, method, body, timeout):
+        if body["vector"][0] == 0.0:
+            time.sleep(0.08)
+        return {"results": [{"id": "v0"}]}
+
+    with (
+        patch.object(HARNESS, "read_vectors", return_value=[[float(i)] for i in range(12)]),
+        patch.object(HARNESS, "read_truth_ids", return_value=[[0]] * 12),
+        patch.object(HARNESS, "scrape", side_effect=[metrics, metrics]),
+        patch.object(HARNESS, "request_json", side_effect=request),
+    ):
+        result = HARNESS.run_query_sweep(
+            "http://s", "7", Path("q"), Path("t"), 0, 12, 1, "p", concurrency=1
+        )
+    # The first query took 80 ms, the others next to nothing: the first ten average about 8 ms.
+    assert result["cold_cohort"]["query_count"] == 10
+    assert result["cold_cohort"]["latency_ms"]["mean"] > 5.0
+    # The whole point's median is one of the fast queries.
+    assert result["latency_ms"]["p50"] < 5.0
+
+
+def test_the_planner_block_counts_the_actions_in_the_log_of_a_point() -> None:
+    line = (
+        "\x1b[2m2026-12-29T15:34:08.080445Z\x1b[0m \x1b[35mTRACE\x1b[0m http_request: "
+        "RL cost hint applied for collection 1: {action} "
+        "request_id={request} method=POST uri={uri}"
+    )
+    fast = "Index: DirectScan, Mode: Approximate(exp=2), Quant: Binary→INT8→FP32"
+    search = "/api/v2/collections/1/search"
+    log = "\n".join(
+        [
+            "INFO something else",
+            line.format(action=fast, request="a", uri=search),
+            line.format(action=fast, request="b", uri="/api/v2/sql"),
+            "INFO RL cost hint applied is only a part of this line: no request_id follows",
+            line.format(action=fast, request="c", uri=search),
+        ]
+    )
+    note = HARNESS.planner_note(log, setting="on", traced=True, top_k=100, queries=300)
+    assert note == {
+        "setting": "on",
+        "traced": True,
+        "queries": 300,
+        "searches_logged": 3,
+        "actions": {fast: 3},
+        "routes": {search: 2, "/api/v2/sql": 1},
+        "expansion_factor": 2.0,
+        # Ten times k under the factor, as the code was read: derived, not measured.
+        "candidates_derived": 2000,
+    }
+    # No line and the planner on: nothing is claimed.
+    quiet_on = HARNESS.planner_note("INFO only\n", "on", False, 10, 300)
+    assert quiet_on["searches_logged"] == 0 and quiet_on["expansion_factor"] is None
+    assert quiet_on["candidates_derived"] is None and quiet_on["traced"] is False
+    # No line and the planner off: no action, so the factor is 1.
+    quiet_off = HARNESS.planner_note("INFO only\n", "off", True, 10, 300)
+    assert quiet_off["expansion_factor"] == 1.0 and quiet_off["candidates_derived"] == 100
+    # Two factors in one window: none is named.
+    mixed = "\n".join(
+        [
+            line.format(action=fast, request="a", uri=search),
+            line.format(action="Index: IVF, Mode: Approximate(exp=1.5)", request="b", uri=search),
+        ]
+    )
+    assert HARNESS.planner_note(mixed, "on", True, 10, 2)["expansion_factor"] is None
+
+
+def test_the_config_names_the_planner_only_when_it_is_off(tmp_path: Path) -> None:
+    config_path = tmp_path / "benchmark.toml"
+    HARNESS.write_config(config_path, tmp_path, 5690, 128, 20_000, "s3://bench/one")
+    assert "rl_planner" not in config_path.read_text()
+    HARNESS.write_config(
+        config_path, tmp_path, 5690, 128, 20_000, "s3://bench/one", rl_planner_enabled=False
+    )
+    config = config_path.read_text()
+    assert "[query.rl_planner]\nenabled = false\n" in config
+    # The server still asks for the level info in its own configuration.
+    assert 'log_level = "info"' in config
+
+
+def test_filters_with_the_sql_route_are_refused_before_a_server_boots() -> None:
+    import subprocess, sys as _sys
+
+    proc = subprocess.run(
+        [
+            _sys.executable,
+            str(REPOSITORY_ROOT / "scripts" / "bench" / "sift1m_get_reduction.py"),
+            "--root",
+            "/tmp/whatever",
+            "--search-filters",
+            "category:eq:3",
+            "--grid-route",
+            "rest,sql",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode != 0
+    assert "--search-filters cannot be used with --grid-route sql" in (
+        proc.stderr or proc.stdout
+    )
+
+
+def test_a_collection_of_another_distance_than_its_truth_is_refused() -> None:
+    # The same distance on both sides, or vectors of length 1 (where straight line and angle order
+    # alike): nothing to refuse. Other lengths under two distances: the recall of the file is not
+    # the recall of the collection.
+    assert HARNESS.metric_refusal("euclidean", "euclidean", [0.5, 2.0]) is None
+    assert HARNESS.metric_refusal("cosine", "cosine", [0.5, 2.0]) is None
+    assert HARNESS.metric_refusal("cosine", "euclidean", [1.0, 0.9997, 1.0004]) is None
+    refused = HARNESS.metric_refusal("cosine", "euclidean", [0.81, 1.2])
+    assert refused is not None
+    assert "a ground truth of euclidean distance" in refused
+    assert "lengths 0.8100 to 1.2000 in a sample of 2" in refused
+    assert "--truth-metric cosine" in refused
+
+
+def test_the_lengths_of_the_vectors_are_read_from_the_corpus_file(tmp_path: Path) -> None:
+    import struct
+
+    path = tmp_path / "base.fvecs"
+    rows = [[3.0, 4.0], [0.0, 2.0], [1.0, 0.0]]
+    path.write_bytes(
+        b"".join(struct.pack("<i", len(row)) + struct.pack(f"<{len(row)}f", *row) for row in rows)
+    )
+    assert HARNESS.vector_lengths(path, "fvecs", 0, 3) == pytest.approx([5.0, 2.0, 1.0])
+    assert HARNESS.vector_lengths(path, "fvecs", 1, 2) == pytest.approx([2.0, 1.0])
+
+
+def test_the_collection_is_asked_for_its_distance_after_it_is_made() -> None:
+    def server_says(record):
+        answers = [record]
+
+        def request(_url, *, method="GET", body=None, timeout=180):
+            return answers[0]
+
+        return request
+
+    try:
+        HARNESS.COLLECTION_METRIC = None
+        # The server's own name of the distance is taken; the profile follows it.
+        with patch.object(HARNESS, "request_json", side_effect=server_says({"distance_metric": "cosine"})):
+            assert HARNESS.collection_distance("http://s", "1", "cosine") == "cosine"
+        assert HARNESS.compute_profile()["distance_metric"] == "cosine"
+        HARNESS.COLLECTION_METRIC = None
+        with patch.object(HARNESS, "request_json", side_effect=server_says({"collection": {"distance_metric": "euclidean_l2"}})):
+            assert HARNESS.collection_distance("http://s", "1", "euclidean") == "euclidean"
+        assert HARNESS.compute_profile()["distance_metric"] == "euclidean_l2"
+        # A collection of another distance than the run asked for is refused.
+        with patch.object(HARNESS, "request_json", side_effect=server_says({"distance_metric": "cosine"})):
+            with pytest.raises(RuntimeError, match="has the distance 'cosine'; the run asked for 'euclidean'"):
+                HARNESS.collection_distance("http://s", "1", "euclidean")
+        # A server that does not say: nothing is claimed.
+        HARNESS.COLLECTION_METRIC = None
+        with patch.object(HARNESS, "request_json", side_effect=server_says({"collection_id": "1"})):
+            assert HARNESS.collection_distance("http://s", "1", "euclidean") is None
+        assert HARNESS.COLLECTION_METRIC is None
+    finally:
+        HARNESS.COLLECTION_METRIC = None
 
 
 def test_config_arms_bounded_local_spill_explicitly(tmp_path: Path) -> None:

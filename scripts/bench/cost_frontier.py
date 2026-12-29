@@ -236,9 +236,10 @@ def main() -> int:
         raise SystemExit("--utilization must be above 0 and at most 1")
     runs = [load_run(path) for path in args.results]
     require_comparable(runs)
-    # A point of a route whose server counters are not fed (the SQL route, TD-METCOST-1) has
-    # no request count to price: it is left out here, and that is said. It is read by its
-    # processor time, the calls at the store's client and the trace of its answers.
+    # A point whose server counters were not fed (the SQL route, TD-METCOST-1) has null where the
+    # others have their bytes a query, their cells and their waves: it cannot stand in a table with
+    # them. It is left out here, and that is said. It is read by its processor time, the calls at
+    # the store's client and the trace of its answers.
     fed, unfed = [], []
     for run in runs:
         for point in run["grid"]:
@@ -247,8 +248,8 @@ def main() -> int:
     if unfed:
         routes = sorted({str(point.get("route", "rest")) for point, _ in unfed})
         print(
-            f"{len(unfed)} point(s) left out: the server's counters are not fed on their "
-            f"route ({routes}), so they have no request count to price",
+            f"{len(unfed)} point(s) left out: the server's counters were not fed on their "
+            f"route ({routes}), so their bytes a query are not measured",
             file=sys.stderr,
         )
     rows = [price_point(point, run, args) for point, run in fed]

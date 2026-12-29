@@ -85,6 +85,10 @@ METRICS = (
     "proximadb_read_ranges_fetch_rounds_total",
     "proximadb_read_ranges_max_inflight",
     "proximadb_pax_metadata_ops_agg_total",
+    # Rows the first stage of a search hands to the second, and the searches that
+    # did: the server's own count of a search's candidates.
+    "proximadb_pax_deferred_candidates_agg_total",
+    "proximadb_pax_deferred_searches_agg_total",
     "proximadb_ivf_probe_rank_us_agg_total",
     "proximadb_ivf_probe_rank_calls_agg_total",
     "proximadb_region_b_rerank_us_agg_total",
@@ -282,8 +286,11 @@ def compute_profile(machine: str | None = None) -> dict:
         dispatch = "portable_fallback"
     return {
         "architecture": architecture,
-        # The label follows the option: it was fixed to euclidean_l2 while the collection could be cosine.
-        "distance_metric": "cosine" if DISTANCE_METRIC == "cosine" else "euclidean_l2",
+        # The label follows what the server said of the collection when it was asked after it was
+        # made, and the option until then: it was fixed to euclidean_l2 while a collection was cosine.
+        "distance_metric": "cosine"
+        if (COLLECTION_METRIC or DISTANCE_METRIC) == "cosine"
+        else "euclidean_l2",
         "region_a_filter_kernel": "rabitq_query_bound_lookup_table",
         "region_b_sq8_l2_kernel": sq8_kernel,
         "dispatch": dispatch,
@@ -1923,6 +1930,60 @@ def percentile(sorted_values: list[float], quantile: float) -> float:
     return sorted_values[rank]
 
 
+# The query optimizer's trace line of the action the learning planner chose, one a search when the
+# trace is asked for (--planner-trace): "... TRACE http_request: RL cost hint applied for collection
+# <id>: <action> request_id=<id> method=POST uri=<uri>". The action names the search mode with the
+# factor the planner multiplies the plan's candidates by ("Mode: Approximate(exp=2)").
+PLANNER_LINE = re.compile(
+    r"RL cost hint applied for collection (?P<collection>\S+): (?P<action>.*?) "
+    r"request_id=(?P<request>\S+) method=(?P<method>\S+) uri=(?P<uri>\S*)"
+)
+PLANNER_FACTOR = re.compile(r"Approximate\(exp=(?P<factor>\d+(?:\.\d+)?)\)")
+ANSI_COLOUR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def planner_note(log: str, setting: str, traced: bool, top_k: int, queries: int) -> dict:
+    """What the planner did in one grid point, read from the server's log of that point.
+
+    The server prints the plan's candidate count nowhere. Its optimizer logs the action the learning
+    planner chose, once a search, with the factor it multiplies the candidates by. A search's
+    candidates are ten times k under that factor, as the engines session read the code: the product
+    is given as ``candidates_derived``, named so because it is not measured. With the planner off
+    no line is written and the factor is 1. A search answered from a cache writes no line either.
+    """
+    actions: dict[str, int] = {}
+    routes: dict[str, int] = {}
+    factors: set[str] = set()
+    for raw in log.splitlines():
+        found = PLANNER_LINE.search(ANSI_COLOUR.sub("", raw))
+        if found is None:
+            continue
+        action = found["action"]
+        actions[action] = actions.get(action, 0) + 1
+        routes[found["uri"]] = routes.get(found["uri"], 0) + 1
+        factor = PLANNER_FACTOR.search(action)
+        if factor is not None:
+            factors.add(factor["factor"])
+    logged = sum(actions.values())
+    if logged and len(factors) == 1:
+        factor = float(next(iter(factors)))
+    elif not logged and setting == "off":
+        factor = 1.0
+    else:
+        # Not traced, no search reached the optimizer, or the actions of the window differ.
+        factor = None
+    return {
+        "setting": setting,
+        "traced": traced,
+        "queries": queries,
+        "searches_logged": logged,
+        "actions": actions,
+        "routes": routes,
+        "expansion_factor": factor,
+        "candidates_derived": top_k * 10 * factor if factor is not None else None,
+    }
+
+
 def prefix_quality_checkpoints(
     recalls: list[float], latencies: list[float]
 ) -> list[dict]:
@@ -1983,6 +2044,22 @@ def query_result_identity(returned_ids: list[str]) -> dict[str, object]:
 SQL_ROUTE_STATEMENT = (
     "SELECT id, score FROM VECTOR_SEARCH('{collection}', '{literal}', {k}) LIMIT {k}"
 )
+# The keys of a grid point that come from the server's counters alone. Where those counters are
+# not fed (the SQL route, TD-METCOST-1) each of them is null: a 0 there would read as measured.
+UNFED_KEYS = (
+    "physical_gets",
+    "gets_per_query",
+    "requests_per_query",
+    "bytes_read",
+    "bytes_per_query",
+    "request_cost",
+    "ivf",
+    "stage_f",
+    "waves",
+    "read_ranges_wave",
+    "candidates",
+    "rank_and_head",
+)
 
 
 def run_query_sweep(
@@ -2041,7 +2118,9 @@ def run_query_sweep(
                 answer = request_json(
                     f"{server}/api/v2/sql",
                     method="POST",
-                    body={"query": statement},
+                    # The SQL endpoint ends a statement after 30 s unless it is given a time;
+                    # the search endpoint has no such limit. One time for both routes.
+                    body={"query": statement, "timeout_ms": 300_000},
                     timeout=300,
                 )
                 # The statement's rows stand where the search route lists its results.
@@ -2129,6 +2208,9 @@ def run_query_sweep(
         if sampler is not None:
             server_proc = sampler.stop()
     quality_checkpoints = prefix_quality_checkpoints(recalls, latencies)
+    # The cold cohort is the FIRST queries, in the order they were sent. The list is sorted in place
+    # below for the percentiles, so the cohort's latencies are taken before that.
+    first_latencies = latencies[:10]
     latencies.sort()
     gets = metric_delta(before, after, "proximadb_object_store_gets_total")
     requests = metric_delta(before, after, "proximadb_object_store_requests_total")
@@ -2199,7 +2281,14 @@ def run_query_sweep(
     result = {
         "phase": phase,
         "route": route,
-        "statement": SQL_ROUTE_STATEMENT if route == "sql" else None,
+        # The statement as it is sent, with the vector's numbers left out: its length is named.
+        "statement": (
+            SQL_ROUTE_STATEMENT.format(
+                collection=collection_id, literal=f"<{len(queries[0])} numbers>", k=top_k
+            )
+            if route == "sql"
+            else None
+        ),
         "query_start": query_start,
         "query_count": query_count,
         "load": {
@@ -2208,6 +2297,10 @@ def run_query_sweep(
             "peak_in_flight": peak_in_flight,
             "wall_seconds": wall_seconds,
             "qps": query_count / wall_seconds,
+            # With several clients the latencies are measured in threads of this one Python
+            # process, which runs one thread at a time: a latency includes the time another
+            # thread was handling its answer.
+            "latency_measured_in": "threads of one process" if concurrency > 1 else "one thread",
         },
         "top_k": top_k,
         "recall_at_k": sum(recalls) / len(recalls),
@@ -2307,12 +2400,11 @@ def run_query_sweep(
         "cold_cohort": {
             "query_count": min(10, query_count),
             "latency_ms": {
-                "p50": percentile(sorted(latencies[: min(10, len(latencies))]), 0.50),
-                "p95": percentile(sorted(latencies[: min(10, len(latencies))]), 0.95),
+                "p50": percentile(sorted(first_latencies), 0.50),
+                "p95": percentile(sorted(first_latencies), 0.95),
                 "mean": (
-                    sum(latencies[: min(10, len(latencies))])
-                    / min(10, len(latencies))
-                    if latencies
+                    sum(first_latencies) / len(first_latencies)
+                    if first_latencies
                     else 0.0
                 ),
             },
@@ -2325,15 +2417,18 @@ def run_query_sweep(
     }
     # Where a point's numbers come from. The server's counters are fed when a query's trace
     # scope closes, and the SQL route's vector step runs outside any such scope (TD-METCOST-1):
-    # there they read 0, which is no measurement. Such a point is read by the processor time
-    # of the process, the calls at the store's client (`provider`, with an S3-shaped store),
-    # the trace of its answers (`tier_split`) and the latency at the client.
-    counters_read = route == "rest"
+    # there they stand at 0, which is no measurement. The route says so, and the window is asked
+    # as well: counters that moved during it are read, whatever the route. A point whose counters
+    # were not fed has null, not 0, in every key that comes from them (UNFED_KEYS). It is read by
+    # the processor time of the process, the calls at the store's client (`provider`, with an
+    # S3-shaped store), the trace of its answers (`tier_split`) and the latency at the client.
+    moved = gets > 0 or requests > 0 or bytes_read > 0
+    counters_read = route == "rest" or moved
     result["counters"] = {
         "server_counters": (
             "read"
             if counters_read
-            else "not fed on this route: a 0 in requests, bytes, cells, rows, waves or caches is no measurement"
+            else "not fed: the keys that come from the server's counters are null, not 0"
         ),
         "reason": None
         if counters_read
@@ -2346,12 +2441,18 @@ def run_query_sweep(
             else "provider.requests_by_kind, the calls at the store's client (an S3-shaped store)",
             "bytes": "the server's counters and tier_split"
             if counters_read
-            else "tier_split, the trace of the answers",
+            else "tier_split.attributed_bytes_per_query, the trace of the answers",
             "cells_and_rows": "the server's counters"
             if counters_read
             else "not measured on this route",
         },
     }
+    if not counters_read:
+        for key in UNFED_KEYS:
+            result[key] = None
+        for cache in ("survivor", "invariants", "local_disk"):
+            # The size of a cache is read from the server after the window; its hits and misses are counted in the window.
+            result[cache].update(hits=None, misses=None, hit_ratio=None)
     if counters_read:
         print(
             f"{phase}: recall@{top_k}={result['recall_at_k']:.4f} "
@@ -2421,8 +2522,17 @@ def write_config(
     compaction_spill_available_disk_fraction: float = 0.5,
     compaction_spill_max_disk_mb: int = 0,
     reservation_pool: tuple[str, int, int] | None = None,
+    rl_planner_enabled: bool = True,
 ) -> None:
     data = root / "data"
+    # The server's learning query planner is on by default. Off, it is said in its configuration:
+    # the section is left out altogether when it is on, so the server keeps its own default.
+    planner_section = (
+        ""
+        if rl_planner_enabled
+        else "# The learning query planner is switched off by --rl-planner off.\n"
+        "[query.rl_planner]\nenabled = false\n\n"
+    )
     if compaction_spill_enabled and compaction_spill_directory is None:
         raise RuntimeError("enabled compaction spill requires a local directory")
     spill_directory_line = (
@@ -2509,7 +2619,7 @@ arrow_flight_port = {port + 2}
 pg_port = {port + 3}
 internal_mux_port = {port + 10001}
 
-[monitoring]
+{planner_section}[monitoring]
 metrics_enabled = true
 log_level = "info"
 """
@@ -2593,6 +2703,7 @@ class OwnedServer:
         rank_degree: int = 0,
         centroid_directory: str = "default",
         replay_hot_ranges: bool = True,
+        planner_trace: bool = False,
     ):
         self.binary = binary
         self.config = config
@@ -2625,6 +2736,7 @@ class OwnedServer:
         self.rank_degree = rank_degree
         self.centroid_directory = centroid_directory
         self.replay_hot_ranges = replay_hot_ranges
+        self.planner_trace = planner_trace
         self.process: subprocess.Popen | None = None
         self.log_file = None
 
@@ -2633,8 +2745,13 @@ class OwnedServer:
         environment.update(
             {
                 "PROXIMADB_COUNT_FS_IO": "1",
-                # `startup` waits for INFO lines of the server.
-                "RUST_LOG": "info",
+                # `startup` waits for INFO lines of the server. With --planner-trace the query
+                # optimizer's trace is asked for as well: it names the planner's action once a search.
+                "RUST_LOG": (
+                    "info,proximadb::query::query_optimizer=trace"
+                    if self.planner_trace
+                    else "info"
+                ),
                 "PROXIMADB_L0_COMPACTION_ENABLED": "1",
             }
         )
@@ -3087,6 +3204,67 @@ def post_flush_compaction_observation(
 # default and ranks unit-length vectors as cosine does; a corpus whose vectors are not of one
 # length needs its own metric, and a ground truth made with it.
 DISTANCE_METRIC = "euclidean"
+# What the server said of the collection's distance when it was asked after the collection was
+# made; None until then.
+COLLECTION_METRIC: str | None = None
+
+
+def vector_lengths(path: Path, vector_format: str, start: int, count: int) -> list[float]:
+    """The lengths of `count` vectors of a corpus file from `start` on."""
+    return [
+        math.sqrt(sum(value * value for value in vector))
+        for vector in read_vectors(path, vector_format, start, count)
+    ]
+
+
+def metric_refusal(distance_metric: str, truth_metric: str, lengths: list[float]) -> str | None:
+    """Why a collection's distance and its ground truth's cannot go together, or None.
+
+    A ground-truth file ranks by one distance. A collection of another distance ranks the same
+    only when every vector has length 1, where the straight line and the angle order alike; else
+    the recall of the file is not the recall of the collection.
+    """
+    if distance_metric == truth_metric or not lengths:
+        return None
+    shortest, longest = min(lengths), max(lengths)
+    if abs(shortest - 1.0) <= 0.001 and abs(longest - 1.0) <= 0.001:
+        return None
+    return (
+        f"--distance-metric {distance_metric} with a ground truth of {truth_metric} distance: "
+        f"the vectors are not of length 1 (lengths {shortest:.4f} to {longest:.4f} in a sample of "
+        f"{len(lengths)}), so the two distances rank differently. Give a ground truth of that "
+        f"distance and name it with --truth-metric {distance_metric}"
+    )
+
+
+def metric_name(value: object) -> str:
+    """`euclidean` or `cosine` for the names the server and this harness use, else what was given."""
+    text = str(value).strip().lower()
+    if text in {"euclidean", "euclidean_l2", "l2"}:
+        return "euclidean"
+    if text in {"cosine", "cosine_similarity", "cos"}:
+        return "cosine"
+    return text
+
+
+def collection_distance(server: str, collection_id: str, wanted: str) -> str | None:
+    """The distance the server says the collection has, after it was made; None when it does not say.
+
+    A collection of another distance than the run asked for is refused: the recall of the run
+    would be measured against a ranking the collection does not make.
+    """
+    global COLLECTION_METRIC
+    answer = request_json(f"{server}/api/v2/collections/{collection_id}")
+    record = answer.get("collection", answer) if isinstance(answer, dict) else {}
+    said = record.get("distance_metric") if isinstance(record, dict) else None
+    if said is None:
+        return None
+    if metric_name(said) != metric_name(wanted):
+        raise RuntimeError(
+            f"the collection {collection_id} has the distance {said!r}; the run asked for {wanted!r}"
+        )
+    COLLECTION_METRIC = metric_name(said)
+    return COLLECTION_METRIC
 
 
 def create_collection(
@@ -3119,6 +3297,8 @@ def create_collection(
     collection_id = str(response.get("collection_id") or response.get("id") or "")
     if not collection_id:
         raise RuntimeError(f"create response has no collection id: {response}")
+    # The server is asked what it made: a collection of another distance than the run's is refused.
+    collection_distance(server, collection_id, DISTANCE_METRIC)
     return collection_id
 
 
@@ -3500,6 +3680,16 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--truth-metric",
+        choices=("euclidean", "cosine"),
+        default="euclidean",
+        help=(
+            "the distance the ground-truth file ranks by: euclidean (the default: straight-line "
+            "distance, as sift_exact_groundtruth.py makes it) or cosine; a collection of another "
+            "distance than its truth is refused unless the vectors are of length 1"
+        ),
+    )
+    parser.add_argument(
         "--groundtruth-scope-rows",
         type=int,
         help=(
@@ -3784,6 +3974,23 @@ def main() -> int:
     )
     parser.add_argument("--cache-on-write", choices=("none", "invariant", "all", "server-default"), default="all")
     parser.add_argument(
+        "--rl-planner",
+        choices=("on", "off"),
+        default="on",
+        help=(
+            "the server's learning query planner, on by default in the server; off writes "
+            "[query.rl_planner] enabled = false, so the plan's candidate count is not multiplied"
+        ),
+    )
+    parser.add_argument(
+        "--planner-trace",
+        action="store_true",
+        help=(
+            "ask the server for the trace of its query optimizer, which names the planner's "
+            "chosen action once a search; each grid point then holds a count of those actions"
+        ),
+    )
+    parser.add_argument(
         "--default-local-disk",
         action="store_true",
         help="leave the disk cache's path and budget unset, to measure the server's default",
@@ -3954,6 +4161,11 @@ def main() -> int:
         )
         else []
     )
+    if args.search_filters and any(point["route"] == "sql" for point in grid):
+        # Said here, before a server boots and vectors are loaded: the SQL route takes no filter.
+        raise SystemExit(
+            "--search-filters cannot be used with --grid-route sql: the SQL route takes no filter"
+        )
     if args.default_coalescing and any(
         getattr(args, name) != parser.get_default(name)
         for name in ("coalesce_gap_mb", "coalesce_range_mb")
@@ -4201,6 +4413,18 @@ def main() -> int:
         if args.query_path is not None
         else args.sift_dir / "sift_query.fvecs"
     )
+    # The ground truth ranks by one distance; a collection of another ranks the same only when
+    # every vector has length 1. Read from a sample of the vectors, before a server boots.
+    lengths = vector_lengths(
+        base_path, args.base_format, 0, min(2_000, args.rows)
+    ) + vector_lengths(query_path, args.query_format, 0, min(900, args.queries * 3))
+    if refusal := metric_refusal(args.distance_metric, args.truth_metric, lengths):
+        raise SystemExit(refusal)
+    vector_lengths_sample = {
+        "vectors": len(lengths),
+        "shortest": min(lengths) if lengths else None,
+        "longest": max(lengths) if lengths else None,
+    }
     (
         base_count,
         base_dimension,
@@ -4322,6 +4546,7 @@ def main() -> int:
             if args.reservation_pool_allocatable_gb > 0
             else None
         ),
+        rl_planner_enabled=args.rl_planner == "on",
     )
     server_url = f"http://127.0.0.1:{args.port}"
     local_disk = (
@@ -4479,6 +4704,23 @@ def main() -> int:
         },
         "compute_profile": compute_profile(),
         "machine": machine(),
+        # The distance the server said the collection has (None when it does not say), the distance
+        # the ground truth is said to rank by, and the lengths of a sample of the vectors.
+        "collection_distance": COLLECTION_METRIC,
+        "ground_truth": {
+            "distance": args.truth_metric,
+            "note": "named by --truth-metric; the file itself is not read for it",
+        },
+        "vector_lengths": vector_lengths_sample,
+        "planner_config": {
+            "rl_planner": args.rl_planner,
+            "setting": (
+                "the server's default"
+                if args.rl_planner == "on"
+                else "[query.rl_planner] enabled = false"
+            ),
+            "trace": args.planner_trace,
+        },
         "compaction_memory_policy": {
             "memory_amplification_factor": 12.0,
             "memory_budget_fraction": 0.25,
@@ -4549,6 +4791,7 @@ def main() -> int:
                 centroid_directory=args.centroid_directory,
                 coalesce_gap_bytes=coalesce_gap_bytes,
                 coalesce_range_bytes=coalesce_range_bytes,
+                planner_trace=args.planner_trace,
                 **options,
             )
 
@@ -4905,7 +5148,13 @@ def main() -> int:
             warm = point["state"] == "warm"
             if warm:
                 restore_directory(cache_snapshot, cache_directory)
-            label = f"grid-{number:03d}-{point['state']}"
+            # The default route and one client are not named: the names of the earlier nights stay.
+            named = point["state"]
+            if point["route"] != "rest":
+                named += f"-{point['route']}"
+            if point["clients"] != 1:
+                named += f"-c{point['clients']}"
+            label = f"grid-{number:03d}-{named}"
             active = spawn_server(
                 f"server-{label}.log", local_disk if warm else None, replay_hot_ranges=False
             )
@@ -4921,7 +5170,17 @@ def main() -> int:
                 point["route"],
             )
             active.stop()
-            result["grid"].append({**point, **measured, "startup": startup})
+            # Read after the server stopped, so its log of this point is whole.
+            planner = planner_note(
+                (root / f"server-{label}.log").read_text(errors="replace"),
+                setting=args.rl_planner,
+                traced=args.planner_trace,
+                top_k=point["top_k"],
+                queries=measured["query_count"],
+            )
+            result["grid"].append(
+                {**point, **measured, "startup": startup, "planner": planner}
+            )
         result["status"] = "measured" if failures else "pass"
     except Exception as error:
         result["status"] = "fail"
