@@ -112,8 +112,20 @@ def test_each_stage_holds_only_its_own_work() -> None:
 def test_the_grid_is_every_combination_and_leaves_defaults_out_of_the_request() -> None:
     grid = HARNESS.query_grid("default,8", "default,20", "10,100", "warm,cold")
     assert len(grid) == 16
-    assert grid[0] == {"state": "warm", "top_k": 10, "settings": {}}
+    assert grid[0] == {
+        "state": "warm",
+        "top_k": 10,
+        "clients": 1,
+        "route": "rest",
+        "settings": {},
+    }
     assert grid[3]["settings"] == {"nprobe": 8, "shortlist_multiplier": 20}
+    # A point names how many clients send at once and the route it takes; each list multiplies the points.
+    by_clients = HARNESS.query_grid("default", "default", "10", "warm", clients="1,4")
+    assert [(point["clients"], point["route"]) for point in by_clients] == [(1, "rest"), (4, "rest")]
+    by_route = HARNESS.query_grid("default", "default", "10", "warm", routes="rest,sql")
+    assert [point["route"] for point in by_route] == ["rest", "sql"]
+    assert by_route[0]["settings"] == by_route[1]["settings"] == {}
     for wrong in (
         ("0", "1", "10", "warm"),
         ("8,8", "1", "10", "warm"),
@@ -121,6 +133,19 @@ def test_the_grid_is_every_combination_and_leaves_defaults_out_of_the_request() 
     ):
         with pytest.raises(SystemExit):
             HARNESS.query_grid(*wrong)
+    # The SQL route takes no request setting, and a number of clients is never "default".
+    for keywords in (
+        {"clients": "default"},
+        {"clients": "0"},
+        {"routes": "rest,rest"},
+        {"routes": "grpc"},
+    ):
+        with pytest.raises(SystemExit):
+            HARNESS.query_grid("default", "default", "10", "warm", **keywords)
+    with pytest.raises(SystemExit):
+        HARNESS.query_grid("8", "default", "10", "warm", routes="sql")
+    with pytest.raises(SystemExit):
+        HARNESS.query_grid("default", "20", "10", "warm", routes="rest,sql")
 
 
 def test_the_request_carries_the_settings_of_its_point() -> None:
