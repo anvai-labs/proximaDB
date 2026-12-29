@@ -74,9 +74,9 @@ pub mod ingestion;
 /// moved, footer-cache outcomes, cross-AZ egress, compute-ms by engine) the
 /// co-design cost model minimizes. See
 /// `docs/12-design/CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19.adoc` §4.1.
-pub use proximadb_observability_engine::io_trace;
+pub use proximadb_io_trace::io_trace;
 /// TD-TRACE-2 S3 — the durable io_trace record envelope (header + modality payload).
-pub use proximadb_observability_engine::trace_envelope;
+pub use proximadb_io_trace::trace_envelope;
 /// Durable io_trace ETL sink (TD-TRACE-2 / ADR-066) — a separate, default-OFF
 /// observer that spools each per-query snapshot to local JSONL+zstd segments (S1;
 /// object-store dispatch is S2). Billing stays untouched/always-on (ADR-027).
@@ -87,15 +87,15 @@ pub mod io_trace_sink;
 pub mod io_trace_warehouse;
 /// Metering event builder — converts SearchPlanTrace → operator metering
 /// event JSON shape so the data plane and operator pipelines can't drift.
-pub use proximadb_observability_engine::metering_event;
+pub use proximadb_io_trace::metering_event;
 /// TD-161 external OTLP metering push — ships per-tenant billing meters to a
 /// standard OTLP collector (ADR-027 dual-sink push half). Feature `otlp-metering`
 /// + runtime-gated by `PROXIMADB_OTLP_ENDPOINT`; compiles to no-ops otherwise.
-pub use proximadb_observability_engine::metering_otlp;
+pub use proximadb_io_trace::metering_otlp;
 /// [`ObjectStore`](object_store::ObjectStore) decorator feeding the per-query
 /// io_trace (ADR-030/TD-158) — first consumer: the DataFusion Parquet leaf,
 /// closing the "DataFusion route reports zero bytes" trace gap.
-pub use proximadb_observability_engine::object_store_trace;
+pub use proximadb_io_trace::object_store_trace;
 /// Embedding-precision metrics — Prometheus gauges/counters per
 /// EMBEDDING_PRECISION_LLD_2026_05_22 §"Observability (Q11)" (PR 7b).
 pub use proximadb_observability_engine::precision_metrics;
@@ -105,37 +105,37 @@ pub use proximadb_observability_engine::precision_metrics;
 pub use proximadb_observability_engine::predicate_diagnostics;
 /// Query engine for logs, metrics, and traces with PromQL support.
 pub mod query;
+/// Route explain builder — human-readable explanation derived from a
+/// populated SearchPlanTrace for the LLD §1 debug=true response.
+pub use proximadb_io_trace::route_explain;
+/// SearchPlanTrace — per-query telemetry envelope feeding KRU billing and the
+/// learned planner v2 (LLD §10).
+pub use proximadb_io_trace::search_plan_trace;
+/// Post-execution SearchPlanTrace builder.
+pub use proximadb_io_trace::search_plan_trace_builder;
 /// Rank-pipeline metrics — Prometheus histograms/counters per
 /// RANKING_FRAMEWORK_SPEC NFR-8 (R-7c.4d follow-up). Now lives in
 /// `proximadb-observability-engine` (Slice 2a / TD-DECOMP-2); re-exported so the
 /// `/metrics/prometheus` scrape and existing callers resolve unchanged.
 pub use proximadb_observability_engine::rank_metrics;
-/// Route explain builder — human-readable explanation derived from a
-/// populated SearchPlanTrace for the LLD §1 debug=true response.
-pub use proximadb_observability_engine::route_explain;
-/// SearchPlanTrace — per-query telemetry envelope feeding KRU billing and the
-/// learned planner v2 (LLD §10).
-pub use proximadb_observability_engine::search_plan_trace;
-/// Post-execution SearchPlanTrace builder.
-pub use proximadb_observability_engine::search_plan_trace_builder;
 /// Time-partitioned storage for observability data with WAL durability.
 pub mod storage;
+/// Trace batcher — bundles N populated traces into one POST payload
+/// for the async billing sink (digest-keyed dedup + fingerprint-aware).
+pub use proximadb_io_trace::trace_batcher;
+/// Trace digest — stable FNV-1a hash for billing-event dedup +
+/// idempotency keys on the async sink.
+pub use proximadb_io_trace::trace_digest;
+/// Trace fingerprint — shape-only hash for incident-triage grouping.
+pub use proximadb_io_trace::trace_fingerprint;
+/// Trace retention policy — companion to trace_sampling; per-tier age
+/// windows + soft storage-budget shedding.
+pub use proximadb_io_trace::trace_retention;
+/// Trace sampling policy — LLD-anchored down-sampling by tier + load.
+pub use proximadb_io_trace::trace_sampling;
 /// Tenant Prometheus label resolver — bundles tenant_id → bounded
 /// label resolution with the LLD's cardinality-safety guardrail.
 pub use proximadb_observability_engine::tenant_label;
-/// Trace batcher — bundles N populated traces into one POST payload
-/// for the async billing sink (digest-keyed dedup + fingerprint-aware).
-pub use proximadb_observability_engine::trace_batcher;
-/// Trace digest — stable FNV-1a hash for billing-event dedup +
-/// idempotency keys on the async sink.
-pub use proximadb_observability_engine::trace_digest;
-/// Trace fingerprint — shape-only hash for incident-triage grouping.
-pub use proximadb_observability_engine::trace_fingerprint;
-/// Trace retention policy — companion to trace_sampling; per-tier age
-/// windows + soft storage-budget shedding.
-pub use proximadb_observability_engine::trace_retention;
-/// Trace sampling policy — LLD-anchored down-sampling by tier + load.
-pub use proximadb_observability_engine::trace_sampling;
 /// Workload mix detector — aggregates fingerprint counts into a typed
 /// summary for tier-recommendation hints and cache-warm targeting.
 pub use proximadb_observability_engine::workload_mix;

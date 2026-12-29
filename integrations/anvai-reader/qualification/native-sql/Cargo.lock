@@ -5101,9 +5101,6 @@ dependencies = [
  "num_cpus",
  "object_store",
  "once_cell",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "parking_lot 0.12.5",
  "parquet",
  "percent-encoding",
@@ -5155,6 +5152,7 @@ dependencies = [
  "proximadb-index-storage",
  "proximadb-index-traits",
  "proximadb-index-types",
+ "proximadb-io-trace",
  "proximadb-kafka-config",
  "proximadb-kafka-deserializer",
  "proximadb-kernel",
@@ -5917,6 +5915,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "proximadb-io-trace"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "futures",
+ "object_store",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "proximadb-data-model",
+ "proximadb-search-types",
+ "proximadb-storage-filesystem-types",
+ "proximadb-tenant",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "proximadb-kafka-config"
 version = "0.8.0"
 dependencies = [
@@ -6122,27 +6143,20 @@ version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "bytes",
  "chrono",
  "chrono-tz",
  "crossbeam",
  "dashmap",
- "futures",
  "lettre",
  "num_cpus",
- "object_store",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "prometheus",
  "proximadb-data-model",
+ "proximadb-io-trace",
  "proximadb-kernel",
  "proximadb-proto",
  "proximadb-rank-core",
  "proximadb-rank-onnx",
  "proximadb-records",
- "proximadb-search-types",
- "proximadb-storage-filesystem-types",
  "proximadb-tenant",
  "regex",
  "reqwest 0.13.5",
@@ -6151,7 +6165,6 @@ dependencies = [
  "tantivy",
  "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]

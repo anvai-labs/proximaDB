@@ -124,6 +124,7 @@ members = [
     "crates/storage/proximadb-record-buffer-pool",
     "crates/storage/proximadb-wal-segment-header",
     "crates/storage/proximadb-iceberg-engine",
+    "crates/storage/proximadb-io-trace",
     "crates/storage/proximadb-storage-operations",
     "crates/storage/proximadb-storage-optimization",
     "crates/storage/proximadb-storage-filesystem-types",
@@ -326,6 +327,7 @@ proximadb-engine-core = { path = "crates/storage/proximadb-engine-core" }
 proximadb-storage-ports = { path = "crates/storage/proximadb-storage-ports" }
 proximadb-block-format = { path = "crates/storage/proximadb-block-format" }
 proximadb-iceberg-engine = { path = "crates/storage/proximadb-iceberg-engine" }
+proximadb-io-trace = { path = "crates/storage/proximadb-io-trace" }
 proximadb-storage-filesystem-types = { path = "crates/storage/proximadb-storage-filesystem-types" }
 crc32fast = "1.4"
 rmp-serde = "1.1"
@@ -468,6 +470,7 @@ proximadb-object-store = { path = "crates/storage/proximadb-object-store" }
 proximadb-record-buffer-pool = { path = "crates/storage/proximadb-record-buffer-pool" }
 proximadb-wal-segment-header = { path = "crates/storage/proximadb-wal-segment-header" }
 proximadb-iceberg-engine = { path = "crates/storage/proximadb-iceberg-engine" }
+proximadb-io-trace = { path = "crates/storage/proximadb-io-trace" }
 proximadb-storage-operations = { path = "crates/storage/proximadb-storage-operations" }
 proximadb-storage-optimization = { path = "crates/storage/proximadb-storage-optimization" }
 proximadb-storage-filesystem-types = { path = "crates/storage/proximadb-storage-filesystem-types" }
@@ -550,20 +553,6 @@ url = "2.4"
 reqwest.workspace = true
 lettre = "0.11"  # Email sending for alert notifications
 
-# OTLP metering push (TD-161 dual-sink, ADR-027). OPTIONAL + default-OFF behind the
-# `otlp-metering` feature: the durable per-tenant `_metering` writer is OSS-native (no
-# deps); only the external OTLP push pulls these. On the 0.33 line; 0.32 was the
-# first to resolve against the repo's own `tonic 0.14` / `prost 0.14` with NO duplicate
-# gRPC stack (otlp <=0.30 drags in a second tonic 0.12-0.13 + prost 0.13). `grpc-tonic`
-# reuses the existing tonic transport for OTLP.
-opentelemetry = { version = "0.33", optional = true }
-# `rt-tokio` + `experimental_metrics_periodicreader_with_async_runtime` gate
-# `runtime::Tokio` and the async-runtime `PeriodicReader`, which drive export on the
-# tokio runtime — REQUIRED with the grpc-tonic exporter (the default thread-based
-# reader block_on's a tonic call with no reactor → runtime panic). The async-runtime
-# feature transitively enables `experimental_async_runtime`.
-opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "experimental_metrics_periodicreader_with_async_runtime", "metrics"], optional = true }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "metrics"], optional = true }
 # MLflow UI embedding (TD-MLOPS-3) — optional behind the `mlflow-ui` feature.
 include_dir = { version = "0.7", optional = true }
 mime_guess = { version = "2", optional = true }
@@ -832,7 +821,7 @@ simd-experimental = ["proximadb-codec/simd-experimental"]
 # (range_gets/bytes_read/compute_ms) and ALL observers (route-cost, cache, and
 # the always-on BILLING observer) stay live regardless — billing is never gated
 # (ADR-027 non-entanglement; enforced by scripts/check_billing_never_gated.py).
-io-trace = ["proximadb-observability-engine/io-trace"]
+io-trace = ["proximadb-io-trace/io-trace"]
 # ADR-100 (PR-2 review): TEST-ONLY. Turns the provider meter's strict-unscoped
 # gate read on outside `cfg(test)` (`proximadb-object-store/strict-metering`),
 # so a lane built with `--features strict-metering` and
@@ -894,7 +883,7 @@ gcp = [
 # durable FileSystem `_metering` writer is ALWAYS compiled (OSS-native, no deps) — only
 # this push path is feature-gated to keep the opentelemetry transitive surface out of
 # default builds. Verify the server binary builds with AND without this feature (#11).
-otlp-metering = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "proximadb-observability-engine/otlp-metering"]
+otlp-metering = ["proximadb-io-trace/otlp-metering"]
 
 # ============================================================================
 # OPTIONAL INTEGRATION FEATURES
