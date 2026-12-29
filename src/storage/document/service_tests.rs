@@ -282,10 +282,14 @@ impl proximadb_runtime::RecordRoutePort for MockRecordRoute {
         _tenant: Option<&str>,
     ) -> anyhow::Result<Vec<proximadb_records::ProximaRecord>> {
         let store = self.store.lock().expect("mock route lock");
-        Ok(store
+        let mut records: Vec<_> = store
             .get(collection_id)
-            .map(|c| c.values().take(limit).cloned().collect())
-            .unwrap_or_default())
+            .map(|c| c.values().cloned().collect())
+            .unwrap_or_default();
+        // One order from one store, so that a page and an offset mean the same rows in every run.
+        records.sort_by(|left, right| left.oid.cmp(&right.oid));
+        records.truncate(limit);
+        Ok(records)
     }
 
     async fn delete_records(
@@ -2071,4 +2075,135 @@ async fn a_failed_local_document_write_is_not_persisted_later() {
             .is_none(),
         "a write reported as failed came back after the restart"
     );
+}
+
+// =========================================================================
+// The scan of the canonical record route stops at 100,000 records (TD-DOC-CONV-2)
+// =========================================================================
+
+/// Put `documents` documents and `vectors` other records of `collection` on the route, as the
+/// service stamps them at a write.
+async fn records_on_the_route(
+    route: &Arc<MockRecordRoute>,
+    collection: &str,
+    documents: usize,
+    vectors: usize,
+) {
+    let mut records = Vec::with_capacity(documents + vectors);
+    for i in 0..documents {
+        let record = doc_record(&format!("d{i:06}"), collection, "note");
+        records.push(DocumentService::canonical_document_record(
+            &record, collection, None,
+        ));
+    }
+    for i in 0..vectors {
+        // A record of the collection that is no document: the scan counts it, the answer does not.
+        let record = doc_record(&format!("v{i}"), collection, "vector");
+        let mut record = DocumentService::canonical_document_record(&record, collection, None);
+        record.labels = Default::default();
+        records.push(record);
+    }
+    route
+        .insert_records(collection, records, None)
+        .await
+        .expect("the records are written to the route");
+}
+
+/// TD-DOC-CONV-2: the document query over the canonical record route asks the route for at
+/// most 100,000 records, so a larger collection answers with rows missing behind a success.
+/// Measured on 2026-12-28 with 100,001 documents: 99,999 came back on the store's own route and
+/// on the federated route. Red until the scan can continue or the limit is lifted.
+#[tokio::test]
+#[ignore = "TD-DOC-CONV-2: the query over the record route stops at 100,000 records"]
+async fn a_document_query_over_the_record_route_reads_the_whole_collection() {
+    let _gate = GateGuard::on("cap_route");
+    let svc = service_with_collection("cap_route").await;
+    let route = Arc::new(MockRecordRoute::default());
+    svc.set_record_route(route.clone());
+    records_on_the_route(&route, "cap_route", 100_001, 1).await;
+
+    let every = DocumentQueryParams {
+        limit: 200_000,
+        include_count: true,
+        ..Default::default()
+    };
+    let answer = svc
+        .query_documents("cap_route", every)
+        .await
+        .expect("the query");
+    assert_eq!(answer.documents.len(), 100_001, "every document");
+    assert_eq!(
+        answer.total_count,
+        Some(100_001),
+        "the count of every document"
+    );
+    let mut ids: Vec<&str> = answer.documents.iter().map(|d| d.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids.first(), Some(&"d000000"));
+    assert_eq!(ids.last(), Some(&"d100000"), "the last document written");
+    assert!(
+        !ids.iter().any(|id| id.starts_with('v')),
+        "a record that is no document"
+    );
+
+    let tail = svc
+        .query_documents(
+            "cap_route",
+            DocumentQueryParams {
+                limit: 5,
+                offset: 100_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the query with an offset");
+    assert_eq!(
+        tail.documents
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["d100000"],
+        "the row behind an offset at the limit"
+    );
+    let past = svc
+        .query_documents(
+            "cap_route",
+            DocumentQueryParams {
+                limit: 10,
+                offset: 100_001,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the query past the end");
+    assert!(past.documents.is_empty());
+}
+
+/// The controls of the test above: a collection under the limit and one exactly at it are
+/// answered whole.
+#[tokio::test]
+async fn a_document_query_over_the_record_route_under_the_limit_is_whole() {
+    for (documents, name) in [
+        (9_999_usize, "cap_route_small"),
+        (99_999, "cap_route_at_limit"),
+    ] {
+        let _gate = GateGuard::on(name);
+        let svc = service_with_collection(name).await;
+        let route = Arc::new(MockRecordRoute::default());
+        svc.set_record_route(route.clone());
+        records_on_the_route(&route, name, documents, 1).await;
+        let answer = svc
+            .query_documents(
+                name,
+                DocumentQueryParams {
+                    limit: 200_000,
+                    include_count: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the query");
+        assert_eq!(answer.documents.len(), documents, "{name}");
+        assert_eq!(answer.total_count, Some(documents as u64), "{name}");
+    }
 }
