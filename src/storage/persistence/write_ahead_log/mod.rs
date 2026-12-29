@@ -1411,33 +1411,6 @@ impl WalContext {
     }
 }
 
-/// Resolve a collection by object id from the catalog. Callers with a
-/// name must resolve it in their request tenant first.
-pub(crate) async fn resolve_collection_from_catalog(
-    collection_id: &str,
-) -> Option<crate::proto::proximadb_v1::Collection> {
-    resolve_collection_meta_from_catalog(collection_id)
-        .await
-        .map(|meta| meta.collection)
-}
-
-/// [`resolve_collection_from_catalog`] carrying the collection's catalog
-/// properties alongside (TD-COMPACT-15).
-///
-/// TD-COLLNAME-1 (review F3): matches by the collection's object id ONLY.
-/// The former bare-key fast path (`resolve_table(name)` = `default.{name}`)
-/// resolved the DEFAULT tenant's same-named entry once every entry moved
-/// under its owning tenant's key, and the name match in the scan had the
-/// same cross-tenant shape. Every caller passes a collection id (the WAL,
-/// the flush materializer, the path resolver); a caller that only holds a
-/// name resolves it in its tenant first (see
-/// `CollectionService::resolve`).
-pub(crate) async fn resolve_collection_meta_from_catalog(
-    collection_id: &str,
-) -> Option<CatalogCollectionMeta> {
-    resolve_collection_meta_by_id_from_catalog(collection_id).await
-}
-
 /// A catalog-resolved collection PLUS its policy properties (TD-COMPACT-15):
 /// the engine-facing proto `Collection` has no properties field, and
 /// deriving policy tags onto it would leak into read-modify-write catalog

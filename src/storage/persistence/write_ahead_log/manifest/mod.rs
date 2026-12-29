@@ -45,7 +45,6 @@ use anyhow::{Context as _, Result};
 use std::sync::Arc;
 
 use super::config::WALConfig;
-use service::{GlobalManifestService, GlobalManifestServiceConfig};
 
 /// Make the manifest of the log folder that `config` names. The manifest holds no rows: it
 /// says which batch files were written to the collections' storage, or rolled back, and must
