@@ -1224,9 +1224,6 @@ impl ProximaDB {
         Ok(())
     }
 
-    /// Shutdown the database instance gracefully.
-    /// The log state of this server's engine (TD-EMB-4): its catalog, its write buffer and
-    /// its managers.
     /// The log state of this server's engine (TD-EMB-4): its catalog, its write buffer and
     /// its managers.
     pub async fn wal_context(
@@ -1235,6 +1232,7 @@ impl ProximaDB {
         std::sync::Arc::clone(self.storage.read().await.wal_context())
     }
 
+    /// Shutdown the database instance gracefully.
     pub async fn shutdown(&mut self) -> anyhow::Result<()> {
         info!("Graceful shutdown requested");
         let mut drainer_error = None;
