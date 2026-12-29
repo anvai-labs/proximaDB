@@ -652,15 +652,6 @@ impl OrionGraphEngine {
         Ok(())
     }
 
-    /// Flush WAL buffer to disk
-    /// This should be called before shutdown to ensure all operations are persisted
-    pub async fn flush_wal(&self) -> Result<()> {
-        if let Some(ref persistence) = self.persistence {
-            persistence.flush_wal().await?;
-        }
-        Ok(())
-    }
-
     /// Rebuild all CSR state from a provided slice of edges.
     ///
     /// This clears `node_to_index`, `index_to_node`, `csr_outgoing`, and
@@ -773,6 +764,23 @@ impl OrionGraphEngine {
             );
         }
 
+        self.place_edge(edge).await
+    }
+
+    /// Both nodes of the edge exist.
+    fn check_endpoints(&self, edge: &Edge) -> Result<()> {
+        for (end, id) in [("Source", &edge.from_node_id), ("Target", &edge.to_node_id)] {
+            if self.memory_pool.get_node(id).is_none() {
+                return Err(ProximaDBError::InvalidInput(format!(
+                    "{end} node {id} does not exist"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Put an edge that is in the log into memory.
+    async fn place_edge(&self, edge: Edge) -> Result<Arc<Edge>> {
         let edge_arc = self.memory_pool.insert_edge(edge.clone());
         tracing::debug!("Edge {} inserted into memory pool", edge.id);
 
@@ -922,19 +930,7 @@ impl GraphEngine for OrionGraphEngine {
             return Ok(Vec::new());
         }
 
-        // WAL: one batch frame per request to bound WAL overhead.
-        //
-        // DURABILITY CONTRACT (what actually happens, not what earlier comments
-        // claimed): the frame is appended to the writer's buffer and is fsynced
-        // only when the entry sets `requires_fsync` — which no graph write path
-        // currently does — or when the segment rotates at its size cap. An
-        // acknowledged batch therefore survives a process CRASH only after
-        // rotation or a later flush; it always survives a clean shutdown. The
-        // earlier comment here ("Synchronous WAL write... MUST wait for WAL
-        // before acknowledging") described intent, not behaviour; fixing the
-        // comment rather than silently flipping every graph write to fsync,
-        // because per-batch fsync is a throughput/durability trade needing its
-        // own decision (and a config surface), not a drive-by.
+        // One frame and one flush for the batch: it is durable before it is in memory.
         // TEST MODE: Set PROXIMADB_DISABLE_WAL=1 to skip WAL writes for benchmarking
         let disable_wal = std::env::var("PROXIMADB_DISABLE_WAL").unwrap_or_default() == "1";
         if !disable_wal {
@@ -972,20 +968,7 @@ impl GraphEngine for OrionGraphEngine {
     async fn insert_edge(&self, edge: Edge) -> Result<Arc<Edge>> {
         tracing::debug!("insert_edge called for edge: {}", edge.id);
 
-        // Validate that both nodes exist
-        if self.memory_pool.get_node(&edge.from_node_id).is_none() {
-            return Err(ProximaDBError::InvalidInput(format!(
-                "Source node {} does not exist",
-                edge.from_node_id
-            )));
-        }
-
-        if self.memory_pool.get_node(&edge.to_node_id).is_none() {
-            return Err(ProximaDBError::InvalidInput(format!(
-                "Target node {} does not exist",
-                edge.to_node_id
-            )));
-        }
+        self.check_endpoints(&edge)?;
 
         // Write to WAL SYNCHRONOUSLY if persistence is enabled
         // This ensures durability - method only returns after WAL write completes
@@ -1000,30 +983,7 @@ impl GraphEngine for OrionGraphEngine {
             );
         }
 
-        let edge_arc = self.memory_pool.insert_edge(edge.clone());
-        tracing::debug!("Edge {} inserted into memory pool", edge.id);
-
-        // Add to CSR structures SYNCHRONOUSLY (critical for query correctness!)
-        // Previously this was async, but that broke queries that immediately followed edge creation
-        self.add_edge_to_csr(&edge).await?;
-
-        // Store edge metadata for quick access
-        self.edge_metadata
-            .insert(edge.id.clone(), Arc::clone(&edge_arc));
-
-        // Update stats (can be async, non-critical)
-        tokio::spawn({
-            let stats = Arc::clone(&self.stats);
-            async move {
-                if let Ok(mut stats) = stats.write() {
-                    stats.edges_created += 1;
-                } else {
-                    tracing::warn!("stats write lock poisoned; skipping edges_created update");
-                }
-            }
-        });
-
-        Ok(edge_arc)
+        self.place_edge(edge).await
     }
 
     async fn bulk_insert_edges(&self, edges: Vec<Edge>) -> Result<Vec<Arc<Edge>>> {
@@ -1036,35 +996,11 @@ impl GraphEngine for OrionGraphEngine {
         // Validate endpoints first to avoid partial batch inserts
         let validate_start = std::time::Instant::now();
         for edge in &edges {
-            if self.memory_pool.get_node(&edge.from_node_id).is_none() {
-                return Err(ProximaDBError::InvalidInput(format!(
-                    "Source node {} does not exist",
-                    edge.from_node_id
-                )));
-            }
-
-            if self.memory_pool.get_node(&edge.to_node_id).is_none() {
-                return Err(ProximaDBError::InvalidInput(format!(
-                    "Target node {} does not exist",
-                    edge.to_node_id
-                )));
-            }
+            self.check_endpoints(edge)?;
         }
         let validate_time = validate_start.elapsed();
 
-        // WAL: one batch frame per request to bound WAL overhead.
-        //
-        // DURABILITY CONTRACT (what actually happens, not what earlier comments
-        // claimed): the frame is appended to the writer's buffer and is fsynced
-        // only when the entry sets `requires_fsync` — which no graph write path
-        // currently does — or when the segment rotates at its size cap. An
-        // acknowledged batch therefore survives a process CRASH only after
-        // rotation or a later flush; it always survives a clean shutdown. The
-        // earlier comment here ("Synchronous WAL write... MUST wait for WAL
-        // before acknowledging") described intent, not behaviour; fixing the
-        // comment rather than silently flipping every graph write to fsync,
-        // because per-batch fsync is a throughput/durability trade needing its
-        // own decision (and a config surface), not a drive-by.
+        // One frame and one flush for the batch: it is durable before it is in memory.
         // TEST MODE: Set PROXIMADB_DISABLE_WAL=1 to skip WAL writes for benchmarking
         let wal_start = std::time::Instant::now();
         let disable_wal = std::env::var("PROXIMADB_DISABLE_WAL").unwrap_or_default() == "1";
@@ -1226,21 +1162,20 @@ impl GraphEngine for OrionGraphEngine {
     }
 
     async fn update_edge(&self, edge: Edge) -> Result<Arc<Edge>> {
-        // WAL is handled by insert_edge() which is called at the end of this method
-        // The insert_edge() call writes the updated edge with CreateEdge operation
-        let edge_id = edge.id.clone();
-        tracing::debug!("update_edge called for edge: {}", edge_id);
+        tracing::debug!("update_edge called for edge: {}", edge.id);
+        self.check_endpoints(&edge)?;
 
-        // Remove old edge
-        if let Some(old_edge) = self.memory_pool.remove_edge(&edge_id) {
-            // Remove from CSR SYNCHRONOUSLY (critical for query correctness!)
-            self.remove_edge_from_csr(&old_edge).await?;
-
-            self.edge_metadata.remove(&edge_id);
+        // First the log: if that fails, the old edge stays.
+        if let Some(persistence) = &self.persistence {
+            persistence.write_update_edge_operation(&edge).await?;
         }
 
-        // Insert new edge (which will also update CSR synchronously)
-        self.insert_edge(edge).await
+        if let Some(old_edge) = self.memory_pool.remove_edge(&edge.id) {
+            // Remove from CSR SYNCHRONOUSLY (critical for query correctness!)
+            self.remove_edge_from_csr(&old_edge).await?;
+            self.edge_metadata.remove(&edge.id);
+        }
+        self.place_edge(edge).await
     }
 
     async fn delete_edge(&self, id: &EdgeId) -> Result<Option<Arc<Edge>>> {

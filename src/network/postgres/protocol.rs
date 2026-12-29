@@ -7144,8 +7144,7 @@ impl PostgresProtocol {
 
         // Not scoped to the session's tenant (TD-METERDIR-1 step 14): no
         // statement can use a namespace created here. The read derives
-        // `{session tenant}/{name without its log_ prefix}` and REST and gRPC
-        // hold a different `ObservabilityService`, so the namespace this
+        // `{session tenant}/{name without its log_ prefix}`, so the namespace this
         // creates, named by the full table name, is reached by nothing.
         if let Some(observability_service) = self.observability_service.clone() {
             let config = crate::proto::proximadb_v1::ObservabilityNamespaceConfig {

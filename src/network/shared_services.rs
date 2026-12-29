@@ -2673,33 +2673,27 @@ impl SharedServices {
         // Create ObservabilityStrategy wrapping ObservabilityQueryEngine for logs/metrics/traces
         // This enables unified query interface for observability data
         const QUERY_TELEMETRY_NAMESPACE: &str = "_proximadb_query";
-        let telemetry_namespace_exists = observability_service
-            .list_namespaces()
+        let telemetry_config = crate::proto::proximadb_v1::ObservabilityNamespaceConfig {
+            name: QUERY_TELEMETRY_NAMESPACE.to_string(),
+            retention: Some(crate::proto::proximadb_v1::RetentionConfig {
+                hot_retention_hours: 24,
+                warm_retention_days: 7,
+                cold_retention_days: 30,
+                archive_retention_days: 90,
+            }),
+            ingestion: None,
+            alert_rules: Vec::new(),
+            access: None,
+        };
+        // No query waits for its telemetry, so it is not worth a flush for each query.
+        if let Err(error) = observability_service
+            .create_unlogged_namespace(telemetry_config)
             .await
-            .into_iter()
-            .any(|namespace| namespace.name == QUERY_TELEMETRY_NAMESPACE);
-        if !telemetry_namespace_exists {
-            let telemetry_config = crate::proto::proximadb_v1::ObservabilityNamespaceConfig {
-                name: QUERY_TELEMETRY_NAMESPACE.to_string(),
-                retention: Some(crate::proto::proximadb_v1::RetentionConfig {
-                    hot_retention_hours: 24,
-                    warm_retention_days: 7,
-                    cold_retention_days: 30,
-                    archive_retention_days: 90,
-                }),
-                ingestion: None,
-                alert_rules: Vec::new(),
-                access: None,
-            };
-            if let Err(error) = observability_service
-                .create_namespace(telemetry_config)
-                .await
-            {
-                warn!(
-                    "Failed to create internal query telemetry namespace '{}': {}",
-                    QUERY_TELEMETRY_NAMESPACE, error
-                );
-            }
+        {
+            warn!(
+                "Failed to create internal query telemetry namespace '{}': {}",
+                QUERY_TELEMETRY_NAMESPACE, error
+            );
         }
         crate::query::utils::metrics::configure_query_telemetry(
             observability_service.clone(),

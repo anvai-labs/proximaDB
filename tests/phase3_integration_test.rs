@@ -383,9 +383,6 @@ mod graph_wal_recovery_tests {
         let inserted = engine.insert_node(node).await.expect("Insert failed");
 
         assert_eq!(inserted.id, "test_node_1");
-
-        // Flush WAL
-        engine.flush_wal().await.expect("Flush failed");
     }
 
     #[tokio::test]
@@ -419,8 +416,6 @@ mod graph_wal_recovery_tests {
         let inserted = engine.insert_edge(edge).await.expect("Insert edge failed");
 
         assert_eq!(inserted.id, "test_edge_1");
-
-        engine.flush_wal().await.expect("Flush failed");
     }
 
     #[tokio::test]
@@ -451,8 +446,6 @@ mod graph_wal_recovery_tests {
             .expect("Update failed");
 
         assert!(updated.labels.contains(&"Updated".to_string()));
-
-        engine.flush_wal().await.expect("Flush failed");
     }
 
     #[tokio::test]
@@ -493,8 +486,6 @@ mod graph_wal_recovery_tests {
             .get_node(&"del_node_2".to_string())
             .expect("Get failed");
         assert!(missing.is_none());
-
-        engine.flush_wal().await.expect("Flush failed");
     }
 
     #[tokio::test]
@@ -517,8 +508,6 @@ mod graph_wal_recovery_tests {
                 let node = create_test_node(&format!("rec_node_{}", i), "RecoveryTest");
                 engine.insert_node(node).await.expect("Insert failed");
             }
-
-            engine.flush_wal().await.expect("Flush failed");
         }
 
         // Phase 2: Recover and verify
@@ -573,8 +562,6 @@ mod graph_wal_recovery_tests {
             .clone();
             updated.labels.push("Modified".to_string());
             engine.update_node(updated).await.expect("Update failed");
-
-            engine.flush_wal().await.expect("Flush failed");
         }
 
         // Phase 2: Recover and verify update persisted
@@ -628,8 +615,6 @@ mod graph_wal_recovery_tests {
                 .delete_node(&"del_rec_remove".to_string())
                 .await
                 .expect("Delete failed");
-
-            engine.flush_wal().await.expect("Flush failed");
         }
 
         // Phase 2: Recover and verify delete persisted
@@ -692,8 +677,6 @@ mod graph_wal_recovery_tests {
                 .insert_edge(edge_bc)
                 .await
                 .expect("Insert edge failed");
-
-            engine.flush_wal().await.expect("Flush failed");
         }
 
         // Phase 2: Recover and verify edges
@@ -754,8 +737,6 @@ mod graph_wal_recovery_tests {
                 );
                 engine.insert_edge(edge).await.expect("Insert edge failed");
             }
-
-            engine.flush_wal().await.expect("Flush failed");
         }
 
         // Phase 2: Recover and verify traversal works

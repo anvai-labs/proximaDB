@@ -138,8 +138,8 @@
 //!   record of its kind cannot be split by key, so its objects are
 //!   Unattributed with their own reasons, on the operator's line: the document
 //!   service's shared WAL, `{metadata_url}/document_wal/wal_{index:08}.log`,
-//!   and the observability store's, at `{metadata_url}/observability_wal/` and
-//!   under `{data_dir}/observability/`. A document takes exactly one of two
+//!   and the observability store's, at `{metadata_url}/observability_wal/`.
+//!   A document takes exactly one of two
 //!   paths. (1) Its collection already exists as a vector collection: the
 //!   insert takes the record route (`src/storage/document/service.rs:1137-1157`,
 //!   then `src/api_handlers/record_ops_service.rs:1126-1149` and `:772`, the
@@ -4292,8 +4292,7 @@ mod tests {
         assert!(!is_observability_wal_key("document_wal/wal_00000001.log"));
         assert!(!is_observability_wal_key("observability_walx/x"));
 
-        // Where production puts them: below the metadata URL (both), and below
-        // `{data_dir}/observability/` (the observability one, in multi-server).
+        // Where production puts them: below the metadata URL.
         let document = format!(
             "{}/{}",
             document_wal_dir("s3://b/meta"),
@@ -4709,7 +4708,6 @@ mod tests {
             .await
             .expect("engine with persistence");
             engine.create_node(node("n1")).await.expect("node");
-            engine.flush_wal().await.expect("flush");
             // A snapshot. For a scoped graph id on a `file://` base
             // `save_snapshot` fails: the file name embeds the id's `/`, so the
             // write lands in a directory nobody creates

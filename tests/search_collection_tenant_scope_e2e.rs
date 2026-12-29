@@ -2590,6 +2590,29 @@ async fn scoped_discovery_and_flight() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A namespace of logs that is not in the caller's tenant is not found, not a server error.
+/// Red until TD-OBSSTORE-2 is fixed: `LOGS` answers 500 there today.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "TD-OBSSTORE-2: LOGS answers 500 for a namespace that does not exist"]
+async fn a_namespace_of_logs_that_is_not_the_callers_is_not_found() {
+    let server = start_server().await.expect("server start");
+    let rest = Rest::new(server.rest_port);
+    for query in [
+        "SELECT * FROM LOGS('no_such_ns')",
+        "SELECT * FROM LOGS('globex/no_such_ns')",
+    ] {
+        let (status, body) = rest
+            .call(
+                Some(ACME),
+                reqwest::Method::POST,
+                "/api/v2/query",
+                Some(json!({ "query": query, "language": "federated" })),
+            )
+            .await;
+        assert_eq!(status, 404, "{query}: {body}");
+    }
+}
+
 /// The SQL table functions (`DOCUMENT_QUERY`, `GRAPH_QUERY`, `LOGS`,
 /// `METRICS`, `documents`), the AQL log source and a gRPC graph query that
 /// names no graph read the caller's own resources: the owner is served, and
@@ -2672,10 +2695,10 @@ async fn table_functions_read_only_the_request_tenants_resources() {
             "SELECT * FROM GRAPH_QUERY('MATCH (n) FROM tf_graph RETURN n')",
             true,
         ),
-        // The query stack does not share the REST log store (TD-OBSSTORE-1), so
-        // it serves nobody here; unit tests of the federated functions and of
-        // the AQL source cover an owner's read.
-        ("SELECT * FROM LOGS('tf_ns')", false),
+        // REST and the query stack share one store of logs (TD-OBSSTORE-1):
+        // the owner reads the line it logged over REST. A storage key names
+        // no namespace of the reader's tenant.
+        ("SELECT * FROM LOGS('tf_ns')", true),
         ("SELECT * FROM LOGS('globex/tf_ns')", false),
         ("SELECT * FROM LOGS('default/tf_ns')", false),
     ];
@@ -2700,8 +2723,9 @@ async fn table_functions_read_only_the_request_tenants_resources() {
             }
         }
 
-        // The AQL log source reads the namespace of its own name.
-        for (namespace, owns) in [("observability", false)] {
+        // The AQL log source reads the namespace of its own name: the owner's
+        // line, and nothing for a reader that owns nothing.
+        for (namespace, owns) in [("observability", true)] {
             let (status, body) = rest
                 .call(
                     reader,

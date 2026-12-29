@@ -611,24 +611,11 @@ fn cold_read_recall_survives_flush_and_reopen() {
 
 /// Graph data must survive a close/reopen cycle in the in-process engine.
 ///
-/// The sibling test above covers VECTOR durability and has always passed,
-/// which is precisely why this gap survived: graph writes go through a
-/// different WAL, and nothing on the in-process path ever flushed it. Writes
-/// land in `UnifiedWALWriter::current_segment_data`, an in-memory buffer that
-/// reaches disk only on an explicit flush or a 64 MB segment rotation;
-/// `UnifiedWALEntry::new` never sets `requires_fsync`, so no graph write
-/// triggers the former, and a realistic graph never reaches the latter.
+/// Graph writes go through another log than the vectors of the test above. Each is durable
+/// in it before it answers success (`UnifiedWALWriter::append_durable`).
 ///
-/// Measured before the fix on a real code graph: ingest reported 177,046
-/// edges, `graph_stats` agreed, `close()` returned cleanly, the WAL file was
-/// 0 bytes on disk, and a fresh process saw `edges=0` — total silent loss
-/// with every durability API reporting success (#1524). The server never had
-/// this bug because `ProximaDB::stop` flushes graph WALs, but that loop is
-/// gated on the NETWORK server object, which port-free embedded never builds.
-///
-/// Deliberately asserts through a REOPEN rather than in-memory stats: stats
-/// answered 177,046 while the disk held nothing, so only a reopen can tell
-/// durability from bookkeeping.
+/// Deliberately asserts through a REOPEN rather than in-memory stats: only a
+/// reopen can tell durability from bookkeeping.
 #[test]
 fn embedded_graph_survives_close_and_reopen() {
     use proximadb_embedded::{EmbeddedGraphEdge, EmbeddedGraphNode};

@@ -163,39 +163,12 @@ pub fn doc_canonical_vector_enabled(collection: &str) -> bool {
     }
 }
 
-/// Segment cap of a document WAL whose base is an object store.
-///
-/// An object store cannot append, so every durable document write uploads the
-/// whole current segment: a segment of `cap` bytes filled with `f`-byte frames
-/// uploads about `cap² / 2f` bytes. At the 64 MiB graph WAL default that is
-/// ~2 TiB per 64 MiB of 1 KiB documents, all under the writer's mutex. At
-/// 1 MiB it is ~512 MiB per MiB of log (~0.5 MiB per write on average), and
-/// recovery lists and reads one object per MiB of log — 1,024 objects per GiB,
-/// which a recovery that reads the whole log anyway can afford. Going lower
-/// trades upload bytes for objects linearly; 1 MiB keeps a 64 KiB frame at
-/// ≤ 1/16 of a segment.
-pub(crate) const DOCUMENT_WAL_OBJECT_STORE_SEGMENT_BYTES: usize = 1024 * 1024;
-
-/// Open the document WAL writer at `wal_path`, capping its segments at
-/// [`DOCUMENT_WAL_OBJECT_STORE_SEGMENT_BYTES`] when the base is an object
-/// store. A local log appends in place and keeps the writer's default.
-pub(crate) async fn open_document_wal_writer(
-    wal_path: &str,
-    filesystem: Option<Arc<crate::storage::persistence::filesystem::FilesystemFactory>>,
-) -> Result<UnifiedWALWriter> {
-    let writer = match filesystem {
-        Some(filesystem) => {
-            UnifiedWALWriter::new_with_filesystem(wal_path.to_string(), filesystem).await
-        }
-        None => UnifiedWALWriter::new(wal_path.to_string()).await,
-    }
-    .context("Failed to create document WAL writer")?;
-    let object_store = wal_path.contains("://") && !wal_path.starts_with("file://");
-    Ok(if object_store {
-        writer.with_max_segment_size(DOCUMENT_WAL_OBJECT_STORE_SEGMENT_BYTES)
-    } else {
-        writer
-    })
+/// Open the document log's writer at `wal_path`. On an object store a segment of it is at
+/// most 1 MiB: that is the writer's own rule there.
+async fn open_document_wal_writer(wal_path: &str) -> Result<UnifiedWALWriter> {
+    UnifiedWALWriter::new(wal_path.to_string())
+        .await
+        .context("Failed to create document WAL writer")
 }
 
 impl DocumentService {
@@ -290,7 +263,7 @@ impl DocumentService {
         wal_base_path: &str,
     ) -> Result<Self> {
         let wal_path = document_wal_dir(wal_base_path);
-        let wal_writer = open_document_wal_writer(&wal_path, None).await?;
+        let wal_writer = open_document_wal_writer(&wal_path).await?;
 
         let mut service = Self::from_parts(storage_engine, None, Some(wal_writer), wal_path, None);
         service.canonical_record_store = Some(record_store);
@@ -331,7 +304,7 @@ impl DocumentService {
              with_canonical_record_store_and_wal (retirement tracked by TD-DOC-RETIRE-1)."
         );
         let wal_path = document_wal_dir(wal_base_path);
-        let wal_writer = open_document_wal_writer(&wal_path, None).await?;
+        let wal_writer = open_document_wal_writer(&wal_path).await?;
 
         let mut service = Self::from_parts(
             storage_engine,
@@ -601,14 +574,9 @@ impl DocumentService {
 
     /// Write operation to WAL (if enabled), durable before it returns.
     ///
-    /// `UnifiedWALWriter::append` only buffers the frame in memory; the buffer
-    /// reaches the log when it is flushed or a segment rolls. Every caller
-    /// acknowledges its write once this returns, so the frame is made durable
-    /// here (`append_durable`): on `file://` an append plus fsync of the
-    /// segment, on an object store a PUT of the segment image. Without it a
-    /// restart lost every acknowledged collection and document still in the
-    /// buffer. A write that fails leaves nothing behind for a later flush to
-    /// persist.
+    /// Every caller acknowledges its write once this returns. On `file://` it is an append
+    /// plus fsync of the segment, on an object store a PUT of the segment image. A write that
+    /// fails is not written by a later one.
     async fn write_to_wal(&self, operation: DocumentOperation) -> Result<()> {
         let mut wal_guard = self.wal_writer.lock().await;
         if let Some(ref mut writer) = *wal_guard {
@@ -717,15 +685,6 @@ impl DocumentService {
         }
 
         self.index_manager.remove_document(collection, id).await
-    }
-
-    /// Flush WAL to disk
-    pub async fn flush_wal(&self) -> Result<()> {
-        let mut wal_guard = self.wal_writer.lock().await;
-        if let Some(ref mut writer) = *wal_guard {
-            writer.flush().await?;
-        }
-        Ok(())
     }
 
     /// Flush documents from a collection to persistent storage (SST engine)

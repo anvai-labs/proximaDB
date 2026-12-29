@@ -21,24 +21,37 @@ use crate::proto::proximadb_v1::{LogEntry, MetricSample, ObservabilityNamespaceC
 /// Namespace-scoped observability storage the facade depends on.
 #[async_trait::async_trait]
 pub trait ObservabilityStoragePort: Send + Sync {
-    /// Create + initialize storage for a namespace.
+    /// Create + initialize storage for a namespace. An error if there is one of this name.
     async fn create_namespace(
         &self,
         name: &str,
         config: &ObservabilityNamespaceConfig,
     ) -> Result<()>;
 
+    /// A namespace for data that nobody was promised, such as query telemetry: it and what is
+    /// written to it are in memory only, and gone after a restart. If there is a namespace of
+    /// this name, that one takes this role.
+    async fn create_unlogged_namespace(
+        &self,
+        name: &str,
+        config: &ObservabilityNamespaceConfig,
+    ) -> Result<()>;
+
+    /// Every namespace, also those of earlier runs, with its configuration.
+    async fn namespaces(&self) -> Vec<(String, ObservabilityNamespaceConfig)>;
+
     /// Delete a namespace and its data.
     async fn delete_namespace(&self, name: &str) -> Result<()>;
 
-    /// Persist a log entry.
-    async fn write_log(&self, namespace: &str, log: &LogEntry) -> Result<()>;
+    /// Write log entries. They are all durable when this returns; after an error none of them
+    /// is read.
+    async fn write_logs(&self, namespace: &str, logs: Vec<LogEntry>) -> Result<()>;
 
-    /// Persist a metric sample.
-    async fn write_metric(&self, namespace: &str, metric: &MetricSample) -> Result<()>;
+    /// Write metric samples, as [`Self::write_logs`] does.
+    async fn write_metrics(&self, namespace: &str, metrics: Vec<MetricSample>) -> Result<()>;
 
-    /// Persist a trace span.
-    async fn write_span(&self, namespace: &str, span: &TraceSpan) -> Result<()>;
+    /// Write trace spans, as [`Self::write_logs`] does.
+    async fn write_spans(&self, namespace: &str, spans: Vec<TraceSpan>) -> Result<()>;
 
     /// Look up all spans for a single trace id.
     async fn query_trace(&self, namespace: &str, trace_id: &str) -> Result<Vec<TraceSpan>>;

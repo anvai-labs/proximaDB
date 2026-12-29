@@ -390,6 +390,8 @@ pub enum OperationMode {
 pub use proximadb_orion_engine::GraphMemoryPool;
 
 #[cfg(test)]
+mod durable_write_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     // PropertyValue is now a struct, not enum - use direct field access;

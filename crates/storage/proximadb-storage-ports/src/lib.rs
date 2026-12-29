@@ -277,15 +277,14 @@ pub trait CacheAccessPatternPort: Send + Sync {
 /// [`GraphOperation`] / [`MarkerKind`] into the unified operation enum).
 #[async_trait::async_trait]
 pub trait GraphWalPort: Send + Sync {
-    /// Append a graph operation; returns the assigned sequence number (LSN).
+    /// Append a graph operation; returns the assigned sequence number (LSN). The operation
+    /// is durable when this returns: the engine applies it to memory, and answers success,
+    /// only then.
     async fn append_graph_op(&mut self, op: GraphOperation) -> Result<u64>;
 
-    /// Append a non-data canonical-sync marker; returns the assigned sequence
-    /// number (LSN).
+    /// Append a non-data canonical-sync marker, durable as an operation is; returns the
+    /// assigned sequence number (LSN).
     async fn append_graph_marker(&mut self, marker: MarkerKind) -> Result<u64>;
-
-    /// Flush any buffered WAL frames to durable storage.
-    async fn flush(&mut self) -> Result<()>;
 
     /// Reclaim WAL segments fully covered by a durable snapshot whose canonical
     /// checkpoint is at `checkpoint_lsn` (every segment whose frames all precede

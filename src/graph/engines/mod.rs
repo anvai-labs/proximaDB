@@ -43,6 +43,8 @@ pub mod orion;
 mod orion_recovery_tests;
 #[cfg(test)]
 mod orion_snapshot_tests;
+#[cfg(test)]
+pub(crate) mod test_folders;
 
 use proximadb_kernel::error::ProximaDBError;
 type Result<T> = std::result::Result<T, ProximaDBError>;

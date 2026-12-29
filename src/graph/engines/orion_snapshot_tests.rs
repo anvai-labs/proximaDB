@@ -90,19 +90,10 @@ impl Checkpointed {
     }
 
     fn files(&self, ending: &str) -> Vec<PathBuf> {
-        let mut found = Vec::new();
-        let mut folders = vec![self.tmp.path().to_path_buf()];
-        while let Some(folder) = folders.pop() {
-            for entry in std::fs::read_dir(folder).expect("a folder") {
-                let path = entry.expect("an entry").path();
-                if path.is_dir() {
-                    folders.push(path);
-                } else if path.to_string_lossy().ends_with(ending) {
-                    found.push(path);
-                }
-            }
-        }
-        found
+        super::test_folders::under(self.tmp.path())
+            .into_iter()
+            .filter(|path| !path.is_dir() && path.to_string_lossy().ends_with(ending))
+            .collect()
     }
 }
 

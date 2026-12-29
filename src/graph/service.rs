@@ -1437,36 +1437,34 @@ impl GraphOperationsService {
             );
         }
 
-        // Step 2 — flush ORION's projection WAL as a compatibility buffer.
+        // Step 2 — checkpoint ORION's own log.
         if let Some(engine) = self.graphs.get(graph_id) {
             match engine.value().as_ref() {
                 crate::graph::engines::GraphEngineImpl::Orion(orion) => {
                     let scoped = crate::storage::persistence::write_ahead_log::wal_operations::canonical_replay_scope_enabled();
                     // TD-066 (c) Part 2: stamp the engine WAL with a
-                    // `CanonicalEmission(checkpoint_lsn)` marker before the
-                    // engine WAL flush, so every subsequent frame is known to
-                    // post-date this canonical checkpoint.
+                    // `CanonicalEmission(checkpoint_lsn)` marker, so every
+                    // subsequent frame is known to post-date this canonical
+                    // checkpoint. The marker is durable BEFORE the snapshot is
+                    // written. This guarantees the recovery invariant
+                    // "snapshot(X) exists ⟹ marker(X) is durable", so a loaded
+                    // snapshot can always be correlated to its marker and
+                    // replay scoped precisely (no over-replay).
                     if scoped && let Some(persistence) = orion.persistence() {
                         persistence
                             .append_canonical_emission_marker(checkpoint_lsn)
                             .await?;
                     }
-                    // Flush the engine WAL so the marker is durable BEFORE the
-                    // snapshot is written. This guarantees the recovery
-                    // invariant "snapshot(X) exists ⟹ marker(X) is durable",
-                    // so a loaded snapshot can always be correlated to its
-                    // marker and replay scoped precisely (no over-replay).
-                    orion.flush_wal().await?;
                     // Write an engine snapshot tagged with checkpoint_lsn so the
                     // canonical checkpoint is backed by real data — the marker
                     // alone is only a watermark. Crash-safe: ordered after the
-                    // marker flush (see invariant above).
+                    // marker (see invariant above).
                     if scoped && let Some(persistence) = orion.persistence() {
                         persistence.save_snapshot(orion, checkpoint_lsn).await?;
                         // TD-066 (d): the snapshot at `checkpoint_lsn` is now
                         // durable, so engine-WAL segments fully covered by it
                         // can be reclaimed. Ordered STRICTLY AFTER the snapshot
-                        // (marker → flush → snapshot → truncate): a crash at any
+                        // (marker → snapshot → truncate): a crash at any
                         // point still recovers from `snapshot + surviving
                         // post-marker frames`, bounding WAL growth without
                         // risking data loss.
@@ -2700,33 +2698,12 @@ impl GraphOperationsService {
             ));
         }
 
-        if let Some(record_store) = &self.canonical_record_store {
-            let records = nodes
-                .iter()
-                .map(|node| node_to_canonical_record(graph_id, node))
-                .collect();
-            record_store
-                .upsert_records(records)
-                .await
-                .map_err(|error| ProximaDBError::Internal(error.to_string()))?;
+        if !matches!(if_exists, "update" | "skip" | "error") {
+            return Err(ProximaDBError::InvalidInput(format!(
+                "Invalid if_exists strategy: {if_exists}"
+            )));
         }
-
-        let engine = self.get_or_create_graph_engine(graph_id).await?;
-
-        let mut results = Vec::with_capacity(nodes.len());
-        for node in nodes {
-            match if_exists {
-                "update" | "skip" | "error" => {
-                    results.push(engine.insert_node(node).await?);
-                }
-                _ => {
-                    return Err(ProximaDBError::InvalidInput(format!(
-                        "Invalid if_exists strategy: {if_exists}"
-                    )));
-                }
-            }
-        }
-        Ok(results)
+        self.batch_create_nodes(graph_id, nodes).await
     }
 
     /// Batch create edges for high-performance ingestion.

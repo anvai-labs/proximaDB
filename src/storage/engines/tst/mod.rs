@@ -393,17 +393,6 @@ impl TimeSeriesEngine {
         recovery.recover(self).await
     }
 
-    /// F3 / TD-WAL-2: flush (fsync) the WAL's buffered appends to disk. `append`
-    /// only buffers, so a crash before the next partition rotation would lose
-    /// un-flushed records — callers flush after a write batch (durability =
-    /// fsync-per-commit-batch, not per-record). No-op when the WAL is disabled.
-    pub async fn flush_wal(&self) -> Result<()> {
-        if let Some(ref wal) = self.wal_writer {
-            wal.flush().await?;
-        }
-        Ok(())
-    }
-
     /// Insert a time-series record
     ///
     /// Automatically determines the correct partition based on timestamp
@@ -414,12 +403,33 @@ impl TimeSeriesEngine {
         timestamp: DateTime<Utc>,
         record: VectorRecord,
     ) -> Result<()> {
-        // Write to WAL before applying to in-memory state
-        if let Some(ref wal) = self.wal_writer {
-            wal.log_insert_record(collection_id, timestamp, &record)
-                .await?;
-        }
+        self.insert_records(collection_id, vec![(timestamp, record)])
+            .await
+    }
 
+    /// Insert the records of one request. They go to the WAL with one flush, and into memory
+    /// only then.
+    pub async fn insert_records(
+        &mut self,
+        collection_id: &str,
+        records: Vec<(DateTime<Utc>, VectorRecord)>,
+    ) -> Result<()> {
+        if let Some(ref wal) = self.wal_writer {
+            wal.log_insert_records(collection_id, &records).await?;
+        }
+        for (timestamp, record) in records {
+            self.apply_record(collection_id, timestamp, record).await?;
+        }
+        Ok(())
+    }
+
+    /// Put a record that is in the WAL into memory.
+    async fn apply_record(
+        &mut self,
+        collection_id: &str,
+        timestamp: DateTime<Utc>,
+        record: VectorRecord,
+    ) -> Result<()> {
         // Determine partition key from timestamp
         let partition_key = self.config.partition_duration.truncate(timestamp);
 

@@ -31,7 +31,7 @@
 | `EXPLAIN`, `MULTIMODAL`, a graph as the source | None is carried out by this route | `EXPLAIN`: the rows of the query (by reading); the others: 500
 | `VECTOR_SIMILAR(embedding, ?, ?)`, and any other query with a call of `VECTOR_SIMILAR` that UQL cannot read | SQL has no such function, so UQL's reason is given | The threshold 0.8 was made up (by reading)
 | `z.embedding` or `embedding.*` in `VECTOR_SIMILAR` | It names no vector of the source | The part was dropped (by reading)
-| `WHERE`, a column list or an alias over logs | Not carried into the SQL | Dropped (by reading). The query route does not reach the log store (TD-OBSSTORE-1)
+| `WHERE`, a column list or an alias over logs | Not carried into the SQL | Dropped (by reading). The query route reads the store REST writes since 2026-12-30, so this can return rows the statement meant to leave out; this row stays open
 | `a = b` | A comparison is with a value | `b` was taken for a text (by reading)
 | `$['a''b']` | A quote or a backslash in a bracketed name would change the path | The path was written with it (by reading)
 | `JOIN`, `ORDER BY`, `OFFSET`, `FUSION` | Not carried into the SQL that UQL is rewritten to | Dropped: the answer was the one without it
@@ -57,8 +57,8 @@ lowest score of a hit.
 * The functions of `crates/query/proximadb-uql/src/uql.rs` that build a `MultiModelQuery` use placeholders, such as
   a vector of zeros and a depth of 2. No caller outside the crate was found.
 
-* `metrics.x` and `traces.x` are read as logs of the namespace `x`. The query route does not reach the log store
-  (TD-OBSSTORE-1), so there are no rows to be wrong about yet.
+* `metrics.x` and `traces.x` are read as logs of the namespace `x`. Until 2026-12-30 the query route did not reach the
+  store REST wrote (TD-OBSSTORE-1); since the two stores are one, rows of logs can be read there (not run).
 * The field name in `VECTOR_SIMILAR` is not looked up, because a record has one vector: `VECTOR_SIMILAR(no_such_field, ...)`
   searches it.
 * `path`, `logs`, `metrics`, `distance` and `order` are keywords: as a plain field the query goes to SQL, and `$.path` works.

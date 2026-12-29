@@ -181,9 +181,7 @@ impl TimeSeriesService {
         collection: &str,
         points: Vec<TsPoint>,
     ) -> Result<usize> {
-        let engine_handle = self.engine_for(tenant).await?;
-        let mut engine = engine_handle.write().await;
-        let mut inserted = 0usize;
+        let mut records = Vec::with_capacity(points.len());
         for point in points {
             let ts = Utc
                 .timestamp_millis_opt(point.timestamp)
@@ -215,18 +213,15 @@ impl TimeSeriesService {
                 timestamp: Some(point.timestamp),
                 ..Default::default()
             };
-            engine
-                .insert_record(collection, ts, record)
-                .await
-                .map_err(|e| anyhow!("insert_record failed: {e}"))?;
-            inserted += 1;
+            records.push((ts, record));
         }
-        // F3 / TD-WAL-2: fsync the WAL once per ingest batch so the points are
-        // crash-durable before we return success (the append only buffers).
+        let inserted = records.len();
+        let engine_handle = self.engine_for(tenant).await?;
+        let mut engine = engine_handle.write().await;
         engine
-            .flush_wal()
+            .insert_records(collection, records)
             .await
-            .map_err(|e| anyhow!("failed to flush TimeSeries WAL: {e}"))?;
+            .map_err(|e| anyhow!("insert_records failed: {e}"))?;
         Ok(inserted)
     }
 

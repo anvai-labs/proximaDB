@@ -1,0 +1,84 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-WAL-9: concurrent writers of the shared log do not share a flush
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-28).
+| Priority | **MEDIUM**: a limit on throughput, not on correctness.
+| Component | `UnifiedWALWriter` (`src/storage/persistence/write_ahead_log/wal_operations.rs`) and its callers.
+| Relates to | TD-WAL-2 (one log for every kind of data), TD-WAL-7.
+|===
+
+== Now
+
+The log of graphs, documents, time series, and logs and metrics makes each request durable before
+it answers success: an fsync on a local disk, a PUT of the current segment on an object store. One
+request is one flush (`append_all_durable`). The writer sits behind a mutex that is held for the
+flush, so writers of one log wait for each other. There is one log for each graph, one for each
+tenant's time series, one for all documents, and one for all namespaces of an observability store.
+Readers do not take this mutex; those of time series wait, because their engine lock is held.
+
+== Wanted
+
+. Writers that arrive during a flush put their entries into one batch, the next flush writes it,
+  and each gets the result of that flush. Its failure is an error for all of them.
+. Entries go into memory in the order of the log.
+. A measurement of concurrent small writes, on a local disk and on an object store, before and after.
+
+== What one flush a request costs today (measured 2026-12-28)
+
+Local disk, this developer's Mac, debug builds of the server without and with the change that made
+every acknowledged write durable, the same small requests over REST in four rounds that alternated the
+two servers, with other builds running on the machine (a load of 6 to 8). The numbers say how the two
+servers compare; they are no capacity figure.
+
+[cols="3,2,2,2", options="header"]
+|===
+| Request (one row, sent one after the other unless said) | Before | After | A single vector row, for reference
+
+| A log entry
+| about 2,700 a second, 0.3 ms each
+| about 170 a second, 6 ms each
+| —
+
+| A graph node
+| about 2,000 a second, 0.4 ms each
+| about 170 a second, 6 ms each
+| —
+
+| A log entry, four senders at once
+| about 5,400 a second in total
+| about 200 a second in total, 20 ms each: the senders wait for each other's flush
+| —
+
+| A graph node, four senders at once
+| about 4,500 a second in total
+| about 200 a second in total, 20 ms each
+| —
+
+| One request with 1,000 log entries
+| 20 ms
+| 23 ms
+| —
+
+| One vector row of 2 dimensions
+| —
+| —
+| about 65 a second, 12 to 13 ms each; the same on both servers
+|===
+
+Before, the log entry and the node were acknowledged from memory and were gone after a kill. After,
+each costs one `fsync` and survives it, at about half the latency of a vector row, which is flushed
+per batch. The two last rows of senders that wait for each other are what a group commit removes:
+writers that arrive during a flush share it.
+
+== Requests with more than one flush
+
+These can use `append_all_durable` without a group commit:
+
+* a REST batch of documents: one for each document;
+* `delete_node_detach`: one for each edge, and one for the node;
+* the commit of a graph transaction: one for each operation. A crash between two leaves a part of
+  the transaction.

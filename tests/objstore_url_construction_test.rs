@@ -39,9 +39,14 @@ async fn wal_round_trips_over_scheme_qualified_base() {
     let base = format!("file://{}", dir.path().display());
 
     let mut writer = UnifiedWALWriter::new(base.clone()).await.expect("writer");
-    writer.append(obs_op("ns-a")).await.expect("append a");
-    writer.append(obs_op("ns-b")).await.expect("append b");
-    writer.flush().await.expect("flush");
+    writer
+        .append_durable(obs_op("ns-a"))
+        .await
+        .expect("append a");
+    writer
+        .append_durable(obs_op("ns-b"))
+        .await
+        .expect("append b");
 
     // Segments must land under the LOCAL directory (no literal `file:` dir
     // beside it — the signature of a double-prefixed URL).
@@ -69,8 +74,10 @@ async fn wal_round_trips_over_bare_local_base() {
     let base = dir.path().display().to_string();
 
     let mut writer = UnifiedWALWriter::new(base.clone()).await.expect("writer");
-    writer.append(obs_op("ns-bare")).await.expect("append");
-    writer.flush().await.expect("flush");
+    writer
+        .append_durable(obs_op("ns-bare"))
+        .await
+        .expect("append");
 
     let reader = UnifiedWALReader::new(base).await.expect("reader");
     let entries = reader.read_all().await.expect("read_all");

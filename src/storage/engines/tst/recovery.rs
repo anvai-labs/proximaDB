@@ -257,21 +257,24 @@ impl TstWalWriter {
         })
     }
 
-    /// Log a time-series record insert to the WAL
-    pub async fn log_insert_record(
+    /// Log the records of one request to the WAL, with one flush. They are durable when this
+    /// returns, as is every other operation of this writer. Gives the sequence number of the
+    /// first.
+    pub async fn log_insert_records(
         &self,
         collection_id: &str,
-        timestamp: DateTime<Utc>,
-        record: &VectorRecord,
+        records: &[(DateTime<Utc>, VectorRecord)],
     ) -> Result<u64> {
-        let op = UnifiedWALOperation::TimeSeriesOp(TimeSeriesOperation::InsertRecord {
-            collection_id: collection_id.to_string(),
-            timestamp_ms: timestamp.timestamp_millis(),
-            record: ProximaRecord::from(record),
-        });
+        let operation = |(timestamp, record): &(DateTime<Utc>, VectorRecord)| {
+            UnifiedWALOperation::TimeSeriesOp(TimeSeriesOperation::InsertRecord {
+                collection_id: collection_id.to_string(),
+                timestamp_ms: timestamp.timestamp_millis(),
+                record: ProximaRecord::from(record),
+            })
+        };
+        let operations = records.iter().map(operation).collect();
         let mut writer = self.writer.lock().await;
-        let seq = writer.append(op).await?;
-        Ok(seq)
+        writer.append_all_durable(operations).await
     }
 
     /// Log an OHLC bar insert to the WAL
@@ -297,7 +300,7 @@ impl TstWalWriter {
             volume,
         });
         let mut writer = self.writer.lock().await;
-        let seq = writer.append(op).await?;
+        let seq = writer.append_durable(op).await?;
         Ok(seq)
     }
 
@@ -312,7 +315,7 @@ impl TstWalWriter {
             partition_key_ms: partition_key.timestamp_millis(),
         });
         let mut writer = self.writer.lock().await;
-        let seq = writer.append(op).await?;
+        let seq = writer.append_durable(op).await?;
         Ok(seq)
     }
 
@@ -327,15 +330,8 @@ impl TstWalWriter {
             partition_key_ms: partition_key.timestamp_millis(),
         });
         let mut writer = self.writer.lock().await;
-        let seq = writer.append(op).await?;
+        let seq = writer.append_durable(op).await?;
         Ok(seq)
-    }
-
-    /// Flush all pending WAL writes to disk
-    pub async fn flush(&self) -> Result<()> {
-        let mut writer = self.writer.lock().await;
-        writer.flush().await?;
-        Ok(())
     }
 }
 
@@ -373,7 +369,7 @@ mod tests {
                 source: None,
             };
             let seq = writer
-                .log_insert_record("test_coll", ts, &record)
+                .log_insert_records("test_coll", &[(ts, record)])
                 .await
                 .unwrap();
             assert_eq!(seq, 0);
@@ -396,8 +392,6 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(seq2, 1);
-
-            writer.flush().await.unwrap();
         }
 
         // Phase 2: Recover from WAL into a fresh engine
@@ -453,8 +447,7 @@ mod tests {
                     source: None,
                 }),
             });
-            writer.append(vector_op).await.unwrap();
-            writer.flush().await.unwrap();
+            writer.append_durable(vector_op).await.unwrap();
         }
 
         // Recovery should skip non-TS entries
@@ -497,7 +490,6 @@ mod tests {
                 .log_drop_partition("test_coll", partition_key)
                 .await
                 .unwrap();
-            writer.flush().await.unwrap();
         }
 
         // Recovery should create then drop the partition

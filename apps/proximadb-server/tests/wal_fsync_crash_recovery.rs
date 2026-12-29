@@ -44,6 +44,8 @@ use std::time::{Duration, Instant};
 use reqwest::Client;
 use serde_json::{Value, json};
 
+#[path = "support/every_kind.rs"]
+mod every_kind;
 mod support;
 
 /// Write a `file://`-backed server config with `sync_mode = "PerBatch"` — the
@@ -514,6 +516,33 @@ async fn graceful_restart_keeps_unmaintained_collection_count_unknown() -> anyho
     Ok(())
 }
 
+/// An acknowledged write of any kind is there after the server stopped, however it stopped.
+async fn every_kind_survives(stop: fn(ServerProcess) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = format!("file://{}", temp.path().join("storage").display());
+    let (data, config) = (temp.path().join("data"), temp.path().join("server.toml"));
+    let kinds = every_kind::EveryKind::new()?;
+
+    let server = ServerProcess::start(&root, &data, &config).await?;
+    kinds.first_run(&server.base_url).await?;
+    stop(server)?;
+    let server = ServerProcess::start(&root, &data, &config).await?;
+    kinds.second_run(&server.base_url).await?;
+    stop(server)?;
+    let server = ServerProcess::start(&root, &data, &config).await?;
+    kinds.third_run(&server.base_url).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_kind_of_write_survives_a_clean_stop() -> anyhow::Result<()> {
+    every_kind_survives(ServerProcess::graceful).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_kind_of_write_survives_a_sigkill() -> anyhow::Result<()> {
+    every_kind_survives(ServerProcess::crash).await
+}
+
 /// The vector WAL's batch files below `dir`, in order.
 fn batch_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
@@ -710,11 +739,10 @@ async fn unreadable_wal_files(repair: Repair) -> anyhow::Result<()> {
 /// server did start, with a store that wrote nothing to disk. Moved aside, it starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_damaged_shared_log_stops_the_start() -> anyhow::Result<()> {
+    // REST writes the server's own observability log.
     for log in [
         "storage/metadata/document_wal",
         "storage/metadata/observability_wal",
-        // The one that REST writes.
-        "server_data/observability/observability_wal",
     ] {
         let sandbox = Sandbox::new()?;
         let server = ServerProcess::start(&sandbox.root, &sandbox.data, &sandbox.config).await?;

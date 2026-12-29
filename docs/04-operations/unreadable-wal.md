@@ -124,8 +124,11 @@ aside. What moving it aside loses is different:
 - **`document_wal` and `observability_wal`:** the writes of *all tenants* in the segment. These
   two folders belong to the whole server. Tell every tenant.
 - **a segment that also holds the creation of a namespace or a document collection:** more than
-  the segment. Without its namespace, the server leaves out all logs, metrics and traces of that
-  namespace, also those in later segments. A document collection loses its entry with its
+  the segment. For a namespace of logs and metrics, the next start stops at the first write of
+  that namespace, also one in a later segment, and names the namespace: nothing of the log is
+  served without it. To start again, put the segment back, or remove the whole
+  `observability_wal` folder, which loses the logs, metrics and traces of every tenant. A
+  document collection loses its entry with its
   settings; its documents in later segments are still read from the log, but requests that need
   the entry answer that the collection is not found. The first segment is the likeliest to hold
   these.
