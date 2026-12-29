@@ -2769,7 +2769,7 @@ impl Compaction {
     ) {
         let (shred_spec, schema_fingerprint) =
             Self::extract_shred_spec_and_fingerprint_from_inputs(
-                self.wal_context().as_deref(),
+                self.wal_context().map(std::sync::Arc::as_ref),
                 &self.filesystem_port(),
                 &task.input_files,
                 collection_id,
@@ -2872,7 +2872,7 @@ impl Compaction {
     /// path (see [`sweep_owner`]).
     async fn sweep_collection_dir(&self, dir: String) {
         let drain = self.drain_pending_for_dir(Path::new(&dir));
-        match sweep_owner(self.wal_context().as_deref(), &dir).await {
+        match sweep_owner(self.wal_context().map(std::sync::Arc::as_ref), &dir).await {
             SweepOwner::Tenant(tenant) => {
                 let _ = crate::observability::io_trace::with_collection_scope(
                     Some(tenant.as_str()),
@@ -3370,7 +3370,7 @@ impl Compaction {
             let port = self.filesystem_port();
             let schema_fingerprint =
                 crate::storage::engines::sst::segment_format::resolve_compaction_schema_fingerprint_bounded(
-                    self.wal_context().as_deref(),
+                    self.wal_context().map(std::sync::Arc::as_ref),
                     &port,
                     &task.input_files,
                     &collection_id,
