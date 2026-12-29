@@ -25,6 +25,8 @@ written through the canonical record route.
 
 About 65 documents a second in that build (1,950 in 30 seconds). On the legacy document path the same kind of document was
 stored at about 190 a second (100,001 in 537 seconds, batches of 2,000, a debug server built from 0e04e168f).
+With batches of 200 the same route took all 100,001 documents in 2,592 seconds (39 a second, 501 batches, no answer but a
+success), on a debug server built from 22a9a7e08 with the change of TD-FEDCAP-1.
 
 == What is wrong, by reading
 

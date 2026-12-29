@@ -41,10 +41,21 @@
 . *Production widen/watch*, then retire the legacy `document_wal` write path once all collections are
   converged — see TD-DOC-RETIRE-1.
 
-* The document query over the canonical record route scans at most `CANONICAL_DOC_SCAN_LIMIT` (100,000) records of a
-  collection and writes a warning when it stops there (`src/storage/document/service.rs`). The federated source asks for every
-  row and returns what that call gives, so its answer has fewer rows without an error. Read on 2026-12-28; a run with 100,001
-  documents of a collection on that route is in progress (TD-FEDCAP-1).
+* **Rows are lost behind a success at more than 100,000 records of a collection.** The document query over the canonical
+  record route scans at most `CANONICAL_DOC_SCAN_LIMIT` (100,000) records and writes a warning when it stops there
+  (`src/storage/document/service.rs`); the answer is a success with fewer rows and a total that counts only what was scanned.
+  Measured 2026-12-28 on a debug server built from 22a9a7e08 with the change of TD-FEDCAP-1, with 100,001 documents of one
+  small field in a collection that is also a vector collection (one vector in it), none flushed:
+  the store's own route (`GET /api/v2/document-collections/cap/documents?limit=200000`) answered `total_count` 99999 with
+  99,999 ids; `SELECT id FROM DOCUMENT_QUERY('cap') LIMIT 200000` and `COUNT(*)` answered the same 99,999. The two missing
+  ids are the last two documents written. The scan's 100,000 records are the 99,999 documents and the vector. The server
+  wrote `canonical-vector query scan hit the 100000 cap for collection cap; results may be incomplete` for each of the three
+  requests. Size: the process held 3.3 GB at the end of the write and peaked at 1.03 GB over the three queries, for documents
+  of one small field; `COUNT(*)` took 968 ms. Every query on that route scans and materializes the whole collection, and
+  `RecordRoutePort::scan_records` takes a limit only: no offset, cursor or after-id, so nothing can continue a scan today.
+  Writing on that route: 100,001 documents in 2,592 s in batches of 200 (39 a second) in this build, against 186 a second on
+  the legacy path. The fix is the owner's choice: lift the limit, or a read that can continue. A collection that is not on that route is not capped: 100,001 documents came back whole (same night,
+  server built from 0e04e168f).
 
 == Constraints
 
