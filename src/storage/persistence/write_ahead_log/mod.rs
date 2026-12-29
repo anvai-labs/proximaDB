@@ -2374,7 +2374,7 @@ impl WriteAheadLogManager {
         let axis_arg: Option<&()> = None;
         let started = std::time::Instant::now();
         let outcome = materialize_collection(
-            Some(self.wal_context().as_ref()),
+            self.wal_context(),
             &write_buffer,
             &plan,
             None,
