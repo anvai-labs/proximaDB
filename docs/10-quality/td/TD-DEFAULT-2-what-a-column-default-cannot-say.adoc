@@ -1,0 +1,37 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-DEFAULT-2: what a column's DEFAULT cannot say, and which rows an added column does not fill
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-27, the remainder of TD-DEFAULT-1).
+| Priority | **MEDIUM**: most of it is refused with `0A000`; points 3 and 4 answer success.
+| Component | `src/services/dml/column_default.rs`; `alter_table` and `reset_column_values` in `src/services/ddl/mod.rs`; `try_sql_write_dispatch` in `src/query/facade/adapter.rs`
+| Relates to | TD-DEFAULT-1, TD-DDL-1, TD-PGOLTP-5 (sequences)
+|===
+
+. **Expressions**: `||`, function calls such as `upper('a')`, and `current_user` are refused; PostgreSQL takes them. `nextval` needs
+  TD-PGOLTP-5. A column's own name and a subquery are refused in PostgreSQL too.
+. **The time is the statement's**, not the transaction's, which PostgreSQL uses.
+. **`ADD COLUMN` rewrites each row** in memory and in the log, as the removal of a dropped column's values does. The embedded library
+  makes its DDL service without the row store: there the rows still read NULL. By reading, so do rows that
+  exist only in a published or imported Parquet copy. Over REST and gRPC an `ALTER TABLE` that would fill the rows with an added column's DEFAULT
+  is refused with `0A000` in 0.8.1, with a message that says it works over the PostgreSQL protocol
+  (TD-DDL-1). MCP reaches no DDL: its port refuses every write.
+. **`ADD COLUMN … NOT NULL` without a DEFAULT** on a table with rows is accepted; PostgreSQL answers `23502`.
+. **`ADD COLUMN v VECTOR(n) DEFAULT …`** is refused.
+. **`ALTER COLUMN … TYPE`** does not check that the DEFAULT the column already has fits the new type; one that the same statement
+  sets with `SET DEFAULT` is checked.
+. **A cast of a function's value.** Taken: the value of `now()` and of `CURRENT_DATE` to a date, a timestamp or a character type, and the
+  value of `gen_random_uuid()` to a uuid or a character type. A cast PostgreSQL refuses too (`now()::uuid`, `now()::int`,
+  `gen_random_uuid()::date`) is refused with `42846` and a message like its own. `now()::time` PostgreSQL takes and is refused here
+  with `0A000`; so are two casts around one function (`now()::date::text`), which PostgreSQL takes.
+. **The lock of an `ALTER TABLE`.** REST and gRPC take the table's lock, as pgwire does, for every `ALTER TABLE` and `DROP TABLE`.
+  The embedded library takes none. An `UPDATE` over REST or gRPC reads the schema and checks its `SET` list before it waits for the
+  lock, so one that waited behind an `ALTER TABLE` is refused when it names a column that statement added; it writes nothing. An
+  `INSERT` reads the schema with the lock held. An upsert (`INSERT … ON CONFLICT`) binds its clause before it waits, and binds it again
+  with the lock held, so it writes by the definition an `ALTER TABLE` that waited before it has left.
+. **`ADD COLUMN IF NOT EXISTS`** of a column that is there is an error; PostgreSQL answers a notice.
+. **`ADD COLUMN`** does not keep the properties the column's type has in `CREATE TABLE`, a `JSONB` column's for example, so its DEFAULT
+  and its rows are read as the plain type. By reading.

@@ -11016,3 +11016,965 @@ impl Corpus<'_> {
         answers
     }
 }
+
+/// The code and the text of a server's error.
+fn coded(error: &tokio_postgres::Error) -> String {
+    error.as_db_error().map_or_else(
+        || error.to_string(),
+        |e| format!("[{}] {}", e.code().code(), e.message()),
+    )
+}
+
+/// Runs `sql`. An acceptance, or a refusal with another code than `code`, goes into `wrong`.
+async fn refused_with(
+    client: &tokio_postgres::Client,
+    sql: String,
+    code: &str,
+    wrong: &mut Vec<String>,
+) {
+    match client.batch_execute(&sql).await {
+        Ok(()) => wrong.push(format!("{sql}: accepted")),
+        Err(error) if !coded(&error).contains(code) => {
+            wrong.push(format!("{sql}: {}", coded(&error)))
+        }
+        Err(_) => {}
+    }
+}
+
+/// A column's DEFAULT is the value the same text has in `VALUES`. The expected
+/// answers are PostgreSQL 19's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_is_the_value_its_text_has() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let mut wrong = Vec::new();
+    for (ty, default, expected) in [
+        ("TEXT", "'a::b'", "a::b"),
+        ("TEXT", "'it''s'", "it's"),
+        ("TEXT", "'(x)'", "(x)"),
+        ("TEXT", "'NULL'", "NULL"),
+        ("TEXT", "'[1]'", "[1]"),
+        ("TEXT", "'{\"a\":1}'", "{\"a\":1}"),
+        ("TEXT", "'{}'::text", "{}"),
+        ("TEXT", "CHAR 'abc'", "abc"),
+        ("TEXT", "E'a\\nb'", "a\nb"),
+        ("TEXT", "$$q$$", "q"),
+        ("TEXT", "1e3", "1000"),
+        ("INT", "-7", "-7"),
+        ("INT", "((7))", "7"),
+        ("INT", "1 + 2", "3"),
+        ("INT", "INT '7'", "7"),
+        ("INT", "'7'::int", "7"),
+        ("INT", "2.5", "3"),
+        ("BIGINT", "9223372036854775807", "9223372036854775807"),
+        ("DOUBLE PRECISION", "1/2.0", "0.5"),
+        ("BOOLEAN", "'t'", "t"),
+        ("DATE", "DATE '2026-01-02'", "2026-01-02"),
+        ("DATE", "'2026-01-02'::date", "2026-01-02"),
+        (
+            "TIMESTAMP",
+            "TIMESTAMP '2026-01-02 03:04:05'",
+            "2026-01-02 03:04:05",
+        ),
+        // PostgreSQL writes a JSONB with a space after the colon, this server never does.
+        ("JSONB", "'{\"a\": \"x::y\"}'::jsonb", "{\"a\":\"x::y\"}"),
+        (
+            "UUID",
+            "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+        ),
+    ] {
+        let table = unique("df");
+        let stored = async {
+            client
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id INT PRIMARY KEY, c {ty} DEFAULT {default});
+                     INSERT INTO {table} (id) VALUES (1);
+                     INSERT INTO {table} VALUES (2, DEFAULT);
+                     INSERT INTO {table} VALUES (3, NULL);
+                     UPDATE {table} SET c = DEFAULT WHERE id = 3;
+                     INSERT INTO {table} VALUES (4, NULL);
+                     INSERT INTO {table} VALUES (4, NULL) ON CONFLICT (id) DO UPDATE SET c = DEFAULT"
+                ))
+                .await
+                .map_err(|e| coded(&e))?;
+            let (_, rows) =
+                simple_answer(&client, &format!("SELECT c, id FROM {table} ORDER BY id")).await;
+            Ok::<_, String>(rows.into_iter().map(|row| row[0].clone()).collect::<Vec<_>>())
+        }
+        .await;
+        if stored != Ok(vec![Some(expected.to_string()); 4]) {
+            wrong.push(format!(
+                "{ty} DEFAULT {default}: {stored:?}, want {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// `now()` is one instant for a statement, `gen_random_uuid()` a value for each
+/// row; a column that is given a value does not take the DEFAULT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_may_be_the_time_or_a_new_uuid() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("dn");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, a TIMESTAMPTZ DEFAULT now(),
+                 b TIMESTAMP DEFAULT CURRENT_TIMESTAMP, c DATE DEFAULT CURRENT_DATE,
+                 t TEXT DEFAULT now(), u UUID DEFAULT gen_random_uuid());
+             INSERT INTO {table} (id) VALUES (1), (2);
+             INSERT INTO {table} (id, a, b, c) VALUES (3, now(), CURRENT_TIMESTAMP, CURRENT_DATE);
+             INSERT INTO {table} (id, a, c) VALUES (4, NULL, '2020-02-02')"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    let (_, rows) = simple_answer(
+        &client,
+        &format!("SELECT a, b, c, t, u, id FROM {table} ORDER BY id"),
+    )
+    .await;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0][..4], rows[1][..4], "one instant for the statement");
+    assert_ne!(rows[0][4], rows[1][4], "a UUID for each row");
+    let today = chrono::Utc::now().date_naive();
+    for (row, what) in rows.iter().zip(["first", "second", "written"]) {
+        let day: Option<chrono::NaiveDate> = row[2].as_deref().and_then(|text| text.parse().ok());
+        let age = (today - day.unwrap_or_default()).num_days();
+        assert!((0..=1).contains(&age), "{what}: {row:?}");
+        for instant in &row[..2] {
+            let instant = instant.as_deref().unwrap_or_default();
+            assert!(
+                instant.starts_with(row[2].as_deref().unwrap_or("?")),
+                "{what}: {row:?}"
+            );
+        }
+    }
+    assert_eq!(
+        (rows[3][0].as_deref(), rows[3][2].as_deref()),
+        (None, Some("2020-02-02"))
+    );
+}
+
+/// The rows a table has get an added column's DEFAULT; one that is set later is
+/// for new rows only. The expected answers are PostgreSQL 19's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_added_column_gives_the_rows_its_default() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("da");
+    for sql in [
+        "CREATE TABLE {t} (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO {t} VALUES (1, 1), (2, 2)",
+        "ALTER TABLE {t} ADD COLUMN a INT DEFAULT 7, ADD COLUMN b TEXT NOT NULL DEFAULT 'x'",
+        "ALTER TABLE {t} ADD COLUMN u UUID DEFAULT gen_random_uuid()",
+        "ALTER TABLE {t} ADD COLUMN w TIMESTAMPTZ DEFAULT now()",
+        "ALTER TABLE {t} ADD COLUMN z INT",
+        "ALTER TABLE {t} ALTER COLUMN a SET DEFAULT 9",
+        "ALTER TABLE {t} ALTER COLUMN z SET DEFAULT 5",
+        "INSERT INTO {t} (id) VALUES (3)",
+        "UPDATE {t} SET n = 20 WHERE id = 2",
+    ] {
+        let sql = sql.replace("{t}", &table);
+        client
+            .batch_execute(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {}", coded(&e)));
+    }
+    let rows = async |columns: &str| {
+        let sql = format!("SELECT {columns}, id FROM {table} ORDER BY id");
+        let mut rows = simple_answer(&client, &sql).await.1;
+        // The key is there for the ORDER BY only.
+        rows.iter_mut().for_each(|row| drop(row.pop()));
+        rows
+    };
+    let text = |value: &str| Some(value.to_string());
+    assert_eq!(
+        rows("id, n, a, b, z").await,
+        [
+            [text("1"), text("1"), text("7"), text("x"), None],
+            [text("2"), text("20"), text("7"), text("x"), None],
+            [text("3"), None, text("9"), text("x"), text("5")],
+        ]
+    );
+    let made = rows("u, w").await;
+    assert!(made.iter().flatten().all(Option::is_some), "{made:?}");
+    assert_ne!(made[0][0], made[1][0], "a UUID for each row");
+    assert_eq!(made[0][1], made[1][1], "one instant for the statement");
+    let (_, found) = simple_answer(
+        &client,
+        &format!("SELECT count(*) FROM {table} WHERE a = 7 AND b = 'x'"),
+    )
+    .await;
+    assert_eq!(found, [[text("2")]]);
+    // A dropped column's values do not come back under the new DEFAULT.
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {table} DROP COLUMN a; ALTER TABLE {table} ADD COLUMN a INT DEFAULT 4"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    assert_eq!(rows("a").await, vec![vec![text("4")]; 3]);
+}
+
+/// What no row could take is refused when it is declared, as is an option of a
+/// column that would have no effect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_or_option_that_cannot_work_is_refused_by_the_ddl() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("dr");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, c INT DEFAULT 1)"
+        ))
+        .await
+        .expect("create");
+    let mut wrong = Vec::new();
+    for (column, code) in [
+        ("INT DEFAULT 'x'", "22P02"),
+        ("INT DEFAULT true", "42804"),
+        ("INT DEFAULT now()", "42804"),
+        ("INT DEFAULT 3000000000", "22003"),
+        ("UUID DEFAULT 'x'", "22P02"),
+        ("JSONB DEFAULT '{'", "22P02"),
+        ("INT DEFAULT id", "0A000"),
+        ("INT DEFAULT (SELECT 1)", "0A000"),
+        ("TEXT DEFAULT upper('a')", "0A000"),
+        ("TEXT DEFAULT 'a' || 'b'", "0A000"),
+        ("TEXT DEFAULT current_user", "0A000"),
+        ("INT CHECK (n > 0)", "0A000"),
+        ("INT REFERENCES other(id)", "0A000"),
+        ("INT GENERATED ALWAYS AS IDENTITY", "0A000"),
+        ("INT GENERATED ALWAYS AS (id + 1) STORED", "0A000"),
+        ("TEXT COLLATE \"C\"", "0A000"),
+    ] {
+        let mut statements = vec![
+            format!(
+                "CREATE TABLE {} (id INT PRIMARY KEY, n {column})",
+                unique("dc")
+            ),
+            format!("ALTER TABLE {table} ADD COLUMN n {column}"),
+        ];
+        if let Some(default) = column.strip_prefix("INT DEFAULT ") {
+            statements.push(format!(
+                "ALTER TABLE {table} ALTER COLUMN c SET DEFAULT {default}"
+            ));
+        }
+        for sql in statements {
+            let got = match client.batch_execute(&sql).await {
+                Ok(()) => "accepted".to_string(),
+                Err(error) => coded(&error),
+            };
+            if !got.contains(code) {
+                wrong.push(format!("{sql}: {got}, want {code}"));
+            }
+        }
+    }
+    let (_, rows) = simple_answer(&client, &format!("INSERT INTO {table} (id) VALUES (1)")).await;
+    assert!(rows.is_empty());
+    let (_, rows) = simple_answer(&client, &format!("SELECT c FROM {table}")).await;
+    assert_eq!(rows, [[Some("1".to_string())]], "the first DEFAULT stays");
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The answer of REST SQL to one statement: its status and its body.
+async fn rest_sql(rest_port: u16, sql: String) -> (reqwest::StatusCode, String) {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .no_proxy()
+        .build()
+        .expect("REST client");
+    let answer = http
+        .post(format!("http://127.0.0.1:{rest_port}/api/v2/sql"))
+        .header("x-tenant-id", "proximadb")
+        .json(&serde_json::json!({ "query": sql }))
+        .send()
+        .await
+        .expect("REST SQL");
+    let status = answer.status();
+    (status, answer.text().await.expect("the body"))
+}
+
+/// An ALTER TABLE over REST waits for a pgwire transaction that has written the table and is
+/// still open, as it does over pgwire: it goes on when the transaction ends, and the
+/// transaction's rows are as it left them. A transaction that stays open past the bound of a
+/// REST write ends the wait with the retryable conflict (HTTP 409), and nothing is changed. An
+/// `ALTER TABLE` that would rewrite a row is refused over REST (a test below), so these add a
+/// column without a DEFAULT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_alter_over_rest_waits_for_an_open_pgwire_transaction() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("dl");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, n INT);
+             INSERT INTO {table} VALUES (1, 1)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+
+    // A transaction that ends while the ALTER waits for it.
+    client.batch_execute("BEGIN").await.expect("BEGIN");
+    client
+        .batch_execute(&format!("UPDATE {table} SET n = 2 WHERE id = 1"))
+        .await
+        .expect("the transaction's write");
+    let waiting = tokio::spawn(rest_sql(
+        server.rest_port,
+        format!("ALTER TABLE {table} ADD COLUMN c INT"),
+    ));
+    sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the ALTER did not wait for the transaction"
+    );
+    client.batch_execute("COMMIT").await.expect("COMMIT");
+    let (status, body) = waiting.await.expect("the task");
+    assert!(status.is_success(), "{status}: {body}");
+    let (_, rows) = simple_answer(&client, &format!("SELECT n, c FROM {table}")).await;
+    assert_eq!(
+        rows,
+        [[Some("2".to_string()), None]],
+        "the transaction's row, with the added column"
+    );
+
+    // A transaction that stays open.
+    client.batch_execute("BEGIN").await.expect("BEGIN");
+    client
+        .batch_execute(&format!("UPDATE {table} SET n = 3 WHERE id = 1"))
+        .await
+        .expect("the transaction's write");
+    let (status, body) = rest_sql(
+        server.rest_port,
+        format!("ALTER TABLE {table} ADD COLUMN d INT"),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
+    client.batch_execute("ROLLBACK").await.expect("ROLLBACK");
+    let (columns, rows) = simple_answer(&client, &format!("SELECT * FROM {table}")).await;
+    assert_eq!(columns, ["id", "n", "c"]);
+    assert_eq!(rows, [[Some("1".to_string()), Some("2".to_string()), None]]);
+}
+
+/// A cast of a function's value is applied to it, in a DEFAULT and in a value that is
+/// written. A cast of a function's value that PostgreSQL refuses is `42846`; `now()::time`, which
+/// PostgreSQL takes, is refused with `0A000`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cast_of_a_functions_value_is_applied_to_it() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("dx");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY,
+                 a DATE DEFAULT now()::date, b TEXT DEFAULT now()::date,
+                 c VARCHAR(8) DEFAULT gen_random_uuid()::varchar(8),
+                 d TEXT DEFAULT gen_random_uuid()::text, e UUID DEFAULT gen_random_uuid()::uuid,
+                 f TEXT DEFAULT now()::text, g TIMESTAMP DEFAULT now()::timestamp);
+             INSERT INTO {table} (id) VALUES (1);
+             INSERT INTO {table} (id, b) VALUES (2, now()::date);
+             UPDATE {table} SET b = now()::date WHERE id = 1"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    let (_, rows) =
+        simple_answer(&client, &format!("SELECT a, b, c, d, e, f, g FROM {table}")).await;
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        let text = |at: usize| row[at].as_deref().unwrap_or_default();
+        let day = text(0);
+        assert!(day.parse::<chrono::NaiveDate>().is_ok(), "a: {row:?}");
+        assert_eq!(text(1), day, "b: {row:?}");
+        assert!(
+            text(2).len() == 8 && text(2).chars().all(|c| c.is_ascii_hexdigit()),
+            "c: {row:?}"
+        );
+        for at in [3, 4] {
+            assert!(
+                text(at).len() == 36 && text(at).matches('-').count() == 4,
+                "{row:?}"
+            );
+        }
+        assert!(text(5).starts_with(day), "f: {row:?}");
+        assert!(
+            text(6).starts_with(day) && !text(6).contains('+'),
+            "g: {row:?}"
+        );
+    }
+
+    let mut wrong = Vec::new();
+    for (sql, code) in [
+        (
+            format!(
+                "CREATE TABLE {} (id INT PRIMARY KEY, n INT DEFAULT now()::int)",
+                unique("dx")
+            ),
+            "42846",
+        ),
+        (
+            format!("INSERT INTO {table} (id, b) VALUES (3, now()::int)"),
+            "42846",
+        ),
+        (
+            format!(
+                "CREATE TABLE {} (id INT PRIMARY KEY, n UUID DEFAULT now()::uuid)",
+                unique("dx")
+            ),
+            "42846",
+        ),
+        (
+            format!(
+                "CREATE TABLE {} (id INT PRIMARY KEY, n DATE DEFAULT gen_random_uuid()::date)",
+                unique("dx")
+            ),
+            "42846",
+        ),
+        (
+            format!(
+                "CREATE TABLE {} (id INT PRIMARY KEY, n TIME DEFAULT now()::time)",
+                unique("dx")
+            ),
+            "0A000",
+        ),
+        (
+            format!(
+                "CREATE TABLE {} (id INT PRIMARY KEY, n TEXT DEFAULT current_date::time)",
+                unique("dx")
+            ),
+            "42846",
+        ),
+        (
+            format!(
+                "CREATE TABLE {} (id INT PRIMARY KEY, n TEXT DEFAULT current_date::time with time zone)",
+                unique("dx")
+            ),
+            "42846",
+        ),
+    ] {
+        refused_with(&client, sql, code, &mut wrong).await;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A column that one ALTER TABLE drops and adds again is one that statement adds: the rows
+/// get the new DEFAULT, or NULL without one. The dropped values do not come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_column_dropped_and_added_in_one_statement_is_an_added_column() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("dd");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, a INT);
+             INSERT INTO {table} VALUES (1, 1), (2, 2)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    for (add, want) in [
+        ("ADD COLUMN a INT DEFAULT 4", Some("4")),
+        ("ADD COLUMN a INT NOT NULL DEFAULT 5", Some("5")),
+        ("ADD COLUMN a INT", None),
+    ] {
+        client
+            .batch_execute(&format!("ALTER TABLE {table} DROP COLUMN a, {add}"))
+            .await
+            .unwrap_or_else(|e| panic!("{add}: {}", coded(&e)));
+        let (_, rows) = simple_answer(&client, &format!("SELECT a FROM {table}")).await;
+        assert_eq!(rows, vec![vec![want.map(str::to_string)]; 2], "{add}");
+    }
+}
+
+/// `ALTER TABLE … ADD CONSTRAINT` of a CHECK or a FOREIGN KEY is refused with `0A000`: it was
+/// accepted and no write read it. Nothing is stored, and a UNIQUE that is added is enforced.
+/// PostgreSQL 19 takes all three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_added_check_or_foreign_key_is_refused_and_nothing_is_stored() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let (table, parent) = (unique("dc"), unique("dp"));
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {parent} (id INT PRIMARY KEY);
+             CREATE TABLE {table} (id INT PRIMARY KEY, n INT);
+             INSERT INTO {table} VALUES (1, 0)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    let mut wrong = Vec::new();
+    for constraint in [
+        "CHECK (n > 0)".to_string(),
+        format!("FOREIGN KEY (n) REFERENCES {parent} (id)"),
+    ] {
+        match client
+            .batch_execute(&format!("ALTER TABLE {table} ADD CONSTRAINT {constraint}"))
+            .await
+        {
+            Ok(()) => wrong.push(format!("{constraint}: accepted")),
+            Err(error) if !coded(&error).contains("0A000") => {
+                wrong.push(format!("{constraint}: {}", coded(&error)))
+            }
+            Err(_) => {}
+        }
+    }
+    // Nothing is stored: a row that breaks both is taken, as before the statements.
+    client
+        .batch_execute(&format!("INSERT INTO {table} VALUES (2, -1), (3, 99)"))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {table} ADD CONSTRAINT {table}_n UNIQUE (n)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    let error = client
+        .batch_execute(&format!("INSERT INTO {table} VALUES (4, -1)"))
+        .await
+        .expect_err("a second -1");
+    assert!(coded(&error).contains("23505"), "{}", coded(&error));
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A DEFAULT is read against the type that the same statement gives the column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_is_read_against_the_type_the_statement_gives_the_column() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("dt");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, c INT DEFAULT 1);
+             INSERT INTO {table} (id) VALUES (1);
+             ALTER TABLE {table} ALTER COLUMN c TYPE BIGINT, ALTER COLUMN c SET DEFAULT 3000000000;
+             INSERT INTO {table} (id) VALUES (2)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    let (_, rows) = simple_answer(&client, &format!("SELECT id, c FROM {table} ORDER BY id")).await;
+    assert_eq!(
+        rows,
+        [
+            [Some("1".to_string()), Some("1".to_string())],
+            [Some("2".to_string()), Some("3000000000".to_string())]
+        ]
+    );
+}
+
+/// An ALTER TABLE with a change the catalog refuses refuses the whole statement; a later one
+/// that is right gives its values. PostgreSQL 19's answers for the first two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alter_table_with_a_refused_change_is_refused_whole() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("dq");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY);
+             INSERT INTO {table} VALUES (1), (2)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    let mut wrong = Vec::new();
+    for (changes, part) in [
+        ("ADD COLUMN b INT DEFAULT 1, DROP COLUMN missing", "missing"),
+        (
+            "ADD COLUMN b INT DEFAULT 1, ADD COLUMN b INT",
+            "already exists",
+        ),
+    ] {
+        match client
+            .batch_execute(&format!("ALTER TABLE {table} {changes}"))
+            .await
+        {
+            Ok(()) => wrong.push(format!("{changes}: accepted")),
+            Err(error) if !coded(&error).contains(part) => {
+                wrong.push(format!("{changes}: {}", coded(&error)))
+            }
+            Err(_) => {}
+        }
+    }
+    client
+        .batch_execute(&format!("ALTER TABLE {table} ADD COLUMN b INT DEFAULT 2"))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    let (_, rows) = simple_answer(&client, &format!("SELECT b FROM {table}")).await;
+    assert_eq!(rows, vec![vec![Some("2".to_string())]; 2]);
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// UNIQUE written on a column is the table's UNIQUE constraint over that column, in CREATE
+/// TABLE and in ADD COLUMN: another row with a value that is there is refused, and NULL more
+/// than once is not. PostgreSQL 19's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unique_written_on_a_column_is_enforced() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let created = unique("du");
+    let added = unique("dv");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {created} (id INT PRIMARY KEY, email TEXT UNIQUE);
+             INSERT INTO {created} VALUES (1, 'a'), (2, NULL), (3, NULL);
+             CREATE TABLE {added} (id INT PRIMARY KEY);
+             INSERT INTO {added} VALUES (1), (2);
+             ALTER TABLE {added} ADD COLUMN email TEXT UNIQUE;
+             INSERT INTO {added} VALUES (3, 'a')"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    let mut wrong = Vec::new();
+    for sql in [
+        format!("INSERT INTO {created} VALUES (4, 'a')"),
+        format!("UPDATE {created} SET email = 'a' WHERE id = 2"),
+        format!("INSERT INTO {added} VALUES (4, 'a')"),
+        format!("UPDATE {added} SET email = 'a' WHERE id = 1"),
+    ] {
+        refused_with(&client, sql, "23505", &mut wrong).await;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// CREATE TABLE IF NOT EXISTS of a table that is there answers its notice, before the column
+/// list is read, as in PostgreSQL. A table that is made refuses CHECK, REFERENCES, GENERATED
+/// and COLLATE on a column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_table_if_not_exists_answers_before_the_column_list() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("dw");
+    client
+        .batch_execute(&format!("CREATE TABLE {table} (id INT PRIMARY KEY)"))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    let options = [
+        "n INT UNIQUE",
+        "n INT CHECK (n > 0)",
+        "n INT REFERENCES other (id)",
+        "n INT GENERATED ALWAYS AS IDENTITY",
+        "n TEXT COLLATE \"C\"",
+    ];
+    let mut wrong = Vec::new();
+    for option in options {
+        let sql = format!("CREATE TABLE IF NOT EXISTS {table} (id INT PRIMARY KEY, {option})");
+        if let Err(error) = client.batch_execute(&sql).await {
+            wrong.push(format!("{sql}: {}", coded(&error)));
+        }
+    }
+    let (columns, rows) = simple_answer(&client, &format!("SELECT * FROM {table}")).await;
+    assert_eq!(columns, ["id"], "the table is as it was");
+    assert!(rows.is_empty());
+    for option in &options[1..] {
+        let sql = format!(
+            "CREATE TABLE IF NOT EXISTS {} (id INT PRIMARY KEY, {option})",
+            unique("dx")
+        );
+        refused_with(&client, sql, "0A000", &mut wrong).await;
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A TIME column takes the time of `now()`: of the same instant as another column of the
+/// statement, with no date and no zone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_time_column_takes_the_time_of_now() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("dm");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, c TIME DEFAULT now(), t TEXT DEFAULT now());
+             INSERT INTO {table} (id) VALUES (1)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    let (_, rows) = simple_answer(&client, &format!("SELECT c, t FROM {table}")).await;
+    let (time, instant) = (rows[0][0].as_deref(), rows[0][1].as_deref());
+    // The text of a TIME may carry a fraction of a second; its hour, minute and second are now's.
+    assert_eq!(
+        time.unwrap_or_default().get(..8),
+        instant.and_then(|instant| instant.get(11..19)),
+        "{rows:?}"
+    );
+}
+
+/// Starts `sql` on `client` in the background and returns its task after a moment: the
+/// statement still waits then.
+async fn still_waiting(
+    client: tokio_postgres::Client,
+    sql: String,
+) -> tokio::task::JoinHandle<Result<(), String>> {
+    let said = sql.clone();
+    let waiting =
+        tokio::spawn(async move { client.batch_execute(&sql).await.map_err(|e| coded(&e)) });
+    sleep(Duration::from_millis(1500)).await;
+    assert!(!waiting.is_finished(), "{said}: the statement did not wait");
+    waiting
+}
+
+/// Over REST an ALTER TABLE that would rewrite a row is refused with `0A000` and a message that
+/// says it works over the PostgreSQL protocol, and the table is as it was. The same statement
+/// over pgwire fills the rows. A table without rows takes it over REST too: it has none to
+/// rewrite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alter_table_that_would_rewrite_rows_is_refused_over_rest() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let table = unique("drr");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, n INT);
+             INSERT INTO {table} VALUES (1, 1), (2, 2)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    let (status, body) = rest_sql(
+        server.rest_port,
+        format!("ALTER TABLE {table} ADD COLUMN c INT DEFAULT 7"),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    for part in [
+        "0A000",
+        "would rewrite the rows",
+        &table,
+        "PostgreSQL protocol",
+    ] {
+        assert!(body.contains(part), "{part} is not in: {body}");
+    }
+    let (columns, rows) =
+        simple_answer(&client, &format!("SELECT * FROM {table} ORDER BY id")).await;
+    assert_eq!(columns, ["id", "n"]);
+    assert_eq!(
+        rows,
+        [
+            [Some("1".to_string()), Some("1".to_string())],
+            [Some("2".to_string()), Some("2".to_string())]
+        ]
+    );
+    client
+        .batch_execute(&format!("ALTER TABLE {table} ADD COLUMN c INT DEFAULT 7"))
+        .await
+        .unwrap_or_else(|e| panic!("the same statement over pgwire: {}", coded(&e)));
+    let (_, rows) = simple_answer(&client, &format!("SELECT id, c FROM {table} ORDER BY id")).await;
+    assert_eq!(
+        rows,
+        [
+            [Some("1".to_string()), Some("7".to_string())],
+            [Some("2".to_string()), Some("7".to_string())]
+        ]
+    );
+
+    client
+        .batch_execute("CREATE TABLE drr_empty (id INT PRIMARY KEY)")
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    let (status, body) = rest_sql(
+        server.rest_port,
+        "ALTER TABLE drr_empty ADD COLUMN c INT DEFAULT 7".to_string(),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+}
+
+/// A UNIQUE that an ALTER TABLE adds must hold for the rows as the statement leaves them, and is
+/// checked before anything is written: an added column's DEFAULT that gives two rows the same
+/// value, or a constraint over columns that hold the same values, refuses the statement with
+/// PostgreSQL's `23505` and its message, and the table is as it was. NULL more than once is no
+/// duplicate, and a DEFAULT that differs per row passes. The expected answers are PostgreSQL 19's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_unique_added_with_a_default_or_a_constraint_holds_for_the_rows() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let client = connect(&server).await;
+    let with_default = unique("dud");
+    let named = unique("dun");
+    let many = unique("dum");
+    let nulls = unique("duz");
+    let per_row = unique("dup");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {with_default} (id INT PRIMARY KEY);
+             INSERT INTO {with_default} VALUES (1), (2);
+             CREATE TABLE {named} (id INT PRIMARY KEY, email TEXT);
+             INSERT INTO {named} VALUES (1, 'x'), (2, 'x');
+             CREATE TABLE {many} (id INT PRIMARY KEY, a INT, b TEXT);
+             INSERT INTO {many} VALUES (1, 1, 'x'), (2, 1, 'x');
+             CREATE TABLE {nulls} (id INT PRIMARY KEY, email TEXT);
+             INSERT INTO {nulls} VALUES (1, NULL), (2, NULL), (3, 'y');
+             CREATE TABLE {per_row} (id INT PRIMARY KEY);
+             INSERT INTO {per_row} VALUES (1), (2)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+    async fn table_as_it_is(
+        client: &tokio_postgres::Client,
+        table: &str,
+    ) -> (Vec<String>, Vec<Vec<Option<String>>>) {
+        simple_answer(client, &format!("SELECT * FROM {table} ORDER BY id")).await
+    }
+    let key = "Key (email)=(x) is duplicated.";
+    for (table, statement, index, detail) in [
+        (
+            &with_default,
+            format!("ALTER TABLE {with_default} ADD COLUMN email TEXT UNIQUE DEFAULT 'x'"),
+            format!("{with_default}_email_key"),
+            key,
+        ),
+        (
+            &named,
+            format!("ALTER TABLE {named} ADD CONSTRAINT email_key UNIQUE (email)"),
+            "email_key".to_string(),
+            key,
+        ),
+        (
+            &named,
+            format!("ALTER TABLE {named} ADD UNIQUE (email)"),
+            format!("{named}_email_key"),
+            key,
+        ),
+        (
+            &many,
+            format!("ALTER TABLE {many} ADD CONSTRAINT p UNIQUE (a, b)"),
+            "p".to_string(),
+            "Key (a, b)=(1, x) is duplicated.",
+        ),
+    ] {
+        let was = table_as_it_is(&client, table).await;
+        let error = client
+            .batch_execute(&statement)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{statement}: accepted"));
+        let got = coded(&error);
+        assert!(got.starts_with("[23505] "), "{statement}: {got}");
+        assert!(
+            got.contains(&format!("could not create unique index \"{index}\"")),
+            "{statement}: {got}"
+        );
+        assert!(got.contains(detail), "{statement}: {got}");
+        assert_eq!(
+            table_as_it_is(&client, table).await,
+            was,
+            "{statement} changed the table"
+        );
+    }
+
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {nulls} ADD CONSTRAINT email_key UNIQUE (email);
+             ALTER TABLE {per_row} ADD COLUMN u UUID UNIQUE DEFAULT gen_random_uuid()"
+        ))
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "NULL more than once, and a DEFAULT for each row: {}",
+                coded(&e)
+            )
+        });
+    let mut wrong = Vec::new();
+    refused_with(
+        &client,
+        format!("INSERT INTO {nulls} VALUES (4, 'y')"),
+        "23505",
+        &mut wrong,
+    )
+    .await;
+    let (_, rows) =
+        simple_answer(&client, &format!("SELECT count(DISTINCT u) FROM {per_row}")).await;
+    if rows != [[Some("2".to_string())]] {
+        wrong.push(format!("a UUID for each row: {rows:?}"));
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// [`still_waiting`] for one statement of REST SQL.
+async fn rest_still_waiting(
+    rest_port: u16,
+    sql: String,
+) -> tokio::task::JoinHandle<(reqwest::StatusCode, String)> {
+    let waiting = tokio::spawn(rest_sql(rest_port, sql.clone()));
+    sleep(Duration::from_millis(1500)).await;
+    assert!(!waiting.is_finished(), "{sql}: the statement did not wait");
+    waiting
+}
+
+/// One round. `holder` opens a transaction that has set `n` of the row. An ALTER TABLE over
+/// pgwire, and behind it an upsert over REST, wait for it; the transaction ends and both go
+/// on. The upsert's answer, and the table as it is afterwards.
+async fn alter_and_upsert_after_a_transaction(
+    server: &PgwireTestServer,
+    holder: &tokio_postgres::Client,
+    table: &str,
+    n: u8,
+    statement: &str,
+    upsert: &str,
+) -> (reqwest::StatusCode, String, Vec<Vec<Option<String>>>) {
+    holder.batch_execute("BEGIN").await.expect("BEGIN");
+    holder
+        .batch_execute(&format!("UPDATE {table} SET n = {n} WHERE id = 1"))
+        .await
+        .expect("the transaction's write");
+    let altering = still_waiting(
+        connect(server).await,
+        format!("ALTER TABLE {table} {statement}"),
+    )
+    .await;
+    let upserting = rest_still_waiting(server.rest_port, upsert.replace("{table}", table)).await;
+    holder.batch_execute("COMMIT").await.expect("COMMIT");
+    altering
+        .await
+        .expect("the task")
+        .unwrap_or_else(|e| panic!("the ALTER: {e}"));
+    let answer = upserting.await.expect("the task");
+    let (_, rows) = simple_answer(holder, &format!("SELECT * FROM {table} ORDER BY id")).await;
+    (answer.0, answer.1, rows)
+}
+
+/// An upsert over REST that waited for its lock reads the table's definition after the wait, as
+/// an INSERT does: it writes by the definition an ALTER TABLE that waited before it has left.
+/// By reading, REST reaches the upsert before any lock; over pgwire the same statement showed
+/// nothing on the code before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upsert_reads_the_definition_after_its_lock() {
+    let server = PgwireTestServer::start().await.expect("server start");
+    let holder = connect(&server).await;
+    let table = unique("duu");
+    holder
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, n INT);
+             INSERT INTO {table} VALUES (1, 1)"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{}", coded(&e)));
+
+    // An added column with a DEFAULT: the row the upsert replaces has it.
+    let (status, body, rows) = alter_and_upsert_after_a_transaction(
+        &server,
+        &holder,
+        &table,
+        2,
+        "ADD COLUMN c INT NOT NULL DEFAULT 7",
+        "INSERT INTO {table} (id, n) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET n = 5",
+    )
+    .await;
+    assert!(status.is_success(), "the upsert: {status} {body}");
+    let text = |value: &str| Some(value.to_string());
+    assert_eq!(rows, [[text("1"), text("5"), text("7")]]);
+
+    // A UNIQUE that is added: the row the upsert would write is checked against it.
+    let (status, body, rows) = alter_and_upsert_after_a_transaction(
+        &server,
+        &holder,
+        &table,
+        3,
+        "ADD CONSTRAINT n_key UNIQUE (n)",
+        "INSERT INTO {table} (id, n) VALUES (2, 3) ON CONFLICT (id) DO NOTHING",
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::CONFLICT, "the upsert: {body}");
+    assert!(body.contains("23505"), "the upsert: {body}");
+    let text = |value: &str| Some(value.to_string());
+    assert_eq!(rows, vec![vec![text("1"), text("3"), text("7")]]);
+}

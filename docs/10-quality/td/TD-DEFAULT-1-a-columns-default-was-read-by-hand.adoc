@@ -1,0 +1,41 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-DEFAULT-1: a column's DEFAULT was read by hand, and stored its own source text
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved** (filed 2026-12-27 with its fix). What a DEFAULT cannot say yet: TD-DEFAULT-2.
+| Priority | **HIGH**: rows took a wrong value and the statement answered success.
+| Component | `src/services/dml/column_default.rs`; `build_catalog_schema`, `build_schema_evolution` and `reset_column_values` in `src/services/ddl/mod.rs`
+| Relates to | TD-DEFAULT-2, TD-DDL-1 (constraints stated on a column), TD-DML-3 (values of a dropped column)
+|===
+
+== What was wrong
+
+The catalog keeps a DEFAULT as SQL text. A small reader of its own took that text apart at each insert. Observed on
+2026-12-25 against PostgreSQL 19, 66 defaults:
+
+* **a wrong value was stored, with success**: `'a::b'` gave `'a`; `E'a\nb'`, `CHAR 'abc'`, `upper('a')` and
+  `current_user` gave their own source text;
+* **every insert that leaves the column out failed**, though the table was made without an error: `now()` for a TIMESTAMP,
+  `CURRENT_DATE`, `gen_random_uuid()`, `DATE '…'`, `INT '7'`, `1 + 2`, `'[1]'` for a TEXT.
+
+The same constants written in `VALUES` were read correctly.
+
+== What changed
+
+* A DEFAULT is read by the reader of `VALUES`, once for a statement. The old reader is deleted.
+* `CREATE TABLE`, `ADD COLUMN` and `SET DEFAULT` read it too, and convert it to the column's type. What gives the column no
+  value is refused there, with the code PostgreSQL uses for the value (`22P02`, `22003`, `42804`), else `0A000`.
+* `now()`, `CURRENT_TIMESTAMP` and `CURRENT_DATE` are one instant for a statement, `gen_random_uuid()` is a value for each
+  row; in `VALUES` and `UPDATE … SET` too.
+* `ADD COLUMN … DEFAULT` gives the rows of the table the value, as PostgreSQL does. They read NULL before.
+* A cast of a function's value is applied to it, in a DEFAULT and in a value that is written: `now()::date`, `now()::text`,
+  `gen_random_uuid()::varchar(8)`. A `TIME` column takes `now()`.
+* A DEFAULT is read against the type the same `ALTER TABLE` gives the column: `ALTER COLUMN c TYPE BIGINT, ALTER COLUMN c SET DEFAULT
+  3000000000` is taken.
+* A column that one `ALTER TABLE` drops and adds again is one it adds: the rows get the new DEFAULT, or NULL without one.
+* An `ALTER TABLE` with a change the catalog refuses rewrites no row: the schema the statement makes is applied to a copy first.
+* A table made before may keep a text that gives no value. A statement that needs it is refused with `0A000`, naming the
+  column and the text; `SET DEFAULT` or `DROP DEFAULT` repairs it. Values stored wrongly before stay as they are.

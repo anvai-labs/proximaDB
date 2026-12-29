@@ -232,7 +232,8 @@ pub use canonical_wal::{FramedTableWalAppender, MemoryTableWalAppender};
 pub use catalog_introspection::{CatalogIntrospectionResult, CatalogIntrospectionService};
 pub use collection::Collections;
 pub use ddl::{
-    AlterTableChange, ColumnDefinition, DdlResult, DdlService, DdlStatement, IndexType, SqlDataType,
+    AlterTableChange, ColumnDefinition, DdlResult, DdlService, DdlStatement, IndexType, RowRewrite,
+    SqlDataType,
 };
 pub use dml::{
     ComparisonOperator, Condition, DmlResult, DmlService, DmlStatement, LogicalOperator,

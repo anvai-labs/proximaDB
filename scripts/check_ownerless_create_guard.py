@@ -176,7 +176,7 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
     (
         'Catalog::create_index',
         'src/services/ddl/mod.rs',
-        'execute_scoped',
+        'execute_scoped_as',
         'self',
     ): ('structural', "DDL dispatch into the service's own create_index (CREATE INDEX)"),
     (
@@ -392,19 +392,19 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
     (
         'Catalog::create_table',
         'src/services/ddl/mod.rs',
-        'execute_scoped',
+        'execute_scoped_as',
         'self',
     ): ('structural', "DDL dispatch into the service's own create_table, which refuses an unresolved tenant"),
     (
         'Catalog::create_namespace',
         'src/services/ddl/mod.rs',
-        'execute_scoped',
+        'execute_scoped_as',
         'self',
     ): ('structural', "DDL dispatch into the service's own create_namespace, which refuses an unresolved tenant"),
     (
         'CollectionService::create_collection',
         'src/services/ddl/mod.rs',
-        'execute_scoped',
+        'execute_scoped_as',
         'self',
     ): ('structural', "DDL dispatch into the service's own create_collection (SQL CREATE COLLECTION), which refuses an unresolved tenant"),
     (

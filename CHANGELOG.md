@@ -346,6 +346,33 @@ rewrote an existing one in place, which two writers could lose), lost the entrie
 and a clean-up could bring a flushed entry back as unflushed. A segment is written once now, a failed write is tried again,
 and a change of status has a file of its own, `manifest_{min}_{max}_{id}.jsonl` (TD-OBJSTORE-8).
 A damaged line in the manifest stops the start and is named; it was left out with a warning.
+**Fixed (column DEFAULTs, SQL):** a DEFAULT could store a wrong value and answer success: `DEFAULT 'a::b'` stored `'a`, and
+`E'a\nb'`, `CHAR 'abc'` or `upper('a')` stored their own source text. Others, such as `now()` on a TIMESTAMP, `CURRENT_DATE`,
+`gen_random_uuid()` or `1 + 2`, made every insert fail that leaves the column out. A DEFAULT is now read as the same
+text in `VALUES`. Values stored wrongly before stay as they are. `ADD COLUMN … DEFAULT` now gives the rows of the table the value; they read
+NULL before, and still do in the embedded library. Over REST and gRPC an `ALTER TABLE` that would fill the rows with an added
+column's DEFAULT is refused with `0A000` in this release; it works over the PostgreSQL protocol. `now()` is one instant for a statement. A cast of a function's value is applied to
+it, in a DEFAULT and in a value that is written: `now()::date`, `now()::text`, `gen_random_uuid()::varchar(8)`; a `TIME` column takes
+`now()`. A DEFAULT is read against the type the same `ALTER TABLE` gives the column. A column that one `ALTER TABLE` drops and adds again
+is one it adds: the rows get the new DEFAULT. An `ALTER TABLE` with a change the catalog refuses rewrites no row. A `UNIQUE` that an `ALTER TABLE`
+adds is checked against the rows before anything is written: two rows with the same value refuse the statement with `23505`, as in PostgreSQL,
+and nothing is changed. An upsert reads the table's definition after its lock, as an INSERT does. A cast of a function's value that PostgreSQL
+refuses is refused with `42846` (TD-DEFAULT-1, TD-DEFAULT-2).
+
+**Changed (`CREATE TABLE`, `ALTER TABLE`):** a DEFAULT that gives the column no value is refused when it is declared, with the
+value's code (`22P02`, `22003`, `42804`) or `0A000`: expressions such as `'a' || 'b'`, `upper('a')` and `current_user` are not supported yet. A table
+that has such a DEFAULT refuses an insert that needs it; `SET DEFAULT` or `DROP DEFAULT` repairs it. `UNIQUE` written on a column is
+the table's `UNIQUE` constraint over that column, in `CREATE TABLE` and in `ADD COLUMN`: a second row with a value that is there is
+refused with `23505`. `CHECK`, `REFERENCES`, `GENERATED` and `COLLATE` written on a column were dropped without a word; they are refused
+with `0A000`. `CREATE TABLE IF NOT EXISTS` of a table that is there answers its notice before the column list is read, as in PostgreSQL
+(TD-DDL-1).
+**Changed (`ALTER TABLE … ADD CONSTRAINT`):** adding a `CHECK` or a `FOREIGN KEY` is refused with `0A000`: it was
+accepted and no write read the constraint. A `UNIQUE` that is added is enforced, as before, and the rows that are there must hold it:
+otherwise the statement is refused with `23505` and nothing is changed, as in PostgreSQL (TD-DDL-1).
+
+**Changed (REST and gRPC: `DROP TABLE` and `ALTER TABLE`):** the statement waits, as it does over pgwire, for a transaction that
+has written the table and is still open. The wait ends after 10 s with the retryable lock conflict (HTTP 409, gRPC `ABORTED`).
+Before, the statement ran at once, while such a transaction was open.
 
 ## [0.8.0] - 2026-12-26
 
