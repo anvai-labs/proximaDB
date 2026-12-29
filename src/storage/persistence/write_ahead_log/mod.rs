@@ -1078,7 +1078,7 @@ impl WalContext {
         &self,
         catalog: Option<Arc<crate::catalog::CatalogManager>>,
     ) -> Option<Arc<crate::catalog::CatalogManager>> {
-        self.catalog.write().await.replace(catalog)
+        std::mem::replace(&mut *self.catalog.write().await, catalog)
     }
 
     /// The catalog of this engine, once its open has set it.
