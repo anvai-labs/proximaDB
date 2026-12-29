@@ -1038,6 +1038,8 @@ impl ProximaDB {
                 .multi_server
                 .as_ref()
                 .map(|ms| ms.shared_services.catalog_manager.clone());
+            // The task outlives `start`, so it gets its own handle on the log state.
+            let wal_context_for_warm = self.wal_context().await;
             if let Some(base_url) = base_url {
                 tokio::spawn(async move {
                     let factory = match crate::storage::persistence::filesystem::FilesystemFactory::create_default().await {
@@ -1068,11 +1070,7 @@ impl ProximaDB {
                             crate::security::tenant_stable_id::CatalogTenantStableIdResolver::new(
                                 catalog_manager,
                             );
-                        let mut names: std::collections::HashSet<String> = self
-                            .storage
-                            .read()
-                            .await
-                            .wal_context()
+                        let mut names: std::collections::HashSet<String> = wal_context_for_warm
                             .list_collections_from_catalog()
                             .await
                             .into_iter()
@@ -1229,12 +1227,6 @@ impl ProximaDB {
     /// Shutdown the database instance gracefully.
     /// The log state of this server's engine (TD-EMB-4): its catalog, its write buffer and
     /// its managers.
-    pub async fn wal_context(
-        &self,
-    ) -> std::sync::Arc<storage::persistence::write_ahead_log::WalContext> {
-        std::sync::Arc::clone(self.storage.read().await.wal_context())
-    }
-
     /// The log state of this server's engine (TD-EMB-4): its catalog, its write buffer and
     /// its managers.
     pub async fn wal_context(
