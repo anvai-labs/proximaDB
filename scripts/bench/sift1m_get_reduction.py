@@ -3082,6 +3082,12 @@ def post_flush_compaction_observation(
     }
 
 
+# The metric of the collection the harness creates; set from --distance-metric. Euclidean is the
+# default and ranks unit-length vectors as cosine does; a corpus whose vectors are not of one
+# length needs its own metric, and a ground truth made with it.
+DISTANCE_METRIC = "euclidean"
+
+
 def create_collection(
     server: str,
     base_path: Path,
@@ -3100,7 +3106,7 @@ def create_collection(
             "dimension": dimension,
             "engine": "sst",
             "enable_proxima_record": True,
-            "distance_metric": "euclidean",
+            "distance_metric": DISTANCE_METRIC,
     }
     if storage_class is not None:
         body["storage_class"] = storage_class
@@ -3135,7 +3141,7 @@ def ingest(
         "dimension": dimension,
         "engine": "sst",
         "enable_proxima_record": True,
-        "distance_metric": "euclidean",
+        "distance_metric": DISTANCE_METRIC,
     }
     if storage_class is not None:
         create_body["storage_class"] = storage_class
@@ -3482,6 +3488,15 @@ def main() -> int:
         "--groundtruth-format",
         choices=("ivecs", "bigann-bin"),
         default="ivecs",
+    )
+    parser.add_argument(
+        "--distance-metric",
+        choices=("euclidean", "cosine"),
+        default="euclidean",
+        help=(
+            "the metric of the collection: euclidean (the default) or cosine, for a corpus "
+            "whose vectors are not of one length; its ground truth must be made with the same"
+        ),
     )
     parser.add_argument(
         "--groundtruth-scope-rows",
@@ -3915,6 +3930,8 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+    global DISTANCE_METRIC
+    DISTANCE_METRIC = args.distance_metric
     if args.skip_ingest and not args.collection_id:
         raise SystemExit("--skip-ingest requires --collection-id")
     grid = (
