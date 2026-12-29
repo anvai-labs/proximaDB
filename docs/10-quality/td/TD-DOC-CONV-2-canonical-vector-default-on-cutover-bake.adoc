@@ -51,10 +51,11 @@
   `a_document_query_over_the_record_route_reads_the_whole_collection`, red at 100,000 against 100,001 before the lift;
   `an_aggregate_over_the_record_route_counts_the_whole_collection`, which also says that the aggregate and the query each ask
   the route for every record; and `a_document_query_over_the_record_route_under_the_limit_is_whole`, the controls.
-* **What such a query holds.** The whole collection. In that run the process stood at 0.72 GB just after the write and
-  peaked at 1.03 GB over three queries: about 0.3 GB by that difference of two readings of the whole process, which is no more
-  than an order of size, and about one second per 100,000 small documents for one query (`COUNT(*)` took 968 ms). Each query
-  that runs at the same time holds its own copy. No guard bounds it: the document store, the record route and
+* **What such a query holds.** The whole collection. In that run the process peaked at 3.3 GB over the write. After the
+  write its peak was 0.72 GB up to the end of the store's own query and 1.03 GB at the end of the two federated queries
+  that followed (three queries in all): about 0.3 GB more for the queries after the first, by a difference of two peaks of the whole process, and about
+  one second per 100,000 small documents for one query (`COUNT(*)` took 968 ms). What one such query costs above an idle
+  server was not read. Each query that runs at the same time holds its own copy. No guard bounds it: the document store, the record route and
   the document REST routes have no limit on the size of a query, on the number that run at once, or on memory; the REST
   layer's optional limit on requests a minute (`REST_RATE_LIMIT_RPM_ENV`) bounds how many such queries start.
 * **Open, the first storage item of the next release (the owner's decision of 2026-12-28): a read that bounds what such a
