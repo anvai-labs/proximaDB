@@ -2203,7 +2203,7 @@ async fn a_document_query_over_the_record_route_reads_the_whole_collection() {
     );
     assert_eq!(
         queried_ids(&svc, "cap_route", 5, 100_000).await,
-        vec!["d10000"],
+        vec!["d100000"],
         "the row behind an offset at the limit"
     );
     assert!(
