@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (2026-12-28).** Filed from a review of the vector search cost study, for the release after 0.8.1. Four gaps, each read in the code and none losing rows.
+| Status | **Open (2026-12-28).** Filed from a review of the vector search cost study, for the release after 0.8.1. Five gaps, each read in the code and none losing rows.
 | Priority | **P2**: the cost record that the roadmap asks of each step, and its rule for calling M1 economical, need these; no query answers wrongly without them.
 | Component | `src/metrics/consumption_metrics.rs`, `crates/modalities/proximadb-observability-engine/src/io_trace.rs`, `src/network/middleware/metrics.rs`, `src/metrics/metering_writer.rs`, `src/storage/engines/nova`, `src/storage/engines/helix`
 | Relates to | ADR-100 (the provider request meter at the HTTP boundary), ADR-105 (the economics gate), TD-METERDIR-1, the cost rule of `docs/current/ROADMAP.adoc`
@@ -54,6 +54,17 @@ A query on NOVA or HELIX has no get count, no bytes by tier and no stage timers 
 the scheduler's cost model (`src/query/route_cost_model.rs:654-668`) and the trace's envelope say
 nothing about what such a query fetched.
 
+== 5. A vector search sent over the SQL route is in neither the trace nor the metering
+
+The server's counters are fed when the scope of a query's trace closes
+(`crates/modalities/proximadb-observability-engine/src/io_trace.rs:2561`, `:2742`, `:2823`; the
+observer is installed in `src/metrics/consumption_metrics.rs:839-840`). The vector step of a
+federated query calls the engine outside any such scope
+(`src/query/federated/execution/mod.rs:711-716`), so the reads it makes are not counted. Seen by
+Storage in a local try: the same search answers 8.1 reads and 5.7 MB a query over the REST search
+route, and over the SQL route every metered field of its result is zero (cells and rows probed,
+requests, bytes, reads).
+
 == Acceptance
 
 . A consumer of the provider counters can select the requests of foreground queries apart from the
@@ -65,3 +76,5 @@ nothing about what such a query fetched.
   record says why it is not charged; a test shows which.
 . A query on NOVA and a query on HELIX have the same measures in their trace as one on SST, and a
   test of each engine reads them.
+. The same vector search counts the same requests and the same bytes over the REST search
+  route and over the SQL route; a test sends it on both and compares the counters.
