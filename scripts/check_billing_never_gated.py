@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # violation. io_trace.rs legitimately gates the perf emission, so it is only a
 # violation when the gate sits next to a billing symbol (the billing observer).
 CONSUMPTION = ROOT / "src" / "metrics" / "consumption_metrics.rs"
-IO_TRACE = ROOT / "src" / "observability" / "io_trace.rs"
+IO_TRACE = ROOT / "crates" / "storage" / "proximadb-io-trace" / "src" / "io_trace.rs"
 
 CFG_IO_TRACE = re.compile(r'cfg\s*\(\s*[^)]*feature\s*=\s*"io-trace"')
 BILLING_HINTS = (

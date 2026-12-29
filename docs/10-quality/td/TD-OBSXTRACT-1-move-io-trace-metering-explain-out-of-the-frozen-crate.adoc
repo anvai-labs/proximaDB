@@ -1,6 +1,7 @@
 = TD-OBSXTRACT-1: move the I/O trace, metering and route-explain modules out of the frozen observability crate
-:status: Open
+:status: Resolved
 :filed: 2026-12-24
+:resolved: 2026-12-29
 :priority: P3
 
 == Problem
@@ -22,6 +23,39 @@ reviewer has to remember it.
 * The support contract's "Frozen surfaces" row names the frozen crate without the exemption
   sentence.
 * The server binary and the feature lanes that use the two features build.
+
+== Resolution (2026-12-29)
+
+* Created unfrozen storage-layer crate `crates/storage/proximadb-io-trace` (`proximadb_io_trace`),
+  registered in root `Cargo.toml` `[workspace].members`, `[workspace.dependencies]`, and
+  `[dependencies]`.
+* Moved all 13 modules verbatim (`git mv`) from `crates/modalities/proximadb-observability-engine/src/`
+  to `crates/storage/proximadb-io-trace/src/`: `io_trace.rs`, `object_store_trace.rs`,
+  `search_plan_trace.rs`, `search_plan_trace_builder.rs`, `trace_batcher.rs`, `trace_digest.rs`,
+  `trace_envelope.rs`, `trace_fingerprint.rs`, `trace_retention.rs`, `trace_sampling.rs`,
+  `metering_event.rs`, `metering_otlp.rs`, and `route_explain.rs`.
+* Exposed `io-trace` and `otlp-metering` features on `proximadb-io-trace` and wired root
+  `Cargo.toml` to forward `io-trace = ["proximadb-io-trace/io-trace"]` and
+  `otlp-metering = ["proximadb-io-trace/otlp-metering"]`. Removed the unused `io-trace` /
+  `otlp-metering` features and dead dependencies (`opentelemetry*`, `object_store`, `futures`,
+  `bytes`, `uuid`, `proximadb-search-types`, `proximadb-storage-filesystem-types`) from
+  `proximadb-observability-engine/Cargo.toml` and unused optional `opentelemetry*` entries from
+  root `Cargo.toml`.
+* `proximadb-observability-engine` now depends downward on `proximadb-io-trace` (modality → storage)
+  and re-exports all 13 modules via `pub use proximadb_io_trace::{...};`; root
+  `src/observability/mod.rs` and `src/observability/io_trace_warehouse.rs` import those modules
+  directly from `proximadb_io_trace`.
+* Removed the exemption sentence from the "Observability engine" row under "Frozen surfaces" in
+  `docs/SUPPORTED_SURFACE.adoc`, updated `PROXIMADB_OTLP_ENDPOINT` owner path in
+  `docs/12-design/ENV_GATE_REGISTRY.adoc`, pointed `scripts/check_billing_never_gated.py` at
+  `crates/storage/proximadb-io-trace/src/io_trace.rs`, and synced all workspace lockfiles (5/5).
+* Verified locally: `cargo test -p proximadb-io-trace` (170 passed), `--all-features` (200 passed),
+  `--no-default-features` (170 passed), `cargo test -p proximadb-observability-engine` (199 passed,
+  1 ignored), `cargo test --lib observability::io_trace_warehouse` (10 passed), clippy `-D warnings`
+  on `proximadb-io-trace`, `proximadb-observability-engine`, and `proximadb-server`, `cargo check
+  --lib` with `--features io-trace`, `--features otlp-metering`, and `--no-default-features`, plus
+  `check-layering.sh`, `check_lockfiles.sh`, `check_billing_never_gated.py`, and all architectural
+  and policy guards.
 
 == Notes
 

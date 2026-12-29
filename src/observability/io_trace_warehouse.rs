@@ -1135,8 +1135,8 @@ mod tests {
         EmbeddingPayload, RelationalPayload, TraceHeader, VectorAnnPayload,
     };
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use proximadb_observability_engine::io_trace::{
-        ExecOpTrace, VectorAccessPath, VectorAccessTrace, VectorSearchIntent,
+    use proximadb_io_trace::io_trace::{
+        self, ExecOpTrace, VectorAccessPath, VectorAccessTrace, VectorSearchIntent,
     };
 
     fn store_url(dir: &std::path::Path) -> (ProximaObjectStore, String) {
@@ -1211,25 +1211,33 @@ mod tests {
         assert_eq!((hits.value(0), misses.value(0)), (9, 3));
     }
 
+    fn exact_sst_access(
+        storage_scope: io_trace::VectorStorageScope,
+        cache_policy: io_trace::VectorCachePolicy,
+    ) -> VectorAccessTrace {
+        VectorAccessTrace {
+            engine: "sst".to_string(),
+            dimensions: 384,
+            top_k: 10,
+            has_filter: false,
+            requested_mode: VectorSearchIntent::Exact,
+            actual_path: VectorAccessPath::Exact,
+            storage_scope,
+            cache_policy,
+            shortlist: None,
+        }
+    }
+
     #[test]
     fn vector_access_batch_carries_route_time_dimensions() {
-        use proximadb_observability_engine::io_trace::{VectorCachePolicy, VectorStorageScope};
-
         let e = env(
             "w",
             1,
             TracePayload::VectorAnn(VectorAnnPayload {
-                access_paths: vec![VectorAccessTrace {
-                    engine: "sst".to_string(),
-                    dimensions: 384,
-                    top_k: 10,
-                    has_filter: false,
-                    requested_mode: VectorSearchIntent::Exact,
-                    actual_path: VectorAccessPath::Exact,
-                    storage_scope: VectorStorageScope::Remote,
-                    cache_policy: VectorCachePolicy::Full,
-                    shortlist: None,
-                }],
+                access_paths: vec![exact_sst_access(
+                    io_trace::VectorStorageScope::Remote,
+                    io_trace::VectorCachePolicy::Full,
+                )],
                 ..Default::default()
             }),
         );
@@ -1339,17 +1347,10 @@ mod tests {
                     1,
                     TracePayload::VectorAnn(VectorAnnPayload {
                         access_paths: vec![
-                            VectorAccessTrace {
-                                engine: "sst".to_string(),
-                                dimensions: 384,
-                                top_k: 10,
-                                has_filter: false,
-                                requested_mode: VectorSearchIntent::Exact,
-                                actual_path: VectorAccessPath::Exact,
-                                storage_scope: proximadb_observability_engine::io_trace::VectorStorageScope::Local,
-                                cache_policy: proximadb_observability_engine::io_trace::VectorCachePolicy::Disabled,
-                                shortlist: None,
-                            },
+                            exact_sst_access(
+                                io_trace::VectorStorageScope::Local,
+                                io_trace::VectorCachePolicy::Disabled,
+                            ),
                             VectorAccessTrace {
                                 engine: "sst".to_string(),
                                 dimensions: 768,
@@ -1357,8 +1358,8 @@ mod tests {
                                 has_filter: true,
                                 requested_mode: VectorSearchIntent::Approximate,
                                 actual_path: VectorAccessPath::Ann,
-                                storage_scope: proximadb_observability_engine::io_trace::VectorStorageScope::Remote,
-                                cache_policy: proximadb_observability_engine::io_trace::VectorCachePolicy::Full,
+                                storage_scope: io_trace::VectorStorageScope::Remote,
+                                cache_policy: io_trace::VectorCachePolicy::Full,
                                 shortlist: None,
                             },
                         ],

@@ -404,7 +404,7 @@ main paths of each surface and is not exhaustive.
 | "Distributed cluster execution" (Experimental), in the matrix and in the Experimental list
 
 | Observability engine
-| `crates/modalities/proximadb-observability-engine` (the crate D3 names), with `src/observability`, `crates/modalities/proximadb-observability` and `crates/query/proximadb-observability-query`. The engine crate also holds the query-scoped I/O trace, metering and route-explain modules, which the co-design rules require every new reader and writer to extend; the owner ruled on 2026-12-24 that the freeze does not cover them (ADR-105 §3.2). Moving them out of this crate is TD-OBSXTRACT-1.
+| `crates/modalities/proximadb-observability-engine` (the crate D3 names), with `src/observability`, `crates/modalities/proximadb-observability` and `crates/query/proximadb-observability-query`.
 | "Observability ingestion and query" (Beta)
 
 | Legacy federated path (TD-FEDPATH-1)
