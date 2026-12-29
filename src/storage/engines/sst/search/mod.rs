@@ -1080,6 +1080,7 @@ impl SstEngine {
         sstable_path: &str,
         query_vector: &[f32],
         filter_expression: Option<&FilterExpression>,
+        strict_security_filter: Option<&FilterExpression>,
         k: usize,
         distance_metric: DistanceMetric,
         collection_id: &str,
@@ -1140,7 +1141,7 @@ impl SstEngine {
                 // exact materialize-and-rank path below.
                 {
                     use crate::storage::engines::sst::segment_format::{
-                        pax_filtered_cascade_enabled, pax_filtered_row_allow,
+                        pax_filtered_cascade_enabled, pax_filtered_row_allow_with_security,
                         rabitq_search_segment_coalesced_allowed,
                     };
                     // ADR-089 / TD-FPRUNE-1 P1: a filtered query builds a predicate
@@ -1150,12 +1151,14 @@ impl SstEngine {
                     // 2026-08-31, see `pax_filtered_cascade_enabled`); any stage-F
                     // failure or a non-coalesced segment falls back to the exact path
                     // (fail-safe, never an incorrect result).
-                    let row_allow = match filter_expression {
+                    let effective_filter = filter_expression.or(strict_security_filter);
+                    let row_allow = match effective_filter {
                         Some(filter) if pax_filtered_cascade_enabled() => {
-                            match pax_filtered_row_allow(
+                            match pax_filtered_row_allow_with_security(
                                 fs.as_ref(),
                                 sstable_path,
                                 filter,
+                                strict_security_filter,
                                 self.segment_invariants_cache.as_deref(),
                                 known_size,
                             )
@@ -1184,7 +1187,7 @@ impl SstEngine {
                     // header-prefix internally (cached) + returns Ok(None) for a non-
                     // coalesced segment, so no separate 4 B magic-detection GET is needed
                     // (collapses the redundant offset-0 prefix read the FS trace found).
-                    if filter_expression.is_none() || row_allow.is_some() {
+                    if effective_filter.is_none() || row_allow.is_some() {
                         // Boxed: the cascade future is large, and it is awaited
                         // under one of two scopes below.
                         let search = Box::pin(rabitq_search_segment_coalesced_allowed(
@@ -2198,6 +2201,8 @@ impl SstEngine {
         // same per-segment scope as `fallback_to_direct_search_arc`.
         // ADR-042: a filtered query plans on the directory's per-block prune
         // stats instead (segments no block of which can match are skipped).
+        let effective_filter =
+            filter_expression.or(ctx.search_params.strict_security_filter.as_ref());
         let directory_cells = self
             .directory_choices(
                 storage_url,
@@ -2205,7 +2210,7 @@ impl SstEngine {
                 query_vector,
                 fetch_k,
                 distance_metric,
-                filter_expression,
+                effective_filter,
                 prune_config.force_exact,
                 shortlist_policy_for(ctx),
             )
@@ -2279,6 +2284,8 @@ impl SstEngine {
                 let sstable_path = discovered.url.as_str();
                 let known_size = discovered.size_bytes;
                 let filter_owned = filter_expression.cloned();
+                let strict_security = ctx.search_params.strict_security_filter.as_ref();
+                let strict_security_owned = strict_security.cloned();
                 let directory_choice = directory_cells.get(sstable_path).cloned();
                 let deferred = deferred.clone();
                 // TD-PAXDIR-1 D7: concurrent scans polled in one task each
@@ -2299,6 +2306,7 @@ impl SstEngine {
                                             sstable_path,
                                             query_vector,
                                             filter_expression,
+                                            strict_security,
                                             fetch_k,
                                             distance_metric,
                                             collection_id,
@@ -2325,6 +2333,7 @@ impl SstEngine {
                                     sstable_path,
                                     query_vector,
                                     filter_owned.clone(),
+                                    strict_security_owned.clone(),
                                     fetch_k,
                                     distance_metric,
                                 )
@@ -2335,6 +2344,7 @@ impl SstEngine {
                                     sstable_path,
                                     query_vector,
                                     filter_owned.clone(),
+                                    strict_security_owned.clone(),
                                     fetch_k,
                                     distance_metric,
                                     snapshot_lsn,
@@ -2344,13 +2354,16 @@ impl SstEngine {
                             } else {
                                 self.sstable_reader()
                                     .search_with_filter_and_pruning(
-                                        sstable_path,
-                                        query_vector,
-                                        filter_owned.clone(),
-                                        fetch_k,
-                                        distance_metric,
-                                        Some(&*ctx.collection),
-                                        prune_config,
+                                        crate::storage::engines::sst::readers::sst_query_engine::SstFileSearchRequest {
+                                            file_path: sstable_path,
+                                            query_vector,
+                                            filter: filter_owned.clone(),
+                                            strict_security_filter: strict_security_owned.clone(),
+                                            k: fetch_k,
+                                            distance_metric,
+                                            collection: Some(&*ctx.collection),
+                                            block_prune: prune_config,
+                                        },
                                     )
                                     .await
                                     .map(SegmentScanOutput::from_plain)
@@ -2413,6 +2426,7 @@ impl SstEngine {
                                     sstable_path,
                                     query_vector,
                                     filter_expression,
+                                    ctx.search_params.strict_security_filter.as_ref(),
                                     fetch_k,
                                     distance_metric,
                                     collection_id,
@@ -2451,6 +2465,7 @@ impl SstEngine {
                         sstable_path,
                         query_vector,
                         filter_expression.cloned(),
+                        ctx.search_params.strict_security_filter.clone(),
                         fetch_k,
                         distance_metric,
                     )
@@ -2467,6 +2482,7 @@ impl SstEngine {
                         sstable_path,
                         query_vector,
                         filter_expression.cloned(),
+                        ctx.search_params.strict_security_filter.clone(),
                         fetch_k,
                         distance_metric,
                         snapshot_lsn,
@@ -2484,58 +2500,36 @@ impl SstEngine {
                         .unwrap_or(false);
                     let use_pipeline = ctx.search_params.enable_pipeline_execution.unwrap_or(false);
 
+                    let req =
+                        crate::storage::engines::sst::readers::sst_query_engine::SstFileSearchRequest {
+                            file_path: sstable_path,
+                            query_vector,
+                            filter: filter_expression.cloned(),
+                            strict_security_filter: ctx.search_params.strict_security_filter.clone(),
+                            k: fetch_k,
+                            distance_metric,
+                            collection: Some(&*ctx.collection),
+                            block_prune: prune_config,
+                        };
                     let legacy = if use_pipeline {
                         trace!("SST: Using pipeline-based execution path (TD-031)");
                         self.sstable_reader()
-                            .search_with_pipeline_execution(
-                                sstable_path,
-                                query_vector,
-                                filter_expression.cloned(),
-                                fetch_k,
-                                distance_metric,
-                                Some(&*ctx.collection),
-                                prune_config,
-                            )
+                            .search_with_pipeline_execution(req)
                             .await
                     } else if use_parallel_morsels {
                         trace!("SST: Using parallel morsel execution path (TD-039)");
                         self.sstable_reader()
-                            .search_with_filter_parallel_morsels(
-                                sstable_path,
-                                query_vector,
-                                filter_expression.cloned(),
-                                fetch_k,
-                                distance_metric,
-                                Some(&*ctx.collection),
-                                prune_config,
-                                None, // Use default worker count (CPU cores)
-                            )
+                            .search_with_filter_parallel_morsels(req, None)
                             .await
                     } else if use_vectorized {
                         trace!("SST: Using vectorized execution path (TD-041)");
                         self.sstable_reader()
-                            .search_with_filter_vectorized(
-                                sstable_path,
-                                query_vector,
-                                filter_expression.cloned(),
-                                fetch_k,
-                                distance_metric,
-                                Some(&*ctx.collection),
-                                prune_config,
-                            )
+                            .search_with_filter_vectorized(req)
                             .await
                     } else {
                         trace!("SST: Using scalar execution path");
                         self.sstable_reader()
-                            .search_with_filter_and_pruning(
-                                sstable_path,
-                                query_vector,
-                                filter_expression.cloned(),
-                                fetch_k,
-                                distance_metric,
-                                Some(&*ctx.collection), // Pass collection for type-safe metadata deserialization
-                                prune_config, // Pass block pruning config for Z-order/centroid pruning
-                            )
+                            .search_with_filter_and_pruning(req)
                             .await
                     };
                     legacy.map(SegmentScanOutput::from_plain)
@@ -2770,12 +2764,25 @@ impl SstEngine {
         });
     }
 
-    /// TD-SEARCH-2 S2: whether to use the AXIS in-memory orchestration path
-    /// (extracted; reused by `_arc`). `use_axis_indexes` is authoritative — a
-    /// registered global AXIS manager does NOT force AXIS on co-designed
-    /// collections (ADR-070).
+    /// TD-SEARCH-2 S2 / TD-SHAPE-1 S5: whether to use the AXIS in-memory
+    /// orchestration path (extracted; reused by `_arc`). `use_axis_indexes` is
+    /// authoritative — a registered global AXIS manager does NOT force AXIS on
+    /// co-designed collections (ADR-070).
+    ///
+    /// Declines AXIS orchestration whenever a strict ABAC row-security filter
+    /// is active or the filter contains non-conjunctive (`Or`/`Not`) operators
+    /// (matching `VectorOperationsService`), preventing AXIS from dropping
+    /// `Or`/`Not`, ranking hidden rows, starving `top_k`, or emitting empty
+    /// metadata.
     fn use_orchestrated_search(&self, ctx: &StorageQueryContext) -> bool {
-        ctx.metadata.use_axis_indexes && self.axis_manager().is_some()
+        ctx.metadata.use_axis_indexes
+            && self.axis_manager().is_some()
+            && ctx.search_params.strict_security_filter.is_none()
+            && ctx
+                .search_params
+                .filter_expression
+                .as_ref()
+                .is_none_or(crate::services::operations::vectors::filter_is_axis_conjunctive)
     }
 
     /// TD-SEARCH-2 S2: per-file scan with the full format dispatch (PAX
@@ -2784,12 +2791,14 @@ impl SstEngine {
     /// `tokio::spawn` path can call it via a cloned `Arc<SstEngine>` (`&*arc`)
     /// — `tokio::spawn` needs `'static`, which a borrowing `&self` closure is not.
     #[cfg(test)] // TD-SCANDEG-1 #4: test-only; production uses search_vectors_unified
+    #[allow(clippy::too_many_arguments)]
     async fn scan_single_file(
         &self,
         sstable_path: &str,
         collection: &proximadb_proto::proximadb_v1::Collection,
         query_vector: &[f32],
         filter_expression: Option<&FilterExpression>,
+        strict_security_filter: Option<&FilterExpression>,
         k: usize,
         distance_metric: DistanceMetric,
         collection_id: &str,
@@ -2822,6 +2831,7 @@ impl SstEngine {
                         sstable_path,
                         query_vector,
                         filter_expression,
+                        strict_security_filter,
                         k,
                         distance_metric,
                         collection_id,
@@ -2848,6 +2858,7 @@ impl SstEngine {
                 sstable_path,
                 query_vector,
                 filter_expression.cloned(),
+                strict_security_filter.cloned(),
                 k,
                 distance_metric,
             )
@@ -2857,6 +2868,7 @@ impl SstEngine {
                 sstable_path,
                 query_vector,
                 filter_expression.cloned(),
+                strict_security_filter.cloned(),
                 k,
                 distance_metric,
                 snapshot_lsn,
@@ -2864,55 +2876,35 @@ impl SstEngine {
             )
             .await
             .map(|out| out.candidates.into_iter().map(|(r, _)| r).collect())
-        } else if use_pipeline {
-            self.sstable_reader()
-                .search_with_pipeline_execution(
-                    sstable_path,
-                    query_vector,
-                    filter_expression.cloned(),
-                    k,
-                    distance_metric,
-                    Some(collection),
-                    prune_config,
-                )
-                .await
-        } else if use_parallel_morsels {
-            self.sstable_reader()
-                .search_with_filter_parallel_morsels(
-                    sstable_path,
-                    query_vector,
-                    filter_expression.cloned(),
-                    k,
-                    distance_metric,
-                    Some(collection),
-                    prune_config,
-                    None,
-                )
-                .await
-        } else if use_vectorized {
-            self.sstable_reader()
-                .search_with_filter_vectorized(
-                    sstable_path,
-                    query_vector,
-                    filter_expression.cloned(),
-                    k,
-                    distance_metric,
-                    Some(collection),
-                    prune_config,
-                )
-                .await
         } else {
-            self.sstable_reader()
-                .search_with_filter_and_pruning(
-                    sstable_path,
+            let req =
+                crate::storage::engines::sst::readers::sst_query_engine::SstFileSearchRequest {
+                    file_path: sstable_path,
                     query_vector,
-                    filter_expression.cloned(),
+                    filter: filter_expression.cloned(),
+                    strict_security_filter: strict_security_filter.cloned(),
                     k,
                     distance_metric,
-                    Some(collection),
-                    prune_config,
-                )
-                .await
+                    collection: Some(collection),
+                    block_prune: prune_config,
+                };
+            if use_pipeline {
+                self.sstable_reader()
+                    .search_with_pipeline_execution(req)
+                    .await
+            } else if use_parallel_morsels {
+                self.sstable_reader()
+                    .search_with_filter_parallel_morsels(req, None)
+                    .await
+            } else if use_vectorized {
+                self.sstable_reader()
+                    .search_with_filter_vectorized(req)
+                    .await
+            } else {
+                self.sstable_reader()
+                    .search_with_filter_and_pruning(req)
+                    .await
+            }
         }
     }
 
@@ -3238,6 +3230,8 @@ impl SstEngine {
         // TD-PAXDIR-1 D2: segments the collection centroid directory plans
         // carry their selected A0 cells; those that own none are skipped.
         // ADR-042: a filtered query plans on the directory's prune stats.
+        let effective_filter =
+            filter_expression.or(ctx.search_params.strict_security_filter.as_ref());
         let directory_cells = self
             .directory_choices(
                 storage_url,
@@ -3245,7 +3239,7 @@ impl SstEngine {
                 query_vector,
                 k,
                 distance_metric,
-                filter_expression,
+                effective_filter,
                 prune_config.force_exact,
                 shortlist_policy_for(ctx),
             )
@@ -3272,6 +3266,7 @@ impl SstEngine {
         let query_arc: std::sync::Arc<[f32]> = std::sync::Arc::from(query_vector);
         let collection = std::sync::Arc::clone(&ctx.collection);
         let filter_owned = filter_expression.cloned();
+        let strict_security_owned = ctx.search_params.strict_security_filter.clone();
         // `tokio::task_local!` does not propagate through the per-file spawns.
         // Capture once and rebind in each child so physical I/O and ANN proof
         // counters remain part of this query's measured cost.
@@ -3304,6 +3299,7 @@ impl SstEngine {
                 let collection = std::sync::Arc::clone(&collection);
                 let query = std::sync::Arc::clone(&query_arc);
                 let filter = filter_owned.clone();
+                let strict_security = strict_security_owned.clone();
                 let cid = collection_id.to_string();
                 let url = storage_url.to_string();
                 let prune = prune_config.clone();
@@ -3333,6 +3329,7 @@ impl SstEngine {
                                     &collection,
                                     &query[..],
                                     filter.as_ref(),
+                                    strict_security.as_ref(),
                                     k,
                                     distance_metric,
                                     &cid,
@@ -3389,6 +3386,7 @@ impl SstEngine {
                             &collection,
                             &query_arc[..],
                             filter_owned.as_ref(),
+                            strict_security_owned.as_ref(),
                             k,
                             distance_metric,
                             collection_id,
@@ -4100,6 +4098,54 @@ impl SstEngine {
         Ok(sstable_files)
     }
 
+    /// Evaluate caller + strict ABAC filters and score a single record against
+    /// `query_vector` for exhaustive segment readers (`.arrow` and exact `.pax`).
+    fn score_filtered_record(
+        record: &proximadb_records::ProximaRecord,
+        query_vector: &[f32],
+        filter_expression: Option<&FilterExpression>,
+        strict_security_filter: Option<&FilterExpression>,
+        distance_computer: &proximadb_distance_kernel::engine::UnifiedDistanceCompute,
+        distance_metric: DistanceMetric,
+    ) -> Option<OptimizedSearchRecord> {
+        use proximadb_distance_kernel::engine::SimilarityResult;
+        use std::sync::Arc;
+
+        if let Some(filter_expr) = filter_expression
+            && !crate::core::search::sql_value_filter::evaluate_filter_proxima(
+                filter_expr,
+                &record.props,
+            )
+        {
+            return None;
+        }
+        if let Some(security_expr) = strict_security_filter
+            && !crate::core::search::sql_value_filter::evaluate_filter_proxima_type_strict(
+                security_expr,
+                &record.props,
+            )
+        {
+            return None;
+        }
+        let embedding = record.embeddings.first()?;
+        if embedding.values.is_empty() {
+            return None;
+        }
+        let raw_distance = distance_computer.distance(query_vector, &embedding.as_fp32_cow());
+        let similarity_result = SimilarityResult::new(raw_distance, distance_metric);
+        let metadata = proximadb_records::conversions::proxima_tree_to_value_map(&record.props);
+
+        Some(OptimizedSearchRecord {
+            id: record.oid.clone(),
+            vector_id: Some(record.oid.clone()),
+            score: similarity_result.normalized_score,
+            similarity: Some(similarity_result.normalized_score),
+            vector: Some(Arc::new(embedding.values.to_fp32_owned())),
+            metadata,
+            ..Default::default()
+        })
+    }
+
     /// Search within an Arrow format file
     ///
     /// Uses ArrowBlockReader to read and search through Arrow IPC files,
@@ -4108,12 +4154,12 @@ impl SstEngine {
         &self,
         arrow_path: &str,
         query_vector: &[f32],
-        _filter_expression: Option<FilterExpression>,
+        filter_expression: Option<FilterExpression>,
+        strict_security_filter: Option<FilterExpression>,
         limit: usize,
         distance_metric: DistanceMetric,
     ) -> Result<Vec<OptimizedSearchRecord>> {
-        use proximadb_distance_kernel::engine::{SimilarityResult, UnifiedDistanceCompute};
-        use std::sync::Arc;
+        use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
 
         debug!("🏹 Searching Arrow file: {}", arrow_path);
 
@@ -4139,39 +4185,21 @@ impl SstEngine {
         // Create distance computer with the specified metric
         let distance_computer = UnifiedDistanceCompute::new(distance_metric);
 
-        // Score all records
-        // Note: Metadata filtering for Arrow files is simplified - for full filter support,
-        // use ProximaBlocks format which has optimized filter evaluation
+        // Score all matching records
         let mut candidates: Vec<OptimizedSearchRecord> =
             Vec::with_capacity(records.len().min(limit));
 
         for record in &records {
-            let Some(embedding) = record.embeddings.first() else {
-                continue;
-            };
-            if embedding.values.is_empty() {
-                continue;
+            if let Some(hit) = Self::score_filtered_record(
+                record,
+                query_vector,
+                filter_expression.as_ref(),
+                strict_security_filter.as_ref(),
+                &distance_computer,
+                distance_metric,
+            ) {
+                candidates.push(hit);
             }
-
-            // Compute raw distance
-            let raw_distance = distance_computer.distance(query_vector, &embedding.as_fp32_cow());
-
-            // Use SimilarityResult to get normalized_score (higher = more similar)
-            // This ensures consistency with the rest of the codebase and BoundedPriorityQueue
-            let similarity_result = SimilarityResult::new(raw_distance, distance_metric);
-
-            // OptimizedSearchRecord uses canonical ProximaValue metadata internally.
-            let metadata = proximadb_records::conversions::proxima_tree_to_value_map(&record.props);
-
-            candidates.push(OptimizedSearchRecord {
-                id: record.oid.clone(),
-                vector_id: Some(record.oid.clone()),
-                score: similarity_result.normalized_score, // Use normalized_score (higher = better)
-                similarity: Some(similarity_result.normalized_score),
-                vector: Some(Arc::new(embedding.values.to_fp32_owned())),
-                metadata,
-                ..Default::default()
-            });
         }
 
         // Sort by score descending (higher normalized_score = more similar = better)
@@ -4200,19 +4228,20 @@ impl SstEngine {
     /// ProximaBlocks-only `sstable_reader` (which cannot decode `.pax`). Recall
     /// is exact for `RawF32` or an exact-f32 tier; lossy `RaBitQ`/`SQ8` values
     /// remain valid only for callers that accepted approximate semantics.
+    #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(feature = "cold-deletion-vectors"), allow(unused_variables))]
     async fn search_pax_file_exact(
         &self,
         pax_path: &str,
         query_vector: &[f32],
         filter_expression: Option<FilterExpression>,
+        strict_security_filter: Option<FilterExpression>,
         limit: usize,
         distance_metric: DistanceMetric,
         snapshot_lsn: u64,
         require_exact_authority: bool,
     ) -> Result<SegmentScanOutput> {
-        use proximadb_distance_kernel::engine::{SimilarityResult, UnifiedDistanceCompute};
-        use std::sync::Arc;
+        use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
 
         debug!("📦 Exact PAX scan: {}", pax_path);
 
@@ -4295,40 +4324,17 @@ impl SstEngine {
                 continue;
             }
 
-            // Apply the metadata filter at record level (canonical props), mirroring
-            // the ProximaBlocks scan path — PAX is the default format, so filter
-            // support here is required, not optional (the Arrow path skips it).
-            if let Some(filter_expr) = &filter_expression
-                && !crate::core::search::sql_value_filter::evaluate_filter_proxima(
-                    filter_expr,
-                    &record.props,
-                )
-            {
-                continue;
+            if let Some(mut hit) = Self::score_filtered_record(
+                record,
+                query_vector,
+                filter_expression.as_ref(),
+                strict_security_filter.as_ref(),
+                &distance_computer,
+                distance_metric,
+            ) {
+                stamp_persisted_version(&mut hit, record);
+                scored.push((hit, version_key));
             }
-
-            let Some(embedding) = record.embeddings.first() else {
-                continue;
-            };
-            if embedding.values.is_empty() {
-                continue;
-            }
-
-            let raw_distance = distance_computer.distance(query_vector, &embedding.as_fp32_cow());
-            let similarity_result = SimilarityResult::new(raw_distance, distance_metric);
-            let metadata = proximadb_records::conversions::proxima_tree_to_value_map(&record.props);
-
-            let mut hit = OptimizedSearchRecord {
-                id: record.oid.clone(),
-                vector_id: Some(record.oid.clone()),
-                score: similarity_result.normalized_score,
-                similarity: Some(similarity_result.normalized_score),
-                vector: Some(Arc::new(embedding.values.to_fp32_owned())),
-                metadata,
-                ..Default::default()
-            };
-            stamp_persisted_version(&mut hit, record);
-            scored.push((hit, version_key));
         }
 
         // Keep only rows that are still newest within this segment (drops live
@@ -7288,6 +7294,72 @@ mod tests {
             selected.len(),
             3,
             "a fully-resolved file set must still prune to nprobe"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "axis")]
+    #[tokio::test]
+    async fn use_orchestrated_search_declines_strict_security_and_non_conjunctive_filters()
+    -> anyhow::Result<()> {
+        use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
+
+        let (engine, _dir) = prune_test_engine().await?;
+        let axis_mgr = crate::index::axis::management::manager::AxisManager::new(
+            proximadb_index_types::AxisConfig::default(),
+        )
+        .await?;
+        crate::storage::engines::sst::core::set_sst_axis_manager(Arc::new(axis_mgr));
+        assert!(engine.axis_manager().is_some());
+
+        let eq = |val: &str| FilterExpression::Comparison {
+            field: "dept".to_string(),
+            operator: ComparisonOperator::Equals,
+            value: serde_json::Value::String(val.to_string()),
+        };
+
+        let make_ctx = |filter: Option<FilterExpression>,
+                        strict_security: Option<FilterExpression>| {
+            let params = Arc::new(proximadb_search_types::search_params::UnifiedSearchParams {
+                filter_expression: filter,
+                strict_security_filter: strict_security,
+                ..Default::default()
+            });
+            let mut ctx = crate::storage::traits::StorageQueryContext::new(
+                params,
+                Arc::new(proximadb_proto::proximadb_v1::Collection::default()),
+            );
+            ctx.metadata.use_axis_indexes = true;
+            ctx
+        };
+
+        assert!(engine.use_orchestrated_search(&make_ctx(None, None)));
+        assert!(engine.use_orchestrated_search(&make_ctx(Some(eq("eng")), None)));
+        assert!(engine.use_orchestrated_search(&make_ctx(
+            Some(FilterExpression::And(vec![eq("eng"), eq("ops")])),
+            None
+        )));
+        assert!(
+            !engine.use_orchestrated_search(&make_ctx(
+                Some(FilterExpression::Or(vec![eq("eng"), eq("ops")])),
+                None
+            )),
+            "Or filter must skip AXIS orchestration"
+        );
+        assert!(
+            !engine.use_orchestrated_search(&make_ctx(
+                Some(FilterExpression::Not(Box::new(eq("hr")))),
+                None
+            )),
+            "Not filter must skip AXIS orchestration"
+        );
+        assert!(
+            !engine.use_orchestrated_search(&make_ctx(Some(eq("eng")), Some(eq("eng")))),
+            "strict_security_filter must skip AXIS orchestration even with conjunctive filter"
+        );
+        assert!(
+            !engine.use_orchestrated_search(&make_ctx(None, Some(eq("eng")))),
+            "strict_security_filter alone must skip AXIS orchestration"
         );
         Ok(())
     }

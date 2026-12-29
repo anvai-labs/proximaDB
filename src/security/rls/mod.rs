@@ -44,6 +44,7 @@ mod abac_adapter;
 #[cfg(feature = "abac-policy")]
 pub use abac_adapter::{
     AbacEnforcer, AbacScanResult, RelationalAbacDecision, post_filter_search_results,
+    resolve_proxima_value_map,
 };
 
 #[cfg(all(test, feature = "abac-policy"))]

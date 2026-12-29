@@ -1,5 +1,5 @@
 {
-  "total": 898,
+  "total": 897,
   "by_file": {
     "apps/proximadb-migrate/src/main.rs": 2,
     "crates/binding/proximadb-embedded/src/lib.rs": 8,
@@ -359,7 +359,7 @@
     "src/storage/engines/sst/readers/sst_query_engine.rs": 10,
     "src/storage/engines/sst/search/coordinator.rs": 2,
     "src/storage/engines/sst/search/deferred.rs": 2,
-    "src/storage/engines/sst/search/mod.rs": 5,
+    "src/storage/engines/sst/search/mod.rs": 4,
     "src/storage/engines/sst/search/operations.rs": 1,
     "src/storage/engines/sst/segment_format.rs": 1,
     "src/storage/engines/sst/sst_reader.rs": 2,

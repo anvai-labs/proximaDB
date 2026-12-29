@@ -212,6 +212,11 @@ pub enum ParquetTableAbacPolicy {
     Restricted(proximadb_filter_expression::FilterExpression),
     /// Subject is denied entirely — table yields zero rows.
     Denied,
+    /// Subject is denied entirely and the catalog Arrow schema is already
+    /// known, allowing DataFusion to register a zero-I/O `EmptyExec` provider
+    /// without opening Parquet files or reading footers on object storage
+    /// (TD-SHAPE-1 S5 / ADR-105 D7).
+    DeniedWithSchema(arrow_schema::SchemaRef),
 }
 
 /// Execution context carrying table registrations and session-scoped state.

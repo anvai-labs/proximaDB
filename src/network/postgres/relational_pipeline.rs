@@ -2027,15 +2027,25 @@ pub(super) async fn try_run_select_typed(
                             .resolve_parquet_abac_policy(identity.as_borrowed(), &catalog_schema)
                         {
                             Ok(Some(policy)) => {
-                                let lowerable = match &policy {
+                                let (lowerable, policy) = match policy {
                                     crate::query::execution::engine::ParquetTableAbacPolicy::Restricted(expr) => {
-                                        abac_filter_catalog_types_exact_parity(expr, &catalog_schema)
+                                        let ok = abac_filter_catalog_types_exact_parity(&expr, &catalog_schema)
                                             && crate::datafusion::engine_adapters::can_lower_abac_filter_for_schema(
-                                                expr,
+                                                &expr,
                                                 &catalog_schema.to_arrow_schema(),
-                                            )
+                                            );
+                                        (
+                                            ok,
+                                            crate::query::execution::engine::ParquetTableAbacPolicy::Restricted(expr),
+                                        )
                                     }
-                                    _ => true,
+                                    crate::query::execution::engine::ParquetTableAbacPolicy::Denied => (
+                                        true,
+                                        crate::query::execution::engine::ParquetTableAbacPolicy::DeniedWithSchema(
+                                            catalog_schema.to_arrow_schema(),
+                                        ),
+                                    ),
+                                    other => (true, other),
                                 };
                                 if lowerable {
                                     parquet_table_abac.insert(key.clone(), policy);
@@ -2118,7 +2128,11 @@ pub(super) async fn try_run_select_typed(
     if let Some(logical) = demo_plan {
         return Some(run_demo_select(engine, logical, controls).await);
     }
-    if disable_pipeline || (require_engagement && !query_engages_relational_engine(query)) {
+    if disable_pipeline
+        || (require_engagement
+            && !relational_abac_required
+            && !query_engages_relational_engine(query))
+    {
         return None;
     }
     if let Some((raw, error)) = unresolved {

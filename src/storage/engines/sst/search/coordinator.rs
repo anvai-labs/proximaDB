@@ -367,34 +367,20 @@ mod tests {
 
     fn create_test_context(_use_indexes: bool, _has_quantization: bool) -> StorageQueryContext {
         let search_params = Arc::new(SearchParams {
-            query_vectors: None,
             vector: Some(vec![1.0, 2.0, 3.0]),
             top_k: Some(10),
             distance_metric: Some(DistanceMetric::Cosine),
-            filter_expression: None,
-            filters: None,
             accuracy_threshold: Some(0.95),
             include_expired: Some(false),
             timeout_ms: Some(5000),
             enable_two_stage: Some(true),
-            quantization_hint: None,
             enable_clustering_hint: Some(true),
             enable_metadata_filtering_hint: Some(true),
-            custom_hints: None,
-            requires_ordering: None,
-            runtime_hints: None,
             enable_progressive_search: Some(false),
-            progressive_recalls: None,
             enable_vectorized_execution: Some(false),
             enable_parallel_morsels: Some(false),
             enable_pipeline_execution: Some(false),
-            search_mode: crate::core::search::SearchMode::default(),
-            block_prune: crate::core::search::BlockPruneConfig::default(),
-            text_query: None,
-            hybrid_mode: crate::core::search::HybridSearchMode::default(),
-            vector_weight: None,
-            freshness_mode: None,
-            shortlist_multiplier: None,
+            ..Default::default()
         });
 
         let collection = Arc::new(crate::proto::proximadb_v1::Collection {

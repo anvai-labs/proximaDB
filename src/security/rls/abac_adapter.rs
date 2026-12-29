@@ -457,6 +457,43 @@ impl AbacEnforcer {
     }
 }
 
+/// Resolve a field path against a `HashMap<String, ProximaValue>` (such as
+/// `OptimizedSearchRecord::metadata` or `RichSearchResult::props`).
+///
+/// Mirrors `resolve_proxima_value` on `ProximaTree`: checks an exact flat key
+/// first, then splits on `'.'` and descends through nested
+/// `ProximaValue::Map` / `Struct` and `ProximaValue::Json` / `Jsonb` objects.
+#[cfg(feature = "abac-policy")]
+pub fn resolve_proxima_value_map(
+    map: &std::collections::HashMap<String, proximadb_data_model::ProximaValue>,
+    field: &str,
+) -> Option<serde_json::Value> {
+    use proximadb_data_model::ProximaValue;
+
+    if let Some(val) = map.get(field) {
+        return Some(proxima_value_to_filter_literal(val));
+    }
+    let (head, tail) = field.split_once('.')?;
+    let mut current = map.get(head)?;
+    let mut segments = tail.split('.');
+    while let Some(seg) = segments.next() {
+        match current {
+            ProximaValue::Map(nested) | ProximaValue::Struct(nested) => {
+                current = nested.get(seg)?;
+            }
+            ProximaValue::Json(root) | ProximaValue::Jsonb(root) => {
+                let mut json_cur = root.as_object()?.get(seg)?;
+                for rest in segments {
+                    json_cur = json_cur.as_object()?.get(rest)?;
+                }
+                return Some(json_cur.clone());
+            }
+            _ => return None,
+        }
+    }
+    Some(proxima_value_to_filter_literal(current))
+}
+
 /// Post-filter vector search results by a compiled security `FilterExpression`.
 ///
 /// Each result's `metadata` is resolved against the expression under the strict
@@ -473,12 +510,7 @@ pub fn post_filter_search_results(
     results
         .into_iter()
         .filter(|record| {
-            let resolve = |field: &str| -> Option<serde_json::Value> {
-                record
-                    .metadata
-                    .get(field)
-                    .map(proxima_value_to_filter_literal)
-            };
+            let resolve = |field: &str| resolve_proxima_value_map(&record.metadata, field);
             admits_with_security(None, Some(security), &resolve)
         })
         .collect()
@@ -1204,5 +1236,77 @@ mod grant_gate_tests {
         unsafe { std::env::set_var("PROXIMADB_AUTHZ_REQUIRE_GRANTS", "0") };
         assert!(!grants_required());
         unsafe { std::env::remove_var("PROXIMADB_AUTHZ_REQUIRE_GRANTS") };
+    }
+
+    #[test]
+    fn post_filter_search_results_resolves_dot_path_nested_attributes() {
+        use crate::core::search::ComparisonOperator;
+        use proximadb_data_model::ProximaValue;
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        let make_hit = |id: &str, key: &str, val: ProximaValue| {
+            let mut meta = HashMap::new();
+            meta.insert(key.to_string(), val);
+            OptimizedSearchRecord::new(id.to_string(), 0.9).with_proxima_metadata(meta)
+        };
+
+        let mut map_eng = HashMap::new();
+        map_eng.insert("dept".to_string(), ProximaValue::String("eng".to_string()));
+        let mut struct_eng = HashMap::new();
+        struct_eng.insert("dept".to_string(), ProximaValue::String("eng".to_string()));
+        let mut map_hr = HashMap::new();
+        map_hr.insert("dept".to_string(), ProximaValue::String("hr".to_string()));
+
+        let hits = vec![
+            make_hit("nested-map-eng", "meta", ProximaValue::Map(map_eng)),
+            make_hit(
+                "nested-struct-eng",
+                "meta",
+                ProximaValue::Struct(struct_eng),
+            ),
+            make_hit(
+                "nested-json-eng",
+                "meta",
+                ProximaValue::Json(json!({ "dept": "eng" })),
+            ),
+            make_hit(
+                "nested-jsonb-eng",
+                "meta",
+                ProximaValue::Jsonb(json!({ "dept": "eng" })),
+            ),
+            make_hit(
+                "flat-dotted-eng",
+                "meta.dept",
+                ProximaValue::String("eng".to_string()),
+            ),
+            make_hit("nested-map-hr", "meta", ProximaValue::Map(map_hr)),
+            make_hit(
+                "nested-json-hr",
+                "meta",
+                ProximaValue::Json(json!({ "dept": "hr" })),
+            ),
+            make_hit("missing-meta", "other", ProximaValue::String("eng".into())),
+        ];
+
+        let security = FilterExpression::Comparison {
+            field: "meta.dept".to_string(),
+            operator: ComparisonOperator::Equals,
+            value: json!("eng"),
+        };
+        let kept: Vec<String> = post_filter_search_results(hits, &security)
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                "nested-map-eng",
+                "nested-struct-eng",
+                "nested-json-eng",
+                "nested-jsonb-eng",
+                "flat-dotted-eng",
+            ]
+        );
     }
 }

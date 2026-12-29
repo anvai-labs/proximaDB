@@ -2673,9 +2673,11 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
     ) -> Result<Response<proximadb_v2::GetRecordResponse>, Status> {
         let identity = grpc_auth::port_identity(&request)?;
         let req = request.into_inner();
-        let result = self
-            .record_ops
-            .handle_record_get_for_tenant(
+        let result = crate::observability::io_trace::instrument_with_stable_tenant(
+            identity.tenant_id.clone(),
+            identity.tenant_stable_id,
+            "grpc.v2.records.get_record",
+            self.record_ops.handle_record_get_for_tenant(
                 RichRecordGetRequest {
                     collection_id: req.collection_id,
                     record_id: req.id,
@@ -2683,9 +2685,10 @@ impl ProximaRecordService for ProximaRecordServiceImpl {
                     include_props: true,
                 },
                 identity.as_borrowed(),
-            )
-            .await
-            .map_err(|e| Status::internal(format!("GetRecord failed: {e}")))?;
+            ),
+        )
+        .await
+        .map_err(|e| Status::internal(format!("GetRecord failed: {e}")))?;
         match result {
             Some(record) => {
                 let props = record

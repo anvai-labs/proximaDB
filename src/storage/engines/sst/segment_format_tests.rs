@@ -3346,6 +3346,7 @@ async fn stage_f_parallel_decode_matches_serial_at_every_degree() {
     let ctx = std::sync::Arc::new(StageFDecodeCtx {
         path: "seg.pax".to_string(),
         filter: partition_filter("p3"),
+        strict_security: None,
         field_map,
     });
     let summarize = |out: Vec<Option<StageFBlockDecoded>>| {
