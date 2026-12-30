@@ -1061,18 +1061,42 @@ pub async fn try_sql_write_dispatch(
     {
         match SqlFrontendParser::new().parse_ddl(query) {
             Ok(Some(statement)) => {
+                // A DROP or ALTER waits for the transactions that have written the table,
+                // as over pgwire, before the statement reads or changes anything. Its wait
+                // is the one of a REST or gRPC write: the conflict when it ends.
+                let lock = match (&statement, dml) {
+                    (
+                        crate::services::DdlStatement::DropTable { table_name, .. }
+                        | crate::services::DdlStatement::AlterTable { table_name, .. },
+                        Some(dml),
+                    ) => {
+                        let tenant = tenant_id
+                            .map(crate::storage::tenant::context::TenantContext::for_tenant_id);
+                        dml.lock_table_for_ddl(table_name, tenant.as_ref()).await?
+                    }
+                    _ => None,
+                };
+                // This surface does not rewrite rows: an ALTER TABLE that would change a
+                // row is refused and says it works over the PostgreSQL protocol.
                 let result = ddl
-                    .execute_scoped(statement, tenant_id)
+                    .execute_scoped_as(
+                        statement,
+                        tenant_id,
+                        crate::services::ddl::RowRewrite::Refused,
+                    )
                     .await
                     .map_err(|e| {
                         // A refused compaction keeps its type, for its status code.
                         if vectors::compaction_unsupported(&e).is_some() {
                             return e;
                         }
-                        anyhow!("DDL failed: {e}")
+                        // A typed refusal keeps its type too, for its code: REST and gRPC
+                        // answer it as pgwire does.
+                        e.context("DDL failed")
                     })?
                     .finished()
                     .await;
+                drop(lock);
                 return Ok(Some(result.affected_count as u64));
             }
             Ok(None) => {}

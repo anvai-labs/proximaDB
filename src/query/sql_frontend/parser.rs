@@ -1569,6 +1569,15 @@ impl SqlFrontendParser {
         Ok(statement)
     }
 
+    /// A constant that is kept as SQL text, read as in `VALUES`.
+    pub(crate) fn parse_constant(&self, text: &str) -> Result<SqlValueLiteral> {
+        let mut parser = sqlparser::parser::Parser::new(&self.dialect).try_with_sql(text)?;
+        let mut expr = parser.parse_expr()?;
+        parser.expect_token(&sqlparser::tokenizer::Token::EOF)?;
+        normalize_constants(&mut expr)?;
+        self.convert_expr_to_dml_literal(&expr)
+    }
+
     /// [`Self::parse_dml`] with the statement's `RETURNING` list: the DML
     /// conversion keeps the write and drops the clause (nothing else consumes
     /// it); the pgwire DML paths take both from here. `Ok(None)` for a SELECT.
@@ -2082,54 +2091,33 @@ impl SqlFrontendParser {
                 let name = func.name.to_string();
                 // Extract function args based on sqlparser 0.59 API
                 let args = self.extract_function_args_dml(&func.args)?;
-                Ok(SqlValueLiteral::Function { name, args })
+                Ok(SqlValueLiteral::Function {
+                    name,
+                    args,
+                    cast: None,
+                })
             }
             SqlExpr::Cast {
                 expr, data_type, ..
             } => {
                 let inner = self.convert_expr_to_dml_literal(expr)?;
-                // `2.5::float8` is a double in PostgreSQL: assigned to an
-                // integer column it rounds half to even, unlike the bare
-                // NUMERIC literal, so it must not masquerade as one.
-                if let Some(width) = FloatWidth::of(data_type) {
-                    return Ok(Self::float_cast(width, &inner)?.unwrap_or(inner));
+                // The value of a function is known when a row is written: its cast
+                // waits with it.
+                if let SqlValueLiteral::Function { name, args, cast } = inner {
+                    if cast.is_some() {
+                        return Err(RelationalConstraintViolation::new(
+                            RelationalConstraintKind::FeatureNotSupported,
+                            "a function's value that is cast twice is not supported",
+                        )
+                        .into());
+                    }
+                    return Ok(SqlValueLiteral::Function {
+                        name,
+                        args,
+                        cast: Some(data_type.clone()),
+                    });
                 }
-                // A character cast is text, not its operand's numeric
-                // kind: assigned to an integer column it is refused rather
-                // than rounded (`CAST(3.5 AS text)` stored 4).
-                if is_character_type(data_type) {
-                    return Self::literal_as_text(data_type, &inner);
-                }
-                // A boolean cast reads its operand with boolean's input
-                // function: `'true'`/`'1'`/`'off'` are values, `'2.5'` 22P02.
-                if matches!(data_type, DataType::Boolean | DataType::Bool) {
-                    return Self::boolean_literal(&inner);
-                }
-                // An integer cast is an integer value — how Bind writes an
-                // int2/int8-typed parameter — read by the type's input
-                // function, so a TEXT column receives the integer's text.
-                match ExactPredicateCast::from_type(data_type) {
-                    Some(
-                        target @ (ExactPredicateCast::SmallInt
-                        | ExactPredicateCast::Integer
-                        | ExactPredicateCast::BigInt),
-                    ) => Self::integer_literal(target, &inner),
-                    Some(ExactPredicateCast::Numeric) => match numeric_literal(&inner) {
-                        Some(number) => Ok(SqlValueLiteral::NumericText(number)),
-                        None => match inner {
-                            SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) => {
-                                Err(invalid_numeric_text(&text))
-                            }
-                            SqlValueLiteral::Boolean(_) => Err(RelationalConstraintViolation::new(
-                                RelationalConstraintKind::CannotCoerce,
-                                "cannot cast type boolean to numeric",
-                            )
-                            .into()),
-                            other => Ok(other),
-                        },
-                    },
-                    _ => Self::typed_literal(data_type, inner),
-                }
+                self.cast_literal(data_type, inner)
             }
             SqlExpr::Identifier(ident) => {
                 // Could be DEFAULT or a column reference
@@ -2182,6 +2170,100 @@ impl SqlFrontendParser {
         let canonical =
             crate::services::dml::input_text::canonical_text_at(&data_type, text, precision)?;
         Ok(canonical.map_or(inner, SqlValueLiteral::String))
+    }
+
+    /// A cast of a literal the statement states, `CAST(expr AS type)`.
+    pub(crate) fn cast_literal(
+        &self,
+        data_type: &sqlparser::ast::DataType,
+        inner: SqlValueLiteral,
+    ) -> Result<SqlValueLiteral> {
+        // `2.5::float8` is a double in PostgreSQL: assigned to an
+        // integer column it rounds half to even, unlike the bare
+        // NUMERIC literal, so it must not masquerade as one.
+        if let Some(width) = FloatWidth::of(data_type) {
+            return Ok(Self::float_cast(width, &inner)?.unwrap_or(inner));
+        }
+        // A character cast is text, not its operand's numeric
+        // kind: assigned to an integer column it is refused rather
+        // than rounded (`CAST(3.5 AS text)` stored 4).
+        if is_character_type(data_type) {
+            return Self::literal_as_text(data_type, &inner);
+        }
+        // A boolean cast reads its operand with boolean's input
+        // function: `'true'`/`'1'`/`'off'` are values, `'2.5'` 22P02.
+        if matches!(data_type, DataType::Boolean | DataType::Bool) {
+            return Self::boolean_literal(&inner);
+        }
+        // An integer cast is an integer value — how Bind writes an
+        // int2/int8-typed parameter — read by the type's input
+        // function, so a TEXT column receives the integer's text.
+        match ExactPredicateCast::from_type(data_type) {
+            Some(
+                target @ (ExactPredicateCast::SmallInt
+                | ExactPredicateCast::Integer
+                | ExactPredicateCast::BigInt),
+            ) => Self::integer_literal(target, &inner),
+            Some(ExactPredicateCast::Numeric) => match numeric_literal(&inner) {
+                Some(number) => Ok(SqlValueLiteral::NumericText(number)),
+                None => match inner {
+                    SqlValueLiteral::String(text) | SqlValueLiteral::Text(text) => {
+                        Err(invalid_numeric_text(&text))
+                    }
+                    SqlValueLiteral::Boolean(_) => Err(RelationalConstraintViolation::new(
+                        RelationalConstraintKind::CannotCoerce,
+                        "cannot cast type boolean to numeric",
+                    )
+                    .into()),
+                    other => Ok(other),
+                },
+            },
+            _ => Self::typed_literal(data_type, inner),
+        }
+    }
+
+    /// The cast that waited for the value of a function whose type is `from`, applied to the
+    /// text of it. Taken: the value of a date or of a timestamp with time zone to a date, a
+    /// timestamp or a character type, and the value of a uuid to a uuid or a character type.
+    /// PostgreSQL takes one more, `now()::time` (and `now()::timetz`), which is not supported here
+    /// (`0A000`). Every
+    /// other cast of a function's value it refuses with `42846`, and so does this.
+    pub(crate) fn cast_of_function(
+        &self,
+        from: &str,
+        data_type: &sqlparser::ast::DataType,
+        text: String,
+    ) -> Result<SqlValueLiteral> {
+        use sqlparser::ast::DataType;
+        let of_time = from != "uuid";
+        let taken = is_character_type(data_type)
+            || (of_time
+                && matches!(
+                    data_type,
+                    DataType::Date | DataType::Timestamp(..) | DataType::Datetime(_)
+                ))
+            || (!of_time && matches!(data_type, DataType::Uuid));
+        if taken {
+            return self.cast_literal(data_type, SqlValueLiteral::String(text));
+        }
+        // Only now() to a time is a cast PostgreSQL takes and this reader does not: a date
+        // to a time it refuses too.
+        let refusal =
+            if from == "timestamp with time zone" && matches!(data_type, DataType::Time(..)) {
+                (
+                    RelationalConstraintKind::FeatureNotSupported,
+                    format!("a cast of a function's value to {data_type} is not supported"),
+                )
+            } else {
+                (
+                    RelationalConstraintKind::CannotCoerce,
+                    format!(
+                        "cannot cast type {from} to {}",
+                        data_type.to_string().to_lowercase()
+                    ),
+                )
+            };
+        Err(RelationalConstraintViolation::new(refusal.0, refusal.1).into())
     }
 
     /// Fold constant `left op right` over DML literals, as PostgreSQL types
@@ -4546,42 +4628,20 @@ mod tests {
             other => panic!("expected AlterTable, got {other:?}"),
         }
 
-        let statement = parser
-            .parse_ddl(
-                "ALTER TABLE \"Tenant One\".\"Event Store\" \
-                 ADD CONSTRAINT \"FK Payload Parent\" FOREIGN KEY (\"Payload Field\") \
-                 REFERENCES \"Tenant One\".\"Parent Store\" (\"Parent Id\");",
-            )
-            .expect("expected ddl parse to succeed")
-            .expect("expected alter table ddl");
-
-        match statement {
-            DdlStatement::AlterTable {
-                table_name,
-                changes,
-            } => {
-                assert_eq!(table_name, "Tenant One.Event Store");
-                assert_eq!(changes.len(), 1);
-                match &changes[0] {
-                    AlterTableChange::AddConstraint {
-                        constraint_name,
-                        constraint:
-                            TableConstraint::ForeignKey {
-                                columns,
-                                references_table,
-                                references_columns,
-                                ..
-                            },
-                    } => {
-                        assert_eq!(constraint_name.as_deref(), Some("FK Payload Parent"));
-                        assert_eq!(columns, &vec!["Payload Field".to_string()]);
-                        assert_eq!(references_table, "Tenant One.Parent Store");
-                        assert_eq!(references_columns, &vec!["Parent Id".to_string()]);
-                    }
-                    other => panic!("expected FOREIGN KEY AddConstraint, got {other:?}"),
-                }
-            }
-            other => panic!("expected AlterTable, got {other:?}"),
+        // A CHECK or a FOREIGN KEY that is added is refused with 0A000: no statement would
+        // read it (TD-DDL-1).
+        for constraint in [
+            "ADD CONSTRAINT \"FK Payload Parent\" FOREIGN KEY (\"Payload Field\") \
+             REFERENCES \"Tenant One\".\"Parent Store\" (\"Parent Id\")",
+            "ADD CONSTRAINT \"Check Payload\" CHECK (\"Payload Field\" > 0)",
+        ] {
+            let error = parser
+                .parse_ddl(&format!(
+                    "ALTER TABLE \"Tenant One\".\"Event Store\" {constraint};"
+                ))
+                .expect_err("an added CHECK or FOREIGN KEY is refused")
+                .to_string();
+            assert!(error.contains("0A000"), "{error}");
         }
 
         let statement = parser
@@ -6959,8 +7019,20 @@ impl SqlFrontendParser {
                 for op in operations {
                     match op {
                         AlterTableOperation::AddColumn { column_def, .. } => {
-                            let col = self.convert_column_def(column_def)?;
+                            // A UNIQUE written on the new column is the table's UNIQUE
+                            // constraint over it.
+                            let unique = column_is_unique(column_def);
+                            let col = self.convert_column_def(column_def, false)?;
+                            let name = col.name.clone();
                             changes.push(AlterTableChange::AddColumn(col));
+                            if unique {
+                                changes.push(AlterTableChange::AddConstraint {
+                                    constraint_name: None,
+                                    constraint: TableConstraint::Unique {
+                                        columns: vec![name],
+                                    },
+                                });
+                            }
                         }
                         AlterTableOperation::DropColumn { column_names, .. } => {
                             // Take the first column name (most ALTER DROP COLUMN has single column)
@@ -7040,47 +7112,13 @@ impl SqlFrontendParser {
                                         constraint: TableConstraint::Unique { columns: cols },
                                     });
                                 }
-                                SqlConstraint::Check(c) => {
-                                    let (name, expr) = (&c.name, &c.expr);
-                                    changes.push(AlterTableChange::AddConstraint {
-                                        constraint_name: name
-                                            .as_ref()
-                                            .map(|n| unquote_identifier_text(&n.to_string())),
-                                        constraint: TableConstraint::Check {
-                                            expression: format!("{}", expr),
-                                        },
-                                    });
+                                // Both were kept where no write reads them: accepted and
+                                // ignored, which is what this server refuses.
+                                SqlConstraint::Check(_) => {
+                                    return Err(added_constraint_not_supported("CHECK"));
                                 }
-                                SqlConstraint::ForeignKey(fk) => {
-                                    let (name, columns, foreign_table, referred_columns) = (
-                                        &fk.name,
-                                        &fk.columns,
-                                        &fk.foreign_table,
-                                        &fk.referred_columns,
-                                    );
-                                    let (on_delete, on_update) = (fk.on_delete, fk.on_update);
-                                    let cols: Vec<String> = columns
-                                        .iter()
-                                        .map(|c| unquote_identifier_text(&c.to_string()))
-                                        .collect();
-                                    let ref_cols: Vec<String> = referred_columns
-                                        .iter()
-                                        .map(|c| unquote_identifier_text(&c.to_string()))
-                                        .collect();
-                                    changes.push(AlterTableChange::AddConstraint {
-                                        constraint_name: name
-                                            .as_ref()
-                                            .map(|n| unquote_identifier_text(&n.to_string())),
-                                        constraint: TableConstraint::ForeignKey {
-                                            columns: cols,
-                                            references_table: unquote_object_name(
-                                                &foreign_table.to_string(),
-                                            ),
-                                            references_columns: ref_cols,
-                                            on_delete: on_delete.map(map_referential_action),
-                                            on_update: on_update.map(map_referential_action),
-                                        },
-                                    });
+                                SqlConstraint::ForeignKey(_) => {
+                                    return Err(added_constraint_not_supported("FOREIGN KEY"));
                                 }
                                 _ => {
                                     return Err(anyhow!("Unsupported constraint type"));
@@ -7178,9 +7216,21 @@ impl SqlFrontendParser {
                 let mut columns = create_table
                     .columns
                     .iter()
-                    .map(|col| self.convert_column_def(col))
+                    .map(|col| self.convert_column_def(col, if_not_exists))
                     .collect::<Result<Vec<_>>>()?;
-                let constraints = apply_table_constraints(&mut columns, &create_table.constraints)?;
+                let mut constraints =
+                    apply_table_constraints(&mut columns, &create_table.constraints)?;
+                // A UNIQUE written on a column is the table's UNIQUE constraint over it.
+                constraints.extend(
+                    create_table
+                        .columns
+                        .iter()
+                        .zip(&columns)
+                        .filter(|(definition, _)| column_is_unique(definition))
+                        .map(|(_, column)| TableConstraint::Unique {
+                            columns: vec![column.name.clone()],
+                        }),
+                );
                 let properties = table_options_to_properties(&create_table.table_options);
 
                 Ok(Some(DdlStatement::CreateTable {
@@ -7308,8 +7358,14 @@ impl SqlFrontendParser {
         Ok(index_type)
     }
 
-    /// Convert sqlparser column definition to DDL ColumnDefinition
-    fn convert_column_def(&self, col_def: &sqlparser::ast::ColumnDef) -> Result<ColumnDefinition> {
+    /// Convert sqlparser column definition to DDL ColumnDefinition. With `if_not_exists`
+    /// an option that is not supported is kept in the definition: the table may be there,
+    /// and `CREATE TABLE IF NOT EXISTS` then answers before the column list is read.
+    fn convert_column_def(
+        &self,
+        col_def: &sqlparser::ast::ColumnDef,
+        if_not_exists: bool,
+    ) -> Result<ColumnDefinition> {
         use sqlparser::ast::ColumnOption;
 
         let name = col_def.name.value.clone();
@@ -7318,6 +7374,7 @@ impl SqlFrontendParser {
         let mut default_value = None;
         let mut comment = None;
         let mut primary_key = false;
+        let mut unsupported_option = None;
 
         for option in &col_def.options {
             match &option.option {
@@ -7340,7 +7397,21 @@ impl SqlFrontendParser {
                     primary_key = true;
                     nullable = false;
                 }
-                _ => {}
+                // UNIQUE is the table's constraint over the column: the callers add it.
+                ColumnOption::Unique(_) => {}
+                // Dropping one would create a table without what it asks for. The
+                // message names the option and sends the reader nowhere: a form that
+                // looks like it would work is not enforced in every statement.
+                other => {
+                    if !if_not_exists {
+                        return Err(anyhow!(
+                            "0A000: column \"{name}\": {other} is not supported on a column"
+                        ));
+                    }
+                    if unsupported_option.is_none() {
+                        unsupported_option = Some(format!("{other}"));
+                    }
+                }
             }
         }
 
@@ -7351,6 +7422,7 @@ impl SqlFrontendParser {
             default_value,
             comment,
             primary_key,
+            unsupported_option,
         })
     }
 
@@ -7456,6 +7528,22 @@ fn map_referential_action(
         Sql::NoAction => Cat::NoAction,
         Sql::SetDefault => Cat::SetDefault,
     }
+}
+
+/// `ALTER TABLE … ADD CONSTRAINT` of a constraint that no write would read. The code stands in
+/// the text, as the other refusals of this reader do.
+fn added_constraint_not_supported(kind: &str) -> anyhow::Error {
+    anyhow!(
+        "0A000: ALTER TABLE … ADD CONSTRAINT {kind} is not supported yet: no statement would read it"
+    )
+}
+
+/// Whether a column definition states `UNIQUE` on the column.
+fn column_is_unique(definition: &sqlparser::ast::ColumnDef) -> bool {
+    definition
+        .options
+        .iter()
+        .any(|option| matches!(option.option, sqlparser::ast::ColumnOption::Unique(_)))
 }
 
 fn apply_table_constraints(

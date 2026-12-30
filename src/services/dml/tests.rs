@@ -657,25 +657,35 @@ fn test_where_clause() {
     assert_eq!(wc.conditions.len(), 1);
 }
 
+/// A table made before its DDL checked them may keep a DEFAULT that gives no value:
+/// the statement that needs it fails, and names the column and the text.
 #[test]
-fn test_parse_jsonb_default_literal() {
-    let literal = DmlService::parse_default_literal("'{}'::jsonb").unwrap();
-    match literal {
-        SqlValueLiteral::Json(value) => {
-            assert_eq!(value, serde_json::json!({}));
-        }
-        other => panic!("expected JSON default literal, got {other:?}"),
+fn an_unreadable_default_is_an_error_where_it_is_needed() {
+    let mut table = CatalogTableSchema::new("t");
+    for (id, name, data_type, default) in [
+        (1, "text", ProximaType::String, "'agent''s note'"),
+        (2, "json", ProximaType::Json, "'{}'::jsonb"),
+        (3, "call", ProximaType::String, "upper('a')"),
+        (4, "number", ProximaType::Int32, "'x'"),
+    ] {
+        table = table.with_column(CatalogColumn::new(id, name, data_type).with_default(default));
     }
-}
-
-#[test]
-fn test_parse_default_literal_unescapes_sql_string() {
-    let literal = DmlService::parse_default_literal("'agent''s note'").unwrap();
-    match literal {
-        SqlValueLiteral::String(value) => {
-            assert_eq!(value, "agent's note");
-        }
-        other => panic!("expected string default literal, got {other:?}"),
+    let defaults = ColumnDefaults::of(&table);
+    let stored = |column: &CatalogColumn| {
+        let literal = defaults.for_left_out(column)?.expect("it has a DEFAULT");
+        DmlService::literal_to_proxima_value_for_column(&column.name, &literal, &table)
+    };
+    assert_eq!(
+        stored(&table.columns[0]).expect("text"),
+        ProximaValue::String("agent's note".to_string())
+    );
+    assert!(matches!(
+        stored(&table.columns[1]).expect("json"),
+        ProximaValue::Json(value) | ProximaValue::Jsonb(value) if value == serde_json::json!({})
+    ));
+    for (at, name, default) in [(2, "call", "upper('a')"), (3, "number", "'x'")] {
+        let error = stored(&table.columns[at]).expect_err(name).to_string();
+        assert!(error.contains(name) && error.contains(default), "{error}");
     }
 }
 
@@ -9113,6 +9123,7 @@ async fn ttl_expired_unique_holder_does_not_arbitrate() {
             SqlValueLiteral::String("expired".to_string()),
         ],
         &schema,
+        &ColumnDefaults::of(&schema),
         RelationalMutationKind::Insert,
     )
     .expect("record");
@@ -9602,6 +9613,7 @@ async fn dml3_plant(
         &columns,
         &values,
         &schema,
+        &ColumnDefaults::of(&schema),
         RelationalMutationKind::Insert,
     )
     .expect("record");
@@ -9985,6 +9997,7 @@ fn update_keeps_a_collections_record_and_not_an_adopted_tables() {
             SqlValueLiteral::String("[1,2,3]".to_string()),
         ],
         &two_vectors,
+        &ColumnDefaults::of(&two_vectors),
         RelationalMutationKind::Insert,
     )
     .expect("insert");
@@ -10032,6 +10045,7 @@ async fn update_does_not_carry_undeclared_props() {
             SqlValueLiteral::String("n".to_string()),
         ],
         &schema,
+        &ColumnDefaults::of(&schema),
         RelationalMutationKind::Insert,
     )
     .expect("record");

@@ -1,0 +1,80 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-DDL-1: constraints stated on a column were accepted and dropped
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-27). `UNIQUE` on a column is enforced since 2026-12-28; `CHECK`, `REFERENCES`, `GENERATED` and `COLLATE` on a column are refused with `0A000`; enforcing them is open.
+| Priority | **MEDIUM**. Before the refusal it was HIGH: rows that break a declared constraint were stored, without an error or a warning.
+| Component | `convert_column_def` in `src/query/sql_frontend/parser.rs`; `evaluate_simple_check_expression` in `crates/control/proximadb-catalog/src/relational.rs`
+| Relates to | TD-110 (table constraints), TD-RELIDEQ-2 (what a FOREIGN KEY may reference), TD-PGOLTP-5 (sequences), TD-DEFAULT-1
+|===
+
+== What was wrong
+
+`CREATE TABLE t (id INT PRIMARY KEY, a INT UNIQUE, b INT CHECK (b > 0), r INT REFERENCES p (id))` succeeded and kept
+none of the three: `convert_column_def` ignored each column option it did not know. `ALTER TABLE … ADD COLUMN` uses the same function. The
+same constraints written after the columns are kept.
+
+== What changed
+
+A column takes `NULL`, `NOT NULL`, `DEFAULT`, `PRIMARY KEY`, `COMMENT` and `UNIQUE`. A `UNIQUE` written on a column is the table's
+`UNIQUE` constraint over that column, in `CREATE TABLE` and in `ADD COLUMN`, and is enforced as one written after the columns: a second
+row with a value that is there is refused with `23505`. Any other option, `CHECK`, `REFERENCES`, `FOREIGN KEY`, `GENERATED` (also
+`AS IDENTITY`), `COLLATE` and what the parser may learn later, is refused with `0A000`. The message names the option and sends the reader
+to no other form: one that looks like it would work is not enforced in every statement. `CREATE TABLE IF NOT EXISTS` of a table that is
+there answers its notice before the column list is read, as in PostgreSQL; a table that is made is refused. A table made before this
+change keeps no trace of an option it dropped.
+
+== What is enforced (by reading, 2026-12-28)
+
+[cols="1,2,3,2", options="header"]
+|===
+| Constraint | On a column | After the columns of `CREATE TABLE` | `ALTER TABLE … ADD CONSTRAINT`
+
+| `UNIQUE`
+| The table's constraint: `23505` at INSERT and UPDATE
+| Enforced (`relational_capabilities.unique_indexes`): `23505` at INSERT and UPDATE
+| Enforced (`relational_capabilities.constraints`): `23505` at INSERT and UPDATE
+
+| `CHECK`
+| Refused with `0A000`
+| Kept in `relational_capabilities.constraints` and read by `CatalogRow::validate` at INSERT, an upsert and the batch validation, for
+`column op literal` and `column op column` joined by AND and OR. By reading, any other form is accepted and then fails every write.
+| Refused with `0A000` since 2026-12-28. Before: kept in the table's properties under `constraint:check:…`, which no write reads; a run showed it.
+
+| `FOREIGN KEY`
+| Refused with `0A000`
+| Kept in `relational_capabilities.constraints`. A single-column key: the referenced row must exist at INSERT, and the `ON DELETE`
+actions are enforced. A composite key and every `ON UPDATE` action are not.
+| Refused with `0A000` since 2026-12-28. Before: kept in the table's properties under `constraint:fk:…`, which no write reads.
+|===
+
+The rule is that what is accepted is enforced, and what is not enforced is refused with `0A000`. The two forms in the last column are
+refused (owner's decision of 2026-12-28, on a census: no suite, guide, example or client of this repository used either; the schemas of
+TPC-H, TPC-DS and ClickBench declare none of these constraints). Their enforcement comes with the client-matrix work of the next release,
+whose migrations write `ADD CONSTRAINT`; the refusals are lifted with it.
+
+== Open
+
+. **Make a column's `CHECK` and `FOREIGN KEY` the table's constraints** over that column. Before that:
+.. The DDL has to refuse a CHECK it cannot evaluate.
+.. A CHECK added after the columns (a form that makes every write fail) and a FOREIGN KEY of several columns or with an `ON UPDATE` action
+   are accepted and not read (the table above): enforce them, or refuse them. `ALTER TABLE … ADD CONSTRAINT` of a CHECK or a FOREIGN KEY
+   is refused until its enforcement lands.
+   The DDL keeps its arm for an added CHECK or a FOREIGN KEY for that enforcement; nothing reaches it while the
+   refusals stand.
+.. By reading: DROP COLUMN and RENAME COLUMN leave a CHECK and a FOREIGN KEY over the column as they were; the rows of a table are
+   checked when a `UNIQUE` is added (since 2026-12-29: two rows with the same values refuse the statement with `23505`, before anything
+   is written) and not when a `CHECK` or a `FOREIGN KEY` is added.
+. **`GENERATED`** and **`COLLATE`**.
+. `CREATE TABLE … USING VECTOR` (or another store) with such an option: pgwire gives a statement that the parser refuses to its older
+  reader, which drops the option. By reading.
+. **An `ALTER TABLE` that fills the rows with an added column's DEFAULT over REST and gRPC** is refused with `0A000` in 0.8.1,
+  after a second review of the change that brought the fill. Over the PostgreSQL protocol the statement fills the rows. The removal
+  of a dropped column's values from the rows, which the code before this change did over REST and gRPC too, goes on there: it is
+  not refused. To lift the refusal of the fill: the same statement over these surfaces, with a test that a write of another
+  connection during the fill waits and then reads the filled rows.
+. **A `UNIQUE` made in `CREATE TABLE`** cannot be dropped with `ALTER TABLE … DROP CONSTRAINT`. By reading (a review of 2026-12-28
+  named it).

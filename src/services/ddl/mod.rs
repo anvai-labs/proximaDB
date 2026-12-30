@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
 use proximadb_catalog::{
     CatalogAuthorityMode, CatalogColumn, CatalogIndex, CatalogIndexType, CatalogPhysicalFormat,
     CatalogProjection, CatalogProjectionKind, CatalogSchemaEvolution, CatalogStorageLayout,
@@ -28,6 +29,7 @@ use tracing::{error, info};
 
 use self::pinned_external::PinnedExternalFormat;
 use crate::catalog::CatalogManager;
+use crate::services::dml::column_default;
 
 /// Count of `DROP TABLE`s whose record-tier purge failed, leaving durable objects
 /// behind with no catalog entry referencing them.
@@ -215,6 +217,10 @@ pub struct DdlColumnDefinition {
     pub comment: Option<String>,
     /// Whether this column is part of the primary key.
     pub primary_key: bool,
+    /// An option of the column this server does not support, as the statement wrote it.
+    /// `CREATE TABLE IF NOT EXISTS` may answer that the table is there before the column
+    /// list is read; a table that is made is refused the statement with it.
+    pub unsupported_option: Option<String>,
 }
 
 /// SQL data types
@@ -362,6 +368,76 @@ pub enum ColumnPosition {
     First,
     /// Move column after specified column
     After(String),
+}
+
+/// Whether a statement may rewrite the rows of a table. The rewrite of rows by an ALTER
+/// TABLE belongs to 0.8.1 for the PostgreSQL protocol only (TD-DDL-1): a surface that passes
+/// [`RowRewrite::Refused`] gets `0A000` for a statement that would change a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowRewrite {
+    /// The statement may rewrite rows.
+    Allowed,
+    /// A statement that would rewrite a row is refused.
+    Refused,
+}
+
+/// The live rows of a table after a change was applied to each in memory.
+struct FilledRecords {
+    /// Every live row, as the statement leaves it.
+    rows: Vec<proximadb_records::ProximaRecord>,
+    /// Where in `rows` each row the change touched is.
+    changed: Vec<usize>,
+}
+
+/// The UNIQUE constraints an ALTER TABLE adds, each with the name PostgreSQL gives its index:
+/// the constraint's own name, or the table and the columns with `_key`.
+fn added_uniques(changes: &[AlterTableChange], table: &str) -> Vec<(String, Vec<String>)> {
+    changes
+        .iter()
+        .filter_map(|change| match change {
+            AlterTableChange::AddConstraint {
+                constraint_name,
+                constraint: TableConstraint::Unique { columns },
+            } => Some((
+                constraint_name
+                    .clone()
+                    .unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))),
+                columns.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A UNIQUE over `columns` holds for `rows`: no two of them hold the same values in those
+/// columns (NULL never conflicts, as in SQL). A row's key is the one every write checks a
+/// UNIQUE by, `record_unique_tuple`. Else PostgreSQL's `23505` for an index it cannot build.
+fn unique_holds(
+    rows: &[proximadb_records::ProximaRecord],
+    index: &str,
+    columns: &[String],
+    primary_key: Option<&str>,
+) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for record in rows {
+        let Some(tuple) =
+            crate::services::record_store::record_unique_tuple(record, columns, primary_key)
+        else {
+            continue;
+        };
+        if !seen.insert(tuple.clone()) {
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::Unique,
+                format!(
+                    "could not create unique index \"{index}\"\nDETAIL:  Key ({})=({}) is duplicated.",
+                    columns.join(", "),
+                    tuple.join(", ")
+                ),
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Table-level constraint for ALTER TABLE
@@ -825,6 +901,18 @@ impl DdlService {
         statement: DdlStatement,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
+        self.execute_scoped_as(statement, tenant, RowRewrite::Allowed)
+            .await
+    }
+
+    /// As [`Self::execute_scoped`], and says whether the statement may rewrite the rows of a
+    /// table ([`RowRewrite`]).
+    pub async fn execute_scoped_as(
+        &self,
+        statement: DdlStatement,
+        tenant: Option<&str>,
+        row_rewrite: RowRewrite,
+    ) -> Result<DdlResult> {
         match statement {
             DdlStatement::CreateTable {
                 table_name,
@@ -859,7 +947,8 @@ impl DdlService {
                 changes,
             } => {
                 self.check_lease_for_write(tenant, &table_name).await?;
-                self.alter_table(&table_name, changes, tenant).await
+                self.alter_table(&table_name, changes, tenant, row_rewrite)
+                    .await
             }
             DdlStatement::CompactTable { name, full } => {
                 let parsed = proximadb_catalog::TableIdentifier::parse(&name);
@@ -1209,6 +1298,22 @@ impl DdlService {
             }
         }
 
+        // `CREATE TABLE IF NOT EXISTS` of a table that is there is answered above, before
+        // the column list is read, as PostgreSQL does. A table that is made is refused an
+        // option that would be dropped.
+        for column in &columns {
+            if let Some(option) = &column.unsupported_option {
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::FeatureNotSupported,
+                    format!(
+                        "column \"{}\": {option} is not supported on a column",
+                        column.name
+                    ),
+                )
+                .into());
+            }
+        }
+
         // Build catalog schema
         let schema = self.build_catalog_schema(&table_id.name, columns, constraints, properties)?;
         let provision_backing_collection = !is_catalog_only_external_table(&schema);
@@ -1392,22 +1497,18 @@ impl DdlService {
         Ok(result)
     }
 
-    /// Apply schema evolution changes (add/drop columns, rename, etc.) to an existing table.
-    /// TD-DML-3: remove the props named `columns` from every live row of the
-    /// table (each row is rewritten as an Update through the record store).
-    /// Returns the number of rows rewritten. No-op without a record store.
-    async fn purge_column_values(
+    /// Every live row of the table, as the record store holds it. Empty without a record
+    /// store. `vectors` says whether each row's vectors are read with it.
+    async fn live_records(
         &self,
         schema: &proximadb_catalog::CatalogTableSchema,
         table_id: &str,
-        columns: &[String],
+        vectors: bool,
         tenant: Option<&str>,
-    ) -> Result<usize> {
-        use crate::services::record_store::{
-            TableRecordMutation, TableRecordMutationKind, TableRecordScanRequest,
-        };
+    ) -> Result<Vec<proximadb_records::ProximaRecord>> {
+        use crate::services::record_store::TableRecordScanRequest;
         let Some(store) = &self.record_store else {
-            return Ok(0);
+            return Ok(Vec::new());
         };
         let tenant_context =
             tenant.map(crate::storage::tenant::context::TenantContext::for_tenant_id);
@@ -1418,69 +1519,136 @@ impl DdlService {
                     filter: None,
                     table_id: table_id.to_string(),
                     limit: None,
-                    include_vector: true,
+                    include_vector: vectors,
                     include_props: true,
                 },
                 tenant_context.as_ref(),
                 #[cfg(feature = "abac-policy")]
                 &proximadb_abac::ReadContext::system(
                     proximadb_abac::SystemReadReason::Compaction,
-                    "ddl::purge_column_values",
+                    "ddl::live_records",
                 ),
             )
             .await?;
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
-        let mutations: Vec<TableRecordMutation> = records
+        Ok(records
             .into_iter()
             .filter(|record| !record.is_dead(now_ns))
-            .filter_map(|mut record| {
-                let mut removed = false;
-                for column in columns {
-                    removed |= record.props.remove(column).is_some();
-                }
-                removed.then(|| {
-                    record.record_version = record.record_version.saturating_add(1);
-                    record.updated_at_ns = now_ns;
-                    TableRecordMutation::new(TableRecordMutationKind::Update, record)
+            .collect())
+    }
+
+    /// The live rows of the table with a change applied to each, in memory: nothing is
+    /// written. Every live row loses its value of each column of `reset`, or gets the
+    /// column's DEFAULT. `rows` holds them all as the statement leaves them.
+    async fn filled_records(
+        &self,
+        schema: &proximadb_catalog::CatalogTableSchema,
+        table_id: &str,
+        reset: &column_default::ColumnReset,
+        tenant: Option<&str>,
+    ) -> Result<FilledRecords> {
+        let mut rows = self.live_records(schema, table_id, true, tenant).await?;
+        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
+        let mut changed = Vec::new();
+        for (at, record) in rows.iter_mut().enumerate() {
+            if reset.apply(record)? {
+                record.record_version = record.record_version.saturating_add(1);
+                record.updated_at_ns = now_ns;
+                changed.push(at);
+            }
+        }
+        Ok(FilledRecords { rows, changed })
+    }
+
+    /// Write each changed row as an Update through the record store, in chunks. Returns the
+    /// number of rows rewritten.
+    async fn write_changed_records(
+        &self,
+        schema: &proximadb_catalog::CatalogTableSchema,
+        what: &str,
+        records: &FilledRecords,
+        tenant: Option<&str>,
+    ) -> Result<usize> {
+        use crate::services::record_store::{TableRecordMutation, TableRecordMutationKind};
+        let Some(store) = &self.record_store else {
+            return Ok(0);
+        };
+        let tenant_context =
+            tenant.map(crate::storage::tenant::context::TenantContext::for_tenant_id);
+        for chunk in records.changed.chunks(512) {
+            let mutations: Vec<_> = chunk
+                .iter()
+                .map(|at| {
+                    TableRecordMutation::new(
+                        TableRecordMutationKind::Update,
+                        records.rows[*at].clone(),
+                    )
                 })
-            })
-            .collect();
-        let rewritten = mutations.len();
-        for chunk in mutations.chunks(512) {
+                .collect();
             let result = store
-                .write_mutations(schema, chunk.to_vec(), tenant_context.as_ref())
+                .write_mutations(schema, mutations, tenant_context.as_ref())
                 .await?;
             if !result.success {
                 return Err(anyhow!(
-                    "purging column(s) {} of table '{}' failed: {}",
-                    columns.join(", "),
+                    "rewriting {} of table '{}' failed: {}",
+                    what,
                     schema.name,
                     result.errors.first().cloned().unwrap_or_default()
                 ));
             }
         }
+        let rewritten = records.changed.len();
         if rewritten > 0 {
-            info!(table = %schema.name, rows = rewritten, columns = %columns.join(", "), "purged column values");
+            info!(table = %schema.name, rows = rewritten, columns = %what, "rewrote column values");
         }
         Ok(rewritten)
     }
 
-    async fn alter_table(
+    /// Every live row loses its value of each column of `reset`, or gets the column's DEFAULT
+    /// (TD-DML-3). Returns the number of rows rewritten.
+    async fn reset_column_values(
+        &self,
+        schema: &proximadb_catalog::CatalogTableSchema,
+        table_id: &str,
+        reset: &column_default::ColumnReset,
+        tenant: Option<&str>,
+    ) -> Result<usize> {
+        let records = self.filled_records(schema, table_id, reset, tenant).await?;
+        let names: Vec<_> = reset.columns().iter().map(|c| c.name.as_str()).collect();
+        self.write_changed_records(schema, &names.join(", "), &records, tenant)
+            .await
+    }
+
+    /// The catalog and the identifier of the table a statement names. A table of an internal
+    /// graph namespace, or one that is not there, refuses the statement.
+    async fn named_table(
         &self,
         table_name: &str,
-        changes: Vec<AlterTableChange>,
         tenant: Option<&str>,
-    ) -> Result<DdlResult> {
+    ) -> Result<(
+        std::sync::Arc<dyn proximadb_catalog::Catalog>,
+        proximadb_catalog::TableIdentifier,
+    )> {
         let (catalog, table_id) = self
             .catalog_manager
             .resolve_table_scoped(table_name, tenant)
             .await?;
         Self::ensure_not_internal_graph_namespace(&table_id.namespace)?;
-
-        // Check if table exists
         if !catalog.table_exists(&table_id).await? {
             return Err(anyhow!("Table '{}' does not exist", table_name));
         }
+        Ok((catalog, table_id))
+    }
+
+    /// Apply schema evolution changes (add/drop columns, rename, etc.) to an existing table.
+    async fn alter_table(
+        &self,
+        table_name: &str,
+        changes: Vec<AlterTableChange>,
+        tenant: Option<&str>,
+        row_rewrite: RowRewrite,
+    ) -> Result<DdlResult> {
+        let (catalog, table_id) = self.named_table(table_name, tenant).await?;
         let schema = catalog.get_table(&table_id).await?;
         if schema.storage_layouts.iter().any(is_pinned_external_layout) {
             return Err(anyhow!(
@@ -1492,13 +1660,15 @@ impl DdlService {
         // TD-DML-3: a dropped column's values must never come back. Rows keep
         // a column's value as a prop keyed by its name, so (a) before a column
         // is ADDed, any prop of that name on existing rows is a stale value of
-        // an earlier, dropped column — purge it first (a pre-existing row must
-        // read NULL for a new column, as in PostgreSQL); (b) after a DROP, the
+        // an earlier, dropped column — remove it first: a pre-existing row reads
+        // the new column's DEFAULT, else NULL, as in PostgreSQL; (b) after a DROP, the
         // dropped values are purged so they are not retained. (a) is the
         // correctness guarantee and fails the ALTER if it cannot complete;
         // (b) is retention hygiene and is logged, not fatal (the catalog
         // change has committed).
-        let added: Vec<String> = changes
+        // A column the statement drops and adds again is one it adds: its old values go
+        // with the fill below, and it is not purged afterwards.
+        let added_names: Vec<String> = changes
             .iter()
             .filter_map(|change| match change {
                 AlterTableChange::AddColumn(column) => Some(column.name.clone()),
@@ -1508,31 +1678,117 @@ impl DdlService {
         let dropped: Vec<String> = changes
             .iter()
             .filter_map(|change| match change {
-                AlterTableChange::DropColumn(name) => Some(name.clone()),
+                AlterTableChange::DropColumn(name) if !added_names.contains(name) => {
+                    Some(name.clone())
+                }
                 _ => None,
             })
             .collect();
-        if !added.is_empty() {
-            let stale: Vec<String> = added
-                .into_iter()
-                .filter(|name| !schema.columns.iter().any(|column| &column.name == name))
-                .collect();
-            if !stale.is_empty() {
-                self.purge_column_values(&schema, &table_id.name, &stale, tenant)
-                    .await?;
+        // The DEFAULTs the statement declares, each for the column it names.
+        let defaults: Vec<(String, String)> = changes
+            .iter()
+            .filter_map(|change| match change {
+                AlterTableChange::AddColumn(column) => column
+                    .default_value
+                    .as_ref()
+                    .map(|text| (column.name.clone(), text.clone())),
+                AlterTableChange::SetDefault {
+                    column_name,
+                    default_value,
+                } => default_value
+                    .as_ref()
+                    .map(|text| (column_name.clone(), text.clone())),
+                _ => None,
+            })
+            .collect();
+        // A change that is refused rewrites nothing: the schema the statement makes is
+        // built on a copy first, with the function that applies it for real.
+        let uniques = added_uniques(&changes, &schema.name);
+        let evolution = self.build_schema_evolution(changes)?;
+        let evolved = proximadb_catalog::schema::apply_evolution(&schema, &evolution)?;
+        // A DEFAULT is read against the schema the statement makes: a SET DEFAULT is
+        // taken with the TYPE the same statement gives the column.
+        for (name, text) in &defaults {
+            if let Some(column) = evolved.columns.iter().find(|column| &column.name == name) {
+                column_default::check(column, text)?;
             }
         }
-
-        // Convert changes to catalog schema evolution
-        let evolution = self.build_schema_evolution(changes)?;
+        // Each added column's DEFAULT fills the rows, read from the column as every later
+        // statement sees them. The rows are filled in memory first: nothing is written before
+        // the statement is known to go through.
+        let filled = if added_names.is_empty() {
+            None
+        } else {
+            Some(
+                self.filled_records(
+                    &evolved,
+                    &table_id.name,
+                    &column_default::ColumnReset::of(
+                        evolved
+                            .columns
+                            .iter()
+                            .filter(|column| added_names.contains(&column.name))
+                            .cloned(),
+                    ),
+                    tenant,
+                )
+                .await?,
+            )
+        };
+        // A surface that does not rewrite rows refuses a statement that would change one
+        // (TD-DDL-1).
+        if row_rewrite == RowRewrite::Refused
+            && filled
+                .as_ref()
+                .is_some_and(|filled| !filled.changed.is_empty())
+        {
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::FeatureNotSupported,
+                format!(
+                    "ALTER TABLE would rewrite the rows of table '{table_name}': not supported \
+                     over REST and gRPC yet (TD-DDL-1); run the statement over the \
+                     PostgreSQL protocol"
+                ),
+            )
+            .into());
+        }
+        // A UNIQUE the statement adds must hold for the rows as the statement leaves them.
+        // PostgreSQL refuses with 23505 and changes nothing.
+        if !uniques.is_empty() {
+            let primary_key = crate::services::record_store::schema_oid_key_column(&schema);
+            let read;
+            let rows = match &filled {
+                Some(filled) => &filled.rows,
+                None => {
+                    read = self
+                        .live_records(&schema, &table_id.name, false, tenant)
+                        .await?;
+                    &read
+                }
+            };
+            for (name, columns) in &uniques {
+                unique_holds(rows, name, columns, primary_key.as_deref())?;
+            }
+        }
+        // The rows are written, then the definition changes.
+        if let Some(records) = &filled {
+            let names: Vec<_> = added_names.iter().map(String::as_str).collect();
+            self.write_changed_records(&evolved, &names.join(", "), records, tenant)
+                .await?;
+        }
 
         // Apply evolution
         catalog.evolve_schema(&table_id, evolution).await?;
 
         if !dropped.is_empty() {
             let schema = catalog.get_table(&table_id).await?;
+            let reset = column_default::ColumnReset::of(
+                dropped
+                    .into_iter()
+                    .map(|name| CatalogColumn::new(0, name, ProximaType::String)),
+            );
             if let Err(e) = self
-                .purge_column_values(&schema, &table_id.name, &dropped, tenant)
+                .reset_column_values(&schema, &table_id.name, &reset, tenant)
                 .await
             {
                 error!(
@@ -1582,16 +1838,7 @@ impl DdlService {
         if_not_exists: bool,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
-        let (catalog, table_id) = self
-            .catalog_manager
-            .resolve_table_scoped(table_name, tenant)
-            .await?;
-        Self::ensure_not_internal_graph_namespace(&table_id.namespace)?;
-
-        // Check if table exists
-        if !catalog.table_exists(&table_id).await? {
-            return Err(anyhow!("Table '{}' does not exist", table_name));
-        }
+        let (catalog, table_id) = self.named_table(table_name, tenant).await?;
 
         // Check if index already exists
         let existing_indexes = catalog.list_indexes(&table_id).await?;
@@ -1877,6 +2124,7 @@ impl DdlService {
                 default_value: None,
                 comment: Some("Vector record ID".to_string()),
                 primary_key: true,
+                unsupported_option: None,
             },
             DdlColumnDefinition {
                 name: "vector".to_string(),
@@ -1885,6 +2133,7 @@ impl DdlService {
                 default_value: None,
                 comment: Some("Vector embedding".to_string()),
                 primary_key: false,
+                unsupported_option: None,
             },
             DdlColumnDefinition {
                 name: "metadata".to_string(),
@@ -1893,6 +2142,7 @@ impl DdlService {
                 default_value: None,
                 comment: Some("JSON metadata".to_string()),
                 primary_key: false,
+                unsupported_option: None,
             },
             DdlColumnDefinition {
                 name: "timestamp".to_string(),
@@ -1901,6 +2151,7 @@ impl DdlService {
                 default_value: None,
                 comment: Some("Creation timestamp".to_string()),
                 primary_key: false,
+                unsupported_option: None,
             },
         ];
 
@@ -1981,6 +2232,9 @@ impl DdlService {
                 is_deleted: false,
                 original_id: None,
             };
+            if let Some(text) = &catalog_col.default_value {
+                column_default::check(&catalog_col, text)?;
+            }
 
             if col.primary_key {
                 primary_key_cols.push(col.name);
@@ -2216,6 +2470,8 @@ impl DdlService {
     }
 
     /// Translate ALTER TABLE changes into a `CatalogSchemaEvolution` for the catalog layer.
+    /// The schema it makes is had from `schema::apply_evolution`, which also refuses
+    /// what the catalog refuses.
     fn build_schema_evolution(
         &self,
         changes: Vec<AlterTableChange>,
@@ -2225,7 +2481,20 @@ impl DdlService {
         for change in changes {
             let catalog_change = match change {
                 AlterTableChange::AddColumn(col) => {
-                    let (data_type, _) = self.sql_to_catalog_type(&col.data_type)?;
+                    let (data_type, _properties) = self.sql_to_catalog_type(&col.data_type)?;
+                    if col.default_value.is_some()
+                        && matches!(data_type, ProximaType::DenseVector { .. })
+                    {
+                        return Err(RelationalConstraintViolation::new(
+                            RelationalConstraintKind::FeatureNotSupported,
+                            format!(
+                                "ADD COLUMN \"{}\": a DEFAULT is not supported for a new \
+                                 vector column",
+                                col.name
+                            ),
+                        )
+                        .into());
+                    }
                     SchemaChange::AddColumn {
                         name: col.name,
                         data_type,
@@ -3310,6 +3579,7 @@ mod tests {
             default_value: None,
             comment: Some("Primary key".to_string()),
             primary_key: true,
+            unsupported_option: None,
         };
 
         assert_eq!(col.name, "id");
@@ -3619,6 +3889,7 @@ mod tests {
                 default_value: None,
                 comment: None,
                 primary_key: true,
+                unsupported_option: None,
             }],
             constraints: Vec::new(),
             if_not_exists: false,
@@ -3932,6 +4203,7 @@ mod tests {
                 default_value: None,
                 comment: None,
                 primary_key: true,
+                unsupported_option: None,
             }],
             constraints: vec![],
             if_not_exists: false,
@@ -4056,6 +4328,7 @@ mod tests {
                 default_value: None,
                 comment: None,
                 primary_key: true,
+                unsupported_option: None,
             }],
             constraints: vec![],
             if_not_exists: false,
@@ -4422,6 +4695,7 @@ mod tests {
             default_value: None,
             comment: None,
             primary_key: true,
+            unsupported_option: None,
         };
 
         // Creating a table inside `__graph_collections` is refused.
