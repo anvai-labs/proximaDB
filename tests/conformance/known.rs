@@ -127,6 +127,27 @@ pub const KNOWN: &[Known] = &[
         td: "TD-SCHEMA-TYPES-1",
         seen: r#"got Ok(["wrong amount"])"#,
     },
+    // TD-FILT-ID-3: a row's own `tenant_id` does not answer the tenant's name, so a filter
+    // on it finds no row by search or by scan, wherever the rows are. SQL reads the owner
+    // of the collection for this column and answers.
+    Known {
+        cells: &[
+            "filters::tenant_id_in_a_filter::sst_local",
+            "filters::tenant_id_in_a_filter::nova_local",
+            "filters::tenant_id_in_a_filter::helix_local",
+        ],
+        at: &[
+            "unflushed/search tenant_id eq conformance",
+            "unflushed/scan tenant_id eq conformance",
+            "flushed/search tenant_id eq conformance",
+            "flushed/scan tenant_id eq conformance",
+            "restarted/search tenant_id eq conformance",
+            "restarted/scan tenant_id eq conformance",
+        ],
+        kind: Kind::Red,
+        td: "TD-FILT-ID-3",
+        seen: r#"got Ok([]), want Ok(["eng1", "eng2", "hr1", "hr2"])"#,
+    },
 ];
 
 /// `scripts/check_td_cited_tests.py` checks the debt entries.

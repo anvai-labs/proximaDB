@@ -47,21 +47,30 @@ pub struct Cell {
     pub server: TestPgServer,
     pub engine: Engine,
     store: Store,
+    /// The cell's collection has an in-memory index, and the server uses it.
+    indexed: bool,
     data_url: String,
     /// What was wrong: `<stage>/<surface>` and the observation.
     seen: Vec<(String, String)>,
 }
 
 /// Run `ask` for one cell and judge what it saw.
-pub async fn run(test: &str, engine: Engine, store: Store, ask: impl AsyncFn(&mut Cell)) {
+/// `indexed`: with the in-memory index, which is off by default.
+pub async fn run(
+    test: &str,
+    engine: Engine,
+    store: Store,
+    indexed: bool,
+    ask: impl AsyncFn(&mut Cell),
+) {
     if let Some(dir) = std::env::var_os(DIR) {
-        let mut cell = Cell::start(Path::new(&dir), engine, store).await;
+        let mut cell = Cell::start(Path::new(&dir), engine, store, indexed).await;
         ask(&mut cell).await;
         cell.stop(Path::new(&dir)).await;
         return;
     }
     let tmp = tempfile::tempdir().expect("temp dir");
-    let mut cell = Cell::start(tmp.path(), engine, store).await;
+    let mut cell = Cell::start(tmp.path(), engine, store, indexed).await;
     ask(&mut cell).await;
     cell.stop(tmp.path()).await;
     // `module_path!` starts with the crate, the test name does not.
@@ -144,7 +153,7 @@ fn verdict(rows: &[&Known], seen: &[(String, String)]) -> (Vec<String>, &'static
 }
 
 impl Cell {
-    async fn start(dir: &Path, engine: Engine, store: Store) -> Self {
+    async fn start(dir: &Path, engine: Engine, store: Store, indexed: bool) -> Self {
         let data_url = match store {
             Store::Local => format!("file://{}", dir.display()),
             Store::S3 => {
@@ -153,13 +162,17 @@ impl Cell {
                 format!("{}/{name}", root.trim_end_matches('/'))
             }
         };
-        let server = TestPgServer::start_in_dir_with_data_url(dir.to_path_buf(), &data_url)
+        let server =
+            TestPgServer::start_in_dir_with_data_url(dir.to_path_buf(), &data_url, |config| {
+                config.storage.optimization.enable_axis_indexes |= indexed;
+            })
             .await
             .expect("start server");
         Self {
             server,
             engine,
             store,
+            indexed,
             data_url,
             seen: Vec::new(),
         }
@@ -240,7 +253,11 @@ impl Cell {
     }
 
     pub async fn create(&self) {
-        self.create_table(TABLE, json!({})).await;
+        let more = match self.indexed {
+            true => json!({"index_configs": [{"algorithm": "hnsw", "is_primary": true}]}),
+            false => json!({}),
+        };
+        self.create_table(TABLE, more).await;
     }
 
     /// Create `table` of the cell's engine; `more` is added to the request.

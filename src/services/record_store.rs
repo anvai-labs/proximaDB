@@ -6247,6 +6247,93 @@ mod tests {
         );
     }
 
+    /// TD-FILT-ID-1: a scan of the segments may skip a block by a stored column's statistics
+    /// only where SQL reads that column from the record. The key column a table declares is the
+    /// record's id. Every other column is a property of the row, whatever it is named: a column
+    /// named `id` beside a key named `oid`, and one named `created_at`, which is not the record's
+    /// creation time. The filter is the coarse one the scan skips by; the predicate is the
+    /// row-exact one, which reads a column as SQL does.
+    #[tokio::test]
+    async fn object_store_scan_decides_a_condition_only_on_what_sql_reads() {
+        use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
+        use proximadb_iceberg_engine::IcebergObjectStoreBridge;
+
+        let bridge: Arc<dyn ObjectStoreBridge> =
+            Arc::new(IcebergObjectStoreBridge::from_url("memory://").unwrap());
+        let store = ObjectStoreVectorRecordStore::new(bridge);
+        let schema = table_of("vectors")
+            .with_workload_profile(CatalogWorkloadProfile::Vector)
+            .with_storage_specialization(CatalogStorageSpecialization::VectorAnn)
+            .with_primary_key(vec!["oid".to_string()]);
+        store
+            .write_mutations(
+                &schema,
+                vec![TableRecordMutation::new(
+                    TableRecordMutationKind::Upsert,
+                    props_record(
+                        "eng1",
+                        &key_of("vectors"),
+                        vec![
+                            ("id", ProximaValue::String("other".to_string())),
+                            ("created_at", ProximaValue::Int64(-100)),
+                        ],
+                    ),
+                )],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let text = |value: &str| Some(ProximaValue::String(value.to_string()));
+        // (the column, the value the filter asks, the property the row holds for it or `None`
+        // for the key column, whether the row matches as SQL reads it)
+        let questions: [(&str, serde_json::Value, Option<ProximaValue>, bool); 5] = [
+            (
+                "created_at",
+                serde_json::json!(-100),
+                Some(ProximaValue::Int64(-100)),
+                true,
+            ),
+            ("id", serde_json::json!("other"), text("other"), true),
+            ("id", serde_json::json!("nobody"), text("nobody"), false),
+            ("oid", serde_json::json!("eng1"), None, true),
+            ("oid", serde_json::json!("nobody"), None, false),
+        ];
+        for (column, value, property, row_matches) in questions {
+            let filter = FilterExpression::Comparison {
+                field: column.to_string(),
+                operator: ComparisonOperator::Equals,
+                value: value.clone(),
+            };
+            // The key column is the record's id; any other column is a property of the row.
+            let predicate = |record: &ProximaRecord| match &property {
+                None => value.as_str() == Some(record.oid.as_str()),
+                Some(asked) => matches!(record.props.get(column),
+                    Some(ProximaTreeNode::Value(found)) if found == asked),
+            };
+            let got = store
+                .scan_records_filtered(
+                    &schema,
+                    TableRecordScanRequest {
+                        filter: Some(filter.clone()),
+                        table_id: "vectors".to_string(),
+                        limit: None,
+                        include_vector: false,
+                        include_props: true,
+                    },
+                    Some(&predicate),
+                    None,
+                    #[cfg(feature = "abac-policy")]
+                    &ReadContext::system(SystemReadReason::Statistics, "record_store::tests"),
+                )
+                .await
+                .unwrap();
+            let ids: Vec<_> = got.iter().map(|record| record.oid.as_str()).collect();
+            let want: Vec<&str> = if row_matches { vec!["eng1"] } else { vec![] };
+            assert_eq!(ids, want, "{filter:?}");
+        }
+    }
+
     fn props_record(oid: &str, table: &str, props: Vec<(&str, ProximaValue)>) -> ProximaRecord {
         let mut tree = HashMap::new();
         for (key, value) in props {
