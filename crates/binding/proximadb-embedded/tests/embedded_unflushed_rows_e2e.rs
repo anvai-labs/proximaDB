@@ -118,6 +118,22 @@ fn act(role: &str) {
             }
             std::process::exit(0);
         }
+        "empty" => {
+            let db = open(dir);
+            db.create_collection("docs", 4, Some(engine))
+                .expect("create");
+            println!("SEEN {}", seen(&db));
+            db.close();
+            std::process::exit(0);
+        }
+        "count" => {
+            let db = open(dir);
+            let listed = db.list_collections().expect("list");
+            let counts: Vec<_> = listed.iter().map(|one| one.vector_count).collect();
+            println!("SEEN {counts:?}");
+            db.close();
+            std::process::exit(0);
+        }
         "try" => {
             let opened = open_as(dir, AccessMode::Exclusive).map(|_| ());
             println!("SEEN {:?}", opened.map_err(|error| error.to_string()));
@@ -422,6 +438,42 @@ fn a_reader_names_the_collections_it_does_not_show_in_full() {
             "{engine}"
         );
         assert_eq!(read(), "writes=false Ok(1) Ok(2) Ok(2) []", "{engine}");
+    }
+}
+
+/// A collection that was never written has no log folder: a read-only open opens and names
+/// nothing.
+#[test]
+fn a_reader_opens_a_collection_that_was_never_written() {
+    let test = "a_reader_opens_a_collection_that_was_never_written";
+    if let Ok(role) = std::env::var(ROLE) {
+        return act(&role);
+    }
+    for engine in ENGINES {
+        let (_dir, path) = data_dir();
+        run(test, format!("empty:{engine}:{path}"));
+        assert_eq!(
+            run(test, format!("reader:look:{path}")),
+            "writes=false Ok(1) Ok(0) Ok(0) []",
+            "{engine}"
+        );
+    }
+}
+
+/// The open that replays a log counts the rows it applied, as a flush does, once.
+#[test]
+fn a_replay_counts_the_rows_it_applied() {
+    let test = "a_replay_counts_the_rows_it_applied";
+    if let Ok(role) = std::env::var(ROLE) {
+        return act(&role);
+    }
+    for engine in ENGINES {
+        let (_dir, path) = data_dir();
+        run(test, format!("killed:{engine}:{path}"));
+        for start in 1..=2 {
+            let count = run(test, format!("count:{engine}:{path}"));
+            assert_eq!(count, "[2]", "{engine}, start {start}");
+        }
     }
 }
 
