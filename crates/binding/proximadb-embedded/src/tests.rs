@@ -2121,13 +2121,19 @@ mod tests {
         assert!(!temp.path().join("metadata/DATA_FORMAT").exists());
     }
 
+    /// An embedded database in a directory of its own, which lives as long as the first value.
+    fn a_new_database() -> (tempfile::TempDir, EmbeddedProximaDB) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = EmbeddedConfig::for_low_memory(dir.path().to_string_lossy().as_ref());
+        let db = EmbeddedProximaDB::new(config).expect("create embedded db");
+        (dir, db)
+    }
+
     /// `ALTER TABLE ... ADD COLUMN ... DEFAULT` fills the rows that are there, and a `UNIQUE`
     /// that those rows would break is refused, as in PostgreSQL.
     #[test]
     fn an_added_column_is_filled_in_the_rows_that_are_there() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let config = EmbeddedConfig::for_low_memory(temp_dir.path().to_string_lossy().as_ref());
-        let db = EmbeddedProximaDB::new(config).expect("create embedded db");
+        let (_dir, db) = a_new_database();
         let run = |sql: &str| db.execute_sql(sql, None, None);
         let rows = |sql: &str| serde_json::Value::Array(run(sql).expect(sql).rows);
         for sql in [

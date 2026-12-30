@@ -449,17 +449,25 @@ fn a_later_insert_and_flush_keep_the_older_vectors() {
     assert!(wrong.is_empty(), "want {kept}\n{}", wrong.join("\n"));
 }
 
-/// A read-only open changes nothing and names the collections whose vectors it does not show.
-#[test]
-fn a_reader_names_the_collections_it_does_not_show_in_full() {
-    let test = "a_reader_names_the_collections_it_does_not_show_in_full";
+/// Run `body` for each engine, with a data directory of its own. In a child process of `test`,
+/// do what the role names instead.
+fn on_each_engine(test: &str, body: impl Fn(&str, &str)) {
     if let Ok(role) = std::env::var(ROLE) {
         return act(&role);
     }
     for engine in ENGINES {
         let (_dir, path) = data_dir();
+        body(engine, &path);
+    }
+}
+
+/// A read-only open changes nothing and names the collections whose vectors it does not show.
+#[test]
+fn a_reader_names_the_collections_it_does_not_show_in_full() {
+    let test = "a_reader_names_the_collections_it_does_not_show_in_full";
+    on_each_engine(test, |engine, path| {
         run(test, format!("killed:{engine}:{path}"));
-        let log = log_files(path.as_ref());
+        let log = log_files(std::path::Path::new(path));
         let read = || run(test, format!("reader:look:{path}"));
         assert_eq!(
             read(),
@@ -467,7 +475,7 @@ fn a_reader_names_the_collections_it_does_not_show_in_full() {
             "{engine}"
         );
         assert_eq!(
-            log_files(path.as_ref()),
+            log_files(std::path::Path::new(path)),
             log,
             "{engine}: the log is as it was"
         );
@@ -477,7 +485,7 @@ fn a_reader_names_the_collections_it_does_not_show_in_full() {
             "{engine}"
         );
         assert_eq!(read(), "writes=false Ok(1) Ok(2) Ok(2) []", "{engine}");
-    }
+    });
 }
 
 /// A collection that was never written has no log folder: a read-only open opens and names
@@ -485,35 +493,27 @@ fn a_reader_names_the_collections_it_does_not_show_in_full() {
 #[test]
 fn a_reader_opens_a_collection_that_was_never_written() {
     let test = "a_reader_opens_a_collection_that_was_never_written";
-    if let Ok(role) = std::env::var(ROLE) {
-        return act(&role);
-    }
-    for engine in ENGINES {
-        let (_dir, path) = data_dir();
+    on_each_engine(test, |engine, path| {
         run(test, format!("empty:{engine}:{path}"));
         assert_eq!(
             run(test, format!("reader:look:{path}")),
             "writes=false Ok(1) Ok(0) Ok(0) []",
             "{engine}"
         );
-    }
+    });
 }
 
 /// The open that replays a log counts the rows it applied, as a flush does, once.
 #[test]
 fn a_replay_counts_the_rows_it_applied() {
     let test = "a_replay_counts_the_rows_it_applied";
-    if let Ok(role) = std::env::var(ROLE) {
-        return act(&role);
-    }
-    for engine in ENGINES {
-        let (_dir, path) = data_dir();
+    on_each_engine(test, |engine, path| {
         run(test, format!("killed:{engine}:{path}"));
         for start in 1..=2 {
             let count = run(test, format!("count:{engine}:{path}"));
             assert_eq!(count, "[2]", "{engine}, start {start}");
         }
-    }
+    });
 }
 
 /// A child process that is killed when it is dropped.
