@@ -157,6 +157,13 @@ ALLOWED: list[tuple[str, str, int, str]] = [
         "the embedded flush updates a collection's stats by the id the flush resolved",
     ),
     (
+        "crates/binding/proximadb-embedded/src/lib.rs",
+        "collection_service.<system entry>",
+        1,
+        "the embedded open replays the vector log before the first write and updates each "
+        "replayed collection's stats by the id the replay resolved",
+    ),
+    (
         "src/core/search/search_interface.rs",
         "get_collection_internal",
         1,
