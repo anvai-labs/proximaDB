@@ -5,6 +5,7 @@ use crate::proto::proximadb_v1::{
     DocFilterCondition, DocFilterOperator, DocIndexType, DocumentCollectionConfig, DocumentFilter,
     DocumentUpdate, IndexDefinition, SqlObject, SqlValue, UpdateOperation, sql_value,
 };
+use crate::storage::persistence::write_ahead_log::wal_operations::OBJECT_STORE_SEGMENT_BYTES;
 use crate::storage::traits::{
     CompactionParameters, CompactionResult, FlushParameters, FlushResult, StorageFormatStrategy,
     UnifiedStorageFormat,
@@ -1353,7 +1354,6 @@ async fn test_canonical_document_wal_recovery_replays_into_record_store() {
         )
         .await
         .expect("insert");
-    first.flush_wal().await.expect("flush wal");
     let wal_dir = format!("{}/document_wal", wal_base_path);
     let wal_files = std::fs::read_dir(&wal_dir)
         .expect("list document wal dir")
@@ -1488,7 +1488,6 @@ async fn test_canonical_document_wal_recovery_replays_deletes_into_record_store(
             .await
             .expect("delete")
     );
-    first.flush_wal().await.expect("flush wal");
     drop(first);
 
     let restarted_storage_engine: Arc<dyn UnifiedStorageFormat> = Arc::new(MockStorageEngine);
@@ -1879,15 +1878,15 @@ fn stored_segments(
 
 /// On an object store every durable document write uploads the whole current
 /// segment, so the document WAL there rolls at
-/// `DOCUMENT_WAL_OBJECT_STORE_SEGMENT_BYTES`, not the 64 MiB graph default.
+/// `OBJECT_STORE_SEGMENT_BYTES`, not the 64 MiB graph default.
 #[tokio::test]
 async fn the_object_store_document_wal_rolls_at_its_small_segment_size() {
     let (factory, store) = object_store_factory().await;
     let wal_path = "s3://bucket/metadata/document_wal";
-    let mut writer = open_document_wal_writer(wal_path, Some(factory.clone()))
+    let mut writer = UnifiedWALWriter::new_with_filesystem(wal_path.to_string(), factory.clone())
         .await
         .expect("writer");
-    let cap = DOCUMENT_WAL_OBJECT_STORE_SEGMENT_BYTES;
+    let cap = OBJECT_STORE_SEGMENT_BYTES;
     assert_eq!(writer.max_segment_size(), cap);
 
     let frames = 40;
@@ -1940,7 +1939,7 @@ async fn the_object_store_document_wal_rolls_at_its_small_segment_size() {
 async fn a_failed_object_store_document_write_is_not_persisted_later() {
     let (factory, store) = object_store_factory().await;
     let wal_path = "s3://bucket/metadata/document_wal";
-    let mut writer = open_document_wal_writer(wal_path, Some(factory.clone()))
+    let mut writer = UnifiedWALWriter::new_with_filesystem(wal_path.to_string(), factory.clone())
         .await
         .expect("writer");
     writer

@@ -151,6 +151,8 @@ pub use proximadb_observability_engine::{
 };
 
 #[cfg(test)]
+mod durable_write_tests;
+#[cfg(test)]
 mod query_tests;
 
 use anyhow::Result;
@@ -236,82 +238,8 @@ impl ObservabilityStorageOperations for ObservabilityService {
         namespace: &str,
         traces: Vec<crate::proto::proximadb_v1::TraceData>,
     ) -> Result<TraitIngestResult> {
-        use crate::observability::TraceSpan;
-
-        let start = std::time::Instant::now();
-        let mut ingested = 0u64;
-        let mut failed = 0u64;
-        let mut errors = Vec::new();
-
-        // TraceData in proto is a single span, convert and write
-        for trace_data in traces {
-            // Extract service name from attributes or use empty string
-            let service_name = trace_data
-                .attributes
-                .get("service.name")
-                .and_then(|v| v.value.as_ref())
-                .and_then(|v| match v {
-                    crate::proto::proximadb_v1::sql_value::Value::StringValue(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-
-            // Convert SqlValue attributes to String attributes
-            let attributes: std::collections::HashMap<String, String> = trace_data
-                .attributes
-                .iter()
-                .filter_map(|(k, v)| {
-                    v.value.as_ref().and_then(|val| match val {
-                        crate::proto::proximadb_v1::sql_value::Value::StringValue(s) => {
-                            Some((k.clone(), s.clone()))
-                        }
-                        crate::proto::proximadb_v1::sql_value::Value::Int64Value(i) => {
-                            Some((k.clone(), i.to_string()))
-                        }
-                        crate::proto::proximadb_v1::sql_value::Value::NumberValue(f) => {
-                            Some((k.clone(), f.to_string()))
-                        }
-                        crate::proto::proximadb_v1::sql_value::Value::BoolValue(b) => {
-                            Some((k.clone(), b.to_string()))
-                        }
-                        _ => None,
-                    })
-                })
-                .collect();
-
-            // Extract status code from SpanStatus message
-            let (status_code, status_message) = trace_data.status.map_or((0, String::new()), |s| {
-                (s.code, s.message.unwrap_or_default())
-            }); // 0 = Unset
-
-            let span = TraceSpan {
-                trace_id: trace_data.trace_id,
-                span_id: trace_data.span_id,
-                parent_span_id: trace_data.parent_span_id.unwrap_or_default(),
-                name: trace_data.name,
-                service_name,
-                start_time_ns: trace_data.start_time_ns,
-                end_time_ns: trace_data.end_time_ns,
-                attributes,
-                status: status_code,
-                status_message,
-            };
-
-            match self.storage().write_span(namespace, &span).await {
-                Ok(_) => ingested += 1,
-                Err(e) => {
-                    failed += 1;
-                    errors.push(e.to_string());
-                }
-            }
-        }
-
-        Ok(TraitIngestResult {
-            ingested,
-            failed,
-            errors,
-            processing_time_ms: start.elapsed().as_millis() as u64,
-        })
+        let result = ObservabilityService::ingest_traces(self, namespace, traces).await?;
+        Ok(to_trait_ingest_result(&result))
     }
 
     async fn query_logs(

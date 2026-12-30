@@ -67,13 +67,12 @@ mod td066_replay_scope_tests {
                 .expect("persistence configured")
                 .clone();
             // Mirror GraphOperationsService::flush_wal Step 2 ordering: marker
-            // BEFORE engine flush BEFORE snapshot — guarantees "snapshot exists
+            // BEFORE snapshot — guarantees "snapshot exists
             // ⟹ marker durable" so recovery can correlate them.
             persistence
                 .append_canonical_emission_marker(CHECKPOINT_LSN)
                 .await
                 .expect("marker");
-            engine.flush_wal().await.expect("flush engine wal");
             persistence
                 .save_snapshot(&engine, CHECKPOINT_LSN)
                 .await
@@ -84,7 +83,6 @@ mod td066_replay_scope_tests {
                     .await
                     .expect("create post");
             }
-            engine.flush_wal().await.expect("flush post frames");
         }
 
         // Phase 2 — recover into a fresh engine on the same paths.
@@ -142,7 +140,7 @@ mod td066_replay_scope_tests {
     /// every frame fits one 64 MB segment, so the marker shares segment 0 and
     /// nothing is reclaimed — but recovery must still yield all nodes with
     /// scoped replay. This guards the `flush_wal` Step-2 ordering
-    /// (marker → flush → snapshot → truncate) as an end-to-end no-op-safe path.
+    /// (marker → snapshot → truncate) as an end-to-end no-op-safe path.
     #[tokio::test]
     #[serial]
     async fn truncate_after_snapshot_preserves_recovery() {
@@ -180,7 +178,6 @@ mod td066_replay_scope_tests {
                 .append_canonical_emission_marker(CHECKPOINT_LSN)
                 .await
                 .expect("marker");
-            engine.flush_wal().await.expect("flush engine wal");
             persistence
                 .save_snapshot(&engine, CHECKPOINT_LSN)
                 .await
@@ -200,7 +197,6 @@ mod td066_replay_scope_tests {
                     .await
                     .expect("create post");
             }
-            engine.flush_wal().await.expect("flush post frames");
         }
 
         // Recover — truncation must not have removed anything needed.
@@ -303,7 +299,6 @@ mod read_after_restart_tests {
             e.create_edge(edge("n1|calls|n2", "n1", "n2"))
                 .await
                 .expect("edge");
-            e.flush_wal().await.expect("flush");
         }
 
         for restart in 1..=3u32 {
@@ -326,7 +321,6 @@ mod read_after_restart_tests {
                 "restart {restart}: exactly the 3 original frames replay; more means \
                  replay re-appended frames to the WAL on an earlier restart"
             );
-            e.flush_wal().await.expect("flush");
         }
     }
 
@@ -353,7 +347,6 @@ mod read_after_restart_tests {
                 .write_edge_operation(dup)
                 .await
                 .expect("duplicate frame");
-            e.flush_wal().await.expect("flush");
         }
 
         let e = engine(gid, &base_url).await;
@@ -709,7 +702,7 @@ mod read_after_restart_tests {
 #[cfg(test)]
 mod wal_segment_reclaim_tests {
     //! WAL-retention slice: with a small `PROXIMADB_GRAPH_WAL_SEGMENT_MB`,
-    //! the marker→flush→snapshot→truncate sequence (the same one
+    //! the marker→snapshot→truncate sequence (the same one
     //! `GraphOperationsService::flush_wal` runs under the canonical-replay
     //! scope) must actually reclaim whole WAL segments below the checkpoint
     //! marker — at the previous hardcoded 64MB segment size an embedded-scale
@@ -777,12 +770,11 @@ mod wal_segment_reclaim_tests {
                 .expect("edge");
 
             let persistence = engine.persistence().expect("persistence").clone();
-            // The flush_wal Step-2 sequence: marker → flush → snapshot → truncate.
+            // The flush_wal Step-2 sequence: marker → snapshot → truncate.
             persistence
                 .append_canonical_emission_marker(CHECKPOINT_LSN)
                 .await
                 .expect("marker");
-            engine.flush_wal().await.expect("flush");
             persistence
                 .save_snapshot(&engine, CHECKPOINT_LSN)
                 .await

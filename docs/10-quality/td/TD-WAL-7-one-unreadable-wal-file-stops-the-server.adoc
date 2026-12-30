@@ -63,13 +63,12 @@ The logs of graphs, documents, and logs and metrics follow the same rule. Before
 Now each of these stops the start (`UnifiedWALReader::scan_segment`, `recover_all_graphs`,
 `SharedServices::new`). An unreadable end of a local segment is what an interrupted write
 leaves and stops nothing; a checkpoint keeps that segment. Open: such an end can also be damage
-to an acknowledged last write, which only the warning shows. A flush that fails may leave such an
-end too; the writer then goes on in a new segment, and the reader applies an entry that is in
-both once (`flush_current_segment`, `read_all`). Tests:
+to an acknowledged last write, which only the warning shows. A write that fails may leave such an
+end too; the writer then goes on in a new segment (`write_frames`). Tests:
 `a_graph_that_was_not_recovered_keeps_its_nodes`,
 `a_damaged_entry_stops_the_start_and_its_segment_stays`,
 `damage_is_an_error_and_an_interrupted_write_is_not`,
-`a_flush_that_failed_on_a_full_disk_is_repeated_without_loss`, `every_operation_is_read_back`,
+`a_request_that_failed_on_a_full_disk_costs_no_other_write`, `every_operation_is_read_back`,
 `a_damaged_shared_log_stops_the_start`.
 
 A damaged line in a segment of the WAL manifest stops the start as well, and the error names the
@@ -94,8 +93,6 @@ Open as well, none a loss:
 * A length header that is damaged early in a large segment costs a read that tries every later byte.
 * A `SqlValue` in MessagePack is read only in the form the writer gives it, one value under the tag
   of its type; the older reader also took a bare value and a map of several keys.
-* The replay of logs and metrics writes each entry back and leaves the answer of that write out
-  (`ObservabilityStorage`).
 * A graph's snapshot: a failed listing of the snapshots folder, or a snapshot that cannot be loaded,
   was taken for "no snapshot" and the graph was replayed from what is left of its log, although the
   checkpoint had deleted the segments before the marker. It stops the start now. Tests:
@@ -121,6 +118,19 @@ it has when the catalog cannot list them, or when the older `graph_collections.j
 read. That file only matters for a server older than the catalog's list of graphs, and this
 version refuses the data directories of those; a new data directory beside older metadata on an
 object store can still meet it.
+
+== Open: a namespace of logs whose creation is lost
+
+The log of logs and metrics (`observability_wal`) stops the start at a write to a namespace it never
+made, instead of serving the other namespaces without that one's data: before 0.8.1 such a write was
+left out without a word, and a namespace that was not there after a restart was created again empty
+over its data. The test is `an_entry_of_the_log_that_cannot_be_applied_stops_the_open`. A write that
+sits behind its own namespace's delete in the log is not that case: it was never answered, and the
+start leaves it out with a line that names the namespace.
+
+Wanted: a way to start without that one namespace's data that keeps every other namespace's, so an
+operator whose segment with the creation is lost does not have to choose between putting a damaged
+segment back and removing the whole folder. Until then the page names those two.
 
 == Acceptance
 

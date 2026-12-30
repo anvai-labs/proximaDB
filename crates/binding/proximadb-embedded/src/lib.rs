@@ -3081,23 +3081,10 @@ impl EmbeddedProximaDB {
         None
     }
 
-    /// Flush every graph's WAL buffer to disk. Idempotent and best-effort.
-    ///
-    /// Graph writes land in `UnifiedWALWriter::current_segment_data`, an
-    /// in-memory buffer that reaches disk only on an explicit flush or a 64 MB
-    /// segment rotation. `UnifiedWALEntry::new` never sets `requires_fsync`, so
-    /// no graph write triggers the former, and a realistic code graph (93k
-    /// nodes / 177k edges) never reaches the latter. Nothing on the in-process
-    /// path called flush, so the buffer died with the process: measured before
-    /// this change, ingest reported 177,046 edges, `graph_stats` agreed,
-    /// `close()` returned cleanly, the WAL file on disk was 0 bytes, and a
-    /// fresh process saw `edges=0`. Total silent data loss (#1524).
-    ///
-    /// The server has always flushed here (`ProximaDB::stop`), but its loop is
-    /// gated on `self.multi_server` — the NETWORK object. Embedded is
-    /// deliberately port-free and never constructs one, so it inherited none of
-    /// the durability. Attaching a durability step to the network layer is what
-    /// let a transport choice decide whether data survives.
+    /// Checkpoint every graph (`GraphOperationsService::flush_wal`), as the server does when
+    /// it stops: the canonical checkpoint, the snapshot, and the buffer of a cold record
+    /// store. Idempotent and best-effort. The graph's own log needs no flush: a write is
+    /// durable in it before it answers success.
     ///
     /// Errors are logged rather than propagated: this runs from `close()` and
     /// from `Drop`, where raising is worse than warning, and one unflushable

@@ -435,9 +435,8 @@ async fn every_operation_is_read_back() -> anyhow::Result<()> {
     let path = folder.path().to_string_lossy().into_owned();
     let mut writer = UnifiedWALWriter::new(path.clone()).await?;
     for operation in &operations {
-        writer.append(operation.clone()).await?;
+        writer.append_durable(operation.clone()).await?;
     }
-    writer.flush().await?;
     let read = UnifiedWALReader::new(path).await?.read_all().await?;
     assert_eq!(read.len(), operations.len());
     Ok(())

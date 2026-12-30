@@ -132,9 +132,41 @@ without the manifest and only logged a warning.
 **Fixed (log entries with fields):** a log entry whose `fields` hold values is read back from the
 log like one without.
 
+**Changed (durability of graphs, time series, logs, metrics and traces):** when such a write has
+answered success, it is in the log on disk, or in the object store, as a document is.
+This holds for updates and deletes, for every API, and for every `sync_mode`: that setting is for
+the vector log only. A request is one flush, so send many rows in one request, with two exceptions: a REST
+request that writes many documents is one flush for each of them, and deleting a node with its edges is
+one flush for each (TD-WAL-9). Writers of one graph,
+and all writers of logs, metrics and traces, wait for each other's flush (TD-WAL-9). On an object
+store a segment of this log is at most 1 MiB, or one request.
+**Changed (cost of a single small write):** a log entry, a metric sample, a trace span, a time
+series point, a graph node or a graph edge that is sent on its own now waits for one disk sync
+before it is answered: on a local SSD about 6 ms instead of a fraction of a millisecond (measured on a
+loaded machine in a debug build), so a server process takes about 170 such single writes a second where it
+took thousands. Send many rows in one
+request: a request is one sync, and 1,000 log entries in one request take about 23 ms. Senders of
+one graph or of the logs wait for each other's sync; a shared sync is the first change of the next
+release (TD-WAL-9).
+
+* A write that the log does not take is an error, and is not read afterwards. For logs, metrics and
+  traces that is an error for the whole request, no longer a count in `failed`.
+* A namespace for logs and metrics is there after a restart: writes to it go on, and creating it
+  again is refused.
+* The query telemetry in the namespace `_proximadb_query` is in memory only.
+* REST writes the server's own store of logs and metrics. It had a store of its own, always in the
+  local data directory under `observability/`; nothing reads what a server before this change wrote there.
+  So SQL's `LOGS` function and the AQL log source read what REST wrote for the same tenant: an owner
+  reads its own line. TD-OBSSTORE-1 is resolved; TD-OBSSTORE-2 has what stays open.
+* A write that sits behind its namespace's delete in the log is left out at a start, with a line in the
+  log that names the namespace: it was never answered. A write to a namespace the log never made still
+  stops the start.
+* A graph node that holds a value of a declared unique constraint can be deleted: the request never
+  returned before.
+
 **Fixed (full disk):** after a write to the log of graphs, or of logs and metrics, that failed part
-way, the log goes on in a new file, so no entry follows a cut-off one. An entry that is in both
-files is applied once.
+way, the log goes on in a new file, so no entry follows a cut-off one. An entry that is in two files,
+as a server before this change wrote it after a failed flush, is applied once.
 
 **Fixed (vector search, SST with `dot_product`):** a search could leave out the best row. Rows
 in files had another score formula than rows in memory, so a flushed row could come before a

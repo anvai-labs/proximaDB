@@ -124,18 +124,38 @@ struct NamespaceState {
     total_events: u64,
 }
 
+impl NamespaceState {
+    fn new(config: ObservabilityNamespaceConfig) -> Self {
+        Self {
+            config,
+            created_at_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+            last_ingest_at_ns: None,
+            total_events: 0,
+        }
+    }
+
+    /// The state of the namespaces that the storage has from earlier runs.
+    fn of(stored: Vec<(String, ObservabilityNamespaceConfig)>) -> HashMap<String, Self> {
+        let stored = stored.into_iter();
+        stored
+            .map(|(name, config)| (name, Self::new(config)))
+            .collect()
+    }
+}
+
 impl ObservabilityService {
     /// Create a new observability service (legacy mode, uses internal partitioned storage)
     pub async fn new(storage: Arc<dyn ObservabilityStoragePort>) -> Result<Self> {
         let ingester = Arc::new(ObservabilityIngester::new(storage.clone()).await?);
         let query_engine = Arc::new(ObservabilityQueryEngine::new(storage.clone()));
 
+        let namespaces = NamespaceState::of(storage.namespaces().await);
         Ok(Self {
             ingester,
             query_engine,
             storage,
             observability_engine: None,
-            namespaces: RwLock::new(std::collections::HashMap::new()),
+            namespaces: RwLock::new(namespaces),
         })
     }
 
@@ -150,12 +170,13 @@ impl ObservabilityService {
         let ingester = Arc::new(ObservabilityIngester::new(storage.clone()).await?);
         let query_engine = Arc::new(ObservabilityQueryEngine::new(storage.clone()));
 
+        let namespaces = NamespaceState::of(storage.namespaces().await);
         Ok(Self {
             ingester,
             query_engine,
             storage,
             observability_engine: Some(engine),
-            namespaces: RwLock::new(std::collections::HashMap::new()),
+            namespaces: RwLock::new(namespaces),
         })
     }
 
@@ -178,19 +199,28 @@ impl ObservabilityService {
         // Store namespace state
         {
             let mut namespaces = self.namespaces.write().await;
-            namespaces.insert(
-                name.clone(),
-                NamespaceState {
-                    config,
-                    created_at_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
-                    last_ingest_at_ns: None,
-                    total_events: 0,
-                },
-            );
+            namespaces.insert(name.clone(), NamespaceState::new(config));
         }
 
         info!("Created observability namespace: {}", name);
         Ok(name)
+    }
+
+    /// Make the namespace one whose data is in memory only; create it if there is none. See
+    /// [`ObservabilityStoragePort::create_unlogged_namespace`].
+    pub async fn create_unlogged_namespace(
+        &self,
+        config: ObservabilityNamespaceConfig,
+    ) -> Result<()> {
+        let name = config.name.clone();
+        self.storage
+            .create_unlogged_namespace(&name, &config)
+            .await?;
+        let mut namespaces = self.namespaces.write().await;
+        namespaces
+            .entry(name)
+            .or_insert_with(|| NamespaceState::new(config));
+        Ok(())
     }
 
     /// Ingest a batch of logs
@@ -480,15 +510,13 @@ impl ObservabilityService {
         }
 
         let start = std::time::Instant::now();
-        let mut ingested = 0u64;
-        let mut failed = 0u64;
-        let mut errors = Vec::new();
+        let ingested;
 
         // TraceData in proto is a single span, convert and write
         if let Some(engine) = &self.observability_engine {
-            let ingested_count = engine.ingest_spans(namespace.to_string(), traces).await?;
-            ingested += ingested_count;
+            ingested = engine.ingest_spans(namespace.to_string(), traces).await?;
         } else {
+            let mut spans = Vec::with_capacity(traces.len());
             for trace_data in traces {
                 // Extract service name from attributes or use empty string
                 let service_name = trace_data
@@ -531,7 +559,7 @@ impl ObservabilityService {
                         (s.code, s.message.unwrap_or_default())
                     }); // 0 = Unset
 
-                let span = TraceSpan {
+                spans.push(TraceSpan {
                     trace_id: trace_data.trace_id,
                     span_id: trace_data.span_id,
                     parent_span_id: trace_data.parent_span_id.unwrap_or_default(),
@@ -542,16 +570,10 @@ impl ObservabilityService {
                     attributes,
                     status: status_code,
                     status_message,
-                };
-
-                match self.storage.write_span(namespace, &span).await {
-                    Ok(()) => ingested += 1,
-                    Err(e) => {
-                        failed += 1;
-                        errors.push(e.to_string());
-                    }
-                }
+                });
             }
+            ingested = spans.len() as u64;
+            self.storage.write_spans(namespace, spans).await?;
         }
 
         // Update namespace stats
@@ -566,8 +588,8 @@ impl ObservabilityService {
 
         Ok(IngestResult {
             ingested,
-            failed,
-            errors,
+            failed: 0,
+            errors: Vec::new(),
             processing_time_ms: start.elapsed().as_millis() as u64,
         })
     }

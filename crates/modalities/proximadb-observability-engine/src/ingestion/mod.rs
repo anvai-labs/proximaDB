@@ -70,7 +70,6 @@ impl ObservabilityIngester {
         format: Option<IngestionFormat>,
     ) -> Result<IngestResult> {
         let start = std::time::Instant::now();
-        let mut result = IngestResult::default();
 
         // Parse logs if raw format provided
         let parsed_logs = match format {
@@ -78,21 +77,9 @@ impl ObservabilityIngester {
             None => logs,
         };
 
-        // Write to storage
-        for log in parsed_logs {
-            match self.storage.write_log(namespace, &log).await {
-                Ok(_) => result.ingested += 1,
-                Err(e) => {
-                    result.failed += 1;
-                    if result.errors.len() < 10 {
-                        result.errors.push(e.to_string());
-                    }
-                }
-            }
-        }
-
-        result.processing_time_ms = start.elapsed().as_millis() as u64;
-        Ok(result)
+        let ingested = parsed_logs.len() as u64;
+        self.storage.write_logs(namespace, parsed_logs).await?;
+        Ok(ingested_since(start, ingested))
     }
 
     /// Ingest a batch of metrics
@@ -102,22 +89,10 @@ impl ObservabilityIngester {
         metrics: Vec<MetricSample>,
     ) -> Result<IngestResult> {
         let start = std::time::Instant::now();
-        let mut result = IngestResult::default();
 
-        for metric in metrics {
-            match self.storage.write_metric(namespace, &metric).await {
-                Ok(_) => result.ingested += 1,
-                Err(e) => {
-                    result.failed += 1;
-                    if result.errors.len() < 10 {
-                        result.errors.push(e.to_string());
-                    }
-                }
-            }
-        }
-
-        result.processing_time_ms = start.elapsed().as_millis() as u64;
-        Ok(result)
+        let ingested = metrics.len() as u64;
+        self.storage.write_metrics(namespace, metrics).await?;
+        Ok(ingested_since(start, ingested))
     }
 
     /// Get ingestion statistics
@@ -128,6 +103,14 @@ impl ObservabilityIngester {
             buffer_utilization: self.buffer.utilization(),
             num_workers: self.num_workers,
         }
+    }
+}
+
+fn ingested_since(start: std::time::Instant, ingested: u64) -> IngestResult {
+    IngestResult {
+        ingested,
+        processing_time_ms: start.elapsed().as_millis() as u64,
+        ..Default::default()
     }
 }
 

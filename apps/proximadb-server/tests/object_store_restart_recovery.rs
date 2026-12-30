@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use reqwest::Client;
 use serde_json::{Value, json};
 
+#[path = "support/every_kind.rs"]
+mod every_kind;
 mod support;
 
 fn write_config(path: &Path, data_dir: &Path, root: &str, ports: [u16; 4]) {
@@ -460,6 +462,35 @@ async fn catalog_wal_and_sst_survive_fresh_local_disks() -> anyhow::Result<()> {
     assert_recovered(&cold_sst.base_url, &helix_collection, "cold HELIX").await?;
     cold_sst.crash()?;
     Ok(())
+}
+
+/// An acknowledged write of any kind is there after a SIGKILL. The local folder is the same in
+/// each run, because the log of SQL rows is in it (TD-RELWAL-1); logs and metrics are not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PROXIMADB_OBJECT_STORE_URL (adls://Azurite, s3://MinIO, gs://fake-gcs, or real cloud)"]
+async fn every_kind_of_write_survives_a_sigkill_on_an_object_store() -> anyhow::Result<()> {
+    let base = std::env::var("PROXIMADB_OBJECT_STORE_URL")?;
+    let run = uuid::Uuid::new_v4().simple();
+    let root = format!("{}/every-kind/{run}", base.trim_end_matches('/'));
+    let temp = tempfile::tempdir()?;
+    let (data, config) = (temp.path().join("data"), temp.path().join("server.toml"));
+    std::fs::create_dir_all(&data)?;
+    let kinds = every_kind::EveryKind::new()?;
+
+    let server = ServerProcess::start(&root, &data, &config).await?;
+    kinds.first_run(&server.base_url).await?;
+    server.crash()?;
+    assert!(
+        !data.join("observability").exists(),
+        "logs in the local folder"
+    );
+    let server = ServerProcess::start(&root, &data, &config).await?;
+    kinds.second_run(&server.base_url).await?;
+    server.crash()?;
+    let server = ServerProcess::start(&root, &data, &config).await?;
+    let third = kinds.third_run(&server.base_url).await;
+    server.crash()?;
+    third
 }
 
 /// Deterministic splitmix64 (no `rand` dev-dep) — reproducible seed vectors.

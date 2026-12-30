@@ -1540,7 +1540,7 @@ before it prices a tenant whose objects sit in different classes (<<tiers>>).
       makes each acknowledged write durable before it returns (`append_durable`,
       `src/storage/persistence/write_ahead_log/wal_operations.rs:608`, called from
       `src/storage/document/service.rs:624`), and rotates a segment at 1 MiB on an object store
-      (`DOCUMENT_WAL_OBJECT_STORE_SEGMENT_BYTES`). (3) Server files that still have
+      (`OBJECT_STORE_SEGMENT_BYTES`). (3) Server files that still have
       no rule and come back unattributed with `KeyNamesNoTenant`:
       `.proximadb-durable-locations.json`, `rl_policy.json`, `route_cost_cells.json`,
       `primary_pods/registry.json`, the `pgwire/` directory and the server log, and — where

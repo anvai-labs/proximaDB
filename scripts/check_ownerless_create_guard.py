@@ -570,12 +570,6 @@ NOT_A_CREATION_PATH: dict[tuple[str, str, str, str], str] = {
     ): 'observability-engine namespace (a modality store): the REST handler tenant-qualifies the name',
     (
         'Catalog::create_namespace',
-        'src/network/shared_services.rs',
-        'new',
-        'observability_service',
-    ): "observability-engine namespace (a modality store): the server's own _proximadb_query namespace at boot; left as it is by step 14",
-    (
-        'Catalog::create_namespace',
         'src/observability/storage/mod.rs',
         'create_namespace',
         'self',

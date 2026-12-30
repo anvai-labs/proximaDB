@@ -287,10 +287,7 @@ impl BackupManager {
 
     /// Flush WAL to get consistent LSN for backup
     async fn flush_wal_for_backup(&self) -> Result<(u64, u64)> {
-        let mut wal_guard = self.wal_writer.lock().await;
-        if let Some(ref mut writer) = *wal_guard {
-            writer.flush().await?;
-
+        if self.wal_writer.lock().await.is_some() {
             // For now, use a dummy LSN range since current_lsn() doesn't exist
             // In production, this would query the WAL for its current position
             let current_lsn = 0u64;

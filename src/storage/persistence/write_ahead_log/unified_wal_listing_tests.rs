@@ -135,6 +135,35 @@ async fn a_truncation_with_a_failed_listing_is_an_error() -> Result<()> {
     Ok(())
 }
 
+/// The next write goes to another object: the failed one may still arrive, and would replace it.
+#[tokio::test]
+async fn a_write_after_a_failed_one_is_in_a_new_object() -> Result<()> {
+    let segment = |index| format!("{WAL}/{}", wal_segment_name(index));
+    for (fault, expected) in [
+        (Fault::BeforeWrite, nodes(&[(0, "a"), (3, "d")])),
+        // The store has it all, and only its answer was lost.
+        (
+            Fault::AfterWrite,
+            nodes(&[(0, "a"), (1, "b"), (2, "c"), (3, "d")]),
+        ),
+    ] {
+        let fixture = Fixture::new().await?;
+        let mut writer = writer(&fixture).await?;
+        writer.append_durable(node("a")).await?;
+        fixture.store.fail_once(fault, &segment(0));
+        let request = vec![node("b"), node("c")];
+        assert!(writer.append_all_durable(request).await.is_err());
+        fixture.store.assert_fault_delivered();
+        assert_eq!(writer.append_durable(node("d")).await?, 3);
+        assert_eq!(logged(&fixture).await?, expected);
+
+        let reader =
+            UnifiedWALReader::new_with_filesystem(WAL.to_string(), fixture.filesystem.clone());
+        assert_eq!(reader.read_segment(1).await?.len(), 1);
+    }
+    Ok(())
+}
+
 /// No folder is no segment, locally and on an object store.
 #[tokio::test]
 async fn a_log_that_was_never_written_is_empty() -> Result<()> {
@@ -246,10 +275,10 @@ forward_filesystem_impl! {
     }
 }
 
-/// Entries that a failed flush wrote in part are written again by the next one: each is
-/// replayed once, and the part that is there twice stops no start.
+/// What a failed request left of itself is in the log, or not: its caller knows only that it
+/// did not succeed. It is not written again, and it stops neither a later write nor a start.
 #[tokio::test]
-async fn a_flush_that_failed_on_a_full_disk_is_repeated_without_loss() -> Result<()> {
+async fn a_request_that_failed_on_a_full_disk_costs_no_other_write() -> Result<()> {
     let one = {
         let folder = tempfile::tempdir()?;
         let mut writer = UnifiedWALWriter::new(folder.path().to_string_lossy().into()).await?;
@@ -257,43 +286,37 @@ async fn a_flush_that_failed_on_a_full_disk_is_repeated_without_loss() -> Result
         std::fs::read(folder.path().join(wal_segment_name(0)))?.len()
     };
     for room in [0, 2, one - 1, one, one + 2, one * 2, one * 3 - 1, one * 3] {
-        // The next entry goes into the same segment, or finds it full.
-        for segment_size in [one * 10, one * 3] {
-            let case = format!("{room} of {} bytes, segments of {segment_size}", one * 3);
-            let folder = tempfile::tempdir()?;
-            let wal = format!("file://{}", folder.path().display());
-            let mut filesystem = FilesystemFactory::create(Default::default()).await?;
-            let disk = Arc::new(FullOnce {
-                disk: filesystem.get_filesystem(&wal)?,
-                room: Mutex::new(None),
-            });
-            filesystem.register_test_backend("file", disk.clone());
-            let filesystem = Arc::new(filesystem);
+        let case = format!("{room} of {} bytes", one * 3);
+        let folder = tempfile::tempdir()?;
+        let wal = format!("file://{}", folder.path().display());
+        let mut filesystem = FilesystemFactory::create(Default::default()).await?;
+        let disk = Arc::new(FullOnce {
+            disk: filesystem.get_filesystem(&wal)?,
+            room: Mutex::new(None),
+        });
+        filesystem.register_test_backend("file", disk.clone());
+        let filesystem = Arc::new(filesystem);
 
-            let open = || UnifiedWALWriter::new_with_filesystem(wal.clone(), filesystem.clone());
-            let mut writer = open().await?;
-            writer.set_max_segment_size_for_test(segment_size);
-            for name in ["a", "b", "c"] {
-                writer.append(node(name)).await?;
-            }
-            *disk.room.lock().expect("room") = Some(room);
-            assert!(writer.flush().await.is_err(), "{case}");
-            writer.append(node("d")).await?;
-            writer.flush().await?;
-            drop(writer);
+        let open = || UnifiedWALWriter::new_with_filesystem(wal.clone(), filesystem.clone());
+        let mut writer = open().await?;
+        writer.append_durable(node("before")).await?;
+        *disk.room.lock().expect("room") = Some(room);
+        let request = ["a", "b", "c"].map(node).to_vec();
+        assert!(writer.append_all_durable(request).await.is_err(), "{case}");
+        assert_eq!(writer.append_durable(node("after")).await?, 4, "{case}");
+        drop(writer);
 
-            let mut expected = nodes(&[(0, "a"), (1, "b"), (2, "c"), (3, "d")]);
-            for name in ["e", "f"] {
-                let read = logged_at(&wal, &filesystem).await;
-                assert_eq!(
-                    read.map_err(|e| format!("{case}: {e:#}")),
-                    Ok(expected.clone())
-                );
-                let next = expected.len() as u64;
-                let mut writer = open().await?;
-                assert_eq!(writer.append_durable(node(name)).await?, next, "{case}");
-                expected.push((next, name.to_string()));
-            }
+        let mut expected = nodes(&[(0, "before"), (1, "a"), (2, "b"), (3, "c")]);
+        expected.truncate(1 + room / one);
+        expected.push((4, "after".to_string()));
+        for name in ["next", "last"] {
+            let read = logged_at(&wal, &filesystem).await;
+            assert_eq!(
+                read.map_err(|e| format!("{case}: {e:#}")),
+                Ok(expected.clone())
+            );
+            let sequence = open().await?.append_durable(node(name)).await?;
+            expected.push((sequence, name.to_string()));
         }
     }
     Ok(())

@@ -1146,19 +1146,26 @@ impl OrionPersistence {
         Ok(())
     }
 
-    /// Write edge update operation to WAL
-    /// For updates, we write the full updated edge (upsert semantic)
-    pub async fn write_update_edge_operation(&self, edge: Edge) -> Result<()> {
+    /// Write edge update operation to WAL: the old edge goes and the new one comes, in one
+    /// frame. A replay leaves out a `CreateEdge` for an edge that is there.
+    pub async fn write_update_edge_operation(&self, edge: &Edge) -> Result<()> {
         if self.is_replaying() {
             return Ok(());
         }
         if let Some(ref wal_writer) = self.wal_writer {
             tracing::debug!("Writing update edge operation to WAL for edge: {}", edge.id);
 
-            // Use CreateEdge with upsert semantic - during recovery, this will overwrite existing edge
-            let graph_op = GraphOperation::CreateEdge {
-                graph_id: self.graph_id.clone(),
-                edge,
+            let graph_op = GraphOperation::BatchOperation {
+                operations: vec![
+                    GraphOperation::DeleteEdge {
+                        graph_id: self.graph_id.clone(),
+                        edge_id: edge.id.clone(),
+                    },
+                    GraphOperation::CreateEdge {
+                        graph_id: self.graph_id.clone(),
+                        edge: edge.clone(),
+                    },
+                ],
             };
 
             wal_writer
@@ -1233,20 +1240,6 @@ impl OrionPersistence {
                 })?;
         }
 
-        Ok(())
-    }
-
-    /// Flush WAL buffer to disk
-    /// This ensures all pending operations are persisted
-    pub async fn flush_wal(&self) -> Result<()> {
-        if let Some(ref wal_writer) = self.wal_writer {
-            wal_writer.lock().await.flush().await.map_err(|e| {
-                ProximaDBError::Storage(proximadb_kernel::error::StorageError::Serialization(
-                    e.to_string(),
-                ))
-            })?;
-            tracing::debug!("WAL flushed to disk for graph: {}", self.graph_id);
-        }
         Ok(())
     }
 
@@ -1394,6 +1387,9 @@ impl OrionPersistence {
         Box::pin(async move {
             match op {
                 GraphOperation::CreateNode { graph_id: _, node } => {
+                    // An update is logged as a `CreateNode` too: the old node leaves the
+                    // label and property indexes.
+                    engine.memory_pool.remove_node(&node.id);
                     engine.create_node(node).await?;
                 }
                 GraphOperation::CreateEdge { graph_id: _, edge } => {

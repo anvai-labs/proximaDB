@@ -21,11 +21,12 @@ pub mod traces;
 pub use partitioned::{PartitionTier, TierFlushResult};
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tokio::sync::{Mutex, RwLock};
-use tracing::info;
+use tracing::{info, warn};
 
 use self::traces::{TraceSpan, TraceSummary};
 use crate::proto::proximadb_v1::{LogEntry, MetricSample, ObservabilityNamespaceConfig};
@@ -80,7 +81,6 @@ pub struct ObservabilityStorage {
 /// Contains separate storage engines for logs, metrics, and traces.
 struct NamespaceStorage {
     /// Configuration
-    #[allow(dead_code)]
     config: ObservabilityNamespaceConfig,
     /// Partitioned log storage
     logs: partitioned::PartitionedStorage,
@@ -88,6 +88,24 @@ struct NamespaceStorage {
     metrics: metrics::MetricStorage,
     /// Trace storage
     traces: traces::TraceStorage,
+    /// False if the namespace and its data are in memory only.
+    logged: bool,
+}
+
+impl NamespaceStorage {
+    fn new(base_path: &str, name: &str, config: ObservabilityNamespaceConfig) -> Result<Self> {
+        let path = format!("{base_path}/observability/{name}");
+        Ok(Self {
+            config,
+            logs: partitioned::PartitionedStorage::new_for_namespace(
+                &format!("{path}/logs"),
+                name,
+            )?,
+            metrics: metrics::MetricStorage::new_for_namespace(&format!("{path}/metrics"), name)?,
+            traces: traces::TraceStorage::new_for_namespace(&format!("{path}/traces"), name)?,
+            logged: true,
+        })
+    }
 }
 
 impl ObservabilityStorage {
@@ -121,6 +139,25 @@ impl ObservabilityStorage {
         Ok(storage)
     }
 
+    /// The namespace a write of the log names, at this point of the replay. `None` for one the
+    /// log deleted before: that write sits behind its own namespace's delete, was never
+    /// answered, and is left out. It is counted in `dropped`.
+    fn kept<'a>(
+        namespaces: &'a HashMap<String, NamespaceStorage>,
+        deleted: &std::collections::HashSet<String>,
+        name: &str,
+        dropped: &mut std::collections::BTreeMap<String, u64>,
+    ) -> Result<Option<&'a NamespaceStorage>> {
+        match namespaces.get(name) {
+            Some(namespace) => Ok(Some(namespace)),
+            None if deleted.contains(name) => {
+                *dropped.entry(name.to_string()).or_default() += 1;
+                Ok(None)
+            }
+            None => Err(missing(name)),
+        }
+    }
+
     /// Recover state from WAL on startup
     async fn recover_from_wal(&mut self) -> Result<()> {
         info!(
@@ -133,91 +170,103 @@ impl ObservabilityStorage {
         let mut recovered_logs = 0u64;
         let mut recovered_metrics = 0u64;
         let mut recovered_namespaces = 0u64;
+        // A namespace the log deleted before this point of its replay, and the writes of the
+        // log that sit behind their own namespace's delete.
+        let mut deleted = std::collections::HashSet::new();
+        let mut dropped = std::collections::BTreeMap::<String, u64>::new();
 
         for entry in entries {
             if entry.is_observability_operation()
                 && let UnifiedWALOperation::ObservabilityOp(op) = entry.operation
             {
+                // Of a write: the storage it goes to, or `None` when the log deleted its
+                // namespace before it. That write was never answered: it is left out.
+                let named = op.written_namespace();
+                let held = if named.is_some() {
+                    Some(self.namespaces.read().await)
+                } else {
+                    None
+                };
+                let written_to = match (&held, named) {
+                    (Some(namespaces), Some(namespace)) => {
+                        Self::kept(namespaces, &deleted, namespace, &mut dropped)?
+                    }
+                    _ => None,
+                };
                 match op {
                     ObservabilityOperation::CreateNamespace {
                         namespace,
                         config_json,
                     } => {
-                        if let Ok(config) =
-                            serde_json::from_str::<ObservabilityNamespaceConfig>(&config_json)
+                        // An entry that cannot be applied stops the open: nothing of the
+                        // log is served without it.
                         {
-                            // Replay namespace creation (without WAL write)
-                            let namespace_path =
-                                format!("{}/observability/{}", self.base_path, namespace);
-                            let namespace_storage = NamespaceStorage {
-                                config: config.clone(),
-                                logs: partitioned::PartitionedStorage::new_for_namespace(
-                                    &format!("{}/logs", namespace_path),
-                                    &namespace,
-                                )?,
-                                metrics: metrics::MetricStorage::new_for_namespace(
-                                    &format!("{}/metrics", namespace_path),
-                                    &namespace,
-                                )?,
-                                traces: traces::TraceStorage::new_for_namespace(
-                                    &format!("{}/traces", namespace_path),
-                                    &namespace,
-                                )?,
-                            };
+                            let config =
+                                serde_json::from_str::<ObservabilityNamespaceConfig>(&config_json)
+                                    .with_context(|| {
+                                        format!(
+                                            "the namespace {namespace} of the log cannot be read"
+                                        )
+                                    })?;
+                            // Of two with one name the first has the data.
                             let mut namespaces = self.namespaces.write().await;
-                            namespaces.insert(namespace, namespace_storage);
+                            if let Entry::Vacant(free) = namespaces.entry(namespace) {
+                                let storage =
+                                    NamespaceStorage::new(&self.base_path, free.key(), config)?;
+                                free.insert(storage);
+                            }
                             recovered_namespaces += 1;
                         }
                     }
-                    ObservabilityOperation::WriteLog { namespace, log } => {
-                        let namespaces = self.namespaces.read().await;
-                        if let Some(ns) = namespaces.get(&namespace) {
-                            let _ = ns.logs.write(&log).await;
+                    ObservabilityOperation::WriteLog { log, .. } => {
+                        if let Some(ns) = written_to {
+                            ns.logs.write(&log).await?;
                             recovered_logs += 1;
                         }
                     }
-                    ObservabilityOperation::WriteLogs { namespace, logs } => {
-                        let namespaces = self.namespaces.read().await;
-                        if let Some(ns) = namespaces.get(&namespace) {
+                    ObservabilityOperation::WriteLogs { logs, .. } => {
+                        if let Some(ns) = written_to {
                             for log in logs {
-                                let _ = ns.logs.write(&log).await;
+                                ns.logs.write(&log).await?;
                                 recovered_logs += 1;
                             }
                         }
                     }
-                    ObservabilityOperation::WriteMetric { namespace, metric } => {
-                        let namespaces = self.namespaces.read().await;
-                        if let Some(ns) = namespaces.get(&namespace) {
-                            let _ = ns.metrics.write(&metric).await;
+                    ObservabilityOperation::WriteMetric { metric, .. } => {
+                        if let Some(ns) = written_to {
+                            ns.metrics.write(&metric).await?;
                             recovered_metrics += 1;
                         }
                     }
-                    ObservabilityOperation::WriteMetrics { namespace, metrics } => {
-                        let namespaces = self.namespaces.read().await;
-                        if let Some(ns) = namespaces.get(&namespace) {
+                    ObservabilityOperation::WriteMetrics { metrics, .. } => {
+                        if let Some(ns) = written_to {
                             for metric in metrics {
-                                let _ = ns.metrics.write(&metric).await;
+                                ns.metrics.write(&metric).await?;
                                 recovered_metrics += 1;
                             }
                         }
                     }
-                    ObservabilityOperation::WriteSpan {
-                        namespace,
-                        span_json,
-                    } => {
-                        let namespaces = self.namespaces.read().await;
-                        if let Some(ns) = namespaces.get(&namespace)
-                            && let Ok(span) = serde_json::from_str::<TraceSpan>(&span_json)
-                        {
-                            let _ = ns.traces.write(&span).await;
+                    ObservabilityOperation::WriteSpan { span_json, .. } => {
+                        let span = serde_json::from_str::<TraceSpan>(&span_json)
+                            .context("a span of the log cannot be read")?;
+                        if let Some(ns) = written_to {
+                            ns.traces.write(&span).await?;
                         }
                     }
                     ObservabilityOperation::DeleteNamespace { namespace } => {
                         let mut namespaces = self.namespaces.write().await;
                         namespaces.remove(&namespace);
+                        deleted.insert(namespace);
                     }
                 }
             }
+        }
+
+        for (namespace, writes) in &dropped {
+            warn!(
+                "the log holds {writes} write(s) of the namespace '{namespace}' behind its delete: \
+                 they were never answered and are left out"
+            );
         }
 
         info!(
@@ -227,136 +276,157 @@ impl ObservabilityStorage {
         Ok(())
     }
 
-    /// Write operation to WAL (if enabled)
-    async fn write_to_wal(&self, operation: ObservabilityOperation) -> Result<()> {
-        let mut wal_guard = self.wal_writer.lock().await;
-        if let Some(ref mut writer) = *wal_guard {
-            let wal_op = UnifiedWALOperation::ObservabilityOp(operation);
-            writer.append(wal_op).await?;
+    /// Write the operations of one request to the log with one flush. They are durable when
+    /// this returns; without a log they are not written.
+    async fn write_to_wal(&self, operations: Vec<ObservabilityOperation>) -> Result<()> {
+        if let Some(writer) = self.wal_writer.lock().await.as_mut() {
+            let operations = operations.into_iter();
+            let operations = operations.map(UnifiedWALOperation::ObservabilityOp);
+            writer.append_all_durable(operations.collect()).await?;
         }
         Ok(())
     }
 
-    /// Flush WAL to disk
-    pub async fn flush_wal(&self) -> Result<()> {
-        let mut wal_guard = self.wal_writer.lock().await;
-        if let Some(ref mut writer) = *wal_guard {
-            writer.flush().await?;
-        }
-        Ok(())
+    /// The namespace `name`, and whether what is written to it goes to the log. The caller
+    /// holds the namespaces as long as it writes: see [`Self::write_logs`].
+    fn logged<'a>(
+        namespaces: &'a HashMap<String, NamespaceStorage>,
+        name: &str,
+    ) -> Result<(&'a NamespaceStorage, bool)> {
+        let namespace = namespaces.get(name).ok_or_else(|| missing(name))?;
+        Ok((namespace, namespace.logged))
     }
 
-    /// Create a new namespace
+    /// Create a new namespace. An error if there is one of this name.
     pub async fn create_namespace(
         &self,
         name: &str,
         config: &ObservabilityNamespaceConfig,
     ) -> Result<()> {
         info!("Creating observability namespace: {}", name);
+        let taken = || anyhow::anyhow!("Namespace '{name}' already exists");
+        if self.namespaces.read().await.contains_key(name) {
+            return Err(taken());
+        }
+        let storage = NamespaceStorage::new(&self.base_path, name, config.clone())?;
 
-        // Write to WAL first
         let config_json =
             serde_json::to_string(config).context("Failed to serialize namespace config")?;
-        self.write_to_wal(ObservabilityOperation::CreateNamespace {
+        let operation = ObservabilityOperation::CreateNamespace {
             namespace: name.to_string(),
             config_json,
-        })
-        .await?;
-
-        let namespace_path = format!("{}/observability/{}", self.base_path, name);
-
-        let namespace_storage = NamespaceStorage {
-            config: config.clone(),
-            logs: partitioned::PartitionedStorage::new_for_namespace(
-                &format!("{}/logs", namespace_path),
-                name,
-            )?,
-            metrics: metrics::MetricStorage::new_for_namespace(
-                &format!("{}/metrics", namespace_path),
-                name,
-            )?,
-            traces: traces::TraceStorage::new_for_namespace(
-                &format!("{}/traces", namespace_path),
-                name,
-            )?,
         };
+        self.write_to_wal(vec![operation]).await?;
 
+        // Another request may have created it meanwhile. That one stays, here and in a replay.
+        match self.namespaces.write().await.entry(name.to_string()) {
+            Entry::Vacant(free) => {
+                free.insert(storage);
+                Ok(())
+            }
+            Entry::Occupied(_) => Err(taken()),
+        }
+    }
+
+    /// Make the namespace one whose data is in memory only; create it if there is none.
+    pub async fn create_unlogged_namespace(
+        &self,
+        name: &str,
+        config: &ObservabilityNamespaceConfig,
+    ) -> Result<()> {
+        let storage = NamespaceStorage::new(&self.base_path, name, config.clone())?;
         let mut namespaces = self.namespaces.write().await;
-        namespaces.insert(name.to_string(), namespace_storage);
-
+        let namespace = namespaces.entry(name.to_string()).or_insert(storage);
+        namespace.logged = false;
         Ok(())
     }
 
-    /// Delete a namespace
+    /// Every namespace, also those of earlier runs, with its configuration.
+    pub async fn namespaces(&self) -> Vec<(String, ObservabilityNamespaceConfig)> {
+        let namespaces = self.namespaces.read().await;
+        namespaces
+            .iter()
+            .map(|(name, namespace)| (name.clone(), namespace.config.clone()))
+            .collect()
+    }
+
+    /// Delete a namespace. The namespaces are held for writing from before the log write:
+    /// no write to the namespace is logged after its delete, so none is answered after it.
     pub async fn delete_namespace(&self, name: &str) -> Result<()> {
         info!("Deleting observability namespace: {}", name);
-
-        // Write to WAL first
-        self.write_to_wal(ObservabilityOperation::DeleteNamespace {
-            namespace: name.to_string(),
-        })
-        .await?;
-
-        // Remove from in-memory map
         let mut namespaces = self.namespaces.write().await;
-        namespaces
-            .remove(name)
-            .ok_or_else(|| anyhow::anyhow!("Namespace '{}' not found", name))?;
+        namespaces.get(name).ok_or_else(|| missing(name))?;
+        // Also of an unlogged one: it may be in the log from an earlier run.
+        let operation = ObservabilityOperation::DeleteNamespace {
+            namespace: name.to_string(),
+        };
+        self.write_to_wal(vec![operation]).await?;
+        namespaces.remove(name);
 
         info!("Deleted observability namespace: {}", name);
         Ok(())
     }
 
-    /// Write a log entry
-    pub async fn write_log(&self, namespace: &str, log: &LogEntry) -> Result<()> {
-        // Write to WAL first
-        self.write_to_wal(ObservabilityOperation::WriteLog {
-            namespace: namespace.to_string(),
-            log: log.clone(),
-        })
-        .await?;
-
-        let namespaces = self.namespaces.read().await;
-        let ns = namespaces
-            .get(namespace)
-            .ok_or_else(|| anyhow::anyhow!("Namespace '{}' not found", namespace))?;
-
-        ns.logs.write(log).await
+    /// Write log entries. They are all durable when this returns; after an error none of
+    /// them is read. The namespaces stay read from the look-up to the end: a delete holds them
+    /// for writing from before its own log write, so no write is logged behind it.
+    pub async fn write_logs(&self, namespace: &str, logs: Vec<LogEntry>) -> Result<()> {
+        // One entry for each: an entry of the log has a largest size.
+        let held = self.namespaces.read().await;
+        let (ns, logged) = Self::logged(&held, namespace)?;
+        if logged {
+            let operations = logs
+                .iter()
+                .map(|log| ObservabilityOperation::WriteLog {
+                    namespace: namespace.to_string(),
+                    log: log.clone(),
+                })
+                .collect();
+            self.write_to_wal(operations).await?;
+        }
+        ns.logs.write_batch(&logs).await?;
+        Ok(())
     }
 
-    /// Write a metric sample
-    pub async fn write_metric(&self, namespace: &str, metric: &MetricSample) -> Result<()> {
-        // Write to WAL first
-        self.write_to_wal(ObservabilityOperation::WriteMetric {
-            namespace: namespace.to_string(),
-            metric: metric.clone(),
-        })
-        .await?;
-
-        let namespaces = self.namespaces.read().await;
-        let ns = namespaces
-            .get(namespace)
-            .ok_or_else(|| anyhow::anyhow!("Namespace '{}' not found", namespace))?;
-
-        ns.metrics.write(metric).await
+    /// Write metric samples, as [`Self::write_logs`] does.
+    pub async fn write_metrics(&self, namespace: &str, metrics: Vec<MetricSample>) -> Result<()> {
+        let held = self.namespaces.read().await;
+        let (ns, logged) = Self::logged(&held, namespace)?;
+        if logged {
+            let operations = metrics
+                .iter()
+                .map(|metric| ObservabilityOperation::WriteMetric {
+                    namespace: namespace.to_string(),
+                    metric: metric.clone(),
+                })
+                .collect();
+            self.write_to_wal(operations).await?;
+        }
+        for metric in &metrics {
+            ns.metrics.write(metric).await?;
+        }
+        Ok(())
     }
 
-    /// Write a trace span
-    pub async fn write_span(&self, namespace: &str, span: &TraceSpan) -> Result<()> {
-        // Write to WAL first (serialize span to JSON)
-        let span_json = serde_json::to_string(span).context("Failed to serialize trace span")?;
-        self.write_to_wal(ObservabilityOperation::WriteSpan {
-            namespace: namespace.to_string(),
-            span_json,
-        })
-        .await?;
-
-        let namespaces = self.namespaces.read().await;
-        let ns = namespaces
-            .get(namespace)
-            .ok_or_else(|| anyhow::anyhow!("Namespace '{}' not found", namespace))?;
-
-        ns.traces.write(span).await
+    /// Write trace spans, as [`Self::write_logs`] does.
+    pub async fn write_spans(&self, namespace: &str, spans: Vec<TraceSpan>) -> Result<()> {
+        let held = self.namespaces.read().await;
+        let (ns, logged) = Self::logged(&held, namespace)?;
+        if logged {
+            let mut operations = Vec::with_capacity(spans.len());
+            for span in &spans {
+                operations.push(ObservabilityOperation::WriteSpan {
+                    namespace: namespace.to_string(),
+                    span_json: serde_json::to_string(span)
+                        .context("Failed to serialize trace span")?,
+                });
+            }
+            self.write_to_wal(operations).await?;
+        }
+        for span in &spans {
+            ns.traces.write(span).await?;
+        }
+        Ok(())
     }
 
     /// Query logs
@@ -370,7 +440,7 @@ impl ObservabilityStorage {
         let namespaces = self.namespaces.read().await;
         let ns = namespaces
             .get(namespace)
-            .ok_or_else(|| anyhow::anyhow!("Namespace '{}' not found", namespace))?;
+            .ok_or_else(|| missing(namespace))?;
 
         ns.logs.query(start_ns, end_ns, limit).await
     }
@@ -386,7 +456,7 @@ impl ObservabilityStorage {
         let namespaces = self.namespaces.read().await;
         let ns = namespaces
             .get(namespace)
-            .ok_or_else(|| anyhow::anyhow!("Namespace '{}' not found", namespace))?;
+            .ok_or_else(|| missing(namespace))?;
 
         ns.metrics.query(metric_name, start_ns, end_ns).await
     }
@@ -396,7 +466,7 @@ impl ObservabilityStorage {
         let namespaces = self.namespaces.read().await;
         let ns = namespaces
             .get(namespace)
-            .ok_or_else(|| anyhow::anyhow!("Namespace '{}' not found", namespace))?;
+            .ok_or_else(|| missing(namespace))?;
 
         ns.traces.query_by_trace_id(trace_id).await
     }
@@ -412,7 +482,7 @@ impl ObservabilityStorage {
         let namespaces = self.namespaces.read().await;
         let ns = namespaces
             .get(namespace)
-            .ok_or_else(|| anyhow::anyhow!("Namespace '{}' not found", namespace))?;
+            .ok_or_else(|| missing(namespace))?;
 
         ns.traces.query_by_time(start_ns, end_ns, limit).await
     }
@@ -429,7 +499,7 @@ impl ObservabilityStorage {
         let namespaces = self.namespaces.read().await;
         let ns = namespaces
             .get(namespace)
-            .ok_or_else(|| anyhow::anyhow!("Namespace '{}' not found", namespace))?;
+            .ok_or_else(|| missing(namespace))?;
 
         ns.traces
             .query_by_service(service, start_ns, end_ns, limit)
@@ -441,7 +511,7 @@ impl ObservabilityStorage {
         let namespaces = self.namespaces.read().await;
         let ns = namespaces
             .get(namespace)
-            .ok_or_else(|| anyhow::anyhow!("Namespace '{}' not found", namespace))?;
+            .ok_or_else(|| missing(namespace))?;
 
         // Calculate total bytes from logs, metrics, and traces
         let log_bytes = ns.logs.total_bytes().await;
@@ -455,6 +525,10 @@ impl ObservabilityStorage {
             total_bytes: log_bytes + metric_bytes + trace_bytes,
         })
     }
+}
+
+fn missing(namespace: &str) -> anyhow::Error {
+    anyhow::anyhow!("Namespace '{namespace}' not found")
 }
 
 /// Storage statistics — the `ObservabilityStorageStats` value type is defined
@@ -483,16 +557,28 @@ impl crate::observability::ObservabilityStoragePort for ObservabilityStorage {
         self.delete_namespace(name).await
     }
 
-    async fn write_log(&self, namespace: &str, log: &LogEntry) -> Result<()> {
-        self.write_log(namespace, log).await
+    async fn create_unlogged_namespace(
+        &self,
+        name: &str,
+        config: &ObservabilityNamespaceConfig,
+    ) -> Result<()> {
+        self.create_unlogged_namespace(name, config).await
     }
 
-    async fn write_metric(&self, namespace: &str, metric: &MetricSample) -> Result<()> {
-        self.write_metric(namespace, metric).await
+    async fn namespaces(&self) -> Vec<(String, ObservabilityNamespaceConfig)> {
+        self.namespaces().await
     }
 
-    async fn write_span(&self, namespace: &str, span: &TraceSpan) -> Result<()> {
-        self.write_span(namespace, span).await
+    async fn write_logs(&self, namespace: &str, logs: Vec<LogEntry>) -> Result<()> {
+        self.write_logs(namespace, logs).await
+    }
+
+    async fn write_metrics(&self, namespace: &str, metrics: Vec<MetricSample>) -> Result<()> {
+        self.write_metrics(namespace, metrics).await
+    }
+
+    async fn write_spans(&self, namespace: &str, spans: Vec<TraceSpan>) -> Result<()> {
+        self.write_spans(namespace, spans).await
     }
 
     async fn query_trace(&self, namespace: &str, trace_id: &str) -> Result<Vec<TraceSpan>> {
@@ -587,10 +673,9 @@ mod tests {
         storage
             .create_namespace("shop", &Default::default())
             .await?;
-        storage.write_log("shop", &log).await?;
+        storage.write_logs("shop", vec![log.clone()]).await?;
         // Without one after it, an entry that cannot be read is taken for a cut-off one.
-        storage.write_log("shop", &log).await?;
-        storage.flush_wal().await?;
+        storage.write_logs("shop", vec![log.clone()]).await?;
         drop(storage);
 
         let storage = ObservabilityStorage::new_with_wal(&base).await?;

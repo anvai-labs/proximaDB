@@ -393,12 +393,23 @@ impl super::GraphOperationsService {
             ));
         }
         let engine = self.get_existing_graph_engine(graph_id).await?;
-        if let Some(node) = engine.get_node(id)? {
-            self.unregister_node_from_unique_constraints(graph_id, &node);
-            self.unregister_node_from_multi_unique_constraints(graph_id, &node);
-        }
-        let deleted = crate::graph::engines::GraphEngine::delete_node(&*engine, id).await?;
-        if deleted.is_some() {
+        self.delete_node_logged(&engine, graph_id, id).await
+    }
+
+    /// A node's delete, for the plain delete and the one that detaches its edges: the log
+    /// write first, then the node leaves its unique-value indexes and its canonical record
+    /// goes. A node whose delete the log did not take is still there, and stays known to its
+    /// constraints.
+    async fn delete_node_logged(
+        &self,
+        engine: &crate::graph::engines::GraphEngineImpl,
+        graph_id: &str,
+        id: &NodeId,
+    ) -> Result<Option<Arc<Node>>> {
+        let deleted = crate::graph::engines::GraphEngine::delete_node(engine, id).await?;
+        if let Some(node) = &deleted {
+            self.unregister_node_from_unique_constraints(graph_id, node);
+            self.unregister_node_from_multi_unique_constraints(graph_id, node);
             self.delete_canonical_node_record(graph_id, id).await?;
         }
         Ok(deleted)
@@ -441,15 +452,7 @@ impl super::GraphOperationsService {
                 }
             }
         }
-        if let Some(node) = engine.get_node(id)? {
-            self.unregister_node_from_unique_constraints(graph_id, &node);
-            self.unregister_node_from_multi_unique_constraints(graph_id, &node);
-        }
-        let deleted = crate::graph::engines::GraphEngine::delete_node(&*engine, id).await?;
-        if deleted.is_some() {
-            self.delete_canonical_node_record(graph_id, id).await?;
-        }
-        Ok(deleted)
+        self.delete_node_logged(&engine, graph_id, id).await
     }
 
     // ===== Unique constraints (single-field) =====
@@ -511,11 +514,9 @@ impl super::GraphOperationsService {
                     && let Some(val) = node.properties.get(cprop)
                 {
                     let k = super::index_key_for_value(val);
-                    if let Some(existing) = map.get(&k)
-                        && existing.value() == &node.id
-                    {
-                        map.remove(&k);
-                    }
+                    // One step: a read reference kept across the removal would wait for
+                    // itself, and the delete would never return.
+                    map.remove_if(&k, |_, existing| existing == &node.id);
                 }
             }
         }

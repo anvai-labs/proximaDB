@@ -103,7 +103,6 @@ pub use proximadb_runtime::bootstrap_config::{
 
 // SharedServices extracted to src/network/shared_services.rs
 // All existing call sites using `crate::network::multi_server::SharedServices` continue to work.
-use crate::network::shared_services::shared_store_not_opened;
 pub use crate::network::shared_services::{ServiceProfile, SharedServices};
 
 /// Concrete Tower layer stack applied to every Tonic gRPC server builder.
@@ -1229,14 +1228,6 @@ impl MultiServer {
         &self,
         services: &SharedServices,
     ) -> Result<crate::network::rest::server::RestServerPorts> {
-        let obs_base_path = self.config.data_dir.join("observability");
-        let obs_path_str = obs_base_path.to_string_lossy().to_string();
-        let obs_storage = crate::observability::ObservabilityStorage::new_with_wal(&obs_path_str)
-            .await
-            .map_err(|error| shared_store_not_opened("logs, metrics and traces", &error))?;
-        let obs_service =
-            Arc::new(crate::observability::ObservabilityService::new(Arc::new(obs_storage)).await?);
-
         let graph_port: Arc<dyn proximadb_runtime::GraphPort> =
             Arc::new(crate::network::grpc::GraphServiceImpl::with_adapter(
                 services.graph_service.clone(),
@@ -1244,9 +1235,10 @@ impl MultiServer {
                 services.query_adapter(),
             ));
         let doc_port: Arc<dyn proximadb_runtime::DocumentPort> = services.document_service.clone();
-        let obs_port: Arc<dyn proximadb_runtime::ObservabilityPort> = Arc::new(
-            crate::network::grpc::ObservabilityServiceImpl::new(obs_service),
-        );
+        let obs_port: Arc<dyn proximadb_runtime::ObservabilityPort> =
+            Arc::new(crate::network::grpc::ObservabilityServiceImpl::new(
+                services.observability_service.clone(),
+            ));
 
         Ok(crate::network::rest::server::RestServerPorts {
             doc_port: Some(doc_port),

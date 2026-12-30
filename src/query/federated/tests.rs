@@ -3082,9 +3082,9 @@ async fn a_document_source_asks_the_store_for_what_the_statement_can_use() {
 
 /// TD-FEDCAP-1: a log source reads 1,000 rows of the last hour and no more, and the store's call
 /// has no offset and no cursor. Red on 2026-12-28 with 1,001 rows: 1,000 came back. The row is in
-/// TD-OBSSTORE-1; until it is fixed the test is run only with `--run-ignored`.
+/// TD-OBSSTORE-2; until it is fixed the test is run only with `--run-ignored`.
 #[tokio::test]
-#[ignore = "TD-FEDCAP-1: the log source reads one page of 1,000 rows (TD-OBSSTORE-1)"]
+#[ignore = "TD-FEDCAP-1: the log source reads one page of 1,000 rows (TD-OBSSTORE-2)"]
 async fn a_log_source_is_read_to_the_end_of_what_the_statement_needs() {
     let logs: Vec<LogEntry> = (0..1_001)
         .map(|i| LogEntry {
