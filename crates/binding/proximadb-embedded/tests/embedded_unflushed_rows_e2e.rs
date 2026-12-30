@@ -495,6 +495,10 @@ fn a_reader_opens_a_collection_that_was_never_written() {
     let test = "a_reader_opens_a_collection_that_was_never_written";
     on_each_engine(|engine, path| {
         run(test, format!("empty:{engine}:{path}"));
+        assert!(
+            log_files(std::path::Path::new(path)).is_empty(),
+            "{engine}: the collection has no log"
+        );
         assert_eq!(
             run(test, format!("reader:look:{path}")),
             "writes=false Ok(1) Ok(0) Ok(0) []",

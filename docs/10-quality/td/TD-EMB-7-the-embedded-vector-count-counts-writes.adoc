@@ -1,0 +1,30 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-EMB-7: the vector count of the embedded library counts writes, not rows
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-30)
+| Priority | **P2**: a count that `list_collections` reports and the optimizer reads as zero or not.
+| Component | `crates/binding/proximadb-embedded/src/lib.rs` (the count after a flush and after a replay)
+| Relates to | TD-EMB-4
+|===
+
+== Problem
+
+A flush adds the number of rows it was handed to the collection's count, and the replay at an open
+does the same. By reading, an update of a flushed row is counted twice, a row inserted and deleted
+before a flush counts one, and the delete of a flushed row adds one instead of taking one away.
+
+Also by reading: since the embedded DDL service has the row store, `DROP TABLE` in the embedded
+library logs a warning that the record store does not support dropping a table's records.
+
+By reading: the writes of the vector API (`insert`, `upsert`, REST and gRPC record writes) into a
+table's collection do not take the table lock, so one of them during an `ALTER TABLE` that fills the
+rows can be overwritten by the older row, or keep `NULL`. In the server too.
+
+== Acceptance
+
+The count is the number of live rows after inserts, updates and deletes, over a flush and over a
+replay, with a test; the drop logs no warning.

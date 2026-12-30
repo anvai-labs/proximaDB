@@ -15,8 +15,8 @@
   TD-PGOLTP-5. A column's own name and a subquery are refused in PostgreSQL too.
 . **The time is the statement's**, not the transaction's, which PostgreSQL uses.
 . **`ADD COLUMN` rewrites each row** in memory and in the log, as the removal of a dropped column's values does. The embedded library
-  makes its DDL service without the row store: there the rows still read NULL. By reading, so do rows that
-  exist only in a published or imported Parquet copy. Over REST and gRPC an `ALTER TABLE` that would fill the rows with an added column's DEFAULT
+  does the same, under the same table lock. By reading, rows that
+  exist only in a published or imported Parquet copy still read NULL. Over REST and gRPC an `ALTER TABLE` that would fill the rows with an added column's DEFAULT
   is refused with `0A000` in 0.8.1, with a message that says it works over the PostgreSQL protocol
   (TD-DDL-1). MCP reaches no DDL: its port refuses every write.
 . **`ADD COLUMN … NOT NULL` without a DEFAULT** on a table with rows is accepted; PostgreSQL answers `23502`.
