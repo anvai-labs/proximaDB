@@ -726,6 +726,63 @@ pub fn resolve_filter_literal(props: &ProximaTree, field: &str) -> Option<serde_
     resolve_proxima_value(props, field).map(|value| proxima_value_to_filter_literal(value.as_ref()))
 }
 
+/// The literal a caller's filter reads for `field` on one row: what
+/// [`resolve_filter_literal`] reads in the properties and, where no property has the name,
+/// one of the record's own fields (`id`, `oid`, `tenant_id`:
+/// [`proximadb_records::identity_field`]). A property that has the name wins whatever it
+/// holds: one that holds an object is read as no comparable value, not passed over for the
+/// record's field. This is the one rule for those fields: every place that evaluates a
+/// caller's filter on a row reads it from here.
+pub fn row_filter_literal(
+    props: &ProximaTree,
+    oid: &str,
+    tenant_id: &str,
+    field: &str,
+) -> Option<serde_json::Value> {
+    if props.contains_key(field) {
+        return resolve_filter_literal(props, field);
+    }
+    proximadb_records::identity_field(oid, tenant_id, field)
+        .map(serde_json::Value::from)
+        .or_else(|| resolve_filter_literal(props, field))
+}
+
+/// Whether `name` is one of the fields of the record's own that a filter can read beside
+/// the properties ([`proximadb_records::ProximaRecord::IDENTITY_FIELDS`]), by its name as
+/// written: a path like `id.x` is not one.
+pub fn is_identity_field(name: &str) -> bool {
+    proximadb_records::ProximaRecord::IDENTITY_FIELDS.contains(&name)
+}
+
+/// Whether any comparison of `expr` reads a field of the record's own. A summary built from
+/// the properties alone (a prune statistic, a filter column) does not see what such a
+/// comparison reads on a row without the property, so it must not decide for it.
+pub fn names_identity_field(expr: &FilterExpression) -> bool {
+    filter_fields(expr).into_iter().any(is_identity_field)
+}
+
+/// A caller's filter on one row, given as a record's properties, its id and its tenant.
+pub fn evaluate_filter_on_row(
+    expr: &FilterExpression,
+    props: &ProximaTree,
+    oid: &str,
+    tenant_id: &str,
+) -> bool {
+    evaluate_filter_resolved(expr, &|field| {
+        row_filter_literal(props, oid, tenant_id, field)
+    })
+}
+
+/// A caller's filter on one record: [`evaluate_filter_proxima`] on its properties, and a
+/// field of the record's own where no property has the name. A security predicate is not a
+/// caller's filter: it keeps to the properties, on the type-strict walks below.
+pub fn evaluate_filter_on_record(
+    expr: &FilterExpression,
+    record: &proximadb_records::ProximaRecord,
+) -> bool {
+    evaluate_filter_on_row(expr, &record.props, &record.oid, &record.tenant_id)
+}
+
 /// Every field a filter's comparisons read, sorted and deduplicated. A
 /// filter with no comparisons (e.g. an empty `And`) reads none.
 pub fn filter_fields(expr: &FilterExpression) -> Vec<&str> {
@@ -852,19 +909,49 @@ pub fn evaluate_filter_proxima_strict(
     expr: &FilterExpression,
     props: &ProximaTree,
 ) -> Result<bool, FilterEvalError> {
+    evaluate_filter_strict_with(expr, &|field| resolve_proxima_value(props, field))
+}
+
+/// The fail-loud walk of [`evaluate_filter_proxima_strict`] on one row whose fields are read
+/// as [`row_filter_literal`] reads them: a property by its name, else a field of the record's
+/// own. A field of the record's own is never missing.
+pub fn evaluate_filter_on_row_strict(
+    expr: &FilterExpression,
+    props: &ProximaTree,
+    oid: &str,
+    tenant_id: &str,
+) -> Result<bool, FilterEvalError> {
+    evaluate_filter_strict_with(expr, &|field| {
+        // The precedence of [`row_filter_literal`]: a property that has the name is
+        // read, whatever it holds.
+        if props.contains_key(field) {
+            return resolve_proxima_value(props, field);
+        }
+        proximadb_records::identity_field(oid, tenant_id, field)
+            .map(|value| Cow::Owned(ProximaValue::String(value.to_string())))
+            .or_else(|| resolve_proxima_value(props, field))
+    })
+}
+
+/// [`evaluate_filter_proxima_strict`] over `resolve`: the fail-loud walk, with the fields
+/// read as `resolve` reads them.
+fn evaluate_filter_strict_with<'a>(
+    expr: &FilterExpression,
+    resolve: &dyn Fn(&str) -> Option<Cow<'a, ProximaValue>>,
+) -> Result<bool, FilterEvalError> {
     match expr {
         FilterExpression::And(exprs) => {
             // Non-short-circuit: evaluate every child so a MissingField in a later arm surfaces.
             let mut acc = true;
             for e in exprs {
-                acc &= evaluate_filter_proxima_strict(e, props)?;
+                acc &= evaluate_filter_strict_with(e, resolve)?;
             }
             Ok(acc)
         }
         FilterExpression::Or(exprs) => {
             let mut pending: Option<FilterEvalError> = None;
             for e in exprs {
-                match evaluate_filter_proxima_strict(e, props) {
+                match evaluate_filter_strict_with(e, resolve) {
                     Ok(true) => return Ok(true),
                     Ok(false) => {}
                     Err(e) => pending = pending.or(Some(e)),
@@ -887,12 +974,11 @@ pub fn evaluate_filter_proxima_strict(
                         | ComparisonOperator::Exists
                         | ComparisonOperator::NotExists
                 )
-                && proximadb_records::tree_get(props, field)
-                    .is_none_or(|pv| matches!(pv, ProximaValue::Null))
+                && resolve(field).is_none_or(|pv| matches!(pv.as_ref(), ProximaValue::Null))
             {
                 Ok(false)
             } else {
-                Ok(!evaluate_filter_proxima_strict(e, props)?)
+                Ok(!evaluate_filter_strict_with(e, resolve)?)
             }
         }
         FilterExpression::Comparison {
@@ -901,16 +987,20 @@ pub fn evaluate_filter_proxima_strict(
             value,
         } => match operator {
             // Null tests are decided by presence (SQL: an absent field IS NULL) — never an error.
-            ComparisonOperator::IsNull => Ok(resolve_proxima_value(props, field)
-                .is_none_or(|pv| matches!(pv.as_ref(), ProximaValue::Null))),
-            ComparisonOperator::IsNotNull => Ok(resolve_proxima_value(props, field)
-                .is_some_and(|pv| !matches!(pv.as_ref(), ProximaValue::Null))),
+            ComparisonOperator::IsNull => {
+                Ok(resolve(field).is_none_or(|pv| matches!(pv.as_ref(), ProximaValue::Null)))
+            }
+            ComparisonOperator::IsNotNull => {
+                Ok(resolve(field).is_some_and(|pv| !matches!(pv.as_ref(), ProximaValue::Null)))
+            }
             // Presence tests share the null tests' absence-aware semantics.
-            ComparisonOperator::NotExists => Ok(resolve_proxima_value(props, field)
-                .is_none_or(|pv| matches!(pv.as_ref(), ProximaValue::Null))),
-            ComparisonOperator::Exists => Ok(resolve_proxima_value(props, field)
-                .is_some_and(|pv| !matches!(pv.as_ref(), ProximaValue::Null))),
-            _ => match resolve_proxima_value(props, field) {
+            ComparisonOperator::NotExists => {
+                Ok(resolve(field).is_none_or(|pv| matches!(pv.as_ref(), ProximaValue::Null)))
+            }
+            ComparisonOperator::Exists => {
+                Ok(resolve(field).is_some_and(|pv| !matches!(pv.as_ref(), ProximaValue::Null)))
+            }
+            _ => match resolve(field) {
                 Some(pv) => Ok(compare_proxima_op(pv.as_ref(), operator, value)),
                 None => Err(FilterEvalError::MissingField {
                     field: field.clone(),
@@ -2263,22 +2353,24 @@ where
 {
     evaluate_filter_resolved_type_strict_tri(expr, resolve).unwrap_or(false)
 }
+/// One comparison, as the test modules below build them.
+#[cfg(test)]
+fn comparison(
+    field: &str,
+    operator: ComparisonOperator,
+    value: serde_json::Value,
+) -> FilterExpression {
+    FilterExpression::Comparison {
+        field: field.to_string(),
+        operator,
+        value,
+    }
+}
+
 #[cfg(test)]
 mod type_strict_walker_tests {
     use super::*;
     use serde_json::json;
-
-    fn cmp(
-        field: &str,
-        operator: ComparisonOperator,
-        value: serde_json::Value,
-    ) -> FilterExpression {
-        FilterExpression::Comparison {
-            field: field.to_string(),
-            operator,
-            value,
-        }
-    }
 
     fn admits(expr: &FilterExpression, row: &serde_json::Value) -> bool {
         evaluate_filter_resolved_type_strict(expr, &|f| row.get(f).cloned())
@@ -2295,8 +2387,8 @@ mod type_strict_walker_tests {
         let row_null = json!({"dept": null});
         let row_set = json!({"dept": "eng"});
 
-        let not_exists = cmp("dept", ComparisonOperator::NotExists, json!(null));
-        let exists = cmp("dept", ComparisonOperator::Exists, json!(null));
+        let not_exists = comparison("dept", ComparisonOperator::NotExists, json!(null));
+        let exists = comparison("dept", ComparisonOperator::Exists, json!(null));
 
         assert!(admits(&not_exists, &row_empty));
         assert!(admits(&not_exists, &row_null));
@@ -2309,22 +2401,22 @@ mod type_strict_walker_tests {
     #[test]
     fn regex_is_string_class_gated_on_the_strict_walker() {
         let row = json!({"name": "alice", "level": 3});
-        let re_str = cmp("name", ComparisonOperator::Regex, json!("^al.*$"));
-        let re_cross_class = cmp("level", ComparisonOperator::Regex, json!("^3$"));
+        let re_str = comparison("name", ComparisonOperator::Regex, json!("^al.*$"));
+        let re_cross_class = comparison("level", ComparisonOperator::Regex, json!("^3$"));
 
         // same-class strings: the predicate evaluates
         assert!(admits(&re_str, &row));
         // number-vs-string-pattern: cross-class ⇒ UNKNOWN ⇒ deny
         assert!(!admits(&re_cross_class, &row));
         // absent field ⇒ UNKNOWN ⇒ deny
-        let re_absent = cmp("missing", ComparisonOperator::Regex, json!(".*"));
+        let re_absent = comparison("missing", ComparisonOperator::Regex, json!(".*"));
         assert!(!admits(&re_absent, &row));
     }
 
     #[test]
     fn a_clearance_gate_no_longer_admits_a_string_valued_record() {
         // The end-to-end shape of TF-2 §1.4's ClassificationBased case.
-        let policy = cmp(
+        let policy = comparison(
             "clearance",
             ComparisonOperator::GreaterThanOrEqual,
             json!(3),
@@ -2345,10 +2437,10 @@ mod type_strict_walker_tests {
     fn absence_is_handled_exactly_as_in_the_permissive_walker() {
         let row = json!({ "other": 1 });
         for expr in [
-            cmp("dept", ComparisonOperator::Equals, json!("eng")),
-            cmp("dept", ComparisonOperator::GreaterThan, json!(3)),
-            cmp("dept", ComparisonOperator::IsNull, json!(null)),
-            cmp("dept", ComparisonOperator::IsNotNull, json!(null)),
+            comparison("dept", ComparisonOperator::Equals, json!("eng")),
+            comparison("dept", ComparisonOperator::GreaterThan, json!(3)),
+            comparison("dept", ComparisonOperator::IsNull, json!(null)),
+            comparison("dept", ComparisonOperator::IsNotNull, json!(null)),
         ] {
             assert_eq!(
                 admits(&expr, &row),
@@ -2363,12 +2455,12 @@ mod type_strict_walker_tests {
         // FA-a lowers `Not(P)` as `And([Not(P), IsNotNull(f)])`. Together with
         // strict comparison that closes both the absence axis and the type axis.
         let guarded = FilterExpression::And(vec![
-            FilterExpression::Not(Box::new(cmp(
+            FilterExpression::Not(Box::new(comparison(
                 "clearance",
                 ComparisonOperator::Equals,
                 json!(3),
             ))),
-            cmp("clearance", ComparisonOperator::IsNotNull, json!(null)),
+            comparison("clearance", ComparisonOperator::IsNotNull, json!(null)),
         ]);
 
         assert!(!admits(&guarded, &json!({})), "absent field excluded");
@@ -2387,7 +2479,7 @@ mod type_strict_walker_tests {
         // Finding 2: `Not(Equals(owner, "u/alice"))` admitted {owner: 42} because
         // Equals (cross-class) was false and `!false` admitted. The permissive
         // walker still admits; the strict walker must deny.
-        let policy = FilterExpression::Not(Box::new(cmp(
+        let policy = FilterExpression::Not(Box::new(comparison(
             "owner",
             ComparisonOperator::Equals,
             json!("u/alice"),
@@ -2414,7 +2506,8 @@ mod type_strict_walker_tests {
             ComparisonOperator::LessThan,
             ComparisonOperator::NotEquals,
         ] {
-            let policy = FilterExpression::Not(Box::new(cmp("clearance", op.clone(), json!(3))));
+            let policy =
+                FilterExpression::Not(Box::new(comparison("clearance", op.clone(), json!(3))));
             assert!(
                 !admits(&policy, &json!({ "clearance": "TS" })),
                 "strict Not({op:?}) over a cross-class field must deny"
@@ -2430,7 +2523,7 @@ mod type_strict_walker_tests {
             "owner" => Some(json!(42)),
             _ => None,
         };
-        let eq = cmp("owner", ComparisonOperator::Equals, json!("u/alice"));
+        let eq = comparison("owner", ComparisonOperator::Equals, json!("u/alice"));
         // The bare comparison is incomparable, not false.
         assert_eq!(
             evaluate_filter_resolved_type_strict_tri(&eq, &resolve),
@@ -2451,7 +2544,7 @@ mod type_strict_walker_tests {
     fn not_of_in_over_a_wholly_incomparable_list_denies() {
         // Not(In(owner, ["u/alice","u/bob"])) over {owner: 42}: the list has no
         // Number element, so the In question is incomparable → Not stays UNKNOWN → deny.
-        let policy = FilterExpression::Not(Box::new(cmp(
+        let policy = FilterExpression::Not(Box::new(comparison(
             "owner",
             ComparisonOperator::In,
             json!(["u/alice", "u/bob"]),
@@ -2459,7 +2552,7 @@ mod type_strict_walker_tests {
         assert!(!admits(&policy, &json!({ "owner": 42 })));
         // Positive In over a comparable list element still works.
         assert!(admits(
-            &cmp("owner", ComparisonOperator::In, json!([42, 7])),
+            &comparison("owner", ComparisonOperator::In, json!([42, 7])),
             &json!({ "owner": 42 })
         ));
     }
@@ -2469,8 +2562,8 @@ mod type_strict_walker_tests {
         // The property the two-walker design rests on: evaluating a conjunction
         // is the same as evaluating each conjunct and requiring both. Verified
         // over a grid so the design note is not just prose.
-        let security = cmp("dept", ComparisonOperator::Equals, json!("eng"));
-        let user = cmp("score", ComparisonOperator::GreaterThan, json!(0.5));
+        let security = comparison("dept", ComparisonOperator::Equals, json!("eng"));
+        let user = comparison("score", ComparisonOperator::GreaterThan, json!(0.5));
         let conjunction = FilterExpression::And(vec![security.clone(), user.clone()]);
 
         for row in [
@@ -2493,18 +2586,22 @@ mod type_strict_walker_tests {
     fn the_strict_walker_never_admits_more_than_the_permissive_one() {
         // Deny-biased over a grid of expression shapes × rows.
         let exprs = vec![
-            cmp("a", ComparisonOperator::GreaterThanOrEqual, json!(3)),
-            cmp("a", ComparisonOperator::NotEquals, json!(3)),
-            cmp("a", ComparisonOperator::NotIn, json!([1, 2])),
-            cmp("a", ComparisonOperator::Between, json!([1, 10])),
-            FilterExpression::Not(Box::new(cmp("a", ComparisonOperator::Equals, json!(3)))),
+            comparison("a", ComparisonOperator::GreaterThanOrEqual, json!(3)),
+            comparison("a", ComparisonOperator::NotEquals, json!(3)),
+            comparison("a", ComparisonOperator::NotIn, json!([1, 2])),
+            comparison("a", ComparisonOperator::Between, json!([1, 10])),
+            FilterExpression::Not(Box::new(comparison(
+                "a",
+                ComparisonOperator::Equals,
+                json!(3),
+            ))),
             FilterExpression::And(vec![
-                cmp("a", ComparisonOperator::GreaterThan, json!(1)),
-                cmp("b", ComparisonOperator::Equals, json!("x")),
+                comparison("a", ComparisonOperator::GreaterThan, json!(1)),
+                comparison("b", ComparisonOperator::Equals, json!("x")),
             ]),
             FilterExpression::Or(vec![
-                cmp("a", ComparisonOperator::LessThan, json!(1)),
-                cmp("b", ComparisonOperator::NotEquals, json!("x")),
+                comparison("a", ComparisonOperator::LessThan, json!(1)),
+                comparison("b", ComparisonOperator::NotEquals, json!("x")),
             ]),
         ];
         let rows = vec![
@@ -2643,13 +2740,6 @@ mod filter_literal_tests {
 
     fn filters() -> Vec<FilterExpression> {
         use ComparisonOperator::*;
-        let cmp = |field: &str, operator: ComparisonOperator, value: serde_json::Value| {
-            FilterExpression::Comparison {
-                field: field.to_string(),
-                operator,
-                value,
-            }
-        };
         let mut out = Vec::new();
         for field in ["f", "f.x", "missing"] {
             for (op, lit) in [
@@ -2668,7 +2758,7 @@ mod filter_literal_tests {
                 (IsNull, json!(null)),
                 (IsNotNull, json!(null)),
             ] {
-                let c = cmp(field, op, lit);
+                let c = comparison(field, op, lit);
                 out.push(FilterExpression::Not(Box::new(c.clone())));
                 out.push(c);
             }
@@ -2713,5 +2803,277 @@ mod filter_literal_tests {
         ]);
         assert_eq!(filter_fields(&f), vec!["a", "b"]);
         assert!(filter_fields(&FilterExpression::And(vec![])).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod record_field_tests {
+    //! A caller's filter reads the record's own fields where no property has the name
+    //! (TD-FILT-ID-1).
+    use super::*;
+    use proximadb_filter_expression::ComparisonOperator::*;
+    use proximadb_records::ProximaRecord;
+    use serde_json::json;
+
+    fn literal(record: &ProximaRecord, field: &str) -> Option<serde_json::Value> {
+        row_filter_literal(&record.props, &record.oid, &record.tenant_id, field)
+    }
+
+    #[test]
+    fn a_field_of_the_record_is_read_where_no_property_has_its_name() {
+        let record = ProximaRecord {
+            oid: "eng1".into(),
+            tenant_id: "t1".into(),
+            ..Default::default()
+        };
+        for field in ["id", "oid"] {
+            assert_eq!(literal(&record, field), Some(json!("eng1")));
+            assert!(evaluate_filter_on_record(
+                &comparison(field, Equals, json!("eng1")),
+                &record
+            ));
+            assert!(!evaluate_filter_on_record(
+                &comparison(field, NotEquals, json!("eng1")),
+                &record
+            ));
+            assert!(!evaluate_filter_on_record(
+                &comparison(field, Equals, json!("hr1")),
+                &record
+            ));
+            // The properties alone answer nothing for either name.
+            assert!(!evaluate_filter_proxima(
+                &comparison(field, Equals, json!("eng1")),
+                &record.props
+            ));
+        }
+        assert_eq!(literal(&record, "tenant_id"), Some(json!("t1")));
+        assert!(evaluate_filter_on_record(
+            &comparison("tenant_id", Equals, json!("t1")),
+            &record
+        ));
+        assert_eq!(literal(&record, "dept"), None);
+        assert_eq!(literal(&record, "id.dept"), None);
+    }
+
+    #[test]
+    fn a_property_of_the_same_name_is_read_first_whatever_it_holds() {
+        let scalar = || ProximaTreeNode::Value(ProximaValue::String("other".into()));
+        let object = || {
+            ProximaTreeNode::Object(ProximaTree::from_iter([(
+                "x".to_string(),
+                ProximaTreeNode::Value(ProximaValue::Int64(1)),
+            )]))
+        };
+        for (shape, property, value_of_id, strict) in [
+            ("a scalar", scalar(), Some(json!("other")), Ok(false)),
+            (
+                "an object",
+                object(),
+                None,
+                Err(FilterEvalError::MissingField {
+                    field: "id".to_string(),
+                }),
+            ),
+        ] {
+            let record = ProximaRecord {
+                oid: "eng1".into(),
+                props: ProximaTree::from_iter([("id".to_string(), property)]),
+                ..Default::default()
+            };
+            // The property has the name, so the record's id is not read in its place.
+            assert_eq!(literal(&record, "id"), value_of_id, "{shape}");
+            assert!(!evaluate_filter_on_record(
+                &comparison("id", Equals, json!("eng1")),
+                &record
+            ));
+            // Each name is read on its own.
+            assert_eq!(literal(&record, "oid"), Some(json!("eng1")), "{shape}");
+            assert!(evaluate_filter_on_record(
+                &comparison("oid", Equals, json!("eng1")),
+                &record
+            ));
+            // The fail-loud walk does not read the record's id in its place either: a scalar
+            // property is compared, one that holds an object fails loud, as it does for any
+            // value the resolver cannot lower.
+            assert_eq!(
+                evaluate_filter_on_row_strict(
+                    &comparison("id", Equals, json!("eng1")),
+                    &record.props,
+                    "eng1",
+                    ""
+                ),
+                strict,
+                "{shape}"
+            );
+            // A policy reads the properties only.
+            assert!(!evaluate_filter_proxima_type_strict(
+                &comparison("oid", Equals, json!("eng1")),
+                &record.props
+            ));
+        }
+        // A property that is a scalar is what a comparison reads.
+        let record = ProximaRecord {
+            oid: "eng1".into(),
+            props: ProximaTree::from_iter([("id".to_string(), scalar())]),
+            ..Default::default()
+        };
+        assert!(evaluate_filter_on_record(
+            &comparison("id", Equals, json!("other")),
+            &record
+        ));
+    }
+
+    #[test]
+    fn a_record_without_a_tenant_has_no_tenant_to_read() {
+        let record = ProximaRecord {
+            oid: "eng1".into(),
+            tenant_id: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(literal(&record, "tenant_id"), None);
+        assert!(!evaluate_filter_on_record(
+            &comparison("tenant_id", Equals, json!("default")),
+            &record
+        ));
+        assert!(evaluate_filter_on_record(
+            &comparison("tenant_id", IsNull, json!(null)),
+            &record
+        ));
+    }
+
+    #[test]
+    fn the_fail_loud_walk_reads_the_same_fields() {
+        let record = ProximaRecord {
+            oid: "eng1".into(),
+            tenant_id: "t1".into(),
+            ..Default::default()
+        };
+        let (props, oid, tenant) = (&record.props, record.oid.as_str(), "t1");
+        // On the properties alone the walk fails on a field no property has.
+        assert!(matches!(
+            evaluate_filter_proxima_strict(&comparison("id", Equals, json!("eng1")), props),
+            Err(FilterEvalError::MissingField { .. })
+        ));
+        for (field, operator, value) in [
+            ("id", Equals, json!("eng1")),
+            ("oid", NotEquals, json!("eng1")),
+            ("tenant_id", Equals, json!("t1")),
+            ("tenant_id", IsNull, json!(null)),
+        ] {
+            let asked = format!("{field} {operator:?}");
+            let filter = comparison(field, operator, value);
+            assert_eq!(
+                evaluate_filter_on_row_strict(&filter, props, oid, tenant),
+                Ok(evaluate_filter_on_record(&filter, &record)),
+                "{asked}"
+            );
+        }
+        // A field of the record's own under NOT is not unknown.
+        let not = FilterExpression::Not(Box::new(comparison("oid", Equals, json!("hr1"))));
+        assert_eq!(
+            evaluate_filter_on_row_strict(&not, props, oid, tenant),
+            Ok(true)
+        );
+        // A field nothing holds still fails loud.
+        assert!(matches!(
+            evaluate_filter_on_row_strict(
+                &comparison("dept", Equals, json!("eng")),
+                props,
+                oid,
+                tenant
+            ),
+            Err(FilterEvalError::MissingField { .. })
+        ));
+    }
+
+    #[test]
+    fn a_summary_must_not_decide_for_a_field_of_the_record() {
+        for name in ["id", "oid", "tenant_id"] {
+            assert!(is_identity_field(name), "{name}");
+        }
+        assert!(!is_identity_field("id.x"));
+        assert!(!is_identity_field("dept"));
+        assert!(!names_identity_field(&comparison(
+            "dept",
+            Equals,
+            json!("eng")
+        )));
+        let nested = FilterExpression::And(vec![
+            comparison("dept", Equals, json!("eng")),
+            FilterExpression::Not(Box::new(comparison("oid", Equals, json!("eng1")))),
+        ]);
+        assert!(names_identity_field(&nested));
+    }
+
+    #[test]
+    fn the_fail_loud_walk_under_not_and_the_presence_tests() {
+        let record = ProximaRecord {
+            oid: "eng1".into(),
+            props: ProximaTree::from_iter([(
+                "doc".to_string(),
+                ProximaTreeNode::Value(ProximaValue::Json(json!({"key": "y"}))),
+            )]),
+            ..Default::default()
+        };
+        let (props, oid, tenant) = (&record.props, record.oid.as_str(), "");
+        // A leaf inside a JSON value is read under NOT as the comparisons read it.
+        let leaf = |field: &str, value: &str| comparison(field, Equals, json!(value));
+        let not = FilterExpression::Not(Box::new(leaf("doc.key", "x")));
+        assert_eq!(evaluate_filter_proxima_strict(&not, props), Ok(true));
+        assert_eq!(
+            evaluate_filter_proxima_strict(&leaf("doc.key", "y"), props),
+            Ok(true)
+        );
+        assert_eq!(
+            evaluate_filter_proxima_strict(&leaf("doc.key", "x"), props),
+            Ok(false)
+        );
+        // A leaf nothing holds fails loud; under NOT it is unknown, so denied.
+        assert!(matches!(
+            evaluate_filter_proxima_strict(&leaf("doc.missing", "y"), props),
+            Err(FilterEvalError::MissingField { .. })
+        ));
+        let not_missing = FilterExpression::Not(Box::new(leaf("doc.missing", "y")));
+        assert_eq!(
+            evaluate_filter_proxima_strict(&not_missing, props),
+            Ok(false)
+        );
+        // The presence tests on a field of the record's own: it is there.
+        for (operator, expected) in [
+            (NotExists, false),
+            (Exists, true),
+            (IsNull, false),
+            (IsNotNull, true),
+        ] {
+            let asked = format!("{operator:?}");
+            let filter = comparison("id", operator, json!(null));
+            assert_eq!(
+                evaluate_filter_on_row_strict(&filter, props, oid, tenant),
+                Ok(expected),
+                "{asked}"
+            );
+            assert_eq!(
+                evaluate_filter_on_record(&filter, &record),
+                expected,
+                "{asked}"
+            );
+        }
+        // A field of the record's own inside AND and OR.
+        let either = FilterExpression::Or(vec![
+            comparison("dept", Equals, json!("eng")),
+            comparison("id", Equals, json!("eng1")),
+        ]);
+        assert_eq!(
+            evaluate_filter_on_row_strict(&either, props, oid, tenant),
+            Ok(true)
+        );
+        let both = FilterExpression::And(vec![
+            comparison("id", Equals, json!("eng1")),
+            comparison("dept", Equals, json!("eng")),
+        ]);
+        assert!(matches!(
+            evaluate_filter_on_row_strict(&both, props, oid, tenant),
+            Err(FilterEvalError::MissingField { .. })
+        ));
     }
 }

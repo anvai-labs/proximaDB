@@ -1,0 +1,45 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-FILT-ID-2: a filter on the record's own fields reads every row
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-29)
+| Priority | **P3** (proposed): no wrong answer. A filter on `id` reads the properties of every row a search looks at, where one row can answer it.
+| Component | the filtered stage of SST (`segment_format.rs`), Region E (`proximadb-storage-common/src/filter_region.rs`), the bloom of a write-ahead log batch (`wal_behavior.rs`), the searches of NOVA and HELIX; the code without a caller, named at the end
+| Relates to | link:TD-FILT-ID-1-a-filter-on-id-finds-nothing.adoc[TD-FILT-ID-1], link:TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1], link:../../12-design/adr/ADR-108-shared-table-layer-over-data-files.adoc[ADR-108]
+|===
+
+== Why this exists
+
+TD-FILT-ID-1 gave the record's own fields one rule in the filter walk. A row is now read for them as it is read for a property.
+
+By reading at develop after that fix:
+
+* SST: a comparison on one of these fields is never given to Region E, to the block statistics or to the zone maps, because they are built from the properties and a row without the property is answered by the record's field. So a filter on them decodes every block of a segment and builds the properties of every row, also where the collection declares a column of that name.
+* The write-ahead log: the bloom of a batch holds the three fields, and only an `=` comparison under `AND` asks the bloom.
+* NOVA and HELIX evaluate the filter on each record they read.
+
+What a cheaper answer can use, and is there already:
+
+* The id is a column of every stored row (`FlatRow.oid`), so a comparison on `id` or `oid` needs that column and not the properties.
+* The write-ahead log keeps an index by id for a batch.
+
+== What a fix has to bring
+
+* A comparison on `id` or `oid` is answered from the id column: one row for `=`, and for `<>`, `<`, `>`, `IN` and their likes a test on that column alone.
+* The bloom of a write-ahead log batch is asked for `id` by the id index, not by a hash.
+* Nothing fills the list of ids of an index query any more (`HybridQuery.id_filters`): the query builder lowers a filter on `id` as any other comparison since TD-FILT-ID-1, and every other construction leaves it empty. `CompiledGlobalFilter::admits_id` and the arms that read the list can go; that touches the index traits crate, so it is its own change.
+* A column for these fields in Region E, or a statistic over the id column, changes a file format. It names ADR-108 and the decision it serves, and is designed with the coordinating session.
+
+== Code without a caller on a default build
+
+Found in the review of TD-FILT-ID-1 (2026-12-30), kept here for the next release's consolidation and not for that fix:
+
+* `DmlService::with_object_store_bridge` (`src/services/dml/mod.rs`) and the place of `ObjectStoreVectorRecordStore` in the router it builds: nothing calls the constructor. A server builds its router with `with_direct_record_storage`, which gives the PAX-vector route and the legacy route to the store of the vector operations.
+* The vectorized path of the columnar reader (`vectorized_filter_batch_expr` in `columnar_query_reader.rs`) and its row-group statistics compare the file's columns by name, so for `id` they read the record's id even where a property has that name. Only tests call it.
+
+== Verification
+
+The per-query trace (rows decoded, properties read, bytes by tier) for `id eq` on a collection of 100,000 rows, before and after. The two questions that TD-FILT-ID-1 added stay green, so the answer is the same set of ids.

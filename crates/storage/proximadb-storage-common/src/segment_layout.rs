@@ -528,8 +528,8 @@ const SECTION_BLOCK_FILTERABLE_STATS: u8 = 7;
 /// P-Shred spec so a filtered read resolves a user-tag field name (e.g.
 /// `partition`) → col-id WITHOUT a catalog lookup — the segment self-describes
 /// its shredded columns. Additive: predating parsers skip the unknown tag;
-/// absent ⇒ empty map ⇒ user-tag footer-pruning is a no-op (canonical fields
-/// still resolve via `pax_field_to_col`). Payload:
+/// absent ⇒ empty map ⇒ user-tag footer-pruning is a no-op (a declared key
+/// column still resolves, by the SQL scan's own map). Payload:
 /// `[n u16] per entry: [name_len u16][name bytes][col_id i32]`.
 const SECTION_SHRED_FIELD_MAP: u8 = 5;
 /// Optional footer section locating PAX Region E (filter columns,

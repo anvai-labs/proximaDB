@@ -204,19 +204,24 @@ fn evaluate_v2_filter_for_record_with_mode(
     fail_loud: bool,
 ) -> Result<bool> {
     if fail_loud {
-        crate::core::search::sql_value_filter::evaluate_filter_proxima_strict(filter, &record.props)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "metadata filter evaluation failed for record '{}': {e}",
-                    if record.oid.is_empty() {
-                        record.local_id.as_deref().unwrap_or("<unknown>")
-                    } else {
-                        record.oid.as_str()
-                    }
-                )
-            })
+        crate::core::search::sql_value_filter::evaluate_filter_on_row_strict(
+            filter,
+            &record.props,
+            &record.oid,
+            &record.tenant_id,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "metadata filter evaluation failed for record '{}': {e}",
+                if record.oid.is_empty() {
+                    record.local_id.as_deref().unwrap_or("<unknown>")
+                } else {
+                    record.oid.as_str()
+                }
+            )
+        })
     } else {
-        Ok(crate::core::search::sql_value_filter::evaluate_filter_proxima(filter, &record.props))
+        Ok(crate::core::search::sql_value_filter::evaluate_filter_on_record(filter, record))
     }
 }
 
@@ -1493,10 +1498,7 @@ impl VectorOperationsService {
                 return false;
             }
             if let Some(filter) = filter
-                && !crate::core::search::sql_value_filter::evaluate_filter_proxima(
-                    filter,
-                    &record.props,
-                )
+                && !crate::core::search::sql_value_filter::evaluate_filter_on_record(filter, record)
             {
                 return false;
             }
@@ -6093,6 +6095,32 @@ mod tenant_tests {
             .expect("matching tenant_id should succeed");
 
         assert_eq!(records[0].tenant_id, "tenant_a");
+    }
+
+    /// TD-FILT-ID-1: both modes of this gate read the record's id for `id`.
+    #[test]
+    fn filter_gate_reads_the_record_s_id_in_both_modes() {
+        use crate::core::search::{ComparisonOperator, FilterExpression};
+
+        let record = ProximaRecord {
+            oid: "rec-1".to_string(),
+            ..Default::default()
+        };
+        for (asked, matches) in [("rec-1", true), ("rec-2", false)] {
+            let filter = FilterExpression::Comparison {
+                field: "id".to_string(),
+                operator: ComparisonOperator::Equals,
+                value: serde_json::json!(asked),
+            };
+            for fail_loud in [false, true] {
+                assert_eq!(
+                    evaluate_v2_filter_for_record_with_mode(&filter, &record, fail_loud)
+                        .expect("`id` resolves"),
+                    matches,
+                    "id eq {asked}, fail loud {fail_loud}"
+                );
+            }
+        }
     }
 
     #[test]

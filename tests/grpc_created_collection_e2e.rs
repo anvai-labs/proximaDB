@@ -1213,8 +1213,8 @@ async fn insert_one_row_with_the_property_and_one_without(
 
 /// TD-FILT-ID-1: a filterable column named like a field of the record's own. `eng1` carries
 /// the property, with another value than its id; `eng2` carries none, so a filter on `id`
-/// reads its record id. The summaries of flushed rows on SST (the block statistics, the zone
-/// maps, Region E) are built from the property alone. Decided by them, the block that holds
+/// reads its record id. The summaries of flushed rows on SST (the block statistics and the
+/// zone maps) are built from the property alone. Decided by them, the block that holds
 /// `eng2` was skipped and the answer was empty.
 #[tokio::test]
 async fn a_filter_on_a_column_named_id_finds_the_row_without_the_property_e2e() {
@@ -1244,7 +1244,7 @@ async fn a_filter_on_a_column_named_id_finds_the_row_without_the_property_e2e() 
             ("other", vec!["eng1"]),
             ("eng1", vec![]),
         ] {
-            let answer: serde_json::Value = http
+            let response = http
                 .post(format!("{base}/api/v2/collections/{name}/search"))
                 .json(&json!({
                     "vector": query,
@@ -1253,10 +1253,14 @@ async fn a_filter_on_a_column_named_id_finds_the_row_without_the_property_e2e() 
                 }))
                 .send()
                 .await
-                .expect("REST search")
-                .json()
-                .await
-                .expect("REST search json");
+                .expect("REST search");
+            // An error answer has no results, which the question that wants none would accept.
+            assert!(
+                response.status().is_success(),
+                "id eq {asked}: {}",
+                response.status()
+            );
+            let answer: serde_json::Value = response.json().await.expect("REST search json");
             let mut ids: Vec<String> = answer["results"]
                 .as_array()
                 .map(|rows| {

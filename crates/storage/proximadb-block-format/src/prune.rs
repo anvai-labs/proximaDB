@@ -11,8 +11,9 @@
 //!
 //! Soundness contract: pruning is **conservative**. [`PruneResult::Skip`] is
 //! returned only when the block provably contains no matching row; anything
-//! uncertain (an unknown column, an operator the zone map cannot bound, or a
-//! negation) returns [`PruneResult::MayMatch`]. A correct pruner may yield false
+//! uncertain (an unknown column, an operator the zone map cannot bound, a
+//! negation, or a comparison on a field of the record's own that is not resolved
+//! to the record's own column) returns [`PruneResult::MayMatch`]. A correct pruner may yield false
 //! positives (a block kept that turns out empty) but never a false negative (a
 //! block skipped that held a match) — verified by `prune_never_false_negative`.
 
@@ -138,6 +139,37 @@ impl BlockZoneSource for crate::ranged::BlockLayout {
     }
 }
 
+/// The column that holds what a comparison on a field of the record's own reads: the id for
+/// `id` and `oid`, the tenant for `tenant_id`. `None` for any other field, and for a field of
+/// the record's own that no column here holds.
+///
+/// A property column of the same name does not hold it. On a row without the property the
+/// filter reads the record's field, which that column's statistics never saw. So such a
+/// comparison is decided here only when the caller's map resolves the name to the record's
+/// own column; resolved to anything else, or to nothing, the block is kept (TD-FILT-ID-1).
+/// The map does so only where the filter reads the record's own column for the name. The SQL
+/// scan resolves `id` and `oid` to it for the key column a table declares alone
+/// (`collection_columns::column_holding`): a declared column of that name is a property.
+fn own_column(field: &str) -> Option<i32> {
+    match field {
+        "id" | "oid" => Some(crate::record::col_id::OID),
+        "tenant_id" => Some(crate::record::col_id::TENANT_ID),
+        _ => None,
+    }
+}
+
+/// Whether the leaf on `field` is a comparison on a field of the record's own that is not
+/// resolved to the record's own column, so that this block's statistics cannot decide it.
+/// The record type names the fields ([`proximadb_records::ProximaRecord::IDENTITY_FIELDS`]).
+fn undecidable(field: &str, field_to_col: &FieldToColumn<'_>) -> bool {
+    proximadb_records::ProximaRecord::IDENTITY_FIELDS.contains(&field)
+        && match own_column(field) {
+            Some(own) => field_to_col(field) != Some(own),
+            // No column here holds it: nothing can decide it but the row.
+            None => true,
+        }
+}
+
 /// Evaluate a filter against `reader`'s block statistics.
 ///
 /// `field_to_col` resolves leaf field names to column ids. See [`PruneResult`]
@@ -177,7 +209,12 @@ pub fn evaluate_block(
             field,
             operator,
             value,
-        } => evaluate_leaf(source, field, operator, value, field_to_col),
+        } => {
+            if undecidable(field, field_to_col) {
+                return PruneResult::MayMatch;
+            }
+            evaluate_leaf(source, field, operator, value, field_to_col)
+        }
     }
 }
 
@@ -237,6 +274,9 @@ fn eval_rg(
             operator,
             value,
         } => {
+            if undecidable(field, field_to_col) {
+                return PruneResult::MayMatch;
+            }
             let Some(col) = field_to_col(field) else {
                 return PruneResult::MayMatch;
             };
@@ -513,7 +553,7 @@ mod tests {
     use crate::record::col_id;
     use crate::writer::{PaxBlockWriter, ShredColumn};
     use proximadb_data_model::{ProximaType, ProximaValue};
-    use proximadb_records::ProximaRecord;
+    use proximadb_records::{ProximaRecord, ProximaTreeNode};
     use serde_json::json;
 
     fn rec(oid: &str, ts: i64) -> ProximaRecord {
@@ -857,5 +897,90 @@ mod tests {
             evaluate_block(&reader, &above(50.0), &by_price),
             PruneResult::MayMatch
         );
+    }
+
+    /// A filter on a field of the record's own is decided only by the statistic of the
+    /// record's own column. A property column of the same name cannot decide it: a row without
+    /// the property is answered by its record id or its tenant, which that column never saw
+    /// (TD-FILT-ID-1).
+    #[test]
+    fn a_field_of_the_record_is_decided_by_its_own_column_only() {
+        let oid_column = 100;
+        let dept_column = 101;
+        let mut writer = PaxBlockWriter::new(BlockMode::Pax, BlockCompression::None, "c", 0, 0)
+            .with_shred_columns(vec![
+                ShredColumn::typed("oid", oid_column, ProximaType::String),
+                ShredColumn::typed("dept", dept_column, ProximaType::String),
+            ]);
+        let text = |value: &str| ProximaTreeNode::Value(ProximaValue::String(value.into()));
+        let mut with_property = rec("eng1", 1);
+        with_property.props.insert("dept".into(), text("eng"));
+        with_property.props.insert("oid".into(), text("other"));
+        writer.add_record(&with_property).unwrap();
+        // This row has no property `oid`: a filter on `oid` reads its record id, `eng2`.
+        let mut without_property = rec("eng2", 2);
+        without_property.props.insert("dept".into(), text("eng"));
+        writer.add_record(&without_property).unwrap();
+        let block = writer.flush().unwrap();
+        let reader = PaxBlockReader::open(&block).unwrap();
+
+        let by_name = |field: &str| match field {
+            "oid" => Some(oid_column),
+            "dept" => Some(dept_column),
+            "tenant_id" => Some(col_id::TENANT_ID),
+            "owner" => Some(col_id::TENANT_ID),
+            _ => None,
+        };
+        let eq = |field: &str, value: &str| FilterExpression::Comparison {
+            field: field.into(),
+            operator: ComparisonOperator::Equals,
+            value: json!(value),
+        };
+        // The property column `oid` holds `other` only: it would skip the block for `eng2`.
+        assert_eq!(
+            evaluate_block(&reader, &eq("oid", "eng2"), &by_name),
+            PruneResult::MayMatch
+        );
+        assert_eq!(
+            evaluate_block(&reader, &eq("id", "eng2"), &by_name),
+            PruneResult::MayMatch
+        );
+        assert!(!evaluate_row_groups(&reader, &eq("oid", "eng2"), &by_name).is_empty());
+        // An ordinary property column prunes as before.
+        assert_eq!(
+            evaluate_block(&reader, &eq("dept", "hr"), &by_name),
+            PruneResult::Skip
+        );
+        assert_eq!(
+            evaluate_block(&reader, &eq("dept", "eng"), &by_name),
+            PruneResult::MayMatch
+        );
+        // Resolved to the record's own column, the comparison is decided by that column, as
+        // under any other name for it. The caller's map says so only where the filter reads
+        // the record's own column for the name (`undecidable`).
+        for value in ["t", "other"] {
+            assert_eq!(
+                evaluate_block(&reader, &eq("tenant_id", value), &by_name),
+                evaluate_block(&reader, &eq("owner", value), &by_name),
+                "tenant_id = {value}"
+            );
+        }
+    }
+
+    /// The record type names the fields; a comparison on one of them is kept, never decided
+    /// on a property column of the same name. A name the record type gains without a column
+    /// here is kept too, and this test says so.
+    #[test]
+    fn each_field_of_the_record_has_a_column_here() {
+        assert_eq!(own_column("dept"), None);
+        let unknown = |_: &str| None;
+        for field in ProximaRecord::IDENTITY_FIELDS {
+            assert!(own_column(field).is_some(), "`{field}` has no column here");
+            assert!(
+                undecidable(field, &unknown),
+                "`{field}`, resolved to nothing"
+            );
+        }
+        assert!(!undecidable("dept", &unknown));
     }
 }

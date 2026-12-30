@@ -43,7 +43,10 @@
 //! inferred), and only for `=`, `IN`, `<`, `<=`, `>`, `>=` and `BETWEEN`.
 //! Float comparisons are strict and equality allows the evaluator's relative
 //! epsilon (plus rounding slack). A negation, an empty `OR`, an unknown column,
-//! a block without stats and anything else not covered keeps the block.
+//! a block without stats and anything else not covered keeps the block. So does a
+//! comparison on a field of the record's own (`id`, `oid`, `tenant_id`): on a row
+//! without a property of that name the filter reads the record's field, which
+//! these statistics, built from the properties, never saw (TD-FILT-ID-1).
 //!
 //! ## Wire format (little-endian, deterministic)
 //!
@@ -210,13 +213,20 @@ impl BlockPruneStatsTable {
                 field,
                 operator,
                 value,
-            } => match self.columns.iter().position(|c| &c.name == field) {
-                Some(idx) => match stats.get(idx) {
-                    Some(column) => leaf_may_match(column, filter, operator, value),
+            } => {
+                // A field of the record's own is read from the row where the row lacks the
+                // property; these statistics describe the properties only (TD-FILT-ID-1).
+                if proximadb_search_types::sql_value_filter::is_identity_field(field) {
+                    return true;
+                }
+                match self.columns.iter().position(|c| &c.name == field) {
+                    Some(idx) => match stats.get(idx) {
+                        Some(column) => leaf_may_match(column, filter, operator, value),
+                        None => true,
+                    },
                     None => true,
-                },
-                None => true,
-            },
+                }
+            }
         }
     }
 

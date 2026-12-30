@@ -3440,6 +3440,8 @@ fn write_region_e_segment(path: &std::path::Path, n: usize) {
             );
             put("flag", (i % 5 != 0).then(|| V::Boolean(i % 2 == 0)));
             put("doc", Some(V::Json(serde_json::json!({ "x": i % 3 }))));
+            // A declared column named like the record's own field, on some rows only.
+            put("id", (i % 3 == 0).then(|| V::String("other".into())));
             r
         })
         .collect();
@@ -3449,6 +3451,7 @@ fn write_region_e_segment(path: &std::path::Path, n: usize) {
         proximadb_block_format::ShredColumn::typed("tag", 102, ProximaType::String),
         proximadb_block_format::ShredColumn::untyped("flag", 103),
         proximadb_block_format::ShredColumn::untyped("doc", 104),
+        proximadb_block_format::ShredColumn::untyped("id", 105),
     ];
     write_pax_segment_ordered(
         path,
@@ -3601,8 +3604,9 @@ async fn region_e_allow_set_equals_full_row_stage_f() {
     }
 }
 
-/// A filter on a field Region E does not carry (a dotted JSON path, an
-/// undeclared prop) uses the full-row path — still exact.
+/// A filter on a field Region E cannot answer (a dotted JSON path, an undeclared
+/// prop, a field of the record's own even where a column has its name) uses the
+/// full-row path — still exact. Row `r1` has no property `id`, so its id answers.
 #[tokio::test]
 #[serial]
 async fn region_e_falls_back_for_fields_it_does_not_carry() {
@@ -3627,6 +3631,7 @@ async fn region_e_falls_back_for_fields_it_does_not_carry() {
             (0..N).filter(|i| i % 3 == 1).count(),
         ),
         ("undeclared", serde_json::json!(1), 0),
+        ("id", serde_json::json!("r1"), 1),
     ] {
         let filter = F::Comparison {
             field: field.into(),
@@ -3637,7 +3642,7 @@ async fn region_e_falls_back_for_fields_it_does_not_carry() {
             .await
             .unwrap()
             .expect("coalesced segment");
-        assert!(!stats.region_e, "{field} is not a Region-E column");
+        assert!(!stats.region_e, "Region E does not answer for {field}");
         assert_eq!(stats.rows_matched, expected, "{field}");
         assert_eq!((0..N).filter(|&r| allow.contains(r)).count(), expected);
     }

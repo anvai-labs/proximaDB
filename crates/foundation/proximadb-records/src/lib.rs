@@ -891,6 +891,17 @@ pub struct ProximaRecord {
     pub branch_id: Option<String>,
 }
 
+/// The value of one of [`ProximaRecord::IDENTITY_FIELDS`] for a record with this id and this
+/// tenant. None for any other name, and for `tenant_id` on a record without one (an empty
+/// tenant).
+pub fn identity_field<'a>(oid: &'a str, tenant_id: &'a str, name: &str) -> Option<&'a str> {
+    match name {
+        "id" | "oid" => Some(oid),
+        "tenant_id" if !tenant_id.is_empty() => Some(tenant_id),
+        _ => None,
+    }
+}
+
 impl Default for ProximaRecord {
     fn default() -> Self {
         let now_ns = std::time::SystemTime::now()
@@ -1300,6 +1311,15 @@ impl ProximaRecord {
         !self.is_visible_at(now_ns)
     }
 
+    /// The fields a filter can name beside the properties: the record's id, by its two
+    /// names, and the tenant that owns it.
+    pub const IDENTITY_FIELDS: [&str; 3] = ["id", "oid", "tenant_id"];
+
+    /// The value of one of [`Self::IDENTITY_FIELDS`] on this record ([`identity_field`]).
+    pub fn identity_field(&self, name: &str) -> Option<&str> {
+        identity_field(&self.oid, &self.tenant_id, name)
+    }
+
     /// Construct a canonical tombstone marker for a logical record id.
     pub fn tombstone(oid: impl Into<String>, timestamp_ns: i64) -> Self {
         Self {
@@ -1497,6 +1517,29 @@ mod tests {
         assert!(!is_record_dead(Some(now + 1_000_000_000), now));
         // Boundary: valid_to == now is exclusive (still alive at exactly now).
         assert!(!is_record_dead(Some(now), now));
+    }
+
+    /// The fields a filter can name beside the properties, and how each is read (TD-FILT-ID-1).
+    #[test]
+    fn test_identity_fields_are_read_by_name() {
+        let record = ProximaRecord {
+            oid: "eng1".to_string(),
+            tenant_id: "t1".to_string(),
+            ..ProximaRecord::default()
+        };
+        for name in ProximaRecord::IDENTITY_FIELDS {
+            let expected = if name == "tenant_id" { "t1" } else { "eng1" };
+            assert_eq!(record.identity_field(name), Some(expected), "{name}");
+        }
+        assert_eq!(record.identity_field("dept"), None);
+        // A record without a tenant has no tenant to read.
+        let unowned = ProximaRecord {
+            oid: "eng1".to_string(),
+            ..ProximaRecord::default()
+        };
+        assert_eq!(unowned.identity_field("tenant_id"), None);
+        assert_eq!(unowned.identity_field("id"), Some("eng1"));
+        assert_eq!(identity_field("eng1", "t1", "oid"), Some("eng1"));
     }
 
     #[test]

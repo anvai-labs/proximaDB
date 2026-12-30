@@ -2860,9 +2860,9 @@ impl WriteAheadLogManager {
                 continue;
             }
             if let Some(filter_expr) = metadata_filters
-                && !crate::core::search::sql_value_filter::evaluate_filter_proxima(
+                && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
                     filter_expr,
-                    &record.props,
+                    record,
                 )
             {
                 continue;

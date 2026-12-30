@@ -1495,27 +1495,6 @@ pub struct CascadeHit {
     pub position: u32,
 }
 
-/// Canonical resolver from a filter field name to its PAX column id for
-/// block/row-group pruning — the single mapper shared by every PAX prune path
-/// (e.g. the relational ranged `read_records_pruned` scan). Only the fixed
-/// canonical columns carry zone-map stripes; user metadata lives in opaque
-/// `props` (not prunable), so unknown fields return `None` and the pruner
-/// conservatively keeps the block (no false negatives).
-///
-/// A plain `fn` (not a closure) so it coerces to both the field→column-mapper
-/// trait object form and the `Sync` form the object-storage ranged path requires.
-pub(crate) fn pax_field_to_col(field: &str) -> Option<i32> {
-    match field {
-        "id" | "oid" => Some(col_id::OID),
-        "tenant_id" => Some(col_id::TENANT_ID),
-        "created_at" | "created_at_ns" => Some(col_id::CREATED_AT),
-        "updated_at" | "updated_at_ns" => Some(col_id::UPDATED_AT),
-        "valid_from" | "valid_from_ns" => Some(col_id::VALID_FROM),
-        "valid_to" | "valid_to_ns" => Some(col_id::VALID_TO),
-        _ => None,
-    }
-}
-
 // ADR-089 / TD-FPRUNE-1: the filter-aware cascade gate. **FLIPPED
 // default-ON 2026-08-31** — evidence (the promotion criterion the
 // ENV_GATE_REGISTRY row records, discharged NON-vacuously through the real
@@ -1686,13 +1665,16 @@ pub(crate) async fn pax_filtered_row_allow_with_security(
             .collect(),
     });
     // R5: resolve ONLY to user shred columns. Stage F evaluates the
-    // predicate against the record's PROPS (`evaluate_filter_proxima`), so
-    // the only sound pruning stats are those of columns holding prop values.
+    // predicate on each row (`evaluate_filter_on_row`: the properties, and a
+    // field of the record's own where no property has the name), so the only
+    // sound pruning stats are those of columns holding prop values; a
+    // comparison on a field of the record's own is left to the row.
     // The canonical columns (`created_at`, `tenant_id`, `id`, …) describe
     // different data: a user prop that shares a canonical name was pruned on
-    // the canonical zone map and every matching block was skipped, and a
-    // canonical-name filter with no such prop matches nothing anyway (props
-    // never hold the canonical fields), so canonical pruning bought nothing.
+    // the canonical zone map and every matching block was skipped. Neither
+    // the canonical column nor the shred column alone describes both kinds of
+    // row, one with a property of that name and one without, so canonical
+    // pruning bought nothing that the row does not decide.
     let resolve_field = |field: &str| -> Option<i32> { ctx.field_map.get(field).copied() };
     let (block_start, rows) = block_row_offsets(&footer);
     let n_rows = rows as usize;
@@ -1966,6 +1948,12 @@ async fn stage_f_from_filter_region(
     if !filter_region_read_enabled() {
         return Ok(None);
     }
+    // A comparison on a field of the record's own reads that field on a row without the
+    // property. Region E holds what the properties resolved to on each row, so it cannot
+    // answer for such a row: the segment is answered from Region D (TD-FILT-ID-1).
+    if proximadb_search_types::sql_value_filter::names_identity_field(filter) {
+        return Ok(None);
+    }
     let mut fields = filter_fields(filter);
     if let Some(sec) = strict_security {
         fields.extend(filter_fields(sec));
@@ -2184,13 +2172,14 @@ fn stage_f_decode_block(
         let props = flat
             .props_tree()
             .map_err(|e| anyhow::anyhow!("filtered stage-F props {path}: {e}"))?;
-        if crate::core::search::sql_value_filter::evaluate_filter_proxima(&ctx.filter, &props)
-            && ctx.strict_security.as_ref().is_none_or(|sec| {
-                crate::core::search::sql_value_filter::evaluate_filter_proxima_type_strict(
-                    sec, &props,
-                )
-            })
-        {
+        if crate::core::search::sql_value_filter::evaluate_filter_on_row(
+            &ctx.filter,
+            &props,
+            &flat.oid,
+            &flat.tenant_id,
+        ) && ctx.strict_security.as_ref().is_none_or(|sec| {
+            crate::core::search::sql_value_filter::evaluate_filter_proxima_type_strict(sec, &props)
+        }) {
             matched.push(job.start_ordinal + local);
         }
     }

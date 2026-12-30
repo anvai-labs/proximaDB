@@ -411,10 +411,10 @@ impl ParallelWALSearch {
         candidates
     }
 
-    /// Evaluate metadata filter on a record via the canonical evaluator (reads
-    /// the record's property tree directly — no intermediate json-map detour).
+    /// Evaluate the caller's filter on a record via the canonical evaluator (the
+    /// record's properties, and its own fields; no intermediate json-map detour).
     fn evaluate_filter(&self, record: &ProximaRecord, filter: &FilterExpression) -> bool {
-        crate::core::search::sql_value_filter::evaluate_filter_proxima(filter, &record.props)
+        crate::core::search::sql_value_filter::evaluate_filter_on_record(filter, record)
     }
 }
 

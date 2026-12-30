@@ -1,0 +1,65 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-FILT-ID-1: a search filter on `id` finds nothing and says nothing
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved** (filed 2026-12-27, fixed 2026-12-29). Two entries remain: the cost, link:TD-FILT-ID-2-a-filter-on-the-record-s-own-fields-reads-every-row.adoc[TD-FILT-ID-2], and `tenant_id` on a row written over REST, link:TD-FILT-ID-3-a-filter-on-tenant-id-finds-no-row-written-over-rest.adoc[TD-FILT-ID-3].
+| Priority | **P1**: a row that exists is not returned, behind a 200, on a Supported surface (a filter on the REST v2 search and scan of a collection).
+| Component | `proximadb-records` (`IDENTITY_FIELDS`, `identity_field`), `sql_value_filter` in `proximadb-search-types` (`row_filter_literal`, `evaluate_filter_on_row`, `evaluate_filter_on_record`, `evaluate_filter_on_row_strict`), the query builder of the in-memory index (`hybrid/axis_builder.rs`), and every place that evaluates a caller's filter on a row
+| Relates to | link:TD-FILT-1-metadata-filter-evaluation-fail-loud.adoc[TD-FILT-1], link:TD-FPRUNE-1-filter-aware-cascade-arc.adoc[TD-FPRUNE-1]
+|===
+
+== What was wrong
+
+A filter read the properties of a record. `id` and `oid` are fields of the record, not properties.
+
+Observed on 2026-12-27: REST search on a collection without an index, rows not flushed, on SST, NOVA and HELIX. `id eq "eng1"`, `oid eq "eng1"` and `id neq "eng1"` each answered 200 with no row, while `dept eq "eng"` found its rows.
+
+Observed again on 2026-12-29 on develop b2a5638ec, a default build, over REST v2. Plain collections of SST, NOVA and HELIX, 30 rows and again 60, one with the id `eng1`, with the rows in memory and again with them in files. By search and by scan: `id eq "eng1"`, `oid eq "eng1"` and `id neq "eng1"` gave 54 of 54 answers empty with a 200. A filter on a property beside them was right in 18 of 18, and GET by id returned the row on all three engines.
+
+By reading:
+
+* The write-ahead log kept a batch for a filter only if the batch's bloom could hold each `field = value` of the filter, and the bloom was built from the properties. So a filter on one of these fields skipped every batch: nothing before a flush, on every engine.
+* Every engine evaluated a caller's filter on the properties only: nothing from a file.
+* The in-memory index put the record's id under `id` and `oid` over a property of the same name, and its query builder turned a filter on `id` into a list of ids. So with an index a row was found by its id where a property of that name says another.
+* No document promised it. The OpenAPI description of a filter says "Field name to filter on", and it stays as it is: these are fields.
+
+== The rule
+
+A caller's filter reads a field of a row as `row_filter_literal` reads it: a property by that name and, where no property has it, one of the record's own fields.
+
+* `id` and `oid` name the record's id, on every row.
+* `tenant_id` is read the same way where the row carries it. REST v1 stamps the tenant of its context on every row it writes, and so does REST v2 where its context has one; a row written over REST v2 without a tenant context carries none, and a filter on `tenant_id` finds nothing among such rows, where SQL gives them: TD-FILT-ID-3.
+* Each name is read on its own. A property `id` does not stand in for `oid`.
+* Where a property has the name, the property wins, whatever it holds. That is what every engine already did, so a row with a property of that name answers as before.
+* A row without the property is answered by the record's field. No summary built from the properties alone decides for such a comparison: the block statistics, the zone maps and Region E leave it to the row (`is_identity_field`, `names_identity_field`).
+* GET by id does not change.
+
+`sql_value_filter::row_filter_literal` holds the rule for a row. The write-ahead log, SST (the query engine, the search module and the filtered stage), NOVA, HELIX, the row fallback of the columnar reader and the service's scan call it; the fail-loud walk applies the same precedence in its own resolver. The write-ahead log's bloom and the in-memory index hold what the rule reads: the first no longer skips a batch for one of these fields, the second no longer puts the record's value over a property, and its query builder lowers a filter on `id` as any other comparison. The vectorized path of the columnar reader compares the file's columns by name; nothing but tests calls it (link:TD-FILT-ID-2-a-filter-on-the-record-s-own-fields-reads-every-row.adoc[TD-FILT-ID-2]).
+
+The fail-loud walk (`evaluate_filter_proxima_strict`) reads its fields through one resolver now. Under `NOT`, a field that only a JSON value holds was treated as absent; it is read as the walk's own comparisons read it.
+
+SQL over a collection reads these names the other way round, and the two are kept apart on purpose. The accessor of SQL reads the key column and the columns the server sets (`tenant_id`, `created_at_ns`, `updated_at_ns`) from the record itself, and a property of one of these names does not hide them (`src/services/dml/collection_columns.rs`, `read`). So a filter reads a property first, and SQL reads the record's field first. On a collection made over REST the key column is named `oid`; on a table made by SQL it is named `id`, and `id` is not another name of `oid` there. Observed on 2026-12-29 on develop b2a5638ec, over REST and pgwire: `WHERE oid = 'eng1'` gives the one row and `WHERE oid <> 'eng1'` the other three.
+
+== A latent fault beside the first, found in its review: the scan of PAX segments in one store resolved a column by its name alone
+
+SQL reads a column of a row from the record itself for the key column a table declares, for the columns the server sets on a collection (`tenant_id`, `created_at_ns`, `updated_at_ns`) and for `props`. Every other column it reads from the row's properties, whatever the column is named (`read` in `src/services/dml/collection_columns.rs`; `is_the_key` in the same file names the key column, and the accessor of predicates in the DML service asks it for the row of a SQL table that does not carry its key among its properties).
+
+The scan of PAX segments in `ObjectStoreVectorRecordStore` (`src/services/record_store.rs`, `scan_records_filtered`) chose a stored column by the name alone (`pax_field_to_col` in `segment_format.rs`): `id` and `oid` were the record's id, `created_at`, `updated_at`, `valid_from` and `valid_to` the record's own times, `tenant_id` the record's tenant. A property column of one of these names holds other values, and the scan could skip a block that held the matching rows. The pruner decides such a comparison only where the caller's map resolves the name to the record's own column, so that map made the rule unsound wherever the map was used.
+
+The fault is latent. No server builds that store: `DmlService::with_object_store_bridge` has no caller, and the router a server does build (`with_direct_record_storage`) gives the PAX-vector route and the legacy route to the store of the vector operations. Observed on 2026-12-30 on dataserver3 at the tests commit, without the fix: SQL from files gives the right rows in every case tried, each after a forced flush — `id = 'other'` on a collection created over gRPC with a declared column `id` beside the key `oid`; `created_at < …`, `>= …` and `= …` on a SQL table; `id = 'b'` on a table that declares no key.
+
+The scan takes the accessor's rule now (`collection_columns::column_holding`): the key column of a table with a one-column key is held by the record's id column, and every other column, those of a key of several columns included, by no stored column, so the scan keeps every block for it and the row decides. The old map had this one consumer and is deleted. `object_store_scan_decides_a_condition_only_on_what_sql_reads` in `record_store.rs` asks the store itself: without the fix, `created_at = -100` about a row whose property `created_at` holds -100 answered with no row (dataserver3, 2026-12-30). `only_a_declared_key_column_is_held_by_the_record_s_id` and `the_scan_decides_on_the_record_s_id_only_where_sql_reads_it` in `collection_columns.rs` pin the rule and its agreement with the accessor. The store and the constructor nothing calls are a line in link:TD-FILT-ID-2-a-filter-on-the-record-s-own-fields-reads-every-row.adoc[TD-FILT-ID-2].
+
+== Verification
+
+* `tests/conformance_e2e.rs`: `filters::own_fields_in_a_filter` and `filters::property_named_as_a_field`, each on SST, NOVA and HELIX, with the rows in memory, in files and after a restart, and each again with the in-memory index on. Search and scan with `id eq`, `oid eq`, `id neq`, `id in`, `id lt` and `id starts_with`, beside a filter on a property as the control; SQL over REST and pgwire with `oid =`, `oid <>`, `oid IN`, `oid <` and `oid LIKE`.
+* `a_filter_on_a_column_named_id_finds_the_row_without_the_property_e2e` in `tests/grpc_created_collection_e2e.rs`: a collection created over gRPC with a filterable column `id`, one row with the property and one without it, asked with the rows in memory and again with them in a file. REST v2 refuses to declare a column named like the key (`oid`: "Duplicate column name"), so gRPC is the surface through which such a column exists.
+* `a_field_of_the_record_is_decided_by_its_own_column_only` and `each_field_of_the_record_has_a_column_here` in `proximadb-block-format/src/prune.rs`, and `a_field_of_the_record_keeps_the_block` in `proximadb-storage-common/src/block_prune_stats_tests.rs`: the summaries keep the block, for each field the record type names.
+* `object_store_scan_decides_a_condition_only_on_what_sql_reads` in `src/services/record_store.rs`: the scan of PAX segments keeps the block for a condition on a column that is not the key column, and still answers for the key column.
+* Before the fix, on develop b2a5638ec and again on 4b6d1670e (runs of 2026-12-29 on dataserver3): all twelve cells failed at their verdict. Every REST answer for `id` and `oid` was empty, at every stage, on every engine, by search and by scan; the filter on the property was right, and so were the SQL comparisons. With the index on, SST answered `id eq "eng1"` with the row whose property `id` is `other`.
+* After the fix, on develop 4159e6ed0 (run of 2026-12-29 on dataserver3, the whole suite, before the review's additions): the twelve cells of these two questions are green, and the suite has 56 green cells. The three cells of `filters::tenant_id_in_a_filter` are known-red under TD-FILT-ID-3. The seven other cells that are not green were not green before this change: three under TD-NOVA-2, three under TD-SCHEMA-TYPES-1 and one under TD-XMODAL-4.
+* `record_field_tests` in `sql_value_filter.rs`: the rule for each name, a property of the same name, one that holds an object, a record without a tenant, the fail-loud walk under `NOT` and its presence tests, and the rule for summaries. `test_identity_fields_are_read_by_name` in `proximadb-records`. `test_build_axis_hybrid_query_id_filter` in `hybrid/axis_builder.rs`.
+* `the_bloom_holds_the_record_fields_a_filter_reads` in `wal_behavior.rs`.

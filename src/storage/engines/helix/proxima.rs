@@ -891,10 +891,7 @@ pub async fn search_helix_sstable(
                 continue;
             }
             if filter_expression.is_some_and(|filter| {
-                !crate::core::search::sql_value_filter::evaluate_filter_proxima(
-                    filter,
-                    &record.props,
-                )
+                !crate::core::search::sql_value_filter::evaluate_filter_on_record(filter, record)
             }) {
                 continue;
             }
