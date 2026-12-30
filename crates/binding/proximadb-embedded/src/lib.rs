@@ -4585,6 +4585,21 @@ impl EmbeddedProximaDB {
                         let ddl_service = proximadb::services::DdlService::new(catalog_manager)
                             .with_record_store(dml_service.record_store())
                             .with_collections(self.shared_services.collection_service.clone());
+                        // A DROP or ALTER waits for the writers of its table, and they for it,
+                        // as in the server: its read and write of a row are not interleaved.
+                        let _table_lock = match &statement {
+                            proximadb::services::DdlStatement::DropTable { table_name, .. }
+                            | proximadb::services::DdlStatement::AlterTable { table_name, .. } => {
+                                let tenant =
+                                    proximadb::storage::tenant::context::TenantContext::for_tenant_id(
+                                        self.lookup_tenant(),
+                                    );
+                                dml_service
+                                    .lock_table_for_ddl(table_name, Some(&tenant))
+                                    .await?
+                            }
+                            _ => None,
+                        };
                         Ok::<_, anyhow::Error>(
                             ddl_service
                                 .execute_scoped(statement, Some(self.lookup_tenant()))

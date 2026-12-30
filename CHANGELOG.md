@@ -417,7 +417,7 @@ A damaged line in the manifest stops the start and is named; it was left out wit
 `E'a\nb'`, `CHAR 'abc'` or `upper('a')` stored their own source text. Others, such as `now()` on a TIMESTAMP, `CURRENT_DATE`,
 `gen_random_uuid()` or `1 + 2`, made every insert fail that leaves the column out. A DEFAULT is now read as the same
 text in `VALUES`. Values stored wrongly before stay as they are. `ADD COLUMN … DEFAULT` now gives the rows of the table the value; they read
-NULL before, and still do in the embedded library. Over REST and gRPC an `ALTER TABLE` that would fill the rows with an added
+NULL before. Over REST and gRPC an `ALTER TABLE` that would fill the rows with an added
 column's DEFAULT is refused with `0A000` in this release; it works over the PostgreSQL protocol. `now()` is one instant for a statement. A cast of a function's value is applied to
 it, in a DEFAULT and in a value that is written: `now()::date`, `now()::text`, `gen_random_uuid()::varchar(8)`; a `TIME` column takes
 `now()`. A DEFAULT is read against the type the same `ALTER TABLE` gives the column. A column that one `ALTER TABLE` drops and adds again
