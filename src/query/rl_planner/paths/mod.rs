@@ -5,7 +5,6 @@
 
 pub mod helix_paths;
 pub mod nova_paths;
-pub mod raptor_paths;
 pub mod sst_paths;
 
 use super::action::ExecutionAction;
@@ -17,7 +16,6 @@ pub fn get_paths(engine: StorageEngineType) -> Vec<OptimizationPath> {
         StorageEngineType::SST => sst_paths::paths(),
         StorageEngineType::HELIX => helix_paths::paths(),
         StorageEngineType::NOVA => nova_paths::paths(),
-        StorageEngineType::RAPTOR => raptor_paths::paths(),
         // TST (and any engine without a dedicated path set) reuses the SST
         // optimization paths as the safest baseline.
         _ => sst_paths::paths(),
@@ -235,7 +233,6 @@ mod tests {
             StorageEngineType::SST,
             StorageEngineType::HELIX,
             StorageEngineType::NOVA,
-            StorageEngineType::RAPTOR,
         ] {
             let paths = get_paths(*engine);
             assert!(!paths.is_empty(), "No paths for {:?}", engine);

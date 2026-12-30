@@ -293,12 +293,7 @@ fn bench_compression_with_search(c: &mut Criterion) {
 
         // Test each engine with this compression (INNER LOOP)
         // Create fresh engines for each compression to avoid state contamination
-        #[allow(unused_mut)]
-        let mut engine_names = vec!["sst", "nova", "helix"];
-        #[cfg(feature = "experimental-engines")]
-        {
-            engine_names.push("raptor");
-        }
+        let engine_names = vec!["sst", "nova", "helix"];
 
         for engine_name in engine_names {
             // Create fresh engine for each test to avoid state contamination between compressions
@@ -307,8 +302,6 @@ fn bench_compression_with_search(c: &mut Criterion) {
                     "sst" => StorageEngineFactory::create_sst().unwrap(),
                     "nova" => StorageEngineFactory::create_nova().unwrap(),
                     "helix" => StorageEngineFactory::create_helix().unwrap(),
-                    #[cfg(feature = "experimental-engines")]
-                    "raptor" => StorageEngineFactory::create_raptor().unwrap(),
                     _ => continue,
                 };
             // Collection ID format: {engine}-{compression} (use hyphen for URL compatibility)
@@ -836,7 +829,7 @@ fn bench_compression_with_search(c: &mut Criterion) {
             .get_filesystem(&format!("file://{}", base_path))
             .ok()?;
         // Remove all test directories
-        for engine in ["sst", "nova", "raptor", "helix"] {
+        for engine in ["sst", "nova", "helix"] {
             for compression in ["none", "zstd", "lz4", "snappy"] {
                 let test_path = format!("{}/{}-{}", base_path, engine, compression);
                 let _ = fs.remove_dir_all(&test_path).await;
@@ -874,14 +867,6 @@ fn bench_engine_lifecycle(c: &mut Criterion) {
         })
     });
 
-    #[cfg(feature = "experimental-engines")]
-    group.bench_function("raptor_create", |b| {
-        b.iter(|| {
-            let engine = StorageEngineFactory::create_raptor();
-            black_box(engine)
-        })
-    });
-
     group.bench_function("helix_create", |b| {
         b.iter(|| {
             let engine = StorageEngineFactory::create_helix();
@@ -901,7 +886,7 @@ fn bench_large_scale_search(c: &mut Criterion) {
     eprintln!("\n🔍 LARGE-SCALE SEARCH BENCHMARK");
     eprintln!("   Testing search performance at different scales with compression");
     eprintln!("   Collection ID Format: {{engine}}-{{compression}}-{{batchsize}}");
-    eprintln!("   Engines: sst, nova, raptor, helix");
+    eprintln!("   Engines: sst, nova, helix");
     eprintln!("   Compressions: none, zstd, lz4, snappy, gzip");
     eprintln!("   Batch Sizes: 128, 512, 1024");
     eprintln!("   Total Combinations: 105 (7 engines × 5 compressions × 3 batch sizes)");
@@ -936,8 +921,7 @@ fn bench_large_scale_search(c: &mut Criterion) {
         let query = generate_random_vector(dimension);
 
         // Test all storage engines - stateless engines get collection info from parameters
-        #[allow(unused_mut)]
-        let mut engines: Vec<(
+        let engines: Vec<(
             &str,
             std::sync::Arc<dyn proximadb::storage::traits::UnifiedStorageEngine>,
         )> = vec![
@@ -945,10 +929,6 @@ fn bench_large_scale_search(c: &mut Criterion) {
             ("nova", StorageEngineFactory::create_nova().unwrap()),
             ("helix", StorageEngineFactory::create_helix().unwrap()),
         ];
-        #[cfg(feature = "experimental-engines")]
-        {
-            engines.push(("raptor", StorageEngineFactory::create_raptor().unwrap()));
-        }
 
         for (engine_name, engine) in engines {
             for (compress_name, compression) in &compressions {
@@ -1106,7 +1086,7 @@ fn bench_large_scale_search(c: &mut Criterion) {
             .ok()?;
 
         // Clean up all {engine}-{compression}-{batchsize} directories
-        for engine in ["sst", "nova", "raptor", "helix"] {
+        for engine in ["sst", "nova", "helix"] {
             for compression in ["none", "zstd", "lz4", "snappy", "gzip"] {
                 for batch_size in ["128", "512", "1024"] {
                     let test_path =

@@ -167,7 +167,6 @@ impl CacheMetricsCollector {
             ("helix", "HELIX Engine"),
             ("sst", "SST Engine"),
             ("nova", "NOVA Engine"),
-            ("raptor", "RAPTOR Engine"),
             ("prism", "PRISM Engine"),
         ];
 

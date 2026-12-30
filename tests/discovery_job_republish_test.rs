@@ -328,16 +328,20 @@ async fn discovery_dedup_and_recluster_e2e() {
     );
 }
 
-/// ADR-093 S2 and ADR-096 §3 negative control: creating a NEW collection with
-/// a removed engine (`viper`, `swift`) must be refused at the v2 create
-/// endpoint with a 400 that names the decision, not a silent success that
-/// only fails later at first flush/read.
+/// ADR-093 S2, ADR-096 §3, and ADR-105 D3 negative control: creating a NEW
+/// collection with a removed engine (`viper`, `swift`, `raptor`) must be
+/// refused at the v2 create endpoint with a 400 that names the decision, not
+/// a silent success that only fails later at first flush/read.
 #[tokio::test]
 async fn removed_engine_create_is_rejected_with_deprecation_hint() {
     let server = TestPgServer::start().await.unwrap();
     let (http, base) = server.rest_client().unwrap();
 
-    for (engine, decision) in [("viper", "ADR-093"), ("swift", "ADR-096")] {
+    for (engine, decision) in [
+        ("viper", "ADR-093"),
+        ("swift", "ADR-096"),
+        ("raptor", "ADR-105"),
+    ] {
         let resp = http
             .post(format!("{base}/api/v2/collections"))
             .json(&json!({

@@ -26,9 +26,6 @@
 //! 2. **NOVA (NovaEngine)**: Next-gen columnar with integrated quantization
 //!    - Best for: Mixed workloads, progressive search optimization
 //!
-//! 3. **RAPTOR (RaptorEngine)**: Experimental parallel tiered storage
-//!    - Best for: Research and development of new storage patterns
-//!
 //! ## Integration Points
 //!
 //! - **Service Layer**: `CollectionService` uses this trait to interact with storage
@@ -501,7 +498,6 @@ pub trait UnifiedStorageFormat: Send + Sync {
             StorageEngineStrategy::Viper => StorageEngineType::SST,
             StorageEngineStrategy::Helix => StorageEngineType::HELIX,
             StorageEngineStrategy::Nova => StorageEngineType::NOVA,
-            StorageEngineStrategy::Raptor => StorageEngineType::RAPTOR,
             StorageEngineStrategy::Cedar => StorageEngineType::SST, // CEDAR uses SST-like indexing
             StorageEngineStrategy::Chrono => StorageEngineType::SST, // CHRONO uses SST-like indexing
             // Default to SST for any unknown engines
@@ -1129,11 +1125,6 @@ pub trait UnifiedStorageFormat: Send + Sync {
                 let stats = self.get_engine_stats().await?;
                 Ok(stats.memory_usage_bytes > 128 * 1024 * 1024) // 128MB default
             }
-            StorageEngineStrategy::Raptor => {
-                // RAPTOR: aggressive flushing
-                let stats = self.get_engine_stats().await?;
-                Ok(stats.memory_usage_bytes > 32 * 1024 * 1024) // 32MB default
-            }
             StorageEngineStrategy::Helix => {
                 // HELIX: locality-aware flushing
                 let stats = self.get_engine_stats().await?;
@@ -1194,15 +1185,6 @@ pub trait UnifiedStorageFormat: Send + Sync {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0)
                     > 20)
-            }
-            StorageEngineStrategy::Raptor => {
-                // RAPTOR: adaptive compaction
-                let stats = self.get_engine_stats().await?;
-                Ok(stats
-                    .engine_specific
-                    .get("needs_compaction")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false))
             }
             StorageEngineStrategy::Helix => {
                 // HELIX: locality-aware compaction

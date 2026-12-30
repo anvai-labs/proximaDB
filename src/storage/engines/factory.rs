@@ -16,7 +16,6 @@
 //! | Strategy | Engine | Use Case | Format |
 //! |----------|--------|----------|--------|
 //! | Lsm | SST | OLTP, real-time | Hybrid columnar (ProximaBlocks) |
-//! | Hybrid | RAPTOR | Graph navigation | Matrix Trinity |
 //! | Nova | NOVA | Advanced analytics | Enhanced columnar |
 //! | Helix | HELIX | PCA+Hilbert | Dimension-reduced |
 //!
@@ -41,14 +40,10 @@
 //! - **CEDAR**: retired in favor of `CanonicalDocumentStore`. The proto enum
 //!   value and string conversions are retained for wire compatibility; the
 //!   factory rejects it.
-//!
-//! **⚠️ DEPRECATED - Experimental (Requires `experimental-engines` feature flag):**
-//! - **RAPTOR**: ⚠️ DEPRECATED - Experimental Matrix Trinity, 35+ DEFERREDs
-//!
-//! **IMPORTANT**: RAPTOR is deprecated and will be removed in v1.0.
-//! Use SST, HELIX, or NOVA instead. See `/docs/storage/EXPERIMENTAL_ENGINES_STATUS.md`
-//!
-//! To enable deprecated engines: `cargo build --features experimental-engines`
+//! - **RAPTOR** (ADR-105 D3 / TD-152): the engine implementation and the
+//!   `experimental-engines` feature are deleted. The proto enum value and
+//!   string conversions are retained for wire compatibility; the factory
+//!   rejects it.
 //!
 //! ## Selection Criteria:
 //!
@@ -63,10 +58,6 @@
 //!
 //! ### High-Dimensional Data:
 //! - **HELIX**: Best for dimensions > 512, uses PCA reduction + Hilbert curves
-//!
-//! ### Mixed/Hybrid Workloads:
-//! - **RAPTOR**: Adaptive row-group sizing, Matrix Trinity navigation
-//! - Performance: ~9.36ms for 10K vectors with dynamic optimization
 //!
 //! ## Usage Examples:
 //!
@@ -113,12 +104,6 @@ use crate::proto::proximadb_v1::StorageEngine as ProtoStorageEngine;
 use crate::storage::traits::{StorageEngineStrategy, UnifiedStorageFormat};
 use proximadb_query_capability::CapabilityRegistry;
 
-#[cfg(feature = "experimental-engines")]
-#[expect(
-    deprecated,
-    reason = "The opt-in factory still supports the experimental RAPTOR engine"
-)]
-use super::raptor::RaptorEngine;
 use super::{nova::NovaEngine, sst::SstEngine};
 
 /// Global capability registry for storage engine capabilities
@@ -196,20 +181,7 @@ impl StorageEngineFactory {
             ProtoStorageEngine::Helix => Self::create_helix(),
             ProtoStorageEngine::Swift => Err(Self::retired_swift_error()),
             ProtoStorageEngine::Nova => Self::create_nova(),
-            ProtoStorageEngine::Raptor => {
-                #[cfg(feature = "experimental-engines")]
-                {
-                    Self::create_raptor()
-                }
-                #[cfg(not(feature = "experimental-engines"))]
-                {
-                    anyhow::bail!(
-                        "RAPTOR engine is experimental and disabled in default builds. \
-                         Use SST, HELIX, or NOVA instead. \
-                         To enable: cargo build --features experimental-engines"
-                    )
-                }
-            }
+            ProtoStorageEngine::Raptor => Err(Self::retired_raptor_error()),
             ProtoStorageEngine::Tst => Self::create_tst(),
             ProtoStorageEngine::Cedar => Err(Self::retired_cedar_error()),
             ProtoStorageEngine::Chrono => {
@@ -251,20 +223,7 @@ impl StorageEngineFactory {
             ProtoStorageEngine::Helix => Self::create_helix_async().await,
             ProtoStorageEngine::Swift => Err(Self::retired_swift_error()),
             ProtoStorageEngine::Nova => Self::create_nova_async().await,
-            ProtoStorageEngine::Raptor => {
-                #[cfg(feature = "experimental-engines")]
-                {
-                    Self::create_raptor_async().await
-                }
-                #[cfg(not(feature = "experimental-engines"))]
-                {
-                    anyhow::bail!(
-                        "RAPTOR engine is experimental and disabled in default builds. \
-                         Use SST, HELIX, or NOVA instead. \
-                         To enable: cargo build --features experimental-engines"
-                    )
-                }
-            }
+            ProtoStorageEngine::Raptor => Err(Self::retired_raptor_error()),
             ProtoStorageEngine::Tst => Self::create_tst_async().await,
             ProtoStorageEngine::Cedar => Err(Self::retired_cedar_error()),
             ProtoStorageEngine::Chrono => {
@@ -296,7 +255,6 @@ impl StorageEngineFactory {
     ///
     /// ### Strategy Selection:
     /// - **Lsm**: Row-based for OLTP
-    /// - **Hybrid**: RAPTOR for mixed workloads
     /// - **Nova**: Advanced columnar with zone maps
     /// - **Helix**: PCA+Hilbert for high dimensions
     pub fn create_from_strategy(
@@ -310,39 +268,13 @@ impl StorageEngineFactory {
             ),
             StorageEngineStrategy::Sst => Self::create_sst(),
             StorageEngineStrategy::Hybrid => {
-                #[cfg(feature = "experimental-engines")]
-                {
-                    // RAPTOR uses hybrid strategy (row-aligned with columnar benefits)
-                    info!("Creating RAPTOR engine for hybrid strategy");
-                    Self::create_raptor()
-                }
-                #[cfg(not(feature = "experimental-engines"))]
-                {
-                    anyhow::bail!(
-                        "RAPTOR engine (hybrid strategy) is experimental and disabled in default builds. \
-                         Use SST, HELIX, or NOVA instead. \
-                         To enable: cargo build --features experimental-engines"
-                    )
-                }
+                anyhow::bail!(
+                    "Hybrid storage strategy is unsupported; select SST (default), NOVA, or HELIX instead"
+                )
             }
             StorageEngineStrategy::Nova => {
                 info!("Creating NOVA engine");
                 Self::create_nova()
-            }
-            StorageEngineStrategy::Raptor => {
-                #[cfg(feature = "experimental-engines")]
-                {
-                    info!("Creating RAPTOR engine");
-                    Self::create_raptor()
-                }
-                #[cfg(not(feature = "experimental-engines"))]
-                {
-                    anyhow::bail!(
-                        "RAPTOR engine is experimental and disabled in default builds. \
-                         Use SST, HELIX, or NOVA instead. \
-                         To enable: cargo build --features experimental-engines"
-                    )
-                }
             }
             StorageEngineStrategy::Helix => {
                 info!("Creating HELIX engine");
@@ -362,6 +294,13 @@ impl StorageEngineFactory {
     fn retired_swift_error() -> anyhow::Error {
         anyhow::anyhow!(
             "SWIFT engine has been retired per ADR-096 §3. \
+             Use SST (default), NOVA, or HELIX instead."
+        )
+    }
+
+    fn retired_raptor_error() -> anyhow::Error {
+        anyhow::anyhow!(
+            "RAPTOR engine has been removed per ADR-105 D3 (TD-152). \
              Use SST (default), NOVA, or HELIX instead."
         )
     }
@@ -500,40 +439,6 @@ impl StorageEngineFactory {
         let engine: Arc<dyn UnifiedStorageFormat> = Arc::new(engine);
         register_engine_capabilities(&engine);
         Ok(engine)
-    }
-
-    /// Create RAPTOR engine (Row-Aligned Predicated Tensor Optimized Repository)
-    ///
-    /// ## RAPTOR Architecture:
-    ///
-    /// RAPTOR uses Matrix Trinity navigation (P²+K²+P×K) instead of HNSW:
-    /// - P²: Principal component space
-    /// - K²: K-means cluster space
-    /// - P×K: Cross-product space
-    ///
-    /// This provides 3x faster navigation with 50% less memory than HNSW.
-    ///
-    /// Note: Requires async initialization with collection metadata.
-    ///
-    /// **Requires `experimental-engines` feature flag.**
-    #[cfg(feature = "experimental-engines")]
-    #[allow(deprecated)]
-    pub fn create_raptor() -> Result<Arc<dyn UnifiedStorageFormat>> {
-        warn!("RAPTOR engine is experimental and not production-ready");
-        let engine = Self::block_on_with_persistent_runtime(async { RaptorEngine::new().await })?;
-        Ok(Arc::new(engine))
-    }
-
-    /// Async version for use within async contexts (e.g., tests)
-    ///
-    /// **Requires `experimental-engines` feature flag.**
-    #[cfg(feature = "experimental-engines")]
-    #[allow(deprecated)]
-    pub async fn create_raptor_async() -> Result<Arc<dyn UnifiedStorageFormat>> {
-        warn!("RAPTOR engine is experimental and not production-ready");
-        info!("Creating RAPTOR storage engine");
-        let engine = RaptorEngine::new().await?;
-        Ok(Arc::new(engine))
     }
 
     /// Create a storage engine with metrics integration
@@ -795,27 +700,6 @@ impl StorageEngineFactory {
                 performance_score: 85,
                 maturity_score: 75,
             },
-            EngineComparison {
-                engine_name: "RAPTOR".to_string(),
-                pros: vec![
-                    "Matrix Trinity navigation (P2+K2+PxK)".to_string(),
-                    "Adaptive row-group sizing".to_string(),
-                    "3x faster than HNSW navigation".to_string(),
-                    "50% less memory than HNSW".to_string(),
-                ],
-                cons: vec![
-                    "Experimental (23+ tests)".to_string(),
-                    "Several DEFERREDs remaining".to_string(),
-                    "Complex matrix computation".to_string(),
-                ],
-                best_for: vec![
-                    "Graph-like traversal patterns".to_string(),
-                    "Mixed read/write workloads".to_string(),
-                    "Dynamic clustering scenarios".to_string(),
-                ],
-                performance_score: 80,
-                maturity_score: 55,
-            },
         ]
     }
 }
@@ -922,23 +806,16 @@ mod tests {
             err_msg
         );
 
-        // RAPTOR requires experimental-engines feature flag.
-        // Without that feature, requesting it should produce a meaningful error.
-        #[cfg(not(feature = "experimental-engines"))]
-        {
-            let result =
-                StorageEngineFactory::create_from_proto_async(ProtoStorageEngine::Raptor).await;
-            assert!(
-                result.is_err(),
-                "RAPTOR should fail without experimental-engines feature"
-            );
-            let err_msg = format!("{}", result.err().unwrap());
-            assert!(
-                err_msg.contains("experimental"),
-                "Error should mention experimental: {}",
-                err_msg
-            );
-        }
+        // RAPTOR was removed per ADR-105 D3 (TD-152) and must always fail closed.
+        let result =
+            StorageEngineFactory::create_from_proto_async(ProtoStorageEngine::Raptor).await;
+        assert!(result.is_err(), "RAPTOR should fail after removal");
+        let err_msg = format!("{}", result.err().unwrap());
+        assert!(
+            err_msg.contains("removed") && err_msg.contains("ADR-105"),
+            "Error should mention removal and ADR-105: {}",
+            err_msg
+        );
 
         // Mmap and Hybrid now FAIL LOUD (the former silent SST fallback
         // misreported the deployment — a client asking for MMAP got SST with
@@ -1019,9 +896,10 @@ mod tests {
     fn test_engine_comparison() {
         let comparisons = StorageEngineFactory::compare_engines();
 
-        // Includes all 4 active engines: SST, NOVA, HELIX, RAPTOR
-        // (VIPER removed by ADR-093 stage 3; SWIFT retired by ADR-096 §3.)
-        assert_eq!(comparisons.len(), 4);
+        // Includes all 3 active engines: SST, NOVA, HELIX
+        // (VIPER removed by ADR-093 stage 3; SWIFT retired by ADR-096 §3;
+        // RAPTOR removed by ADR-105 D3 / TD-152.)
+        assert_eq!(comparisons.len(), 3);
 
         // NOVA should have highest performance score
         let nova = comparisons
@@ -1033,12 +911,5 @@ mod tests {
         // SST should have highest maturity
         let sst = comparisons.iter().find(|c| c.engine_name == "SST").unwrap();
         assert_eq!(sst.maturity_score, 90);
-
-        // RAPTOR should be marked as experimental (lower maturity)
-        let raptor = comparisons
-            .iter()
-            .find(|c| c.engine_name == "RAPTOR")
-            .unwrap();
-        assert!(raptor.maturity_score < 70);
     }
 }

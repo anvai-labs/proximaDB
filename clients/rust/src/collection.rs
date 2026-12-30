@@ -23,7 +23,7 @@ pub enum StorageEngine {
     Swift,
     /// NOVA - Progressive columnar for mixed workloads
     Nova,
-    /// RAPTOR - Adaptive row-group for dynamic workloads
+    /// RAPTOR - REMOVED (ADR-105 D3 / TD-152); wire value only, the server rejects it
     Raptor,
     /// TST - Time-series optimized storage
     Tst,

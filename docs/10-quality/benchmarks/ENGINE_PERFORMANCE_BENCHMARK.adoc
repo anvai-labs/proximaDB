@@ -25,7 +25,7 @@ make benchmark-vector
 * **SST**: best for streaming ingestion and balanced read/write
 * **HELIX**: best for clustered vectors and read-heavy workloads
 * **NOVA** (Experimental): mixed read/write layout
-* **RAPTOR**: experimental and feature-gated. SWIFT was removed (#2764).
+* **Removed**: VIPER (ADR-093), SWIFT (#2764), and RAPTOR (ADR-105 D3 / TD-152).
 
 == Notes
 

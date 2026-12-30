@@ -223,13 +223,12 @@ impl Default for PlannerState {
 /// The planner's feature value for a storage engine.
 ///
 /// The codes are fixed: learned weights are saved and reloaded, so an engine
-/// keeps its code when the enum changes. Code 3 was SWIFT (removed, ADR-096 §3)
-/// and is not reused.
+/// keeps its code when the enum changes. Code 2 was RAPTOR (removed, ADR-105 D3)
+/// and code 3 was SWIFT (removed, ADR-096 §3); neither is reused.
 fn engine_feature_code(engine: StorageEngineType) -> f32 {
     match engine {
         StorageEngineType::SST => 0.0,
         StorageEngineType::NOVA => 1.0,
-        StorageEngineType::RAPTOR => 2.0,
         StorageEngineType::HELIX => 4.0,
         StorageEngineType::TST => 5.0,
     }
@@ -493,11 +492,11 @@ mod tests {
 
     #[test]
     fn engine_feature_codes_are_pinned() {
-        // A saved policy was trained on these values. Code 3 was SWIFT and
-        // stays unused; removing a variant must not move another engine.
+        // A saved policy was trained on these values. Code 2 was RAPTOR and
+        // code 3 was SWIFT; both stay unused so removing a variant must not
+        // move another engine.
         assert_eq!(engine_feature_code(StorageEngineType::SST), 0.0);
         assert_eq!(engine_feature_code(StorageEngineType::NOVA), 1.0);
-        assert_eq!(engine_feature_code(StorageEngineType::RAPTOR), 2.0);
         assert_eq!(engine_feature_code(StorageEngineType::HELIX), 4.0);
         assert_eq!(engine_feature_code(StorageEngineType::TST), 5.0);
     }

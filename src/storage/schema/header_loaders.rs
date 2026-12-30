@@ -5,7 +5,7 @@
 //!
 //! ## Reuse Strategy
 //!
-//! - **Parquet Engines (NOVA/RAPTOR)**: Uses SharedParquetFormatReader for footer caching
+//! - **Parquet Engines (NOVA)**: Uses SharedParquetFormatReader for footer caching
 //! - **ProximaBlocks Engines (SST/HELIX)**: Uses RowBasedHeader parsing
 //!
 //! ## Integration Points
@@ -27,10 +27,10 @@ use super::header_cache::{
 use crate::storage::persistence::filesystem::FileSystem;
 
 // ============================================================================
-// Parquet-Based Header Loader (NOVA, RAPTOR)
+// Parquet-Based Header Loader (NOVA)
 // ============================================================================
 
-/// Header loader for Parquet-based engines (NOVA, RAPTOR).
+/// Header loader for Parquet-based engines (NOVA).
 /// Reuses SharedParquetFormatReader infrastructure for footer caching.
 pub struct ParquetHeaderLoader {
     /// Filesystem for I/O operations
@@ -51,11 +51,6 @@ impl ParquetHeaderLoader {
     /// Create loader for NOVA engine.
     pub fn nova(filesystem: Arc<dyn FileSystem>) -> Self {
         Self::new(filesystem, "nova")
-    }
-
-    /// Create loader for RAPTOR engine.
-    pub fn raptor(filesystem: Arc<dyn FileSystem>) -> Self {
-        Self::new(filesystem, "raptor")
     }
 
     /// Extract rowgroup metadata from Parquet footer.
@@ -81,11 +76,6 @@ impl ParquetHeaderLoader {
 
             // Add encoding info based on engine type
             rg.encoding = Some(self.get_encoding_info(rg_metadata));
-
-            // Add spatial range for RAPTOR (Z-order)
-            if self.engine_type == "raptor" {
-                rg.spatial_range = self.extract_zorder_range(rg_metadata);
-            }
 
             // Add zone map for NOVA
             if self.engine_type == "nova" {
@@ -143,16 +133,6 @@ impl ParquetHeaderLoader {
             pq_subquantizers: if has_pq { Some(64) } else { None }, // Default PQ config
             pq_codebook_size: if has_pq { Some(256) } else { None },
         }
-    }
-
-    /// Extract Z-order range from RAPTOR rowgroup metadata.
-    fn extract_zorder_range(
-        &self,
-        _rg_metadata: &parquet::file::metadata::RowGroupMetaData,
-    ) -> Option<SpatialRange> {
-        // RAPTOR stores Z-order codes in dedicated columns
-        // For now, return None - full implementation would parse the z_order_code column stats
-        None
     }
 
     /// Extract zone map from NOVA rowgroup metadata.
@@ -233,7 +213,7 @@ impl HeaderLoader for ParquetHeaderLoader {
     fn supports_format(&self, format_type: &str) -> bool {
         matches!(
             format_type.to_lowercase().as_str(),
-            "viper" | "nova" | "raptor" | "parquet"
+            "viper" | "nova" | "parquet"
         )
     }
 }
@@ -566,7 +546,6 @@ impl HeaderLoaderRegistry {
 
         // Parquet-based loaders
         registry.register(Arc::new(ParquetHeaderLoader::nova(filesystem.clone())));
-        registry.register(Arc::new(ParquetHeaderLoader::raptor(filesystem.clone())));
 
         // ProximaBlocks-based loaders
         registry.register(Arc::new(ProximaBlocksHeaderLoader::sst(filesystem.clone())));
@@ -630,8 +609,6 @@ impl HeaderLoaderRegistry {
             "helix".to_string()
         } else if path.ends_with(".nova") {
             "nova".to_string()
-        } else if path.ends_with(".raptor") {
-            "raptor".to_string()
         } else {
             "unknown".to_string()
         }

@@ -6827,7 +6827,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "proximadb-config",
- "proximadb-distance-kernel",
  "proximadb-filter-expression",
  "proximadb-graph-model",
  "proximadb-kernel",

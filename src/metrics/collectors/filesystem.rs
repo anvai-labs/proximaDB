@@ -112,8 +112,6 @@ pub struct GeneralFilesystemMetrics {
     pub sst_files_written: AtomicU64,
     pub nova_files_read: AtomicU64,
     pub nova_files_written: AtomicU64,
-    pub raptor_files_read: AtomicU64,
-    pub raptor_files_written: AtomicU64,
     pub helix_files_read: AtomicU64,
     pub helix_files_written: AtomicU64,
 
@@ -122,8 +120,6 @@ pub struct GeneralFilesystemMetrics {
     pub sst_bytes_written: AtomicU64,
     pub nova_bytes_read: AtomicU64,
     pub nova_bytes_written: AtomicU64,
-    pub raptor_bytes_read: AtomicU64,
-    pub raptor_bytes_written: AtomicU64,
     pub helix_bytes_read: AtomicU64,
     pub helix_bytes_written: AtomicU64,
 }
@@ -184,22 +180,6 @@ impl FilesystemMetricsCollector {
                     .fetch_add(1, Ordering::Relaxed);
                 self.general_metrics
                     .nova_bytes_written
-                    .fetch_add(bytes, Ordering::Relaxed);
-            }
-            (StorageEngineType::RAPTOR, FileOperation::Read) => {
-                self.general_metrics
-                    .raptor_files_read
-                    .fetch_add(1, Ordering::Relaxed);
-                self.general_metrics
-                    .raptor_bytes_read
-                    .fetch_add(bytes, Ordering::Relaxed);
-            }
-            (StorageEngineType::RAPTOR, FileOperation::Write) => {
-                self.general_metrics
-                    .raptor_files_written
-                    .fetch_add(1, Ordering::Relaxed);
-                self.general_metrics
-                    .raptor_bytes_written
                     .fetch_add(bytes, Ordering::Relaxed);
             }
             (StorageEngineType::HELIX, FileOperation::Read) => {
@@ -269,24 +249,6 @@ impl FilesystemMetricsCollector {
                 bytes_written: self
                     .general_metrics
                     .nova_bytes_written
-                    .load(Ordering::Relaxed),
-            },
-            StorageEngineType::RAPTOR => EngineFileStats {
-                files_read: self
-                    .general_metrics
-                    .raptor_files_read
-                    .load(Ordering::Relaxed),
-                files_written: self
-                    .general_metrics
-                    .raptor_files_written
-                    .load(Ordering::Relaxed),
-                bytes_read: self
-                    .general_metrics
-                    .raptor_bytes_read
-                    .load(Ordering::Relaxed),
-                bytes_written: self
-                    .general_metrics
-                    .raptor_bytes_written
                     .load(Ordering::Relaxed),
             },
             StorageEngineType::HELIX => EngineFileStats {
@@ -585,31 +547,6 @@ impl FilesystemMetricsCollector {
         );
 
         metrics.insert(
-            "fs.engine.raptor.files_read".to_string(),
-            self.general_metrics
-                .raptor_files_read
-                .load(Ordering::Relaxed) as f64,
-        );
-        metrics.insert(
-            "fs.engine.raptor.files_written".to_string(),
-            self.general_metrics
-                .raptor_files_written
-                .load(Ordering::Relaxed) as f64,
-        );
-        metrics.insert(
-            "fs.engine.raptor.bytes_read".to_string(),
-            self.general_metrics
-                .raptor_bytes_read
-                .load(Ordering::Relaxed) as f64,
-        );
-        metrics.insert(
-            "fs.engine.raptor.bytes_written".to_string(),
-            self.general_metrics
-                .raptor_bytes_written
-                .load(Ordering::Relaxed) as f64,
-        );
-
-        metrics.insert(
             "fs.engine.prism.files_read".to_string(),
             self.general_metrics
                 .helix_files_read
@@ -792,10 +729,6 @@ impl GeneralFilesystemMetrics {
             nova_files_written: AtomicU64::new(0),
             nova_bytes_read: AtomicU64::new(0),
             nova_bytes_written: AtomicU64::new(0),
-            raptor_files_read: AtomicU64::new(0),
-            raptor_files_written: AtomicU64::new(0),
-            raptor_bytes_read: AtomicU64::new(0),
-            raptor_bytes_written: AtomicU64::new(0),
             helix_files_read: AtomicU64::new(0),
             helix_files_written: AtomicU64::new(0),
             helix_bytes_read: AtomicU64::new(0),

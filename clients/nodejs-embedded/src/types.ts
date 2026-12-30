@@ -41,7 +41,7 @@ export enum StorageEngine {
   Swift = "swift",
   /** Progressive columnar for mixed workloads */
   Nova = "nova",
-  /** Adaptive row-group for dynamic workloads */
+  /** REMOVED (ADR-105 D3 / TD-152) — wire value only; the server rejects new selections. Use Sst. */
   Raptor = "raptor",
 }
 

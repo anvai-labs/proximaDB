@@ -33,8 +33,6 @@ fn demonstrate_direct_engine_access() -> Result<(), Box<dyn std::error::Error>> 
     println!("   🏭 Major Engines (Phase 1):");
     println!("      use proximadb::storage::engines::sst::SstEngine;");
     println!("      use proximadb::storage::engines::nova::NovaEngine;");
-    println!("      use proximadb::storage::engines::nova::NovaEngine;");
-    println!("      use proximadb::storage::engines::raptor::RaptorEngine;");
     println!("      use proximadb::storage::engines::helix::HelixEngine;");
     println!();
 
@@ -92,7 +90,6 @@ async fn demonstrate_all_engines() -> Result<(), Box<dyn std::error::Error>> {
         ),
         ("NOVA", "Analytics, batch operations", "Analytics"),
         ("NOVA", "Mixed workloads", "Mixed"),
-        ("RAPTOR", "Matrix operations", "Analytics"),
         ("HELIX", "Spatial queries, range scans", "Spatial"),
         ("CEDAR", "JSON document CRUD", "Documents"),
         ("EventLog", "Audit trails, event replay", "Audit"),

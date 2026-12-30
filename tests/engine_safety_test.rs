@@ -1,10 +1,7 @@
 //! Engine Safety Tests
 //!
-//! Verifies that the experimental engine RAPTOR is blocked by default, that the removed SWIFT value is rejected,
+//! Verifies that removed/retired engine wire values (VIPER, SWIFT, RAPTOR, CEDAR) fail closed,
 //! and that production-ready engines (SST, HELIX, NOVA) remain available.
-//!
-//! These tests run WITHOUT the `experimental-engines` feature flag to confirm
-//! the safety guards are active.
 
 #[cfg(test)]
 mod engine_safety_tests {
@@ -46,15 +43,17 @@ mod engine_safety_tests {
     }
 
     #[test]
-    fn test_raptor_blocked_without_feature() {
+    fn test_raptor_removed_fails_closed() {
+        // ADR-105 D3 / TD-152: RAPTOR was removed; the retained wire value must
+        // be rejected with an error naming the removal, not fall back to SST.
         let result = StorageEngineFactory::create_from_proto(ProtoStorageEngine::Raptor);
         let err_msg = match result {
-            Ok(_) => panic!("RAPTOR should be blocked without experimental-engines feature"),
+            Ok(_) => panic!("RAPTOR must be rejected after removal (ADR-105 D3 / TD-152)"),
             Err(e) => e.to_string(),
         };
         assert!(
-            err_msg.contains("experimental"),
-            "Error should mention 'experimental', got: {err_msg}"
+            err_msg.contains("removed") && err_msg.contains("ADR-105"),
+            "Error should mention removal and ADR-105, got: {err_msg}"
         );
         assert!(
             err_msg.contains("SST"),

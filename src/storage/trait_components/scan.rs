@@ -17,9 +17,7 @@ use crate::storage::traits::StorageFormatStrategy;
 /// engine-specific optimizations:
 ///
 /// - **SST**: Bloom filters, range scans, block cache
-/// - **NOVA**: Predicate pushdown, column projection, row group pruning
-/// - **NOVA**: Progressive quantization, zone maps, streaming
-/// - **RAPTOR**: Tier-aware scanning, consolidated reading
+/// - **NOVA**: Predicate pushdown, column projection, row group pruning, progressive quantization, zone maps, streaming
 #[async_trait]
 pub trait StorageScan: Send + Sync {
     /// Get the storage strategy for this engine
@@ -27,13 +25,10 @@ pub trait StorageScan: Send + Sync {
 
     /// Create a scan iterator based on the unified scan strategy pattern
     ///
-    /// This follows the successful pattern from RAPTOR's scan_vectors_with_strategy
-    /// and is implemented differently by each engine:
+    /// Implemented differently by each engine:
     ///
     /// - **SST**: Uses modular block readers with bloom filters
-    /// - **NOVA**: Uses columnar predicate pushdown
-    /// - **NOVA**: Uses progressive quantization stages
-    /// - **RAPTOR**: Uses tier-aware consolidated reading
+    /// - **NOVA**: Uses columnar predicate pushdown and progressive quantization stages
     ///
     /// Default implementation returns an error - engines should override.
     async fn create_scan(
@@ -76,16 +71,6 @@ pub trait StorageScan: Send + Sync {
                 supports_progressive_quantization: true,
                 supports_zone_maps: true,
                 supports_streaming: true,
-                ..Default::default()
-            },
-            StorageFormatStrategy::Raptor => ScanCapabilities {
-                supports_predicate_pushdown: true,
-                supports_column_projection: true,
-                supports_row_group_pruning: true,
-                supports_bloom_filters: true,
-                supports_streaming: true,
-                supports_tier_aware_scanning: true,
-                supports_consolidated_reading: true,
                 ..Default::default()
             },
             StorageFormatStrategy::Helix => ScanCapabilities {

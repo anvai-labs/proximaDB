@@ -5,7 +5,7 @@
 //!
 //! ## Design Goals
 //!
-//! 1. **Engine-Agnostic**: Same interface for SST, HELIX, NOVA, RAPTOR
+//! 1. **Engine-Agnostic**: Same interface for SST, HELIX, NOVA
 //! 2. **Flexible Extraction**: Support full, incremental, and selective extraction
 //! 3. **Format Awareness**: Handle FP32, INT8, Binary, and PQ vectors
 //! 4. **Cost Estimation**: Enable query planning with extraction cost estimates
@@ -543,16 +543,6 @@ impl ExtractionFactory {
             StorageEngineType::NOVA => {
                 Arc::new(crate::storage::engines::nova::extraction::NovaExtractor::new(filesystem))
             }
-            #[cfg(feature = "experimental-engines")]
-            StorageEngineType::RAPTOR => Arc::new(
-                crate::storage::engines::raptor::extraction::RaptorExtractor::new(filesystem),
-            ),
-            // RAPTOR requires `experimental-engines`; unreachable on a build without
-            // it, so fall back to the SST extractor to keep the match exhaustive.
-            #[cfg(not(feature = "experimental-engines"))]
-            StorageEngineType::RAPTOR => Arc::new(
-                crate::storage::engines::sst::extraction::SstExtractor::new(filesystem),
-            ),
             StorageEngineType::TST => Arc::new(
                 crate::storage::engines::tst::extraction::TstExtractor::new(filesystem),
             ),

@@ -222,7 +222,7 @@ class ANNFunctionalTest:
         # ============================================================
         # 1. STORAGE ENGINE TESTS
         # ============================================================
-        engines = ["sst", "nova", "helix", "raptor"]
+        engines = ["sst", "nova", "helix"]
         for engine in engines:
             configs.append(
                 TestConfig(

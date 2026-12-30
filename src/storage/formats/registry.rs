@@ -91,11 +91,7 @@ impl FormatRegistry {
 
         // Validate it's actually an internal format
         match format_type {
-            FormatType::Sst
-            | FormatType::Helix
-            | FormatType::Nova
-            | FormatType::Raptor
-            | FormatType::Orion => {}
+            FormatType::Sst | FormatType::Helix | FormatType::Nova | FormatType::Orion => {}
             _ => {
                 return Err(anyhow!(
                     "Format type {:?} is not an internal format",
@@ -281,11 +277,7 @@ impl FormatRegistry {
     pub fn is_internal_format(format_type: FormatType) -> bool {
         matches!(
             format_type,
-            FormatType::Sst
-                | FormatType::Helix
-                | FormatType::Nova
-                | FormatType::Raptor
-                | FormatType::Orion
+            FormatType::Sst | FormatType::Helix | FormatType::Nova | FormatType::Orion
         )
     }
 

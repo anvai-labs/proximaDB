@@ -276,35 +276,6 @@ class TestNOVAEngine:
         assert len(results) == 10, f"Expected 10 results, got {len(results)}"
 
 
-class TestRAPTOREngine:
-    """Tests for RAPTOR (adaptive row-group) storage engine."""
-
-    @pytest.fixture
-    def raptor_db(self, temp_db_dir):
-        """Create a RAPTOR engine database instance."""
-        db = EmbeddedProximaDB(temp_db_dir)
-        yield db
-        db.close()
-
-    def test_raptor_basic_insert_search(self, raptor_db, test_vectors, query_vectors):
-        """Test basic insert and search with RAPTOR engine."""
-        raptor_db.create_collection(
-            "raptor_test", dimension=test_vectors["dimension"], engine="raptor"
-        )
-
-        raptor_db.insert(
-            "raptor_test", ids=test_vectors["ids"], vectors=test_vectors["vectors_list"]
-        )
-        raptor_db.flush()
-        time.sleep(2)
-
-        results = raptor_db.search(
-            "raptor_test", query=query_vectors["queries_list"][0], top_k=10
-        )
-
-        assert len(results) == 10, f"Expected 10 results, got {len(results)}"
-
-
 # ============================================================================
 # Cross-Engine Tests
 # ============================================================================
@@ -320,7 +291,7 @@ class TestCrossEngineConsistency:
         yield db
         db.close()
 
-    @pytest.mark.parametrize("engine", ["sst", "helix", "nova", "raptor"])
+    @pytest.mark.parametrize("engine", ["sst", "helix", "nova"])
     def test_engine_returns_results(
         self, multi_engine_dbs, test_vectors, query_vectors, engine
     ):
@@ -345,7 +316,7 @@ class TestCrossEngineConsistency:
 
         assert len(results) >= 1, f"Engine {engine} should return at least 1 result"
 
-    @pytest.mark.parametrize("engine", ["sst", "helix", "nova", "raptor"])
+    @pytest.mark.parametrize("engine", ["sst", "helix", "nova"])
     def test_engine_self_match_works(self, multi_engine_dbs, test_vectors, engine):
         """Parametrized test: each engine should find self-match."""
         collection_name = f"selfmatch_{engine}"

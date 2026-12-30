@@ -190,8 +190,6 @@ pub enum StorageErrorKind {
     HelixEngine,
     /// NOVA engine error
     NovaEngine,
-    /// RAPTOR engine error
-    RaptorEngine,
 
     // === Other ===
     /// Internal error (bug)
@@ -289,7 +287,6 @@ impl fmt::Display for StorageErrorKind {
             StorageErrorKind::SstEngine => write!(f, "SST engine error"),
             StorageErrorKind::HelixEngine => write!(f, "HELIX engine error"),
             StorageErrorKind::NovaEngine => write!(f, "NOVA engine error"),
-            StorageErrorKind::RaptorEngine => write!(f, "RAPTOR engine error"),
             StorageErrorKind::Internal => write!(f, "internal error"),
             StorageErrorKind::Unknown => write!(f, "unknown error"),
         }
@@ -416,7 +413,6 @@ impl StorageError {
             "SST" => StorageErrorKind::SstEngine,
             "HELIX" => StorageErrorKind::HelixEngine,
             "NOVA" => StorageErrorKind::NovaEngine,
-            "RAPTOR" => StorageErrorKind::RaptorEngine,
             _ => StorageErrorKind::Unknown,
         };
         Self::new(kind, message).with_context(ErrorContext::new().with_engine(engine))
@@ -698,7 +694,6 @@ mod tests {
             (StorageErrorKind::SstEngine, "SST engine error"),
             (StorageErrorKind::HelixEngine, "HELIX engine error"),
             (StorageErrorKind::NovaEngine, "NOVA engine error"),
-            (StorageErrorKind::RaptorEngine, "RAPTOR engine error"),
             (StorageErrorKind::Internal, "internal error"),
             (StorageErrorKind::Unknown, "unknown error"),
         ];
@@ -761,10 +756,6 @@ mod tests {
         assert_eq!(
             StorageError::engine_error("NOVA", "pax failed").kind,
             StorageErrorKind::NovaEngine
-        );
-        assert_eq!(
-            StorageError::engine_error("RAPTOR", "adaptive failed").kind,
-            StorageErrorKind::RaptorEngine
         );
         assert_eq!(
             StorageError::engine_error("unknown", "engine failed").kind,

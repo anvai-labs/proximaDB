@@ -106,7 +106,6 @@ impl<E: UnifiedStorageFormat> InternalFormatAdapter<E> {
             StorageFormatStrategy::Sst => FormatType::Sst,
             StorageFormatStrategy::Helix => FormatType::Helix,
             StorageFormatStrategy::Nova => FormatType::Nova,
-            StorageFormatStrategy::Raptor => FormatType::Raptor,
             StorageFormatStrategy::Hybrid => FormatType::Sst,
             StorageFormatStrategy::TimeSeries => FormatType::Sst,
             StorageFormatStrategy::Cedar => FormatType::Sst, // CEDAR uses SST-like block format
@@ -550,11 +549,6 @@ pub type HelixFormatAdapter = InternalFormatAdapter<crate::storage::engines::hel
 /// Type alias for NOVA format adapter
 pub type NovaFormatAdapter = InternalFormatAdapter<crate::storage::engines::nova::NovaEngine>;
 
-/// Type alias for RAPTOR format adapter
-#[cfg(feature = "experimental-engines")]
-#[allow(deprecated)]
-pub type RaptorFormatAdapter = InternalFormatAdapter<crate::storage::engines::raptor::RaptorEngine>;
-
 // ============================================================================
 // Factory Functions
 // ============================================================================
@@ -577,15 +571,6 @@ pub fn create_helix_adapter(
 pub fn create_nova_adapter(
     engine: Arc<crate::storage::engines::nova::NovaEngine>,
 ) -> NovaFormatAdapter {
-    InternalFormatAdapter::new(engine)
-}
-
-/// Create a RAPTOR format adapter from an existing engine
-#[cfg(feature = "experimental-engines")]
-#[allow(deprecated)]
-pub fn create_raptor_adapter(
-    engine: Arc<crate::storage::engines::raptor::RaptorEngine>,
-) -> RaptorFormatAdapter {
     InternalFormatAdapter::new(engine)
 }
 

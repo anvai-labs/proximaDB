@@ -41,8 +41,8 @@ are fixed.
 | Engine deleted (2026-12-22, #2764). The wire value is retained and rejected at the engine factory.
 
 | **RAPTOR**
-| Experimental, off by default
-| Not for product use; its deletion is a roadmap gate G2 exit criterion (ADR-006) and is still open.
+| Removed (ADR-105 D3)
+| Engine deleted (2026-12-30, TD-152; `experimental-engines` feature removed). The wire value is retained and rejected at the engine factory.
 |===
 
 [NOTE]
@@ -99,27 +99,19 @@ Only after measuring SST on your own data with the
 link:../02-guides/vector-index-selection-and-benchmarking.md[index selection and benchmarking guide].
 NOVA and HELIX are Experimental: compare recall and per-query I/O against SST before switching.
 
-=== Experimental Engine (RAPTOR) and the removed SWIFT engine
+=== Removed Engines (SWIFT and RAPTOR)
 
 [WARNING]
 ====
-**RAPTOR is experimental and OFF by default.** It lives behind the
-`experimental-engines` cargo feature; a stock build rejects it at the engine
-factory. It is *not* part of the supported surface, and its deletion is an open roadmap gate G2 exit criterion. Enable only with `cargo build --features experimental-engines`.
-
 **SWIFT was removed on 2026-12-22 (#2764, ADR-096 §3).** No build can create a SWIFT
 collection: the factory rejects the retained wire value. Use **SST** for the small,
 exact-search collections SWIFT targeted.
+
+**RAPTOR was removed on 2026-12-30 (ADR-105 D3 / TD-152).** The engine implementation,
+crates, and `experimental-engines` Cargo feature are deleted. No build can create a
+RAPTOR collection: the factory and REST v2 collection endpoint reject the retained wire
+value. Use **SST** (Supported default) or **NOVA** instead.
 ====
-
-When enabled, RAPTOR targets one niche not covered by the supported engines:
-
-* **RAPTOR** -- adaptive row-group layout for evolving/unpredictable access patterns. Use
-  **NOVA** (mixed read/write) for supported mixed workloads.
-
-RAPTOR config knobs appear in the RAPTOR subsection of the Engine Configuration Reference
-below (clearly marked experimental); this page carries no benchmark numbers.
-Do not build production collections on this engine.
 
 == Engine Configuration Reference
 
@@ -228,9 +220,9 @@ NOTE: SWIFT was removed on 2026-12-22 (#2764). These options are no longer accep
 | 128
 |===
 
-=== RAPTOR Engine Options (experimental — off by default)
+=== RAPTOR Engine Options (removed engine — historical reference)
 
-NOTE: RAPTOR requires `--features experimental-engines` and is not a supported engine.
+NOTE: RAPTOR was removed on 2026-12-30 (ADR-105 D3 / TD-152). These options are no longer accepted by any build; the table is kept only to explain old configurations.
 
 [cols="2,1,3,2", options="header"]
 |===
@@ -297,4 +289,3 @@ assert client.get_collection_stats("new_collection")["vector_count"] == len(vect
 * xref:../06-internals/deep-dives/helix-engine-deep-dive.adoc[HELIX Engine Deep Dive]
 * xref:../06-internals/deep-dives/swift-engine-deep-dive.adoc[SWIFT Engine Deep Dive] (removed engine; historical)
 * xref:../06-internals/deep-dives/nova-engine-deep-dive.adoc[NOVA Engine Deep Dive]
-* xref:../06-internals/deep-dives/raptor-engine-deep-dive.adoc[RAPTOR Engine Deep Dive]

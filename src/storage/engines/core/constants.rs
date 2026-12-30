@@ -66,33 +66,6 @@ pub mod nova {
     pub const DEFAULT_PROGRESSIVE_BATCH_SIZE: usize = 100;
 }
 
-/// RAPTOR engine specific constants
-pub mod raptor {
-    /// RAPTOR file magic constant (4 bytes)
-    pub const MAGIC: [u8; 4] = *b"RPTR";
-
-    /// Current RAPTOR file format version
-    pub const VERSION: u32 = 1;
-
-    /// RAPTOR file extension
-    pub const FILE_EXTENSION: &str = "raptor";
-
-    /// Default row group size optimized for k<10 queries
-    pub const DEFAULT_ROWGROUP_SIZE: usize = 1024;
-
-    /// Minimum row group size for meaningful clustering benefit
-    pub const MIN_ROWGROUP_SIZE: usize = 512;
-
-    /// Default P² matrix dimension (vectors per rowgroup)
-    pub const DEFAULT_P_DIMENSION: usize = 1024;
-
-    /// Maximum K² matrix dimension (number of centroids)
-    pub const MAX_K_DIMENSION: usize = 10000;
-
-    /// P×K matrix compression threshold
-    pub const PXK_COMPRESSION_THRESHOLD: usize = 100;
-}
-
 /// PRISM engine specific constants
 pub mod prism {
     /// PRISM file magic constant (4 bytes)
@@ -149,9 +122,6 @@ pub mod block_sizes {
 
     /// Default vectors per NOVA progressive block
     pub const NOVA_DEFAULT_VECTORS_PER_BLOCK: usize = 100;
-
-    /// Default vectors per RAPTOR row group (optimized for k<10 queries)
-    pub const RAPTOR_DEFAULT_VECTORS_PER_ROWGROUP: usize = 512;
 
     // ====== Minimum and Maximum clamping values ======
 
@@ -239,7 +209,6 @@ mod tests {
         // Ensure all magic constants are 4 bytes
         assert_eq!(sst::MAGIC.len(), 4);
         assert_eq!(nova::MAGIC.len(), 4);
-        assert_eq!(raptor::MAGIC.len(), 4);
         assert_eq!(prism::MAGIC.len(), 4);
         assert_eq!(helix::MAGIC.len(), 4);
 
@@ -247,8 +216,5 @@ mod tests {
         assert!(common::DEFAULT_CACHE_SIZE_MB > 0);
         assert!(common::DEFAULT_COMPRESSION_LEVEL >= 1 && common::DEFAULT_COMPRESSION_LEVEL <= 22);
         assert!(common::DEFAULT_BLOOM_FPP > 0.0 && common::DEFAULT_BLOOM_FPP < 1.0);
-
-        // Ensure RAPTOR constants are consistent
-        assert!(raptor::DEFAULT_ROWGROUP_SIZE >= raptor::MIN_ROWGROUP_SIZE);
     }
 }

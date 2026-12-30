@@ -272,7 +272,6 @@ mod performance_comparison_tests {
             let storage_strategy = match engine_name.to_lowercase().as_str() {
                 "helix" => proximadb::storage::traits::StorageEngineStrategy::Helix,
                 "sst" => proximadb::storage::traits::StorageEngineStrategy::Sst,
-                "raptor" => proximadb::storage::traits::StorageEngineStrategy::Raptor,
                 "nova" => proximadb::storage::traits::StorageEngineStrategy::Nova,
                 _ => proximadb::storage::traits::StorageEngineStrategy::Sst,
             };

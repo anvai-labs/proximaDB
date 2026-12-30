@@ -1133,17 +1133,6 @@ impl FileSystem for LocalFileSystem {
         let path_str = self.resolve_path(path)?;
         let resolved_path = PathBuf::from(&path_str);
 
-        // DEBUG: Log path resolution for RAPTOR files
-        if path.contains(".raptor") {
-            tracing::debug!(
-                "🔍 LocalFS read_range: input='{}', resolved='{}', offset={}, length={}",
-                path,
-                resolved_path.display(),
-                offset,
-                length
-            );
-        }
-
         // OPTIMIZATION: Try mmap-based read first for large files
         // Mmap is faster because:
         // 1. Data is already in page cache (no syscall for subsequent reads)
@@ -1185,16 +1174,6 @@ impl FileSystem for LocalFileSystem {
         // Get file size to validate the range
         let metadata = file.metadata().await.map_err(FilesystemError::Io)?;
         let file_size = metadata.len();
-
-        // DEBUG: Log file size for RAPTOR files
-        if path.contains(".raptor") {
-            tracing::debug!(
-                "🔍 LocalFS read_range: file_size={}, offset={}, offset>=file_size={}",
-                file_size,
-                offset,
-                offset >= file_size
-            );
-        }
 
         // Check if offset is beyond file size
         if offset >= file_size {

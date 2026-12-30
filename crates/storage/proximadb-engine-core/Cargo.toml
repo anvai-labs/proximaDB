@@ -22,7 +22,6 @@ proximadb-kernel.workspace = true
 proximadb-records.workspace = true
 # spatial_* cohort (spatial_clustering k-means + hilbert_curve via storage_common).
 proximadb-clustering-kernel.workspace = true
-# smart_rowgroup_sizing (raptor rowgroup sizing heuristics, TD-DECOMP-69)
 # block_structures + index_structures (TD-DECOMP-71/72)
 proximadb-bloom.workspace = true
 # sst metadata serializers (TD-DECOMP-75): FilesystemPort seam + zero-copy traits + futures block_on

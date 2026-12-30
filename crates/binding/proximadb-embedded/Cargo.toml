@@ -112,8 +112,6 @@ cloud-full = ["aws", "azure", "gcp"]
 # In-memory ANN index engine (AXIS: HNSW/IVF/RaBitQ). ON by default; OFF
 # (`--no-default-features`) yields the exact-scan embedded build.
 axis = ["proximadb/axis"]
-# Engine matrix for the embedded integration tests and engine benchmarks.
-experimental-engines = ["axis", "proximadb/experimental-engines"]
 # TD-DELVEC-1/2: per-segment cold deletion vectors (default-OFF, forwarded so
 # embedded integration tests such as `engine_ttl_conformance_test` can run with
 # the feature enabled).

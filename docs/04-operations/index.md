@@ -303,9 +303,8 @@ worker_threads = 8  # Set to CPU cores
 | Analytical SQL | Relational table + `ALTER TABLE … MATERIALIZE` | Routes to DataFusion over Parquet |
 | Mixed read/write layout | NOVA collection | Experimental; measure against SST first |
 
-VIPER and SWIFT were removed (ADR-093 stage 3; #2764) and RAPTOR is experimental (its deletion is a
-roadmap gate G2 exit criterion); do not create new collections on them. See the storage engine guide
-(`docs/05-concepts/storage-engines.adoc`).
+VIPER, SWIFT and RAPTOR were removed (ADR-093 stage 3; #2764; ADR-105 D3 / TD-152); do not create
+new collections on them. See the storage engine guide (`docs/05-concepts/storage-engines.adoc`).
 
 ---
 

@@ -31,7 +31,6 @@ Feature configurations exercised for a move:
 
 - [ ] Default
 - [ ] `--no-default-features`
-- [ ] `experimental-engines`
 
 ### Changes
 

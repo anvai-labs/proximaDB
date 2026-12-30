@@ -217,9 +217,9 @@ pub struct CreateCollectionV2Request {
     pub dimension: u32,
     /// Storage engine selection
     ///
-    /// Options: "auto", "sst", "helix", "nova", "raptor", "tst"
+    /// Options: "auto", "sst", "helix", "nova", "tst"
     /// Default: "auto" (system selects optimal engine)
-    /// ("viper" and "swift" are no longer accepted — removed by ADR-093 and ADR-096 §3)
+    /// ("viper", "swift", and "raptor" are no longer accepted — removed by ADR-093, ADR-096 §3, and ADR-105 D3)
     /// `storage_engine` is accepted as an alias.
     #[serde(alias = "storage_engine")]
     pub engine: Option<String>,
@@ -819,15 +819,16 @@ async fn create_collection_v2_checked(
 
     // Validate engine if specified
     let engine = request.engine.as_deref().unwrap_or("auto");
-    // "viper" (ADR-093), "swift" (ADR-096 §3), and "cedar" (retired in favor of
-    // CanonicalDocumentStore) are deliberately excluded. Reject them here with a
-    // proper 400 rather than letting them fall through to CollectionService's
-    // generic 500 (ApiError::Internal) three layers down.
-    let valid_engines = ["auto", "sst", "helix", "nova", "raptor", "tst"];
+    // "viper" (ADR-093), "swift" (ADR-096 §3), "raptor" (ADR-105 D3 / TD-152),
+    // and "cedar" (retired in favor of CanonicalDocumentStore) are deliberately
+    // excluded. Reject them here with a proper 400 rather than letting them fall
+    // through to CollectionService's generic 500 (ApiError::Internal) three layers down.
+    let valid_engines = ["auto", "sst", "helix", "nova", "tst"];
     if !valid_engines.contains(&engine) {
         let hint = match engine {
             "viper" => " (VIPER was removed, ADR-093 — use sst/nova/helix instead)",
             "swift" => " (SWIFT was retired, ADR-096 §3 — use sst/nova/helix instead)",
+            "raptor" => " (RAPTOR was removed, ADR-105 D3 — use sst/nova/helix instead)",
             "cedar" => " (CEDAR was retired in favor of CanonicalDocumentStore)",
             _ => "",
         };

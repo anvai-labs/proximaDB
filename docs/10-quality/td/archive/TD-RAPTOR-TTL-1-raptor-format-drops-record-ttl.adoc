@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (filed 2026-11-11).** Found by the engine TTL conformance matrix (`tests/engine_ttl_conformance_test.rs`, case `raptor_flushed_hides_expired`, kept `#[ignore]` with a pointer here).
+| Status | **Resolved (archived 2026-12-30, ADR-105 D3 / TD-152)** — moot by deletion: RAPTOR and its segment format were removed. Original status: filed 2026-11-11, found by `tests/engine_ttl_conformance_test.rs`.
 | Invariant | CLAUDE.md directive 16a: every read boundary filters dead records (`valid_to_ns == Some(0)` or `0 < valid_to_ns < now`).
 | Exposure | RAPTOR is behind `experimental-engines` (not in the default build).
 | Owner | RAPTOR engine.

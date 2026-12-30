@@ -117,7 +117,7 @@ client.create_collection(
 | `StorageEngineType.NOVA` | 3 | NOVA | Mixed workloads, progressive search |
 | `StorageEngineType.HELIX` | 4 | HELIX | Spatial locality, range queries |
 | `StorageEngineType.SWIFT` | 5 | SWIFT | REMOVED (#2764) — wire value only; use SST |
-| `StorageEngineType.RAPTOR` | 6 | RAPTOR | Dynamic workloads, adaptive optimization |
+| `StorageEngineType.RAPTOR` | 6 | RAPTOR | REMOVED (ADR-105 D3) — wire value only; use SST |
 
 ---
 

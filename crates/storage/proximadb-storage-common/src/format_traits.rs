@@ -340,7 +340,6 @@ pub enum FormatType {
     Sst,
     Helix,
     Nova,
-    Raptor,
     Orion,
     // Open table formats
     DeltaLake,

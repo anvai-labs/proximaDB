@@ -191,9 +191,7 @@ ProximaDB supports multiple storage engines optimized for different use cases:
 
   - SST: Write-optimized, real-time ingestion
   - HELIX: Locality-optimized with Hilbert curves
-  - NOVA: Progressive columnar for analytics
-  - NOVA: Progressive columnar for mixed workloads
-  - RAPTOR: Adaptive row-group for dynamic workloads
+  - NOVA: Progressive columnar for analytics and mixed workloads
 
 Specify the engine when creating a collection:
 

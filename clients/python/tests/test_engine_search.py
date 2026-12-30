@@ -15,8 +15,6 @@ from proximadb_sdk import StorageEngine, VectorRecord, connect_grpc
 ENGINES_TO_TEST = [
     StorageEngine.SST,
     StorageEngine.NOVA,
-    StorageEngine.NOVA,
-    StorageEngine.RAPTOR,
     StorageEngine.HELIX,
 ]
 
