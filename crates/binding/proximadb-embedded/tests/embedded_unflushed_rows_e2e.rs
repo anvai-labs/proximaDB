@@ -449,9 +449,9 @@ fn a_later_insert_and_flush_keep_the_older_vectors() {
     assert!(wrong.is_empty(), "want {kept}\n{}", wrong.join("\n"));
 }
 
-/// Run `body` for each engine, with a data directory of its own. In a child process of `test`,
-/// do what the role names instead.
-fn on_each_engine(test: &str, body: impl Fn(&str, &str)) {
+/// Run `body` for each engine, with a data directory of its own. In a child process, do what
+/// the role names instead.
+fn on_each_engine(body: impl Fn(&str, &str)) {
     if let Ok(role) = std::env::var(ROLE) {
         return act(&role);
     }
@@ -465,7 +465,7 @@ fn on_each_engine(test: &str, body: impl Fn(&str, &str)) {
 #[test]
 fn a_reader_names_the_collections_it_does_not_show_in_full() {
     let test = "a_reader_names_the_collections_it_does_not_show_in_full";
-    on_each_engine(test, |engine, path| {
+    on_each_engine(|engine, path| {
         run(test, format!("killed:{engine}:{path}"));
         let log = log_files(std::path::Path::new(path));
         let read = || run(test, format!("reader:look:{path}"));
@@ -493,7 +493,7 @@ fn a_reader_names_the_collections_it_does_not_show_in_full() {
 #[test]
 fn a_reader_opens_a_collection_that_was_never_written() {
     let test = "a_reader_opens_a_collection_that_was_never_written";
-    on_each_engine(test, |engine, path| {
+    on_each_engine(|engine, path| {
         run(test, format!("empty:{engine}:{path}"));
         assert_eq!(
             run(test, format!("reader:look:{path}")),
@@ -507,7 +507,7 @@ fn a_reader_opens_a_collection_that_was_never_written() {
 #[test]
 fn a_replay_counts_the_rows_it_applied() {
     let test = "a_replay_counts_the_rows_it_applied";
-    on_each_engine(test, |engine, path| {
+    on_each_engine(|engine, path| {
         run(test, format!("killed:{engine}:{path}"));
         for start in 1..=2 {
             let count = run(test, format!("count:{engine}:{path}"));
