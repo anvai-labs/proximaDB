@@ -361,8 +361,9 @@ does not acquire a support tier merely by appearing in the repository.
   remote execution remain partial. Multi-region operation is not Beta.
 * **NOVA** - ⚠️ Experimental alternate vector engine (demoted from Beta on 2026-12-26; see the support contract's storage engine matrix).
 * **HELIX** - ⚠️ Experimental (demoted from Beta on 2026-12-24; see the support contract's storage engine matrix).
-* **RAPTOR** - ⚠️ Experimental, feature-gated engine; not a supported
-  migration target.
+* **RAPTOR** - ❌ Removed (2026-12-30, ADR-105 D3 / TD-152): the engine code,
+  crates, and `experimental-engines` feature are deleted and the factory rejects
+  the retained wire value; use SST.
 * **SWIFT** - ❌ Removed (2026-12-22, #2764, ADR-096 §3): the engine code is
   deleted and the factory rejects the retained wire value; use SST.
 * **VIPER** - ❌ Removed per ADR-093 stage 3 (2026-11-23, pre-GA clean break):

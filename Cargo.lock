@@ -6601,8 +6601,6 @@ dependencies = [
  "proximadb-rank-features",
  "proximadb-rank-onnx",
  "proximadb-rank-profile",
- "proximadb-raptor-common",
- "proximadb-raptor-engine",
  "proximadb-record-buffer-pool",
  "proximadb-records",
  "proximadb-relational-algebra",
@@ -8029,53 +8027,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proximadb-raptor-common"
-version = "0.8.0"
-dependencies = [
- "anyhow",
- "proximadb-bloom",
- "proximadb-codec",
- "proximadb-compression",
- "proximadb-compression-types",
- "proximadb-data-model",
- "proximadb-hardware-caps",
- "proximadb-proto",
- "serde",
-]
-
-[[package]]
-name = "proximadb-raptor-engine"
-version = "0.8.0"
-dependencies = [
- "anyhow",
- "arrow-array",
- "arrow-ipc",
- "arrow-schema",
- "async-trait",
- "base64 0.22.1",
- "bincode",
- "chrono",
- "dashmap",
- "prost",
- "proximadb-bloom",
- "proximadb-codec",
- "proximadb-compression",
- "proximadb-distance-kernel",
- "proximadb-hardware-caps",
- "proximadb-kernel",
- "proximadb-proto",
- "proximadb-raptor-common",
- "proximadb-runtime-common",
- "proximadb-search-types",
- "proximadb-storage-filesystem-types",
- "proximadb-storage-ports",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "proximadb-recall-bench"
 version = "0.8.0"
 dependencies = [
@@ -8549,7 +8500,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "proximadb-config",
- "proximadb-distance-kernel",
  "proximadb-filter-expression",
  "proximadb-graph-model",
  "proximadb-kernel",

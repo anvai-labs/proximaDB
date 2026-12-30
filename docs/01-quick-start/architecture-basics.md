@@ -121,9 +121,7 @@ flowchart TB
 ```
 
 SST is the Supported storage engine and the default: since v0.5.0 a vector collection created without `engine` uses SST (TD-ENGSEL-1). NOVA and HELIX are Experimental (HELIX demoted 2026-12-24, NOVA 2026-12-26)
-options. VIPER and SWIFT were removed (ADR-093 stage 3; #2764) — their wire values are rejected. RAPTOR is
-**experimental**, off by default behind the `experimental-engines` cargo feature; its deletion is a
-roadmap exit criterion (gate G2) that is still open. Analytical SQL is not an engine choice: it runs on DataFusion over
+options. VIPER, SWIFT, and RAPTOR were removed (ADR-093 stage 3; #2764; ADR-105 D3 / TD-152) — their wire values are rejected. Analytical SQL is not an engine choice: it runs on DataFusion over
 Parquet once a relational table is materialized.
 
 | Engine | Tier | Best for |

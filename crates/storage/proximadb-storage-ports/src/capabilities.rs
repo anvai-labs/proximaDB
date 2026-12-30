@@ -41,9 +41,6 @@ pub enum StorageEngineStrategy {
     /// NOVA engine - next-gen columnar with integrated quantization
     Nova,
 
-    /// RAPTOR engine - experimental parallel tiered storage (`experimental-engines` gate)
-    Raptor,
-
     /// Hybrid - reserved, not implemented (the factory falls back to SST)
     Hybrid,
 
@@ -374,57 +371,6 @@ impl EngineCapabilities for TstCapabilities {
     }
 }
 
-/// RAPTOR engine capabilities
-pub struct RaptorCapabilities;
-
-impl EngineCapabilities for RaptorCapabilities {
-    fn engine_name(&self) -> &'static str {
-        "RAPTOR"
-    }
-
-    fn scan_capabilities(&self) -> ScanCapabilities {
-        ScanCapabilities {
-            supports_predicate_pushdown: true,
-            supports_column_projection: true,
-            supports_row_group_pruning: true,
-            supports_bloom_filters: true,
-            supports_streaming: true,
-            supports_tier_aware_scanning: true,
-            supports_consolidated_reading: true,
-            ..Default::default()
-        }
-    }
-
-    fn supports_collection_level_operations(&self) -> bool {
-        true // RAPTOR supports collection-level ops
-    }
-
-    fn supports_atomic_operations(&self) -> bool {
-        false // RAPTOR uses eventual consistency
-    }
-
-    fn compaction_heuristics(&self) -> CompactionHeuristics {
-        CompactionHeuristics {
-            min_files_to_compact: 2, // RAPTOR uses consolidated reading
-            max_level_ratio: 5.0,
-            target_file_size_bytes: 128 * 1024 * 1024, // 128 MB (larger files)
-            size_tiered: true,
-            leveled: true, // RAPTOR uses hybrid approach
-        }
-    }
-
-    fn supported_compression(&self) -> HashSet<CompressionAlgorithm> {
-        // Parquet-compatible columnar set
-        // Parquet-compatible algorithms (shared by the columnar engines)
-        let mut supported = HashSet::new();
-        supported.insert(CompressionAlgorithm::CompressionNone);
-        supported.insert(CompressionAlgorithm::CompressionZstd);
-        supported.insert(CompressionAlgorithm::CompressionLz4);
-        supported.insert(CompressionAlgorithm::CompressionSnappy);
-        supported
-    }
-}
-
 /// Engine bundle: pairs engine instance with its capabilities
 ///
 /// This is the return type from the factory, ensuring capabilities
@@ -457,7 +403,6 @@ impl CapabilityFactory {
             StorageFormatStrategy::Helix => Box::new(HelixCapabilities),
             StorageFormatStrategy::Nova => Box::new(NovaCapabilities),
             StorageFormatStrategy::TimeSeries => Box::new(TstCapabilities),
-            StorageFormatStrategy::Raptor => Box::new(RaptorCapabilities),
             // Default to SST capabilities for unknown strategies
             _ => Box::new(SstCapabilities),
         }
@@ -477,7 +422,9 @@ impl CapabilityFactory {
             StorageEngine::Swift => Box::new(SstCapabilities),
             StorageEngine::Nova => Box::new(NovaCapabilities),
             StorageEngine::Tst => Box::new(TstCapabilities),
-            StorageEngine::Raptor => Box::new(RaptorCapabilities),
+            // RAPTOR removed (ADR-105 D3 / TD-152): the wire value is kept and
+            // the engine factory rejects it; capabilities answer the SST baseline.
+            StorageEngine::Raptor => Box::new(SstCapabilities),
             // Default to SST capabilities for unknown engines
             _ => Box::new(SstCapabilities),
         }
@@ -527,17 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn test_raptor_capabilities() {
-        let caps = RaptorCapabilities;
-        assert_eq!(caps.engine_name(), "RAPTOR");
-        assert!(caps.scan_capabilities().supports_consolidated_reading);
-        assert!(caps.scan_capabilities().supports_tier_aware_scanning);
-
-        let heuristics = caps.compaction_heuristics();
-        assert_eq!(heuristics.min_files_to_compact, 2);
-    }
-
-    #[test]
     fn test_compression_support() {
         let sst = SstCapabilities;
         assert!(sst.is_compression_supported(CompressionAlgorithm::CompressionZstd));
@@ -565,6 +501,10 @@ mod tests {
 
         // SWIFT was removed (ADR-096 §3): same treatment as VIPER.
         let caps = CapabilityFactory::from_proto_engine(StorageEngine::Swift);
+        assert_eq!(caps.engine_name(), "SST");
+
+        // RAPTOR was removed (ADR-105 D3 / TD-152): same treatment as VIPER and SWIFT.
+        let caps = CapabilityFactory::from_proto_engine(StorageEngine::Raptor);
         assert_eq!(caps.engine_name(), "SST");
     }
 

@@ -10,7 +10,7 @@
 //! │  ┌───────────────────────────────────────┐  ┌─────────────────────────────┐ │
 //! │  │         INTERNAL FORMATS              │  │    OPEN TABLE FORMATS       │ │
 //! │  │  SST, Helix, Nova,                   │  │  Delta Lake, Iceberg, Hudi, │ │
-//! │  │  Raptor, Orion                       │  │  LanceDB, DuckDB, Parquet   │ │
+//! │  │  Orion                               │  │  LanceDB, DuckDB, Parquet   │ │
 //! │  └───────────────────────────────────────┘  └─────────────────────────────┘ │
 //! │                          │                              │                    │
 //! │                          └──────────────┬───────────────┘                    │
@@ -172,9 +172,6 @@ pub use adapters::{
     // Factory functions
     create_sst_adapter,
 };
-// RAPTOR adapters are `experimental-engines`-gated (RAPTOR needs AXIS clustering).
-#[cfg(feature = "experimental-engines")]
-pub use adapters::{RaptorFormatAdapter, create_raptor_adapter};
 
 // ============================================================================
 // Module-Level Tests
@@ -190,7 +187,6 @@ mod tests {
         assert!(FormatRegistry::is_internal_format(FormatType::Sst));
         assert!(FormatRegistry::is_internal_format(FormatType::Helix));
         assert!(FormatRegistry::is_internal_format(FormatType::Nova));
-        assert!(FormatRegistry::is_internal_format(FormatType::Raptor));
         assert!(FormatRegistry::is_internal_format(FormatType::Orion));
 
         // Open formats

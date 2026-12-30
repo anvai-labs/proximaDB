@@ -21,9 +21,6 @@ use std::time::{Duration, Instant};
 // ============================================================================
 
 /// Storage engines to benchmark
-#[cfg(feature = "experimental-engines")]
-const ENGINES: &[&str] = &["sst", "helix", "nova", "raptor"];
-#[cfg(not(feature = "experimental-engines"))]
 const ENGINES: &[&str] = &["sst", "helix", "nova"];
 
 /// Search modes: "exact", "approximate:N", "adaptive:N"

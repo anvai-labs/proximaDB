@@ -32,9 +32,6 @@ proximadb-records.workspace = true
 # the StorageQuantizationEnginePort data types below, all foundation types
 # so the ports are facade-FREE (no DTO/adaptor layer).
 proximadb-kernel.workspace = true
-# Foundation-tier: the AxisClusteringPort names DistanceMetric (k-means +
-# centroid-distance methods) — pure-data leaf type.
-proximadb-distance-kernel.workspace = true
 # Foundation-tier: the StorageQuantizationEnginePort returns these data types
 # (Vec<StorageQuantizedData>, &QuantizedVector, UnifiedQuantizationLevel) — moved to
 # foundation by #842, so the port is facade-FREE (no DTO/adaptor layer).

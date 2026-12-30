@@ -528,38 +528,6 @@ class TestNOVAEngine(BaseEngineTest):
         db.flush()
 
 
-@pytest.mark.skipif(not PROXIMADB_AVAILABLE, reason="ProximaDB embedded not available")
-class TestRAPTOREngine(BaseEngineTest):
-    """Tests for RAPTOR engine (adaptive row-group for dynamic workloads)."""
-    engine_name = "raptor"
-
-    def test_raptor_adaptive_behavior(self, db, sample_vectors):
-        """Test RAPTOR's adaptive behavior with varying batch sizes."""
-        collection_name = "test_raptor_adaptive"
-        self.create_collection(db, collection_name, sample_vectors["dimension"])
-
-        # Insert with varying batch sizes (RAPTOR should adapt)
-        batch_sizes = [1, 5, 10, 20, 10, 5, 1]
-        idx = 0
-
-        for batch_size in batch_sizes:
-            end_idx = min(idx + batch_size, sample_vectors["num_vectors"])
-            if idx < sample_vectors["num_vectors"]:
-                db.insert(
-                    collection_name,
-                    ids=sample_vectors["ids"][idx:end_idx],
-                    vectors=sample_vectors["vectors"][idx:end_idx],
-                )
-                idx = end_idx
-
-        db.flush()
-
-        # Verify search works
-        query_vector = sample_vectors["vectors"][0]
-        results = db.search(collection_name, query=query_vector, top_k=10)
-        assert len(results) > 0
-
-
 # =============================================================================
 # Arrow Flight Server Tests (requires running server)
 # =============================================================================
@@ -781,7 +749,7 @@ class TestArrowEmbeddedIntegration:
         db.flush()
         db.close()
 
-    @pytest.mark.parametrize("engine", ["sst", "helix", "nova", "nova", "raptor"])
+    @pytest.mark.parametrize("engine", ["sst", "helix", "nova"])
     def test_arrow_to_embedded_roundtrip(self, db, sample_vectors, engine):
         """Test Arrow -> Python -> Embedded DB roundtrip for each engine."""
         collection_name = f"arrow_integration_{engine}"
@@ -817,7 +785,7 @@ class TestArrowEmbeddedIntegration:
 
     def test_all_engines_comparison(self, db, large_sample_vectors):
         """Compare all engines with Arrow-formatted data."""
-        engines = ["sst", "helix", "nova", "nova", "raptor"]
+        engines = ["sst", "helix", "nova"]
         dimension = large_sample_vectors["dimension"]
         num_vectors = 500  # Use subset for speed
 

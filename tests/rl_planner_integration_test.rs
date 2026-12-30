@@ -198,7 +198,6 @@ async fn test_action_space_coverage() {
         StorageEngineType::SST,
         StorageEngineType::HELIX,
         StorageEngineType::NOVA,
-        StorageEngineType::RAPTOR,
     ];
 
     for engine in engines {

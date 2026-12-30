@@ -112,17 +112,14 @@ impl EngineCapabilities {
                 CompressionAlgorithm::CompressionBrotli
             }
 
-            // NOVA and RAPTOR engine recommendations (columnar-based, use ZSTD)
-            (StorageEngine::Nova, CompressionPriority::Speed)
-            | (StorageEngine::Raptor, CompressionPriority::Speed) => {
+            // NOVA engine recommendations (columnar-based, use ZSTD)
+            (StorageEngine::Nova, CompressionPriority::Speed) => {
                 CompressionAlgorithm::CompressionSnappy
             }
-            (StorageEngine::Nova, CompressionPriority::Balanced)
-            | (StorageEngine::Raptor, CompressionPriority::Balanced) => {
+            (StorageEngine::Nova, CompressionPriority::Balanced) => {
                 CompressionAlgorithm::CompressionZstd
             }
-            (StorageEngine::Nova, CompressionPriority::Ratio)
-            | (StorageEngine::Raptor, CompressionPriority::Ratio) => {
+            (StorageEngine::Nova, CompressionPriority::Ratio) => {
                 CompressionAlgorithm::CompressionBrotli
             }
 
@@ -208,7 +205,7 @@ impl EngineCapabilities {
             StorageEngine::Helix => "HELIX",
             StorageEngine::Nova => "NOVA",
             StorageEngine::Swift => "SWIFT (removed, ADR-096 §3)",
-            StorageEngine::Raptor => "RAPTOR",
+            StorageEngine::Raptor => "RAPTOR (removed, ADR-105 D3)",
             StorageEngine::Tst => "TST",
             _ => "Unknown",
         }
@@ -242,11 +239,6 @@ impl EngineCapabilities {
                 SearchIndexType::IVF,
                 SearchIndexType::ZoneMap,
             ],
-            StorageEngine::Raptor => vec![
-                SearchIndexType::Flat,
-                SearchIndexType::IVF,
-                SearchIndexType::AdaptiveMatrix,
-            ],
             _ => vec![SearchIndexType::Flat],
         }
     }
@@ -272,9 +264,6 @@ impl EngineCapabilities {
                 SearchQuantizationLevel::INT8,
                 SearchQuantizationLevel::Binary,
             ],
-            StorageEngine::Raptor => {
-                vec![SearchQuantizationLevel::FP32, SearchQuantizationLevel::INT8]
-            }
             _ => vec![SearchQuantizationLevel::FP32],
         }
     }
@@ -297,10 +286,6 @@ impl EngineCapabilities {
                 SearchPruningStrategy::None,
                 SearchPruningStrategy::ZoneMap,
                 SearchPruningStrategy::ColumnStats,
-            ],
-            StorageEngine::Raptor => vec![
-                SearchPruningStrategy::None,
-                SearchPruningStrategy::AdaptiveTier,
             ],
             _ => vec![SearchPruningStrategy::None],
         }
@@ -326,7 +311,6 @@ impl EngineCapabilities {
         let index_type = if use_index {
             match engine {
                 StorageEngine::Helix => SearchIndexType::HilbertCurve,
-                StorageEngine::Raptor => SearchIndexType::AdaptiveMatrix,
                 _ => SearchIndexType::IVF, // Default to IVF for large collections
             }
         } else {

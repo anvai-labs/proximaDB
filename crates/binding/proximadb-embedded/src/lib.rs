@@ -1364,7 +1364,7 @@ impl EmbeddedProximaDB {
     /// # Arguments
     /// * `name` - Collection name
     /// * `dimension` - Vector dimension
-    /// * `engine` - Optional storage engine ("sst", "helix", "nova", "raptor", "tst")
+    /// * `engine` - Optional storage engine ("sst", "helix", "nova", "tst")
     /// * `index_type` - Index type: "hnsw", "ivf", "flat", or "none"
     ///
     /// # Example

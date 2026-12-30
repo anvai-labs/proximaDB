@@ -59,7 +59,8 @@ const (
 	EngineSwift StorageEngine = "swift"
 	// EngineNova is the progressive columnar engine.
 	EngineNova StorageEngine = "nova"
-	// EngineRaptor is the adaptive row-group engine.
+	// EngineRaptor is a REMOVED engine (ADR-105 D3 / TD-152): retained as a
+	// wire value only — the server rejects new selections; use EngineSst.
 	EngineRaptor StorageEngine = "raptor"
 )
 

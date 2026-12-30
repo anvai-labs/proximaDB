@@ -238,39 +238,6 @@ mod storage_engine_pq_tests {
     }
 
     #[tokio::test]
-    async fn test_raptor_engine_pq_integration() -> Result<()> {
-        let _ = proximadb::core::hardware_capabilities::initialize_hardware_capabilities_default();
-
-        // Create collection with RAPTOR engine and PQ8 quantization
-        let pq8 = UnifiedQuantizationLevel::pq8(32); // More subvectors for RAPTOR's adaptive nature
-        let collection = create_collection_with_engine_and_quantization(
-            "raptor_pq_test",
-            StorageEngine::Raptor,
-            512,
-            pq8.clone(),
-            true,
-        );
-
-        // Verify configuration
-        let config = collection.config.as_ref().unwrap();
-        assert_eq!(config.storage_engine, StorageEngine::Raptor as i32);
-
-        // Create test vectors
-        let test_vectors = create_test_vectors(300, 512, "linear");
-
-        // Verify storage assignment
-        let storage_assignment = collection.storage_assignment.as_ref().unwrap();
-        assert_eq!(storage_assignment.engine, StorageEngine::Raptor as i32);
-
-        println!("✅ RAPTOR Engine PQ8 configuration verified");
-        println!("   - Vectors: {}", test_vectors.len());
-        println!("   - Dimension: {}", config.dimension);
-        println!("   - Storage path: {}", storage_assignment.primary_path);
-
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_helix_engine_pq_integration() -> Result<()> {
         let _ = proximadb::core::hardware_capabilities::initialize_hardware_capabilities_default();
 
@@ -327,7 +294,6 @@ mod storage_engine_pq_tests {
             ("SST", StorageEngine::Sst),
             ("VIPER", StorageEngine::Viper),
             ("NOVA", StorageEngine::Nova),
-            ("RAPTOR", StorageEngine::Raptor),
             ("HELIX", StorageEngine::Helix),
         ];
 
@@ -364,7 +330,6 @@ mod storage_engine_pq_tests {
             ("SST", StorageEngine::Sst),
             ("VIPER", StorageEngine::Viper),
             ("NOVA", StorageEngine::Nova),
-            ("RAPTOR", StorageEngine::Raptor),
             ("HELIX", StorageEngine::Helix),
         ];
 
@@ -469,7 +434,6 @@ mod storage_engine_pq_tests {
             ("SST", StorageEngine::Sst),
             ("VIPER", StorageEngine::Viper),
             ("NOVA", StorageEngine::Nova),
-            ("RAPTOR", StorageEngine::Raptor),
             ("HELIX", StorageEngine::Helix),
         ];
 
@@ -524,7 +488,6 @@ mod storage_engine_pq_tests {
             ("SST", StorageEngine::Sst, 128, 8, false),
             ("VIPER", StorageEngine::Viper, 256, 16, false),
             ("NOVA", StorageEngine::Nova, 384, 24, true),
-            ("RAPTOR", StorageEngine::Raptor, 512, 32, false),
             ("HELIX", StorageEngine::Helix, 768, 48, true),
         ];
 

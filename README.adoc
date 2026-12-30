@@ -132,7 +132,7 @@ transactions over pgwire work today at Beta._
 | Experimental
 | VIPER was **removed** (ADR-093 stage 3). The wire value is retained; creation is rejected.
 
-| Arrow Flight as a customer transport, distributed cluster execution, RAPTOR (SWIFT was removed)
+| Arrow Flight as a customer transport, distributed cluster execution (SWIFT and RAPTOR were removed)
 | Experimental
 | Feature-gated; no product claims.
 

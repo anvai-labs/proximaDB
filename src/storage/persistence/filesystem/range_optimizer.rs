@@ -136,17 +136,6 @@ impl RangeOptimizer {
 
                 self.merge_ranges(ranges)
             }
-            "raptor" => {
-                // RAPTOR uses adaptive row groups
-                // Similar to Parquet but with different chunking
-                let footer_size = std::cmp::min(file_size / 50, 32768);
-                ranges.push(OptimizedRange {
-                    start: file_size.saturating_sub(footer_size),
-                    end: file_size,
-                });
-
-                self.merge_ranges(ranges)
-            }
             _ => {
                 // Unknown engine or engines that don't benefit from range optimization
                 // Use regular optimization based on access patterns

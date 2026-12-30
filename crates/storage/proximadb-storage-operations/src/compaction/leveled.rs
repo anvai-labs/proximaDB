@@ -325,10 +325,7 @@ impl CompactionStrategy for LeveledCompactionStrategy {
     }
 
     fn applies_to_engine(&self, engine_name: &str) -> bool {
-        matches!(
-            engine_name.to_lowercase().as_str(),
-            "sst" | "nova" | "raptor"
-        )
+        matches!(engine_name.to_lowercase().as_str(), "sst" | "nova")
     }
 
     fn optimization_hints(&self) -> Vec<String> {

@@ -33,11 +33,7 @@ const BATCH_SIZE: usize = 10_000;
 const PRODUCTION_ENGINES: [&str; 3] = ["sst", "helix", "nova"];
 
 fn benchmark_engines() -> Vec<&'static str> {
-    let mut engines = PRODUCTION_ENGINES.to_vec(); // VIPER deprecated (ADR-093)
-    if cfg!(feature = "experimental-engines") {
-        engines.push("raptor");
-    }
-    engines
+    PRODUCTION_ENGINES.to_vec() // VIPER (ADR-093), SWIFT (ADR-096 §3), RAPTOR (ADR-105 D3) removed
 }
 
 fn is_engine_disabled_error(error: &str) -> bool {

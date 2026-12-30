@@ -283,25 +283,23 @@ impl StorageQueryContext {
                 proximadb_proto::proximadb_v1::StorageEngine::Sst => StorageFormatStrategy::Sst,
                 proximadb_proto::proximadb_v1::StorageEngine::Nova => StorageFormatStrategy::Nova,
                 proximadb_proto::proximadb_v1::StorageEngine::Helix => StorageFormatStrategy::Helix,
-                proximadb_proto::proximadb_v1::StorageEngine::Raptor => {
-                    StorageFormatStrategy::Raptor
-                }
                 proximadb_proto::proximadb_v1::StorageEngine::Tst => {
                     StorageFormatStrategy::TimeSeries
                 }
-                // SWIFT was removed (ADR-096 §3). The wire value is kept and the
-                // engine factory rejects it, so a record that holds it is never
-                // served; this answer is only the SST baseline for a caller that
-                // asks before the factory does.
-                proximadb_proto::proximadb_v1::StorageEngine::Swift => StorageFormatStrategy::Sst,
+                // SWIFT (ADR-096 §3) and RAPTOR (ADR-105 D3 / TD-152) were
+                // removed. The wire values are kept and the engine factory
+                // rejects them, so a record that holds them is never served;
+                // this answer is only the SST baseline for a caller that asks
+                // before the factory does.
+                proximadb_proto::proximadb_v1::StorageEngine::Swift
+                | proximadb_proto::proximadb_v1::StorageEngine::Raptor => {
+                    StorageFormatStrategy::Sst
+                }
                 _ => StorageFormatStrategy::Sst,
             });
 
         let mut adjusted_params = (*search_params).clone();
-        if matches!(
-            storage_strategy,
-            StorageFormatStrategy::Nova | StorageFormatStrategy::Raptor
-        ) {
+        if matches!(storage_strategy, StorageFormatStrategy::Nova) {
             adjusted_params.block_prune.force_exact = true;
             adjusted_params.block_prune.mode = BlockPruneMode::Sqrt;
             adjusted_params.block_prune.ratio = 0.0;

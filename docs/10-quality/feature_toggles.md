@@ -51,20 +51,14 @@ cargo build --features tenant_access
 
 ⚠️ **WARNING**: Experimental features are incomplete and may cause panics or data loss.
 
-- **`experimental-engines`** - RAPTOR storage engine (archived research engine; SWIFT was removed on 2026-12-22, #2764)
 - **`simd-experimental`** - Experimental SIMD optimizations (unstable)
 - **`avx512`** - AVX-512 intrinsics (requires nightly Rust)
+
+**Removed features**: `experimental-engines` (SWIFT removed 2026-12-22, #2764; RAPTOR removed 2026-12-30, ADR-105 D3 / TD-152).
 
 **Production Status**: ❌ Experimental - NOT for production use  
 **Test Coverage**: 30-50%  
 **Backward Compatibility**: NOT guaranteed  
-**Known Issues**:
-- RAPTOR: Archived research engine, superseded by SST/NOVA (SWIFT is removed)
-
-**How to Enable**:
-```bash
-cargo build --features experimental-engines
-```
 
 **Graph note**: PULSAR and QUASAR graph engine flags have been removed. Use ORION; distributed placement is a relational substrate concern and tiering is catalog/storage policy.
 
@@ -238,14 +232,8 @@ cargo build --features cluster,cloud-full,network-rest
 cargo build --features cluster,enterprise-catalogs,network-rest,cdc-kafka,python
 ```
 
-**Experimental Development**:
-```bash
-cargo build --features experimental-engines
-```
-
 ### Incompatible Combinations
 
-- `experimental-engines` + `cluster` - Experimental engines not cluster-aware
 - `standalone` + `cluster` - Mutually exclusive deployment modes
 - `avx512` + stable Rust - Requires nightly compiler
 
@@ -314,9 +302,6 @@ cargo test --features python --lib
 
 # Test cluster features
 cargo test --features cluster --lib
-
-# Test with experimental features
-cargo test --features experimental-engines --lib
 ```
 
 ## Migration Guide

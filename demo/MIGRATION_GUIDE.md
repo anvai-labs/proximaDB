@@ -200,14 +200,13 @@ print(f"Vectors: {info.get('vector_count', 0)}")
 - `2` = SST (write-optimized)
 - `3` = NOVA (progressive search)
 - `4` = HELIX (locality-optimized)
-- `6` = RAPTOR (adaptive; experimental builds only)
-- `1` (VIPER) and `5` (SWIFT) are removed engines: the values stay in the wire enum and a server rejects them
+- `1` (VIPER), `5` (SWIFT), and `6` (RAPTOR) are removed engines: the values stay in the wire enum and a server rejects them
 
 The codes are the `StorageEngine` enum in `proto/proximadb/v1/vector_types.proto`.
 
 ### REST API (string names)
 - `"auto"` = Auto-select
-- `"sst"`, `"nova"`, `"helix"`, `"raptor"` = Specific engines (`"viper"` and `"swift"` are rejected)
+- `"sst"`, `"nova"`, `"helix"` = Specific engines (`"viper"`, `"swift"`, and `"raptor"` are rejected)
 
 ## Common Migration Tasks
 

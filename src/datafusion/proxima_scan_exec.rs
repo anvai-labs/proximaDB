@@ -25,7 +25,6 @@
 //! │  │  - HelixSplitReader                                                   │  │
 //! │  │  - NovaSplitReader (Parquet)                                         │  │
 //! │  │  - NovaSplitReader                                                    │  │
-//! │  │  - RaptorSplitReader                                                  │  │
 //! │  └───────────────────────────────────────────────────────────────────────┘  │
 //! └─────────────────────────────────────────────────────────────────────────────┘
 //! ```
@@ -1015,7 +1014,7 @@ mod tests {
     #[test]
     fn test_proxima_scan_exec_display() {
         let schema = test_schema();
-        let reader = Arc::new(NullSplitReader::new(schema.clone(), EngineType::Raptor));
+        let reader = Arc::new(NullSplitReader::new(schema.clone(), EngineType::Nova));
         let splits = vec![
             FileSplit::new_block("/f1.sst".to_string(), 0, 0, 1000, 100),
             FileSplit::new_block("/f1.sst".to_string(), 1, 1000, 1000, 100),

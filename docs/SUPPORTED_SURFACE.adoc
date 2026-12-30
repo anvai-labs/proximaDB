@@ -593,9 +593,9 @@ in the Current Matrix stay authoritative for API-level claims. `StorageEngineStr
 | Do not reference in new code or docs except as retired.
 
 | RAPTOR
-| Experimental
-| `Raptor` variant; factory gated behind `experimental-engines`. Row-aligned tiered tensor storage research.
-| Experimental research engine; do not market.
+| Removed
+| `Raptor` proto variant retained for wire compatibility; factory and REST v2 create-collection reject it (ADR-105 D3 / TD-152; `experimental-engines` feature removed).
+| Do not reference in new code or docs except as removed.
 
 | EVENTLOG
 | Beta (infrastructure)

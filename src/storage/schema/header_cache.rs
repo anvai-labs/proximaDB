@@ -1045,7 +1045,6 @@ impl EnhancedCachedHeader {
     pub fn spatial_type(&self) -> SpatialRangeType {
         match self.header.format_type.to_lowercase().as_str() {
             "helix" => SpatialRangeType::Hilbert,
-            "raptor" => SpatialRangeType::ZOrder,
             "nova" => SpatialRangeType::ZoneMap,
             "sst" => SpatialRangeType::BlockRange,
             "viper" | "parquet" => SpatialRangeType::ParquetRowGroup,

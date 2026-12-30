@@ -45,7 +45,6 @@ pub trait StorageIdentity: Send + Sync {
             StorageFormatStrategy::Viper => StorageEngineType::SST,
             StorageFormatStrategy::Helix => StorageEngineType::HELIX,
             StorageFormatStrategy::Nova => StorageEngineType::NOVA,
-            StorageFormatStrategy::Raptor => StorageEngineType::RAPTOR,
             StorageFormatStrategy::TimeSeries => StorageEngineType::TST,
             // Future engines should override this method
             _ => StorageEngineType::SST,
@@ -89,8 +88,7 @@ pub trait StorageIdentity: Send + Sync {
     /// Atomic operations guarantee all-or-nothing semantics.
     fn supports_atomic_operations(&self) -> bool {
         match self.strategy() {
-            StorageFormatStrategy::Sst => false,    // Eventual consistency
-            StorageFormatStrategy::Raptor => false, // Eventual consistency
+            StorageFormatStrategy::Sst => false, // Eventual consistency
             _ => true,
         }
     }

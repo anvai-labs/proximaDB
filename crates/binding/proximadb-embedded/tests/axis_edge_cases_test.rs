@@ -1,24 +1,17 @@
 //! AXIS Index Integration Edge Case Tests
 //!
 //! Tests edge cases and boundary conditions for AXIS index integration
-//! across the selectable storage engines: SST, HELIX, NOVA (plus
-//! RAPTOR under `experimental-engines`). VIPER left the create matrix at
-//! ADR-093 S2.
+//! across the selectable storage engines: SST, HELIX, NOVA. VIPER (ADR-093),
+//! SWIFT (ADR-096 §3), and RAPTOR (ADR-105 D3) are removed.
 
 use proximadb_embedded::{AccessMode, EmbeddedConfig, EmbeddedProximaDB, StorageLocationConfig};
 use tempfile::TempDir;
 
 /// Test engines to validate.
-/// Experimental engines are only included when the feature is enabled.
 fn test_engines() -> Vec<&'static str> {
-    // VIPER is no longer selectable for new collections as of ADR-093 S2
-    // (existing data stays readable via the factory-level reader tests), so
-    // it leaves the create-path conformance matrix here.
-    let mut engines = vec!["sst", "helix", "nova"];
-    if cfg!(feature = "experimental-engines") {
-        engines.push("raptor");
-    }
-    engines
+    // VIPER (ADR-093), SWIFT (ADR-096 §3), and RAPTOR (ADR-105 D3) are removed
+    // and excluded from the create-path conformance matrix.
+    vec!["sst", "helix", "nova"]
 }
 
 /// Helper to create test database

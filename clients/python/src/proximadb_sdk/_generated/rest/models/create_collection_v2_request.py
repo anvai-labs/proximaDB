@@ -57,9 +57,9 @@ class CreateCollectionV2Request:
             dimension (int): Vector dimension (required)
             engine (None | str | Unset): Storage engine selection
 
-                Options: "auto", "sst", "helix", "nova", "raptor", "tst"
+                Options: "auto", "sst", "helix", "nova", "tst"
                 Default: "auto" (system selects optimal engine)
-                ("viper" and "swift" are no longer accepted — removed by ADR-093 and ADR-096 §3)
+                ("viper", "swift", and "raptor" are no longer accepted — removed by ADR-093, ADR-096 §3, and ADR-105 D3)
                 `storage_engine` is accepted as an alias.
             schema (None | SchemaDefinition | Unset):
             enable_proxima_record (bool | None | Unset): Enable ProximaRecord support for this collection

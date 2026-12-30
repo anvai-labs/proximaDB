@@ -91,7 +91,6 @@ impl RLPlannerIntegration {
             StorageEngineType::SST => StorageEngine::Sst,
             StorageEngineType::HELIX => StorageEngine::Helix,
             StorageEngineType::NOVA => StorageEngine::Nova,
-            StorageEngineType::RAPTOR => StorageEngine::Raptor,
             // TST (and any unmapped engine) maps to SST capabilities as the
             // safest baseline, consistent with the planner's SST default.
             _ => StorageEngine::Sst,
@@ -204,11 +203,11 @@ impl RLPlannerIntegration {
                 StorageEngine::Sst => StorageEngineType::SST,
                 StorageEngine::Helix => StorageEngineType::HELIX,
                 StorageEngine::Nova => StorageEngineType::NOVA,
-                StorageEngine::Raptor => StorageEngineType::RAPTOR,
-                // SWIFT was removed (ADR-096 §3); the engine factory rejects the
-                // kept wire value, so this is only the SST baseline for a caller
-                // that asks before the factory does.
-                StorageEngine::Swift => StorageEngineType::SST,
+                // SWIFT (ADR-096 §3) and RAPTOR (ADR-105 D3 / TD-152) were
+                // removed; the engine factory rejects the kept wire values, so
+                // this is only the SST baseline for a caller that asks before
+                // the factory does.
+                StorageEngine::Swift | StorageEngine::Raptor => StorageEngineType::SST,
                 _ => StorageEngineType::SST,
             };
         }

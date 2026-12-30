@@ -13,7 +13,7 @@
 //!                    ┌──────────────────┴───────────────────┐
 //!                    │         Storage Engines               │
 //!                    ├────────────────────────────────────────┤
-//!                    │ SST │ NOVA │ RAPTOR │ HELIX         │
+//!                    │ SST │ NOVA │ HELIX                    │
 //!                    └────────────────────────────────────────┘
 //!                                       ↓
 //!                         Core Infrastructure (Shared)
@@ -34,7 +34,6 @@
 //! - **`impls/`**: Engine implementations with unique characteristics
 //!   - `sst/`: Hybrid columnar SSTable (ProximaBlocks) for OLTP workloads
 //!   - `nova/`: Hybrid quantized columnar engine
-//!   - `raptor/`: Matrix-optimized with adaptive PXK
 //!
 //! ## Engine Selection Guide
 //!
@@ -42,7 +41,6 @@
 //! |--------|----------|----------------|--------------|
 //! | **SST** | Real-time queries, frequent updates | Hybrid columnar (ProximaBlocks) | Three-stage filtering, bloom filters |
 //! | **NOVA** | Mixed workloads | Hybrid columnar | Quantized columns, progressive search |
-//! | **RAPTOR** | Matrix operations | Matrix-optimized | Adaptive PXK, boundary detection |
 //!
 //! ## Performance Characteristics
 //!
@@ -98,11 +96,10 @@ pub mod core;
 pub mod helix;
 pub mod impls; // Deprecated: Moving engines directly to engines/ level
 pub mod nova; // Phase 1: Moved from impls/nova/
-// RAPTOR fundamentally uses AXIS clustering; gated by `experimental-engines`
-// (which implies `axis`). Not compiled for PAX-exact-scan builds.
-#[cfg(feature = "experimental-engines")]
-pub mod raptor; // Phase 1: Moved from impls/raptor/
 pub mod sst; // Phase 1: Moved from impls/sst/
+// RAPTOR: removed per ADR-105 D3 / TD-152 (along with the `experimental-engines`
+// feature). The proto enum value and string conversions remain for wire
+// compatibility; the factory rejects it.
 // SWIFT: retired per ADR-096 §3. The proto enum value and string conversions
 // remain for wire compatibility; the factory rejects it.
 // VIPER: removed (ADR-093 stage 3 / TD-VIPER-1 S3). The proto enum value and
@@ -131,9 +128,6 @@ pub use crate::storage::traits::{
 pub use helix::HelixEngine;
 #[allow(deprecated)]
 pub use nova::NovaEngine; // Phase 1: Moved from impls/
-#[cfg(feature = "experimental-engines")]
-#[allow(deprecated)]
-pub use raptor::RaptorEngine; // Phase 1: Moved from impls/
 #[allow(deprecated)]
 pub use sst::SstEngine; // Phase 1: Moved from impls/
 // Phase 2: Moved remaining specialized engines from impls/

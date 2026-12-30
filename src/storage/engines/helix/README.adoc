@@ -351,7 +351,6 @@ let nearby = helix_engine.range_search(
 
 * **SST**: Random access, write-heavy workloads
 * **Analytics**: a relational table materialized for DataFusion (NOVA is deprecated, ADR-093)
-* **RAPTOR**: Dynamic adaptive access patterns
 
 == Key Components
 
@@ -792,7 +791,6 @@ Via API:
 
 * **SST**: Random access, write-heavy, small collections
 * **Analytics**: a relational table materialized for DataFusion (NOVA is deprecated, ADR-093)
-* **RAPTOR**: Dynamic adaptive access, graph-like relationships
 
 == Integration Examples
 

@@ -90,7 +90,6 @@ impl ZeroCopyReaderIntegration {
             let workload_type = match engine_type {
                 "SST" => crate::storage::engines::core::io::zero_copy::WorkloadType::HighThroughput,
                 "NOVA" => crate::storage::engines::core::io::zero_copy::WorkloadType::Analytics,
-                "RAPTOR" => crate::storage::engines::core::io::zero_copy::WorkloadType::RealTime,
                 _ => crate::storage::engines::core::io::zero_copy::WorkloadType::HighThroughput,
             };
 
@@ -344,21 +343,25 @@ mod tests {
         let config = crate::storage::persistence::filesystem::FilesystemConfig::default();
         let filesystem_factory = Arc::new(FilesystemFactory::create(config).await.unwrap());
 
-        // SWIFT was removed (ADR-096 §3): it gets an error, not an SST reader.
-        let readers = ZeroCopyReaderIntegration::create_enhanced_readers_batch(
-            "test_collection",
-            temp_dir.path().to_str().unwrap(),
-            filesystem_factory,
-            vec!["SWIFT"],
-        )
-        .await;
+        // SWIFT (ADR-096 §3) and RAPTOR (ADR-105 D3) were removed: each gets
+        // an error, not an SST reader.
+        for engine in ["SWIFT", "RAPTOR"] {
+            let readers = ZeroCopyReaderIntegration::create_enhanced_readers_batch(
+                "test_collection",
+                temp_dir.path().to_str().unwrap(),
+                Arc::clone(&filesystem_factory),
+                vec![engine],
+            )
+            .await;
 
-        match readers {
-            Err(e) => assert!(
-                e.to_string().contains("Unsupported engine type: SWIFT"),
-                "{e}"
-            ),
-            Ok(_) => panic!("SWIFT must not get a reader"),
+            match readers {
+                Err(e) => assert!(
+                    e.to_string()
+                        .contains(&format!("Unsupported engine type: {engine}")),
+                    "{e}"
+                ),
+                Ok(_) => panic!("{engine} must not get a reader"),
+            }
         }
     }
 }

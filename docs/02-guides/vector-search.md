@@ -307,9 +307,8 @@ for i, v in zip(ids, vectors):
 | Analytical SQL | Relational table + `MATERIALIZE` (DataFusion), not a vector engine |
 | Mixed read/write | NOVA (Experimental) |
 
-> **RAPTOR is experimental** (off by default behind the `experimental-engines`
-> cargo feature) and is not supported — don't target it for production. SWIFT was removed (#2764). For small or
-> dynamic workloads use SST or NOVA. See
+> **VIPER, SWIFT, and RAPTOR were removed** (ADR-093, #2764, ADR-105 D3) — their
+> wire values are rejected by the server. For small or dynamic workloads use SST or NOVA. See
 > [Storage Engines](../05-concepts/storage-engines.adoc).
 
 ---

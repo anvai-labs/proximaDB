@@ -6,6 +6,5 @@ pub enum EngineProfile {
     #[default]
     SST,
     Helix,
-    Raptor,
     Nova,
 }

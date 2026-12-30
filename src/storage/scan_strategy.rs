@@ -2,16 +2,13 @@
 //!
 //! This module unifies the scan patterns found across all storage engines:
 //! - **SST**: full_scan_strategy, filtered_scan_strategy_modular, parallel_full_scan
-//! - **NOVA**: evaluate_predicate_pushdown, columnar filtering with progressive stages
-//! - **NOVA**: Progressive columnar search, streaming processor, zone maps
-//! - **RAPTOR**: scan_vectors_with_strategy, full_scan_all_vectors, filtered_scan_vectors
+//! - **NOVA**: evaluate_predicate_pushdown, columnar filtering with progressive stages, streaming processor, zone maps
 //!
 //! Key insights from existing implementations:
 //! 1. All engines separate full scan (for compaction) from filtered scan (for queries)
 //! 2. Columnar engines (NOVA) have predicate pushdown capabilities
 //! 3. Hybrid columnar engines (SST) use bloom filters and block-level filtering
-//! 4. RAPTOR provides a unified ScanStrategy enum pattern
-//! 5. Parallel processing is key for multi-file scenarios
+//! 4. Parallel processing is key for multi-file scenarios
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -39,7 +36,6 @@ pub trait UnifiedScanEngine: Send + Sync {
     fn scan_capabilities(&self) -> ScanCapabilities;
 
     /// Create a scan iterator based on strategy
-    /// This is the main entry point, similar to RAPTOR's scan_vectors_with_strategy
     async fn create_scan_iterator(
         &self,
         _collection_id: &str,
@@ -85,15 +81,6 @@ pub mod engine_impl {
         pub streaming_enabled: bool,
         pub zone_map_pruning: bool,
         pub memory_budget: usize,
-    }
-
-    /// RAPTOR scan implementation traits
-    pub struct RAPTORScanIterator {
-        /// Based on consolidated_reader.rs patterns
-        pub tier_aware: bool,
-        pub rowgroup_filtering: bool,
-        pub bloom_filter_checking: bool,
-        pub consolidation_enabled: bool,
     }
 }
 

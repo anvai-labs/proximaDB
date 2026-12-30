@@ -89,9 +89,6 @@ pub mod nova_engine_test;
 // Note: Helix tests are in tests/helix_integration_test.rs (standalone file)
 // pub mod helix_engine_test;
 
-// Raptor engine integration tests
-pub mod raptor_engine_test;
-
 // SST engine integration tests
 pub mod sst_collection_test_fixed;
 

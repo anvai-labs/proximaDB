@@ -20,7 +20,7 @@
 //! │                                      ▼                                       │
 //! │  ┌───────────────────────────────────────────────────────────────────────┐  │
 //! │  │                      ENGINE IMPLEMENTATIONS                            │  │
-//! │  │  SST │ HELIX │ NOVA │ RAPTOR                                         │  │
+//! │  │  SST │ HELIX │ NOVA                                                │  │
 //! │  └───────────────────────────────────────────────────────────────────────┘  │
 //! └─────────────────────────────────────────────────────────────────────────────┘
 //! ```
@@ -65,8 +65,6 @@ pub enum EngineType {
     /// NOVA: Progressive columnar with zone maps (the columnar-Parquet label;
     /// VIPER was removed by ADR-093)
     Nova,
-    /// RAPTOR: Adaptive row-group with dynamic tiering
-    Raptor,
 }
 
 /// Fallible: the VIPER wire tombstone (ADR-093) has no reader and must fail
@@ -79,7 +77,6 @@ impl TryFrom<StorageFormatStrategy> for EngineType {
             StorageFormatStrategy::Sst => EngineType::Sst,
             StorageFormatStrategy::Helix => EngineType::Helix,
             StorageFormatStrategy::Nova => EngineType::Nova,
-            StorageFormatStrategy::Raptor => EngineType::Raptor,
             StorageFormatStrategy::Hybrid => EngineType::Nova, // columnar default for hybrid
             // Specialized engines have no dedicated DataFusion reader yet; route them to
             // the columnar/time-series readers that best match their on-disk layout.
@@ -105,7 +102,6 @@ impl From<EngineType> for StorageFormatStrategy {
             EngineType::Sst => StorageFormatStrategy::Sst,
             EngineType::Helix => StorageFormatStrategy::Helix,
             EngineType::Nova => StorageFormatStrategy::Nova,
-            EngineType::Raptor => StorageFormatStrategy::Raptor,
         }
     }
 }
@@ -116,7 +112,6 @@ impl std::fmt::Display for EngineType {
             EngineType::Sst => write!(f, "SST"),
             EngineType::Helix => write!(f, "HELIX"),
             EngineType::Nova => write!(f, "NOVA"),
-            EngineType::Raptor => write!(f, "RAPTOR"),
         }
     }
 }

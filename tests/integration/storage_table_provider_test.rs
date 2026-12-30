@@ -463,7 +463,7 @@ async fn test_datafusion_table_get_splits() {
 
 #[test]
 fn test_collection_info_creation() {
-    let info = CollectionInfo::new("my_collection".to_string(), 1536, EngineType::Raptor)
+    let info = CollectionInfo::new("my_collection".to_string(), 1536, EngineType::Helix)
         .with_vector_count(100000)
         .with_storage_size(1024 * 1024 * 100) // 100MB
         .with_file_count(10)
@@ -472,7 +472,7 @@ fn test_collection_info_creation() {
     assert_eq!(info.name, "my_collection");
     assert_eq!(info.dimension, 1536);
     assert_eq!(info.vector_count, 100000);
-    assert_eq!(info.engine_type, EngineType::Raptor);
+    assert_eq!(info.engine_type, EngineType::Helix);
     assert_eq!(info.storage_size_bytes, 104857600);
     assert_eq!(info.file_count, 10);
     assert_eq!(info.base_path, "/data/my_collection");
@@ -500,8 +500,6 @@ fn test_engine_type_display() {
     assert_eq!(format!("{}", EngineType::Sst), "SST");
     assert_eq!(format!("{}", EngineType::Helix), "HELIX");
     assert_eq!(format!("{}", EngineType::Nova), "NOVA");
-    assert_eq!(format!("{}", EngineType::Nova), "NOVA");
-    assert_eq!(format!("{}", EngineType::Raptor), "RAPTOR");
 }
 
 #[test]

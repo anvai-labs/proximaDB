@@ -299,16 +299,6 @@ class EngineSelector:
             "recall": 0.97,
             "best_for": ["mixed", "progressive", "columnar"],
         },
-        "raptor": {
-            "latency_base": 10,
-            "latency_scale": 0.002,
-            "throughput_base": 80000,
-            "memory_base": 55,
-            "read_score": 0.85,
-            "write_score": 0.85,
-            "recall": 0.96,
-            "best_for": ["adaptive", "dynamic", "evolving"],
-        },
     }
 
     def __init__(self, client=None):
@@ -338,10 +328,11 @@ class EngineSelector:
         scores: list[tuple[str, float, dict[str, Any]]] = []
 
         for engine, profile in self.ENGINE_PROFILES.items():
-            # TD-SDKENG-1: never RECOMMEND an engine the server rejects or
-            # gates — VIPER (ADR-093) was removed, RAPTOR is experimental.
-            # Their profiles stay for scoring history; SWIFT (#2764) has none.
-            if engine in ("viper", "raptor"):
+            # TD-SDKENG-1: never RECOMMEND an engine the server rejects —
+            # VIPER (ADR-093), SWIFT (#2764), and RAPTOR (ADR-105 D3) were
+            # removed. VIPER's profile stays for scoring history; SWIFT and
+            # RAPTOR have none.
+            if engine in ("viper", "swift", "raptor"):
                 continue
 
             score = self._calculate_score(engine, profile, characteristics, goal)
@@ -488,11 +479,6 @@ class EngineSelector:
             reasons.append("NOVA balances read and write performance")
             reasons.append("Progressive search adapts to query patterns")
 
-        elif engine == "raptor":
-            reasons.append("RAPTOR adapts to evolving workload patterns")
-            if characteristics.hot_data_ratio > 0.3:
-                reasons.append("Hot block caching improves repeated queries")
-
         if goal != OptimizationGoal.BALANCED:
             reasons.append(f"Optimized for {goal.value}")
 
@@ -524,8 +510,8 @@ class EngineSelector:
 
     def _engine_selectable(self, engine: str) -> bool:
         # TD-SDKENG-1: never hand back an engine the server would reject —
-        # VIPER (ADR-093) and SWIFT (#2764) were removed, RAPTOR is experimental, and
-        # MMAP/HYBRID are absent from the v2 REST engine options
+        # VIPER (ADR-093), SWIFT (#2764), and RAPTOR (ADR-105 D3) were removed,
+        # and MMAP/HYBRID are absent from the v2 REST engine options
         # (round-3 review).
         return engine in ("sst", "nova", "helix")
 
@@ -538,8 +524,8 @@ class EngineSelector:
         profile = self.ENGINE_PROFILES.get(engine)
         if not profile:
             return None
-        # TD-SDKENG-1: no recommendation for engines the server rejects or
-        # gates (VIPER and SWIFT removed, RAPTOR experimental).
+        # TD-SDKENG-1: no recommendation for engines the server rejects
+        # (VIPER, SWIFT, and RAPTOR removed).
         if not self._engine_selectable(engine):
             return None
 

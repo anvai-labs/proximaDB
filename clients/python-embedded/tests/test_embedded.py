@@ -659,7 +659,7 @@ class TestEngines:
     """Storage engine tests"""
 
     @pytest.mark.parametrize(
-        "engine", ["sst", "nova", "raptor", "helix"]
+        "engine", ["sst", "nova", "helix"]
     )
     def test_engine_types(self, engine):
         """Test different storage engines"""

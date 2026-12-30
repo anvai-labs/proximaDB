@@ -640,7 +640,6 @@ impl ActionSpace {
             "SST" => Self::sst_actions(),
             "HELIX" => Self::helix_actions(),
             "NOVA" => Self::nova_actions(),
-            "RAPTOR" => Self::raptor_actions(),
             _ => Self::default_actions(),
         };
 
@@ -771,36 +770,6 @@ impl ActionSpace {
         ]
     }
 
-    /// RAPTOR engine actions (Adaptive row-group)
-    fn raptor_actions() -> Vec<ExecutionAction> {
-        vec![
-            // 1. MatrixScan + FP32 (baseline)
-            ExecutionAction::default(),
-            // 2. P²Matrix + FP32
-            ExecutionAction::default().with_block_pruning(BlockPruneConfig::Sqrt),
-            // 3. K²Matrix + Pruning
-            ExecutionAction::default()
-                .with_block_pruning(BlockPruneConfig::CentroidDistance { threshold: 1.5 }),
-            // 4. Adaptive + Progressive
-            ExecutionAction {
-                search_mode: SearchModeAction::Adaptive { threshold: 10000 },
-                quantization_stages: vec![
-                    QuantizationStage::Binary,
-                    QuantizationStage::INT8,
-                    QuantizationStage::FP32,
-                ],
-                ..Default::default()
-            },
-            // 5. MultiTier + Quantized
-            ExecutionAction {
-                index_strategy: Some(IndexStrategy::IVF { n_probe: 16 }),
-                quantization_stages: vec![QuantizationStage::INT8, QuantizationStage::FP32],
-                block_pruning: BlockPruneConfig::Ratio(0.3),
-                ..Default::default()
-            },
-        ]
-    }
-
     /// Get number of actions in space
     pub fn len(&self) -> usize {
         self.actions.len()
@@ -847,7 +816,7 @@ mod tests {
 
     #[test]
     fn test_action_space_for_engines() {
-        for engine in &["SST", "HELIX", "NOVA", "RAPTOR"] {
+        for engine in &["SST", "HELIX", "NOVA"] {
             let space = ActionSpace::for_engine(engine);
             assert!(!space.is_empty(), "Empty action space for {}", engine);
             assert!(space.len() >= 5, "Too few actions for {}", engine);

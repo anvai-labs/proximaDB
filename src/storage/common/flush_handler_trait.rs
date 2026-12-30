@@ -155,11 +155,7 @@ mod tests {
         // pins what the other arms do should one ever become reachable: no file is
         // reported compactable and a compaction request is an error — never a success
         // that compacted nothing.
-        for engine in [
-            StorageEngineType::NOVA,
-            StorageEngineType::HELIX,
-            StorageEngineType::RAPTOR,
-        ] {
+        for engine in [StorageEngineType::NOVA, StorageEngineType::HELIX] {
             let handler = FlushHandlerFactory::create(engine);
             let files = ["a.pax".to_string()];
             // `unwrap_or(true)` keeps the assertion fail-closed without unwrap or expect.

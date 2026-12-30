@@ -326,19 +326,6 @@ ttl_case!(
     PathKind::Flushed,
     known = "BLOCKED by TD-TST-FLUSH-1: TST do_flush ignores the flush batch and reports failure, so nothing is flushed"
 );
-ttl_case!(
-    raptor_unflushed_hides_expired,
-    "raptor",
-    PathKind::Unflushed,
-    cfg = feature = "experimental-engines"
-);
-ttl_case!(
-    raptor_flushed_hides_expired,
-    "raptor",
-    PathKind::Flushed,
-    cfg = feature = "experimental-engines",
-    known = "TTL LEAK, TD-RAPTOR-TTL-1: the RAPTOR segment format has no TTL column, so the expiry is lost at flush (format change needed)"
-);
 
 // ---------------------------------------------------------------------------
 // Multi-version cases (TD-ENGINE-MVCC-1). The newest version of an id must win

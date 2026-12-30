@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 pub enum StorageEngineType {
     SST,
     NOVA,
-    RAPTOR,
     HELIX,
     TST,
 }
@@ -19,7 +18,6 @@ impl StorageEngineType {
         match self {
             StorageEngineType::SST => "SST",
             StorageEngineType::NOVA => "NOVA",
-            StorageEngineType::RAPTOR => "RAPTOR",
             StorageEngineType::HELIX => "HELIX",
             StorageEngineType::TST => "TST",
         }
@@ -29,7 +27,6 @@ impl StorageEngineType {
         match s.to_uppercase().as_str() {
             "SST" => Some(StorageEngineType::SST),
             "NOVA" => Some(StorageEngineType::NOVA),
-            "RAPTOR" => Some(StorageEngineType::RAPTOR),
             "HELIX" => Some(StorageEngineType::HELIX),
             "TST" => Some(StorageEngineType::TST),
             _ => None,
@@ -61,7 +58,6 @@ mod tests {
         let cases = [
             (StorageEngineType::SST, "SST"),
             (StorageEngineType::NOVA, "NOVA"),
-            (StorageEngineType::RAPTOR, "RAPTOR"),
             (StorageEngineType::HELIX, "HELIX"),
             (StorageEngineType::TST, "TST"),
         ];

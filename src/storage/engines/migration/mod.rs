@@ -242,11 +242,12 @@ pub mod utils {
             // Same engine - no migration needed
             (a, b) if a == b => false,
 
-            // VIPER (ADR-093), SWIFT (ADR-096 §3), and CEDAR (CanonicalDocumentStore)
-            // were removed/retired: no migration path exists in either direction —
-            // guard them before the wildcard arms.
+            // VIPER (ADR-093), SWIFT (ADR-096 §3), RAPTOR (ADR-105 D3 / TD-152),
+            // and CEDAR (CanonicalDocumentStore) were removed/retired: no migration
+            // path exists in either direction — guard them before the wildcard arms.
             (ProtoStorageEngine::Viper, _) | (_, ProtoStorageEngine::Viper) => false,
             (ProtoStorageEngine::Swift, _) | (_, ProtoStorageEngine::Swift) => false,
+            (ProtoStorageEngine::Raptor, _) | (_, ProtoStorageEngine::Raptor) => false,
             (ProtoStorageEngine::Cedar, _) | (_, ProtoStorageEngine::Cedar) => false,
 
             (ProtoStorageEngine::Sst, _) => true,
@@ -309,6 +310,7 @@ pub mod utils {
         match engine {
             ProtoStorageEngine::Sst => "SST (Hybrid Columnar OLTP)",
             ProtoStorageEngine::Swift => "SWIFT (removed, ADR-096 §3)",
+            ProtoStorageEngine::Raptor => "RAPTOR (removed, ADR-105 D3)",
             ProtoStorageEngine::Nova => "NOVA (Optimized Vector Analytics)",
             ProtoStorageEngine::Mmap => "MMAP (Memory-mapped)",
             ProtoStorageEngine::Hybrid => "Hybrid (Multi-engine)",
@@ -380,11 +382,13 @@ mod tests {
             ProtoStorageEngine::Sst
         ));
 
-        // VIPER (ADR-093), SWIFT (ADR-096 §3), and CEDAR (CanonicalDocumentStore)
-        // were removed/retired: no migration path in either direction.
+        // VIPER (ADR-093), SWIFT (ADR-096 §3), RAPTOR (ADR-105 D3 / TD-152),
+        // and CEDAR (CanonicalDocumentStore) were removed/retired: no migration
+        // path in either direction.
         for retired in [
             ProtoStorageEngine::Viper,
             ProtoStorageEngine::Swift,
+            ProtoStorageEngine::Raptor,
             ProtoStorageEngine::Cedar,
         ] {
             assert!(!is_migration_supported(retired, ProtoStorageEngine::Sst));

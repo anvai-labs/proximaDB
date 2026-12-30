@@ -11,7 +11,6 @@ pub mod constants; // Centralized constants for all storage engines
 pub mod filter_evaluator; // Unified filter evaluation for all engines
 pub mod formats; // Storage formats: row-based, columnar
 pub mod io; // I/O operations: zero-copy, filesystem abstractions
-pub mod matrix_trinity_serializer; // Matrix Trinity (RAPTOR) metadata serializer
 pub mod metadata_serializer; // Shared metadata serializer helpers (DRY across engines)
 pub mod ops; // Common operations: compression, encoding, optimization
 pub mod pca; // PCA model management for spatial clustering

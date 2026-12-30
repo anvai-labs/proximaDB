@@ -6,9 +6,6 @@ pub const SST_MAGIC: [u8; 4] = *b"SST1";
 pub const ENGINE_NOVA: &str = "nova";
 pub const NOVA_MAGIC: [u8; 4] = *b"NOVA";
 
-pub const ENGINE_RAPTOR: &str = "raptor";
-pub const RAPTOR_MAGIC: [u8; 4] = *b"RPTR";
-
 pub const ENGINE_COLUMNAR: &str = "columnar";
 
 pub const ENGINE_HELIX: &str = "helix";
@@ -17,7 +14,6 @@ pub const HELIX_FILE_EXT: &str = ".helix";
 
 pub const SST_FILE_EXT: &str = ".sst";
 pub const NOVA_FILE_EXT: &str = ".parquet";
-pub const RAPTOR_FILE_EXT: &str = ".raptor";
 pub const PRISM_FILE_EXT: &str = ".prism";
 
 pub const METADATA_EXT: &str = ".meta";
