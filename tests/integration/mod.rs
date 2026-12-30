@@ -40,8 +40,9 @@ pub mod isolated_sst_engine_test;
 // Comprehensive filesystem integration tests - REMOVED (outdated APIs)
 // pub mod filesystem_comprehensive_test;
 
-// WAL recovery integration tests - Moved to unit test in src/storage/engine.rs
-// See test_recover_from_wal_method_compiles() for validation
+// WAL recovery integration tests - the replay is src/storage/log_replay.rs; its tests are
+// crates/binding/proximadb-embedded/tests/embedded_unflushed_rows_e2e.rs and the server's
+// wal_fsync_crash_recovery.
 
 // Persistence and recovery integration tests - DEFERRED
 // These tests use an older API that no longer exists on ProximaDB (create_collection,

@@ -1,0 +1,23 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-EMB-6: a table without a `VECTOR` column takes no `INSERT` in the embedded library
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-30)
+| Priority | **P2**: an explicit error, no row lost; a plain table cannot be used there.
+| Component | `crates/binding/proximadb-embedded/src/lib.rs` (`execute_sql`)
+| Relates to | TD-EMB-4
+|===
+
+== Problem
+
+`CREATE TABLE t (id TEXT PRIMARY KEY, c TEXT)` succeeds in the embedded library, and every
+`INSERT` into it and every `SELECT` from it then answers `Collection not found: table 't' has
+none`. A table with a `VECTOR` column works. Observed on 2026-12-30 with the Rust library.
+
+== Acceptance
+
+A plain table of the embedded library takes rows and answers them, as over the PostgreSQL
+protocol, with a test that inserts and reads.
