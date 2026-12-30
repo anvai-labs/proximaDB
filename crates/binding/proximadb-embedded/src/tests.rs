@@ -2129,6 +2129,56 @@ mod tests {
         (dir, db)
     }
 
+    /// An `ALTER TABLE` rewrites the rows of its table, so it waits for a writer of the table and
+    /// a writer waits with it, as in the server: nothing is written between its read and its
+    /// write of a row.
+    #[test]
+    fn an_alter_table_waits_for_a_writer_of_the_table() {
+        let (_dir, db) = a_new_database();
+        let run = |sql: &str| {
+            db.execute_sql(sql, None, None)
+                .map(|answer| serde_json::Value::Array(answer.rows))
+                .map_err(|error| error.to_string())
+        };
+        run("CREATE TABLE t (id TEXT PRIMARY KEY, c TEXT, v VECTOR(2))").expect("create");
+        run("INSERT INTO t (id, c, v) VALUES ('a', 'x', '[1,0]')").expect("insert");
+
+        // The lock that a write of the table holds while it writes.
+        let writer = db.runtime.block_on(async {
+            let tenant = proximadb::storage::tenant::context::TenantContext::for_tenant_id(
+                db.lookup_tenant(),
+            );
+            proximadb::services::DmlService::new(
+                db.catalog_manager.clone(),
+                db.shared_services.vector_operations_service.clone(),
+            )
+            .lock_table_for_ddl("t", Some(&tenant))
+            .await
+            .expect("the lock")
+            .expect("a table to lock")
+        });
+        std::thread::scope(|scope| {
+            let alter = scope.spawn(|| run("ALTER TABLE t ADD COLUMN d INT DEFAULT 5"));
+            let update = scope.spawn(|| run("UPDATE t SET c = 'z' WHERE id = 'a'"));
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            assert!(
+                !alter.is_finished(),
+                "the ALTER did not wait for the writer"
+            );
+            assert!(
+                !update.is_finished(),
+                "the UPDATE did not wait for the writer"
+            );
+            drop(writer);
+            alter.join().expect("the thread").expect("alter");
+            update.join().expect("the thread").expect("update");
+        });
+        assert_eq!(
+            run("SELECT id, c, d FROM t ORDER BY id").expect("select"),
+            serde_json::json!([{"id": "a", "c": "z", "d": 5}])
+        );
+    }
+
     /// `ALTER TABLE ... ADD COLUMN ... DEFAULT` fills the rows that are there, and a `UNIQUE`
     /// that those rows would break is refused, as in PostgreSQL.
     #[test]
