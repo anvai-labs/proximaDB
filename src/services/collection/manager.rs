@@ -72,7 +72,7 @@ use proximadb_catalog::table_properties::{ADOPTED_TABLE_PROPERTY, is_adopted_tab
 static COLLECTION_CONFIG_RMW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use std::collections::HashSet;
 use std::sync::Arc;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 // Using String directly instead of String alias for proto-first architecture
 use crate::catalog::CatalogManager;
@@ -106,21 +106,24 @@ fn collection_storage_dirs(
 /// `{base}/accounts/{a}/{n}/{c}` — both regardless of the current
 /// `PROXIMADB_TYPED_PATHS`, because a restart can flip which layout flushes
 /// write (the residency prefixes register both for the same reason).
+///
+/// Delegates to `collection_mapping::collection_owned_prefixes` so the
+/// TD-OBJSTORE-7 `tenants`-segment aliasing guard and leaf validation live in
+/// one place.
 fn collection_storage_roots(
     base: &str,
     collection_uuid: &str,
     identity: Option<CollectionIdentity>,
 ) -> Vec<String> {
-    let base = base.trim_end_matches('/');
-    let mut roots = vec![format!("{base}/{collection_uuid}")];
-    if identity.is_some()
-        && let Some(root) = collection_data_path_typed(base, collection_uuid, identity)
-            .strip_suffix("/data")
-            .map(str::to_string)
-    {
-        roots.push(root);
-    }
-    roots
+    crate::storage::metadata::collection_mapping::collection_owned_prefixes(
+        base,
+        collection_uuid,
+        identity,
+        proximadb_catalog::CatalogAuthorityMode::ProximaAuthoritative,
+    )
+    .into_iter()
+    .map(|entry| entry.prefix)
+    .collect()
 }
 
 // Proto-first architecture - use crate::proto::proximadb_v1::Collection directly
@@ -731,6 +734,13 @@ impl CollectionService {
         &self.storage_config
     }
 
+    /// Access the shared filesystem factory (for unified drop retirement paths).
+    pub fn filesystem_factory(
+        &self,
+    ) -> Arc<crate::storage::persistence::filesystem::FilesystemFactory> {
+        Arc::clone(&self.filesystem_factory)
+    }
+
     /// Returns `true` if multi-tenant mode is enabled (a tenant manager is configured).
     pub fn multi_tenant_enabled(&self) -> bool {
         self.tenant_manager.is_some()
@@ -1264,52 +1274,17 @@ impl CollectionService {
         // TD-COLLNAME-1 (review F1): act on the record the tenant scoping
         // resolved, never re-resolve the name system-wide — with two tenants
         // holding the name, a system lookup by name refuses and this tenant's
-        // own delete would fail.
+        // own delete would fail. Pass the request tenant + requested name so
+        // cache invalidation and reservation release execute inside the
+        // detached drop task (TD-OBJSTORE-7: client disconnect cannot skip them).
+        let request_tenant = Self::version_tenant(tenant_context);
         let response = self
-            .delete_resolved_collection(collection_name, Some(target.clone()))
+            .delete_resolved_collection_for_request(
+                collection_name,
+                Some(target.clone()),
+                Some(request_tenant),
+            )
             .await?;
-        // TD-TIER-1 SC3-2: the inner delete is the authoritative release
-        // (keyed by the record it removed). This belt-and-braces release keys
-        // the REQUEST tenant against the outer-resolved target — idempotent
-        // where the inner path already released, and it covers an owner field
-        // that disagrees with the request tenant.
-        if response.success
-            && let Some(registry) = &self.reservations
-        {
-            registry
-                .release_for_collection(
-                    Self::version_tenant(tenant_context),
-                    &target.id,
-                    chrono::Utc::now().timestamp(),
-                )
-                .await;
-        }
-        // Invalidate every key consumers may use for the deleted collection.
-        if response.success {
-            let tenant = Self::version_tenant(tenant_context);
-            let mut keys = vec![target.id.clone()];
-            if let Some(config) = &target.config {
-                keys.push(config.name.clone());
-            }
-            for key in keys.iter().filter(|key| key.as_str() != collection_name) {
-                let _ = Self::bump_corpus_versions(tenant, key).await;
-            }
-        }
-
-        // Bump the corpus_version for (tenant, collection) so corpus-version-keyed
-        // caches (PlanCache, the per-tenant system-catalog cache) invalidate on
-        // the next lookup. A delete definitionally invalidates any cached
-        // metadata/plans. Bumped **unconditionally** via the effective tenant —
-        // anonymous/single-tenant deletes (no threaded context) must invalidate
-        // too, keyed by the default bucket reads use.
-        if response.success {
-            let tenant = Self::version_tenant(tenant_context);
-            let version = Self::bump_corpus_versions(tenant, collection_name).await;
-            debug!(
-                "🔄 corpus_version bumped after delete: tenant={} collection={} version={}",
-                tenant, collection_name, version
-            );
-        }
 
         Ok(response)
     }
@@ -2001,10 +1976,20 @@ impl CollectionService {
         // assignment records it, flush/compaction publish under it, the grant
         // protects it — and the create-time directories are built from it.
         let tenant_id = tenant_context.map(|ctx| ctx.tenant_id.as_str());
-        let tenant_base_location = match tenant_id {
+        let raw_tenant_base = match tenant_id {
             Some(tid) => StoragePath::tenant_root_path(&base_location, tid),
             None => base_location.clone(),
         };
+        // TD-OBJSTORE-7: never place a collection leaf directly under a
+        // user-supplied `storage_path` ending in `tenants`, where
+        // `{base}/{collection_id}` could alias a tenant directory with that
+        // numeric id. Isolate ProximaDB's leaf under `collections/`.
+        let tenant_base_location =
+            if proximadb_catalog::base_ends_with_tenants_segment(&raw_tenant_base) {
+                format!("{}/collections", raw_tenant_base.trim_end_matches('/'))
+            } else {
+                raw_tenant_base
+            };
 
         let mut reserved_grant =
             crate::services::collection::reservation::GrantCompensation::none();
@@ -2517,115 +2502,245 @@ impl CollectionService {
     }
 
     /// The one drop of a collection, for each surface: remove exactly the row that
-    /// was read, under the same lock as updates and owner stamps, before deleting
-    /// any files. A stale drop must not follow a reused name into new storage, nor
-    /// delete the files of a collection that has been renamed.
+    /// was read, under the same lock as updates and owner stamps, then consult
+    /// [`proximadb_catalog::decide_drop`] before deleting any files. A stale drop
+    /// must not follow a reused name into new storage, nor delete the files of a
+    /// collection that has been renamed.
     async fn drop_exactly(
         &self,
         record: &Collection,
+    ) -> Result<proximadb_runtime::service_ports::StorageRemoval> {
+        self.drop_exactly_for_request(record, None, None).await
+    }
+
+    async fn drop_exactly_for_request(
+        &self,
+        record: &Collection,
+        request_tenant: Option<&str>,
+        requested_key: Option<&str>,
     ) -> Result<proximadb_runtime::service_ports::StorageRemoval> {
         let storage_base = record
             .storage_assignment
             .as_ref()
             .map(|assignment| assignment.base_location.trim_end_matches('/'));
-        let (owns_storage, log_bases) = {
+        let (dropped_schema, mut log_bases) = {
             let _rmw = COLLECTION_CONFIG_RMW.lock().await;
             // Asked while the catalog still holds the collection: afterwards its log's
             // place can no longer be resolved.
-            let mut log_bases = match self.write_log.get() {
+            let log_bases = match self.write_log.get() {
                 Some(log) => log.log_bases_of(&record.id, storage_base).await,
                 None => Vec::new(),
             };
-            let owns_storage = self.drop_collection_catalog_asset(record).await?;
-            // A location over another system's files is never a place a drop removes
-            // from, nor is anything under it, even where the writer put a log there.
-            if !owns_storage && let Some(foreign) = storage_base {
-                let under = format!("{foreign}/");
-                log_bases.retain(|base| base != foreign && !base.starts_with(&under));
-            }
-            (owns_storage, log_bases)
+            let dropped_schema = self.drop_collection_catalog_asset(record).await?;
+            (dropped_schema, log_bases)
         };
-        Ok(self
-            .finish_collection_drop(record, owns_storage, log_bases)
-            .await)
+        let (prefixes, kept_locations) =
+            self.resolve_drop_prefixes(record, dropped_schema.as_ref());
+        // A location over another system's files (or a kept published copy) is never
+        // a place a drop removes from, nor is anything under it, even where a resolver
+        // pointed a log there or `{base}/{collection_id}/wal` lands inside `kept`
+        // (TD-FLUSH-8 + ADR-106 D1).
+        for kept in &kept_locations {
+            log_bases.retain(|base| !Self::log_base_overlaps_protected(base, &record.id, kept));
+        }
+        if dropped_schema.is_some()
+            && prefixes.is_empty()
+            && let Some(foreign) = storage_base
+        {
+            log_bases.retain(|base| !Self::log_base_overlaps_protected(base, &record.id, foreign));
+        }
+        Ok(self.finish_collection_drop(record, prefixes, log_bases, request_tenant, requested_key))
     }
 
-    /// Everything a drop does once the collection is out of the catalog. The removal of the files starts before anything is
-    /// awaited: a client that disconnects from here on does not leave them behind.
-    async fn finish_collection_drop(
+    /// True when either `base` itself or the WAL log folder `forget_collection`
+    /// would delete under `base` (`{base}/{collection_id}/wal`) overlaps a
+    /// protected external/kept location (including across `file://` vs bare local
+    /// paths).
+    fn log_base_overlaps_protected(base: &str, collection_id: &str, protected: &str) -> bool {
+        if proximadb_catalog::prefixes_overlap(protected, base) {
+            return true;
+        }
+        let log_dir =
+            crate::storage::persistence::write_ahead_log::WriteAheadLogDiskManager::log_folder(
+                base,
+                collection_id,
+            );
+        proximadb_catalog::prefixes_overlap(protected, &log_dir)
+    }
+
+    /// Resolve the exact storage prefixes to delete and locations to keep for `record`
+    /// using the single canonical [`proximadb_catalog::decide_drop`] policy (ADR-106 D1).
+    fn resolve_drop_prefixes(
         &self,
         record: &Collection,
-        owns_storage: bool,
+        dropped_schema: Option<&proximadb_catalog::CatalogTableSchema>,
+    ) -> (Vec<String>, Vec<String>) {
+        if let Some(schema) = dropped_schema {
+            let decision = proximadb_catalog::decide_drop(schema, true, true);
+            for warning in &decision.summary_warnings {
+                info!(collection_id = %record.id, "{warning}");
+            }
+            let mut prefixes: Vec<String> = decision
+                .delete_prefixes
+                .into_iter()
+                .map(|p| p.prefix)
+                .collect();
+            // Mixed-read-safe legacy typed-root supplement: if `owned_prefixes`
+            // was empty on a pre-ADR-106 row and `decide_drop` activated legacy
+            // fallback, also include the typed root when recorded on the
+            // storage assignment.
+            if schema.owned_prefixes.is_empty()
+                && !prefixes.is_empty()
+                && let Some(assignment) = &record.storage_assignment
+            {
+                let roots = collection_storage_roots(
+                    &assignment.base_location,
+                    &record.id,
+                    crate::storage::trait_components::path_resolver::typed_identity_from_storage_assignment(
+                        Some(assignment),
+                    ),
+                );
+                for root in roots {
+                    if !proximadb_catalog::is_unsafe_root_prefix(&root)
+                        && !decision
+                            .kept_locations
+                            .iter()
+                            .any(|kept| proximadb_catalog::prefixes_overlap(&root, kept))
+                        && !prefixes.contains(&root)
+                    {
+                        prefixes.push(root);
+                    }
+                }
+            }
+            (prefixes, decision.kept_locations)
+        } else if let Some(assignment) = &record.storage_assignment {
+            (
+                collection_storage_roots(
+                    &assignment.base_location,
+                    &record.id,
+                    crate::storage::trait_components::path_resolver::typed_identity_from_storage_assignment(
+                        Some(assignment),
+                    ),
+                ),
+                Vec::new(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
+
+    /// Everything a drop does once the collection is out of the catalog.
+    ///
+    /// Post-commit cache invalidations (`bump_corpus_versions`, reservation
+    /// release), retried prefix removal, AND write-buffer + WAL log removal
+    /// (TD-FLUSH-8) start immediately in ONE detached task before anything is
+    /// awaited: a client that disconnects from here on skips neither cache
+    /// invalidation nor storage/log removal (TD-OBJSTORE-7 / ADR-106 D1).
+    fn finish_collection_drop(
+        &self,
+        record: &Collection,
+        prefixes: Vec<String>,
         log_bases: Vec<String>,
+        request_tenant: Option<&str>,
+        requested_key: Option<&str>,
     ) -> proximadb_runtime::service_ports::StorageRemoval {
-        let name = record.config.as_ref().map(|config| config.name.as_str());
-        let cleanup = self.cleanup_storage_directories(
-            name.unwrap_or(&record.id),
-            owns_storage.then_some(record),
-        );
-        // The rows the collection still holds in the write buffer and its log go the same
-        // way, in a task of their own (TD-FLUSH-8): before, a drop left both. The catalog
-        // entry is out, so this id is gone for good. The log is this server's own, so it
-        // goes even for a table over another system's files.
-        let owner = record
-            .config
-            .as_ref()
-            .and_then(|config| config.owner.as_deref())
-            .filter(|owner| !owner.is_empty());
-        let id = record.id.clone();
-        let factory = self.filesystem_factory.clone();
-        // The buffer of the log manager this server writes with.
+        let filesystem_factory = Arc::clone(&self.filesystem_factory);
+        let reservations = self.reservations.clone();
         let buffer = self
             .write_log
             .get()
             .map(|log| log.get_wal_behavior_wrapper());
-        let scope = owner.map(str::to_string);
-        let forgotten = tokio::spawn(async move {
-            // The listing and the deletes are the owner's work (ADR-100 D3).
-            crate::observability::io_trace::with_collection_scope(
-                scope.as_deref(),
+        let collection_id = record.id.clone();
+        let collection_name = record.config.as_ref().map(|config| config.name.clone());
+        let record_owner = record
+            .config
+            .as_ref()
+            .and_then(|config| config.owner.clone())
+            .filter(|owner| !owner.is_empty());
+        let billing_owner = proximadb_tenant::effective_owner(record);
+        let extra_tenant = request_tenant.map(str::to_string);
+        let extra_key = requested_key.map(str::to_string);
+
+        let handle = tokio::spawn(async move {
+            // 1. Post-commit cache invalidations and reservation release run
+            //    unconditionally inside the detached task so client disconnect
+            //    cannot leave stale caches or leaked reservations.
+            let mut tenants: Vec<String> = vec![Self::DEFAULT_VERSION_TENANT.to_string()];
+            for candidate in [record_owner.as_deref(), extra_tenant.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if !tenants.iter().any(|t| t == candidate) {
+                    tenants.push(candidate.to_string());
+                }
+            }
+            let mut keys: Vec<String> = vec![collection_id.clone()];
+            for candidate in [collection_name.as_deref(), extra_key.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if !keys.iter().any(|k| k == candidate) {
+                    keys.push(candidate.to_string());
+                }
+            }
+            for tenant in &tenants {
+                for key in &keys {
+                    let version = Self::bump_corpus_versions(tenant, key).await;
+                    debug!(
+                        "🔄 corpus_version bumped after delete: tenant={} collection={} version={}",
+                        tenant, key, version
+                    );
+                }
+                if let Some(registry) = &reservations {
+                    registry
+                        .release_for_collection(
+                            tenant,
+                            &collection_id,
+                            chrono::Utc::now().timestamp(),
+                        )
+                        .await;
+                }
+            }
+
+            let mut failures = Vec::new();
+            // 2. Retried prefix removal via the shared retirement primitive,
+            //    billed to the collection's owner inside io_trace scope.
+            if !prefixes.is_empty() {
+                failures.extend(
+                    crate::storage::retirement::retire_dropped_prefixes_scoped(
+                        Arc::clone(&filesystem_factory),
+                        prefixes,
+                        billing_owner.clone(),
+                    )
+                    .await,
+                );
+            }
+
+            // 3. Remove unflushed write-buffer rows and WAL log directories
+            //    (TD-FLUSH-8), billed to the collection's owner (ADR-100 D3).
+            let log_failures = crate::observability::io_trace::with_collection_scope(
+                billing_owner.as_deref(),
                 "bg:ddl",
                 crate::storage::persistence::write_ahead_log::forget_collection(
-                    &id,
+                    &collection_id,
                     buffer.as_deref(),
                     &log_bases,
-                    &factory,
+                    &filesystem_factory,
                 ),
             )
-            .await
+            .await;
+            failures.extend(log_failures);
+
+            failures
         });
-        for tenant in [Some(Self::DEFAULT_VERSION_TENANT), owner]
-            .into_iter()
-            .flatten()
-        {
-            for key in [Some(record.id.as_str()), name].into_iter().flatten() {
-                Self::bump_corpus_versions(tenant, key).await;
-            }
-            // TD-TIER-1 SC3-2 (review SF3): release the reservation HERE —
-            // keyed by the record THIS delete actually removed, so every
-            // caller is covered and a delete-vs-recreate race cannot key the
-            // wrong incarnation. Both the record's owner and the default
-            // tenant are released (idempotent): create folds its key the same
-            // way, and the tail billing interval parks for the metering tick.
-            if let Some(registry) = &self.reservations {
-                registry
-                    .release_for_collection(tenant, &record.id, chrono::Utc::now().timestamp())
-                    .await;
-            }
-        }
+
         Box::pin(async move {
-            let mut left = cleanup
-                .await
-                .err()
-                .map(|e| vec![format!("{e:#}")])
-                .unwrap_or_default();
-            match forgotten.await {
-                Ok(still_left) => left.extend(still_left),
-                Err(error) => left.push(format!(
-                    "the rows in the write buffer and the log of the collection: {error}"
-                )),
+            match handle.await {
+                Ok(failures) => failures,
+                Err(error) => vec![format!(
+                    "the removal of the collection's files stopped: {error}"
+                )],
             }
-            left
         })
     }
 
@@ -2634,12 +2749,22 @@ impl CollectionService {
         collection_identifier: &str,
         collection_record: Option<Collection>,
     ) -> Result<CollectionServiceResponse> {
+        self.delete_resolved_collection_for_request(collection_identifier, collection_record, None)
+            .await
+    }
+
+    async fn delete_resolved_collection_for_request(
+        &self,
+        collection_identifier: &str,
+        collection_record: Option<Collection>,
+        request_tenant: Option<&str>,
+    ) -> Result<CollectionServiceResponse> {
         info!("🗑️ Deleting collection: {}", collection_identifier);
         let start_time = std::time::Instant::now();
 
         if let Some(record) = collection_record {
             let collection_uuid = record.id.clone();
-            let collection_name = record.config.as_ref().map(|c| c.name.clone()).clone();
+            let collection_name = record.config.as_ref().map(|c| c.name.clone());
 
             info!(
                 "🔍 Found collection to delete: {} (UUID: {})",
@@ -2647,7 +2772,10 @@ impl CollectionService {
                 collection_uuid
             );
 
-            let removal = match self.drop_exactly(&record).await {
+            let removal = match self
+                .drop_exactly_for_request(&record, request_tenant, Some(collection_identifier))
+                .await
+            {
                 Ok(removal) => removal,
                 Err(e) => {
                     return Ok(CollectionServiceResponse::error(
@@ -3844,6 +3972,7 @@ impl CollectionService {
     /// its location is another system's. The removal starts with this call, in a
     /// task of its own: nothing else deletes these files, so it must not end
     /// with a caller that goes away. The returned future waits for it.
+    #[cfg(test)]
     fn cleanup_storage_directories(
         &self,
         collection_name: &str,
@@ -3873,6 +4002,7 @@ impl CollectionService {
     }
 
     /// The task answers with the roots it could not delete.
+    #[cfg(test)]
     fn start_storage_removal(
         &self,
         collection_name: &str,
@@ -3889,13 +4019,6 @@ impl CollectionService {
             debug!("📂 No storage assignment found for collection {collection_name}");
             return Ok(None);
         };
-        let filesystem = self
-            .filesystem_factory
-            .get_filesystem(&assignment.base_location)?;
-        // Every root the collection's storage may live under: the legacy
-        // `{base}/{uuid}` and, when the assignment records a typed
-        // identity, `{base}/accounts/{a}/{n}/{c}`. Dropping only the
-        // legacy root left a typed collection's segments in place.
         let roots = collection_storage_roots(
             &assignment.base_location,
             &collection.id,
@@ -3903,37 +4026,18 @@ impl CollectionService {
                 Some(assignment),
             ),
         );
-        // Every root is attempted (a failure on one never skips the others). The
-        // local cache entries of every root go, also when the remote delete
-        // failed: the collection is out of the catalog, so nothing reads them.
-        let removal = async move {
-            let mut failures = Vec::new();
-            for root in &roots {
-                // No `exists` first: on an object store a directory is no
-                // object, so the answer is always no.
-                match filesystem.remove_dir_all(root).await {
-                    Ok(()) => info!("✅ Deleted collection directory: {root}"),
-                    Err(e) => {
-                        error!("❌ Failed to delete collection directory {root}: {e}");
-                        failures.push(format!("{root}: {e}"));
-                    }
-                }
-                let purged = crate::storage::engines::sst::core::purge_warm_tier_prefix(root).await;
-                if purged > 0 {
-                    debug!(root, purged, "Reclaimed entries from the PAX warm tier");
-                }
-            }
-            failures
-        };
+        if roots.is_empty() {
+            return Ok(None);
+        }
+        let filesystem_factory = Arc::clone(&self.filesystem_factory);
         let owner = proximadb_tenant::effective_owner(collection);
-        Ok(Some(tokio::spawn(async move {
-            crate::observability::io_trace::with_collection_scope(
-                owner.as_deref(),
-                "bg:drop",
-                removal,
-            )
-            .await
-        })))
+        Ok(Some(tokio::spawn(
+            crate::storage::retirement::retire_dropped_prefixes_scoped(
+                filesystem_factory,
+                roots,
+                owner,
+            ),
+        )))
     }
 
     async fn upsert_collection_catalog_asset(
@@ -4036,6 +4140,7 @@ impl CollectionService {
         // silently drop the canonical schema.
         let mut preserved_canonical_schema: Option<String> = None;
         let mut preserved_canonical_columns: Vec<_> = Vec::new();
+        let mut preserved_owned_prefixes: Vec<proximadb_catalog::OwnedStoragePrefix> = Vec::new();
         let exists = catalog.table_exists(source).await?;
         anyhow::ensure!(
             exists || previous.is_none(),
@@ -4124,6 +4229,7 @@ impl CollectionService {
                 crate::storage::metadata::collection_mapping::declared_canonical_columns(
                     &existing.columns,
                 );
+            preserved_owned_prefixes = existing.owned_prefixes.clone();
             if existing
                 .properties
                 .get("asset.kind")
@@ -4222,6 +4328,11 @@ impl CollectionService {
                 canonical,
             );
         }
+        // Preserve any previously recorded owned prefixes (e.g. warehouse
+        // publications, derived caches) across full-schema rebuild updates.
+        for prefix in preserved_owned_prefixes {
+            schema.record_owned_prefix(prefix);
+        }
         if exists {
             Self::replace_collection_schema(catalog.as_ref(), source, &identifier, schema).await?;
         } else {
@@ -4231,16 +4342,19 @@ impl CollectionService {
         Ok(())
     }
 
-    /// Answers whether the recorded location is ProximaDB's own storage. It is
-    /// not for a table whose first layout is over files that another system
-    /// owns: that layout keeps their location, also when a collection backs it.
-    async fn drop_collection_catalog_asset(&self, collection: &Collection) -> Result<bool> {
+    /// Remove the collection's catalog entry and return the dropped schema so
+    /// [`proximadb_catalog::decide_drop`] determines which prefixes to delete
+    /// (ADR-106 D1). Returns `Ok(None)` when no catalog is attached.
+    async fn drop_collection_catalog_asset(
+        &self,
+        collection: &Collection,
+    ) -> Result<Option<proximadb_catalog::CatalogTableSchema>> {
         let Some(catalog_manager) = &self.catalog_manager else {
-            return Ok(true);
+            return Ok(None);
         };
 
         if collection.config.is_none() {
-            return Ok(true);
+            return Ok(None);
         }
 
         let catalog = catalog_manager.default_catalog().await?;
@@ -4256,7 +4370,7 @@ impl CollectionService {
             catalog.drop_table(&identifier, false).await?,
             "collection no longer exists"
         );
-        Ok(crate::storage::metadata::collection_mapping::owns_collection_storage(&current))
+        Ok(Some(current))
     }
 
     async fn list_collections_from_catalog(&self) -> Result<Vec<Collection>> {
@@ -9703,15 +9817,116 @@ mod tests {
                 assert!(found.is_ok(), "{name}: the drop deleted {file}");
             }
             let own = store.head(&own.as_str().into()).await;
-            assert_eq!(own.is_ok(), external, "{name}: the collection's own file");
+            assert!(
+                own.is_err(),
+                "{name}: ProximaDB's own backing collection file must be deleted (ADR-106 D1)"
+            );
             assert!(
                 store.head(&log.as_str().into()).await.is_err(),
                 "{name}: the log goes"
             );
             let beside = store.head(&beside.as_str().into()).await;
-            assert_eq!(beside.is_ok(), external, "{name}: a file beside the log");
+            assert!(
+                beside.is_err(),
+                "{name}: a file under ProximaDB's own backing collection root goes (ADR-106 D1)"
+            );
         }
         Ok(())
+    }
+
+    /// TD-OBJSTORE-7: a user-supplied `storage_path` ending in `tenants` must
+    /// never place `{base}/{id}` directly under `tenants/` where it could alias
+    /// another tenant's directory. ProximaDB isolates its leaf under
+    /// `collections/{id}` and dropping deletes only that leaf.
+    #[tokio::test]
+    async fn storage_path_ending_in_tenants_never_deletes_tenant_directory() -> Result<()> {
+        use object_store::ObjectStoreExt;
+
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let (_temp_dir, mut svc) = catalog_backed_service_with_local_data().await?;
+        let s3_fs = Arc::new(
+            crate::storage::persistence::filesystem::object_store_fs::test_support::over_store(
+                store.clone(),
+            ),
+        );
+        Arc::get_mut(&mut svc.filesystem_factory)
+            .context("unique filesystem factory")?
+            .register_test_backend("s3", s3_fs);
+
+        let mut cfg = collection_config("tenants_alias_guard");
+        cfg.storage_engine = Some(StorageEngine::Sst as i32);
+        cfg.storage_config = Some(crate::proto::proximadb_v1::StorageConfig {
+            storage_path: Some("s3://bucket/tenants".to_string()),
+            ..Default::default()
+        });
+        let created = svc.create_collection(&cfg).await?;
+        assert!(created.success, "create failed: {:?}", created.error_code);
+        let coll = created.collection.context("created collection")?;
+        let id = coll.id.clone();
+
+        let base = coll
+            .storage_assignment
+            .as_ref()
+            .context("storage_assignment")?
+            .base_location
+            .as_str();
+        assert!(
+            base.ends_with("/tenants/collections"),
+            "expected isolated leaf base ending in /tenants/collections, got {base}"
+        );
+
+        let victim_tenant_file = format!("tenants/{id}/data/other_tenant.pax");
+        let own_file = format!("tenants/collections/{id}/data/L0_own.pax");
+        store
+            .put(&victim_tenant_file.as_str().into(), "keep".into())
+            .await?;
+        store.put(&own_file.as_str().into(), "drop".into()).await?;
+
+        let deleted = svc.delete_collection("tenants_alias_guard").await?;
+        assert!(deleted.success, "delete failed: {:?}", deleted.error_code);
+        assert!(
+            store
+                .head(&victim_tenant_file.as_str().into())
+                .await
+                .is_ok(),
+            "tenant directory under tenants/{id} must never be deleted"
+        );
+        assert!(
+            store.head(&own_file.as_str().into()).await.is_err(),
+            "ProximaDB's own isolated leaf must be deleted"
+        );
+        Ok(())
+    }
+
+    /// ADR-106 D1 / TD-FLUSH-8: a WAL log base whose `{base}/{id}/wal` folder
+    /// lands inside a kept external location (or matches across `file://` vs bare
+    /// local paths) must be filtered out before `forget_collection` runs.
+    #[test]
+    fn log_base_overlap_blocks_parent_whose_wal_folder_lands_in_kept_location() {
+        assert!(
+            CollectionService::log_base_overlaps_protected(
+                "s3://bucket/lake",
+                "42",
+                "s3://bucket/lake/42"
+            ),
+            "parent log base whose {{base}}/42/wal lands inside kept external dir must be blocked"
+        );
+        assert!(
+            CollectionService::log_base_overlaps_protected(
+                "file:///data/lake",
+                "42",
+                "/data/lake/42"
+            ),
+            "file:// vs bare local path aliasing must be blocked"
+        );
+        assert!(
+            !CollectionService::log_base_overlaps_protected(
+                "s3://bucket/own",
+                "42",
+                "s3://bucket/lake/42"
+            ),
+            "unrelated ProximaDB-owned log base must remain eligible for WAL removal"
+        );
     }
 
     /// TD-TIER-1 SC5 (review S2): the access tier is admitted on the resolved

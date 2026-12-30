@@ -3101,6 +3101,7 @@ impl SharedServices {
         let mut ddl = crate::services::DdlService::new(catalog_manager.clone())
             .with_record_store(dml_service_for_grpc.record_store())
             .with_collections(collection_service.clone())
+            .with_filesystem_factory(filesystem_factory.clone())
             // TD-COMPACT-14: COMPACT TABLE over the gRPC SQL facade.
             .with_collection_compactor(std::sync::Arc::new(
                 crate::services::operations::vectors::VectorOpsCollectionCompactor {

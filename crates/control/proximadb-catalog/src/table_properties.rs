@@ -15,13 +15,9 @@ use std::collections::HashMap;
 
 use crate::CatalogTableSchema;
 
-/// Stable collection identity stored on a catalog row, including adopted DDL rows.
-pub const COLLECTION_ID_PROPERTY: &str = "collection.id";
-
-/// Set on every catalog entry the collection writer creates or updates.
-pub const COLLECTION_PROVENANCE_PROPERTY: &str = "collection.provenance";
-/// The only value of [`COLLECTION_PROVENANCE_PROPERTY`].
-pub const COLLECTION_PROVENANCE_VALUE: &str = "collection-service";
+pub use proximadb_catalog_schema::{
+    COLLECTION_ID_PROPERTY, COLLECTION_PROVENANCE_PROPERTY, COLLECTION_PROVENANCE_VALUE,
+};
 
 /// Set on a SQL table's entry once the collection writer has adopted it.
 pub const ADOPTED_TABLE_PROPERTY: &str = "collection.adopted_table";

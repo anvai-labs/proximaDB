@@ -2810,6 +2810,23 @@ impl Catalog for SystemCatalog {
         Ok(schema)
     }
 
+    async fn record_owned_prefix(
+        &self,
+        identifier: &TableIdentifier,
+        prefix: proximadb_catalog::OwnedStoragePrefix,
+    ) -> Result<CatalogTableSchema> {
+        let _guard = self.write_lock.lock().await;
+        let mut schema = self.require_table(identifier)?;
+        schema.record_owned_prefix(prefix);
+        schema.updated_at_ms = now_unix_ms();
+        self.commit_locked(CatalogDelta::UpsertTable {
+            identifier: identifier.clone(),
+            schema: Box::new(schema.clone()),
+        })
+        .await?;
+        Ok(schema)
+    }
+
     async fn apply_model_registry_mutation(
         &self,
         identifier: &TableIdentifier,

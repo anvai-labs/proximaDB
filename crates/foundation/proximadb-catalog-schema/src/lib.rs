@@ -433,6 +433,17 @@ pub struct CatalogTableSchema {
     /// Cataloged storage layouts and authority modes.
     #[serde(default)]
     pub storage_layouts: Vec<CatalogStorageLayout>,
+    /// Storage prefixes written and owned by ProximaDB for this table (ADR-106 D1).
+    ///
+    /// Each entry records its own authority mode and prefix kind independent of
+    /// `storage_layouts[0]` (for example, a backing collection written for an
+    /// external table carries `CatalogAuthorityMode::RebuildableProjection`).
+    /// [`decide_drop`] deletes strictly from this record — never inferred from
+    /// path shape or a user statement's `LOCATION`.
+    ///
+    /// Additive + `#[serde(default)]` for mixed-read safety.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_prefixes: Vec<OwnedStoragePrefix>,
     /// Cataloged rebuildable projections/access methods.
     #[serde(default)]
     pub projections: Vec<CatalogProjection>,
@@ -595,6 +606,7 @@ impl Default for CatalogTableSchema {
             primary_key: Vec::new(),
             indexes: Vec::new(),
             storage_layouts: vec![CatalogStorageLayout::default()],
+            owned_prefixes: Vec::new(),
             projections: Vec::new(),
             relational_capabilities: RelationalCapabilities::default(),
             workload_profile: CatalogWorkloadProfile::default(),
@@ -726,6 +738,36 @@ impl CatalogTableSchema {
     /// Add a storage layout/authority descriptor.
     pub fn with_storage_layout(mut self, layout: CatalogStorageLayout) -> Self {
         self.storage_layouts.push(layout);
+        self
+    }
+
+    /// Record a storage prefix written and owned by ProximaDB for this table,
+    /// deduplicating normalized prefixes (ADR-106 D1). Empty prefixes are ignored.
+    pub fn record_owned_prefix(&mut self, prefix: OwnedStoragePrefix) {
+        let normalized = normalize_owned_prefix(&prefix.prefix);
+        if normalized.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .owned_prefixes
+            .iter_mut()
+            .find(|existing| normalize_owned_prefix(&existing.prefix) == normalized)
+        {
+            existing.prefix = normalized;
+            existing.authority = prefix.authority;
+            existing.kind = prefix.kind;
+        } else {
+            self.owned_prefixes.push(OwnedStoragePrefix {
+                prefix: normalized,
+                authority: prefix.authority,
+                kind: prefix.kind,
+            });
+        }
+    }
+
+    /// Builder helper recording a ProximaDB-owned storage prefix (ADR-106 D1).
+    pub fn with_owned_prefix(mut self, prefix: OwnedStoragePrefix) -> Self {
+        self.record_owned_prefix(prefix);
         self
     }
 
@@ -2627,6 +2669,551 @@ pub(crate) fn validate_contract_digest(value: &str) -> anyhow::Result<()> {
 /// persisted schemas written before deterministic fingerprinting carry `0`).
 pub const LEGACY_SCHEMA_FINGERPRINT_SENTINEL: u64 = 0;
 
+/// Stable collection identity stored on a catalog row, including adopted DDL rows.
+pub const COLLECTION_ID_PROPERTY: &str = "collection.id";
+
+/// Set on every catalog entry the collection writer creates or updates.
+pub const COLLECTION_PROVENANCE_PROPERTY: &str = "collection.provenance";
+
+/// The only valid value of [`COLLECTION_PROVENANCE_PROPERTY`].
+pub const COLLECTION_PROVENANCE_VALUE: &str = "collection-service";
+
+/// Physical storage prefix family written and owned by ProximaDB (ADR-106 D1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnedPrefixKind {
+    /// Legacy `{base}/{collection_id}` collection root.
+    CollectionRoot,
+    /// Typed `{base}/accounts/{a}/{n}/{c}` collection root.
+    TypedCollectionRoot,
+    /// Warehouse Parquet/Iceberg publication prefix (e.g. `ALTER TABLE ... MATERIALIZE`).
+    WarehousePublication,
+    /// ProximaDB's materialized copy prefix for an `ImportedSnapshot`.
+    ImportedCopy,
+    /// Record-tier spilled partition prefix.
+    RecordTierSpill,
+    /// Derived index or cache prefix (e.g. discovery projection, ANN cache).
+    DerivedIndexCache,
+}
+
+/// One physical storage prefix ProximaDB wrote for a table, paired with its own
+/// authority mode and kind (ADR-106 D1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnedStoragePrefix {
+    /// Normalized storage prefix (trailing `/` trimmed except bare `"/"`).
+    pub prefix: String,
+    /// Authority of this prefix independent of `storage_layouts[0]`.
+    pub authority: CatalogAuthorityMode,
+    /// Kind of data ProximaDB wrote under this prefix.
+    pub kind: OwnedPrefixKind,
+}
+
+impl OwnedStoragePrefix {
+    /// Create a normalized owned-prefix record.
+    pub fn new(
+        prefix: impl Into<String>,
+        authority: CatalogAuthorityMode,
+        kind: OwnedPrefixKind,
+    ) -> Self {
+        Self {
+            prefix: normalize_owned_prefix(&prefix.into()),
+            authority,
+            kind,
+        }
+    }
+}
+
+/// Canonical drop decision computed from catalog authority and recorded owned
+/// prefixes (ADR-106 D1 & D3). Every drop surface consults [`decide_drop`]
+/// rather than deciding for itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DropDecision {
+    /// Prefixes ProximaDB owns and must delete for this drop.
+    pub delete_prefixes: Vec<OwnedStoragePrefix>,
+    /// External or unrecorded locations intentionally kept untouched.
+    pub kept_locations: Vec<String>,
+    /// True when this drop removes only the catalog entry (no prefixes deleted).
+    pub removed_catalog_only: bool,
+    /// Human-readable D3 warnings describing what was kept and why.
+    pub summary_warnings: Vec<String>,
+}
+
+/// Normalize a storage prefix for comparison and deduplication: trim outer
+/// whitespace and trailing `/` separators (preserving bare `"/"` and bare
+/// scheme roots like `"file:///"`).
+pub fn normalize_owned_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(idx) = trimmed.find("://") {
+        let after = &trimmed[idx + 3..];
+        if after.trim_matches('/').is_empty() {
+            return format!("{}:///", &trimmed[..idx]);
+        }
+        return trimmed.trim_end_matches('/').to_string();
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() {
+        "/".to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn canonical_scheme(scheme: &str) -> String {
+    let lower = scheme.to_ascii_lowercase();
+    match lower.as_str() {
+        "az" | "azure" | "adls" | "abfs" => "az".to_string(),
+        "gs" | "gcs" => "gs".to_string(),
+        "s3" | "s3a" | "s3n" => "s3".to_string(),
+        _ => lower,
+    }
+}
+
+fn collapse_dot_segments(path: &str) -> Vec<&str> {
+    path.split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect()
+}
+
+/// Comparison-only canonicalization so `file:///a/b`, `file://localhost/a/b`,
+/// and bare `/a/b` compare as the same local path (`file:///` and
+/// `file://localhost/` map to `/`), duplicate slashes and `.` segments collapse,
+/// and equivalent cloud schemes (`S3`/`s3a`/`s3n`, `gs`/`gcs`,
+/// `az`/`azure`/`adls`/`abfs`) fold together — while keeping
+/// [`normalize_owned_prefix`] URI-preserving for filesystem dispatch.
+fn canonical_for_prefix_match(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(idx) = trimmed.find("://") {
+        let scheme = canonical_scheme(&trimmed[..idx]);
+        let after = &trimmed[idx + 3..];
+        if scheme == "file" {
+            let local_abs = if after.starts_with('/') {
+                Some(after)
+            } else if after.eq_ignore_ascii_case("localhost") {
+                Some("/")
+            } else if let Some((host, rest)) = after.split_once('/')
+                && host.eq_ignore_ascii_case("localhost")
+            {
+                Some(rest)
+            } else {
+                None
+            };
+            if let Some(abs) = local_abs {
+                let segs = collapse_dot_segments(abs);
+                return if segs.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{}", segs.join("/"))
+                };
+            }
+            let segs = collapse_dot_segments(after);
+            return if segs.is_empty() {
+                "file:///".to_string()
+            } else {
+                format!("file://{}", segs.join("/"))
+            };
+        }
+        let after_trimmed = after.trim_start_matches('/');
+        if after_trimmed.is_empty() {
+            return format!("{scheme}:///");
+        }
+        return match after_trimmed.split_once('/') {
+            Some((bucket, key)) => {
+                let segs = collapse_dot_segments(key);
+                if segs.is_empty() {
+                    format!("{scheme}://{bucket}")
+                } else {
+                    format!("{scheme}://{bucket}/{}", segs.join("/"))
+                }
+            }
+            None => format!("{scheme}://{after_trimmed}"),
+        };
+    }
+
+    let is_abs = trimmed.starts_with('/');
+    let segs = collapse_dot_segments(trimmed);
+    if is_abs {
+        if segs.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", segs.join("/"))
+        }
+    } else {
+        segs.join("/")
+    }
+}
+
+/// True when `prefix` equals `location` or is a clean path-segment ancestor of
+/// `location` (so `s3://b/1` never matches `s3://b/10`, `"/"` / `"file:///"` /
+/// `"file://localhost/"` cover any absolute local path, `file:///a` matches
+/// `/a`, and `//` / `.` / scheme aliases cannot bypass overlap checks).
+pub fn prefix_covers_location(prefix: &str, location: &str) -> bool {
+    let p = canonical_for_prefix_match(prefix);
+    let loc = canonical_for_prefix_match(location);
+    if p.is_empty() || loc.is_empty() {
+        return false;
+    }
+    if p == "/" {
+        return loc.starts_with('/');
+    }
+    loc == p
+        || loc
+            .strip_prefix(&p)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn path_has_parent_traversal(path: &str) -> bool {
+    path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// True when `prefix` is empty, resolves to bare `"/"` (including `/.`,
+/// `/./.`, `file:///./.`, `file://localhost/`), contains a `..` traversal
+/// segment, or is a bare scheme/bucket root with no path segment (e.g.
+/// `"s3://bucket"`, `"s3://bucket/."`, `"file:///"`). Such prefixes must never
+/// be deleted wholesale on table drop (ADR-106).
+pub fn is_unsafe_root_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() || path_has_parent_traversal(trimmed) {
+        return true;
+    }
+    let canon = canonical_for_prefix_match(trimmed);
+    if canon.is_empty() || canon == "/" {
+        return true;
+    }
+    if let Some(idx) = canon.find("://") {
+        let scheme = &canon[..idx];
+        let after_scheme = &canon[idx + 3..];
+        if scheme == "file" {
+            return after_scheme.trim_matches('/').is_empty();
+        }
+        match after_scheme.split_once('/') {
+            Some((bucket, key)) => bucket.is_empty() || key.trim_matches('/').is_empty(),
+            None => true,
+        }
+    } else {
+        false
+    }
+}
+
+/// True when `base` is unsuitable as a parent for `{base}/{collection_id}`
+/// (empty, bare root `"/"` / `"/."`, bare `"file:///"` / `"file://localhost"`,
+/// `..` traversal, or malformed scheme-only prefix).
+pub fn is_unusable_collection_base(base: &str) -> bool {
+    let trimmed = base.trim();
+    if trimmed.is_empty() || path_has_parent_traversal(trimmed) {
+        return true;
+    }
+    let norm = normalize_owned_prefix(trimmed);
+    if norm.is_empty() || norm == "/" || norm.ends_with(":///") || norm.ends_with(':') {
+        return true;
+    }
+    let canon = canonical_for_prefix_match(trimmed);
+    canon.is_empty() || canon == "/" || canon.ends_with(":///")
+}
+
+/// True when either prefix covers the other (symmetric overlap across both
+/// scheme-identical URLs, cloud scheme aliases, and `file://` vs bare local paths).
+pub fn prefixes_overlap(a: &str, b: &str) -> bool {
+    prefix_covers_location(a, b) || prefix_covers_location(b, a)
+}
+
+/// Guard against the TD-OBJSTORE-7 `storage_path` tenant-directory aliasing
+/// hazard: a base path whose final meaningful segment is `tenants` (ignoring
+/// trailing slashes or `.` segments) would make `{base}/{collection_id}`
+/// collide with a tenant directory named by that id.
+pub fn base_ends_with_tenants_segment(base: &str) -> bool {
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path_part = match trimmed.find("://") {
+        Some(idx) => {
+            let after_scheme = &trimmed[idx + 3..];
+            match after_scheme.find('/') {
+                Some(slash) => &after_scheme[slash + 1..],
+                None => return false,
+            }
+        }
+        None => trimmed,
+    };
+    path_part
+        .rsplit('/')
+        .find(|seg| !seg.is_empty() && *seg != ".")
+        .is_some_and(|seg| seg.eq_ignore_ascii_case("tenants"))
+}
+
+fn push_unique_string(list: &mut Vec<String>, value: String) {
+    if !value.is_empty() && !list.iter().any(|existing| existing == &value) {
+        list.push(value);
+    }
+}
+
+fn push_unique_prefix(list: &mut Vec<OwnedStoragePrefix>, entry: OwnedStoragePrefix) {
+    let norm = normalize_owned_prefix(&entry.prefix);
+    if norm.is_empty() {
+        return;
+    }
+    if !list
+        .iter()
+        .any(|existing| normalize_owned_prefix(&existing.prefix) == norm)
+    {
+        list.push(OwnedStoragePrefix {
+            prefix: norm,
+            authority: entry.authority,
+            kind: entry.kind,
+        });
+    }
+}
+
+fn is_safe_collection_leaf_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..") && !id.contains(['/', '\\'])
+}
+
+fn has_collection_provenance(schema: &CatalogTableSchema) -> bool {
+    schema
+        .properties
+        .get(COLLECTION_PROVENANCE_PROPERTY)
+        .is_some_and(|value| value == COLLECTION_PROVENANCE_VALUE)
+        || (schema.object_id.is_some()
+            && schema
+                .properties
+                .get(COLLECTION_ID_PROPERTY)
+                .and_then(|id| id.parse::<u64>().ok())
+                == schema.object_id)
+}
+
+/// Single canonical drop-decision function across every surface (ADR-106 D1).
+///
+/// Decides strictly from the catalog's authority modes and recorded
+/// [`CatalogTableSchema::owned_prefixes`] — never from path shape or a user
+/// statement's `LOCATION`.
+///
+/// * `!catalog_is_own`: deletes nothing; records external locations in
+///   `kept_locations` with a D3 warning.
+/// * `InternalCanonical` / `ProximaAuthoritative`: deletes all recorded
+///   `owned_prefixes` (plus a mixed-read-safe legacy fallback ONLY when
+///   `owned_prefixes` is empty AND collection provenance is present AND the
+///   primary layout is Proxima-owned AND the base does not end in `tenants`).
+/// * `ExternalAuthoritative` / `FederatedRead`: **NEVER** deletes external
+///   primary locations (even when `purge_requested == true`), records them in
+///   `kept_locations` with a D3 warning, and DOES delete any `owned_prefixes`
+///   whose own authority is derived (`RebuildableProjection`,
+///   `ExportedPublication`, `ProjectionPublication`).
+/// * `ImportedSnapshot`: deletes ProximaDB's recorded copy prefix in
+///   `owned_prefixes`; never touches external source locations.
+/// * Derived (`RebuildableProjection`, `ExportedPublication`,
+///   `ProjectionPublication`): deleted with their table regardless of primary
+///   authority, strictly from `owned_prefixes`.
+pub fn decide_drop(
+    schema: &CatalogTableSchema,
+    catalog_is_own: bool,
+    purge_requested: bool,
+) -> DropDecision {
+    let mut delete_prefixes: Vec<OwnedStoragePrefix> = Vec::new();
+    let mut kept_locations: Vec<String> = Vec::new();
+    let mut summary_warnings: Vec<String> = Vec::new();
+
+    if !catalog_is_own {
+        for layout in &schema.storage_layouts {
+            if let Some(loc) = layout.location.as_deref().filter(|l| !l.trim().is_empty()) {
+                push_unique_string(&mut kept_locations, normalize_owned_prefix(loc));
+            }
+        }
+        if let Some(loc) = schema.location.as_deref().filter(|l| !l.trim().is_empty()) {
+            push_unique_string(&mut kept_locations, normalize_owned_prefix(loc));
+        }
+        if kept_locations.is_empty() {
+            kept_locations.push("external-catalog".to_string());
+        }
+        summary_warnings.push(
+            "not deleted: table belongs to an external catalog; external data left in place"
+                .to_string(),
+        );
+        return DropDecision {
+            delete_prefixes,
+            kept_locations,
+            removed_catalog_only: true,
+            summary_warnings,
+        };
+    }
+
+    let primary_authority = schema
+        .storage_layouts
+        .first()
+        .map(|l| l.authority)
+        .unwrap_or(CatalogAuthorityMode::InternalCanonical);
+
+    let external_locations: Vec<String> = schema
+        .storage_layouts
+        .iter()
+        .filter(|l| {
+            matches!(
+                l.authority,
+                CatalogAuthorityMode::ExternalAuthoritative | CatalogAuthorityMode::FederatedRead
+            )
+        })
+        .filter_map(|l| l.location.as_deref())
+        .map(normalize_owned_prefix)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let primary_is_external = matches!(
+        primary_authority,
+        CatalogAuthorityMode::ExternalAuthoritative | CatalogAuthorityMode::FederatedRead
+    );
+
+    // 1. Evaluate every explicitly recorded ProximaDB-owned prefix.
+    for entry in &schema.owned_prefixes {
+        let norm = normalize_owned_prefix(&entry.prefix);
+        if norm.is_empty() {
+            continue;
+        }
+        // Defense-in-depth: never delete a root-only prefix (`"/"`, `"s3://bucket"`),
+        // an external/federated prefix, or any prefix that overlaps (equals, covers,
+        // or sits inside) an external layout location.
+        if is_unsafe_root_prefix(&norm) {
+            push_unique_string(&mut kept_locations, norm.clone());
+            push_unique_string(
+                &mut summary_warnings,
+                format!("not deleted: {norm} is a root prefix and cannot be deleted on table drop"),
+            );
+            continue;
+        }
+        let is_external_entry = matches!(
+            entry.authority,
+            CatalogAuthorityMode::ExternalAuthoritative | CatalogAuthorityMode::FederatedRead
+        ) || external_locations
+            .iter()
+            .any(|ext| prefixes_overlap(&norm, ext));
+        if is_external_entry {
+            push_unique_string(&mut kept_locations, norm.clone());
+            push_unique_string(
+                &mut summary_warnings,
+                format!("not deleted: {norm} belongs to another system"),
+            );
+            continue;
+        }
+
+        if entry.authority.is_rebuildable_or_publication()
+            || entry.authority == CatalogAuthorityMode::ImportedSnapshot
+        {
+            push_unique_prefix(&mut delete_prefixes, entry.clone());
+        } else if entry.authority.is_proxima_authoritative() {
+            if primary_is_external {
+                // Under an external/federated primary table, only derived
+                // prefixes (`RebuildableProjection`/`ExportedPublication`/
+                // `ProjectionPublication`) may be deleted.
+                push_unique_string(&mut kept_locations, norm.clone());
+                push_unique_string(
+                    &mut summary_warnings,
+                    format!("not deleted: {norm} is not marked as derived under an external table"),
+                );
+            } else {
+                push_unique_prefix(&mut delete_prefixes, entry.clone());
+            }
+        }
+    }
+
+    // 2. Mixed-read-safe legacy fallback ONLY when `owned_prefixes` is empty,
+    //    the row carries genuine collection provenance, and primary layout
+    //    authority is Proxima-owned.
+    if schema.owned_prefixes.is_empty()
+        && primary_authority.is_proxima_authoritative()
+        && has_collection_provenance(schema)
+        && let Some(collection_id) = schema.properties.get(COLLECTION_ID_PROPERTY)
+        && is_safe_collection_leaf_id(collection_id)
+        && let Some(base) = schema
+            .storage_layouts
+            .first()
+            .and_then(|l| l.location.as_deref())
+            .or(schema.location.as_deref())
+            .filter(|b| !b.trim().is_empty())
+    {
+        if base_ends_with_tenants_segment(base) {
+            push_unique_string(&mut kept_locations, normalize_owned_prefix(base));
+            push_unique_string(
+                &mut summary_warnings,
+                format!(
+                    "not deleted: base location '{}' ends in 'tenants' and could alias a tenant directory",
+                    normalize_owned_prefix(base)
+                ),
+            );
+        } else if !is_unusable_collection_base(base) {
+            let legacy_root = format!("{}/{}", normalize_owned_prefix(base), collection_id);
+            if !is_unsafe_root_prefix(&legacy_root)
+                && !external_locations
+                    .iter()
+                    .any(|ext| prefixes_overlap(&legacy_root, ext))
+            {
+                push_unique_prefix(
+                    &mut delete_prefixes,
+                    OwnedStoragePrefix::new(
+                        legacy_root,
+                        primary_authority,
+                        OwnedPrefixKind::CollectionRoot,
+                    ),
+                );
+            }
+        }
+    }
+
+    // 3. Record kept locations and D3 warnings for layouts not covered by deletion.
+    for layout in &schema.storage_layouts {
+        let Some(raw_loc) = layout.location.as_deref().filter(|l| !l.trim().is_empty()) else {
+            continue;
+        };
+        let loc = normalize_owned_prefix(raw_loc);
+        match layout.authority {
+            CatalogAuthorityMode::ExternalAuthoritative | CatalogAuthorityMode::FederatedRead => {
+                push_unique_string(&mut kept_locations, loc.clone());
+                let warning = if purge_requested {
+                    format!(
+                        "not deleted: {loc} belongs to another system (purge ignored for external data)"
+                    )
+                } else {
+                    format!("not deleted: {loc} belongs to another system")
+                };
+                push_unique_string(&mut summary_warnings, warning);
+            }
+            CatalogAuthorityMode::ImportedSnapshot
+            | CatalogAuthorityMode::ExportedPublication
+            | CatalogAuthorityMode::ProjectionPublication
+            | CatalogAuthorityMode::RebuildableProjection => {
+                if !delete_prefixes
+                    .iter()
+                    .any(|p| prefix_covers_location(&p.prefix, &loc))
+                {
+                    push_unique_string(&mut kept_locations, loc.clone());
+                    let msg = if layout.authority == CatalogAuthorityMode::ImportedSnapshot {
+                        format!(
+                            "not deleted: external source {loc} for imported snapshot '{}' belongs to another system",
+                            layout.name
+                        )
+                    } else {
+                        format!("not deleted: the files of the copy '{}'", layout.name)
+                    };
+                    push_unique_string(&mut summary_warnings, msg);
+                }
+            }
+            CatalogAuthorityMode::InternalCanonical
+            | CatalogAuthorityMode::ProximaAuthoritative => {}
+        }
+    }
+
+    let removed_catalog_only = delete_prefixes.is_empty();
+    DropDecision {
+        delete_prefixes,
+        kept_locations,
+        removed_catalog_only,
+        summary_warnings,
+    }
+}
+
 /// Internal catalog namespace leaf holding `GraphCollectionService` descriptors
 /// (ADR-098 L0). Tenant-scoped graphs live under `[tenant, "__graph_collections"]`;
 /// untenanted/default-tenant graphs live under `["__graph_collections"]`.
@@ -2959,5 +3546,435 @@ mod fingerprint_tests {
         let derived = unstamped.effective_fingerprint();
         assert_ne!(derived, LEGACY_SCHEMA_FINGERPRINT_SENTINEL);
         assert_eq!(unstamped.refresh_fingerprint(), derived);
+    }
+}
+
+#[cfg(test)]
+mod drop_policy_tests {
+    use super::*;
+
+    fn managed_schema(authority: CatalogAuthorityMode) -> CatalogTableSchema {
+        let mut layout = CatalogStorageLayout::default();
+        layout.authority = authority;
+        layout.location = Some("s3://bucket/own/tenants/acme".to_string());
+        let mut schema = CatalogTableSchema::new("items");
+        schema.storage_layouts = vec![layout];
+        schema.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://bucket/own/tenants/acme/42/",
+            authority,
+            OwnedPrefixKind::CollectionRoot,
+        ));
+        schema
+    }
+
+    #[test]
+    fn managed_internal_canonical_and_proxima_authoritative_delete_owned_prefixes() {
+        for authority in [
+            CatalogAuthorityMode::InternalCanonical,
+            CatalogAuthorityMode::ProximaAuthoritative,
+        ] {
+            for purge in [false, true] {
+                let schema = managed_schema(authority);
+                let decision = decide_drop(&schema, true, purge);
+                assert!(
+                    !decision.removed_catalog_only,
+                    "{authority:?} purge={purge}"
+                );
+                assert_eq!(decision.delete_prefixes.len(), 1);
+                assert_eq!(
+                    decision.delete_prefixes[0].prefix,
+                    "s3://bucket/own/tenants/acme/42"
+                );
+                assert!(decision.kept_locations.is_empty());
+                assert!(decision.summary_warnings.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn external_and_federated_never_delete_external_data_even_when_purge_requested() {
+        for (authority, layout) in [
+            (
+                CatalogAuthorityMode::ExternalAuthoritative,
+                CatalogStorageLayout::external_authoritative(
+                    "ext",
+                    CatalogPhysicalFormat::Parquet,
+                    "s3://lake/orders",
+                ),
+            ),
+            (
+                CatalogAuthorityMode::FederatedRead,
+                CatalogStorageLayout::federated_read(
+                    "fed",
+                    CatalogPhysicalFormat::Parquet,
+                    "s3://lake/events",
+                ),
+            ),
+        ] {
+            for purge in [false, true] {
+                let mut schema = CatalogTableSchema::new("ext_tbl");
+                schema.storage_layouts = vec![layout.clone()];
+                let decision = decide_drop(&schema, true, purge);
+                assert!(
+                    decision.delete_prefixes.is_empty(),
+                    "{authority:?} purge={purge} must delete nothing"
+                );
+                assert!(decision.removed_catalog_only);
+                assert_eq!(decision.kept_locations.len(), 1);
+                assert!(!decision.summary_warnings.is_empty());
+                if purge {
+                    assert!(
+                        decision.summary_warnings[0].contains("purge ignored"),
+                        "expected purge-ignored warning, got {:?}",
+                        decision.summary_warnings
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn external_table_with_backing_collection_deletes_only_derived_prefixes() {
+        let mut schema = CatalogTableSchema::new("lake_orders");
+        schema.storage_layouts = vec![CatalogStorageLayout::external_authoritative(
+            "external",
+            CatalogPhysicalFormat::Parquet,
+            "s3://lake/orders",
+        )];
+        schema.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://bucket/own/tenants/acme/7",
+            CatalogAuthorityMode::RebuildableProjection,
+            OwnedPrefixKind::CollectionRoot,
+        ));
+        schema.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://bucket/own/tenants/acme/accounts/a/n/c",
+            CatalogAuthorityMode::RebuildableProjection,
+            OwnedPrefixKind::TypedCollectionRoot,
+        ));
+        schema.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://bucket/cache/idx/7",
+            CatalogAuthorityMode::ProjectionPublication,
+            OwnedPrefixKind::DerivedIndexCache,
+        ));
+
+        for purge in [false, true] {
+            let decision = decide_drop(&schema, true, purge);
+            assert!(!decision.removed_catalog_only);
+            let prefixes: Vec<&str> = decision
+                .delete_prefixes
+                .iter()
+                .map(|p| p.prefix.as_str())
+                .collect();
+            assert_eq!(
+                prefixes,
+                vec![
+                    "s3://bucket/own/tenants/acme/7",
+                    "s3://bucket/own/tenants/acme/accounts/a/n/c",
+                    "s3://bucket/cache/idx/7",
+                ]
+            );
+            assert_eq!(decision.kept_locations, vec!["s3://lake/orders"]);
+            assert_eq!(decision.summary_warnings.len(), 1);
+            assert!(decision.summary_warnings[0].contains("s3://lake/orders"));
+        }
+    }
+
+    #[test]
+    fn imported_snapshot_deletes_recorded_copy_and_keeps_external_source() {
+        let mut schema = CatalogTableSchema::new("imported_tbl");
+        schema.storage_layouts = vec![CatalogStorageLayout::imported_snapshot(
+            "imported_snapshot",
+            CatalogPhysicalFormat::Parquet,
+            "s3://vendor-bucket/raw/drop_2026",
+        )];
+        schema.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://proxima-warehouse/data/acme/ns_default/99",
+            CatalogAuthorityMode::ImportedSnapshot,
+            OwnedPrefixKind::ImportedCopy,
+        ));
+
+        let decision = decide_drop(&schema, true, false);
+        assert!(!decision.removed_catalog_only);
+        assert_eq!(decision.delete_prefixes.len(), 1);
+        assert_eq!(
+            decision.delete_prefixes[0].prefix,
+            "s3://proxima-warehouse/data/acme/ns_default/99"
+        );
+        assert_eq!(
+            decision.kept_locations,
+            vec!["s3://vendor-bucket/raw/drop_2026"]
+        );
+        assert!(decision.summary_warnings[0].contains("s3://vendor-bucket/raw/drop_2026"));
+    }
+
+    #[test]
+    fn derived_publications_are_deleted_when_recorded_and_kept_when_unrecorded() {
+        // Recorded warehouse publication (written by MATERIALIZE): deleted, no warning.
+        let mut recorded = CatalogTableSchema::new("mat_tbl");
+        recorded.storage_layouts = vec![
+            CatalogStorageLayout::proxima_authoritative_pax("primary"),
+            CatalogStorageLayout::projection_publication(
+                "parquet-snapshot",
+                CatalogPhysicalFormat::Parquet,
+                "s3://warehouse/data/acme/ns_default/12/data",
+            ),
+        ];
+        recorded.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://warehouse/data/acme/ns_default/12",
+            CatalogAuthorityMode::ProjectionPublication,
+            OwnedPrefixKind::WarehousePublication,
+        ));
+        let d_recorded = decide_drop(&recorded, true, false);
+        assert!(!d_recorded.removed_catalog_only);
+        assert_eq!(d_recorded.delete_prefixes.len(), 1);
+        assert_eq!(
+            d_recorded.delete_prefixes[0].prefix,
+            "s3://warehouse/data/acme/ns_default/12"
+        );
+        assert!(d_recorded.kept_locations.is_empty());
+        assert!(d_recorded.summary_warnings.is_empty());
+
+        // Unrecorded user statement LOCATION with ExportedPublication/ProjectionPublication:
+        // NEVER inferred or deleted, kept with D3 warning.
+        for auth in [
+            CatalogAuthorityMode::ExportedPublication,
+            CatalogAuthorityMode::ProjectionPublication,
+            CatalogAuthorityMode::RebuildableProjection,
+        ] {
+            let mut unrecorded = CatalogTableSchema::new("stmt_loc_tbl");
+            let mut layout = CatalogStorageLayout::projection_publication(
+                "open_table",
+                CatalogPhysicalFormat::Parquet,
+                "s3://user-declared/custom/loc",
+            );
+            layout.authority = auth;
+            unrecorded.storage_layouts = vec![layout];
+            let d = decide_drop(&unrecorded, true, true);
+            assert!(d.delete_prefixes.is_empty(), "{auth:?}");
+            assert!(d.removed_catalog_only);
+            assert_eq!(d.kept_locations, vec!["s3://user-declared/custom/loc"]);
+            assert!(!d.summary_warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn legacy_schema_without_owned_prefixes_falls_back_only_with_provenance_and_safe_base() {
+        // Legacy Proxima-owned collection with provenance -> fallback deletes {base}/{id}.
+        let mut legacy = CatalogTableSchema::new("old_coll");
+        let mut layout = CatalogStorageLayout::internal("primary", CatalogStorageLayoutKind::Pax);
+        layout.location = Some("s3://bucket/own/tenants/acme".to_string());
+        legacy.storage_layouts = vec![layout];
+        legacy.properties.insert(
+            COLLECTION_PROVENANCE_PROPERTY.to_string(),
+            COLLECTION_PROVENANCE_VALUE.to_string(),
+        );
+        legacy
+            .properties
+            .insert(COLLECTION_ID_PROPERTY.to_string(), "15".to_string());
+
+        let decision = decide_drop(&legacy, true, false);
+        assert!(!decision.removed_catalog_only);
+        assert_eq!(decision.delete_prefixes.len(), 1);
+        assert_eq!(
+            decision.delete_prefixes[0].prefix,
+            "s3://bucket/own/tenants/acme/15"
+        );
+
+        // Without provenance -> NEVER falls back.
+        let mut spoofed = legacy.clone();
+        spoofed.properties.remove(COLLECTION_PROVENANCE_PROPERTY);
+        let d_spoofed = decide_drop(&spoofed, true, true);
+        assert!(d_spoofed.delete_prefixes.is_empty());
+        assert!(d_spoofed.removed_catalog_only);
+
+        // With base ending in `tenants` -> TD-OBJSTORE-7 guard refuses delete.
+        let mut tenants_base = legacy.clone();
+        tenants_base.storage_layouts[0].location = Some("s3://bucket/tenants".to_string());
+        let d_tenants = decide_drop(&tenants_base, true, true);
+        assert!(d_tenants.delete_prefixes.is_empty());
+        assert!(d_tenants.removed_catalog_only);
+        assert_eq!(d_tenants.kept_locations, vec!["s3://bucket/tenants"]);
+        assert!(d_tenants.summary_warnings[0].contains("tenants"));
+    }
+
+    #[test]
+    fn external_catalog_never_deletes_anything() {
+        let schema = managed_schema(CatalogAuthorityMode::ProximaAuthoritative);
+        let decision = decide_drop(&schema, false, true);
+        assert!(decision.delete_prefixes.is_empty());
+        assert!(decision.removed_catalog_only);
+        assert_eq!(
+            decision.kept_locations,
+            vec!["s3://bucket/own/tenants/acme"]
+        );
+        assert!(decision.summary_warnings[0].contains("external catalog"));
+    }
+
+    #[test]
+    fn owned_prefix_dedup_and_serde_mixed_read_safety() {
+        let mut schema = CatalogTableSchema::new("dedup_tbl");
+        schema.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://bucket/a/1/",
+            CatalogAuthorityMode::ProximaAuthoritative,
+            OwnedPrefixKind::CollectionRoot,
+        ));
+        schema.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://bucket/a/1",
+            CatalogAuthorityMode::RebuildableProjection,
+            OwnedPrefixKind::CollectionRoot,
+        ));
+        schema.record_owned_prefix(OwnedStoragePrefix::new(
+            "   ",
+            CatalogAuthorityMode::ProximaAuthoritative,
+            OwnedPrefixKind::CollectionRoot,
+        ));
+        assert_eq!(schema.owned_prefixes.len(), 1);
+        assert_eq!(schema.owned_prefixes[0].prefix, "s3://bucket/a/1");
+        assert_eq!(
+            schema.owned_prefixes[0].authority,
+            CatalogAuthorityMode::RebuildableProjection
+        );
+
+        // Round-trip serialization preserves owned_prefixes.
+        let json = serde_json::to_string(&schema).unwrap();
+        let decoded: CatalogTableSchema = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.owned_prefixes, schema.owned_prefixes);
+
+        // Empty owned_prefixes is omitted from JSON and old JSON without the field loads cleanly.
+        let empty = CatalogTableSchema::new("legacy_json");
+        let empty_json = serde_json::to_string(&empty).unwrap();
+        assert!(!empty_json.contains("owned_prefixes"));
+        let decoded_empty: CatalogTableSchema = serde_json::from_str(&empty_json).unwrap();
+        assert!(decoded_empty.owned_prefixes.is_empty());
+    }
+
+    #[test]
+    fn child_prefix_inside_external_layout_and_root_prefixes_are_refused() {
+        assert!(prefix_covers_location("/", "/data/external"));
+        assert!(!prefix_covers_location("/", "s3://bucket/data"));
+        assert!(prefix_covers_location("file:///", "file:///data/external"));
+        assert!(prefix_covers_location("file:///", "/data/external"));
+        assert!(prefix_covers_location(
+            "file://localhost/",
+            "/data/external"
+        ));
+        assert!(prefixes_overlap(
+            "file://localhost/",
+            "file://localhost/data/external"
+        ));
+        assert!(prefix_covers_location("file:///data/ext", "/data/ext/42"));
+        assert!(prefix_covers_location("/data/ext", "file:///data/ext/42"));
+        assert!(prefixes_overlap("/data/ext", "file:///data/ext/42"));
+        assert!(!prefixes_overlap("/data/ext", "file:///data/ext2/42"));
+        // Duplicate slashes, `.` segments, scheme casing, and cloud scheme aliases.
+        assert!(prefixes_overlap(
+            "s3://bucket//ext/orders",
+            "s3://bucket/ext/orders"
+        ));
+        assert!(prefixes_overlap("/data/./external", "/data/external"));
+        assert!(prefixes_overlap("/data//external", "/data/external"));
+        assert!(prefixes_overlap(
+            "S3://bucket/ext/orders",
+            "s3://bucket/ext/orders"
+        ));
+        assert!(prefixes_overlap(
+            "s3a://bucket/ext/orders",
+            "s3://bucket/ext/orders/42"
+        ));
+        assert!(prefixes_overlap(
+            "gcs://bucket/ext/orders",
+            "gs://bucket/ext/orders"
+        ));
+        assert!(prefixes_overlap(
+            "abfs://acct/ext/orders",
+            "azure://acct/ext/orders"
+        ));
+        // `tenants/.` trailing dot segment guard.
+        assert!(base_ends_with_tenants_segment(
+            "/var/lib/proximadb/tenants/."
+        ));
+        assert!(base_ends_with_tenants_segment("s3://bucket/tenants/."));
+        // Root-only & dot-segment bypass guards.
+        for unsafe_prefix in [
+            "/",
+            "/.",
+            "/./.",
+            "file:///",
+            "file:///./.",
+            "file://localhost",
+            "file://localhost/",
+            "file://localhost/.",
+            "s3://bucket",
+            "s3://bucket/",
+            "s3://bucket/.",
+            "s3://bucket/./.",
+            "/tmp/..",
+            "file:///tmp/..",
+            "s3://bucket/a/..",
+        ] {
+            assert!(
+                is_unsafe_root_prefix(unsafe_prefix),
+                "expected unsafe root/traversal prefix to be refused: {unsafe_prefix}"
+            );
+        }
+        assert!(!is_unsafe_root_prefix("s3://bucket/data/1"));
+        assert!(!is_unsafe_root_prefix("/tmp/proximadb/1"));
+
+        // Local external layout with bare path must block `file://` owned child prefix.
+        let mut local_ext = CatalogTableSchema::new("local_ext");
+        local_ext.storage_layouts = vec![CatalogStorageLayout::external_authoritative(
+            "ext",
+            CatalogPhysicalFormat::Parquet,
+            "/data/external",
+        )];
+        local_ext.record_owned_prefix(OwnedStoragePrefix::new(
+            "file:///data/external/42",
+            CatalogAuthorityMode::RebuildableProjection,
+            OwnedPrefixKind::CollectionRoot,
+        ));
+        let local_decision = decide_drop(&local_ext, true, true);
+        assert!(
+            local_decision.delete_prefixes.is_empty(),
+            "file:// child inside bare local external layout must be refused: {:?}",
+            local_decision.delete_prefixes
+        );
+
+        // Child prefix sitting INSIDE an external layout (ADR-106 §1 `<outside>/<id>` hazard).
+        let mut schema = CatalogTableSchema::new("ext_nested");
+        schema.storage_layouts = vec![CatalogStorageLayout::external_authoritative(
+            "ext",
+            CatalogPhysicalFormat::Parquet,
+            "s3://lake/orders",
+        )];
+        schema.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://lake/orders/42",
+            CatalogAuthorityMode::RebuildableProjection,
+            OwnedPrefixKind::CollectionRoot,
+        ));
+        schema.record_owned_prefix(OwnedStoragePrefix::new(
+            "/",
+            CatalogAuthorityMode::RebuildableProjection,
+            OwnedPrefixKind::CollectionRoot,
+        ));
+        schema.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://bucket",
+            CatalogAuthorityMode::RebuildableProjection,
+            OwnedPrefixKind::CollectionRoot,
+        ));
+
+        let decision = decide_drop(&schema, true, true);
+        assert!(
+            decision.delete_prefixes.is_empty(),
+            "child-inside-external and root-only prefixes must never be deleted: {:?}",
+            decision.delete_prefixes
+        );
+        assert!(decision.removed_catalog_only);
+        assert!(
+            decision
+                .kept_locations
+                .contains(&"s3://lake/orders/42".to_string())
+        );
+        assert!(decision.kept_locations.contains(&"/".to_string()));
+        assert!(decision.kept_locations.contains(&"s3://bucket".to_string()));
     }
 }

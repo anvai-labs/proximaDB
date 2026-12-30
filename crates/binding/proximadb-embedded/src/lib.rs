@@ -4154,6 +4154,35 @@ impl EmbeddedProximaDB {
     /// ```rust,ignore
     /// db.create_document_collection("products", Some(vec!["$.category", "$.price"]))?;
     /// ```
+    fn io_boxed(e: impl std::fmt::Display) -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(std::io::Error::other(e.to_string()))
+    }
+
+    fn scoped_doc_collection(
+        &self,
+        name: &str,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        proximadb::storage::document::service::scoped_document_collection(
+            self.lookup_tenant(),
+            name,
+        )
+        .map_err(|e| {
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                e.to_string(),
+            )) as Box<dyn std::error::Error + Send + Sync>
+        })
+    }
+
+    fn scoped_doc_collection_for_write(
+        &self,
+        name: &str,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.check_write_access()?;
+        self.scoped_doc_collection(name)
+    }
+
+    /// Create a new document collection
     pub fn create_document_collection(
         &self,
         name: &str,
@@ -4163,6 +4192,7 @@ impl EmbeddedProximaDB {
             DocIndexType, DocumentCollectionConfig, IndexDefinition,
         };
 
+        let scoped_name = self.scoped_doc_collection_for_write(name)?;
         self.runtime.block_on(async {
             let doc_service = self.shared_services.document_service.clone();
 
@@ -4180,18 +4210,21 @@ impl EmbeddedProximaDB {
                 .collect();
 
             let config = DocumentCollectionConfig {
-                name: name.to_string(),
+                name: scoped_name.clone(),
                 indexes: index_defs,
                 ..Default::default()
             };
 
-            doc_service.create_collection(name, config).await.map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::other(e.to_string()))
-                },
-            )?;
+            doc_service
+                .create_collection(&scoped_name, config)
+                .await
+                .map_err(Self::io_boxed)?;
 
-            tracing::info!("📄 EMBEDDED: Created document collection '{}'", name);
+            tracing::info!(
+                "📄 EMBEDDED: Created document collection '{}' (scoped: '{}')",
+                name,
+                scoped_name
+            );
             Ok(())
         })
     }
@@ -4221,6 +4254,7 @@ impl EmbeddedProximaDB {
         id: Option<&str>,
         document: serde_json::Value,
     ) -> Result<(String, u64), Box<dyn std::error::Error + Send + Sync>> {
+        let scoped_name = self.scoped_doc_collection_for_write(collection)?;
         self.runtime.block_on(async {
             let doc_service = self.shared_services.document_service.clone();
 
@@ -4228,11 +4262,9 @@ impl EmbeddedProximaDB {
             let sql_object = Self::json_to_sql_object(&document);
 
             let record = doc_service
-                .insert_document(collection, id, sql_object)
+                .insert_document(&scoped_name, id, sql_object)
                 .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::other(e.to_string()))
-                })?;
+                .map_err(Self::io_boxed)?;
 
             Ok((record.id, record.version))
         })
@@ -4258,15 +4290,14 @@ impl EmbeddedProximaDB {
         collection: &str,
         id: &str,
     ) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let scoped_name = self.scoped_doc_collection(collection)?;
         self.runtime.block_on(async {
             let doc_service = self.shared_services.document_service.clone();
 
             let record = doc_service
-                .get_document(collection, id, None)
+                .get_document(&scoped_name, id, None)
                 .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::other(e.to_string()))
-                })?;
+                .map_err(Self::io_boxed)?;
 
             Ok(record.map(|r| {
                 Self::sql_object_to_json(&proximadb::storage::document::proxima_tree_to_sql_object(
@@ -4302,6 +4333,7 @@ impl EmbeddedProximaDB {
         use proximadb::query::federated::parse_document_filter;
         use proximadb::storage::document::DocumentQueryParams;
 
+        let scoped_name = self.scoped_doc_collection(collection)?;
         self.runtime.block_on(async {
             let doc_service = self.shared_services.document_service.clone();
 
@@ -4317,11 +4349,9 @@ impl EmbeddedProximaDB {
             };
 
             let result = doc_service
-                .query_documents(collection, params)
+                .query_documents(&scoped_name, params)
                 .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::other(e.to_string()))
-                })?;
+                .map_err(Self::io_boxed)?;
 
             Ok(result
                 .documents
@@ -4354,8 +4384,7 @@ impl EmbeddedProximaDB {
         id: &str,
         updates: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Check write access before updating document
-        self.check_write_access()?;
+        let scoped_name = self.scoped_doc_collection_for_write(collection)?;
 
         use proximadb::proto::proximadb_v1::{DocumentUpdate, UpdateOperation};
 
@@ -4373,11 +4402,9 @@ impl EmbeddedProximaDB {
                 .collect();
 
             doc_service
-                .update_document(collection, id, doc_updates, None)
+                .update_document(&scoped_name, id, doc_updates, None)
                 .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::other(e.to_string()))
-                })?;
+                .map_err(Self::io_boxed)?;
 
             Ok(())
         })
@@ -4401,14 +4428,14 @@ impl EmbeddedProximaDB {
         collection: &str,
         id: &str,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let scoped_name = self.scoped_doc_collection_for_write(collection)?;
         self.runtime.block_on(async {
             let doc_service = self.shared_services.document_service.clone();
 
-            doc_service.delete_document(collection, id).await.map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::other(e.to_string()))
-                },
-            )
+            doc_service
+                .delete_document(&scoped_name, id)
+                .await
+                .map_err(Self::io_boxed)
         })
     }
 
@@ -4423,14 +4450,13 @@ impl EmbeddedProximaDB {
         &self,
         name: &str,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let scoped_name = self.scoped_doc_collection_for_write(name)?;
         self.runtime.block_on(async {
             let doc_service = self.shared_services.document_service.clone();
-
-            doc_service.delete_collection(name).await.map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::other(e.to_string()))
-                },
-            )
+            doc_service
+                .delete_collection(&scoped_name)
+                .await
+                .map_err(Self::io_boxed)
         })
     }
 
@@ -4449,16 +4475,34 @@ impl EmbeddedProximaDB {
     pub fn list_document_collections(
         &self,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let tenant = self.lookup_tenant();
+        let expected_tenant = if proximadb::storage::document::service::scoped_document_collection(
+            tenant,
+            "__probe__",
+        )
+        .map(|s| s == "__probe__")
+        .unwrap_or(false)
+        {
+            None
+        } else {
+            Some(tenant)
+        };
         self.runtime.block_on(async {
             let doc_service = self.shared_services.document_service.clone();
 
-            let collections = doc_service.list_collections().await.map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::other(e.to_string()))
-                },
-            )?;
+            let collections = doc_service
+                .list_collections()
+                .await
+                .map_err(Self::io_boxed)?;
 
-            Ok(collections.into_iter().map(|c| c.name).collect())
+            Ok(collections
+                .into_iter()
+                .filter_map(|c| {
+                    let (owner, clean) =
+                        proximadb::storage::document::service::unscope_document_collection(&c.name);
+                    (owner == expected_tenant).then(|| clean.to_string())
+                })
+                .collect())
         })
     }
 
@@ -4548,7 +4592,10 @@ impl EmbeddedProximaDB {
                         );
                         let ddl_service = proximadb::services::DdlService::new(catalog_manager)
                             .with_record_store(dml_service.record_store())
-                            .with_collections(self.shared_services.collection_service.clone());
+                            .with_collections(self.shared_services.collection_service.clone())
+                            .with_filesystem_factory(
+                                self.shared_services.filesystem_factory.clone(),
+                            );
                         // A DROP or ALTER waits for the writers of its table, and they for it,
                         // as in the server: its read and write of a row are not interleaved.
                         let _table_lock = match &statement {

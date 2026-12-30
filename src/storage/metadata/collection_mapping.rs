@@ -11,10 +11,10 @@
 use anyhow::{Context, Result};
 
 use proximadb_catalog::{
-    CatalogColumn, CatalogIndex, CatalogIndexType, CatalogPhysicalFormat, CatalogProjection,
-    CatalogProjectionKind, CatalogStorageLayout, CatalogStorageLayoutKind,
-    CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile, ProjectionFreshness,
-    PropsAutoPromotionPolicy, TableIdentifier,
+    CatalogAuthorityMode, CatalogColumn, CatalogIndex, CatalogIndexType, CatalogPhysicalFormat,
+    CatalogProjection, CatalogProjectionKind, CatalogStorageLayout, CatalogStorageLayoutKind,
+    CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile, OwnedPrefixKind,
+    OwnedStoragePrefix, ProjectionFreshness, PropsAutoPromotionPolicy, TableIdentifier,
 };
 use proximadb_data_model::ProximaType;
 
@@ -26,6 +26,51 @@ use crate::proto::proximadb_v1::{
 const TYPED_ACCOUNT_ID_LAYOUT_PROPERTY: &str = "typed_account_id";
 const TYPED_NAMESPACE_ID_LAYOUT_PROPERTY: &str = "typed_namespace_id";
 const TYPED_COLLECTION_ID_LAYOUT_PROPERTY: &str = "typed_collection_id";
+
+/// Compute the exact storage prefix entries ProximaDB owns for a collection
+/// under `base` (`{base}/{collection_id}` and, when a typed identity is present,
+/// `{base}/accounts/{a}/{n}/{c}`).
+///
+/// Guards against both unsafe leaf ids (`""`, `"."`, `".."`, path separators)
+/// and the TD-OBJSTORE-7 `storage_path` tenant-directory aliasing bug (a `base`
+/// ending in `tenants` could alias a tenant directory named by `collection_id`).
+pub(crate) fn collection_owned_prefixes(
+    base: &str,
+    collection_id: &str,
+    identity: Option<crate::core::stable_id::CollectionIdentity>,
+    authority: CatalogAuthorityMode,
+) -> Vec<OwnedStoragePrefix> {
+    if matches!(collection_id, "" | "." | "..") || collection_id.contains(['/', '\\']) {
+        return Vec::new();
+    }
+    if proximadb_catalog::is_unusable_collection_base(base)
+        || proximadb_catalog::base_ends_with_tenants_segment(base)
+    {
+        return Vec::new();
+    }
+    let trimmed_base = proximadb_catalog::normalize_owned_prefix(base);
+    let mut prefixes = vec![OwnedStoragePrefix::new(
+        format!("{trimmed_base}/{collection_id}"),
+        authority,
+        OwnedPrefixKind::CollectionRoot,
+    )];
+    if identity.is_some()
+        && let Some(root) =
+            crate::storage::trait_components::path_resolver::collection_data_path_typed(
+                &trimmed_base,
+                collection_id,
+                identity,
+            )
+            .strip_suffix("/data")
+    {
+        prefixes.push(OwnedStoragePrefix::new(
+            root,
+            authority,
+            OwnedPrefixKind::TypedCollectionRoot,
+        ));
+    }
+    prefixes
+}
 
 /// Attach only a collection's physical address to an existing SQL layout.
 /// DDL owns the layout kind, format, capabilities, indexes and projections.
@@ -40,8 +85,18 @@ pub(crate) fn install_backing_storage(
         .context("missing backing layout")?;
     let location = physical.location.as_ref().or(backing.location.as_ref());
     if let Some(primary) = table.storage_layouts.first_mut() {
-        // A federated scan keeps its original origin and layout contract.
+        // A federated or external table keeps its original origin and layout
+        // contract untouched, while ProximaDB records the backing collection's
+        // own prefixes as RebuildableProjection so DROP TABLE removes them
+        // without touching the external primary location (ADR-106 D1).
         if !primary.authority.is_proxima_authoritative() {
+            for owned in &backing.owned_prefixes {
+                table.record_owned_prefix(OwnedStoragePrefix::new(
+                    owned.prefix.clone(),
+                    CatalogAuthorityMode::RebuildableProjection,
+                    owned.kind,
+                ));
+            }
             return Ok(());
         }
         for key in [
@@ -72,6 +127,9 @@ pub(crate) fn install_backing_storage(
         let mut layout = physical.clone();
         layout.location = location.cloned();
         table.storage_layouts.push(layout);
+    }
+    for owned in &backing.owned_prefixes {
+        table.record_owned_prefix(owned.clone());
     }
     // schema.location is the SQL warehouse prefix used by bulk append.
     // It must never inherit a shared collection storage root.
@@ -409,16 +467,6 @@ fn typed_band_columns(
             (c.id - CANONICAL_COLUMN_ID_BASE, column)
         })
         .collect()
-}
-
-/// Whether the location of a table's collection is ProximaDB's own. It is not
-/// when the first layout is over files that another system owns: that layout
-/// keeps their location, also when a collection backs the table.
-pub(crate) fn owns_collection_storage(schema: &CatalogTableSchema) -> bool {
-    schema
-        .storage_layouts
-        .first()
-        .is_none_or(|layout| layout.authority.is_proxima_authoritative())
 }
 
 pub(crate) fn collection_from_catalog_schema(
@@ -876,6 +924,25 @@ pub(crate) fn catalog_schema_from_collection(
         .as_ref()
         .map(|assignment| assignment.base_location.clone())
         .filter(|location| !location.is_empty());
+    // ADR-106 D1: record every storage root ProximaDB writes for this
+    // collection directly on the catalog row so drop policy never infers
+    // ownership from path shape.
+    if let Some(assignment) = collection.storage_assignment.as_ref()
+        && !assignment.base_location.is_empty()
+    {
+        let typed_identity =
+            crate::storage::trait_components::path_resolver::typed_identity_from_storage_assignment(
+                Some(assignment),
+            );
+        for owned in collection_owned_prefixes(
+            &assignment.base_location,
+            &collection.id,
+            typed_identity,
+            CatalogAuthorityMode::ProximaAuthoritative,
+        ) {
+            schema.record_owned_prefix(owned);
+        }
+    }
     // TD-COLLTIME-1: proto Collection timestamps are epoch MILLISECONDS — the
     // old /1000 was the µs→ms adapter for the pre-fix convention; the catalog's
     // *_ms fields now receive genuine milliseconds like every other writer.

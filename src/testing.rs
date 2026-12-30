@@ -923,6 +923,13 @@ impl<H: StatisticsHooks> proximadb_catalog::Catalog for HookedCatalog<H> {
     ) -> anyhow::Result<proximadb_catalog::CatalogTableSchema> {
         self.inner.set_storage_layouts(identifier, layouts).await
     }
+    async fn record_owned_prefix(
+        &self,
+        identifier: &proximadb_catalog::TableIdentifier,
+        prefix: proximadb_catalog::OwnedStoragePrefix,
+    ) -> anyhow::Result<proximadb_catalog::CatalogTableSchema> {
+        self.inner.record_owned_prefix(identifier, prefix).await
+    }
     async fn apply_model_registry_mutation(
         &self,
         identifier: &proximadb_catalog::TableIdentifier,

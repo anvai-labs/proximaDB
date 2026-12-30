@@ -1122,6 +1122,7 @@ impl MultiServer {
             );
             server = server.with_partition_lease_manager(services.partition_lease_manager.clone());
             server = server.with_warehouse_materialization(warehouse_root_url);
+            server = server.with_filesystem_factory(services.filesystem_factory.clone());
             server = server.with_tenant_header_trust(tenant_header_trust);
             server = server.with_tier_header_trust(tier_header_trust);
             server = server.with_tenant_deployment_mode(tenant_deployment_mode);

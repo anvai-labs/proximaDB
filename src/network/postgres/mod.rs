@@ -177,6 +177,10 @@ pub struct PostgresServer {
     /// `ALTER TABLE … MATERIALIZE` works; when `None` the trigger returns a clean
     /// "requires a configured warehouse object store" error.
     warehouse_root_url: Option<String>,
+    /// Shared filesystem factory threaded into per-connection `DdlService` so
+    /// SQL `DROP TABLE` / `DROP NAMESPACE CASCADE` retires owned prefixes on
+    /// configured S3/GCS/Azure/local backends (ADR-106 D1).
+    filesystem_factory: Option<Arc<crate::storage::persistence::filesystem::FilesystemFactory>>,
     /// E0: shared per-IP rate limiter applied to the pgwire query path,
     /// consistent with REST. `None` (default) = no pgwire rate-limiting.
     rate_limiter: Option<Arc<crate::network::middleware::rate_limit::RateLimitState>>,
@@ -244,6 +248,7 @@ impl PostgresServer {
             self_pod_id: None,
             partition_lease_manager: None,
             warehouse_root_url: None,
+            filesystem_factory: None,
             rate_limiter: None,
             tenant_header_trust: proximadb_tenant::HeaderTrustPolicy::default(),
             tier_header_trust: proximadb_tenant::HeaderTrustPolicy::default(),
@@ -264,6 +269,16 @@ impl PostgresServer {
     /// the same `HeaderTrustPolicy` the REST/gRPC/Arrow Flight surfaces hold.
     pub fn with_tenant_header_trust(mut self, policy: proximadb_tenant::HeaderTrustPolicy) -> Self {
         self.tenant_header_trust = policy;
+        self
+    }
+
+    /// Attach the shared filesystem factory so per-connection SQL DDL drops
+    /// retire ProximaDB-owned prefixes on configured remote object stores.
+    pub fn with_filesystem_factory(
+        mut self,
+        filesystem_factory: Arc<crate::storage::persistence::filesystem::FilesystemFactory>,
+    ) -> Self {
+        self.filesystem_factory = Some(filesystem_factory);
         self
     }
 
@@ -446,6 +461,7 @@ impl PostgresServer {
                     let self_pod_id = self.self_pod_id.clone();
                     let partition_lease_manager = self.partition_lease_manager.clone();
                     let warehouse_root_url = self.warehouse_root_url.clone();
+                    let filesystem_factory = self.filesystem_factory.clone();
                     let rate_limiter = self.rate_limiter.clone();
                     let tenant_header_trust = self.tenant_header_trust;
                     let tier_header_trust = self.tier_header_trust;
@@ -476,6 +492,7 @@ impl PostgresServer {
                             self_pod_id,
                             partition_lease_manager,
                             warehouse_root_url,
+                            filesystem_factory,
                             rate_limiter,
                             tenant_header_trust,
                             tier_header_trust,
@@ -530,6 +547,7 @@ impl PostgresServer {
             Arc<crate::cluster::partition_lease::PartitionLeaseManager>,
         >,
         warehouse_root_url: Option<String>,
+        filesystem_factory: Option<Arc<crate::storage::persistence::filesystem::FilesystemFactory>>,
         rate_limiter: Option<Arc<crate::network::middleware::rate_limit::RateLimitState>>,
         tenant_header_trust: proximadb_tenant::HeaderTrustPolicy,
         tier_header_trust: proximadb_tenant::HeaderTrustPolicy,
@@ -561,9 +579,12 @@ impl PostgresServer {
         // REST/gRPC/Arrow wire — stamps the session identity's ABAC policy key
         // ONCE at the startup handshake. catalog_manager already reaches
         // pgwire, so this is zero new plumbing.
-        let protocol = protocol.with_stable_id_resolver(Some(Arc::new(
+        let mut protocol = protocol.with_stable_id_resolver(Some(Arc::new(
             crate::security::CatalogTenantStableIdResolver::new(catalog_manager.clone()),
         )));
+        if let Some(factory) = filesystem_factory {
+            protocol = protocol.with_filesystem_factory(factory);
+        }
         #[allow(unused_mut)] // feature build rebinds after attaching ABAC below
         let mut protocol = if let Some(direct_write_services) = direct_write_services {
             protocol.with_direct_catalog_manager(
