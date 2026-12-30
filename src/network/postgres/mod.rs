@@ -142,6 +142,11 @@ pub struct PostgresServer {
     security_coordinator: Option<Arc<crate::security::SecurityCoordinator>>,
     /// TD-PGWIRE-AUTH-1: the resolved pgwire authentication posture.
     pgwire_auth: protocol::PgwireAuthMode,
+    /// Native pgwire TLS acceptor (`SSLRequest` upgrade via `tokio-rustls`).
+    tls_acceptor: Option<Arc<tokio_rustls::TlsAcceptor>>,
+    /// When `true`, reject plaintext startup handshakes with SQLSTATE `28000`
+    /// before authentication.
+    tls_required: bool,
     #[cfg(feature = "native-sql-tiles")]
     pub(crate) published_host: Option<crate::query::execution::native_published::Host>,
     /// The exact composition-root enforcer used by REST/gRPC and mutated by the
@@ -195,6 +200,8 @@ impl PostgresServer {
             tenant_deployment_mode: proximadb_tenant::TenantDeploymentMode::single_tenant_default(),
             security_coordinator: None,
             pgwire_auth: protocol::PgwireAuthMode::Trust,
+            tls_acceptor: None,
+            tls_required: false,
             #[cfg(feature = "native-sql-tiles")]
             published_host: None,
             #[cfg(feature = "abac-policy")]
@@ -221,6 +228,15 @@ impl PostgresServer {
     ) -> Self {
         self.security_coordinator = Some(coordinator);
         self.pgwire_auth = auth_mode;
+        self
+    }
+
+    /// Attach a `tokio-rustls` acceptor for native pgwire `SSLRequest` TLS
+    /// upgrade. When `require_tls` is `true`, plaintext startups are rejected
+    /// fail-closed with SQLSTATE `28000` before authentication.
+    pub fn with_tls(mut self, acceptor: Arc<tokio_rustls::TlsAcceptor>, require_tls: bool) -> Self {
+        self.tls_acceptor = Some(acceptor);
+        self.tls_required = require_tls;
         self
     }
 
@@ -386,6 +402,8 @@ impl PostgresServer {
                     let tenant_deployment_mode = self.tenant_deployment_mode.clone();
                     let security_coordinator = self.security_coordinator.clone();
                     let pgwire_auth = self.pgwire_auth;
+                    let tls_acceptor = self.tls_acceptor.clone();
+                    let tls_required = self.tls_required;
                     #[cfg(feature = "native-sql-tiles")]
                     let published_host = self.published_host.clone();
                     #[cfg(feature = "abac-policy")]
@@ -414,6 +432,8 @@ impl PostgresServer {
                             tenant_deployment_mode,
                             security_coordinator,
                             pgwire_auth,
+                            tls_acceptor,
+                            tls_required,
                             #[cfg(feature = "abac-policy")]
                             abac_enforcer,
                         );
@@ -466,6 +486,8 @@ impl PostgresServer {
         tenant_deployment_mode: proximadb_tenant::TenantDeploymentMode,
         security_coordinator: Option<Arc<crate::security::SecurityCoordinator>>,
         pgwire_auth: protocol::PgwireAuthMode,
+        tls_acceptor: Option<Arc<tokio_rustls::TlsAcceptor>>,
+        tls_required: bool,
         #[cfg(feature = "abac-policy")] abac_enforcer: Option<
             Arc<crate::security::rls::AbacEnforcer>,
         >,
@@ -565,6 +587,9 @@ impl PostgresServer {
             protocol = protocol.with_security_coordinator(coordinator);
         }
         protocol = protocol.with_pgwire_auth_mode(pgwire_auth);
+        if let Some(acceptor) = tls_acceptor {
+            protocol = protocol.with_tls(acceptor, tls_required);
+        }
 
         // Run protocol loop
         match protocol.run().await {

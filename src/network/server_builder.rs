@@ -605,6 +605,11 @@ pub struct MultiServerBuilder {
     /// Auto-refresh poll interval seconds (from `[server.admin_ui]
     /// refresh_interval_seconds`).
     admin_ui_refresh_interval_seconds: u32,
+    /// Shared TLS configuration propagated to `MultiServerConfig.tls_config`
+    /// (used by pgwire native TLS and gRPC fallback).
+    tls_enabled: bool,
+    tls_cert_file: Option<String>,
+    tls_key_file: Option<String>,
 }
 
 impl Default for MultiServerBuilder {
@@ -618,6 +623,9 @@ impl Default for MultiServerBuilder {
             admin_ui_enabled: false,
             admin_ui_auto_refresh: false,
             admin_ui_refresh_interval_seconds: 30,
+            tls_enabled: false,
+            tls_cert_file: None,
+            tls_key_file: None,
         }
     }
 }
@@ -660,6 +668,9 @@ impl MultiServerBuilder {
         self.http_builder = self.http_builder.with_default_tls();
         self.grpc_builder = self.grpc_builder.with_default_tls();
         self.arrow_ipc_builder = self.arrow_ipc_builder.with_default_tls();
+        self.tls_enabled = true;
+        self.tls_cert_file = Some("certs/proximadb-cert.pem".to_string());
+        self.tls_key_file = Some("certs/proximadb-key.pem".to_string());
         self
     }
 
@@ -677,7 +688,12 @@ impl MultiServerBuilder {
         self.grpc_builder = self
             .grpc_builder
             .with_tls(cert_file.clone(), key_file.clone());
-        self.arrow_ipc_builder = self.arrow_ipc_builder.with_tls(cert_file, key_file);
+        self.arrow_ipc_builder = self
+            .arrow_ipc_builder
+            .with_tls(cert_file.clone(), key_file.clone());
+        self.tls_enabled = true;
+        self.tls_cert_file = Some(cert_file);
+        self.tls_key_file = Some(key_file);
         self
     }
 
@@ -748,6 +764,9 @@ impl MultiServerBuilder {
             },
             tls_config: crate::network::multi_server::TLSConfig {
                 bind_interface: bind_interface.clone(),
+                enabled: self.tls_enabled,
+                cert_file: self.tls_cert_file,
+                key_file: self.tls_key_file,
                 ..Default::default()
             },
             api_config: self.api_config.clone(),
@@ -894,5 +913,60 @@ mod tests {
         assert_eq!(config.grpc_config.bind_address.port(), 5679);
         assert!(!config.http_config.is_tls_enabled());
         assert!(!config.grpc_config.is_tls_enabled());
+    }
+
+    #[test]
+    fn test_with_tls_and_default_tls_align_paths() {
+        // `with_default_tls` must align `tls_cert_file` / `tls_key_file` with
+        // the `http_builder` / `grpc_builder` default paths so `build()` and
+        // `MultiServer::start()` agree on the exact same certificate files.
+        let default_builder = MultiServerBuilder::new().with_default_tls();
+        assert!(default_builder.tls_enabled);
+        assert_eq!(
+            default_builder.tls_cert_file.as_deref(),
+            Some("certs/proximadb-cert.pem")
+        );
+        assert_eq!(
+            default_builder.tls_key_file.as_deref(),
+            Some("certs/proximadb-key.pem")
+        );
+        assert_eq!(
+            default_builder.http_builder.tls_cert_file.as_deref(),
+            default_builder.tls_cert_file.as_deref()
+        );
+        assert_eq!(
+            default_builder.grpc_builder.tls_cert_file.as_deref(),
+            default_builder.tls_cert_file.as_deref()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
+        std::fs::write(&cert, b"cert").unwrap();
+        std::fs::write(&key, b"key").unwrap();
+        let cert_str = cert.to_string_lossy().to_string();
+        let key_str = key.to_string_lossy().to_string();
+
+        let config = MultiServerBuilder::new()
+            .with_tls(cert_str.clone(), key_str.clone())
+            .build()
+            .unwrap();
+        assert!(config.tls_config.enabled);
+        assert_eq!(
+            config.tls_config.cert_file.as_deref(),
+            Some(cert_str.as_str())
+        );
+        assert_eq!(
+            config.tls_config.key_file.as_deref(),
+            Some(key_str.as_str())
+        );
+        assert_eq!(
+            config.http_config.tls_cert_file.as_deref(),
+            Some(cert_str.as_str())
+        );
+        assert_eq!(
+            config.grpc_config.tls_cert_file.as_deref(),
+            Some(cert_str.as_str())
+        );
     }
 }

@@ -3589,6 +3589,7 @@ jobs:
           # literal-TPC-H-name harnesses now anchor metadata_url into their tempdir.
           for test_name in \
             pgwire_scram_auth_e2e \
+            pgwire_tls_e2e \
             pgwire_atomic_commit_e2e \
             pgwire_on_conflict_e2e \
             pgwire_extended_relational_e2e \

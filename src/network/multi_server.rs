@@ -760,85 +760,8 @@ impl MultiServer {
                 "🐘 Starting PostgreSQL Server on port {}",
                 self.config.postgres_config.port
             );
-
             let pg_bind_addr = self.config.postgres_config.active_bind_address();
-            let collection_service = services.collection_service.clone();
-            let vector_ops = services.vector_operations_service.clone();
-            let catalog_manager = services.catalog_manager.clone();
-            let document_service = Some(services.document_service.clone());
-            let graph_service = Some(services.graph_service.clone());
-            let observability_service = Some(services.observability_service.clone());
-            let rank_services = services.rank_services.clone();
-            let rank_profile_store = services.rank_profile_store.clone();
-            let function_store = services.function_store.clone();
-            let direct_write_services = self.build_direct_pgwire_write_services().await?;
-            // Slice 6.3 capture: clone the same registry + pod id
-            // pair the REST / gRPC v2 / Arrow Flight surfaces hold.
-            let primary_pod_registry = services.primary_pod_registry.clone();
-            let self_pod_id = services.self_pod_id.clone();
-            let partition_lease_manager = services.partition_lease_manager.clone();
-            // Warehouse object-store root for `ALTER TABLE … MATERIALIZE`: the
-            // resolver's data-dir default, env-overridable via
-            // PROXIMADB_WAREHOUSE_ROOT_URL (see shared_services).
-            let warehouse_root_url =
-                crate::network::shared_services::warehouse_root_url(&self.config.data_dir);
-
-            // E0: env-gated per-IP rate limiter for the pgwire query path
-            // (PROXIMADB_PGWIRE_RATE_LIMIT_RPM=<n>). Unset/0 → no limiting, so
-            // default behavior is unchanged. Uses the converged RateLimitState
-            // the REST middleware also checks against.
-            let pgwire_rate_limiter = Self::pgwire_rate_limiter_from_env();
-
-            let tenant_header_trust = self.tenant_header_trust;
-            let pgwire_coordinator = self.security_coordinator.clone();
-            let pgwire_auth_mode = self.pgwire_auth;
-            #[cfg(feature = "native-sql-tiles")]
-            let published_host = self.published_host.clone();
-            let tier_header_trust = self.tier_header_trust;
-            let tenant_deployment_mode = self.tenant_deployment_mode.clone();
-            let postgres_handle = tokio::spawn(async move {
-                use crate::network::postgres::PostgresServer;
-                let mut server = PostgresServer::new(
-                    pg_bind_addr,
-                    collection_service as std::sync::Arc<dyn proximadb_runtime::CollectionPort>,
-                    vector_ops,
-                    catalog_manager,
-                    document_service,
-                    graph_service,
-                    observability_service,
-                );
-                #[cfg(feature = "native-sql-tiles")]
-                {
-                    server.published_host = published_host;
-                }
-                if let Some(direct_write_services) = direct_write_services {
-                    server = server.with_direct_write_services(direct_write_services);
-                }
-                #[cfg(feature = "abac-policy")]
-                {
-                    server = server.with_abac_enforcer(services.abac_enforcer.clone());
-                }
-                server =
-                    server.with_rank_pipeline(rank_services, rank_profile_store, function_store);
-                server = server.with_primary_pod_gate(primary_pod_registry, self_pod_id);
-                server = server.with_partition_lease_manager(partition_lease_manager);
-                server = server.with_warehouse_materialization(warehouse_root_url);
-                server = server.with_tenant_header_trust(tenant_header_trust);
-                server = server.with_tier_header_trust(tier_header_trust);
-                server = server.with_tenant_deployment_mode(tenant_deployment_mode);
-                if let Some(limiter) = pgwire_rate_limiter {
-                    server = server.with_rate_limiter(limiter);
-                }
-                // TD-PGWIRE-AUTH-1: the coordinator + resolved posture — pgwire
-                // is the last network surface they are threaded into.
-                if let Some(coordinator) = pgwire_coordinator {
-                    server = server.with_security_coordinator(coordinator, pgwire_auth_mode);
-                }
-                if let Err(e) = server.start().await {
-                    tracing::error!("❌ PostgreSQL Server error: {}", e);
-                }
-            });
-            handles.push(postgres_handle);
+            handles.push(self.spawn_postgres_server(&services).await?);
             info!("✅ PostgreSQL Server started on {}", pg_bind_addr);
         }
 
@@ -1054,76 +977,9 @@ impl MultiServer {
                 "🐘 Starting PostgreSQL Server on port {} (separate port for wire protocol)",
                 self.config.postgres_config.port
             );
-
             let pg_bind_addr = self.config.postgres_config.active_bind_address();
             let services = self.shared_services.clone();
-            let direct_write_services = self.build_direct_pgwire_write_services().await?;
-            let warehouse_root_url =
-                crate::network::shared_services::warehouse_root_url(&self.config.data_dir);
-            let pgwire_rate_limiter = Self::pgwire_rate_limiter_from_env();
-            let tenant_header_trust = self.tenant_header_trust;
-            let pgwire_coordinator = self.security_coordinator.clone();
-            let pgwire_auth_mode = self.pgwire_auth;
-            #[cfg(feature = "native-sql-tiles")]
-            let published_host = self.published_host.clone();
-            let tier_header_trust = self.tier_header_trust;
-            let tenant_deployment_mode = self.tenant_deployment_mode.clone();
-            let postgres_handle = tokio::spawn(async move {
-                use crate::network::postgres::PostgresServer;
-
-                let mut server = PostgresServer::new(
-                    pg_bind_addr,
-                    services.collection_service.clone()
-                        as std::sync::Arc<dyn proximadb_runtime::CollectionPort>,
-                    services.vector_operations_service.clone(),
-                    services.catalog_manager.clone(),
-                    Some(services.document_service.clone()),
-                    Some(services.graph_service.clone()),
-                    Some(services.observability_service.clone()),
-                );
-                #[cfg(feature = "native-sql-tiles")]
-                {
-                    server.published_host = published_host;
-                }
-                if let Some(direct_write_services) = direct_write_services {
-                    server = server.with_direct_write_services(direct_write_services);
-                }
-                #[cfg(feature = "abac-policy")]
-                {
-                    server = server.with_abac_enforcer(services.abac_enforcer.clone());
-                }
-                server = server.with_rank_pipeline(
-                    services.rank_services.clone(),
-                    services.rank_profile_store.clone(),
-                    services.function_store.clone(),
-                );
-                // Slice 6.3: same gate the REST / gRPC v2 / Arrow
-                // Flight surfaces hold — pgwire DML uses the
-                // identical registry.
-                server = server.with_primary_pod_gate(
-                    services.primary_pod_registry.clone(),
-                    services.self_pod_id.clone(),
-                );
-                server =
-                    server.with_partition_lease_manager(services.partition_lease_manager.clone());
-                server = server.with_warehouse_materialization(warehouse_root_url);
-                server = server.with_tenant_header_trust(tenant_header_trust);
-                server = server.with_tier_header_trust(tier_header_trust);
-                server = server.with_tenant_deployment_mode(tenant_deployment_mode);
-                if let Some(limiter) = pgwire_rate_limiter {
-                    server = server.with_rate_limiter(limiter);
-                }
-
-                // TD-PGWIRE-AUTH-1: the coordinator + resolved posture — pgwire
-                // is the last network surface they are threaded into.
-                if let Some(coordinator) = pgwire_coordinator {
-                    server = server.with_security_coordinator(coordinator, pgwire_auth_mode);
-                }
-                if let Err(e) = server.start().await {
-                    tracing::error!("❌ PostgreSQL Server error: {}", e);
-                }
-            });
-            handles.push(postgres_handle);
+            handles.push(self.spawn_postgres_server(&services).await?);
             info!("✅ PostgreSQL Server started on {}", pg_bind_addr);
         }
 
@@ -1208,6 +1064,93 @@ impl MultiServer {
                 .with_tier_header_trust(self.tier_header_trust)
                 .with_stable_id_resolver(stable_id_resolver)
         })
+    }
+
+    /// Shared pgwire server composition across multi-port and unified modes so
+    /// direct writes, gates, rate limiting, auth, and native TLS wiring never
+    /// drift between listener modes.
+    async fn spawn_postgres_server(
+        &self,
+        services: &SharedServices,
+    ) -> Result<tokio::task::JoinHandle<()>> {
+        let pg_bind_addr = self.config.postgres_config.active_bind_address();
+        let services = services.clone();
+        let direct_write_services = self.build_direct_pgwire_write_services().await?;
+        let warehouse_root_url =
+            crate::network::shared_services::warehouse_root_url(&self.config.data_dir);
+        let pgwire_rate_limiter = Self::pgwire_rate_limiter_from_env();
+        let tenant_header_trust = self.tenant_header_trust;
+        let pgwire_coordinator = self.security_coordinator.clone();
+        let pgwire_auth_mode = self.pgwire_auth;
+        let pgwire_tls = self.build_pgwire_tls_acceptor().await?;
+        #[cfg(feature = "native-sql-tiles")]
+        let published_host = self.published_host.clone();
+        let tier_header_trust = self.tier_header_trust;
+        let tenant_deployment_mode = self.tenant_deployment_mode.clone();
+
+        Ok(tokio::spawn(async move {
+            use crate::network::postgres::PostgresServer;
+
+            let mut server = PostgresServer::new(
+                pg_bind_addr,
+                services.collection_service.clone()
+                    as std::sync::Arc<dyn proximadb_runtime::CollectionPort>,
+                services.vector_operations_service.clone(),
+                services.catalog_manager.clone(),
+                Some(services.document_service.clone()),
+                Some(services.graph_service.clone()),
+                Some(services.observability_service.clone()),
+            );
+            #[cfg(feature = "native-sql-tiles")]
+            {
+                server.published_host = published_host;
+            }
+            if let Some(direct_write_services) = direct_write_services {
+                server = server.with_direct_write_services(direct_write_services);
+            }
+            #[cfg(feature = "abac-policy")]
+            {
+                server = server.with_abac_enforcer(services.abac_enforcer.clone());
+            }
+            server = server.with_rank_pipeline(
+                services.rank_services.clone(),
+                services.rank_profile_store.clone(),
+                services.function_store.clone(),
+            );
+            server = server.with_primary_pod_gate(
+                services.primary_pod_registry.clone(),
+                services.self_pod_id.clone(),
+            );
+            server = server.with_partition_lease_manager(services.partition_lease_manager.clone());
+            server = server.with_warehouse_materialization(warehouse_root_url);
+            server = server.with_tenant_header_trust(tenant_header_trust);
+            server = server.with_tier_header_trust(tier_header_trust);
+            server = server.with_tenant_deployment_mode(tenant_deployment_mode);
+            if let Some(limiter) = pgwire_rate_limiter {
+                server = server.with_rate_limiter(limiter);
+            }
+            if let Some(coordinator) = pgwire_coordinator {
+                server = server.with_security_coordinator(coordinator, pgwire_auth_mode);
+            }
+            if let Some((acceptor, require_tls)) = pgwire_tls {
+                server = server.with_tls(acceptor, require_tls);
+            }
+            if let Err(e) = server.start().await {
+                tracing::error!("❌ PostgreSQL Server error: {}", e);
+            }
+        }))
+    }
+
+    /// Build a `tokio-rustls` acceptor for native pgwire `SSLRequest` TLS
+    /// upgrade when global TLS is enabled (`self.config.tls_config.enabled`).
+    ///
+    /// Fail-closed: if TLS is enabled, missing or invalid certificate, key, or
+    /// mTLS CA files return an error rather than silently falling back to
+    /// plaintext.
+    async fn build_pgwire_tls_acceptor(
+        &self,
+    ) -> Result<Option<(Arc<tokio_rustls::TlsAcceptor>, bool)>> {
+        build_pgwire_tls_acceptor_from_config(&self.config.tls_config).await
     }
 
     /// Build a Tonic `Server` configured with TLS/mTLS if enabled, returning
@@ -1798,6 +1741,60 @@ impl MultiServer {
     }
 }
 
+/// Pure helper behind [`MultiServer::build_pgwire_tls_acceptor`] so unit tests
+/// can validate the fail-closed TLS config loader directly without booting a
+/// full `MultiServer`.
+async fn build_pgwire_tls_acceptor_from_config(
+    tls_config: &TLSConfig,
+) -> Result<Option<(Arc<tokio_rustls::TlsAcceptor>, bool)>> {
+    if !tls_config.enabled {
+        return Ok(None);
+    }
+
+    proximadb_tls::ensure_crypto_provider();
+
+    let cert_file = tls_config
+        .cert_file
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("TLS is enabled for pgwire but tls_config.cert_file is not configured")
+        })?;
+    let key_file = tls_config
+        .key_file
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("TLS is enabled for pgwire but tls_config.key_file is not configured")
+        })?;
+
+    let mut cfg = proximadb_tls::TlsConfig::new(true)
+        .with_cert_file(std::path::PathBuf::from(cert_file))
+        .with_key_file(std::path::PathBuf::from(key_file));
+
+    if tls_config.require_client_certs || tls_config.is_mtls_enabled() {
+        let ca_file = tls_config
+            .ca_file
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "mTLS client certificate verification is enabled for pgwire but tls_config.ca_file is not configured"
+                )
+            })?;
+        cfg = cfg
+            .with_mtls()
+            .with_ca_file(std::path::PathBuf::from(ca_file));
+    }
+
+    let server_config = cfg
+        .build_server_config()
+        .await
+        .context("failed to build pgwire rustls ServerConfig")?;
+    let acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(server_config));
+    Ok(Some((acceptor, true)))
+}
+
 /// Build a gRPC server-reflection service (grpc.reflection.v1.ServerReflection)
 /// pre-loaded with the checked-in ProximaDB file descriptor sets so standard
 /// gRPC clients (grpcurl, Postman, etc.) can introspect services at runtime.
@@ -1880,6 +1877,74 @@ mod internal_mux_port_tests {
     fn derived_overflow_falls_back_to_legacy_15679() {
         assert_eq!(resolve_internal_mux_port(None, None, u16::MAX), 15679);
         assert_eq!(resolve_internal_mux_port(None, None, 60000), 15679);
+    }
+
+    #[tokio::test]
+    async fn pgwire_tls_acceptor_disabled_returns_none() {
+        let cfg = super::TLSConfig::default();
+        let res = super::build_pgwire_tls_acceptor_from_config(&cfg)
+            .await
+            .expect("disabled tls must succeed");
+        assert!(res.is_none());
+    }
+
+    #[tokio::test]
+    async fn pgwire_tls_acceptor_enabled_missing_paths_fails_closed() {
+        let cfg = super::TLSConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(
+            super::build_pgwire_tls_acceptor_from_config(&cfg)
+                .await
+                .is_err(),
+            "enabled TLS without cert/key must fail closed"
+        );
+    }
+
+    async fn generate_test_cert_paths() -> (tempfile::TempDir, String, String) {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let manager = proximadb_tls::CertificateManager::new(
+            proximadb_tls::CertificateConfig::default(),
+            tmp.path().to_path_buf(),
+        );
+        manager
+            .generate_and_save_certificates()
+            .await
+            .expect("generate certs");
+        let cert = manager.get_cert_path().to_string_lossy().into_owned();
+        let key = manager.get_key_path().to_string_lossy().into_owned();
+        (tmp, cert, key)
+    }
+
+    #[tokio::test]
+    async fn pgwire_tls_acceptor_mtls_missing_ca_fails_closed() {
+        let (_tmp, cert, key) = generate_test_cert_paths().await;
+        let cfg = super::TLSConfig {
+            enabled: true,
+            cert_file: Some(cert),
+            key_file: Some(key),
+            require_client_certs: true,
+            ca_file: None,
+            ..Default::default()
+        };
+        assert!(
+            super::build_pgwire_tls_acceptor_from_config(&cfg)
+                .await
+                .is_err(),
+            "mTLS enabled without ca_file must fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn pgwire_tls_acceptor_valid_certs_returns_required_acceptor() {
+        let (_tmp, cert, key) = generate_test_cert_paths().await;
+        let cfg = super::TLSConfig::default().with_certificates(&cert, &key);
+        let (_, require_tls) = super::build_pgwire_tls_acceptor_from_config(&cfg)
+            .await
+            .expect("valid cert/key must build acceptor")
+            .expect("enabled TLS must return Some");
+        assert!(require_tls);
     }
 }
 

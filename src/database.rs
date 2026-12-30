@@ -581,14 +581,20 @@ impl ProximaDB {
                 config.server.admin_ui.refresh_interval_seconds,
             );
 
-        // Add TLS configuration if enabled
-        if config.api.enable_tls.unwrap_or(false) {
+        // Add TLS configuration if enabled via `[api].enable_tls` or `[tls].enabled`.
+        let tls_enabled = config.api.enable_tls.unwrap_or(false)
+            || config.tls.as_ref().is_some_and(|t| t.enabled);
+        if tls_enabled {
             tracing::debug!("🔧 ProximaDB::new - Adding TLS configuration...");
             if let Some(tls_config) = config.tls.as_ref()
                 && let (Some(cert_file), Some(key_file)) =
                     (&tls_config.cert_file, &tls_config.key_file)
             {
                 builder = builder.with_tls(cert_file.clone(), key_file.clone());
+            } else {
+                return Err(anyhow::anyhow!(
+                    "TLS is enabled but [tls].cert_file and [tls].key_file are not both configured"
+                ));
             }
         }
 

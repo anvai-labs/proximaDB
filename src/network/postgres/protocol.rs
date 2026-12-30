@@ -10,8 +10,10 @@
 mod bind_shape;
 mod copy;
 mod legacy_select;
+mod pg_stream;
 mod row_batch;
 
+use pg_stream::PgStream;
 use row_batch::RowBatch;
 
 use legacy_select::{LegacySelect, LegacySelectUnsupported};
@@ -87,8 +89,13 @@ const MAX_BIND_BODY_BYTES: usize = 2 * MAX_SQL_BYTES;
 pub struct PostgresProtocol {
     #[cfg(feature = "duckdb")]
     pinned_duckdb: crate::query::execution::duckdb_pinned::PinnedSession,
-    /// TCP stream
-    stream: TcpStream,
+    /// Transport stream (plaintext TCP or upgraded TLS)
+    stream: PgStream,
+    /// Optional `tokio-rustls` acceptor for native pgwire `SSLRequest` TLS upgrade.
+    tls_acceptor: Option<Arc<tokio_rustls::TlsAcceptor>>,
+    /// When `true`, plaintext `StartupMessage` handshakes are rejected fail-closed
+    /// with SQLSTATE `28000` before authentication.
+    tls_required: bool,
     /// Session state
     session: Arc<RwLock<Session>>,
     /// Shared registry used to resolve PostgreSQL CancelRequest backend keys.
@@ -1970,7 +1977,9 @@ impl PostgresProtocol {
         observability_service: Option<Arc<ObservabilityService>>,
     ) -> Self {
         Self {
-            stream,
+            stream: PgStream::Plain(stream),
+            tls_acceptor: None,
+            tls_required: false,
             #[cfg(feature = "duckdb")]
             pinned_duckdb: Default::default(),
             session: Arc::new(RwLock::new(session)),
@@ -2044,6 +2053,20 @@ impl PostgresProtocol {
     /// SCRAM-required).
     pub fn with_pgwire_auth_mode(mut self, mode: PgwireAuthMode) -> Self {
         self.pgwire_auth = mode;
+        self
+    }
+
+    /// Attach a `tokio-rustls` acceptor for native pgwire `SSLRequest` TLS
+    /// upgrade. When `tls_required` is `true`, plaintext `StartupMessage`
+    /// handshakes are rejected fail-closed with SQLSTATE `28000` before
+    /// authentication.
+    pub fn with_tls(
+        mut self,
+        acceptor: Arc<tokio_rustls::TlsAcceptor>,
+        tls_required: bool,
+    ) -> Self {
+        self.tls_acceptor = Some(acceptor);
+        self.tls_required = tls_required;
         self
     }
 
@@ -2575,41 +2598,111 @@ impl PostgresProtocol {
 
     /// Handle startup handshake
     async fn handle_startup(&mut self) -> Result<()> {
-        // Read startup message length
-        let length = self
-            .read_validated_length(8, MAX_STARTUP_MESSAGE_LEN, "startup message")
-            .await?;
+        const SSL_REQUEST_CODE: i32 = 80877103;
+        const CANCEL_REQUEST_CODE: i32 = 80877102;
+        const PROTOCOL_V3_0: i32 = 196608;
+        const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-        // Read protocol version
-        let version = self.read_i32().await?;
-        let major = (version >> 16) as i16;
-        let minor = (version & 0xFFFF) as i16;
+        let mut ssl_request_seen = false;
+        let length = loop {
+            // Read startup message length
+            let length = self
+                .read_validated_length(8, MAX_STARTUP_MESSAGE_LEN, "startup message")
+                .await?;
 
-        debug!("Client protocol version: {}.{}", major, minor);
+            // Read protocol version / request code
+            let version = self.read_i32().await?;
+            let major = (version >> 16) as i16;
+            let minor = (version & 0xFFFF) as i16;
 
-        // Check for SSL request
-        if version == 80877103 {
-            // SSL request - send 'N' (no SSL)
-            self.stream.write_all(b"N").await?;
-            // Use Box::pin for async recursion
-            return Box::pin(self.handle_startup()).await;
-        }
+            debug!("Client protocol version: {}.{}", major, minor);
 
-        // Check for cancel request
-        if version == 80877102 {
-            if length != 16 {
-                return Err(anyhow!("Invalid cancel request length"));
+            // Check for SSL request (bounded: at most one SSLRequest per connection,
+            // never nested inside an active TLS session).
+            if version == SSL_REQUEST_CODE {
+                if length != 8 {
+                    self.send_error("FATAL", "08P01", "invalid SSLRequest packet length")
+                        .await?;
+                    return Err(anyhow!(
+                        "invalid pgwire SSLRequest packet length: expected 8, got {length}"
+                    ));
+                }
+                if self.stream.is_tls() || ssl_request_seen {
+                    self.send_error(
+                        "FATAL",
+                        "08P01",
+                        "SSLRequest is not permitted after TLS negotiation",
+                    )
+                    .await?;
+                    return Err(anyhow!(
+                        "rejected nested or repeated pgwire SSLRequest (is_tls={}, seen={})",
+                        self.stream.is_tls(),
+                        ssl_request_seen
+                    ));
+                }
+                ssl_request_seen = true;
+
+                if let Some(acceptor) = self.tls_acceptor.clone() {
+                    self.stream.write_all(b"S").await?;
+                    self.stream.flush().await?;
+                    let tcp = self
+                        .stream
+                        .take_plain()
+                        .context("pgwire TLS upgrade requires a plaintext TCP stream")?;
+                    let tls_stream =
+                        tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
+                            .await
+                            .map_err(|_| anyhow!("pgwire TLS handshake timed out"))?
+                            .context("pgwire TLS handshake failed")?;
+                    self.stream = PgStream::Tls(Box::new(tls_stream));
+                } else {
+                    self.stream.write_all(b"N").await?;
+                    self.stream.flush().await?;
+                }
+                continue;
             }
-            let process_id = self.read_i32().await? as u32;
-            let secret_key = self.read_i32().await? as u32;
-            let cancelled = match &self.session_manager {
-                Some(manager) => manager.cancel_query(process_id, secret_key).await,
-                None => false,
-            };
-            debug!(process_id, cancelled, "Processed PostgreSQL CancelRequest");
-            self.cancel_request_processed = true;
-            return Ok(());
-        }
+
+            // Check for cancel request
+            if version == CANCEL_REQUEST_CODE {
+                if length != 16 {
+                    return Err(anyhow!("Invalid cancel request length"));
+                }
+                let process_id = self.read_i32().await? as u32;
+                let secret_key = self.read_i32().await? as u32;
+                let cancelled = match &self.session_manager {
+                    Some(manager) => manager.cancel_query(process_id, secret_key).await,
+                    None => false,
+                };
+                debug!(process_id, cancelled, "Processed PostgreSQL CancelRequest");
+                self.cancel_request_processed = true;
+                return Ok(());
+            }
+
+            if version != PROTOCOL_V3_0 {
+                self.send_error(
+                    "FATAL",
+                    "0A000",
+                    &format!("unsupported frontend protocol {major}.{minor}"),
+                )
+                .await?;
+                return Err(anyhow!(
+                    "unsupported pgwire frontend protocol {major}.{minor} ({version})"
+                ));
+            }
+
+            // Enforce fail-closed TLS policy BEFORE reading/authenticating credentials.
+            if self.tls_required && !self.stream.is_tls() {
+                // Drain the bounded StartupMessage payload so closing the socket emits
+                // a clean FIN instead of a TCP RST that can race the client reading our
+                // FATAL ErrorResponse (SQLSTATE 28000).
+                let _ = self.read_bytes(length - 8).await;
+                self.send_error("FATAL", "28000", "TLS connection required by server policy")
+                    .await?;
+                return Err(anyhow!("pgwire plaintext startup rejected: TLS required"));
+            }
+
+            break length;
+        };
 
         // Read startup parameters
         let param_len = length - 8;
@@ -3454,10 +3547,13 @@ impl PostgresProtocol {
     /// Completes when the client has closed its side of the connection. Reads
     /// nothing. Bytes the client sent before it closed (the Sync after an
     /// Execute) keep the socket readable, so the close is then polled for.
-    async fn client_gone(stream: &TcpStream) {
+    async fn client_gone(stream: &PgStream) {
+        let Some(tcp) = stream.tcp_ref() else {
+            return;
+        };
         const POLL: std::time::Duration = std::time::Duration::from_millis(100);
         loop {
-            match stream.ready(tokio::io::Interest::READABLE).await {
+            match tcp.ready(tokio::io::Interest::READABLE).await {
                 Ok(ready) if !ready.is_read_closed() => tokio::time::sleep(POLL).await,
                 Ok(_) | Err(_) => return,
             }
@@ -10306,6 +10402,7 @@ impl PostgresProtocol {
     /// Flush write buffer
     async fn flush_write_buffer(&mut self) -> Result<()> {
         self.stream.write_all(&self.write_buffer).await?;
+        self.stream.flush().await?;
         self.write_buffer.clear();
         Ok(())
     }
