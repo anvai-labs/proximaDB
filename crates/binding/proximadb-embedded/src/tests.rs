@@ -2120,4 +2120,39 @@ mod tests {
         );
         assert!(!temp.path().join("metadata/DATA_FORMAT").exists());
     }
+
+    /// `ALTER TABLE ... ADD COLUMN ... DEFAULT` fills the rows that are there, and a `UNIQUE`
+    /// that those rows would break is refused, as in PostgreSQL.
+    #[test]
+    fn an_added_column_is_filled_in_the_rows_that_are_there() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let config = EmbeddedConfig::for_low_memory(temp_dir.path().to_string_lossy().as_ref());
+        let db = EmbeddedProximaDB::new(config).expect("create embedded db");
+        let run = |sql: &str| db.execute_sql(sql, None, None);
+        let rows = |sql: &str| serde_json::Value::Array(run(sql).expect(sql).rows);
+        for sql in [
+            "CREATE TABLE t (id TEXT PRIMARY KEY, v VECTOR(2))",
+            "INSERT INTO t (id, v) VALUES ('a', '[1,0]')",
+            "INSERT INTO t (id, v) VALUES ('b', '[0,1]')",
+            "ALTER TABLE t ADD COLUMN d INT DEFAULT 5",
+        ] {
+            run(sql).expect(sql);
+        }
+        let filled = serde_json::json!([{"id": "a", "d": 5}, {"id": "b", "d": 5}]);
+        assert_eq!(rows("SELECT id, d FROM t ORDER BY id"), filled);
+
+        let refused = run("ALTER TABLE t ADD COLUMN u INT DEFAULT 1 UNIQUE")
+            .err()
+            .expect("two rows would hold the same value of a unique column")
+            .to_string();
+        assert!(
+            refused.contains("could not create unique index"),
+            "{refused}"
+        );
+        assert!(
+            run("SELECT u FROM t").is_err(),
+            "the refused column is there"
+        );
+        assert_eq!(rows("SELECT id, d FROM t ORDER BY id"), filled);
+    }
 }
