@@ -3216,6 +3216,16 @@ impl EmbeddedProximaDB {
 
         self.flush_graph_wals();
 
+        // The manifest is written behind the writes, every 100 ms. Everything this database
+        // entered in it is written now, before the folder is given up: the next open makes
+        // the manifest of that folder from the segments it finds, and numbers after them
+        // (TD-EMB-5). A segment that landed after that listing would take the name of one
+        // the new manifest writes, and that open would fail. The handle may outlive this
+        // call, and the worker that writes the manifest with it.
+        if let Some(manifest) = self.wal_context.manifest_service() {
+            self.runtime.block_on(manifest.drain_pending());
+        }
+
         self.release_coordination();
 
         tracing::info!("🛑 EMBEDDED: Database closed");
