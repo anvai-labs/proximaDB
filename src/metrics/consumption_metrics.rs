@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-// dedicated metric-registration module: static registration is infallible / fail-fast at startup; lazy_static can't carry per-site allows
 // Copyright 2026 ProximaDB
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,30 +14,16 @@ use std::sync::{LazyLock, Mutex};
 
 use ipnet::IpNet;
 use lazy_static::lazy_static;
-use prometheus::{CounterVec, GaugeVec, Opts, register_counter_vec, register_gauge_vec};
+use prometheus::{CounterVec, GaugeVec};
+use proximadb_metrics::{register_counter_vec_safe, register_gauge_vec_safe};
 use tracing::error;
 
-// Register-or-fallback helpers. Static registration is infallible / fail-fast at
-// startup (see module-level allow); centralizing the fallback keeps the single
-// sanctioned panic site per vec type instead of repeating it at every metric.
 fn registered_counter_vec(name: &'static str, help: &'static str, labels: &[&str]) -> CounterVec {
-    register_counter_vec!(Opts::new(name, help), labels).unwrap_or_else(|err| {
-        // No-panic mandate #4: registration can fail (e.g. a duplicate name).
-        // The fallback MUST NOT reuse an empty help — prometheus rejects that
-        // too, so the old `""` here panicked the tokio worker on the first
-        // search (an unregistered-but-usable vec is the correct degradation).
-        error!("failed to register {name} (using unregistered fallback): {err}");
-        CounterVec::new(Opts::new(name, help), labels)
-            .expect("counter descriptor with non-empty help is always valid")
-    })
+    register_counter_vec_safe(name, help, labels)
 }
 
 fn registered_gauge_vec(name: &'static str, help: &'static str, labels: &[&str]) -> GaugeVec {
-    register_gauge_vec!(Opts::new(name, help), labels).unwrap_or_else(|err| {
-        error!("failed to register {name} (using unregistered fallback): {err}");
-        GaugeVec::new(Opts::new(name, help), labels)
-            .expect("gauge descriptor with non-empty help is always valid")
-    })
+    register_gauge_vec_safe(name, help, labels)
 }
 
 lazy_static! {

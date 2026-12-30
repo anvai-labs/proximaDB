@@ -142,7 +142,7 @@ pub struct Pool<T> {
 
 impl<T> Pool<T>
 where
-    T: Send + 'static,
+    T: Default + Send + 'static,
 {
     /// Create a new pool with factory function
     pub fn new<F>(config: PoolConfig, factory: F) -> Self
@@ -318,11 +318,58 @@ where
 
         trace!("🏊 Initialized pool with {} buffers", buffers.len());
     }
+}
 
-    /// Internal method to return buffer to pool
-    #[allow(dead_code)]
-    fn return_buffer(&self, buffer: T) {
-        let mut buffers = self.buffers.lock();
+/// RAII wrapper for pooled items
+pub struct PooledItem<T: Default> {
+    buffer: T,
+    taken: bool,
+    pool: Arc<Mutex<VecDeque<PooledBuffer<T>>>>,
+    stats: Arc<Mutex<PoolStats>>,
+    config: PoolConfig,
+}
+
+impl<T: Default> PooledItem<T> {
+    fn new(
+        buffer: T,
+        pool: Arc<Mutex<VecDeque<PooledBuffer<T>>>>,
+        stats: Arc<Mutex<PoolStats>>,
+        config: PoolConfig,
+    ) -> Self {
+        Self {
+            buffer,
+            taken: false,
+            pool,
+            stats,
+            config,
+        }
+    }
+
+    /// Get mutable reference to the buffer
+    pub fn as_buffer_mut(&mut self) -> &mut T {
+        &mut self.buffer
+    }
+
+    /// Get immutable reference to the buffer
+    pub fn get(&self) -> &T {
+        &self.buffer
+    }
+
+    /// Take ownership of the buffer (breaks pooling)
+    pub fn take(mut self) -> T {
+        self.taken = true;
+        std::mem::take(&mut self.buffer)
+    }
+}
+
+impl<T: Default> Drop for PooledItem<T> {
+    fn drop(&mut self) {
+        if self.taken {
+            return;
+        }
+        let buffer = std::mem::take(&mut self.buffer);
+        // Return buffer to pool with proper stats tracking
+        let mut buffers = self.pool.lock();
 
         if buffers.len() < self.config.max_size {
             buffers.push_back(PooledBuffer::new(buffer));
@@ -331,6 +378,7 @@ where
                 let mut stats = self.stats.lock();
                 stats.total_releases += 1;
                 stats.current_size = buffers.len();
+                stats.outstanding_buffers = stats.outstanding_buffers.saturating_sub(1);
 
                 if buffers.len() > stats.peak_size {
                     stats.peak_size = buffers.len();
@@ -343,6 +391,7 @@ where
             if self.config.enable_stats {
                 let mut stats = self.stats.lock();
                 stats.total_releases += 1;
+                stats.outstanding_buffers = stats.outstanding_buffers.saturating_sub(1);
             }
 
             trace!("🗑️ Pool full, discarding buffer");
@@ -350,111 +399,17 @@ where
     }
 }
 
-/// RAII wrapper for pooled items
-pub struct PooledItem<T> {
-    buffer: Option<T>,
-    pool: Arc<Mutex<VecDeque<PooledBuffer<T>>>>,
-    stats: Arc<Mutex<PoolStats>>,
-    config: PoolConfig,
-}
-
-impl<T> PooledItem<T> {
-    fn new(
-        buffer: T,
-        pool: Arc<Mutex<VecDeque<PooledBuffer<T>>>>,
-        stats: Arc<Mutex<PoolStats>>,
-        config: PoolConfig,
-    ) -> Self {
-        Self {
-            buffer: Some(buffer),
-            pool,
-            stats,
-            config,
-        }
-    }
-
-    /// Get mutable reference to the buffer
-    #[expect(
-        clippy::expect_used,
-        reason = "buffer is always Some for live PooledItem; None only after take()"
-    )]
-    pub fn as_buffer_mut(&mut self) -> &mut T {
-        self.buffer.as_mut().expect("Buffer should be present")
-    }
-
-    /// Get immutable reference to the buffer
-    #[expect(
-        clippy::expect_used,
-        reason = "buffer is always Some for live PooledItem; None only after take()"
-    )]
-    pub fn get(&self) -> &T {
-        self.buffer.as_ref().expect("Buffer should be present")
-    }
-
-    /// Take ownership of the buffer (breaks pooling)
-    #[expect(
-        clippy::expect_used,
-        reason = "buffer is always Some for live PooledItem; None only after take()"
-    )]
-    pub fn take(mut self) -> T {
-        self.buffer.take().expect("Buffer should be present")
-    }
-}
-
-impl<T> Drop for PooledItem<T> {
-    fn drop(&mut self) {
-        if let Some(buffer) = self.buffer.take() {
-            // Return buffer to pool with proper stats tracking
-            let mut buffers = self.pool.lock();
-
-            if buffers.len() < self.config.max_size {
-                buffers.push_back(PooledBuffer::new(buffer));
-
-                if self.config.enable_stats {
-                    let mut stats = self.stats.lock();
-                    stats.total_releases += 1;
-                    stats.current_size = buffers.len();
-                    stats.outstanding_buffers = stats.outstanding_buffers.saturating_sub(1);
-
-                    if buffers.len() > stats.peak_size {
-                        stats.peak_size = buffers.len();
-                    }
-                }
-
-                trace!("🔄 Buffer returned to pool, {} total", buffers.len());
-            } else {
-                // Pool is full, discard buffer
-                if self.config.enable_stats {
-                    let mut stats = self.stats.lock();
-                    stats.total_releases += 1;
-                    stats.outstanding_buffers = stats.outstanding_buffers.saturating_sub(1);
-                }
-
-                trace!("🗑️ Pool full, discarding buffer");
-            }
-        }
-    }
-}
-
-impl<T> std::ops::Deref for PooledItem<T> {
+impl<T: Default> std::ops::Deref for PooledItem<T> {
     type Target = T;
 
-    #[expect(
-        clippy::expect_used,
-        reason = "Deref cannot return Result; buffer always Some for live PooledItem"
-    )]
     fn deref(&self) -> &Self::Target {
-        self.buffer.as_ref().expect("Buffer should be present")
+        &self.buffer
     }
 }
 
-impl<T> std::ops::DerefMut for PooledItem<T> {
-    #[expect(
-        clippy::expect_used,
-        reason = "DerefMut cannot return Result; buffer always Some for live PooledItem"
-    )]
+impl<T: Default> std::ops::DerefMut for PooledItem<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.buffer.as_mut().expect("Buffer should be present")
+        &mut self.buffer
     }
 }
 
