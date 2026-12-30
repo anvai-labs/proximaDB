@@ -265,14 +265,14 @@ fn log_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
-/// Every engine, each way to end, and what three starts after it see.
-fn check(test: &str, ends: &[&str]) {
+/// The engines of `engines`, each way to end, and what three starts after it see.
+fn check(test: &str, engines: &[&str], ends: &[&str]) {
     if let Ok(role) = std::env::var(ROLE) {
         return act(&role);
     }
     let kept = "Ok(1) Ok(2) Ok(2)";
     let mut wrong = Vec::new();
-    for engine in ENGINES {
+    for engine in engines {
         for end in ends {
             let (_dir, path) = data_dir();
             for start in 0..=3 {
@@ -287,45 +287,84 @@ fn check(test: &str, ends: &[&str]) {
     assert!(wrong.is_empty(), "want {kept}\n{}", wrong.join("\n"));
 }
 
+/// One test for each engine: the CI profile kills a test after six minutes, and each of these
+/// starts sixteen processes.
+const ENDS_UNFLUSHED: [&str; 4] = ["closed", "dropped", "killed", "reopened"];
+
 #[test]
-fn unflushed_vectors_survive() {
+fn unflushed_vectors_survive_sst() {
+    check("unflushed_vectors_survive_sst", &["sst"], &ENDS_UNFLUSHED);
+}
+
+#[test]
+fn unflushed_vectors_survive_helix() {
     check(
-        "unflushed_vectors_survive",
-        &["closed", "dropped", "killed", "reopened"],
+        "unflushed_vectors_survive_helix",
+        &["helix"],
+        &ENDS_UNFLUSHED,
     );
 }
 
 #[test]
+fn unflushed_vectors_survive_nova() {
+    check("unflushed_vectors_survive_nova", &["nova"], &ENDS_UNFLUSHED);
+}
+
+#[test]
 fn a_flushed_collection_survives_every_start() {
-    check("a_flushed_collection_survives_every_start", &["flushed"]);
+    check(
+        "a_flushed_collection_survives_every_start",
+        &ENGINES,
+        &["flushed"],
+    );
 }
 
 /// The log also holds updates and deletes, and a replay may be cut off: every later start
 /// has each row once, with its last value, and no deleted row.
-#[test]
-fn updates_and_deletes_survive_a_replay_that_was_cut_off() {
-    let test = "updates_and_deletes_survive_a_replay_that_was_cut_off";
+fn cut_off_replays(test: &str, engine: &str) {
     if let Ok(role) = std::env::var(ROLE) {
         return act(&role);
     }
     let kept = r#"["v0=0.9", "v2=0.5", "v3=0.7"] ["v0", "v2", "v3"] false"#;
     let mut wrong = Vec::new();
-    for engine in ENGINES {
-        for end in ["changed", "changed_after_flush"] {
-            for stop in ["after_materialize", "after_mark_flushed"] {
-                let (_dir, path) = data_dir();
-                for start in 0..=3 {
-                    let what = if start == 0 { end } else { "rows" };
-                    let stop = if start == 1 { stop } else { "" };
-                    let seen = run_with(test, format!("{what}:{engine}:{path}"), stop);
-                    if seen != kept {
-                        wrong.push(format!("{engine}, {end}, start {start} {stop}: {seen}"));
-                    }
+    for end in ["changed", "changed_after_flush"] {
+        for stop in ["after_materialize", "after_mark_flushed"] {
+            let (_dir, path) = data_dir();
+            for start in 0..=3 {
+                let what = if start == 0 { end } else { "rows" };
+                let stop = if start == 1 { stop } else { "" };
+                let seen = run_with(test, format!("{what}:{engine}:{path}"), stop);
+                if seen != kept {
+                    wrong.push(format!("{engine}, {end}, start {start} {stop}: {seen}"));
                 }
             }
         }
     }
     assert!(wrong.is_empty(), "want {kept}\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn updates_and_deletes_survive_a_replay_that_was_cut_off_sst() {
+    cut_off_replays(
+        "updates_and_deletes_survive_a_replay_that_was_cut_off_sst",
+        "sst",
+    );
+}
+
+#[test]
+fn updates_and_deletes_survive_a_replay_that_was_cut_off_helix() {
+    cut_off_replays(
+        "updates_and_deletes_survive_a_replay_that_was_cut_off_helix",
+        "helix",
+    );
+}
+
+#[test]
+fn updates_and_deletes_survive_a_replay_that_was_cut_off_nova() {
+    cut_off_replays(
+        "updates_and_deletes_survive_a_replay_that_was_cut_off_nova",
+        "nova",
+    );
 }
 
 /// Two databases that one process has open keep their own rows, while it runs and after it
@@ -477,6 +516,16 @@ fn a_replay_counts_the_rows_it_applied() {
     }
 }
 
+/// A child process that is killed when it is dropped.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A follower does not apply the leader's log. It becomes the leader when it is opened again
 /// after the leader died, and that open applies the log.
 #[test]
@@ -489,13 +538,16 @@ fn a_follower_that_becomes_the_leader_applies_the_log() {
     }
     for engine in ENGINES {
         let (_dir, path) = data_dir();
-        let mut leader = std::process::Command::new(std::env::current_exe().expect("this test"))
-            .args([test, "--exact", "--nocapture"])
-            .env(ROLE, format!("member:{engine}:{path}"))
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("the leader runs");
-        let said = std::io::BufReader::new(leader.stdout.take().expect("its output"));
+        // Killed when it goes out of scope, also when an assertion before the end fails.
+        let mut leader = Killed(
+            std::process::Command::new(std::env::current_exe().expect("this test"))
+                .args([test, "--exact", "--nocapture"])
+                .env(ROLE, format!("member:{engine}:{path}"))
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("the leader runs"),
+        );
+        let said = std::io::BufReader::new(leader.0.stdout.take().expect("its output"));
         let line = said
             .lines()
             .map_while(Result::ok)
@@ -503,8 +555,7 @@ fn a_follower_that_becomes_the_leader_applies_the_log() {
         let member = || run(test, format!("member:look:{path}"));
         let follower = member();
         let log = log_files(path.as_ref());
-        leader.kill().expect("the leader is killed");
-        leader.wait().expect("the leader ended");
+        drop(leader);
         assert!(
             line.as_deref()
                 .is_some_and(|line| line.ends_with("writes=true Ok(1) Ok(2) Ok(2) []")),

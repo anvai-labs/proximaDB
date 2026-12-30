@@ -113,6 +113,9 @@ Some callers need the leaving out: a flush of all collections goes on with the o
 read. Recovery needs a second form that returns the error, with a test that injects one failed
 read.
 
+The same list is empty when the default catalog is not set or cannot be read at all: the open of
+an embedded directory then replays nothing and succeeds, as the start of a server did before.
+
 The list of graphs has the same gap: `GraphCollectionService` warns and starts with the graphs
 it has when the catalog cannot list them, or when the older `graph_collections.json` cannot be
 read. That file only matters for a server older than the catalog's list of graphs, and this

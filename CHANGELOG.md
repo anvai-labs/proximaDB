@@ -10,6 +10,7 @@ left of the log: the graph has its writes since the last checkpoint, not the one
 the two apart. [What to do when a WAL file cannot be read](docs/04-operations/unreadable-wal.md#a-graphs-snapshot)
 says not to move or delete a snapshot. Checkpoints are on with `PROXIMADB_GRAPH_CANONICAL_REPLAY_SCOPE`, which the
 Python package sets for a server it starts (TD-WAL-7).
+
 **Known limit (embedded library):** two databases that one process has open at the same time do
 not keep their rows apart. What the first acknowledges after the second is opened is in the second's
 folder at the next start. Keep one database open in a process. The Python package `proximadb_sdk`
@@ -47,6 +48,7 @@ strings. Scans were right.
 
 **Fixed (SST):** the smallest 64-bit integer (-9223372036854775808) in a column declared `integer`
 became NULL when its row was written to a file.
+
 **Fixed (embedded library):** vectors that `insert` had acknowledged and that were not flushed
 were not there when the directory was opened again. An open for writing applies them now, with
 the updates and deletes in the log, before it accepts a write. The Python `close()` flushes, so
@@ -54,6 +56,11 @@ it happened after a kill, and in Rust also after `close()` or a drop. A read-onl
 follower does not apply the log; it logs a warning, and `unapplied_collections()` names the
 collections. A log file that cannot be read stops the open with an error that names it, as it
 stops the server.
+
+**Fixed (embedded library):** `ALTER TABLE … ADD COLUMN` with a `DEFAULT` answered success and
+left the rows that were there `NULL`, and a `UNIQUE` added with it was not checked against them.
+The rows are filled and checked now, as over the PostgreSQL protocol: a `UNIQUE` that they would
+break is refused and adds no column.
 
 **Fixed (damaged segments):** a compaction merged a segment that had a damaged row block
 without the rows of that block, and then deleted it. A read of such a segment left those rows
