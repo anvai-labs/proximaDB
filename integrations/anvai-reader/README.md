@@ -2,8 +2,8 @@
 
 This optional Rust package attaches one already authorized, committed
 Iceberg run to ProximaDB's native `ExecutionOperator` and `Pipeline`. It
-pins pgdatalake-core at 15ebbaefec0888642dfc7d902f3f49abb2e08db5
-(`origin/lakehouse-dev`, #792). It builds
+pins pgdatalake-core at 4f4738af5273e2d8f661969927212a4e630c41dc
+(`origin/lakehouse-dev`, #800). It builds
 as a separate workspace so ordinary ProximaDB and server builds do not
 download the PostgreSQL source tree.
 
@@ -270,7 +270,7 @@ provider abort latency or safe replay of an already published result.
 
 ## Recovering a recorded S3 validator sidecar
 
-A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/15ebbaefec0888642dfc7d902f3f49abb2e08db5/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
+A blocking host can enforce [sidecar v1](https://github.com/anvai-labs/pgdatalake/blob/4f4738af5273e2d8f661969927212a4e630c41dc/specs/lakehouse/23-reader-reuse.md#recovering-recorded-s3-evidence--2026-12-14)
 on either REST or identified direct S3. On publication, persist the
 encoded bytes before committing their SHA-256 with the winning run and
 alias, principal, route, generation and policy in the trusted run store.
@@ -327,7 +327,7 @@ to a cache owner. Only an enrollment that enforces immutable keys can
 omit the requirement. Never infer that policy from an absent map.
 
 Use the reader's
-[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/15ebbaefec0888642dfc7d902f3f49abb2e08db5/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
+[`S3DataValidators` contract](https://github.com/anvai-labs/pgdatalake/blob/4f4738af5273e2d8f661969927212a4e630c41dc/specs/lakehouse/23-reader-reuse.md#recorded-s3-data-validators).
 The host authenticates the proof independently at publication, budgets
 its file map and keeps it across restarts. Never reconstruct it from a
 fresh HEAD or the cache. Bound acquisition and decoding before building
@@ -550,9 +550,9 @@ Close the pool before joining threads. Close signals all assigned jobs
 and rejects late starts. The adapter checks a parked token every 25 ms.
 In-flight reads and host callbacks still require cooperative cancellation.
 
-The two locked workspaces pin pgdatalake `15ebbaefec0` (`origin/lakehouse-dev`, #792). The local #475 → #544 → #475 recovery check used ProximaDB
+The two locked workspaces pin pgdatalake `4f4738af527` (`origin/lakehouse-dev`, #800). The local #475 → #544 → #475 recovery check used ProximaDB
 `fd7a38c814b` as the rollback target. It has not been run for #544 → #624,
-#624 → #788, or #788 → #792, and CI does not run it. The Linux Iceberg fixture uses `ctrlstep-graph = "=0.0.3"`
+#624 → #788, #788 → #792, or #792 → #800, and CI does not run it. The Linux Iceberg fixture uses `ctrlstep-graph = "=0.0.3"`
 to release a join after both consumers accept EOF. The reader itself
 also depends on that crate since #560, for a module this adapter does
 not call. Neither the workflow service nor a global thread pool is
