@@ -89,6 +89,79 @@ async fn wal_dml(manager: &Arc<CatalogManager>, wal_path: &std::path::Path) -> D
     )
 }
 
+/// Holds the lock of the table `t`, lets an `ALTER TABLE ... ADD COLUMN d INT DEFAULT 5` and then
+/// `write` arrive behind it, and lets both run. Returns the service and how many rows `write` changed.
+async fn behind_an_alter_table(
+    root: &std::path::Path,
+    write: &str,
+) -> (Arc<DmlService>, anyhow::Result<u64>) {
+    let (manager, _) = catalog_with_default_namespace(root).await;
+    let dml = Arc::new(wal_dml(&manager, &root.join("rows.wal")).await);
+    let ddl = DdlService::new(manager.clone()).with_record_store(dml.record_store());
+    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+    let parse_ddl = |sql: &str| parser.parse_ddl(sql).expect(sql).expect(sql);
+    let parse_dml = |sql: &str| parser.parse_dml(sql).expect(sql).expect(sql);
+    ddl.execute(parse_ddl("CREATE TABLE t (id TEXT PRIMARY KEY, c TEXT)"))
+        .await
+        .expect("create");
+    dml.execute(parse_dml("INSERT INTO t (id, c) VALUES ('a', 'x')"))
+        .await
+        .expect("insert");
+
+    let writer = dml.lock_table_for_ddl("t", None).await.expect("the lock");
+    // As the REST and gRPC surfaces run a DDL statement: the table locked, then the statement.
+    let alter = tokio::spawn({
+        let (dml, statement) = (
+            dml.clone(),
+            parse_ddl("ALTER TABLE t ADD COLUMN d INT DEFAULT 5"),
+        );
+        async move {
+            let _lock = dml.lock_table_for_ddl("t", None).await.expect("the lock");
+            ddl.execute(statement).await.expect("alter");
+        }
+    });
+    // The waiters of the lock are served in the order in which they arrived.
+    let pause = std::time::Duration::from_millis(300);
+    tokio::time::sleep(pause).await;
+    let second = tokio::spawn({
+        let (dml, statement) = (dml.clone(), parse_dml(write));
+        async move {
+            dml.execute(statement)
+                .await
+                .map(|result| result.rows_affected)
+        }
+    });
+    tokio::time::sleep(pause).await;
+    assert!(!alter.is_finished(), "the ALTER did not wait");
+    assert!(!second.is_finished(), "{write} did not wait");
+    drop(writer);
+    alter.await.expect("the task");
+    let changed = second.await.expect("the task");
+    (dml, changed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_that_waited_for_an_alter_table_keeps_the_added_column() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (dml, changed) =
+        behind_an_alter_table(temp_dir.path(), "UPDATE t SET c = 'z' WHERE id = 'a'").await;
+    assert_eq!(changed.expect("update"), 1);
+    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+    let filled = parser
+        .parse_dml("UPDATE t SET c = 'y' WHERE d = 5")
+        .expect("parse")
+        .expect("dml");
+    let found = dml.execute(filled).await.expect("update").rows_affected;
+    assert_eq!(found, 1, "the row lost the value that the ALTER gave it");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_that_waited_for_an_alter_table_sees_the_added_column() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (_, changed) = behind_an_alter_table(temp_dir.path(), "DELETE FROM t WHERE d = 5").await;
+    assert_eq!(changed.expect("delete"), 1);
+}
+
 /// TD-OLAP-6: explicit `cluster_key` property wins; else the first
 /// DATE/TIMESTAMP column. (The NULLs-last order is the sort's:
 /// `materialize_stream::tests::the_sort_spills_past_its_budget_and_orders_nulls_last`.)
