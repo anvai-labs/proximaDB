@@ -2129,11 +2129,9 @@ mod tests {
         (dir, db)
     }
 
-    /// An `ALTER TABLE` rewrites the rows of its table, so it waits for a writer of the table and
-    /// a writer waits with it, as in the server: nothing is written between its read and its
-    /// write of a row.
-    #[test]
-    fn an_alter_table_waits_for_a_writer_of_the_table() {
+    /// Holds the lock that a write of the table `t` holds while `alter` and then `write` arrive
+    /// on other threads: both wait. Returns the rows once both have run.
+    fn behind_a_writer(alter: &str, write: &str) -> serde_json::Value {
         let (_dir, db) = a_new_database();
         let run = |sql: &str| {
             db.execute_sql(sql, None, None)
@@ -2143,7 +2141,6 @@ mod tests {
         run("CREATE TABLE t (id TEXT PRIMARY KEY, c TEXT, v VECTOR(2))").expect("create");
         run("INSERT INTO t (id, c, v) VALUES ('a', 'x', '[1,0]')").expect("insert");
 
-        // The lock that a write of the table holds while it writes.
         let writer = db.runtime.block_on(async {
             let tenant = proximadb::storage::tenant::context::TenantContext::for_tenant_id(
                 db.lookup_tenant(),
@@ -2158,25 +2155,41 @@ mod tests {
             .expect("a table to lock")
         });
         std::thread::scope(|scope| {
-            let alter = scope.spawn(|| run("ALTER TABLE t ADD COLUMN d INT DEFAULT 5"));
-            let update = scope.spawn(|| run("UPDATE t SET c = 'z' WHERE id = 'a'"));
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            assert!(
-                !alter.is_finished(),
-                "the ALTER did not wait for the writer"
-            );
-            assert!(
-                !update.is_finished(),
-                "the UPDATE did not wait for the writer"
-            );
+            // The waiters of the lock are served in the order in which they arrived.
+            let pause = std::time::Duration::from_secs(1);
+            let first = scope.spawn(|| run(alter));
+            std::thread::sleep(pause);
+            let second = scope.spawn(|| run(write));
+            std::thread::sleep(pause);
+            assert!(!first.is_finished(), "{alter} did not wait for the writer");
+            assert!(!second.is_finished(), "{write} did not wait for the writer");
             drop(writer);
-            alter.join().expect("the thread").expect("alter");
-            update.join().expect("the thread").expect("update");
+            first.join().expect("the thread").expect(alter);
+            second.join().expect("the thread").expect(write);
         });
-        assert_eq!(
-            run("SELECT id, c, d FROM t ORDER BY id").expect("select"),
-            serde_json::json!([{"id": "a", "c": "z", "d": 5}])
+        run("SELECT * FROM t ORDER BY id").expect("select")
+    }
+
+    /// An `ALTER TABLE` rewrites the rows of its table, so it waits for a writer of the table and
+    /// a writer waits with it, as in the server: nothing is written between its read and its
+    /// write of a row, and a write that waited goes by the table as the `ALTER` left it.
+    #[test]
+    fn an_update_that_waited_for_an_alter_table_keeps_the_filled_column() {
+        let rows = behind_a_writer(
+            "ALTER TABLE t ADD COLUMN d INT DEFAULT 5",
+            "UPDATE t SET c = 'z' WHERE id = 'a'",
         );
+        assert_eq!(rows[0]["c"], "z", "{rows}");
+        assert_eq!(rows[0]["d"], 5, "{rows}");
+    }
+
+    #[test]
+    fn a_delete_that_waited_for_an_alter_table_sees_the_added_column() {
+        let rows = behind_a_writer(
+            "ALTER TABLE t ADD COLUMN d INT DEFAULT 5",
+            "DELETE FROM t WHERE d = 5",
+        );
+        assert_eq!(rows, serde_json::json!([]), "{rows}");
     }
 
     /// `ALTER TABLE ... ADD COLUMN ... DEFAULT` fills the rows that are there, and a `UNIQUE`
