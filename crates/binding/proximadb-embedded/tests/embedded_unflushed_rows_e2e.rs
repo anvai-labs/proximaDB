@@ -208,7 +208,8 @@ fn run(test: &str, role: String) -> String {
 /// `stop`: where a replay of this process ends as if the process had died there.
 fn run_with(test: &str, role: String, stop: &str) -> String {
     let child = std::process::Command::new(std::env::current_exe().expect("this test"))
-        .args([test, "--exact", "--nocapture"])
+        // `--include-ignored`: a child of a test marked as not run does the work too.
+        .args([test, "--exact", "--nocapture", "--include-ignored"])
         .env(ROLE, &role)
         .env("PROXIMADB_TEST_RECOVERY_CRASH_POINT", stop)
         .output()
