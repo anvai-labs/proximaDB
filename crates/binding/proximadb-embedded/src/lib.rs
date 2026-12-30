@@ -4576,7 +4576,14 @@ impl EmbeddedProximaDB {
                 let result = self
                     .runtime
                     .block_on(async {
+                        // The rows of a table are part of its DDL (a column filled or
+                        // checked), so the service gets the record store, as the server's does.
+                        let dml_service = proximadb::services::DmlService::new(
+                            catalog_manager.clone(),
+                            self.shared_services.vector_operations_service.clone(),
+                        );
                         let ddl_service = proximadb::services::DdlService::new(catalog_manager)
+                            .with_record_store(dml_service.record_store())
                             .with_collections(self.shared_services.collection_service.clone());
                         Ok::<_, anyhow::Error>(
                             ddl_service
