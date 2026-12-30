@@ -1618,6 +1618,68 @@ mod tests {
     }
 
     #[test]
+    fn close_writes_the_manifest_before_the_folder_is_given_up() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let config = EmbeddedConfig::for_low_memory(temp_dir.path().to_string_lossy().as_ref());
+        let db = EmbeddedProximaDB::new(config.clone()).expect("open");
+        db.create_collection("manifest_on_close_col", 4, None)
+            .expect("create");
+        let records = (0..3)
+            .map(|i| make_test_record(&format!("r{i:02}"), 100 + i as i64))
+            .collect();
+        db.insert_proxima_records("manifest_on_close_col", records)
+            .expect("insert");
+        // The handle outlives its close, and the worker that writes the manifest with it.
+        db.close();
+
+        // The manifest is written behind the writes, every 100 ms. Without the drain at
+        // close, the entry of the insert is still in the worker's batch here: the next open
+        // of the folder would make its manifest from an empty listing, start at LSN 1, and
+        // the segment the worker writes meanwhile would take the name of the one the replay
+        // of that open enters (TD-EMB-5).
+        let folder = temp_dir.path().join("manifest");
+        let segments: Vec<std::path::PathBuf> = std::fs::read_dir(&folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let name = path
+                    .file_name()
+                    .map_or(String::new(), |name| name.to_string_lossy().into_owned());
+                name.starts_with("manifest_") && name.ends_with(".jsonl")
+            })
+            .collect();
+        let entries: usize = segments
+            .iter()
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .map(|text| text.lines().filter(|line| !line.is_empty()).count())
+            .sum();
+        assert!(
+            entries >= 1,
+            "the entry of the insert is not in a segment on disk at close: {segments:?}"
+        );
+
+        // The next open of the folder reads that segment back and numbers after it.
+        let reopened = EmbeddedProximaDB::new(config).expect("reopen");
+        let next_lsn = reopened.runtime.block_on(async {
+            reopened
+                .wal_context
+                .manifest_service()
+                .expect("the manifest of the reopened database")
+                .lsn_allocator()
+                .current()
+                .await
+        });
+        assert!(
+            next_lsn >= 2,
+            "the manifest of the reopened database numbers from {next_lsn}, not after the \
+             segment it found"
+        );
+        reopened.close();
+    }
+
+    #[test]
     fn test_scan_records_rejects_stale_cursor() {
         use proximadb::services::scan_cursor::ScanCursor;
         let (db, _td) = build_test_db();
