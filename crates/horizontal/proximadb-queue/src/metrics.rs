@@ -3,47 +3,85 @@
 //! server's metrics aggregator.
 
 use once_cell::sync::Lazy;
-use prometheus::{
-    HistogramVec, IntCounterVec, IntGaugeVec, register_histogram_vec, register_int_counter_vec,
-    register_int_gauge_vec,
-};
+use prometheus::{HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts};
+
+/// Construct a metric from compile-time-constant descriptor fields and register
+/// it into the process-default Prometheus registry. If registration fails (e.g.
+/// duplicate registration in a multi-instance test), log a warning and return
+/// the unregistered metric handle instead of panicking.
+fn register_or_unregistered<T: prometheus::core::Collector + Clone + 'static>(
+    name: &'static str,
+    metric: prometheus::Result<T>,
+) -> T {
+    // prometheus 0.14 exposes no infallible MetricVec constructor; the public
+    // `Lazy<MetricVec>` statics below are pinned by integration tests, so a
+    // single helper concentrates the compile-time-valid descriptor check while
+    // eliminating the duplicate-registration panic.
+    let metric = metric.expect("compile-time constant queue metric descriptor is valid");
+    if let Err(err) = prometheus::register(Box::new(metric.clone())) {
+        tracing::warn!(
+            metric = name,
+            error = %err,
+            "failed to register queue metric (using unregistered fallback)"
+        );
+    }
+    metric
+}
 
 pub static QUEUE_DEPTH: Lazy<IntGaugeVec> = Lazy::new(|| {
-    register_int_gauge_vec!(
+    register_or_unregistered(
         "proximadb_queue_depth",
-        "Current depth of the memory tier per (topic, partition).",
-        &["topic", "partition"]
+        IntGaugeVec::new(
+            Opts::new(
+                "proximadb_queue_depth",
+                "Current depth of the memory tier per (topic, partition).",
+            ),
+            &["topic", "partition"],
+        ),
     )
-    .expect("metric registration")
 });
 
 pub static QUEUE_SEND_LATENCY_MS: Lazy<HistogramVec> = Lazy::new(|| {
-    register_histogram_vec!(
+    register_or_unregistered(
         "proximadb_queue_send_latency_ms",
-        "Latency from Producer::send to receipt return (includes fsync in Strict mode).",
-        &["topic", "sync_mode"],
-        vec![0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0]
+        HistogramVec::new(
+            HistogramOpts::new(
+                "proximadb_queue_send_latency_ms",
+                "Latency from Producer::send to receipt return (includes fsync in Strict mode).",
+            )
+            .buckets(vec![
+                0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0,
+            ]),
+            &["topic", "sync_mode"],
+        ),
     )
-    .expect("metric registration")
 });
 
 pub static QUEUE_BACKPRESSURE: Lazy<IntCounterVec> = Lazy::new(|| {
-    register_int_counter_vec!(
+    register_or_unregistered(
         "proximadb_queue_backpressure_total",
-        "Backpressure events by topic + severity.",
-        &["topic", "severity"]
+        IntCounterVec::new(
+            Opts::new(
+                "proximadb_queue_backpressure_total",
+                "Backpressure events by topic + severity.",
+            ),
+            &["topic", "severity"],
+        ),
     )
-    .expect("metric registration")
 });
 
 pub static QUEUE_FSYNC_BATCH_SIZE: Lazy<HistogramVec> = Lazy::new(|| {
-    register_histogram_vec!(
+    register_or_unregistered(
         "proximadb_queue_fsync_batch_size",
-        "Number of messages amortized per group-commit fsync.",
-        &["topic", "partition"],
-        vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0]
+        HistogramVec::new(
+            HistogramOpts::new(
+                "proximadb_queue_fsync_batch_size",
+                "Number of messages amortized per group-commit fsync.",
+            )
+            .buckets(vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0]),
+            &["topic", "partition"],
+        ),
     )
-    .expect("metric registration")
 });
 
 #[cfg(test)]

@@ -15,40 +15,36 @@ use tracing::error;
 // error never panics at startup — matches the single sanctioned fallback site
 // in `crate::metrics::consumption_metrics`.
 use lazy_static::lazy_static;
-use prometheus::{
-    IntCounter, IntCounterVec, IntGauge, Opts, register_int_counter, register_int_counter_vec,
-    register_int_gauge,
-};
+use prometheus::{IntCounter, IntCounterVec, IntGauge, Opts};
+use proximadb_metrics::register_int_gauge_safe;
 
-// Static metric registration is infallible / fail-fast at startup (mirrors
-// `crate::metrics::consumption_metrics`); the fallback `.unwrap()` constructs a
-// fresh metric from always-valid Opts, so it cannot panic.
-#[allow(clippy::unwrap_used)]
 fn registered_int_counter_vec(
     name: &'static str,
     help: &'static str,
     labels: &[&str],
-) -> IntCounterVec {
-    register_int_counter_vec!(Opts::new(name, help), labels).unwrap_or_else(|err| {
-        error!("failed to register {}: {}", name, err);
-        IntCounterVec::new(Opts::new(name, ""), labels).unwrap()
-    })
+) -> Option<IntCounterVec> {
+    let counter = match IntCounterVec::new(Opts::new(name, help), labels) {
+        Ok(c) => c,
+        Err(err) => {
+            error!("failed to construct {}: {}", name, err);
+            return None;
+        }
+    };
+    if let Err(err) = prometheus::register(Box::new(counter.clone())) {
+        error!(
+            "failed to register {} (using unregistered fallback): {}",
+            name, err
+        );
+    }
+    Some(counter)
 }
 
-#[allow(clippy::unwrap_used)]
 fn registered_int_counter(name: &'static str, help: &'static str) -> IntCounter {
-    register_int_counter!(Opts::new(name, help)).unwrap_or_else(|err| {
-        error!("failed to register {}: {}", name, err);
-        IntCounter::with_opts(Opts::new(name, "")).unwrap()
-    })
+    crate::metrics::operational_metrics::counter(name, help)
 }
 
-#[allow(clippy::unwrap_used)]
 fn registered_int_gauge(name: &'static str, help: &'static str) -> IntGauge {
-    register_int_gauge!(Opts::new(name, help)).unwrap_or_else(|err| {
-        error!("failed to register {}: {}", name, err);
-        IntGauge::with_opts(Opts::new(name, "")).unwrap()
-    })
+    register_int_gauge_safe(name, help)
 }
 
 lazy_static! {
@@ -56,7 +52,7 @@ lazy_static! {
     /// `hits / (hits + misses)` ratio is the operator's cache-effectiveness
     /// signal — the thing the SIFT1M hot-vs-cold re-run (TD-cache Phase 2)
     /// needs to be measurable instead of inferred from latency alone.
-    pub static ref CACHE_HITS_TOTAL: IntCounterVec = registered_int_counter_vec(
+    pub static ref CACHE_HITS_TOTAL: Option<IntCounterVec> = registered_int_counter_vec(
         "proximadb_cache_hits_total",
         "Cache hits by tier (l1/l2/l3)",
         &["tier"],
@@ -151,9 +147,9 @@ impl StorageCacheMetrics {
             CacheTier::L3 => self.l3_hits.fetch_add(1, Ordering::Relaxed),
         };
         self.gets.fetch_add(1, Ordering::Relaxed);
-        CACHE_HITS_TOTAL
-            .with_label_values(&[cache_tier_str(tier)])
-            .inc();
+        if let Some(hits) = CACHE_HITS_TOTAL.as_ref() {
+            hits.with_label_values(&[cache_tier_str(tier)]).inc();
+        }
     }
 
     pub fn record_miss(&self) {

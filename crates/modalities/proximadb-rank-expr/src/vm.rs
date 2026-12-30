@@ -14,9 +14,14 @@ use crate::bytecode::{Code, Op};
 use proximadb_rank_core::{DocHandle, FeatureExecutor, FeatureLookup, ScoreCtx};
 use smallvec::SmallVec;
 
-/// Run the bytecode and return the final stack value. Panics if the
-/// program is malformed (e.g. underflow or wrong arity at emit-time —
-/// both are lowering bugs, not user input).
+/// Run the bytecode and return the final stack value.
+///
+/// Well-formed bytecode emitted by [`crate::lowering::lower`] cannot underflow
+/// the operand stack. If a caller hand-constructs malformed bytecode that
+/// underflows or leaves the stack empty, this returns [`f32::NAN`] (and trips a
+/// `debug_assert!` in debug/test builds) rather than panicking a worker thread.
+/// Callers needing an explicit error on malformed bytecode can use
+/// [`try_execute`].
 pub fn execute(
     code: &Code,
     sub_features: &mut [Box<dyn FeatureExecutor>],
@@ -24,6 +29,29 @@ pub fn execute(
     lookup: &mut dyn FeatureLookup,
     ctx: &mut ScoreCtx<'_>,
 ) -> f32 {
+    match try_execute(code, sub_features, doc, lookup, ctx) {
+        Some(score) => score,
+        None => {
+            debug_assert!(
+                false,
+                "ranking expression VM stack underflow or empty result — lowering bug"
+            );
+            f32::NAN
+        }
+    }
+}
+
+/// Fallible bytecode interpreter returning `None` if the program underflows
+/// the operand stack, references an out-of-bounds sub-feature, or terminates
+/// with an empty stack.
+#[inline(always)]
+pub fn try_execute(
+    code: &Code,
+    sub_features: &mut [Box<dyn FeatureExecutor>],
+    doc: DocHandle,
+    lookup: &mut dyn FeatureLookup,
+    ctx: &mut ScoreCtx<'_>,
+) -> Option<f32> {
     // SmallVec inline capacity sized to cover typical R-3 expressions.
     // The bench gate in R-3 §6.4 (`vm_no_alloc_per_doc`) asserts this stays
     // in steady state.
@@ -35,35 +63,37 @@ pub fn execute(
         match op {
             Op::PushConst(v) => stack.push(v),
             Op::PushSubFeature(idx) => {
-                let v = sub_features[idx as usize].execute(doc, lookup, ctx);
+                let v = sub_features
+                    .get_mut(idx as usize)?
+                    .execute(doc, lookup, ctx);
                 stack.push(v);
             }
-            Op::Add => binop(&mut stack, |a, b| a + b),
-            Op::Sub => binop(&mut stack, |a, b| a - b),
-            Op::Mul => binop(&mut stack, |a, b| a * b),
-            Op::Div => binop(&mut stack, |a, b| a / b),
-            Op::Pow => binop(&mut stack, |a, b| a.powf(b)),
+            Op::Add => binop(&mut stack, |a, b| a + b)?,
+            Op::Sub => binop(&mut stack, |a, b| a - b)?,
+            Op::Mul => binop(&mut stack, |a, b| a * b)?,
+            Op::Div => binop(&mut stack, |a, b| a / b)?,
+            Op::Pow => binop(&mut stack, |a, b| a.powf(b))?,
             Op::Neg => {
-                let v = stack.pop().expect("vm underflow at Neg");
+                let v = stack.pop()?;
                 stack.push(-v);
             }
-            Op::Min => binop(&mut stack, f32::min),
-            Op::Max => binop(&mut stack, f32::max),
+            Op::Min => binop(&mut stack, f32::min)?,
+            Op::Max => binop(&mut stack, f32::max)?,
             Op::Clamp => {
-                let hi = stack.pop().expect("vm underflow at Clamp[hi]");
-                let lo = stack.pop().expect("vm underflow at Clamp[lo]");
-                let v = stack.pop().expect("vm underflow at Clamp[val]");
+                let hi = stack.pop()?;
+                let lo = stack.pop()?;
+                let v = stack.pop()?;
                 stack.push(v.clamp(lo, hi));
             }
-            Op::Abs => unary(&mut stack, f32::abs),
-            Op::Sqrt => unary(&mut stack, f32::sqrt),
-            Op::Log => unary(&mut stack, f32::ln),
-            Op::Exp => unary(&mut stack, f32::exp),
-            Op::Sigmoid => unary(&mut stack, |x| 1.0 / (1.0 + (-x).exp())),
-            Op::Relu => unary(&mut stack, |x| x.max(0.0)),
-            Op::Tanh => unary(&mut stack, f32::tanh),
+            Op::Abs => unary(&mut stack, f32::abs)?,
+            Op::Sqrt => unary(&mut stack, f32::sqrt)?,
+            Op::Log => unary(&mut stack, f32::ln)?,
+            Op::Exp => unary(&mut stack, f32::exp)?,
+            Op::Sigmoid => unary(&mut stack, |x| 1.0 / (1.0 + (-x).exp()))?,
+            Op::Relu => unary(&mut stack, |x| x.max(0.0))?,
+            Op::Tanh => unary(&mut stack, f32::tanh)?,
             Op::JumpIfZero(target) => {
-                let cond = stack.pop().expect("vm underflow at JumpIfZero");
+                let cond = stack.pop()?;
                 // Non-zero (including NaN) = truthy → fall through to then.
                 if cond == 0.0 {
                     pc = target as usize;
@@ -74,20 +104,22 @@ pub fn execute(
             }
         }
     }
-    stack.pop().expect("vm produced empty stack — lowering bug")
+    stack.pop()
 }
 
 #[inline(always)]
-fn binop(stack: &mut SmallVec<[f32; 32]>, f: impl FnOnce(f32, f32) -> f32) {
-    let b = stack.pop().expect("vm underflow at binop[rhs]");
-    let a = stack.pop().expect("vm underflow at binop[lhs]");
+fn binop(stack: &mut SmallVec<[f32; 32]>, f: impl FnOnce(f32, f32) -> f32) -> Option<()> {
+    let b = stack.pop()?;
+    let a = stack.pop()?;
     stack.push(f(a, b));
+    Some(())
 }
 
 #[inline(always)]
-fn unary(stack: &mut SmallVec<[f32; 32]>, f: impl FnOnce(f32) -> f32) {
-    let v = stack.pop().expect("vm underflow at unary");
+fn unary(stack: &mut SmallVec<[f32; 32]>, f: impl FnOnce(f32) -> f32) -> Option<()> {
+    let v = stack.pop()?;
     stack.push(f(v));
+    Some(())
 }
 
 #[cfg(test)]

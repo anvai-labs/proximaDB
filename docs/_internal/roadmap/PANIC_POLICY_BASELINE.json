@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-23T15:53:49Z",
+  "generated_at_utc": "2026-12-29T23:51:00Z",
   "mode": "report",
   "modules": {
     "api_handlers": {
@@ -39,21 +39,21 @@
       "unwrap": 0
     },
     "storage": {
-      "expect": 1,
+      "expect": 0,
       "path": "src/storage",
-      "total": 5,
-      "unwrap": 4
+      "total": 0,
+      "unwrap": 0
     }
   },
-  "repo": "fix-workspace-panic-burndown",
+  "repo": "chore-wave-0-3c-panic-burndown",
   "scan_scope": "src/**/*.rs excluding tests/legacy/test-benchmark-example files and #[cfg(test)] blocks; ignores parser-internal self.expect(...) calls",
   "scope": "legacy",
   "source_root": "src",
   "status": "pass",
   "totals": {
-    "expect": 4,
-    "total": 8,
-    "unwrap": 4
+    "expect": 1,
+    "total": 1,
+    "unwrap": 0
   },
   "violations": []
 }

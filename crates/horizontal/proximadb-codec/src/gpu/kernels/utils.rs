@@ -170,6 +170,16 @@ pub struct GpuBuffer<T> {
     pub size_bytes: usize,
 }
 
+impl<T> Default for GpuBuffer<T> {
+    fn default() -> Self {
+        Self {
+            host_data: Vec::new(),
+            device_ptr: None,
+            size_bytes: 0,
+        }
+    }
+}
+
 impl<T: Clone> GpuBuffer<T> {
     /// Create a new GPU buffer
     pub fn new(capacity: usize) -> Self {

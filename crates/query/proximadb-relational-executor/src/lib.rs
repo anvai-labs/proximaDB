@@ -1470,7 +1470,11 @@ impl ExecNode for SortExec {
 
     async fn next_row(&mut self) -> Result<Option<RelationalRow>, ExecError> {
         self.ensure_buffered().await?;
-        let buf = self.buffered.as_ref().expect("buffered after ensure");
+        let Some(buf) = self.buffered.as_ref() else {
+            return Err(ExecError::Internal(
+                "sort buffer missing after materialization".into(),
+            ));
+        };
         if self.cursor >= buf.len() {
             return Ok(None);
         }
@@ -1717,7 +1721,11 @@ impl ExecNode for NestedLoopJoinExec {
         let right_width = self.right.schema().len();
         // FULL outer right-only emit phase.
         if self.right_only_phase {
-            let buf = self.right_buf.as_ref().expect("buf");
+            let Some(buf) = self.right_buf.as_ref() else {
+                return Err(ExecError::Internal(
+                    "nested-loop join right buffer missing after materialization".into(),
+                ));
+            };
             while self.right_only_cursor < buf.len() {
                 let idx = self.right_only_cursor;
                 self.right_only_cursor += 1;
@@ -1731,29 +1739,35 @@ impl ExecNode for NestedLoopJoinExec {
         }
         loop {
             // Ensure we have a current left row.
-            if self.current_left.is_none() {
-                let Some(l) = self.left.next_row().await? else {
-                    // Left exhausted. Enter the right-only phase to emit
-                    // unmatched right rows null-padded on the left — for FULL
-                    // AND RIGHT outer (RIGHT preserves the right side).
-                    if matches!(self.kind, JoinKind::Full | JoinKind::Right) {
-                        self.right_only_phase = true;
-                        self.right_only_cursor = 0;
-                        return self.next_row().await;
-                    }
-                    return Ok(None);
-                };
-                self.current_left = Some(l);
-                self.right_cursor = 0;
-                self.current_left_matched = false;
-            }
-            let left = self.current_left.as_ref().unwrap().clone();
+            let left = match self.current_left.as_ref() {
+                Some(l) => l.clone(),
+                None => {
+                    let Some(l) = self.left.next_row().await? else {
+                        // Left exhausted. Enter the right-only phase to emit
+                        // unmatched right rows null-padded on the left — for FULL
+                        // AND RIGHT outer (RIGHT preserves the right side).
+                        if matches!(self.kind, JoinKind::Full | JoinKind::Right) {
+                            self.right_only_phase = true;
+                            self.right_only_cursor = 0;
+                            return self.next_row().await;
+                        }
+                        return Ok(None);
+                    };
+                    self.right_cursor = 0;
+                    self.current_left_matched = false;
+                    self.current_left.insert(l).clone()
+                }
+            };
             // AntiNullAware (NOT IN): SQL three-valued semantics. Emit the left row
             // iff the ON is FALSE for EVERY right row; any TRUE (match) or
             // NULL/UNKNOWN (probe key NULL, or a build key NULL → `x = c` is NULL)
             // excludes it. An empty right side admits even a NULL probe.
             if matches!(self.kind, JoinKind::AntiNullAware) {
-                let buf = self.right_buf.as_ref().expect("buf");
+                let Some(buf) = self.right_buf.as_ref() else {
+                    return Err(ExecError::Internal(
+                        "nested-loop join right buffer missing after materialization".into(),
+                    ));
+                };
                 let mut excluded = false;
                 for right in buf {
                     match self.predicate_eval3(&left, right)? {
@@ -1771,7 +1785,11 @@ impl ExecNode for NestedLoopJoinExec {
                 continue;
             }
             // Inner loop over right side.
-            let buf = self.right_buf.as_ref().expect("buf");
+            let Some(buf) = self.right_buf.as_ref() else {
+                return Err(ExecError::Internal(
+                    "nested-loop join right buffer missing after materialization".into(),
+                ));
+            };
             while self.right_cursor < buf.len() {
                 let idx = self.right_cursor;
                 self.right_cursor += 1;
@@ -1964,8 +1982,10 @@ impl ExecNode for HashJoinExec {
         let left_width = self.left.schema().len();
         loop {
             // Drain matches for current probe row, if any.
-            if self.probe_left.is_some() && self.probe_cursor < self.probe_matches.len() {
-                let l = self.probe_left.as_ref().unwrap().clone();
+            if let Some(probe_left) = self.probe_left.as_ref()
+                && self.probe_cursor < self.probe_matches.len()
+            {
+                let l = probe_left.clone();
                 let r = self.probe_matches[self.probe_cursor].clone();
                 self.probe_cursor += 1;
                 match self.kind {
@@ -2341,7 +2361,11 @@ impl ExecNode for HashAggregateExec {
 
     async fn next_row(&mut self) -> Result<Option<RelationalRow>, ExecError> {
         self.build_groups().await?;
-        let groups = self.groups.as_ref().expect("built");
+        let Some(groups) = self.groups.as_ref() else {
+            return Err(ExecError::Internal(
+                "hash aggregate groups missing after build_groups".into(),
+            ));
+        };
         while self.cursor < groups.len() {
             let (gvals, accs) = &groups[self.cursor];
             self.cursor += 1;

@@ -719,7 +719,9 @@ fn comma_join_order(scopes: &[&Scope], where_clause: Option<&SqlExpr>) -> Vec<us
         let next = (0..n)
             .find(|&j| !placed[j] && (0..n).any(|i| placed[i] && adj[i][j]))
             .or_else(|| (0..n).find(|&j| !placed[j]));
-        let pick = next.expect("order.len() < n implies an unplaced entry");
+        let Some(pick) = next else {
+            break;
+        };
         placed[pick] = true;
         order.push(pick);
     }
@@ -1137,12 +1139,20 @@ fn lower_from(
     );
     let mut lowered: Vec<Option<(LogicalNode, Scope)>> = lowered.into_iter().map(Some).collect();
     let mut order_iter = order.into_iter();
-    let first = order_iter
-        .next()
-        .expect("FROM is non-empty (callers check)");
-    let (mut plan, mut scope) = lowered[first].take().expect("each index taken once");
+    let first = order_iter.next().ok_or_else(|| {
+        FrontendError::Unsupported("SELECT requires a non-empty FROM clause".into())
+    })?;
+    let (mut plan, mut scope) = lowered
+        .get_mut(first)
+        .and_then(Option::take)
+        .ok_or_else(|| {
+            FrontendError::Unsupported("internal: duplicate or out-of-range FROM index".into())
+        })?;
     for idx in order_iter {
-        let (right, right_scope) = lowered[idx].take().expect("each index taken once");
+        let (right, right_scope) =
+            lowered.get_mut(idx).and_then(Option::take).ok_or_else(|| {
+                FrontendError::Unsupported("internal: duplicate or out-of-range FROM index".into())
+            })?;
         scope = scope.concat(&right_scope);
         plan = LogicalNode::Join {
             left: Box::new(plan),
@@ -1603,7 +1613,7 @@ fn lower_correlated_scalar_aggregate(
             )
         })
         .reduce(|acc, e| Expr::bin(BinaryOp::And, acc, e))
-        .expect("group_keys is non-empty (checked above)");
+        .ok_or_else(unsupported)?;
     let value_ty = agg.result_type();
     ctx.hoisted.push(HoistedSub { plan, on: Some(on) });
     let agg_col = Expr::column(ColumnRef {

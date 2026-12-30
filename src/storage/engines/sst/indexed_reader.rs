@@ -126,12 +126,8 @@ pub struct SSTIndexBasedReader {
 }
 
 impl SSTIndexBasedReader {
-    #[expect(
-        clippy::expect_used,
-        reason = "new() is a convenience wrapper; callers needing error handling should use try_new()"
-    )]
-    pub fn new() -> Self {
-        Self::try_new().expect("Failed to initialize SSTIndexBasedReader")
+    pub fn new() -> Result<Self> {
+        Self::try_new()
     }
 
     pub fn try_new() -> Result<Self> {
@@ -188,12 +184,6 @@ impl SSTIndexBasedReader {
         // This would require key-based iteration or block-by-block reading
         // For now, return empty - this indicates the optimization should not be used
         Ok(Vec::new())
-    }
-}
-
-impl Default for SSTIndexBasedReader {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

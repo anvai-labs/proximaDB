@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-23T15:53:47Z",
+  "generated_at_utc": "2026-12-29T23:51:00Z",
   "mode": "report",
   "modules": {
     "proximadb-abac": {
@@ -213,9 +213,9 @@
       "unwrap": 0
     },
     "proximadb-embedding": {
-      "expect": 6,
+      "expect": 1,
       "path": "crates/modalities/proximadb-embedding",
-      "total": 6,
+      "total": 1,
       "unwrap": 0
     },
     "proximadb-engine-core": {
@@ -314,6 +314,12 @@
       "total": 0,
       "unwrap": 0
     },
+    "proximadb-io-trace": {
+      "expect": 0,
+      "path": "crates/storage/proximadb-io-trace",
+      "total": 0,
+      "unwrap": 0
+    },
     "proximadb-kafka-config": {
       "expect": 0,
       "path": "crates/horizontal/proximadb-kafka-config",
@@ -345,9 +351,9 @@
       "unwrap": 0
     },
     "proximadb-memory-pool": {
-      "expect": 5,
+      "expect": 0,
       "path": "crates/foundation/proximadb-memory-pool",
-      "total": 5,
+      "total": 0,
       "unwrap": 0
     },
     "proximadb-metrics": {
@@ -507,9 +513,9 @@
       "unwrap": 0
     },
     "proximadb-queue": {
-      "expect": 4,
+      "expect": 1,
       "path": "crates/horizontal/proximadb-queue",
-      "total": 4,
+      "total": 1,
       "unwrap": 0
     },
     "proximadb-rank-core": {
@@ -519,9 +525,9 @@
       "unwrap": 0
     },
     "proximadb-rank-expr": {
-      "expect": 9,
+      "expect": 0,
       "path": "crates/modalities/proximadb-rank-expr",
-      "total": 9,
+      "total": 0,
       "unwrap": 0
     },
     "proximadb-rank-features": {
@@ -585,15 +591,15 @@
       "unwrap": 0
     },
     "proximadb-relational-executor": {
-      "expect": 5,
+      "expect": 0,
       "path": "crates/query/proximadb-relational-executor",
-      "total": 7,
-      "unwrap": 2
+      "total": 0,
+      "unwrap": 0
     },
     "proximadb-relational-frontend": {
-      "expect": 5,
+      "expect": 0,
       "path": "crates/query/proximadb-relational-frontend",
-      "total": 5,
+      "total": 0,
       "unwrap": 0
     },
     "proximadb-relational-planner": {
@@ -657,9 +663,9 @@
       "unwrap": 0
     },
     "proximadb-serialization": {
-      "expect": 1,
+      "expect": 0,
       "path": "crates/horizontal/proximadb-serialization",
-      "total": 1,
+      "total": 0,
       "unwrap": 0
     },
     "proximadb-server": {
@@ -819,15 +825,15 @@
       "unwrap": 0
     }
   },
-  "repo": "fix-workspace-panic-burndown",
+  "repo": "chore-wave-0-3c-panic-burndown",
   "scan_scope": "crates/*/*/ and apps/*/ (per-crate module groups) excluding tests/legacy/test-benchmark-example files and #[cfg(test)] blocks; ignores parser-internal self.expect(...) calls",
   "scope": "workspace",
   "source_root": "workspace",
   "status": "pass",
   "totals": {
-    "expect": 45,
-    "total": 47,
-    "unwrap": 2
+    "expect": 12,
+    "total": 12,
+    "unwrap": 0
   },
   "violations": []
 }
