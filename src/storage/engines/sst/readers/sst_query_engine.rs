@@ -2470,88 +2470,14 @@ impl UnifiedSstableReader {
         Ok(final_results)
     }
 
-    /// The search the "vectorized execution" option selects (TD-041). A filter is evaluated
-    /// by the one rule every search has (`evaluate_filter_on_record`), row by row.
+    /// The search the "vectorized execution" option selects (TD-041). It is the plain
+    /// search: it filtered a column batch of its own, by another rule than every other
+    /// search, and held nothing else that differed.
     pub async fn search_with_filter_vectorized(
         &self,
         req: SstFileSearchRequest<'_>,
     ) -> Result<Vec<crate::core::search::results::OptimizedSearchRecord>> {
-        trace!(
-            "SST Reader: vectorized search called with file_path: {}",
-            req.file_path
-        );
-
-        let filter_context = filter_context_for(req.collection, req.filter.is_some())?;
-        let blocks = self.load_modular_search_blocks(&req).await?;
-        let SstFileSearchRequest {
-            query_vector,
-            filter,
-            strict_security_filter,
-            k,
-            distance_metric,
-            ..
-        } = req;
-
-        trace!("SST Reader: vectorized processing {} blocks", blocks.len());
-
-        // Create distance compute engine
-        let distance_compute =
-            proximadb_distance_kernel::engine::UnifiedDistanceCompute::new(distance_metric);
-
-        // Deferred materialization (same optimization as the scalar path —
-        // only build the full `OptimizedSearchRecord` for entries
-        // that survive the bounded top-k).
-        let mut priority_queue = BoundedPriorityQueue::new(k);
-
-        for block in blocks {
-            for record in &block.records {
-                // The one rule of a caller's filter, as every other search here has it.
-                if let Some(filter_expr) = &filter
-                    && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
-                        filter_expr,
-                        record,
-                        &filter_context,
-                    )
-                {
-                    continue;
-                }
-                if !Self::record_matches_strict_security(record, strict_security_filter.as_ref()) {
-                    continue;
-                }
-                let vector = record_vector(record);
-                if vector.is_empty() {
-                    continue;
-                }
-
-                let distance =
-                    distance_compute.calculate_distance(query_vector, vector, &distance_metric);
-                let score = distance.normalized_score;
-
-                // Early rejection — see `search_with_filter_and_pruning`
-                // for the rationale.
-                if !priority_queue.would_accept(score) {
-                    continue;
-                }
-
-                let result = crate::core::search::results::OptimizedSearchRecord::new(
-                    record_id(record),
-                    score,
-                )
-                .with_similarity(score)
-                .add_vector(vector.to_vec())
-                .with_proxima_metadata(record_metadata(record));
-
-                priority_queue.try_insert(result);
-            }
-        }
-
-        let final_results = priority_queue.into_sorted_vec();
-
-        debug!(
-            "✅ SST: Vectorized search complete, found {} results",
-            final_results.len()
-        );
-        Ok(final_results)
+        self.search_with_filter_and_pruning(req).await
     }
 
     /// Parallel search using morsel-driven execution (TD-039)
@@ -6680,31 +6606,7 @@ fn json_value_to_string(value: &serde_json::Value) -> String {
 mod record_field_filter_tests {
     use super::*;
     use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
-
-    /// Two records with a vector and no property: a filter on `id` finds one only where
-    /// the place that evaluates it reads the record's own fields (TD-FILT-ID-1).
-    fn two_records() -> Vec<proximadb_records::ProximaRecord> {
-        ["a", "b"]
-            .into_iter()
-            .map(|id| {
-                proximadb_records::ProximaRecord::from(
-                    proximadb_proto::proximadb_v1::VectorRecord {
-                        id: id.to_string(),
-                        vector: vec![1.0, 0.0],
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect()
-    }
-
-    fn id_is_b() -> proximadb_filter_expression::FilterExpression {
-        proximadb_filter_expression::FilterExpression::Comparison {
-            field: "id".to_string(),
-            operator: proximadb_filter_expression::ComparisonOperator::Equals,
-            value: serde_json::json!("b"),
-        }
-    }
+    use proximadb_records::test_support::two_records_with_a_vector as two_records;
 
     async fn reader() -> UnifiedSstableReader {
         let factory = Arc::new(
@@ -6723,39 +6625,8 @@ mod record_field_filter_tests {
     /// The smallest whole file the searches read: magic, header, index, one block.
     fn one_block_file(block: &[u8]) -> Vec<u8> {
         let mut header = SstableHeader {
-            version: 1,
-            level: 0,
-            entry_count: 2,
-            min_key: "a".to_string(),
-            max_key: "b".to_string(),
-            timestamp: 0,
-            algorithm: proximadb_compression::CompressionAlgorithm::None,
-            compression_level: 0,
-            has_bloom_filter: false,
-            has_global_bloom: false,
-            has_block_blooms: false,
-            metadata_column_count: 0,
-            block_size: 0,
-            batch_size: 0,
             block_count: 1,
-            header_size: 0,
-            index_size: 0,
-            data_size: 0,
-            global_bloom_offset: 0,
-            global_bloom_size: 0,
-            block_index_offset: 0,
-            block_index_size: 0,
-            data_blocks_offset: 0,
-            vector_format: crate::storage::engines::sst::VectorFormat::Variable,
-            fixed_dimension: Some(2),
-            compression_ratio: 1.0,
-            centroid: None,
-            centroid_distance_sum: None,
-            min_distance_to_centroid: None,
-            max_distance_to_centroid: None,
-            schema_id: None,
-            schema_version: None,
-            schema_fingerprint: None,
+            ..super::sstable_header_fixture::sstable_header(2, None)
         };
         // Offsets are fixed-width, so filling them in does not move anything.
         let index_offset = 8 + bincode::serialize(&header).expect("header").len() as u64;
@@ -6820,7 +6691,10 @@ mod record_field_filter_tests {
         let request = || SstFileSearchRequest {
             file_path: &file,
             query_vector: &[1.0, 0.0],
-            filter: Some(id_is_b()),
+            filter: Some(proximadb_filter_expression::FilterExpression::equals(
+                "id",
+                serde_json::json!("b"),
+            )),
             strict_security_filter: None,
             k: 10,
             distance_metric: proximadb_distance_kernel::DistanceMetric::Cosine,
@@ -6841,7 +6715,10 @@ mod record_field_filter_tests {
 
         let params = SearchParams {
             query_vectors: Some(vec![vec![1.0, 0.0]]),
-            filter_expression: Some(id_is_b()),
+            filter_expression: Some(proximadb_filter_expression::FilterExpression::equals(
+                "id",
+                serde_json::json!("b"),
+            )),
             top_k: Some(10),
             distance_metric: Some(proximadb_distance_kernel::DistanceMetric::Cosine),
             ..Default::default()
@@ -6885,5 +6762,49 @@ mod record_field_filter_tests {
         unnamed.collection = None;
         let refused = reader.search_with_filter_and_pruning(unnamed).await;
         assert!(refused.is_err(), "{refused:?}");
+    }
+}
+
+/// The header of a hand-built `SST1` file: nothing but its entry count and centroid.
+#[cfg(test)]
+pub(crate) mod sstable_header_fixture {
+    use crate::storage::engines::sst::{SstableHeader, VectorFormat};
+
+    pub(crate) fn sstable_header(entry_count: u64, centroid: Option<Vec<f32>>) -> SstableHeader {
+        SstableHeader {
+            version: 1,
+            level: 0,
+            entry_count,
+            min_key: "a".to_string(),
+            max_key: "z".to_string(),
+            timestamp: 0,
+            algorithm: proximadb_compression::CompressionAlgorithm::None,
+            compression_level: 0,
+            has_bloom_filter: false,
+            has_global_bloom: false,
+            has_block_blooms: false,
+            metadata_column_count: 0,
+            block_size: 0,
+            batch_size: 0,
+            block_count: 0,
+            header_size: 0,
+            index_size: 0,
+            data_size: 0,
+            global_bloom_offset: 0,
+            global_bloom_size: 0,
+            block_index_offset: 0,
+            block_index_size: 0,
+            data_blocks_offset: 0,
+            vector_format: VectorFormat::Variable,
+            fixed_dimension: centroid.as_ref().map(|c| c.len() as u32),
+            compression_ratio: 1.0,
+            centroid,
+            centroid_distance_sum: None,
+            min_distance_to_centroid: None,
+            max_distance_to_centroid: None,
+            schema_id: None,
+            schema_version: None,
+            schema_fingerprint: None,
+        }
     }
 }

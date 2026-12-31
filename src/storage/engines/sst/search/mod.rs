@@ -7110,40 +7110,10 @@ mod tests {
     /// `SST1` + LE u32 header_len + bincode(SstableHeader).
     fn sst1_bytes_with_centroid(centroid: &[f32]) -> Vec<u8> {
         use crate::storage::engines::sst::SstableHeader;
+        use crate::storage::engines::sst::readers::sst_query_engine::sstable_header_fixture::sstable_header;
         let header = SstableHeader {
-            version: 1,
-            level: 0,
-            entry_count: 1,
-            min_key: "a".to_string(),
-            max_key: "z".to_string(),
-            timestamp: 0,
-            algorithm: proximadb_compression::CompressionAlgorithm::None,
-            compression_level: 0,
-            has_bloom_filter: false,
-            has_global_bloom: false,
-            has_block_blooms: false,
-            metadata_column_count: 0,
-            block_size: 0,
-            batch_size: 0,
-            block_count: 0,
-            header_size: 0,
-            index_size: 0,
-            data_size: 0,
-            global_bloom_offset: 0,
-            global_bloom_size: 0,
-            block_index_offset: 0,
-            block_index_size: 0,
-            data_blocks_offset: 0,
-            vector_format: crate::storage::engines::sst::VectorFormat::Variable,
-            fixed_dimension: Some(centroid.len() as u32),
-            compression_ratio: 1.0,
-            centroid: Some(centroid.to_vec()),
-            centroid_distance_sum: None,
-            min_distance_to_centroid: None,
             max_distance_to_centroid: Some(1.0),
-            schema_id: None,
-            schema_version: None,
-            schema_fingerprint: None,
+            ..sstable_header(1, Some(centroid.to_vec()))
         };
         let body = bincode::serialize(&header).expect("SstableHeader must serialize for the test");
         let mut bytes = Vec::with_capacity(8 + body.len());
@@ -7380,36 +7350,13 @@ mod tests {
 mod record_field_filter_tests {
     use super::*;
     use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
-
-    /// Two records with a vector and no property: a filter on `id` finds one only where
-    /// the place that evaluates it reads the record's own fields (TD-FILT-ID-1).
-    fn two_records() -> Vec<proximadb_records::ProximaRecord> {
-        ["a", "b"]
-            .into_iter()
-            .map(|id| {
-                proximadb_records::ProximaRecord::from(
-                    proximadb_proto::proximadb_v1::VectorRecord {
-                        id: id.to_string(),
-                        vector: vec![1.0, 0.0],
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect()
-    }
-
-    fn id_is_b() -> proximadb_filter_expression::FilterExpression {
-        proximadb_filter_expression::FilterExpression::Comparison {
-            field: "id".to_string(),
-            operator: proximadb_filter_expression::ComparisonOperator::Equals,
-            value: serde_json::json!("b"),
-        }
-    }
+    use proximadb_records::test_support::two_records_with_a_vector as two_records;
 
     #[test]
     fn a_scored_row_reads_the_record_s_own_id() {
         let compute = proximadb_distance_kernel::engine::UnifiedDistanceCompute::default();
-        let filter = id_is_b();
+        let filter =
+            proximadb_filter_expression::FilterExpression::equals("id", serde_json::json!("b"));
         let kept: Vec<String> = two_records()
             .iter()
             .filter_map(|record| {
@@ -7450,7 +7397,8 @@ mod record_field_filter_tests {
             "c".to_string(),
         );
         let block = ProximaDataBlock::new(two_records(), Default::default());
-        let filter = id_is_b();
+        let filter =
+            proximadb_filter_expression::FilterExpression::equals("id", serde_json::json!("b"));
         let hits = reader
             .search_blocks_with_predicate(
                 &[block],

@@ -30,6 +30,17 @@ pub enum FilterExpression {
     Not(Box<FilterExpression>),
 }
 
+impl FilterExpression {
+    /// `field` equals `value`.
+    pub fn equals(field: impl Into<String>, value: serde_json::Value) -> Self {
+        Self::Comparison {
+            field: field.into(),
+            operator: ComparisonOperator::Equals,
+            value,
+        }
+    }
+}
+
 /// Comparison operators for metadata filtering.
 ///
 /// Canonical vocabulary: the union of this enum and the former

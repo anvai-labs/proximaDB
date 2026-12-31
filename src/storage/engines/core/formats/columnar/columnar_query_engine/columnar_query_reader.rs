@@ -2751,31 +2751,7 @@ pub enum BranchFilterType {
 #[cfg(test)]
 mod record_field_filter_tests {
     use super::*;
-
-    /// Two records with a vector and no property: a filter on `id` finds one only where
-    /// the place that evaluates it reads the record's own fields (TD-FILT-ID-1).
-    fn two_records() -> Vec<proximadb_records::ProximaRecord> {
-        ["a", "b"]
-            .into_iter()
-            .map(|id| {
-                proximadb_records::ProximaRecord::from(
-                    proximadb_proto::proximadb_v1::VectorRecord {
-                        id: id.to_string(),
-                        vector: vec![1.0, 0.0],
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect()
-    }
-
-    fn id_is_b() -> proximadb_filter_expression::FilterExpression {
-        proximadb_filter_expression::FilterExpression::Comparison {
-            field: "id".to_string(),
-            operator: proximadb_filter_expression::ComparisonOperator::Equals,
-            value: serde_json::json!("b"),
-        }
-    }
+    use proximadb_records::test_support::two_records_with_a_vector as two_records;
 
     #[tokio::test]
     async fn the_columnar_reader_reads_the_record_s_own_id() {
@@ -2801,7 +2777,8 @@ mod record_field_filter_tests {
         )
         .expect("a reader");
         let context = crate::core::search::sql_value_filter::FilterContext::owned_by("t1");
-        let filter = id_is_b();
+        let filter =
+            proximadb_filter_expression::FilterExpression::equals("id", serde_json::json!("b"));
         let kept: Vec<bool> = two_records()
             .iter()
             .map(|record| reader.matches_filter_expression(record, &filter, &context))

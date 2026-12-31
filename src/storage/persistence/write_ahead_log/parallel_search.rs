@@ -512,6 +512,7 @@ impl EarlyTerminationTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proximadb_records::test_support::two_records_with_a_vector as two_records;
 
     #[test]
     fn test_simd_cosine_similarity() {
@@ -576,37 +577,20 @@ mod tests {
         }
     }
 
-    /// Two records with a vector and no property: a filter on `id` finds one only where
-    /// the place that evaluates it reads the record's own fields (TD-FILT-ID-1).
-    fn two_records() -> Vec<proximadb_records::ProximaRecord> {
-        ["a", "b"]
-            .into_iter()
-            .map(|id| {
-                proximadb_records::ProximaRecord::from(
-                    proximadb_proto::proximadb_v1::VectorRecord {
-                        id: id.to_string(),
-                        vector: vec![1.0, 0.0],
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect()
-    }
-
-    fn id_is_b() -> proximadb_filter_expression::FilterExpression {
-        proximadb_filter_expression::FilterExpression::Comparison {
-            field: "id".to_string(),
-            operator: proximadb_filter_expression::ComparisonOperator::Equals,
-            value: serde_json::json!("b"),
-        }
-    }
-
     #[test]
     fn the_parallel_search_reads_the_record_s_own_id() {
         let search = ParallelWALSearch::new(DistanceMetric::Cosine, FilterContext::owned_by("t1"));
         let kept: Vec<bool> = two_records()
             .iter()
-            .map(|record| search.evaluate_filter(record, &id_is_b()))
+            .map(|record| {
+                search.evaluate_filter(
+                    record,
+                    &proximadb_filter_expression::FilterExpression::equals(
+                        "id",
+                        serde_json::json!("b"),
+                    ),
+                )
+            })
             .collect();
         assert_eq!(kept, vec![false, true]);
     }
