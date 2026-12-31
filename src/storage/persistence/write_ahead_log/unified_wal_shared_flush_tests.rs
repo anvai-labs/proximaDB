@@ -717,10 +717,27 @@ async fn value_in(engine: &crate::graph::OrionGraphEngine) -> Result<PropertyVal
         .ok_or_else(|| anyhow::anyhow!("node n has no property v"))
 }
 
+/// Set `v` of node `n` to `value`, and read it as soon as the update is answered.
+fn update_then_read(
+    engine: &Arc<crate::graph::OrionGraphEngine>,
+    value: i64,
+) -> JoinHandle<Result<PropertyValue>> {
+    let engine = Arc::clone(engine);
+    tokio::spawn(async move {
+        engine
+            .update_node(node_with(value))
+            .await
+            .map_err(engine_error)?;
+        value_in(&engine).await
+    })
+}
+
 /// A store changes its memory in the order of the log, and a writer is answered only after its
 /// own change and those of the writers before it are made. Two updates of one node that one
-/// flush carries: the writer that is first in the log is answered first, a read holds what the
-/// last write of the log says, and the same read after a restart holds the same.
+/// flush carries: a read made as each writer is answered holds its change or a later one of the
+/// log, a read holds what the last write of the log says, and so does the same read after a
+/// restart. Which of the two answers reaches its caller first is not part of the rule: each
+/// write gives its turn back before its caller runs again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_store_changes_its_memory_in_the_order_of_the_log() -> Result<()> {
     const ROUNDS: usize = 200;
@@ -744,18 +761,7 @@ async fn a_store_changes_its_memory_in_the_order_of_the_log() -> Result<()> {
         tokio::time::timeout(WAIT, graph.door.held())
             .await
             .expect("no flush came to the door");
-        let answered = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let first = tokio::spawn({
-            let (engine, answered) = (graph.engine.clone(), answered.clone());
-            async move {
-                engine
-                    .update_node(node_with(1))
-                    .await
-                    .map_err(engine_error)?;
-                answered.lock().expect("answered").push("first");
-                Ok::<(), anyhow::Error>(())
-            }
-        });
+        let first = update_then_read(&graph.engine, 1);
         tokio::time::timeout(WAIT, async {
             while graph.writer.calls_in_flight() < 2 {
                 tokio::task::yield_now().await;
@@ -763,17 +769,7 @@ async fn a_store_changes_its_memory_in_the_order_of_the_log() -> Result<()> {
         })
         .await
         .expect("the first of the two writers did not queue");
-        let second = tokio::spawn({
-            let (engine, answered) = (graph.engine.clone(), answered.clone());
-            async move {
-                engine
-                    .update_node(node_with(2))
-                    .await
-                    .map_err(engine_error)?;
-                answered.lock().expect("answered").push("second");
-                Ok::<(), anyhow::Error>(())
-            }
-        });
+        let second = update_then_read(&graph.engine, 2);
         tokio::time::timeout(WAIT, async {
             while graph.writer.calls_in_flight() < 3 {
                 tokio::task::yield_now().await;
@@ -786,11 +782,14 @@ async fn a_store_changes_its_memory_in_the_order_of_the_log() -> Result<()> {
             .await
             .expect("the writer whose flush was held did not answer")
             .expect("its task stopped")?;
+        let mut read_when_answered = Vec::new();
         for writer in [first, second] {
-            tokio::time::timeout(WAIT, writer)
-                .await
-                .expect("a writer did not answer")
-                .expect("a writer's task stopped")?;
+            read_when_answered.push(
+                tokio::time::timeout(WAIT, writer)
+                    .await
+                    .expect("a writer did not answer")
+                    .expect("a writer's task stopped")?,
+            );
         }
         anyhow::ensure!(
             graph.door.flushes() == 3,
@@ -798,10 +797,17 @@ async fn a_store_changes_its_memory_in_the_order_of_the_log() -> Result<()> {
             graph.door.flushes()
         );
 
-        // The writer that is first in the log is answered first.
+        // Each writer is answered after its own change and those before it are made.
+        let first_value = PropertyValue::from(1);
         anyhow::ensure!(
-            *answered.lock().expect("answered") == ["first", "second"],
-            "round {round}: the writer that is last in the log was answered before the first"
+            read_when_answered[0] == first_value || read_when_answered[0] == second_value,
+            "round {round}: the first writer of the log was answered while the node held {:?}",
+            read_when_answered[0]
+        );
+        anyhow::ensure!(
+            read_when_answered[1] == second_value,
+            "round {round}: the last writer of the log was answered while the node held {:?}",
+            read_when_answered[1]
         );
 
         // A read holds what the last write of the log says.
