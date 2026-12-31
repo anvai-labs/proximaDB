@@ -52,6 +52,8 @@ mod resolver;
 
 // WAL-first, per-collection-engine point-read collaborator
 mod read;
+#[cfg(test)]
+mod read_freshness_tests;
 
 // Pure input validators for inserts/queries (Phase 2.1 decomposition)
 mod input_validation;

@@ -138,7 +138,6 @@ impl FedCollection {
 /// No statement runs beside anything here: a read by key answers the log's unflushed copy
 /// over the segment the embedding writer wrote later, and an `UPDATE` writes that copy back.
 #[tokio::test]
-#[ignore = "TD-EMBEDREAD-1: a read by key misses the embedding writer's copy of an unflushed row"]
 async fn an_update_after_an_embedded_upsert_keeps_it() -> anyhow::Result<()> {
     let fed = FedCollection::new().await?;
     let ddl = DdlService::new(fed.catalog.clone()).with_record_store(fed.dml.record_store());
