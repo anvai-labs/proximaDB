@@ -506,6 +506,23 @@ async fn a_quoted_table_is_named_alike_in_every_clause() {
     .await;
 }
 
+/// Every statement names a missing table the same way, without the statement's quotes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_quoted_table_is_named_without_its_quotes() {
+    let (_server, client) = connected().await;
+    for sql in [
+        r#"SELECT * FROM "Gone""#,
+        r#"INSERT INTO "Gone" (id) VALUES (1)"#,
+        r#"UPDATE "Gone" SET id = 2 WHERE id = 1"#,
+        r#"DELETE FROM "Gone" WHERE id = 1"#,
+        r#"TRUNCATE TABLE "Gone""#,
+    ] {
+        let error = client.simple_query(sql).await.expect_err(sql);
+        let said = error.as_db_error().expect(sql).message();
+        assert_eq!(said, r#"relation "Gone" does not exist"#, "{sql}");
+    }
+}
+
 /// The name the catalog records for the collection of `table`.
 async fn collection_name_of(server: &TestPgServer, table: &str) -> String {
     let catalogs = server.db().catalog_manager().expect("a catalog");

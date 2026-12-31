@@ -1,0 +1,27 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SQLNAME-1: table names and references, what is left
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-31)
+| Priority | **MEDIUM**
+| Component | `crates/control/proximadb-catalog` (`sql_name`, `manager`), the DDL and DML services
+| Relates to | TD-ROWKEY-1, TD-PGSCHEMA-1
+|===
+
+== What is left
+
+. **A reference declared before its parent exists follows the name.** 0.8.1 accepts it, as before, and stores no
+  object id. PostgreSQL refuses it with `42P01`. 0.8.1 also refuses `ALTER TABLE ... ADD CONSTRAINT`, so a forward
+  reference is today the only way to declare two tables that refer to each other. The refusal lands together with
+  `ADD CONSTRAINT`.
+. **`DROP TABLE` of a referenced parent is accepted.** PostgreSQL refuses it with `2BP01`. An insert into the child
+  then names the missing parent; it is never checked against a new table of the same name.
+. **`proximadb-migrate rekey-collections` is a removal candidate.** It moves entries written by earlier data formats,
+  and a directory of those formats is now refused at the start. Removing it needs the owner's approval.
+. **SQL does not reach a graph's catalog entry.** Observed on 2026-12-31 over pgwire with one graph: `SELECT`,
+  `INSERT`, `UPDATE` and `DELETE` against `__graph_collections.<graph>`, quoted and unquoted, all answer `42P01`; the
+  entry is unchanged and the graph opens after a restart. No reserved-name check covers these statements; why they do
+  not resolve has not been read.

@@ -445,6 +445,16 @@ fn dml_error_sqlstate(err: &anyhow::Error, fallback: &'static str) -> &'static s
         .unwrap_or(fallback)
 }
 
+/// A table's name as a message shows it: its parts, without the statement's quotes.
+fn shown_relation(name: &str) -> String {
+    use proximadb_catalog::sql_name::SqlName;
+    let Ok(name) = SqlName::parse(name) else {
+        return name.to_string();
+    };
+    let parts: Vec<&str> = name.parts().iter().map(|part| part.text.as_str()).collect();
+    parts.join(".")
+}
+
 /// The SQLSTATE of a missing column (42703) or a missing table (42P01) for
 /// one error message, `None` for any other.
 ///
@@ -6265,7 +6275,7 @@ impl PostgresProtocol {
             return Ok(match self.document_collection(&name, false).await? {
                 None => SelectSource::Refused(format!(
                     "42P01: relation \"{}\" does not exist",
-                    name.replace('"', "")
+                    shown_relation(&name)
                 )),
                 // The hand-over does not change what the relational reader refuses: for such
                 // a session only a statement the router reads as a document one reaches the
@@ -7132,7 +7142,7 @@ impl PostgresProtocol {
                     .send_error(
                         "ERROR",
                         "42P01",
-                        &format!("relation \"{table}\" does not exist"),
+                        &format!("relation \"{}\" does not exist", shown_relation(table)),
                     )
                     .await;
             }
@@ -7250,7 +7260,7 @@ impl PostgresProtocol {
             self.send_error(
                 "ERROR",
                 "42P01",
-                &format!("relation \"{table}\" does not exist"),
+                &format!("relation \"{}\" does not exist", shown_relation(table)),
             )
             .await?;
             return Ok(None);
