@@ -4807,15 +4807,19 @@ mod dropped_collection_log_tests {
         resolver: Option<Arc<dyn CollectionPathResolver>>,
         collection: &str,
     ) -> (WriteAheadLogManager, String) {
+        let context = Arc::new(WalContext::new());
         let manager = match resolver {
             Some(resolver) => WriteAheadLogManager::new_with_path_resolver(
+                context,
                 config,
                 collection.to_string(),
                 resolver,
             )
             .await
             .expect("a manager with the resolver"),
-            None => WriteAheadLogManager::new(config).await.expect("a manager"),
+            None => WriteAheadLogManager::new(context, config)
+                .await
+                .expect("a manager"),
         };
         manager
             .write_vector_batch_native_arc(collection, one_record("r1"))

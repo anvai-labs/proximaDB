@@ -14,10 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pg_server::TestPgServer;
+use proximadb::storage::persistence::write_ahead_log::WriteAheadLogManager;
 use proximadb::storage::persistence::write_ahead_log::config::WALConfig;
-use proximadb::storage::persistence::write_ahead_log::{
-    WriteAheadLogManager, get_global_write_buffer_behavior,
-};
 use proximadb_records::{EmbeddingCell, ProximaRecord};
 use serde_json::json;
 
@@ -97,9 +95,11 @@ async fn unresolved(http: &reqwest::Client, base: &str, id: &str) -> Option<f64>
         .and_then(|value| value.parse().ok())
 }
 
-/// The ids that have unflushed rows in the write buffer of this process.
-async fn unflushed_ids() -> Vec<String> {
-    get_global_write_buffer_behavior()
+/// The ids that have unflushed rows in the write buffer of `server`.
+async fn unflushed_ids(server: &TestPgServer) -> Vec<String> {
+    let log_state = server.db().wal_context().await;
+    log_state
+        .write_buffer()
         .expect("the server has a write buffer")
         .list_collections_with_unflushed_data()
         .await
@@ -119,7 +119,7 @@ async fn a_drop_removes_the_log_and_a_start_brings_nothing_back_e2e() {
         "the log of the rows that are not flushed is under the data directory"
     );
     assert!(
-        unflushed_ids().await.contains(&id),
+        unflushed_ids(&server).await.contains(&id),
         "the rows are in the write buffer"
     );
 
@@ -138,7 +138,7 @@ async fn a_drop_removes_the_log_and_a_start_brings_nothing_back_e2e() {
     )
     .await;
     assert!(
-        !unflushed_ids().await.contains(&id),
+        !unflushed_ids(&server).await.contains(&id),
         "the rows of the dropped collection left the write buffer"
     );
 
@@ -184,12 +184,12 @@ async fn the_flush_driver_reports_an_unknown_id_once_and_removes_nothing_e2e() {
         .and_then(|folder| folder.parent())
         .expect("the log is under the data directory");
 
-    // A write under an id no collection has, through the write path of this process: its
-    // rows are in the server's write buffer and its log is beside the other one.
+    // A write under an id no collection has, by a log manager of the server's own log state:
+    // its rows are in the server's write buffer and its log is beside the other one.
     let orphan = "99999991";
     let mut config = WALConfig::default();
     config.multi_disk.data_directories = vec![format!("file://{}", log_base.display())];
-    let writer = WriteAheadLogManager::new(config)
+    let writer = WriteAheadLogManager::new(server.db().wal_context().await, config)
         .await
         .expect("a log manager");
     let record = ProximaRecord {

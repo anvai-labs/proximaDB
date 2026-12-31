@@ -59,3 +59,9 @@ The manifest of an engine is part of its log state (`WalContext`, TD-EMB-4):
 * The server never stops its manifest service, as before the change. A server that is restarted
   inside one process leaves the previous service's writer idle until the process ends.
 * With the feature `axis`, the AXIS index manager is kept for the whole process (TD-EMB-4).
+* By reading, not run: a manifest write that fails at `close` is retried after it. `close` waits for
+  one try (`drain_pending`); the segment that failed stays with the background worker, which tries it
+  again for as long as the handle lives, also after the folder was given up. A database that opens the
+  folder meanwhile numbers its own segments from what it listed, so the late write can take a name it
+  uses. `GlobalManifestService::shutdown` does not end the worker either: it drops a clone of the
+  sender, not the sender.

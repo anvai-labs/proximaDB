@@ -216,6 +216,20 @@ fn act(role: &str) {
             first.close();
             std::process::exit(0);
         }
+        "drop_beside" => {
+            // Both number their first collection alike; one drops its own.
+            let names = ["v", "w"];
+            let dbs = names.map(|name| open(&format!("{dir}/{name}")));
+            for (db, name) in dbs.iter().zip(names) {
+                db.create_collection("docs", 4, Some(engine))
+                    .expect("create");
+                insert(db, &format!("{name}0"), 0.1);
+            }
+            dbs[0].delete_collection("docs").expect("drop");
+            insert(&dbs[1], "w2", 0.5);
+            println!("SEEN {}", rows(&dbs[1]));
+            std::process::abort();
+        }
         "opened_again" => {
             let db = open(dir);
             db.create_collection("docs", 4, Some(engine))
@@ -594,6 +608,35 @@ fn each_database_s_manifest_speaks_of_its_own_batches() {
         }
     }
     assert!(wrong.is_empty(), "want {kept:?}\n{}", wrong.join("\n"));
+}
+
+/// A drop in one database takes nothing from the collection of the same id in another that
+/// the process has open: neither its rows nor its log.
+#[test]
+fn a_drop_in_one_database_leaves_the_other_s_rows_and_log() {
+    let test = "a_drop_in_one_database_leaves_the_other_s_rows_and_log";
+    if let Ok(role) = std::env::var(ROLE) {
+        return act(&role);
+    }
+    let kept = r#"["w0=0.1", "w2=0.5"] ["w0", "w2"] false"#;
+    let mut wrong = Vec::new();
+    for engine in ENGINES {
+        let (_dir, path) = data_dir();
+        let seen = run(test, format!("drop_beside:{engine}:{path}"));
+        if seen != kept {
+            wrong.push(format!("{engine}, open: {seen}"));
+        }
+        let root = std::path::Path::new(&path);
+        let (dropped, other) = (log_files(&root.join("v")), log_files(&root.join("w")));
+        if !dropped.is_empty() || other.is_empty() {
+            wrong.push(format!("{engine}, log files: {dropped:?} and {other:?}"));
+        }
+        let seen = run(test, format!("rows:{engine}:{path}/w"));
+        if seen != kept {
+            wrong.push(format!("{engine}, the other opened again: {seen}"));
+        }
+    }
+    assert!(wrong.is_empty(), "want {kept}\n{}", wrong.join("\n"));
 }
 
 /// A process that opens a directory a second time and then dies loses the vectors of
