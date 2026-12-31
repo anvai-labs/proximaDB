@@ -866,7 +866,7 @@ async fn bound_elsewhere(server: TestPgServer, tables: &[&str]) -> (TestPgServer
             let path = config.server.data_dir.join("primary_pods/registry.json");
             let registry = PrimaryPodRegistry::load_or_create_at(path);
             for table in tables {
-                registry.assign("default", *table, "pod-other", AssignmentReason::Create);
+                registry.assign("proximadb", *table, "pod-other", AssignmentReason::Create);
             }
         })
         .await
