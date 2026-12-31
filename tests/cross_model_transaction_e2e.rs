@@ -37,8 +37,8 @@ use proximadb::graph::engines::GraphEngine;
 use proximadb::graph::engines::orion::OrionGraphEngine;
 use proximadb::graph::model::{Edge, Node, PropertyValue, property_value::Value};
 use proximadb::services::record_store::{
-    TableRecordGetRequest, TableRecordGetResponse, TableRecordMutation, TableRecordMutationKind,
-    TableRecordStore, TableRecordWriteResult,
+    RowWritesHeld, TableRecordGetRequest, TableRecordGetResponse, TableRecordMutation,
+    TableRecordMutationKind, TableRecordStore, TableRecordWriteResult,
 };
 use proximadb::services::transaction::{CrossModelTransactionCoordinator, TransactionOutcome};
 use proximadb::storage::tenant::context::StorageTenantContext;

@@ -1143,7 +1143,7 @@ mod tests {
     };
     use crate::services::operations::OperationMetrics;
     use crate::services::record_store::{
-        TableRecordGetRequest, TableRecordGetResponse, TableRecordScanRequest,
+        RowWritesHeld, TableRecordGetRequest, TableRecordGetResponse, TableRecordScanRequest,
         TableRecordWriteResult,
     };
     use crate::services::{DEFAULT_BULK_BYTES_THRESHOLD, DEFAULT_BULK_ROW_THRESHOLD};

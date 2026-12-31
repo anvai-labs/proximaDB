@@ -527,7 +527,7 @@ mod tests {
     use super::*;
     use crate::graph::engines::orion::OrionGraphEngine;
     use crate::services::record_store::{
-        TableRecordGetRequest, TableRecordGetResponse, TableRecordWriteResult,
+        RowWritesHeld, TableRecordGetRequest, TableRecordGetResponse, TableRecordWriteResult,
     };
     use crate::storage::tenant::context::StorageTenantContext;
 

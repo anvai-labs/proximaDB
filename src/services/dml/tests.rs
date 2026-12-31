@@ -365,7 +365,8 @@ use crate::cluster::primary_pod_registry::PrimaryPodRegistry;
 use crate::query::table_write_executor::PlannedOnlyTableWriteExecutor;
 use crate::services::operations::batch_result::OperationMetrics;
 use crate::services::record_store::{
-    TableRecordGetResponse, TableRecordScanRequest, TableRecordScanResponse, TableRecordWriteResult,
+    RowWritesHeld, TableRecordGetResponse, TableRecordScanRequest, TableRecordScanResponse,
+    TableRecordWriteResult,
 };
 use crate::services::{DdlService, DdlStatement};
 use proximadb_catalog::{
