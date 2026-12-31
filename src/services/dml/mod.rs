@@ -6761,10 +6761,7 @@ impl DmlService {
         // parent DELETE takes on its child set, so a child INSERT concurrent
         // with a parent DELETE serializes (blocks) rather than orphaning.
         let _op_lock = self.op_lock(&table_id).await?;
-        // The schema is read with the table locked: it is the one an ALTER TABLE that
-        // waited for the same lock has left, not the one from before the wait.
-        let table_schema = catalog.get_table(&table_id).await?;
-        Self::ensure_writable_layout(&table_schema)?;
+        let table_schema = Self::schema_under_lock(&catalog, &table_id).await?;
         let (write_intent, write_lane_decision) = Self::route_row_dml_write_intent(
             &table_schema,
             WriteOperationKind::Insert,
@@ -6942,6 +6939,8 @@ impl DmlService {
                 tenant_context,
             )
             .await?;
+        let table_schema = Self::schema_under_lock(&catalog, &table_id).await?;
+        let defaults = ColumnDefaults::of(&table_schema);
         let ids_to_update = if let Some(ref wc) = where_clause {
             self.resolve_matching_ids(&table_schema, &table_id.name, wc, tenant_context)
                 .await?
@@ -7093,6 +7092,18 @@ impl DmlService {
         let table_schema = catalog.get_table(&table_id).await?;
         Self::ensure_writable_layout(&table_schema)?;
         Ok((catalog, table_id, table_schema))
+    }
+
+    /// The definition of a table whose operation lock the caller holds: the one that an ALTER
+    /// TABLE which held the lock before has left. A statement reads and writes rows by this,
+    /// not by what it read before it waited.
+    async fn schema_under_lock(
+        catalog: &Arc<dyn proximadb_catalog::Catalog>,
+        table_id: &TableIdentifier,
+    ) -> Result<CatalogTableSchema> {
+        let table_schema = catalog.get_table(table_id).await?;
+        Self::ensure_writable_layout(&table_schema)?;
+        Ok(table_schema)
     }
 
     /// Execute DELETE statement
@@ -7894,6 +7905,7 @@ impl DmlService {
         let cascade_child_dml_locks = self
             .acquire_cascade_child_dml_locks(&child_closure, tenant_context)
             .await?;
+        let table_schema = Self::schema_under_lock(&catalog, &table_id).await?;
 
         // Get IDs to delete based on WHERE clause
         let ids_to_delete = if let Some(ref wc) = where_clause {

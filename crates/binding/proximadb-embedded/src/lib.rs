@@ -40,7 +40,10 @@
 //! - **No network overhead**: Direct in-process API calls
 //! - **Multi-disk support**: Configure multiple storage locations with weights
 //! - **Automatic hardware acceleration**: SIMD detection and usage
-//! - **Full persistence**: WAL, snapshots, and recovery
+//! - **Full persistence**: WAL, snapshots, and recovery. Opening a directory for writing
+//!   applies the vectors that were acknowledged and not flushed. A read-only open
+//!   (`SharedRead`, or a follower) does not: it returns flushed vectors only, and
+//!   `unapplied_collections()` names the collections that have others
 //! - **Thread-safe**: Safe for concurrent access
 //!
 //! ## Protocol Boundary
@@ -751,6 +754,8 @@ pub struct EmbeddedProximaDB {
     lock_manager: Option<FileLockSet>,
     /// Leader election for leader/follower mode
     leader_election: Option<LeaderElection>,
+    /// Collections with vectors that this read-only open found in the log and does not show.
+    unapplied_collections: Vec<String>,
     /// Per-open fence for cursors. An embedded close/reopen is a database
     /// incarnation change even when the host process stays alive.
     content_revision_incarnation: String,
@@ -882,6 +887,15 @@ impl EmbeddedProximaDB {
         // Initialize SharedServices using the runtime
         let (shared_services, collection_port) =
             runtime.block_on(async { Self::init_services(storage_config).await })?;
+
+        // The vector log, before this handle exists and so before its first write. A replay
+        // writes segments: only the exclusive owner and the elected leader may run it.
+        let replays = match &leader_election {
+            Some(election) => election.is_leader(),
+            None => config.access_mode == AccessMode::Exclusive,
+        };
+        let unapplied_collections =
+            runtime.block_on(Box::pin(Self::read_vector_log(&shared_services, replays)))?;
 
         // Recover graphs from snapshots + WAL before serving any request.
         //
@@ -1043,6 +1057,7 @@ impl EmbeddedProximaDB {
             checkpoint_manager,
             lock_manager,
             leader_election,
+            unapplied_collections,
             content_revision_incarnation: uuid::Uuid::new_v4().simple().to_string(),
             closed: std::sync::atomic::AtomicBool::new(false),
         })
@@ -1206,6 +1221,43 @@ impl EmbeddedProximaDB {
         Ok((shared_services, collection_port))
     }
 
+    /// Apply the vector log, or only name the collections whose log a reader leaves alone.
+    async fn read_vector_log(
+        services: &proximadb::network::multi_server::SharedServices,
+        replays: bool,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        use proximadb::storage::log_replay;
+
+        let wal = services.vector_operations_service.write_ahead_log_manager();
+        if !replays {
+            let names = log_replay::unapplied_collections(wal).await?;
+            if !names.is_empty() {
+                tracing::warn!(
+                    collections = ?names,
+                    "EMBEDDED: opened read-only; these collections have vectors that are not \
+                     flushed yet, and reads do not return them. The next open for writing \
+                     applies them."
+                );
+            }
+            return Ok(names);
+        }
+        for replayed in log_replay::replay(wal).await? {
+            // As a flush does: the optimizer skips an index of a collection with no vectors.
+            if let Err(error) = services
+                .collection_service
+                .update_stats(&replayed.collection_id, replayed.vectors as i64, 0)
+                .await
+            {
+                tracing::warn!(
+                    collection = replayed.collection_id,
+                    %error,
+                    "EMBEDDED: the vector count was not updated after the replay"
+                );
+            }
+        }
+        Ok(Vec::new())
+    }
+
     /// Initialize the global WAL manifest for proper WAL file cleanup
     async fn init_global_manifest(
         storage_config: &proximadb::core::config::StorageConfig,
@@ -1292,6 +1344,14 @@ impl EmbeddedProximaDB {
     /// Returns `true` if the current access mode and leader status allow writes.
     pub fn can_write(&self) -> bool {
         self.check_write_access().is_ok()
+    }
+
+    /// Collections that had vectors in the log, not flushed, when this handle was opened
+    /// read-only (`SharedRead`, or a follower). Reads through this handle do not return
+    /// those vectors; what the writer adds later is not listed. Empty for the exclusive
+    /// owner and the leader, whose open applies the log.
+    pub fn unapplied_collections(&self) -> &[String] {
+        &self.unapplied_collections
     }
 
     /// Get the current access mode
@@ -3131,7 +3191,8 @@ impl EmbeddedProximaDB {
 
     /// Release ownership after best-effort graph WAL and policy persistence.
     ///
-    /// This compatibility API does not materialize pending vector writes.
+    /// This compatibility API does not materialize pending vector writes; they stay in the
+    /// log, and the next open for writing applies them.
     /// Use [`Self::flush_and_close`] to observe a vector flush failure before
     /// ownership is released. Repeated calls to `close` are harmless.
     pub fn close(&self) {
@@ -4515,8 +4576,30 @@ impl EmbeddedProximaDB {
                 let result = self
                     .runtime
                     .block_on(async {
+                        // The rows of a table are part of its DDL (a column filled or
+                        // checked), so the service gets the record store, as the server's does.
+                        let dml_service = proximadb::services::DmlService::new(
+                            catalog_manager.clone(),
+                            self.shared_services.vector_operations_service.clone(),
+                        );
                         let ddl_service = proximadb::services::DdlService::new(catalog_manager)
+                            .with_record_store(dml_service.record_store())
                             .with_collections(self.shared_services.collection_service.clone());
+                        // A DROP or ALTER waits for the writers of its table, and they for it,
+                        // as in the server: its read and write of a row are not interleaved.
+                        let _table_lock = match &statement {
+                            proximadb::services::DdlStatement::DropTable { table_name, .. }
+                            | proximadb::services::DdlStatement::AlterTable { table_name, .. } => {
+                                let tenant =
+                                    proximadb::storage::tenant::context::TenantContext::for_tenant_id(
+                                        self.lookup_tenant(),
+                                    );
+                                dml_service
+                                    .lock_table_for_ddl(table_name, Some(&tenant))
+                                    .await?
+                            }
+                            _ => None,
+                        };
                         Ok::<_, anyhow::Error>(
                             ddl_service
                                 .execute_scoped(statement, Some(self.lookup_tenant()))

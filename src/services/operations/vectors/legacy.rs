@@ -984,6 +984,13 @@ impl VectorOperationsService {
         self.abac_enforcer.is_some()
     }
 
+    /// The manager of the log that this service writes to.
+    pub fn write_ahead_log_manager(
+        &self,
+    ) -> &crate::storage::persistence::write_ahead_log::WriteAheadLogManager {
+        &self.wal_manager
+    }
+
     /// Expose the unified storage engine as a trait object for integration points
     pub fn unified_engine(&self) -> Arc<dyn crate::storage::traits::UnifiedStorageFormat> {
         self.storage_engine.clone() as Arc<dyn crate::storage::traits::UnifiedStorageFormat>

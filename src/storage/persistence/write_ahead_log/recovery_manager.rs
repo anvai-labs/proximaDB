@@ -33,6 +33,14 @@ pub enum RecoveryMode {
     ViaMemtable,
 }
 
+/// The log of one collection as a start finds it.
+struct CollectionLog {
+    collection: Option<crate::proto::proximadb_v1::Collection>,
+    manifest_entries:
+        Vec<crate::storage::persistence::write_ahead_log::manifest::GlobalManifestEntry>,
+    files: Vec<WalFileInfo>,
+}
+
 /// Manager for WAL recovery operations
 pub struct RecoveryManager {
     /// Disk manager for reading WAL files
@@ -462,19 +470,13 @@ impl RecoveryManager {
         .await
     }
 
-    async fn recover_collection_authoritative(
+    /// Every log file of a collection, wherever it lies, with what the catalog and the
+    /// manifest say about it.
+    async fn collection_log(
         collection_id: &str,
-        disk_manager: Arc<WriteAheadLogDiskManager>,
-        storage_engines: Arc<tokio::sync::RwLock<HashMap<String, Arc<dyn UnifiedStorageFormat>>>>,
-        _recovery_mode: RecoveryMode,
+        disk_manager: &Arc<WriteAheadLogDiskManager>,
         local_wal_dir: Option<&str>,
-        progress_callback: &Option<RecoveryProgressCallback>,
-    ) -> Result<(u64, u64)> {
-        if !storage_engines.read().await.contains_key(collection_id) {
-            anyhow::bail!(
-                "no storage engine registered for WAL recovery collection {collection_id}"
-            );
-        }
+    ) -> Result<CollectionLog> {
         let manifest_entries =
             crate::storage::persistence::write_ahead_log::manifest::get_collection_entries(
                 collection_id,
@@ -509,9 +511,58 @@ impl RecoveryManager {
             &manifest_bases,
             disk_manager.get_base_wal_url(),
         );
-        let listed =
-            Self::list_wal_files_across_bases(&disk_manager, &candidate_bases, collection_id)
+        let files =
+            Self::list_wal_files_across_bases(disk_manager, &candidate_bases, collection_id)
                 .await?;
+        Ok(CollectionLog {
+            collection,
+            manifest_entries,
+            files,
+        })
+    }
+
+    /// Whether the collection's log holds a file that no segment has yet. Changes nothing.
+    pub(crate) async fn has_unapplied_files(&self, collection_id: &str) -> Result<bool> {
+        let log = Self::collection_log(
+            collection_id,
+            &self.disk_manager,
+            self.local_wal_dir.as_deref(),
+        )
+        .await?;
+        let applied: std::collections::HashSet<_> = log
+            .manifest_entries
+            .iter()
+            .filter(|entry| {
+                entry.status
+                    != crate::storage::persistence::write_ahead_log::manifest::WalEntryStatus::Active
+            })
+            .filter_map(|entry| entry.file_path.split('/').next_back())
+            .collect();
+        let mut names = log
+            .files
+            .iter()
+            .filter_map(|file| file.file_url.split('/').next_back());
+        Ok(names.any(|name| !applied.contains(name)))
+    }
+
+    async fn recover_collection_authoritative(
+        collection_id: &str,
+        disk_manager: Arc<WriteAheadLogDiskManager>,
+        storage_engines: Arc<tokio::sync::RwLock<HashMap<String, Arc<dyn UnifiedStorageFormat>>>>,
+        _recovery_mode: RecoveryMode,
+        local_wal_dir: Option<&str>,
+        progress_callback: &Option<RecoveryProgressCallback>,
+    ) -> Result<(u64, u64)> {
+        if !storage_engines.read().await.contains_key(collection_id) {
+            anyhow::bail!(
+                "no storage engine registered for WAL recovery collection {collection_id}"
+            );
+        }
+        let CollectionLog {
+            collection,
+            manifest_entries,
+            files: listed,
+        } = Self::collection_log(collection_id, &disk_manager, local_wal_dir).await?;
         if listed.is_empty() {
             return Ok((0, 0));
         }

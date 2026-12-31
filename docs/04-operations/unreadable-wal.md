@@ -1,7 +1,8 @@
 # A WAL file cannot be read
 
 The server does not start and exits with code 1. Its error names every WAL file that it
-cannot read.
+cannot read. Opening the directory for writing with the embedded library fails with the same
+error; the steps below are the same, with "open" in place of "start".
 
 ## The error
 
@@ -18,8 +19,8 @@ collection and no other tenant has data in it.
 
 No collection is served until every named file can be read or is out of the way. The server
 does not leave a file out by itself, because the writes in it were acknowledged. Starting
-again is safe. A start that fails here may already have flushed the WAL of other
-collections, as every start does.
+again is safe. A start that fails here, or an open of the embedded library, may already have
+flushed the WAL of other collections, as every start does.
 
 If the error says `cannot list the WAL directory …`, no file is named: a folder of the log
 could not be listed, for want of access or credentials, or after a time-out. Nothing was

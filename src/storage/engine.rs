@@ -1,7 +1,6 @@
 use crate::core::{StorageConfig, String, VectorId};
 #[cfg(feature = "axis")]
 use crate::index::{AxisConfig, AxisManager};
-use crate::storage::persistence::write_ahead_log::unreadable_wal::UnreadableWalFiles;
 use crate::storage::persistence::write_ahead_log::{WALConfig, WriteAheadLogManager};
 use crate::storage::{
     engines::sst::{Compaction, SstEngine},
@@ -14,7 +13,8 @@ use rand::seq::SliceRandom;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::{error, info, warn};
+#[cfg(feature = "axis")]
+use tracing::info;
 
 // Note: Distance computation is handled by the unified compute module
 // at src/compute/distance_computation/ which provides SIMD-accelerated
@@ -246,12 +246,7 @@ impl StorageEngine {
         self.load_collections().await?;
         tracing::info!("✅ STORAGE_ENGINE: Collections loaded");
 
-        tracing::info!("📊 STORAGE_ENGINE: About to call register_collections_for_recovery()");
-        self.register_collections_for_recovery().await?;
-        tracing::info!("✅ STORAGE_ENGINE: Recovery engines registered");
-
-        tracing::info!("📊 STORAGE_ENGINE: About to call recover_from_wal()");
-        self.recover_from_wal().await?;
+        crate::storage::log_replay::replay(&self.write_ahead_log_manager).await?;
         tracing::info!("✅ STORAGE_ENGINE: WAL recovery completed, starting compaction workers");
 
         // `compaction_manager` is the handle owned by canonical_sst_storage.
@@ -491,232 +486,9 @@ impl StorageEngine {
         })
     }
 
-    /// Recover all vectors from WAL files for all collections
-    /// This method should be called during server startup after collections are recovered from metadata
-    pub async fn recover_from_wal(&self) -> crate::storage::Result<()> {
-        info!("🔄 STORAGE_ENGINE: Starting WAL recovery for all collections...");
-
-        // Get recovery manager from WAL manager
-        // CRITICAL FIX: Call async get_recovery_manager() to create/cache if not exists
-        let recovery_manager = match self.write_ahead_log_manager.get_recovery_manager().await {
-            Ok(manager) => {
-                tracing::debug!("Recovery manager obtained successfully");
-                Arc::new(manager)
-            }
-            Err(e) => {
-                error!("❌ STORAGE_ENGINE: Failed to get recovery manager: {}", e);
-                return Err(crate::storage::StorageError::WalError(format!(
-                    "Failed to get recovery manager: {}",
-                    e
-                )));
-            }
-        };
-
-        // Get all collections from the catalog (sole authority for metadata).
-        let collections =
-            crate::storage::persistence::write_ahead_log::list_collections_from_catalog()
-                .await
-                .into_iter()
-                .map(|meta| meta.collection)
-                .collect::<Vec<_>>();
-        if collections.is_empty() {
-            info!("📋 STORAGE_ENGINE: No collections in catalog to recover");
-            return Ok(());
-        }
-
-        info!(
-            "📋 STORAGE_ENGINE: Found {} collections to recover",
-            collections.len()
-        );
-
-        // Recover each collection
-        let mut total_vectors_recovered = 0u64;
-        let mut recovery_failures = Vec::new();
-        let mut unreadable = Vec::new();
-        let mut quarantined = Vec::new();
-        for collection in collections {
-            tracing::debug!("Recovering collection: {}", collection.id);
-
-            // A catalog entry with no storage assignment has nothing to recover
-            // into; it is quarantined (logged, skipped) so one bad entry never
-            // prevents startup. Recovery still fails closed on real recovery
-            // errors below (ADR-063 D3).
-            if collection.storage_assignment.is_none() {
-                error!(
-                    "STORAGE_ENGINE: collection {} has no storage assignment in its catalog entry; quarantined (not recovered)",
-                    collection.id
-                );
-                quarantined.push(collection.id.clone());
-                continue;
-            }
-
-            match recovery_manager.recover_collection(&collection.id).await {
-                Ok(stats) => {
-                    total_vectors_recovered += stats.total_vectors_recovered;
-                    info!(
-                        "✅ STORAGE_ENGINE: Collection {} recovered: {} vectors from {} files",
-                        collection.id, stats.total_vectors_recovered, stats.total_files_recovered
-                    );
-                }
-                Err(e) => {
-                    let e = match e.downcast::<UnreadableWalFiles>() {
-                        Ok(files) => {
-                            unreadable.extend(files.0);
-                            continue;
-                        }
-                        Err(other) => other,
-                    };
-                    // `{:#}` prints the FULL anyhow context chain — recovery fails
-                    // closed (ADR-063 D3), so the root cause must be diagnosable
-                    // from this line, not just the outermost context.
-                    warn!(
-                        "⚠️  STORAGE_ENGINE: Failed to recover collection {}: {:#}",
-                        collection.id, e
-                    );
-                    recovery_failures.push(format!("{}: {:#}", collection.id, e));
-                }
-            }
-        }
-
-        let mut failed = Vec::new();
-        if !recovery_failures.is_empty() {
-            failed.push(format!(
-                "WAL recovery failed for {} collection(s): {}",
-                recovery_failures.len(),
-                recovery_failures.join("; ")
-            ));
-        }
-        if !unreadable.is_empty() {
-            failed.push(UnreadableWalFiles(unreadable).to_string());
-        }
-        if !failed.is_empty() {
-            let failed = failed.join("\n");
-            error!("STORAGE_ENGINE: {failed}");
-            return Err(crate::storage::StorageError::WalError(failed));
-        }
-
-        info!(
-            "🎉 STORAGE_ENGINE: WAL recovery complete: {} total vectors recovered{}",
-            total_vectors_recovered,
-            if quarantined.is_empty() {
-                String::new()
-            } else {
-                format!(", {} collection(s) quarantined", quarantined.len())
-            }
-        );
-        Ok(())
-    }
-
     /// Get WAL manager for sharing between services
     pub fn write_ahead_log_manager(&self) -> Arc<WriteAheadLogManager> {
         self.write_ahead_log_manager.clone()
-    }
-
-    /// Register storage engines for all existing collections with the recovery manager
-    /// This should be called before WAL recovery to ensure proper engine registration
-    pub async fn register_collections_for_recovery(&self) -> crate::storage::Result<()> {
-        info!("🔧 STORAGE_ENGINE: Registering collections with recovery manager");
-
-        // Get all collections from the catalog (sole authority for metadata).
-        let collections =
-            crate::storage::persistence::write_ahead_log::list_collections_from_catalog()
-                .await
-                .into_iter()
-                .map(|meta| meta.collection)
-                .collect::<Vec<_>>();
-        if collections.is_empty() {
-            info!("📋 No collections in catalog, skipping registration");
-            return Ok(());
-        }
-        info!("📋 Found {} collections to register", collections.len());
-
-        // Get recovery manager from WAL
-        let recovery_manager = self
-            .write_ahead_log_manager
-            .get_recovery_manager()
-            .await
-            .map_err(|e| {
-                crate::storage::StorageError::WalError(format!(
-                    "Failed to get recovery manager before registration: {}",
-                    e
-                ))
-            })?;
-
-        // Store collection count before iterating
-        let collection_count = collections.len();
-        let mut registration_failures = Vec::new();
-
-        // Register each collection's storage engine
-        for collection in &collections {
-            // Get engine type from storage_assignment (actual assigned engine)
-            // If no storage_assignment, fall back to config.storage_engine (desired engine)
-            let engine_type = if let Some(assignment) = &collection.storage_assignment {
-                assignment.engine
-            } else if let Some(config) = &collection.config {
-                config
-                    .storage_engine
-                    .unwrap_or(crate::proto::proximadb_v1::StorageEngine::Sst as i32)
-            } else {
-                crate::proto::proximadb_v1::StorageEngine::Sst as i32
-            };
-
-            let proto_engine = crate::proto::proximadb_v1::StorageEngine::try_from(engine_type)
-                .unwrap_or(crate::proto::proximadb_v1::StorageEngine::Sst);
-
-            // Create storage engine for this collection
-            // Note: Engines are stateless - collection-specific config is passed during operations
-            match crate::storage::engines::factory::StorageFormatFactory::create_from_proto_async(
-                proto_engine,
-            )
-            .await
-            {
-                Ok(engine) => {
-                    // Register with recovery manager
-                    if let Err(e) = recovery_manager
-                        .register_storage_engine(&collection.id, engine)
-                        .await
-                    {
-                        warn!(
-                            "⚠️ Failed to register engine for collection {}: {}",
-                            collection.id, e
-                        );
-                        registration_failures.push(format!("{}: {}", collection.id, e));
-                    } else {
-                        info!(
-                            "✅ Registered {} engine for collection {} (from {})",
-                            proto_engine.as_str_name(),
-                            collection.id,
-                            if collection.storage_assignment.is_some() {
-                                "storage_assignment"
-                            } else {
-                                "config"
-                            }
-                        );
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        "⚠️ Failed to create engine for collection {}: {}",
-                        collection.id, e
-                    );
-                    registration_failures.push(format!("{}: {}", collection.id, e));
-                }
-            }
-        }
-
-        if !registration_failures.is_empty() {
-            return Err(crate::storage::StorageError::WalError(format!(
-                "Storage-engine registration failed for {} collection(s): {}",
-                registration_failures.len(),
-                registration_failures.join("; ")
-            )));
-        }
-
-        info!(
-            "✅ STORAGE_ENGINE: Completed registration for {} collections",
-            collection_count
-        );
-        Ok(())
     }
 
     /// Write a vector to storage through WAL → memtable → flush pipeline
@@ -1240,30 +1012,5 @@ impl StorageEngine {
 
         tracing::debug!("✅ Completed storage cleanup for tests");
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_recover_from_wal_method_compiles() {
-        // This test validates that the recover_from_wal() method exists
-        // and has the correct signature. If this compiles, Phase 1 is complete.
-
-        let config = crate::core::StorageConfig::default();
-        let storage = StorageEngine::new_without_collection_service(config)
-            .await
-            .expect("Failed to create storage engine");
-
-        // Call recover_from_wal - it should succeed even with no data
-        let result = storage.recover_from_wal().await;
-
-        // The method should exist and return Result<()>
-        assert!(
-            result.is_ok() || result.is_err(),
-            "Method returns Result type"
-        );
     }
 }

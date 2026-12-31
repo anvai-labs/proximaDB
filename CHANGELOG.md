@@ -19,6 +19,11 @@ the two apart. [What to do when a WAL file cannot be read](docs/04-operations/un
 says not to move or delete a snapshot. Checkpoints are on with `PROXIMADB_GRAPH_CANONICAL_REPLAY_SCOPE`, which the
 Python package sets for a server it starts (TD-WAL-7).
 
+**Known limit (embedded library):** two databases that one process has open at the same time do
+not keep their rows apart. What the first acknowledges after the second is opened is in the second's
+folder at the next start. Keep one database open in a process. The Python package `proximadb_sdk`
+starts a server process for each object and is not affected (TD-EMB-4).
+
 **Known limit:** on an S3-compatible store that does not enforce conditional writes, such
 as Garage v1.1.0, let only one server write to a table. See the supported surface.
 
@@ -51,6 +56,25 @@ strings. Scans were right.
 
 **Fixed (SST):** the smallest 64-bit integer (-9223372036854775808) in a column declared `integer`
 became NULL when its row was written to a file.
+
+**Fixed (embedded library):** vectors that `insert` had acknowledged and that were not flushed
+were not there when the directory was opened again. An open for writing applies them now, with
+the updates and deletes in the log, before it accepts a write. The Python `close()` flushes, so
+it happened after a kill, and in Rust also after `close()` or a drop. A read-only open or a
+follower does not apply the log; it logs a warning, and `unapplied_collections()` names the
+collections. A log file that cannot be read stops the open with an error that names it, as it
+stops the server.
+
+**Fixed (embedded library):** `ALTER TABLE … ADD COLUMN` with a `DEFAULT` answered success and
+left the rows that were there `NULL`, and a `UNIQUE` added with it was not checked against them.
+The rows are filled and checked now, as over the PostgreSQL protocol: a `UNIQUE` that they would
+break is refused and adds no column.
+
+**Fixed (SQL `UPDATE` and `DELETE` beside an `ALTER TABLE`):** one that waited for an
+`ALTER TABLE` went on with the table definition it had read before waiting: an `UPDATE` wrote its
+row back without the added column, so the value that the `ALTER TABLE` had given it was lost, and
+a `DELETE` that named the added column was refused. `INSERT`, `UPDATE` and `DELETE` read the
+definition once they hold the table's lock.
 
 **Fixed (damaged segments):** a compaction merged a segment that had a damaged row block
 without the rows of that block, and then deleted it. A read of such a segment left those rows
@@ -399,7 +423,7 @@ A damaged line in the manifest stops the start and is named; it was left out wit
 `E'a\nb'`, `CHAR 'abc'` or `upper('a')` stored their own source text. Others, such as `now()` on a TIMESTAMP, `CURRENT_DATE`,
 `gen_random_uuid()` or `1 + 2`, made every insert fail that leaves the column out. A DEFAULT is now read as the same
 text in `VALUES`. Values stored wrongly before stay as they are. `ADD COLUMN … DEFAULT` now gives the rows of the table the value; they read
-NULL before, and still do in the embedded library. Over REST and gRPC an `ALTER TABLE` that would fill the rows with an added
+NULL before. Over REST and gRPC an `ALTER TABLE` that would fill the rows with an added
 column's DEFAULT is refused with `0A000` in this release; it works over the PostgreSQL protocol. `now()` is one instant for a statement. A cast of a function's value is applied to
 it, in a DEFAULT and in a value that is written: `now()::date`, `now()::text`, `gen_random_uuid()::varchar(8)`; a `TIME` column takes
 `now()`. A DEFAULT is read against the type the same `ALTER TABLE` gives the column. A column that one `ALTER TABLE` drops and adds again

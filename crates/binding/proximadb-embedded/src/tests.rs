@@ -2120,4 +2120,108 @@ mod tests {
         );
         assert!(!temp.path().join("metadata/DATA_FORMAT").exists());
     }
+
+    /// An embedded database in a directory of its own, which lives as long as the first value.
+    fn a_new_database() -> (tempfile::TempDir, EmbeddedProximaDB) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = EmbeddedConfig::for_low_memory(dir.path().to_string_lossy().as_ref());
+        let db = EmbeddedProximaDB::new(config).expect("create embedded db");
+        (dir, db)
+    }
+
+    /// Holds the lock that a write of the table `t` holds while `alter` and then `write` arrive
+    /// on other threads: both wait. Returns the rows once both have run.
+    fn behind_a_writer(alter: &str, write: &str) -> serde_json::Value {
+        let (_dir, db) = a_new_database();
+        let run = |sql: &str| {
+            db.execute_sql(sql, None, None)
+                .map(|answer| serde_json::Value::Array(answer.rows))
+                .map_err(|error| error.to_string())
+        };
+        run("CREATE TABLE t (id TEXT PRIMARY KEY, c TEXT, v VECTOR(2))").expect("create");
+        run("INSERT INTO t (id, c, v) VALUES ('a', 'x', '[1,0]')").expect("insert");
+
+        let writer = db.runtime.block_on(async {
+            let tenant = proximadb::storage::tenant::context::TenantContext::for_tenant_id(
+                db.lookup_tenant(),
+            );
+            proximadb::services::DmlService::new(
+                db.catalog_manager.clone(),
+                db.shared_services.vector_operations_service.clone(),
+            )
+            .lock_table_for_ddl("t", Some(&tenant))
+            .await
+            .expect("the lock")
+            .expect("a table to lock")
+        });
+        std::thread::scope(|scope| {
+            // The waiters of the lock are served in the order in which they arrived.
+            let pause = std::time::Duration::from_secs(1);
+            let first = scope.spawn(|| run(alter));
+            std::thread::sleep(pause);
+            let second = scope.spawn(|| run(write));
+            std::thread::sleep(pause);
+            assert!(!first.is_finished(), "{alter} did not wait for the writer");
+            assert!(!second.is_finished(), "{write} did not wait for the writer");
+            drop(writer);
+            first.join().expect("the thread").expect(alter);
+            second.join().expect("the thread").expect(write);
+        });
+        run("SELECT * FROM t ORDER BY id").expect("select")
+    }
+
+    /// An `ALTER TABLE` rewrites the rows of its table, so it waits for a writer of the table and
+    /// a writer waits with it, as in the server: nothing is written between its read and its
+    /// write of a row, and a write that waited goes by the table as the `ALTER` left it.
+    #[test]
+    fn an_update_that_waited_for_an_alter_table_keeps_the_filled_column() {
+        let rows = behind_a_writer(
+            "ALTER TABLE t ADD COLUMN d INT DEFAULT 5",
+            "UPDATE t SET c = 'z' WHERE id = 'a'",
+        );
+        assert_eq!(rows[0]["c"], "z", "{rows}");
+        assert_eq!(rows[0]["d"], 5, "{rows}");
+    }
+
+    #[test]
+    fn a_delete_that_waited_for_an_alter_table_sees_the_added_column() {
+        let rows = behind_a_writer(
+            "ALTER TABLE t ADD COLUMN d INT DEFAULT 5",
+            "DELETE FROM t WHERE d = 5",
+        );
+        assert_eq!(rows, serde_json::json!([]), "{rows}");
+    }
+
+    /// `ALTER TABLE ... ADD COLUMN ... DEFAULT` fills the rows that are there, and a `UNIQUE`
+    /// that those rows would break is refused, as in PostgreSQL.
+    #[test]
+    fn an_added_column_is_filled_in_the_rows_that_are_there() {
+        let (_dir, db) = a_new_database();
+        let run = |sql: &str| db.execute_sql(sql, None, None);
+        let rows = |sql: &str| serde_json::Value::Array(run(sql).expect(sql).rows);
+        for sql in [
+            "CREATE TABLE t (id TEXT PRIMARY KEY, v VECTOR(2))",
+            "INSERT INTO t (id, v) VALUES ('a', '[1,0]')",
+            "INSERT INTO t (id, v) VALUES ('b', '[0,1]')",
+            "ALTER TABLE t ADD COLUMN d INT DEFAULT 5",
+        ] {
+            run(sql).expect(sql);
+        }
+        let filled = serde_json::json!([{"id": "a", "d": 5}, {"id": "b", "d": 5}]);
+        assert_eq!(rows("SELECT id, d FROM t ORDER BY id"), filled);
+
+        let refused = run("ALTER TABLE t ADD COLUMN u INT DEFAULT 1 UNIQUE")
+            .err()
+            .expect("two rows would hold the same value of a unique column")
+            .to_string();
+        assert!(
+            refused.contains("could not create unique index"),
+            "{refused}"
+        );
+        assert!(
+            run("SELECT u FROM t").is_err(),
+            "the refused column is there"
+        );
+        assert_eq!(rows("SELECT id, d FROM t ORDER BY id"), filled);
+    }
 }
