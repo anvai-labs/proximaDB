@@ -70,6 +70,12 @@ left the rows that were there `NULL`, and a `UNIQUE` added with it was not check
 The rows are filled and checked now, as over the PostgreSQL protocol: a `UNIQUE` that they would
 break is refused and adds no column.
 
+**Fixed (SQL `UPDATE` and `DELETE` beside an `ALTER TABLE`):** one that waited for an
+`ALTER TABLE` went on with the table definition it had read before waiting: an `UPDATE` wrote its
+row back without the added column, so the value that the `ALTER TABLE` had given it was lost, and
+a `DELETE` that named the added column was refused. `INSERT`, `UPDATE` and `DELETE` read the
+definition once they hold the table's lock.
+
 **Fixed (damaged segments):** a compaction merged a segment that had a damaged row block
 without the rows of that block, and then deleted it. A read of such a segment left those rows
 out too, and could give a row the vector of another. Both are errors now that name the block,
