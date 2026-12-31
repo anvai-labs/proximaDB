@@ -224,6 +224,59 @@ async fn service_with_collection(collection_name: &str) -> DocumentService {
 }
 
 // =========================================================================
+// What a query of a collection is answered by
+// =========================================================================
+
+/// A query is answered for a collection of this service, and for one the canonical route serves
+/// (a vector collection read as documents: its records are not this service's collections). For no
+/// other name. pgwire routes a statement by it (TD-PGDOC-1).
+#[tokio::test]
+async fn a_query_is_answered_for_a_collection_of_the_service_or_of_the_route() {
+    let svc = service_with_collection("notes").await;
+    assert!(svc.serves("notes").await, "a collection of this service");
+    assert!(
+        !svc.serves("nosuch").await,
+        "no collection, and no route is wired"
+    );
+
+    let route = Arc::new(MockRecordRoute::default());
+    route
+        .non_canonical
+        .lock()
+        .expect("mock route lock")
+        .insert("plain_document".to_string());
+    svc.set_record_route(route.clone());
+    assert!(
+        svc.serves("vector_collection").await,
+        "a collection the route serves, which is not a collection of this service"
+    );
+    assert!(
+        svc.serves("notes").await,
+        "a collection of this service is answered with a route wired too"
+    );
+    assert!(
+        !svc.serves("plain_document").await,
+        "neither of this service nor of the route"
+    );
+
+    // A collection the route does not serve is answered by this service alone: deleted, by neither.
+    route
+        .non_canonical
+        .lock()
+        .expect("mock route lock")
+        .insert("notes".to_string());
+    assert!(
+        svc.serves("notes").await,
+        "still a collection of this service"
+    );
+    svc.delete_collection("notes").await.expect("deleted");
+    assert!(
+        !svc.serves("notes").await,
+        "deleted, and not one the route serves"
+    );
+}
+
+// =========================================================================
 // ADR-009 canonical-vector route (document store convergence)
 // =========================================================================
 

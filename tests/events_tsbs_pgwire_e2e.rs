@@ -178,24 +178,7 @@ async fn events_tsbs_pgwire_conformance() {
         let _ = conn.await;
     });
 
-    for (name, ddl) in SCHEMA {
-        let _ = client
-            .simple_query(&format!("DROP TABLE IF EXISTS {name}"))
-            .await;
-        client
-            .simple_query(ddl)
-            .await
-            .unwrap_or_else(|e| panic!("CREATE {name}: {}", pg_server::db_err(&e)));
-    }
-    eprintln!("✓ schema: {} tables created", SCHEMA.len());
-
-    for sql in data() {
-        client
-            .simple_query(&sql)
-            .await
-            .unwrap_or_else(|e| panic!("INSERT failed: {}\n  sql: {sql}", pg_server::db_err(&e)));
-    }
-    eprintln!("✓ data: metrics loaded");
+    pg_server::load_schema(&client, SCHEMA, &data(), "metrics").await;
 
     let mut materialized = 0;
     for (name, _) in SCHEMA {

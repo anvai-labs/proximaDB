@@ -56,20 +56,7 @@ use crate::services::{DdlService, DmlService};
 use crate::storage::document::DocumentService;
 use crate::storage::tenant::context::TenantContext;
 use proximadb_data_model::ProximaType;
-use proximadb_data_model::ProximaValue;
-use proximadb_relational_types::{ColumnInfo, RelationalSchema};
-
-use proximadb_records::conversions::sql_value_to_json;
-
-fn sql_object_to_json(obj: &crate::proto::proximadb_v1::SqlObject) -> String {
-    let value = serde_json::Value::Object(
-        obj.fields
-            .iter()
-            .map(|(key, value)| (key.clone(), sql_value_to_json(value)))
-            .collect(),
-    );
-    serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
-}
+use proximadb_relational_types::{ColumnInfo, RelationalRow, RelationalSchema};
 
 /// Startup packet length ceiling (real postgres caps this at 10000 bytes;
 /// this is generous headroom for connection params, not a real limit).
@@ -4574,7 +4561,9 @@ impl PostgresProtocol {
                 // Detect store type from table name or query content
                 let store_type = self.detect_select_store_type(&table_name, &upper);
                 return match store_type {
-                    DataModel::Document => self.execute_document_query(&table_name, query).await,
+                    DataModel::Document => {
+                        self.execute_document_query(&table_name, legacy_sql).await
+                    }
                     DataModel::Observability | DataModel::TimeSeries => {
                         self.execute_observability_query(&table_name, query).await
                     }
@@ -4592,6 +4581,8 @@ impl PostgresProtocol {
                         )
                         .await
                     }
+                    // The relational reader's when it knows the table. A name it does not know
+                    // and the document service does is a table made with `USING DOCUMENT`.
                     DataModel::Relational | DataModel::Event => {
                         self.execute_relational_query(legacy_sql, &table_name).await
                     }
@@ -5919,16 +5910,38 @@ impl PostgresProtocol {
         multimodal_router::detect_store_type_from_query(query, table_name, None)
     }
 
-    /// Execute a relational query against a cataloged table.
+    /// Execute a single-table `SELECT` against a cataloged table with the legacy relational
+    /// reader. The relational reader is asked first, so a name that is both a SQL table and a
+    /// document collection stays the SQL table's. When it answers nothing, because it refuses
+    /// the statement or knows no table of that name, and the table is one made with
+    /// `USING DOCUMENT` ([`Self::is_document_table`]), the document reader answers `statement`
+    /// (TD-PGDOC-1).
     async fn execute_relational_query(&mut self, query: &str, table_name: &str) -> Result<()> {
         // (the fetch-phase debug! lives in legacy_relational_select_result)
         if self.dml_service.is_none() {
             self.send_command_complete("SELECT 0").await?;
             return Ok(());
         }
-        let (fields, result) = self
+        let read = self
             .legacy_relational_select_result(query, table_name)
-            .await?;
+            .await;
+        match read {
+            Err(_) if self.is_document_table(table_name).await => {
+                self.execute_document_query(table_name, query).await
+            }
+            read => self.send_relational_read(read).await,
+        }
+    }
+
+    /// The legacy relational reader's read of a statement, sent to the wire.
+    async fn send_relational_read(
+        &mut self,
+        read: Result<(
+            Vec<FieldDescription>,
+            crate::services::dml::RelationalSelectResult,
+        )>,
+    ) -> Result<()> {
+        let (fields, result) = read?;
         self.send_row_description(&fields).await?;
 
         let rows_sent = result.rows.len();
@@ -6091,41 +6104,10 @@ impl PostgresProtocol {
                 resolved.push((idx, k.descending, k.nulls_first));
             }
             if !resolved.is_empty() {
-                result.rows.sort_by(|a, b| {
-                    for (idx, desc, nulls_first) in resolved.iter() {
-                        let a_val = a.get(*idx);
-                        let b_val = b.get(*idx);
-                        let a_null = matches!(a_val, None | Some(ProximaValue::Null));
-                        let b_null = matches!(b_val, None | Some(ProximaValue::Null));
-                        if a_null && b_null {
-                            continue;
-                        }
-                        if a_null {
-                            return if *nulls_first {
-                                std::cmp::Ordering::Less
-                            } else {
-                                std::cmp::Ordering::Greater
-                            };
-                        }
-                        if b_null {
-                            return if *nulls_first {
-                                std::cmp::Ordering::Greater
-                            } else {
-                                std::cmp::Ordering::Less
-                            };
-                        }
-                        // Neither cell is null here: those cases returned.
-                        let (Some(av), Some(bv)) = (a_val, b_val) else {
-                            continue;
-                        };
-                        let cmp = proximadb_data_model::value_order::order_of(av, bv);
-                        let cmp = if *desc { cmp.reverse() } else { cmp };
-                        if cmp != std::cmp::Ordering::Equal {
-                            return cmp;
-                        }
-                    }
-                    std::cmp::Ordering::Equal
-                });
+                // One order for the single-table readers: `super::order_by_keys`.
+                result
+                    .rows
+                    .sort_by(|a, b| super::order_by_keys(a, b, &resolved));
             }
         }
 
@@ -6134,25 +6116,117 @@ impl PostgresProtocol {
         }
         Ok((fields, result))
     }
-    /// Execute a document store query
-    /// Supports: SELECT * FROM doc_users WHERE $.age > 25
+
+    /// The key of the document collection a table name names, in the connection's tenant.
+    ///
+    /// TD-METERDIR-1 step 14: on a multi-tenant server the collection resolves in the
+    /// connection's tenant, the scope its `USING DOCUMENT` create uses, so a named tenant reads
+    /// the table it created. On a single-tenant server every session uses the bare name, as
+    /// before.
+    async fn document_collection_key(
+        &self,
+        table_name: &str,
+    ) -> std::result::Result<String, String> {
+        let written = table_name.trim_start_matches("documents.");
+        let multi_tenant = self.tenant_deployment_mode.is_multi_tenant();
+        let tenant = self.pgwire_resolve_read_tenant().await;
+        let key = Self::legacy_document_key(multi_tenant, &tenant, written)?;
+        // A collection made under the name as written is that collection; else a `doc_`
+        // prefix is the router's alias of the name without it.
+        match written.strip_prefix("doc_") {
+            Some(alias) if !self.has_own_collection(&key).await => {
+                Self::legacy_document_key(multi_tenant, &tenant, alias)
+            }
+            _ => Ok(key),
+        }
+    }
+
+    /// Whether the document service holds a collection of its own under `key`.
+    async fn has_own_collection(&self, key: &str) -> bool {
+        match self.document_service.as_ref() {
+            Some(service) => matches!(service.get_collection(key).await, Ok(Some(_))),
+            None => false,
+        }
+    }
+
+    /// Whether the name has a `doc_` prefix and is a SQL table's: the SQL table's reader
+    /// answers it, whatever the prefix makes the router read.
+    async fn is_prefixed_relational_table(&self, table_name: &str) -> bool {
+        table_name.starts_with("doc_") && self.is_relational_table(table_name).await
+    }
+
+    /// Whether the relational reader knows a table of that name in the connection's tenant:
+    /// the lookup the legacy relational reader makes (`resolve_select_table`).
+    async fn is_relational_table(&self, table_name: &str) -> bool {
+        let Some(dml) = self.read_dml() else {
+            return false;
+        };
+        let read_tenant = self.pgwire_resolve_read_tenant().await;
+        let tenant = (!read_tenant.is_empty()).then_some(read_tenant.as_str());
+        dml.resolve_relational_schema(table_name, tenant)
+            .await
+            .is_ok()
+    }
+
+    /// Whether the document service answers a query of the collection a table name names, in the
+    /// connection's tenant: a collection of its own, or one the canonical route serves (a vector
+    /// collection, read as documents).
+    async fn is_document_collection(&self, table_name: &str) -> bool {
+        if self.is_prefixed_relational_table(table_name).await {
+            return false;
+        }
+        let Some(service) = self.document_service.as_ref() else {
+            return false;
+        };
+        match self.document_collection_key(table_name).await {
+            Ok(key) => service.serves(&key).await,
+            Err(_) => false,
+        }
+    }
+
+    /// A table made with `CREATE TABLE … USING DOCUMENT`: the document service holds a
+    /// collection of the name in the connection's tenant, and the relational reader knows no
+    /// table of it. Such a statement shows no JSON path and its name has no `doc_` prefix, so
+    /// the router reads it off the text as relational; by the table's kind it is the document
+    /// reader's (TD-PGDOC-1). A vector collection is not one, though the document service
+    /// answers a statement that shows a path of it.
+    async fn is_document_table(&self, table_name: &str) -> bool {
+        // The hand-over does not change what the relational reader refuses
+        // (`legacy_relational_select_result`).
+        #[cfg(feature = "abac-policy")]
+        if self.session_subject().await.is_some()
+            && self
+                .dml_service
+                .as_ref()
+                .is_some_and(|dml| dml.has_abac_enforcer())
+        {
+            return false;
+        }
+        match self.document_collection_key(table_name).await {
+            Ok(key) => {
+                self.has_own_collection(&key).await && !self.is_relational_table(table_name).await
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Execute a `SELECT` on a table made with `USING DOCUMENT`.
+    ///
+    /// The statement is read as a tree (`document_select`). Its WHERE is evaluated on every
+    /// row the store returns; ORDER BY, LIMIT and OFFSET follow; no number of rows is capped;
+    /// a statement this reader does not evaluate, a fault of the statement, and a failure of
+    /// the store are the query's error.
+    ///
+    /// The router reads a document table off the statement's text, or off a `doc_` prefix of
+    /// its name. A name the document service answers no query for is that SQL table's when the
+    /// relational reader knows a table of it: the relational reader answers the statement.
+    /// `query` is the admitted original text: the wire translator rewrites `->` and `->>`.
+    /// A name no store knows is PostgreSQL's undefined table (`42P01`), where
+    /// this reader answered a failure of the store.
     async fn execute_document_query(&mut self, table_name: &str, query: &str) -> Result<()> {
         debug!("Executing document query on table: {}", table_name);
 
-        // Extract collection name (remove doc_ prefix if present)
-        let collection_name = table_name
-            .trim_start_matches("doc_")
-            .trim_start_matches("documents.");
-
-        // TD-METERDIR-1 step 14: on a multi-tenant server the collection
-        // resolves in the connection's tenant, the scope its `USING DOCUMENT`
-        // create uses, so a named tenant reads the table it created. On a
-        // single-tenant server every session uses the bare name, as before.
-        let scoped_collection = match Self::legacy_document_key(
-            self.tenant_deployment_mode.is_multi_tenant(),
-            &self.pgwire_resolve_read_tenant().await,
-            collection_name,
-        ) {
+        let scoped_collection = match self.document_collection_key(table_name).await {
             Ok(key) => key,
             Err(message) => {
                 return self
@@ -6164,197 +6238,97 @@ impl PostgresProtocol {
                     .await;
             }
         };
-        let collection_name = scoped_collection.as_str();
-
-        // Parse WHERE clause for JSON path filters
-        let filter = self.parse_document_where_clause(query);
-        let limit = self.extract_limit(query).unwrap_or(100) as u32;
-
-        // Build query params
-        let query_params = crate::storage::document::DocumentQueryParams {
-            filter,
-            projection: Vec::new(),
-            sort: Vec::new(),
-            limit,
-            offset: 0,
-            include_count: false,
-        };
-
         let doc_service = self.document_service.clone().unwrap_or_else(|| {
             Arc::new(crate::storage::document::DocumentService::new(
                 self.vector_ops.unified_engine(),
             ))
         });
+        if self.is_prefixed_relational_table(table_name).await
+            || !doc_service.serves(&scoped_collection).await
+        {
+            if self.is_relational_table(table_name).await {
+                let read = self
+                    .legacy_relational_select_result(query, table_name)
+                    .await;
+                return self.send_relational_read(read).await;
+            }
+            return self
+                .send_error(
+                    "ERROR",
+                    "42P01",
+                    &format!("Table '{table_name}' does not exist"),
+                )
+                .await;
+        }
+        let collection_name = scoped_collection.as_str();
 
-        match doc_service
+        let select = match super::document_select::lower(query) {
+            Ok(select) => select,
+            // The code is PostgreSQL's for the same statement.
+            Err(refused) => {
+                return self
+                    .send_error("ERROR", refused.code, &refused.message)
+                    .await;
+            }
+        };
+
+        // Every document is asked for, and no number of rows is capped: which rows are
+        // answered is the WHERE's decision, made on every row the store returns. Nothing of
+        // the WHERE is pushed to the store (document_select).
+        let query_params = crate::storage::document::DocumentQueryParams {
+            filter: None,
+            projection: Vec::new(),
+            sort: Vec::new(),
+            limit: u32::MAX,
+            offset: 0,
+            include_count: false,
+        };
+
+        let result = match doc_service
             .query_documents(collection_name, query_params)
             .await
         {
-            Ok(result) => {
-                // Define result columns
-                let fields = vec![
-                    FieldDescription::new("id", PgType::Text),
-                    FieldDescription::new("document", PgType::Jsonb),
-                    FieldDescription::new("version", PgType::Int8),
-                ];
-                self.send_row_description(&fields).await?;
-
-                let mut count = 0;
-                for doc in &result.documents {
-                    let id = &doc.id;
-                    let document = self.sql_object_to_json(
-                        &crate::storage::document::proxima_tree_to_sql_object(&doc.props),
-                    );
-                    let version = doc.version.to_string();
-
-                    self.send_data_row(&[id, &document, &version]).await?;
-                    count += 1;
-                }
-
-                self.send_command_complete(&format!("SELECT {}", count))
-                    .await
-            }
+            Ok(result) => result,
             Err(e) => {
+                // A failure is the query's error. An empty answer would read as "no rows".
                 warn!("Document query error: {}", e);
-                self.send_empty_result().await
+                return self
+                    .send_error("ERROR", "XX000", &format!("document query failed: {e}"))
+                    .await;
+            }
+        };
+
+        // Each document that the WHERE keeps, as the row the executor reads.
+        let mut kept: Vec<RelationalRow> = Vec::new();
+        for doc in &result.documents {
+            let object = crate::storage::document::proxima_tree_to_sql_object(&doc.props);
+            let row = super::document_select::row_of(&doc.id, &object, doc.version);
+            match select.keeps(&row) {
+                Ok(true) => kept.push(row),
+                Ok(false) => {}
+                Err(error) => return self.send_error("ERROR", error.code, &error.message).await,
             }
         }
-    }
+        let places = match select.order(&kept) {
+            Ok(places) => places,
+            Err(error) => return self.send_error("ERROR", error.code, &error.message).await,
+        };
+        let window = select.window(places.len());
+        let answered = match places[window]
+            .iter()
+            .map(|place| select.cells(&kept[*place]))
+            .collect::<std::result::Result<Vec<_>, _>>()
+        {
+            Ok(answered) => answered,
+            Err(error) => return self.send_error("ERROR", error.code, &error.message).await,
+        };
 
-    /// Parse document WHERE clause for JSON path filters
-    fn parse_document_where_clause(
-        &self,
-        query: &str,
-    ) -> Option<crate::proto::proximadb_v1::DocumentFilter> {
-        use crate::proto::proximadb_v1::DocumentFilter;
+        // The statement's columns, as Describe answered them.
+        self.send_row_description(&select.fields()).await?;
+        let count = answered.len();
+        self.send_nullable_rows(answered.into_iter()).await?;
 
-        let where_pos = find_ascii_ci(query, "WHERE")?;
-        let where_clause = &query[where_pos + 5..];
-
-        // Simple parsing: look for $.field op value patterns
-        // E.g., $.age > 25, $.name = 'John'
-        let mut conditions = Vec::new();
-
-        // Split by AND
-        for part in where_clause.split(" AND ") {
-            let part = part.trim();
-            if part.starts_with("$.") || part.starts_with("$[") {
-                // Parse JSON path condition
-                if let Some(cond) = self.parse_json_path_condition(part) {
-                    conditions.push(cond);
-                }
-            }
-        }
-
-        if conditions.is_empty() {
-            None
-        } else {
-            Some(DocumentFilter {
-                conditions,
-                or_filters: Vec::new(),
-                and_filters: Vec::new(),
-            })
-        }
-    }
-
-    /// Parse a single JSON path condition
-    fn parse_json_path_condition(
-        &self,
-        condition: &str,
-    ) -> Option<crate::proto::proximadb_v1::DocFilterCondition> {
-        use crate::proto::proximadb_v1::{DocFilterCondition, DocFilterOperator};
-
-        // Patterns: $.field = value, $.field > value, $.field < value, etc.
-        let ops = [">=", "<=", "!=", "<>", "=", ">", "<", "LIKE", "CONTAINS"];
-
-        for op_str in ops {
-            if let Some(op_pos) = condition.find(op_str) {
-                let path = condition[..op_pos].trim().to_string();
-                let value_str = condition[op_pos + op_str.len()..].trim();
-
-                let operator = match op_str {
-                    "=" => DocFilterOperator::Eq as i32,
-                    "!=" | "<>" => DocFilterOperator::Ne as i32,
-                    ">" => DocFilterOperator::Gt as i32,
-                    ">=" => DocFilterOperator::Gte as i32,
-                    "<" => DocFilterOperator::Lt as i32,
-                    "<=" => DocFilterOperator::Lte as i32,
-                    "LIKE" => DocFilterOperator::Regex as i32, // Map LIKE to REGEX
-                    "CONTAINS" => DocFilterOperator::Contains as i32,
-                    _ => DocFilterOperator::Eq as i32,
-                };
-
-                // Parse value
-                let value = self.parse_sql_value(value_str);
-
-                return Some(DocFilterCondition {
-                    path,
-                    operator,
-                    value: Some(value),
-                    values: Vec::new(),
-                });
-            }
-        }
-        None
-    }
-
-    /// Parse SQL value from string
-    fn parse_sql_value(&self, s: &str) -> crate::proto::proximadb_v1::SqlValue {
-        use crate::proto::proximadb_v1::SqlValue;
-        use crate::proto::proximadb_v1::sql_value::Value as SqlVal;
-
-        let trimmed = s.trim();
-
-        // String literal
-        if trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-            let inner = &trimmed[1..trimmed.len() - 1];
-            return SqlValue {
-                value: Some(SqlVal::StringValue(inner.to_string())),
-            };
-        }
-
-        // Boolean
-        if trimmed.eq_ignore_ascii_case("true") {
-            return SqlValue {
-                value: Some(SqlVal::BoolValue(true)),
-            };
-        }
-        if trimmed.eq_ignore_ascii_case("false") {
-            return SqlValue {
-                value: Some(SqlVal::BoolValue(false)),
-            };
-        }
-
-        // NULL
-        if trimmed.eq_ignore_ascii_case("null") {
-            return SqlValue {
-                value: Some(SqlVal::NullValue(0)),
-            };
-        }
-
-        // Integer
-        if let Ok(i) = trimmed.parse::<i64>() {
-            return SqlValue {
-                value: Some(SqlVal::Int64Value(i)),
-            };
-        }
-
-        // Float
-        if let Ok(f) = trimmed.parse::<f64>() {
-            return SqlValue {
-                value: Some(SqlVal::NumberValue(f)),
-            };
-        }
-
-        // Default to string
-        SqlValue {
-            value: Some(SqlVal::StringValue(trimmed.to_string())),
-        }
-    }
-
-    /// Convert SqlObject to JSON string
-    fn sql_object_to_json(&self, obj: &crate::proto::proximadb_v1::SqlObject) -> String {
-        sql_object_to_json(obj)
+        self.send_command_complete(&format!("SELECT {count}")).await
     }
 
     /// Execute an observability store query (logs, metrics)
@@ -7952,6 +7926,26 @@ impl PostgresProtocol {
         Some(DescribedShape::Fields(fields))
     }
 
+    /// The shape of a `SELECT` the document reader answers on a table made with
+    /// `USING DOCUMENT`: the columns of the statement's list. `None` for any other statement,
+    /// and for one that reader refuses: Execute answers its error. A parameter is not bound
+    /// when Describe asks: the reader reads each as NULL, and no column depends on one.
+    async fn described_document_shape(&self, query: &str, upper: &str) -> Option<DescribedShape> {
+        if !upper.starts_with("SELECT") {
+            return None;
+        }
+        let table_name = Self::legacy_table_from_query(query).ok()??;
+        let document = match self.detect_select_store_type(&table_name, upper) {
+            DataModel::Document => self.is_document_collection(&table_name).await,
+            DataModel::Relational | DataModel::Event => self.is_document_table(&table_name).await,
+            _ => false,
+        };
+        document
+            .then(|| super::document_select::describe(query))
+            .flatten()
+            .map(DescribedShape::Fields)
+    }
+
     /// TD-PGEXT-1: the result shape `Execute` will produce for `query`,
     /// resolved without running it. Follows the dispatch `execute_query` uses
     /// for SELECTs, reusing its predicates so the two cannot drift:
@@ -8014,6 +8008,10 @@ impl PostgresProtocol {
             return DescribedShape::Unknown;
         };
         let upper = screened.trim().to_uppercase();
+        // A SELECT the document reader answers always answers its three columns (TD-PGDOC-1).
+        if let Some(shape) = self.described_document_shape(query, &upper).await {
+            return shape;
+        }
         // DML with RETURNING describes its columns from the target table's
         // catalog row, resolved here once for Describe(statement/portal) and
         // for Execute's binary encoding.
@@ -8341,11 +8339,14 @@ impl PostgresProtocol {
         let Ok(Some(table_name)) = Self::legacy_table_from_query(query) else {
             return DescribedShape::Unknown;
         };
-        if !matches!(
-            self.detect_select_store_type(&table_name, &upper),
-            DataModel::Relational | DataModel::Event
-        ) {
-            return DescribedShape::Unknown;
+        match self.detect_select_store_type(&table_name, &upper) {
+            DataModel::Relational | DataModel::Event => {}
+            // Read as a document statement by its text or by its name's prefix, and not one the
+            // document reader answers (those were described above): the relational reader answers
+            // it at Execute when it knows the table (TD-PGDOC-1), so it is described as that
+            // reader's answer.
+            DataModel::Document if self.is_relational_table(&table_name).await => {}
+            _ => return DescribedShape::Unknown,
         }
         let legacy = match LegacySelect::parse(query) {
             Ok(legacy) => legacy,
@@ -9824,6 +9825,11 @@ impl PostgresProtocol {
                     self.emit_portal_page(portal_name, max_rows as usize)
                         .await?;
                     PortalFastPathOutcome::Handled
+                }
+                // A table made with `USING DOCUMENT`: the dispatch routes it by its kind, as it
+                // does for the same statement with a JSON path (TD-PGDOC-1).
+                Err(_) if self.is_document_table(&table_name).await => {
+                    PortalFastPathOutcome::Declined
                 }
                 Err(error) => {
                     if error.is::<LegacySelectUnsupported>() || error.is::<SqlAdmissionError>() {

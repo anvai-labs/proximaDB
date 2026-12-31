@@ -1,0 +1,172 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-PGDOC-1: a plain `SELECT` of a table made with `USING DOCUMENT` is routed to the relational path
+
+[cols="1,3", options="header"]
+|===
+| Status | **Fixed** (2026-12-29). All twenty-two clauses of the gate agree with PostgreSQL 19, the two without a JSON path included, the eight statements PostgreSQL refuses answer its code, and Describe of such a statement answers the columns Execute sends (the section "Fixed on 2026-12-29"). What is known beside them is listed there.
+| Priority | Medium. They were the simplest statements on such a table, and a user sends them before any `WHERE` with a path. They answered an error, never wrong rows.
+| Component | pgwire: the `SELECT` dispatch in `src/network/postgres/protocol.rs` and the document reader `src/network/postgres/document_select.rs`
+| Relates to | ADR-040 (documents over pgwire), TD-183 (archived), TD-PGEXT-1 (what the legacy single-table reader refuses), TD-DOC-CONV-2 (the document store reads the whole collection)
+|===
+
+== Problem
+
+A table made with `CREATE TABLE notes (...) USING DOCUMENT` is a document collection. Over pgwire
+its `SELECT` reached the document reader only when the router could tell the table's kind from the
+statement's text: a JSON path (`$.n`), a JSON function, or a `doc_` prefix on the name
+(`multimodal_router::detect_store_type_from_query`). A statement with none of these was handled as
+a relational table:
+
+[source, text]
+----
+CREATE TABLE notes (id TEXT, data JSONB) USING DOCUMENT
+SELECT * FROM notes WHERE $.n = 1        -- `a`: PostgreSQL's answer
+SELECT * FROM notes                      -- ERROR 42P01: execution failed: Table 'notes' does not exist
+SELECT * FROM notes WHERE id = 'a'       -- ERROR 42P01: the same
+----
+
+The relational pipeline is asked first for every `SELECT`, as it must. It finds no relational table
+of that name and declines. The single-table dispatch that follows reads the kind off the
+statement's text again, finds no sign of a document table, and hands the statement to the legacy
+relational reader, which answers the error.
+
+And the `WHERE` of the statements that did reach the document reader was read off the statement's
+text, by `parse_document_where_clause`.
+
+== Evidence
+
+Two versioned lists are written against PostgreSQL 19, the oracle, by
+`scripts/pgwire_drivers/document_where_corpus.py`, and replayed over pgwire on a table made with
+`USING DOCUMENT` by `tests/document_json_pgwire_e2e.rs` and without a server by the unit tests of
+`src/network/postgres/document_select.rs`:
+
+* `tests/fixtures/pgwire_document_where.tsv`: twenty-two clauses with the ids PostgreSQL keeps.
+  All twenty-two agree (`DOCUMENT_WHERE_RATCHET`).
+* `tests/fixtures/pgwire_document_where_errors.tsv`: eight statements with the SQLSTATE
+  PostgreSQL refuses each by. The eight answer that code.
+
+Before, of the twenty clauses that carry a JSON path, five answered as PostgreSQL does and fifteen
+wrong rows: a clause the reader did not know was dropped, or ended the reading. `IN`, `BETWEEN` and
+an arrow left every document; `OR`, `LIKE`, a lower-case `and`, a line break, `ORDER BY` and
+`OFFSET` left none; `NOT`, a function, a column of the table and a reversed comparison were
+dropped; a quoted `AND` split its own text. The store was asked for at most 100 rows unless the
+statement set a `LIMIT`, and a failure of the store was answered as an empty result. The two
+clauses without a JSON path never reached the reader.
+
+== Fixed on 2026-12-29
+
+**The routing.** A single-table `SELECT` that the relational pipeline declined is the legacy
+relational reader's when that reader answers. When it answers nothing, because it refuses the
+statement or knows no table of that name, and the table is one made with `USING DOCUMENT`, the
+document reader answers the statement. A table is one made with `USING DOCUMENT` when the document
+service knows its name as a collection of the connection's tenant and the relational reader knows
+no table of it (`PostgresProtocol::is_document_table`). Three rules follow from that order:
+
+* A SQL table keeps its own answer.
+* A name that is both a SQL table and a document collection is the SQL table's.
+* A name no store knows keeps the relational reader's error, `42P01`.
+
+The same decision lets the extended protocol's portal fast path decline the statement, so that
+both protocols reach the document reader.
+
+**A SQL table the router reads as a document table.** The router reads a document table off the
+statement's text (`$.`, a JSON function) or off a `doc_` prefix of the name. A statement sent to
+the document reader that way stays that reader's when the document service answers a query of the
+name (`DocumentService::serves`: a collection of its own, or one the canonical route serves, a
+vector collection read as documents). A name it answers no query for is that SQL table's when the
+relational reader knows a table of it: the relational reader answers the statement. And a name no
+store knows is PostgreSQL's undefined table, `42P01`. The document reader used to answer an empty
+result for the first, and a failure of the store (`XX000`) for the second.
+
+**Describe.** A `SELECT` the document reader answers is described as the columns of its list, the
+ones Execute sends. Describe used to answer no column for it, so a driver that asks Describe before
+Execute (`tokio-postgres`) failed when rows came: `DataRow field count does not match the number of
+columns`. A parameter in the `WHERE`, `LIMIT` or `OFFSET` is not bound yet at that point and is
+read as NULL; no column depends on one. A SQL table whose name has a `doc_` prefix is described as
+the SQL table it is.
+
+**The list after `SELECT`.** It takes `*`, `table.*`, a column of the table (`id`, `document`,
+`version`) and a path or an arrow over the document (`$.a`, `->`, `->>`), each with an alias. A
+column is named as PostgreSQL names it, `?column?` for a path or an arrow without an alias; a
+path's value is JSON. Everything else in the list is refused (`0A000`), among it an aggregate
+(`count(*)`), any other function, an operator and a constant. A column the table does not have is
+`42703`. Before, the list was not read: `count(*)` and `max($.n)` with a JSON path in the statement
+answered document rows behind a success.
+
+**Which names are document tables.** A plain statement is the document reader's only for a
+collection of the document service's own. A vector collection is not one, though the service reads
+it for a statement with a JSON path. A name with a `doc_` prefix is its SQL table's first, then the
+document table made under that name, then the name without the prefix.
+
+**The `WHERE`.** The statement is read as a tree (`src/network/postgres/document_select.rs`):
+
+* The `WHERE` is lowered by the relational frontend into the executor's expressions and evaluated
+  on every row the store returns: the lowering of any other table's `WHERE`.
+* `$.a.b` is `document_path(document, 'a', 'b')`, a function of the builtin registry that answers
+  the value at a path as a value of its own kind. `->` and `->>` are PostgreSQL's `json_extract`
+  and `json_extract_text`.
+* `ORDER BY`, `OFFSET` and `LIMIT` follow; no number of rows is capped.
+* A statement the reader does not evaluate is refused (`0A000`). A fault of the statement answers
+  PostgreSQL's code: a syntax error (`42601`), a column the table does not have (`42703`), a
+  `WHERE` that is not a condition (`42804`), an operator no types take (`42883`), a zero divisor
+  (`22012`), an overflow (`22003`), an `ORDER BY` place beyond the list (`42P10`). A failure of the store is the query's error.
+* `parse_document_where_clause`, which read the text, is deleted.
+
+== Known beside it
+
+* **Nothing of a `WHERE` is pushed to the document store** (decided by the coordinating session,
+  2026-12-29). The store reads the whole collection for every query and filters in memory
+  (`DocumentService::query_documents`), so a pushdown would narrow nothing that is read. And the
+  store's reading of a comparison of a path is its filter reader's, which is not the executor's
+  on every document: under `$.n <> 1` the store keeps a document without `n`, where the
+  executor's `WHERE` is NULL; beside `$.n = 1` the store finds no match on a document whose `n`
+  is `"5"`, where the executor answers `42883`. A pushed comparison would leave that document out
+  without the error, and one question would have two answers by how it is written (`2 = $.n` is
+  never pushed). The pushdown returns when the store reads less than the whole collection, with
+  a predicate the executor's implies on every row, and whose candidate set keeps every row whose
+  evaluation must answer an error.
+  `the_store_and_the_executor_do_not_judge_a_comparison_of_a_path_alike`
+  (`src/network/postgres/document_select_tests.rs`) is the record.
+* **What such a `SELECT` costs.** The store reads the whole collection and returns every
+  document; each is converted to the row the executor reads, and the `WHERE` is evaluated on it.
+  No row is skipped before that.
+* **Aggregates answer `0A000`.** Without `GROUP BY` (`count`, `sum`, `min`, `max`, `avg`): about a
+  day of work, the builtin accumulators over the rows the `WHERE` keeps. With `GROUP BY` (through
+  the relational pipeline): 2 to 3 days. Both are estimates, and the first candidates for the next
+  step on this surface.
+* **A parameter without a declared type** (`id = $1`, `$.n > $1` from a driver that lets the server
+  infer it) answers `42P18`.
+* **`SELECT * FROM doc_x`**, where no table has that name and a document table `x` exists, answers
+  `x`, as before this change.
+* **The router still reads the statement's text.** A `SELECT … WHERE note = '$.x'` on a SQL
+  table, or any statement on a SQL table whose name has a `doc_` prefix, reaches the document
+  reader first and comes back to the relational reader only because the document service does
+  not know the name. A name that is both a SQL table and a document collection is the document
+  reader's for such a statement. To classify a statement from its parse tree is the next change.
+* **An arrow with a place in a list** (`document->'l'->>1`) walks the list as `$.l[1]` does. Five
+  unusual forms differ from PostgreSQL: a number on an object (`->>1` where the key is `"1"`)
+  answers the value where PostgreSQL answers NULL; a text on a list (`->>'1'`) answers the element
+  where it answers NULL; `->>1.5` is read as the key `"1.5"` where it answers an error; a negative
+  place (`->>-1`) and a place in parentheses (`->>(1)`) answer `42883` where it answers the
+  element. The extraction has to take the step's type to settle them.
+* **A text that is no number, under a cast** (`$.t::integer = 1` on a document whose `t` is
+  `x`): the executor reports it as a cast it does not support, so the statement is refused
+  (`0A000`) where PostgreSQL answers `22P02`. The report is the relational types' evaluator's,
+  for every table's `WHERE`; a text that is a number is cast.
+* **A text literal beside a number is typed `text`** by the relational frontend, for every
+  table's `WHERE`: `$.n = '1'` answers `42883` where PostgreSQL casts the literal. It is the
+  frontend's rule, not this reader's.
+
+Tests: the 14 of `src/network/postgres/document_select_tests.rs`, among them
+`the_clauses_postgresql_answered_keep_the_same_documents` and
+`the_fault_of_a_statement_is_answered_by_postgresql_s_code` (the two lists, without a server);
+`a_document_path_answers_a_value_of_its_own_kind` in `crates/foundation/proximadb-functions`;
+over pgwire, `the_where_of_a_select_on_a_document_table_is_postgresql_s` (the twenty-two clauses),
+`the_fault_of_a_select_on_a_document_table_is_postgresql_s_code` (the eight codes and the refusals of the list),
+`a_select_of_a_document_table_is_routed_by_the_kind_of_the_table` (the routing's three rules on
+both protocols, a SQL table the router reads as a document table, a name no store knows with
+and without a JSON path, Describe's columns, a parameter, a vector collection, names with `doc_`),
+`a_query_is_answered_for_a_collection_of_the_service_or_of_the_route` in
+`src/storage/document/service_tests.rs`, and `a_where_on_many_documents_is_the_whole_scan_read_by_the_executor` (260
+documents of mixed kinds against the whole scan).

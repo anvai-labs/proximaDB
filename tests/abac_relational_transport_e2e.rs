@@ -2499,3 +2499,33 @@ fn insert_select_is_refused_for_a_governed_caller() {
         server.shutdown().await;
     });
 }
+
+/// A table made with `USING DOCUMENT` is handed to the document reader only where the
+/// relational reader does not refuse the statement: a plain `SELECT` keeps that refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plain_select_keeps_the_relational_refusal() {
+    let server = start_server_with_pgwire().await;
+    let alice = connect_pgwire_as_alice(&server).await;
+    let table = server.unique_name("abac_docs");
+    alice
+        .simple_query(&format!(
+            "CREATE TABLE {table} (id TEXT, data JSONB) USING DOCUMENT"
+        ))
+        .await
+        .expect("the document table");
+    let sql = format!("SELECT * FROM {table}");
+    let simple = alice.simple_query(&sql).await.expect_err("simple protocol");
+    let extended = alice
+        .query(sql.as_str(), &[])
+        .await
+        .expect_err("extended protocol");
+    for error in [simple, extended] {
+        let said = error.as_db_error().expect("a server error");
+        assert!(
+            said.message().contains("legacy single-table reader"),
+            "{}: {}",
+            said.code().code(),
+            said.message()
+        );
+    }
+}

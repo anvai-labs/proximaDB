@@ -1,0 +1,28 @@
+-- PostgreSQL 19's answers on: CREATE TABLE docw (id TEXT PRIMARY KEY, document JSONB)
+--   ('a', '{"n": 1, "t": "x", "s": "p AND q"}')
+--   ('b', '{"n": 2, "t": "x", "s": "p"}')
+--   ('c', '{"n": 3, "t": "y", "s": "q"}')
+--   ('d', '{"n": 4, "t": "y", "s": "p AND q"}')
+--
+equal	$.n = 1	(document->>'n')::int = 1	a
+two comparisons	$.n > 1 AND $.t = 'x'	(document->>'n')::int > 1 AND document->>'t' = 'x'	b
+or	$.n = 1 OR $.n = 2	(document->>'n')::int = 1 OR (document->>'n')::int = 2	a b
+and with or	$.t = 'x' AND ($.n = 1 OR $.n = 3)	document->>'t' = 'x' AND ((document->>'n')::int = 1 OR (document->>'n')::int = 3)	a
+another column	$.t = 'x' AND id = 'a'	document->>'t' = 'x' AND id = 'a'	a
+only another column	id = 'a'	id = 'a'	a
+function	$.t = 'x' AND length($.s) = 1	document->>'t' = 'x' AND length(document->>'s') = 1	b
+reversed	$.t = 'x' AND 2 = $.n	document->>'t' = 'x' AND 2 = (document->>'n')::int	b
+not	$.t = 'x' AND NOT $.n = 1	document->>'t' = 'x' AND NOT (document->>'n')::int = 1	b
+quoted and	$.s = 'p AND q'	document->>'s' = 'p AND q'	a d
+lower-case and	$.t = 'x' and $.n = 1	document->>'t' = 'x' and (document->>'n')::int = 1	a
+line break	$.t = 'x'\nAND $.n = 1	document->>'t' = 'x'\nAND (document->>'n')::int = 1	a
+in	$.n IN (1,2)	(document->>'n')::int IN (1,2)	a b
+between	$.n BETWEEN 2 AND 3	(document->>'n')::int BETWEEN 2 AND 3	b c
+is null	$.nosuch IS NULL AND $.n = 1	document->>'nosuch' IS NULL AND (document->>'n')::int = 1	a
+arrow beside a path	document->>'t' = 'x' AND $.n = 1	document->>'t' = 'x' AND (document->>'n')::int = 1	a
+arrow alone	document->>'t' = 'x'	document->>'t' = 'x'	a b
+not equal	$.n <> 1	(document->>'n')::int <> 1	b c d
+like	$.t LIKE 'x%'	document->>'t' LIKE 'x%'	a b
+order by	$.n > 2 ORDER BY id	(document->>'n')::int > 2 ORDER BY id	c d
+limit and offset	$.n > 0 LIMIT 1 OFFSET 3	(document->>'n')::int > 0 LIMIT 1 OFFSET 3	d
+no where			a b c d

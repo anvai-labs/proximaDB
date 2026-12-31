@@ -1,0 +1,14 @@
+-- PostgreSQL 19's answers on: CREATE TABLE docw (id TEXT PRIMARY KEY, document JSONB)
+--   ('a', '{"n": 1, "t": "x", "s": "p AND q"}')
+--   ('b', '{"n": 2, "t": "x", "s": "p"}')
+--   ('c', '{"n": 3, "t": "y", "s": "q"}')
+--   ('d', '{"n": 4, "t": "y", "s": "p AND q"}')
+--
+a syntax error	$.n =	(document->>'n')::int =	42601
+a column the table does not have	nosuch = 1	nosuch = 1	42703
+a WHERE that is a number	1	1	42804
+a WHERE that is JSON	document->'n'	document->'n'	42804
+a number added to a text	$.n + $.t = 1	(document->>'n')::int + document->>'t' = 1	42883
+a zero divisor	$.n / 0 = 1	(document->>'n')::int / 0 = 1	22012
+an overflow	$.n + 9223372036854775807 = 1	(document->>'n')::int + 9223372036854775807 = 1	22003
+an order by a place beyond the list	$.n = 1 ORDER BY 4	(document->>'n')::int = 1 ORDER BY 4	42P10

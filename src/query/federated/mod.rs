@@ -128,6 +128,9 @@ pub use proximadb_query_fusion::parser;
 pub use document_filter::{parse_document_filter, write_document_condition};
 pub use execution::{ExecutionResult, FederatedExecutor};
 pub use optimizer::{CrossModelOptimizer, FederatedQueryPlan, PlanNode};
+/// One `SELECT` as the SQL parser reads it, and its LIMIT and OFFSET: read by pgwire for a
+/// table made with `USING DOCUMENT`, whose WHERE is the same tree.
+pub(crate) use optimizer::{extract_limit_offset, parse_query};
 pub use parser::{FederatedParser, FederatedQuery, QueryType};
 
 use anyhow::Result;

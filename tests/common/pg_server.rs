@@ -422,6 +422,36 @@ pub fn db_err(e: &tokio_postgres::Error) -> String {
         .unwrap_or_else(|| e.to_string())
 }
 
+/// Drop and create the schema's tables, then run its statements: the setup of a suite that
+/// compares a whole set of rows (its `SCHEMA` and its `DATA`). A statement that fails ends the
+/// test with the server's own error and the statement. `what` names the rows in the second line.
+pub async fn load_schema<S: AsRef<str>>(
+    client: &tokio_postgres::Client,
+    schema: &[(&str, &str)],
+    statements: &[S],
+    what: &str,
+) {
+    for (name, ddl) in schema {
+        let _ = client
+            .simple_query(&format!("DROP TABLE IF EXISTS {name}"))
+            .await;
+        client
+            .simple_query(ddl)
+            .await
+            .unwrap_or_else(|e| panic!("CREATE {name}: {}", db_err(&e)));
+    }
+    eprintln!("✓ schema: {} tables created", schema.len());
+
+    for sql in statements {
+        let sql = sql.as_ref();
+        client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("INSERT failed: {}\n  sql: {sql}", db_err(&e)));
+    }
+    eprintln!("✓ data: {what} loaded");
+}
+
 /// Run a simple query and return one `Vec<String>` of column values per row.
 /// Panics with the SQL and the server `DbError` detail on failure.
 pub async fn rows(client: &tokio_postgres::Client, sql: &str) -> Vec<Vec<String>> {

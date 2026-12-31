@@ -1010,6 +1010,24 @@ impl DocumentService {
         Ok(collections.get(name).cloned())
     }
 
+    /// Whether this service answers a query of `collection`: it is a collection of this service,
+    /// or one the canonical route serves (a canonical or vector collection). What
+    /// [`Self::query_documents`] reads, asked before it: a caller that routes a statement by the
+    /// store that answers it (pgwire) asks this, and a name it answers `false` for is no
+    /// document table, whatever the statement's text says.
+    pub async fn serves(&self, collection: &str) -> bool {
+        if self
+            .get_collection(collection)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return true;
+        }
+        self.canonical_route(collection).await.is_some()
+    }
+
     /// Get the collection metadata for `name`, lazily provisioning it with defaults if absent —
     /// the get-or-create counterpart of [`get_collection`].
     ///

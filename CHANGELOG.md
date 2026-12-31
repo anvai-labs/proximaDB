@@ -59,6 +59,40 @@ and the compaction keeps every input. A wrong byte in the stored vectors, a head
 footer is still not noticed (TD-SEGSUM-1), and there is no command yet that reads the rest of
 a damaged segment (TD-SEGREPAIR-1).
 
+**Fixed (pgwire, tables made with `USING DOCUMENT`):** a `SELECT` of such a table reached the
+document reader only when its text had a JSON path. `SELECT * FROM notes` and
+`SELECT * FROM notes WHERE id = 'a'` answered `42P01`, "Table 'notes' does not exist". They are
+routed by the table's kind now. A SQL table of the same name keeps its own answer, and a name no
+store knows still answers `42P01`.
+
+A SQL table whose name starts with `doc_`, or a statement on a SQL table with `$.` inside a text,
+was sent to the document reader and answered an empty result. The SQL table's reader answers it
+now.
+
+Over the extended protocol, `Describe` of such a statement answers no column, so a driver that
+asks `Describe` before `Execute` fails when rows come (tokio-postgres, JDBC). `Describe` answers
+the statement's columns now.
+
+The `WHERE` of the statements that did reach the reader was read off the text, and most clauses
+gave wrong rows. `IN`, `BETWEEN` and an arrow (`->`, `->>`) left every document; `OR`, `LIKE`, a
+lower-case `and`, a line break, `ORDER BY` and `OFFSET` left none; `NOT`, a function, a column of
+the table and a comparison written the other way round were dropped; a text in quotes that
+contained `AND` was cut in two. At most 100 rows came back unless the statement had its own
+`LIMIT`, and a failed query answered an empty result. The statement is read as a tree now: the
+`WHERE` is evaluated like any table's, `$.a.b` is a value of its own kind, and a statement
+PostgreSQL refuses answers its code; a statement the reader does not evaluate is refused with
+`0A000`.
+
+The list after `SELECT` was not read: every statement answered `id`, `document` and `version`, and
+`count(*)` or `max($.n)` in a statement with a JSON path answered document rows as a success. The
+list now takes `*`, `id`, `document`, `version`, and a path or an arrow over the document (`$.a`,
+`->`, `->>`), each with an alias. **Everything else in the list answers `0A000`: aggregates such as
+`count(*)`, other functions, operators and constants.** The reader also refuses joins, `DISTINCT`,
+`GROUP BY`, `HAVING`, windows, set operations, `WITH`, `TABLESAMPLE` and locking clauses
+(TD-PGDOC-1). A document table whose name starts with `doc_` is now read under that
+name: before, the prefix was cut off, so `doc_things` read `things`. The two are told apart on both
+protocols.
+
 **Fixed (filters of the embedded library and of `DOCUMENT_QUERY`):** a vector search with
 `search_mode` "approximate" or "adaptive" ignored the filter and returned rows that do not
 match; the default mode, exact, applied it, except that of two conditions on one field only

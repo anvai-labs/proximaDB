@@ -550,7 +550,9 @@ the ledger + follow-ups.
   port/REST FROM-target rules remain divergent (INTO/UPDATE vs
   FROM-only; different trims) — hoist collect_from_targets beside
   collect_quoted_first_args. extract_select_table_name and
-  parse_document_where_clause still use raw scanners.
+  parse_document_where_clause still use raw scanners (the latter
+  deleted 2026-12-29: a document table's WHERE is read as a tree,
+  TD-PGDOC-1).
 
 **Consolidation review round 47 (2026-09-08, follow-up PR #1852):**
 
