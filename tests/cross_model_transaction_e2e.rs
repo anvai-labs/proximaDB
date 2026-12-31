@@ -37,8 +37,8 @@ use proximadb::graph::engines::GraphEngine;
 use proximadb::graph::engines::orion::OrionGraphEngine;
 use proximadb::graph::model::{Edge, Node, PropertyValue, property_value::Value};
 use proximadb::services::record_store::{
-    TableRecordGetRequest, TableRecordGetResponse, TableRecordMutation, TableRecordMutationKind,
-    TableRecordStore, TableRecordWriteResult,
+    RowWritesHeld, TableRecordGetRequest, TableRecordGetResponse, TableRecordMutation,
+    TableRecordMutationKind, TableRecordStore, TableRecordWriteResult,
 };
 use proximadb::services::transaction::{CrossModelTransactionCoordinator, TransactionOutcome};
 use proximadb::storage::tenant::context::StorageTenantContext;
@@ -161,6 +161,10 @@ impl TableRecordStore for MockTableRecordStore {
         _tenant_context: Option<&StorageTenantContext>,
         #[cfg(feature = "abac-policy")] _read_context: &proximadb_abac::ReadContext,
     ) -> Result<TableRecordGetResponse> {
+        Ok(None)
+    }
+
+    async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
         Ok(None)
     }
 }

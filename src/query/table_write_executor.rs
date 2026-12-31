@@ -1143,7 +1143,7 @@ mod tests {
     };
     use crate::services::operations::OperationMetrics;
     use crate::services::record_store::{
-        TableRecordGetRequest, TableRecordGetResponse, TableRecordScanRequest,
+        RowWritesHeld, TableRecordGetRequest, TableRecordGetResponse, TableRecordScanRequest,
         TableRecordWriteResult,
     };
     use crate::services::{DEFAULT_BULK_BYTES_THRESHOLD, DEFAULT_BULK_ROW_THRESHOLD};
@@ -1237,6 +1237,10 @@ mod tests {
             _tenant_context: Option<&TenantContext>,
             #[cfg(feature = "abac-policy")] _read_context: &proximadb_abac::ReadContext,
         ) -> Result<TableRecordGetResponse> {
+            Ok(None)
+        }
+
+        async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
             Ok(None)
         }
     }
@@ -1520,6 +1524,10 @@ mod tests {
         ) -> Result<Vec<ProximaRecord>> {
             Ok(self.records.clone())
         }
+
+        async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
+            Ok(None)
+        }
     }
 
     /// A copy into `target_schema`, planned by `routed_plan`, with nothing else
@@ -1798,6 +1806,10 @@ mod tests {
                 }
             }))
         }
+
+        async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
+            Ok(None)
+        }
     }
 
     /// A child `orders` record carrying a `customer_id` FK value in its props.
@@ -2049,6 +2061,10 @@ mod tests {
             #[cfg(feature = "abac-policy")] _read_context: &proximadb_abac::ReadContext,
         ) -> Result<Vec<ProximaRecord>> {
             Ok(Vec::new())
+        }
+
+        async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
+            Ok(None)
         }
     }
 

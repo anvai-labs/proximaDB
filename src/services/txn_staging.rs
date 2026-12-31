@@ -231,6 +231,14 @@ impl StagingTableRecordStore {
 
 #[async_trait]
 impl TableRecordStore for StagingTableRecordStore {
+    // A transaction writes through this; the rows are the base store's.
+    async fn hold_row_writes(
+        &self,
+        table_schema: &proximadb_catalog::CatalogTableSchema,
+    ) -> anyhow::Result<crate::services::record_store::RowWritesHeld> {
+        self.base.hold_row_writes(table_schema).await
+    }
+
     async fn write_mutations(
         &self,
         table_schema: &CatalogTableSchema,

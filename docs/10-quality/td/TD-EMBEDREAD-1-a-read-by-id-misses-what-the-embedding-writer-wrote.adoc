@@ -1,0 +1,47 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-EMBEDREAD-1: a read by key misses what the background embedding writer wrote over an unflushed row, and an UPDATE loses it
+:status: Open
+:filed: 2026-12-31
+:priority: P1 — an SQL UPDATE loses an acknowledged write
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.**
+| Component | `VectorReadCoordinator::live_records` in `src/services/operations/vectors/read.rs`; `BulkLoader::ingest_sorted_segment` in `src/services/bulk_load.rs`
+| Relates to | TD-ALTERFILL-1
+|===
+
+== Finding
+
+The background embedding writer (on only with a `[queue]` section or `PROXIMADB_QUEUE_ROOT`) writes a
+segment of its own, past the log. A read by id answers the log's unflushed copy of a row whenever it
+has a vector, without comparing it with the segments. A list or a scan compares the two by time. So
+after an embedded upsert of a row that is not yet flushed:
+
+* a list or a scan answers the new copy;
+* a read by id answers the old one, and so does an SQL point lookup by key, which reads by id;
+* an SQL `UPDATE` of that row reads the old copy and writes it back. The embedded write is then gone
+  from every read.
+
+The wrong read is the read by id; the scan is right. The cause, by reading: `live_records`
+answers a live unflushed copy without looking at the segments.
+
+Seen on 31 December 2026 by one test on the SST engine, on develop `e8cb18948` (before TD-ALTERFILL-1's
+change), with no other statement running: a row written over the record API, upserted through the
+embedding writer's sink, then read three ways and updated in another column through `DmlService`.
+pgwire itself, NOVA and HELIX were not run. By reading only: release 0.7.0 has the same read by id and
+the same embedding writer, so the fault is older than 0.8.1.
+
+By reading only: an `ALTER TABLE` that rewrites the rows puts every row into the log, so until the
+next flush an embedded upsert of any row is exposed.
+
+The test is kept as `an_update_after_an_embedded_upsert_keeps_it` in
+`src/services/ddl/embedded_read_tests.rs`, ignored until this is fixed.
+
+== Acceptance
+
+After an embedded upsert of an unflushed row, a read by id, an SQL point lookup and a scan answer the
+new copy, and an SQL `UPDATE` of another column keeps it: on each engine that writes such a segment.
+The ignored test runs.

@@ -527,7 +527,7 @@ mod tests {
     use super::*;
     use crate::graph::engines::orion::OrionGraphEngine;
     use crate::services::record_store::{
-        TableRecordGetRequest, TableRecordGetResponse, TableRecordWriteResult,
+        RowWritesHeld, TableRecordGetRequest, TableRecordGetResponse, TableRecordWriteResult,
     };
     use crate::storage::tenant::context::StorageTenantContext;
 
@@ -560,6 +560,10 @@ mod tests {
             _tenant_context: Option<&TenantContext>,
             #[cfg(feature = "abac-policy")] _read_context: &proximadb_abac::ReadContext,
         ) -> Result<TableRecordGetResponse> {
+            Ok(None)
+        }
+
+        async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
             Ok(None)
         }
     }

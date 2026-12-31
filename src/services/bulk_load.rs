@@ -184,13 +184,23 @@ impl BulkLoader {
                 .get_engine_for_collection(resolved_id)
                 .await
         {
+            // Held for the engine's own segment write; the fallback below takes it
+            // with the record write it delegates to.
+            let _writing = self
+                .vector_operations_service
+                .writing_rows(resolved_id.parse()?)
+                .await;
             let base_path = self.default_storage_root.clone();
             // Cloning records here so we still have them for the
             // fallback. Engines that DO override this method will
             // consume the clone and we never use the original — but
             // until every engine migrates we can't risk a no-op
             // override losing the records.
-            let engine_records = records.clone();
+            let mut engine_records = records.clone();
+            // The time of this write is now, as the log's writes get it: the caller's time
+            // is older than a row an `ALTER TABLE` wrote while this write waited, and a
+            // read would take that row instead.
+            crate::storage::persistence::write_ahead_log::write_time::stamp(&mut engine_records);
             match engine
                 .ingest_sorted_segment(resolved_id, &base_path, engine_records)
                 .await

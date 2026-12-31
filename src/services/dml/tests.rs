@@ -365,7 +365,8 @@ use crate::cluster::primary_pod_registry::PrimaryPodRegistry;
 use crate::query::table_write_executor::PlannedOnlyTableWriteExecutor;
 use crate::services::operations::batch_result::OperationMetrics;
 use crate::services::record_store::{
-    TableRecordGetResponse, TableRecordScanRequest, TableRecordScanResponse, TableRecordWriteResult,
+    RowWritesHeld, TableRecordGetResponse, TableRecordScanRequest, TableRecordScanResponse,
+    TableRecordWriteResult,
 };
 use crate::services::{DdlService, DdlStatement};
 use proximadb_catalog::{
@@ -416,6 +417,10 @@ impl TableRecordStore for ExplainOnlyRecordStore {
         #[cfg(feature = "abac-policy")] _read_context: &proximadb_abac::ReadContext,
     ) -> Result<TableRecordScanResponse> {
         Ok(Vec::new())
+    }
+
+    async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
+        Ok(None)
     }
 }
 
@@ -9247,6 +9252,14 @@ struct FailNextWriteStore {
 #[cfg(all(test, feature = "oltp-integrity"))]
 #[async_trait::async_trait]
 impl TableRecordStore for FailNextWriteStore {
+    // The wrapped store says.
+    async fn hold_row_writes(
+        &self,
+        table_schema: &proximadb_catalog::CatalogTableSchema,
+    ) -> anyhow::Result<crate::services::record_store::RowWritesHeld> {
+        self.inner.hold_row_writes(table_schema).await
+    }
+
     async fn write_mutations(
         &self,
         table_schema: &CatalogTableSchema,

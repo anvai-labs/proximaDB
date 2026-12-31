@@ -4,6 +4,12 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (writes beside `ALTER TABLE`):** a record written over REST, gRPC or Arrow Flight while an `ALTER TABLE` added a
+column, or purged a dropped one, could be acknowledged and then overwritten with the older row. Such a write now waits for
+the statement. It waits as long as the statement takes to rewrite the rows, and the statement waits, with no bound, for
+the writes under way before it starts, while SQL writes of the table wait for it. This holds within one server process
+(TD-ALTERFILL-1).
+
 **Fixed (dropping a collection):** a drop left the collection's unflushed rows in memory and its
 log on disk. It now removes both, trying once; a removal that fails is a warning in the server's
 log and the drop still succeeds. `DROP SCHEMA ... CASCADE` does not do this yet. The flush driver reports rows
