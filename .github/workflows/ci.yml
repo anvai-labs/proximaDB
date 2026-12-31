@@ -4140,6 +4140,7 @@ jobs:
               --test arrow_native_api_test \
               --test client_argument_label_e2e \
               --test documents_convergence_bake \
+              --test drop_removes_the_log_e2e \
               --test embedded_flush_recovery \
               --test embedded_port_free \
               --test financial_option_pricing_test \
