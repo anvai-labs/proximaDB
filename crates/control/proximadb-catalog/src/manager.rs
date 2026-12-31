@@ -929,7 +929,7 @@ impl CatalogManager {
     ) -> Result<Option<u64>> {
         let (catalog, id) = self.resolve_table_scoped(name, tenant).await?;
         if created == Some(&id) {
-            // A catalog that mints no ids would store the placeholder itself.
+            // A catalog that mints no ids has none to put in place of `SELF_REFERENCE`.
             return Ok(catalog.identity_authority().map(|_| SELF_REFERENCE));
         }
         if !catalog.table_exists(&id).await? {
