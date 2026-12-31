@@ -20,9 +20,9 @@ before a flush counts one, and the delete of a flushed row adds one instead of t
 Also by reading: since the embedded DDL service has the row store, `DROP TABLE` in the embedded
 library logs a warning that the record store does not support dropping a table's records.
 
-By reading: the writes of the vector API (`insert`, `upsert`, REST and gRPC record writes) into a
-table's collection do not take the table lock, so one of them during an `ALTER TABLE` that fills the
-rows can be overwritten by the older row, or keep `NULL`. In the server too.
+A write of the vector API (`insert`, `upsert`, REST and gRPC record writes) into a table's collection
+takes no table lock. Since TD-ALTERFILL-1 it waits for an `ALTER TABLE` that rewrites the rows. By reading,
+it applies no SQL DEFAULT, so it leaves an added column `NULL` (TD-DEFAULT-2).
 
 == Acceptance
 

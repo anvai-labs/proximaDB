@@ -998,6 +998,9 @@ pub mod fa_b_bypass_does_not_compile {
     //! ```
 }
 
+/// The hold [`TableRecordStore::hold_row_writes`] answers.
+pub type RowWritesHeld = tokio::sync::OwnedRwLockWriteGuard<()>;
+
 #[async_trait]
 pub trait TableRecordStore: Send + Sync {
     /// Write catalog-validated record mutations.
@@ -1007,6 +1010,17 @@ pub trait TableRecordStore: Send + Sync {
         mutations: Vec<TableRecordMutation>,
         tenant_context: Option<&TenantContext>,
     ) -> Result<TableRecordWriteResult>;
+
+    /// Holds off the writes of the table's rows that take no table lock (the record
+    /// API's) until the guard is dropped, for a statement that rewrites the rows. The
+    /// caller holds the table's operation lock. Default: there is no such writer.
+    async fn hold_row_writes(
+        &self,
+        table_schema: &CatalogTableSchema,
+    ) -> Result<Option<RowWritesHeld>> {
+        let _ = table_schema;
+        Ok(None)
+    }
 
     /// Drop ALL record state for the table (the record-tier half of
     /// `DROP TABLE`; the catalog entry is the caller's concern).
@@ -1827,6 +1841,15 @@ impl CatalogRoutingTableRecordStore {
 
 #[async_trait]
 impl TableRecordStore for CatalogRoutingTableRecordStore {
+    async fn hold_row_writes(
+        &self,
+        table_schema: &CatalogTableSchema,
+    ) -> Result<Option<RowWritesHeld>> {
+        self.store_for_schema(table_schema)
+            .hold_row_writes(table_schema)
+            .await
+    }
+
     async fn durable_row_write(
         &self,
         table_schema: &CatalogTableSchema,
@@ -2084,6 +2107,18 @@ fn table_collection_id(table_schema: &CatalogTableSchema) -> Result<&str> {
 
 #[async_trait]
 impl TableRecordStore for VectorOpsTableRecordStore {
+    async fn hold_row_writes(
+        &self,
+        table_schema: &CatalogTableSchema,
+    ) -> Result<Option<RowWritesHeld>> {
+        let collection_id = self
+            .vector_ops
+            .resolve_collection_object_id(table_collection_id(table_schema)?)
+            .await?
+            .to_string();
+        Ok(Some(self.vector_ops.rewriting_rows(&collection_id).await))
+    }
+
     /// TD-DML-3: the full envelope from the vector store (dead copies
     /// included), so UPDATE / DO UPDATE on a vector table keep every vector
     /// column and the TTL, and a dead holder is told apart from a live one.

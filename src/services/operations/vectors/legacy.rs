@@ -585,6 +585,17 @@ pub struct VectorOperationsService {
     /// Per tenant+collection guard for insert-only check-and-append operations.
     insert_only_locks: Arc<dashmap::DashMap<String, Arc<Mutex<()>>>>,
 
+    /// Per collection (by object id): a statement that rewrites a table's rows (ALTER
+    /// TABLE's fill, DROP COLUMN's purge) holds it alone, and every write of the record
+    /// API holds it shared, so no write can fall between the rows the statement read and
+    /// the rows it writes back. In this server process only.
+    ///
+    /// Lock order. The statement: the table's operation lock, then this one. A record
+    /// write: this one, then `insert_only_locks`; it takes no table lock. SQL DML takes
+    /// the table's lock and `insert_only_locks`, and never this one. Its writes and the
+    /// statement's own go through `write_records_with_tenant_context`, which takes none.
+    row_rewrite_locks: Arc<dashmap::DashMap<String, Arc<tokio::sync::RwLock<()>>>>,
+
     /// Phase 7.2 cache-affinity registry. `None` until wired by
     /// `SharedServices::new` via `with_affinity_registry`. When set,
     /// every successful unified search invocation calls
@@ -1756,6 +1767,7 @@ impl VectorOperationsService {
             .validate_tenant_collection_access(collection_id, tenant_context)
             .await?
             .to_string();
+        let _writing = self.writing_rows(&collection_id).await;
 
         self.delete_resolved_records(collection_id, record_ids, tenant_context)
             .await
@@ -1768,6 +1780,7 @@ impl VectorOperationsService {
         record_ids: Vec<String>,
     ) -> Result<BatchOperationResult> {
         let collection = self.exact_collection(expected, None).await?;
+        let _writing = self.writing_rows(&collection.id).await;
         self.delete_resolved_records(collection.id.clone(), record_ids, None)
             .await
     }
@@ -2327,6 +2340,7 @@ impl VectorOperationsService {
             // Security validation for metadata fields
             metadata_validator: MetadataValidator::default(),
             insert_only_locks: Arc::new(dashmap::DashMap::new()),
+            row_rewrite_locks: Arc::new(dashmap::DashMap::new()),
             affinity_registry: None,
         }
     }
@@ -2919,6 +2933,7 @@ impl VectorOperationsService {
             .resolve_collection_object_id(collection_id)
             .await?
             .to_string();
+        let _writing = self.writing_rows(&collection_id).await;
         self.execute_vector_batch_write(&collection_id, vectors, 1, None)
             .await
     }
@@ -2981,6 +2996,7 @@ impl VectorOperationsService {
             .resolve_collection_object_id(collection_id)
             .await?
             .to_string();
+        let _writing = self.writing_rows(&collection_id).await;
         self.execute_vector_batch_write(&collection_id, records, 2, None)
             .await
     }
@@ -2992,7 +3008,7 @@ impl VectorOperationsService {
         records: Vec<ProximaRecord>,
         tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
     ) -> Result<BatchOperationResult> {
-        self.write_records_with_tenant_context(
+        self.write_records_of_the_record_api(
             collection_id,
             records,
             &HashSet::new(),
@@ -3001,12 +3017,96 @@ impl VectorOperationsService {
         .await
     }
 
+    /// Shared hold of `row_rewrite_locks` for one write of the record API.
+    pub(crate) async fn writing_rows(
+        &self,
+        collection_id: &str,
+    ) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.row_rewrite_lock(collection_id).read_owned().await
+    }
+
+    /// Sole hold of `row_rewrite_locks`, for a statement that rewrites the rows. It waits
+    /// for the writes that hold it, and writes that arrive meanwhile wait behind it.
+    pub(crate) async fn rewriting_rows(
+        &self,
+        collection_id: &str,
+    ) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.row_rewrite_lock(collection_id).write_owned().await
+    }
+
+    fn row_rewrite_lock(&self, collection_id: &str) -> Arc<tokio::sync::RwLock<()>> {
+        self.row_rewrite_locks
+            .entry(collection_id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// [`Self::write_records_with_tenant_context`] for a write of the record API, which
+    /// no table lock orders against a rewrite of the rows.
+    async fn write_records_of_the_record_api(
+        &self,
+        requested_collection: &str,
+        records: Vec<ProximaRecord>,
+        new_ids: &HashSet<String>,
+        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+    ) -> Result<BatchOperationResult> {
+        let collection_id = self
+            .write_target(requested_collection, tenant_context)
+            .await?;
+        let _writing = self.writing_rows(&collection_id).await;
+        self.write_resolved_records(
+            collection_id,
+            requested_collection,
+            records,
+            new_ids,
+            tenant_context,
+        )
+        .await
+    }
+
+    /// The object id a write goes to; a refusal is marked as made before the append.
+    async fn write_target(
+        &self,
+        requested_collection: &str,
+        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+    ) -> Result<String> {
+        Ok(self
+            .validate_tenant_collection_access(requested_collection, tenant_context)
+            .await
+            .map_err(crate::services::record_store::rejected_before_append)?
+            .to_string())
+    }
+
     /// Write `records` as one batch. A record whose id is in `new_ids` is an
     /// insert: when a live record holds the id, or two records of the batch
     /// share it, the answer is `INSERT_CONFLICT` and nothing is written. Every
     /// other record replaces the one that has its id.
+    ///
+    /// The door of SQL DML and DDL, which the table's operation lock orders; the record
+    /// API's writes come in through the wrappers that hold `row_rewrite_locks`.
     pub async fn write_records_with_tenant_context(
         &self,
+        requested_collection: &str,
+        records: Vec<ProximaRecord>,
+        new_ids: &HashSet<String>,
+        tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
+    ) -> Result<BatchOperationResult> {
+        let collection_id = self
+            .write_target(requested_collection, tenant_context)
+            .await?;
+        self.write_resolved_records(
+            collection_id,
+            requested_collection,
+            records,
+            new_ids,
+            tenant_context,
+        )
+        .await
+    }
+
+    async fn write_resolved_records(
+        &self,
+        collection_id: String,
         requested_collection: &str,
         mut records: Vec<ProximaRecord>,
         new_ids: &HashSet<String>,
@@ -3016,12 +3116,6 @@ impl VectorOperationsService {
         // TD-DML-3: every check below precedes the WAL write, so its failure
         // is marked "rejected before append" — a caller may release state it
         // reserved for the write (fenced PK claims).
-        let collection_id = self
-            .validate_tenant_collection_access(requested_collection, tenant_context)
-            .await
-            .map_err(rejected_before_append)?
-            .to_string();
-
         if let Some(tenant_ctx) = tenant_context {
             ensure_tenant_on_records(&mut records, &tenant_ctx.tenant_id)
                 .map_err(rejected_before_append)?;
@@ -3098,7 +3192,7 @@ impl VectorOperationsService {
         tenant_context: Option<&crate::storage::tenant::context::TenantContext>,
     ) -> Result<BatchOperationResult> {
         let new_ids = records.iter().map(|record| record.oid.clone()).collect();
-        self.write_records_with_tenant_context(collection_id, records, &new_ids, tenant_context)
+        self.write_records_of_the_record_api(collection_id, records, &new_ids, tenant_context)
             .await
     }
 
@@ -5502,6 +5596,7 @@ impl VectorOperationsService {
         let entries_written = vectors.len() as i64;
         let bytes_written = inserted_bytes_estimate(&vectors);
         let collection_id = self.resolve_insert_target(collection_id, &vectors).await?;
+        let _writing = self.writing_rows(&collection_id).await;
 
         let start = std::time::Instant::now();
 
@@ -5524,6 +5619,7 @@ impl VectorOperationsService {
         vectors: Arc<Vec<ProximaRecord>>,
     ) -> Result<crate::storage::engines::InsertResult> {
         let collection_id = self.resolve_insert_target(collection_id, &vectors).await?;
+        let _writing = self.writing_rows(&collection_id).await;
 
         let start = std::time::Instant::now();
         let (record_count, bytes_written) = (vectors.len(), inserted_bytes_estimate(&vectors));

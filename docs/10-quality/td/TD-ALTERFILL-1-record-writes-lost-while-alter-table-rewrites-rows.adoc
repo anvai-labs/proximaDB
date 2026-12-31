@@ -1,0 +1,39 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-ALTERFILL-1: record writes acknowledged while ALTER TABLE rewrote rows were lost
+:status: Resolved
+:filed: 2026-12-31
+:priority: P0 — acknowledged writes were overwritten
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved.** The limits below stay.
+| Component | `row_rewrite_locks` in `src/services/operations/vectors/legacy.rs`; `alter_table` in `src/services/ddl/mod.rs`
+| Relates to | TD-DEFAULT-2, TD-DDL-1, TD-EMB-7, TD-LOCKREG-1
+|===
+
+== The fault
+
+`ALTER TABLE … ADD COLUMN` reads the table's rows, fills them and writes them back; the purge
+after `DROP COLUMN` does the same. The statement holds the table's operation lock, which SQL
+writes wait for. The record API (REST, gRPC, Arrow Flight, pgwire `COPY` into a collection)
+takes no table lock, so a write made between the read and the write-back was acknowledged and
+then overwritten with the older row. Seen by a run: REST upserts during the fill of 50,000 rows
+lost about half of those that overlapped it.
+
+== What was done
+
+A lock per collection, in the service every record write goes through. The statement holds it
+alone from before it reads the rows to its end; each record write holds it shared. It serves
+its waiters in order, so writes that arrive while the statement waits go behind it.
+
+== Limits
+
+* **One server process.** Another process that writes the same collection is not held off.
+* **Writes wait, with no bound of their own**, for as long as the rewrite takes, which grows
+  with the table. The request's own timeout applies.
+* **`DROP TABLE`** does not take this lock: a record write in flight when the table is dropped
+  is as before this change.
+* **The record API applies no DEFAULT** (TD-DEFAULT-2).
+* **The vector count** of an embedded database counts writes (TD-EMB-7).

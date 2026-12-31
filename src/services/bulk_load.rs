@@ -184,6 +184,12 @@ impl BulkLoader {
                 .get_engine_for_collection(resolved_id)
                 .await
         {
+            // Held for the engine's own segment write; the fallback below takes it
+            // with the record write it delegates to.
+            let _writing = self
+                .vector_operations_service
+                .writing_rows(resolved_id)
+                .await;
             let base_path = self.default_storage_root.clone();
             // Cloning records here so we still have them for the
             // fallback. Engines that DO override this method will

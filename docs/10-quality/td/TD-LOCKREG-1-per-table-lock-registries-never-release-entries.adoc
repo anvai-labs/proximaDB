@@ -25,6 +25,10 @@ locked, and nothing removes an entry afterwards. One `TableIdentifier` and one
 ever locked. An entry survives `DROP TABLE`; a table dropped and created again under a new id
 leaves the old entry behind and adds a new one.
 
+A third registry is the same in kind: `VectorOperationsService::row_rewrite_locks`
+(`src/services/operations/vectors/legacy.rs`, TD-ALTERFILL-1), one entry per collection that
+had a record write or a rewrite, never removed, a dropped collection's included.
+
 == Why it matters
 
 The cost is one map entry per table ever locked. It is negligible for a deployment with

@@ -1640,6 +1640,19 @@ impl DdlService {
         Ok((catalog, table_id))
     }
 
+    /// Holds off the record API's writes of a table whose rows a statement rewrites. The
+    /// SQL writes wait for the table's operation lock, which the caller holds.
+    async fn hold_row_writes(
+        &self,
+        schema: &proximadb_catalog::CatalogTableSchema,
+        rewrites: bool,
+    ) -> Result<Option<crate::services::record_store::RowWritesHeld>> {
+        match &self.record_store {
+            Some(store) if rewrites => store.hold_row_writes(schema).await,
+            _ => Ok(None),
+        }
+    }
+
     /// Apply schema evolution changes (add/drop columns, rename, etc.) to an existing table.
     async fn alter_table(
         &self,
@@ -1684,6 +1697,11 @@ impl DdlService {
                 _ => None,
             })
             .collect();
+        // An added column is filled and a dropped one purged by reading the rows and
+        // writing them back: a write in between would be lost, so from here to the end of
+        // the statement none is taken.
+        let rewrites = !(added_names.is_empty() && dropped.is_empty());
+        let _writes_held = self.hold_row_writes(&schema, rewrites).await?;
         // The DEFAULTs the statement declares, each for the column it names.
         let defaults: Vec<(String, String)> = changes
             .iter()
