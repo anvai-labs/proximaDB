@@ -68,10 +68,6 @@ use crate::storage::persistence::filesystem::caching_filesystem::UnifiedCachingF
 use proximadb_records::ProximaRecord;
 
 // Vectorized execution imports (TD-041)
-use crate::storage::engines::core::formats::columnar::columnar_query_engine::vectorized_executor::evaluate_predicate_vectorized;
-
-use arrow::array::RecordBatch;
-use arrow::datatypes::{DataType, Field, Schema};
 
 pub(crate) use super::block_pruning::{
     compute_query_zorder_code, metric_distance, select_blocks_by_centroid,
@@ -2474,13 +2470,8 @@ impl UnifiedSstableReader {
         Ok(final_results)
     }
 
-    /// Vectorized search using DataChunk and Arrow compute kernels (TD-041)
-    ///
-    /// This method provides 10x performance improvement by:
-    /// - Converting VectorRecord batches to Arrow RecordBatches
-    /// - Using evaluate_predicate_vectorized() for batch filtering
-    /// - Processing distances with SIMD-enabled Arrow kernels
-    /// - Applying selection vectors for late materialization
+    /// The search the "vectorized execution" option selects (TD-041). A filter is evaluated
+    /// by the one rule every search has (`evaluate_filter_on_record`), row by row.
     pub async fn search_with_filter_vectorized(
         &self,
         req: SstFileSearchRequest<'_>,
@@ -2490,6 +2481,7 @@ impl UnifiedSstableReader {
             req.file_path
         );
 
+        let filter_context = filter_context_for(req.collection, req.filter.is_some())?;
         let blocks = self.load_modular_search_blocks(&req).await?;
         let SstFileSearchRequest {
             query_vector,
@@ -2506,69 +2498,50 @@ impl UnifiedSstableReader {
         let distance_compute =
             proximadb_distance_kernel::engine::UnifiedDistanceCompute::new(distance_metric);
 
-        // Process blocks with vectorized filtering + deferred
-        // materialization (same optimization as the scalar path —
+        // Deferred materialization (same optimization as the scalar path —
         // only build the full `OptimizedSearchRecord` for entries
         // that survive the bounded top-k).
         let mut priority_queue = BoundedPriorityQueue::new(k);
 
         for block in blocks {
-            let batch = self.records_to_batch(&block.records)?;
-
-            // Apply vectorized filtering if filter expression exists
-            let filtered_indices = if let Some(filter_expr) = &filter {
-                // Convert FilterExpression to FilterCondition for vectorized executor
-                let filter_condition = self.filter_to_condition(filter_expr)?;
-                let selection_mask = evaluate_predicate_vectorized(&batch, &filter_condition)?;
-
-                // Get indices of selected rows
-                self.extract_selected_indices(&selection_mask)?
-            } else {
-                // No filter, select all rows
-                (0..batch.num_rows()).collect::<Vec<_>>()
-            };
-
-            trace!(
-                "Vectorized filter: {} records -> {} selected",
-                batch.num_rows(),
-                filtered_indices.len()
-            );
-
-            // Process only selected records
-            for idx in filtered_indices {
-                if idx < block.records.len() {
-                    let record = &block.records[idx];
-                    if !Self::record_matches_strict_security(
+            for record in &block.records {
+                // The one rule of a caller's filter, as every other search here has it.
+                if let Some(filter_expr) = &filter
+                    && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
+                        filter_expr,
                         record,
-                        strict_security_filter.as_ref(),
-                    ) {
-                        continue;
-                    }
-                    let vector = record_vector(record);
-                    if vector.is_empty() {
-                        continue;
-                    }
-
-                    let distance =
-                        distance_compute.calculate_distance(query_vector, vector, &distance_metric);
-                    let score = distance.normalized_score;
-
-                    // Early rejection — see `search_with_filter_and_pruning`
-                    // for the rationale.
-                    if !priority_queue.would_accept(score) {
-                        continue;
-                    }
-
-                    let result = crate::core::search::results::OptimizedSearchRecord::new(
-                        record_id(record),
-                        score,
+                        &filter_context,
                     )
-                    .with_similarity(score)
-                    .add_vector(vector.to_vec())
-                    .with_proxima_metadata(record_metadata(record));
-
-                    priority_queue.try_insert(result);
+                {
+                    continue;
                 }
+                if !Self::record_matches_strict_security(record, strict_security_filter.as_ref()) {
+                    continue;
+                }
+                let vector = record_vector(record);
+                if vector.is_empty() {
+                    continue;
+                }
+
+                let distance =
+                    distance_compute.calculate_distance(query_vector, vector, &distance_metric);
+                let score = distance.normalized_score;
+
+                // Early rejection — see `search_with_filter_and_pruning`
+                // for the rationale.
+                if !priority_queue.would_accept(score) {
+                    continue;
+                }
+
+                let result = crate::core::search::results::OptimizedSearchRecord::new(
+                    record_id(record),
+                    score,
+                )
+                .with_similarity(score)
+                .add_vector(vector.to_vec())
+                .with_proxima_metadata(record_metadata(record));
+
+                priority_queue.try_insert(result);
             }
         }
 
@@ -2813,134 +2786,6 @@ impl UnifiedSstableReader {
             results.len()
         );
         Ok(results)
-    }
-
-    /// Convert canonical record batch to Arrow RecordBatch for vectorized processing.
-    fn records_to_batch(&self, records: &[ProximaRecord]) -> Result<RecordBatch> {
-        use arrow::array::{Float32Array, StringArray};
-
-        if records.is_empty() {
-            // Return empty batch with correct schema
-            let schema = Schema::new(vec![
-                Field::new("id", DataType::Utf8, false),
-                Field::new(
-                    "vector",
-                    DataType::FixedSizeList(
-                        Arc::new(Field::new("item", DataType::Float32, true)),
-                        384, // Default dimension
-                    ),
-                    true,
-                ),
-            ]);
-            return Ok(RecordBatch::new_empty(Arc::new(schema)));
-        }
-
-        // Extract IDs
-        let ids: Vec<&str> = records.iter().map(|r| r.oid.as_str()).collect();
-
-        // Extract vectors (assuming all vectors have the same dimension)
-        let vector_dim = records
-            .first()
-            .map(record_vector)
-            .map(|v| v.len())
-            .unwrap_or(384);
-
-        // Flatten vectors for Arrow FixedSizeList
-        let mut vector_values = Vec::with_capacity(records.len() * vector_dim);
-        for record in records {
-            vector_values.extend_from_slice(record_vector(record));
-        }
-
-        let _vector_array = Float32Array::from(vector_values);
-
-        // Create FixedSizeList array for vectors
-        // Deferred: Include vector column in batch schema (TD-041 Phase 3)
-        let schema = Schema::new(vec![Field::new("id", DataType::Utf8, false)]);
-
-        let id_array = StringArray::from(ids);
-
-        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(id_array)])?;
-
-        Ok(batch)
-    }
-
-    /// Convert FilterExpression to FilterCondition for vectorized executor
-    fn filter_to_condition(
-        &self,
-        filter: &FilterExpression,
-    ) -> Result<crate::storage::engines::core::formats::columnar::FilterCondition> {
-        use crate::storage::engines::core::formats::columnar::FilterCondition;
-        use proximadb_filter_expression::ComparisonOperator;
-
-        // Convert FilterExpression to FilterCondition for vectorized executor
-        match filter {
-            FilterExpression::Comparison {
-                field,
-                operator,
-                value,
-            } => {
-                match operator {
-                    ComparisonOperator::Equals => {
-                        Ok(FilterCondition::Equals(field.clone(), value.clone()))
-                    }
-                    ComparisonOperator::Between => {
-                        // Between expects an array of [min, max]
-                        if let Some(arr) = value.as_array() {
-                            if arr.len() >= 2 {
-                                Ok(FilterCondition::Range(
-                                    field.clone(),
-                                    arr[0].clone(),
-                                    arr[1].clone(),
-                                ))
-                            } else {
-                                // Fallback to equals if between doesn't have 2 values
-                                Ok(FilterCondition::Equals(field.clone(), value.clone()))
-                            }
-                        } else {
-                            Ok(FilterCondition::Equals(field.clone(), value.clone()))
-                        }
-                    }
-                    // Presence tests and Regex have no vectorized kernel
-                    // here, and the catch-all dummy below evaluates as
-                    // admit-all on this path (no residual re-filter) —
-                    // fail closed instead of silently dropping the
-                    // predicate.
-                    ComparisonOperator::Exists
-                    | ComparisonOperator::NotExists
-                    | ComparisonOperator::Regex => Err(anyhow::anyhow!(
-                        "operator {operator:?} has no vectorized kernel in the SST query engine"
-                    )),
-                    _ => {
-                        // For other operators, use a pass-through condition
-                        Ok(FilterCondition::Equals(
-                            "_id".to_string(),
-                            serde_json::Value::String("_dummy".to_string()),
-                        ))
-                    }
-                }
-            }
-            _ => {
-                // Fallback: return a condition that always passes
-                Ok(FilterCondition::Equals(
-                    "_id".to_string(),
-                    serde_json::Value::String("_dummy".to_string()),
-                ))
-            }
-        }
-    }
-
-    /// Extract indices of selected rows from a boolean selection mask
-    fn extract_selected_indices(
-        &self,
-        selection: &arrow::array::BooleanArray,
-    ) -> Result<Vec<usize>> {
-        let mut indices = Vec::new();
-        for (i, val) in selection.iter().enumerate() {
-            if val == Some(true) {
-                indices.push(i);
-            }
-        }
-        Ok(indices)
     }
 
     /// Validate SST1 magic marker in a file to ensure it's a valid SSTable

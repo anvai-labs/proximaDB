@@ -525,6 +525,7 @@ impl SharedSstFormatReader {
     }
 
     /// Search Proxima blocks with predicate pushdown
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_blocks_with_predicate(
         &self,
         blocks: &[crate::proximablocks::block_structures::ProximaDataBlock],
