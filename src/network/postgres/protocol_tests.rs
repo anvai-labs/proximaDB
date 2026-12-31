@@ -1471,6 +1471,10 @@ fn pgwire_auth_defaults_to_trust_and_ignores_unknown_values() {
 
 use crate::cluster::primary_pod_registry::{AssignmentReason, PrimaryPodRegistry};
 
+fn request(name: &str) -> proximadb_catalog::sql_name::CollectionName {
+    proximadb_catalog::sql_name::CollectionName::of_request(name)
+}
+
 fn make_pgwire_gate(
     registry: Arc<PrimaryPodRegistry>,
     self_pod_id: &str,
@@ -1483,7 +1487,7 @@ fn make_pgwire_gate(
 
 #[test]
 fn pgwire_gate_unconfigured_allows_writes() {
-    let outcome = check_pgwire_primary_pod_gate(&None, "tenant-a", "users");
+    let outcome = check_pgwire_primary_pod_gate(&None, "tenant-a", &request("users"));
     assert!(matches!(outcome, PgwireGateOutcome::Allow));
 }
 
@@ -1492,7 +1496,7 @@ fn pgwire_gate_allows_when_no_binding_exists() {
     let registry = Arc::new(PrimaryPodRegistry::new());
     let g = make_pgwire_gate(registry, "pod-self");
     assert!(matches!(
-        check_pgwire_primary_pod_gate(&g, "tenant-a", "users"),
+        check_pgwire_primary_pod_gate(&g, "tenant-a", &request("users")),
         PgwireGateOutcome::Allow
     ));
 }
@@ -1503,7 +1507,7 @@ fn pgwire_gate_allows_when_binding_matches_self_pod() {
     registry.assign("tenant-a", "users", "pod-self", AssignmentReason::Create);
     let g = make_pgwire_gate(registry, "pod-self");
     assert!(matches!(
-        check_pgwire_primary_pod_gate(&g, "tenant-a", "users"),
+        check_pgwire_primary_pod_gate(&g, "tenant-a", &request("users")),
         PgwireGateOutcome::Allow
     ));
 }
@@ -1519,7 +1523,7 @@ fn pgwire_gate_returns_misrouted_with_target_pod() {
     registry.assign("tenant-a", "users", "pod-other", AssignmentReason::Operator);
     let g = make_pgwire_gate(registry, "pod-self");
 
-    match check_pgwire_primary_pod_gate(&g, "tenant-a", "users") {
+    match check_pgwire_primary_pod_gate(&g, "tenant-a", &request("users")) {
         PgwireGateOutcome::Misrouted { target_pod } => {
             assert_eq!(target_pod, "pod-other");
         }
@@ -1536,15 +1540,15 @@ fn pgwire_gate_scopes_per_tenant_collection_pair() {
     let g = make_pgwire_gate(registry, "pod-self");
 
     assert!(matches!(
-        check_pgwire_primary_pod_gate(&g, "tenant-a", "orders"),
+        check_pgwire_primary_pod_gate(&g, "tenant-a", &request("orders")),
         PgwireGateOutcome::Allow
     ));
     assert!(matches!(
-        check_pgwire_primary_pod_gate(&g, "tenant-b", "users"),
+        check_pgwire_primary_pod_gate(&g, "tenant-b", &request("users")),
         PgwireGateOutcome::Allow
     ));
     assert!(matches!(
-        check_pgwire_primary_pod_gate(&g, "tenant-a", "users"),
+        check_pgwire_primary_pod_gate(&g, "tenant-a", &request("users")),
         PgwireGateOutcome::Misrouted { .. }
     ));
 }
@@ -1577,7 +1581,11 @@ async fn pgwire_gate_uses_startup_database_tenant() {
     // A binding for acme/users on another pod must misroute an acme write…
     let registry = Arc::new(PrimaryPodRegistry::new());
     registry.assign("acme", "users", "pod-other", AssignmentReason::Operator);
-    match check_pgwire_primary_pod_gate(&make_pgwire_gate(registry, "pod-self"), &tenant, "users") {
+    match check_pgwire_primary_pod_gate(
+        &make_pgwire_gate(registry, "pod-self"),
+        &tenant,
+        &request("users"),
+    ) {
         PgwireGateOutcome::Misrouted { target_pod } => assert_eq!(target_pod, "pod-other"),
         PgwireGateOutcome::Allow => panic!("acme write must be gated on acme's binding"),
     }
@@ -1591,7 +1599,11 @@ async fn pgwire_gate_uses_startup_database_tenant() {
         AssignmentReason::Operator,
     );
     assert!(matches!(
-        check_pgwire_primary_pod_gate(&make_pgwire_gate(registry, "pod-self"), &tenant, "users"),
+        check_pgwire_primary_pod_gate(
+            &make_pgwire_gate(registry, "pod-self"),
+            &tenant,
+            &request("users")
+        ),
         PgwireGateOutcome::Allow
     ));
 }

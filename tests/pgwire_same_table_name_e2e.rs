@@ -8,6 +8,7 @@ mod pg_server;
 
 use futures::SinkExt;
 use pg_server::TestPgServer;
+use proximadb::cluster::primary_pod_registry::{AssignmentReason, PrimaryPodRegistry};
 use proximadb_catalog::{Catalog, CatalogTableSchema, TableIdentifier};
 use std::sync::Arc;
 use tokio_postgres::{Client, SimpleQueryMessage};
@@ -853,6 +854,79 @@ async fn a_transaction_follows_the_referenced_table_not_its_name() {
                 r#"SELECT * FROM shop."Parent" ORDER BY id"#,
                 Some("1,10 3,30"),
             ),
+        ],
+    )
+    .await;
+}
+
+/// The same server again, with `tables` bound to another pod than this one.
+async fn bound_elsewhere(server: TestPgServer, tables: &[&str]) -> (TestPgServer, Client) {
+    let server = server
+        .restart_with(std::time::Duration::ZERO, |config| {
+            let path = config.server.data_dir.join("primary_pods/registry.json");
+            let registry = PrimaryPodRegistry::load_or_create_at(path);
+            for table in tables {
+                registry.assign("default", *table, "pod-other", AssignmentReason::Create);
+            }
+        })
+        .await
+        .expect("restart");
+    let client = server.connect().await.expect("connect");
+    (server, client)
+}
+
+/// A pod is bound to a table, so every spelling of its name is refused on another pod.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_binding_holds_for_every_spelling_of_its_table() {
+    let (server, client) = connected().await;
+    check(
+        &client,
+        &[
+            ("CREATE TABLE orders (id INT PRIMARY KEY, v INT)", None),
+            ("INSERT INTO orders VALUES (1, 1)", None),
+        ],
+    )
+    .await;
+    let (_server, client) = bound_elsewhere(server, &["orders"]).await;
+    let refused = Some("ERROR 57P03");
+    check(
+        &client,
+        &[
+            ("INSERT INTO orders VALUES (2, 2)", refused),
+            ("INSERT INTO Orders VALUES (3, 3)", refused),
+            ("INSERT INTO PUBLIC.ORDERS VALUES (4, 4)", refused),
+            ("UPDATE Orders SET v = 9 WHERE id = 1", refused),
+            ("DELETE FROM public.Orders WHERE id = 1", refused),
+        ],
+    )
+    .await;
+    let copy = "COPY Orders FROM STDIN";
+    assert_eq!(copied(&client, copy, "5\t5\n").await, "ERROR 57P03");
+    check(&client, &[("SELECT id, v FROM orders", Some("1,1"))]).await;
+}
+
+/// `DROP SCHEMA … CASCADE` asks for the write lease of every table before the first goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cascade_without_the_lease_of_one_table_removes_nothing() {
+    let (server, client) = connected().await;
+    check(
+        &client,
+        &[
+            ("CREATE SCHEMA shop", None),
+            ("CREATE TABLE shop.a_first (id INT PRIMARY KEY)", None),
+            ("CREATE TABLE shop.b_second (id INT PRIMARY KEY)", None),
+            ("INSERT INTO shop.a_first VALUES (1)", None),
+        ],
+    )
+    .await;
+    let (_server, client) = bound_elsewhere(server, &["shop.b_second"]).await;
+    let dropped = answer(&client, "DROP SCHEMA shop CASCADE").await;
+    assert!(dropped.starts_with("ERROR"), "{dropped}");
+    check(
+        &client,
+        &[
+            ("SELECT id FROM shop.a_first", Some("1")),
+            ("SELECT id FROM shop.b_second", Some("")),
         ],
     )
     .await;

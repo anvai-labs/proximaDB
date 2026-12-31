@@ -72,6 +72,35 @@ impl std::fmt::Display for Part {
     }
 }
 
+/// What a write lease and a pod assignment are looked up by: the name of a table's
+/// collection. A statement's spelling is none: SQL gets one from the catalog
+/// ([`CatalogManager::collection_name_of`](crate::manager::CatalogManager::collection_name_of)).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CollectionName(String);
+
+impl CollectionName {
+    /// The collection a request names itself (REST, gRPC, Flight): no SQL rule about
+    /// case or schemas lies between the request and the collection it writes.
+    pub fn of_request(name: &str) -> Self {
+        Self(SqlName::canonical(name))
+    }
+
+    /// The collection of the table that `tenant` has at `key`.
+    pub fn of_table(key: &crate::TableIdentifier, tenant: &str) -> Result<Self, SqlNameError> {
+        Ok(Self(SqlName::of_collection(key, tenant)?.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for CollectionName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// A table's name in parts: `[schema.]table`, or `catalog.schema.table`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SqlName(Vec<Part>);
@@ -100,11 +129,8 @@ impl SqlName {
     /// The name of the collection behind the table that `tenant` has at `key`: the
     /// table as SQL calls it, its schema left out when it is the default one, and a
     /// part quoted only if unquoted it would read as another name.
-    pub fn of_collection(
-        key: &crate::TableIdentifier,
-        tenant: Option<&str>,
-    ) -> Result<Self, SqlNameError> {
-        let below_tenant = usize::from(tenant.is_some_and(|tenant| !tenant.is_empty()));
+    pub fn of_collection(key: &crate::TableIdentifier, tenant: &str) -> Result<Self, SqlNameError> {
+        let below_tenant = usize::from(!tenant.is_empty());
         let mut schema = key.namespace.get(below_tenant..).unwrap_or_default();
         if schema.len() == 1 && schema[0] == DEFAULT_SCHEMA {
             schema = &[];
@@ -332,7 +358,7 @@ mod tests {
         for text in ["a-b", "a.b", "a\"b", "a b", "Ab", "1ab", "select", "été"] {
             let below = vec!["acme".to_string(), DEFAULT_SCHEMA.to_string()];
             let key = crate::TableIdentifier::new(below, text);
-            let stored = SqlName::of_collection(&key, Some("acme")).expect(text);
+            let stored = SqlName::of_collection(&key, "acme").expect(text);
             let read = SqlName::parse(&stored.to_string()).expect(text);
             assert_eq!(read.key(Some("acme")), key, "{text} stored as {stored}");
             if !text.contains(['.', '"', ' ']) {

@@ -75,7 +75,7 @@
 use anyhow::Context;
 use dashmap::DashMap;
 use proximadb_catalog::collection_keys::collection_key;
-use proximadb_catalog::sql_name::SqlName;
+use proximadb_catalog::sql_name::{CollectionName, SqlName};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -447,17 +447,17 @@ impl PrimaryPodRegistry {
     /// Read the current binding without mutating. Returns `None`
     /// when no assignment exists. The gateway's write router calls
     /// this on every request — must be fast and lock-free.
-    pub fn lookup(&self, tenant_id: &str, collection_id: &str) -> Option<PrimaryPod> {
+    pub fn lookup(&self, tenant_id: &str, collection: &CollectionName) -> Option<PrimaryPod> {
         self.assignments
-            .get(&Self::key(tenant_id, collection_id))
+            .get(&Self::key(tenant_id, collection.as_str()))
             .map(|entry| entry.clone())
     }
 
     /// True when the pair has a binding. Cheaper than `lookup` when
     /// the caller doesn't need the value.
-    pub fn is_assigned(&self, tenant_id: &str, collection_id: &str) -> bool {
+    pub fn is_assigned(&self, tenant_id: &str, collection: &CollectionName) -> bool {
         self.assignments
-            .contains_key(&Self::key(tenant_id, collection_id))
+            .contains_key(&Self::key(tenant_id, collection.as_str()))
     }
 
     /// Total number of active assignments.
@@ -530,9 +530,9 @@ pub fn consult_for_write(
     registry: &PrimaryPodRegistry,
     self_pod_id: &str,
     tenant_id: &str,
-    collection_id: &str,
+    collection: &CollectionName,
 ) -> WriteRoutingDecision {
-    match registry.lookup(tenant_id, collection_id) {
+    match registry.lookup(tenant_id, collection) {
         None => WriteRoutingDecision::Allow,
         Some(binding) if binding.pod == self_pod_id => WriteRoutingDecision::Allow,
         Some(binding) => WriteRoutingDecision::Misrouted {
@@ -574,7 +574,7 @@ pub fn consult_for_write(
 ///     lease_manager.as_deref(),  // Option<&PartitionLeaseManager>
 ///     "pod-1",
 ///     "acme",
-///     "widgets",
+///     &CollectionName::of_request("widgets"),
 ///     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64,
 /// ).await?;
 /// if !decision.is_allowed() {
@@ -586,9 +586,10 @@ pub async fn consult_for_write_leased(
     lease_manager: Option<&crate::cluster::partition_lease::PartitionLeaseManager>,
     self_pod_id: &str,
     tenant_id: &str,
-    collection_id: &str,
+    collection: &CollectionName,
     now_ms: i64,
 ) -> Result<WriteRoutingDecision, anyhow::Error> {
+    let collection_id = collection.as_str();
     if let Some(manager) = lease_manager {
         // Try to acquire/renew the lease
         let got_lease = manager
@@ -613,7 +614,7 @@ pub async fn consult_for_write_leased(
         registry,
         self_pod_id,
         tenant_id,
-        collection_id,
+        collection,
     ))
 }
 
@@ -835,7 +836,8 @@ pub async fn hydrate_from_catalog(
             let Some(tenant_id) = table_id.namespace.first().cloned() else {
                 continue;
             };
-            let Ok(name) = SqlName::of_collection(&table_id, Some(&tenant_id)) else {
+            let Ok(name) = SqlName::of_collection(&table_id, &tenant_id) else {
+                tracing::warn!(table = %table_id.name, "no collection name: its pod binding is not read");
                 continue;
             };
             let collection_id = name.to_string();
@@ -921,10 +923,17 @@ mod tests {
         let registry = PrimaryPodRegistry::new();
         let reason = AssignmentReason::Create;
         registry.assign("acme", "Orders", "pod-b", reason.clone());
-        assert!(registry.lookup("acme", r#""Orders""#).is_some());
+        assert!(
+            registry
+                .lookup("acme", &CollectionName::of_request(r#""Orders""#))
+                .is_some()
+        );
         registry.assign("acme", "public.items", "pod-b", reason);
         for name in ["items", r#""items""#, "public.items"] {
-            assert!(registry.is_assigned("acme", name), "{name}");
+            assert!(
+                registry.is_assigned("acme", &CollectionName::of_request(name)),
+                "{name}"
+            );
         }
         assert!(registry.unassign("acme", "items").is_some());
 
@@ -938,10 +947,19 @@ mod tests {
         assert!(!registry.hydrate_if_absent("acme", "parts", state.clone()));
         assert!(registry.hydrate_if_absent("acme", r#""Parts""#, state));
         for name in ["parts", r#""parts""#, "Parts", r#""Parts""#] {
-            assert!(registry.is_assigned("acme", name), "{name}");
+            assert!(
+                registry.is_assigned("acme", &CollectionName::of_request(name)),
+                "{name}"
+            );
         }
-        assert!(registry.is_assigned("acme", "Orders"));
-        assert!(!registry.is_assigned("acme", "orders"));
+        assert!(registry.is_assigned(
+            "acme",
+            &proximadb_catalog::sql_name::CollectionName::of_request("Orders")
+        ));
+        assert!(!registry.is_assigned(
+            "acme",
+            &proximadb_catalog::sql_name::CollectionName::of_request("orders")
+        ));
     }
 
     #[test]
@@ -949,8 +967,17 @@ mod tests {
         let reg = PrimaryPodRegistry::new();
         assert!(reg.is_empty());
         assert_eq!(reg.len(), 0);
-        assert!(reg.lookup("tenant-a", "coll-1").is_none());
-        assert!(!reg.is_assigned("tenant-a", "coll-1"));
+        assert!(
+            reg.lookup(
+                "tenant-a",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1")
+            )
+            .is_none()
+        );
+        assert!(!reg.is_assigned(
+            "tenant-a",
+            &proximadb_catalog::sql_name::CollectionName::of_request("coll-1")
+        ));
         assert!(reg.list().is_empty());
     }
 
@@ -959,7 +986,12 @@ mod tests {
         let reg = PrimaryPodRegistry::new();
         let prev = reg.assign("tenant-a", "coll-1", "pod-0", AssignmentReason::Create);
         assert!(prev.is_none(), "first assignment must have no previous");
-        let entry = reg.lookup("tenant-a", "coll-1").expect("must exist");
+        let entry = reg
+            .lookup(
+                "tenant-a",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1"),
+            )
+            .expect("must exist");
         assert_eq!(entry.pod, "pod-0");
         assert_eq!(entry.reason, AssignmentReason::Create);
     }
@@ -973,7 +1005,12 @@ mod tests {
             .expect("re-assignment must report previous binding");
         assert_eq!(prev.pod, "pod-0");
         assert_eq!(prev.reason, AssignmentReason::Create);
-        let current = reg.lookup("tenant-a", "coll-1").expect("current");
+        let current = reg
+            .lookup(
+                "tenant-a",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1"),
+            )
+            .expect("current");
         assert_eq!(current.pod, "pod-1");
         assert_eq!(current.reason, AssignmentReason::Failover);
     }
@@ -983,7 +1020,10 @@ mod tests {
         let reg = PrimaryPodRegistry::new();
         reg.assign("tenant-a", "coll-1", "pod-0", AssignmentReason::Create);
         let first_ns = reg
-            .lookup("tenant-a", "coll-1")
+            .lookup(
+                "tenant-a",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1"),
+            )
             .expect("first")
             .assigned_at_ns;
         // Sleep one tick so SystemTime advances. ~1ms is plenty in
@@ -992,7 +1032,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         reg.assign("tenant-a", "coll-1", "pod-0", AssignmentReason::Operator);
         let second_ns = reg
-            .lookup("tenant-a", "coll-1")
+            .lookup(
+                "tenant-a",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1"),
+            )
             .expect("second")
             .assigned_at_ns;
         assert!(
@@ -1011,8 +1054,17 @@ mod tests {
             .unassign("tenant-a", "coll-1")
             .expect("unassign must return prev when present");
         assert_eq!(removed.pod, "pod-0");
-        assert!(reg.lookup("tenant-a", "coll-1").is_none());
-        assert!(!reg.is_assigned("tenant-a", "coll-1"));
+        assert!(
+            reg.lookup(
+                "tenant-a",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1")
+            )
+            .is_none()
+        );
+        assert!(!reg.is_assigned(
+            "tenant-a",
+            &proximadb_catalog::sql_name::CollectionName::of_request("coll-1")
+        ));
     }
 
     #[test]
@@ -1026,8 +1078,24 @@ mod tests {
         let reg = PrimaryPodRegistry::new();
         reg.assign("tenant-a", "coll-1", "pod-a0", AssignmentReason::Create);
         reg.assign("tenant-b", "coll-1", "pod-b0", AssignmentReason::Create);
-        assert_eq!(reg.lookup("tenant-a", "coll-1").unwrap().pod, "pod-a0");
-        assert_eq!(reg.lookup("tenant-b", "coll-1").unwrap().pod, "pod-b0");
+        assert_eq!(
+            reg.lookup(
+                "tenant-a",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1")
+            )
+            .unwrap()
+            .pod,
+            "pod-a0"
+        );
+        assert_eq!(
+            reg.lookup(
+                "tenant-b",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1")
+            )
+            .unwrap()
+            .pod,
+            "pod-b0"
+        );
         assert_eq!(reg.len(), 2);
     }
 
@@ -1068,7 +1136,12 @@ mod tests {
 
         let reloaded = PrimaryPodRegistry::load_or_create_at(path);
         assert_eq!(reloaded.len(), 3);
-        let a1 = reloaded.lookup("tenant-a", "coll-1").expect("a/coll-1");
+        let a1 = reloaded
+            .lookup(
+                "tenant-a",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1"),
+            )
+            .expect("a/coll-1");
         assert_eq!(a1.pod, "pod-0");
         // Restart-recovered assignments are tagged CatalogReplay so
         // dashboards can show "this came back from disk after a
@@ -1078,7 +1151,12 @@ mod tests {
             AssignmentReason::CatalogReplay,
             "load_or_create_at must remap to CatalogReplay so present-tense reason is honest"
         );
-        let b1 = reloaded.lookup("tenant-b", "coll-1").expect("b/coll-1");
+        let b1 = reloaded
+            .lookup(
+                "tenant-b",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1"),
+            )
+            .expect("b/coll-1");
         assert_eq!(b1.pod, "pod-2");
         assert_eq!(b1.reason, AssignmentReason::CatalogReplay);
     }
@@ -1111,8 +1189,22 @@ mod tests {
 
         let reloaded = PrimaryPodRegistry::load_or_create_at(path);
         assert_eq!(reloaded.len(), 1);
-        assert!(reloaded.lookup("tenant-a", "coll-1").is_none());
-        assert!(reloaded.lookup("tenant-a", "coll-2").is_some());
+        assert!(
+            reloaded
+                .lookup(
+                    "tenant-a",
+                    &proximadb_catalog::sql_name::CollectionName::of_request("coll-1")
+                )
+                .is_none()
+        );
+        assert!(
+            reloaded
+                .lookup(
+                    "tenant-a",
+                    &proximadb_catalog::sql_name::CollectionName::of_request("coll-2")
+                )
+                .is_some()
+        );
     }
 
     #[test]
@@ -1125,7 +1217,12 @@ mod tests {
         };
         let inserted = reg.hydrate_if_absent("tenant-a", "coll-1", state.clone());
         assert!(inserted, "first hydrate must insert");
-        let read = reg.lookup("tenant-a", "coll-1").unwrap();
+        let read = reg
+            .lookup(
+                "tenant-a",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1"),
+            )
+            .unwrap();
         assert_eq!(read.pod, "pod-x");
         // Critical: the catalog timestamp survives. If hydrate
         // wrote `now()` instead, the operator's "last bound" panel
@@ -1154,7 +1251,15 @@ mod tests {
         };
         let inserted = reg.hydrate_if_absent("tenant-a", "coll-1", catalog_state);
         assert!(!inserted, "must not overwrite existing entry");
-        assert_eq!(reg.lookup("tenant-a", "coll-1").unwrap().pod, "sidecar-pod");
+        assert_eq!(
+            reg.lookup(
+                "tenant-a",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1")
+            )
+            .unwrap()
+            .pod,
+            "sidecar-pod"
+        );
     }
 
     #[test]
@@ -1175,7 +1280,12 @@ mod tests {
         }
 
         let reloaded = PrimaryPodRegistry::load_or_create_at(path);
-        let read = reloaded.lookup("tenant-b", "coll-2").unwrap();
+        let read = reloaded
+            .lookup(
+                "tenant-b",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-2"),
+            )
+            .unwrap();
         assert_eq!(read.pod, "pod-y");
         assert_eq!(read.assigned_at_ns, 123);
     }
@@ -1233,7 +1343,12 @@ mod tests {
         assert_eq!(report.seen, 1);
         assert_eq!(report.inserted, 1);
         assert_eq!(report.skipped_existing, 0);
-        let read = reg.lookup("tenant-a", "coll-1").unwrap();
+        let read = reg
+            .lookup(
+                "tenant-a",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1"),
+            )
+            .unwrap();
         assert_eq!(read.pod, "pod-c");
         // The catalog `assigned_at_ms=5000` becomes registry
         // `assigned_at_ns=5_000_000_000` via the From shim. Lock
@@ -1254,7 +1369,13 @@ mod tests {
 
         assert_eq!(report.seen, 0);
         assert_eq!(report.inserted, 0);
-        assert!(reg.lookup("tenant-x", "untagged").is_none());
+        assert!(
+            reg.lookup(
+                "tenant-x",
+                &proximadb_catalog::sql_name::CollectionName::of_request("untagged")
+            )
+            .is_none()
+        );
     }
 
     #[tokio::test]
@@ -1283,7 +1404,15 @@ mod tests {
         assert_eq!(report.seen, 1);
         assert_eq!(report.inserted, 0);
         assert_eq!(report.skipped_existing, 1);
-        assert_eq!(reg.lookup("tenant-b", "coll-1").unwrap().pod, "pod-sidecar");
+        assert_eq!(
+            reg.lookup(
+                "tenant-b",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1")
+            )
+            .unwrap()
+            .pod,
+            "pod-sidecar"
+        );
     }
 
     #[tokio::test]
@@ -1438,7 +1567,12 @@ mod tests {
         // Legacy / unbounded tenants must keep working — a missing
         // binding is "no constraint", not "deny".
         let reg = PrimaryPodRegistry::new();
-        let decision = consult_for_write(&reg, "pod-a", "tenant-a", "coll-1");
+        let decision = consult_for_write(
+            &reg,
+            "pod-a",
+            "tenant-a",
+            &proximadb_catalog::sql_name::CollectionName::of_request("coll-1"),
+        );
         assert_eq!(decision, WriteRoutingDecision::Allow);
         assert!(decision.is_allowed());
     }
@@ -1447,7 +1581,12 @@ mod tests {
     fn consult_for_write_allows_when_binding_matches_self() {
         let reg = PrimaryPodRegistry::new();
         reg.assign("tenant-a", "coll-1", "pod-a", AssignmentReason::Create);
-        let decision = consult_for_write(&reg, "pod-a", "tenant-a", "coll-1");
+        let decision = consult_for_write(
+            &reg,
+            "pod-a",
+            "tenant-a",
+            &proximadb_catalog::sql_name::CollectionName::of_request("coll-1"),
+        );
         assert_eq!(decision, WriteRoutingDecision::Allow);
     }
 
@@ -1460,7 +1599,12 @@ mod tests {
         // never find it.
         let reg = PrimaryPodRegistry::new();
         reg.assign("tenant-a", "coll-1", "pod-b", AssignmentReason::Operator);
-        let decision = consult_for_write(&reg, "pod-a", "tenant-a", "coll-1");
+        let decision = consult_for_write(
+            &reg,
+            "pod-a",
+            "tenant-a",
+            &proximadb_catalog::sql_name::CollectionName::of_request("coll-1"),
+        );
         match decision {
             WriteRoutingDecision::Misrouted { target_pod } => {
                 assert_eq!(target_pod, "pod-b");
@@ -1479,12 +1623,22 @@ mod tests {
         // coll-2 has no binding — must Allow even though coll-1 is
         // pinned away.
         assert_eq!(
-            consult_for_write(&reg, "pod-a", "tenant-a", "coll-2"),
+            consult_for_write(
+                &reg,
+                "pod-a",
+                "tenant-a",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-2")
+            ),
             WriteRoutingDecision::Allow,
         );
         // Different tenant, same collection name — also Allow.
         assert_eq!(
-            consult_for_write(&reg, "pod-a", "tenant-b", "coll-1"),
+            consult_for_write(
+                &reg,
+                "pod-a",
+                "tenant-b",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1")
+            ),
             WriteRoutingDecision::Allow,
         );
     }
@@ -1630,7 +1784,14 @@ mod tests {
             PersistenceMode::CatalogPrimary,
         );
         assert_eq!(reg_catalog.len(), 0);
-        assert!(reg_catalog.lookup("tenant-a", "coll-1").is_none());
+        assert!(
+            reg_catalog
+                .lookup(
+                    "tenant-a",
+                    &proximadb_catalog::sql_name::CollectionName::of_request("coll-1")
+                )
+                .is_none()
+        );
     }
 
     #[test]
@@ -1658,7 +1819,12 @@ mod tests {
         );
         assert_eq!(reg2.len(), 1);
         assert_eq!(
-            reg2.lookup("tenant-a", "coll-1").unwrap().pod,
+            reg2.lookup(
+                "tenant-a",
+                &proximadb_catalog::sql_name::CollectionName::of_request("coll-1")
+            )
+            .unwrap()
+            .pod,
             "sidecar-pod"
         );
     }
@@ -1732,11 +1898,22 @@ mod tests {
         let reg_after_rollback =
             PrimaryPodRegistry::load_or_create_at_with_mode(path, PersistenceMode::SidecarOnly);
         assert_eq!(
-            reg_after_rollback.lookup("tenant-x", "coll-1").unwrap().pod,
+            reg_after_rollback
+                .lookup(
+                    "tenant-x",
+                    &proximadb_catalog::sql_name::CollectionName::of_request("coll-1")
+                )
+                .unwrap()
+                .pod,
             "pod-old"
         );
         assert!(
-            reg_after_rollback.lookup("tenant-x", "coll-2").is_none(),
+            reg_after_rollback
+                .lookup(
+                    "tenant-x",
+                    &proximadb_catalog::sql_name::CollectionName::of_request("coll-2")
+                )
+                .is_none(),
             "CatalogPrimary-mode binding must not appear in sidecar — catalog hydration recovers it"
         );
     }

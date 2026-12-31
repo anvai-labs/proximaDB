@@ -15,7 +15,7 @@ use tracing::info;
 use proximadb_storage_filesystem_types::FileSystem;
 
 use crate::cache::CatalogCache;
-use crate::sql_name::{Part, SqlName, stored_schema};
+use crate::sql_name::{CollectionName, Part, SqlName, stored_schema};
 use crate::{Catalog, TableIdentifier};
 use proximadb_catalog_schema::SELF_REFERENCE;
 
@@ -904,18 +904,22 @@ impl CatalogManager {
     /// the caller may not see is given in its canonical form ([`SqlName::canonical`]),
     /// as is every name while there is no catalog; any other failure is an error,
     /// never another key.
-    pub async fn collection_name_of(&self, name: &str, tenant: Option<&str>) -> Result<String> {
+    pub async fn collection_name_of(
+        &self,
+        name: &str,
+        tenant: Option<&str>,
+    ) -> Result<CollectionName> {
         if self.default_catalog.read().await.is_none() {
-            return Ok(SqlName::canonical(name));
+            return Ok(CollectionName::of_request(name));
         }
         let id = match self.resolve_table_scoped(name, tenant).await {
             Ok((_, id)) => id,
             Err(error) if error.downcast_ref::<TableNotVisible>().is_some() => {
-                return Ok(SqlName::canonical(name));
+                return Ok(CollectionName::of_request(name));
             }
             Err(error) => return Err(error),
         };
-        Ok(SqlName::of_collection(&id, Some(Self::own_tenant(tenant)))?.to_string())
+        Ok(CollectionName::of_table(&id, Self::own_tenant(tenant))?)
     }
 
     /// The object id of the table `REFERENCES name` denotes now, `None` when it
@@ -1032,10 +1036,12 @@ impl CatalogManager {
         if schema.quoted || catalog.identity_authority().is_none() {
             return Ok(false);
         }
-        let parent = (!parent.is_empty()).then_some(parent);
-        let mut found: Vec<_> = catalog.list_namespaces(parent).await?;
+        let asked = (!parent.is_empty()).then_some(parent);
+        let mut found: Vec<_> = catalog.list_namespaces(asked).await?;
+        // Some catalogs ignore the parent that a listing is asked for.
         found.retain(|other| {
             other.levels.len() == namespace.len()
+                && other.levels.starts_with(parent)
                 && other.levels.last().is_some_and(|last| schema.matches(last))
         });
         let [one] = found.as_slice() else {

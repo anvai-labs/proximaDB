@@ -279,10 +279,10 @@ pub async fn get_primary_pod(
 ) -> Result<Json<LookupResponse>, (StatusCode, Json<OperatorErrorResponse>)> {
     authorize_operator(user_context.as_ref().map(|e| &e.0))?;
 
-    match state
-        .primary_pod_registry
-        .lookup(&tenant_id, &collection_id)
-    {
+    match state.primary_pod_registry.lookup(
+        &tenant_id,
+        &proximadb_catalog::sql_name::CollectionName::of_request(&collection_id),
+    ) {
         Some(primary) => Ok(Json(LookupResponse::Bound {
             tenant_id,
             collection_id,
@@ -310,10 +310,10 @@ pub async fn put_primary_pod(
         body.pod.clone(),
         body.reason,
     );
-    let Some(primary) = state
-        .primary_pod_registry
-        .lookup(&tenant_id, &collection_id)
-    else {
+    let Some(primary) = state.primary_pod_registry.lookup(
+        &tenant_id,
+        &proximadb_catalog::sql_name::CollectionName::of_request(&collection_id),
+    ) else {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(OperatorErrorResponse {

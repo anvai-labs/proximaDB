@@ -1780,7 +1780,7 @@ enum PgwireGateOutcome {
 fn check_pgwire_primary_pod_gate(
     gate: &Option<PgwirePrimaryPodGate>,
     tenant_id: &str,
-    collection_id: &str,
+    collection: &proximadb_catalog::sql_name::CollectionName,
 ) -> PgwireGateOutcome {
     let Some(gate) = gate else {
         return PgwireGateOutcome::Allow;
@@ -1789,10 +1789,10 @@ fn check_pgwire_primary_pod_gate(
         &gate.registry,
         &gate.self_pod_id,
         tenant_id,
-        collection_id,
+        collection,
     ) {
         crate::cluster::primary_pod_registry::WriteRoutingDecision::Allow => {
-            if gate.registry.is_assigned(tenant_id, collection_id) {
+            if gate.registry.is_assigned(tenant_id, collection) {
                 crate::metrics::primary_pod_metrics::record_allowed_bound(tenant_id);
             } else {
                 crate::metrics::primary_pod_metrics::record_allowed_unbounded(tenant_id);
@@ -1806,7 +1806,7 @@ fn check_pgwire_primary_pod_gate(
                 self_pod = %gate.self_pod_id,
                 target_pod = %target_pod,
                 tenant_id = %tenant_id,
-                collection_id = %collection_id,
+                collection_id = %collection,
                 "pgwire DML misrouted — client should reconnect to the primary pod"
             );
             PgwireGateOutcome::Misrouted { target_pod }
@@ -5024,7 +5024,8 @@ impl PostgresProtocol {
                                 // catalog holds it under, not the statement's spelling.
                                 let table_name = self
                                     .name_in_the_catalog(table_name, ddl_scope.as_deref())
-                                    .await?;
+                                    .await?
+                                    .to_string();
                                 self.ensure_relational_backing_collection(
                                     &table_name,
                                     ddl_scope.as_deref(),
@@ -5261,10 +5262,12 @@ impl PostgresProtocol {
         &self,
         table_name: &str,
         tenant: Option<&str>,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<proximadb_catalog::sql_name::CollectionName> {
         match &self.catalog_manager {
             Some(manager) => manager.collection_name_of(table_name, tenant).await,
-            None => Ok(table_name.to_string()),
+            None => Ok(proximadb_catalog::sql_name::CollectionName::of_request(
+                table_name,
+            )),
         }
     }
 
@@ -7213,8 +7216,20 @@ impl PostgresProtocol {
         table: &str,
     ) -> Result<Option<String>> {
         let write_tenant = self.pgwire_resolve_write_tenant().await;
+        // The pod is bound to a collection, not to the statement's spelling of it.
+        let collection = match self
+            .name_in_the_catalog(table, Some(write_tenant.as_str()))
+            .await
+        {
+            Ok(collection) => collection,
+            Err(error) => {
+                let code = dml_error_sqlstate(&error, "XX000");
+                self.send_error("ERROR", code, &error.to_string()).await?;
+                return Ok(None);
+            }
+        };
         if let PgwireGateOutcome::Misrouted { target_pod } =
-            check_pgwire_primary_pod_gate(&self.primary_pod_gate, &write_tenant, table)
+            check_pgwire_primary_pod_gate(&self.primary_pod_gate, &write_tenant, &collection)
         {
             self.send_error(
                 "ERROR",

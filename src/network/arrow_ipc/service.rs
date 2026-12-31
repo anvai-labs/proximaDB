@@ -293,10 +293,13 @@ fn check_flight_primary_pod_gate(
         &gate.registry,
         &gate.self_pod_id,
         tenant_id,
-        collection_id,
+        &proximadb_catalog::sql_name::CollectionName::of_request(collection_id),
     ) {
         crate::cluster::primary_pod_registry::WriteRoutingDecision::Allow => {
-            if gate.registry.is_assigned(tenant_id, collection_id) {
+            if gate.registry.is_assigned(
+                tenant_id,
+                &proximadb_catalog::sql_name::CollectionName::of_request(collection_id),
+            ) {
                 crate::metrics::primary_pod_metrics::record_allowed_bound(tenant_id);
             } else {
                 crate::metrics::primary_pod_metrics::record_allowed_unbounded(tenant_id);

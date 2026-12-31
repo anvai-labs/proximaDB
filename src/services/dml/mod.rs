@@ -1838,7 +1838,7 @@ async fn child_references(
     catalog: &Arc<dyn crate::catalog::Catalog>,
     parent_id: &crate::catalog::TableIdentifier,
     parent_schema: &CatalogTableSchema,
-    tenant: Option<&str>,
+    tenant: &str,
 ) -> Result<Vec<ChildReference>> {
     // Nothing can reference a table with neither a declared key nor a UNIQUE
     // set — skip the tenant-wide catalog walk (review m3).
@@ -1854,9 +1854,9 @@ async fn child_references(
     // cross-tenant children are never enumerated. The per-child reference
     // match below still requires the FK to resolve to THIS parent (name AND
     // namespace), so a same-named table in another namespace never matches.
-    let tenant_scope = tenant.map(|t| vec![t.to_string()]);
+    let tenant_scope = [tenant.to_string()];
     let sibling_ids = catalog
-        .list_all_tables_in_scope(tenant_scope.as_deref())
+        .list_all_tables_in_scope(Some(&tenant_scope))
         .await?;
     let mut out = Vec::new();
     for child_id in sibling_ids {
@@ -1885,7 +1885,7 @@ async fn child_references(
             // tenant scope so cross-tenant FKs never match.
             // A child that cannot be checked stops the statement: it is never passed over.
             let Some((_, referenced_id)) = catalog_manager
-                .referenced_table(references_table, *references_object_id, tenant)
+                .referenced_table(references_table, *references_object_id, Some(tenant))
                 .await?
             else {
                 continue;
@@ -10545,7 +10545,7 @@ impl DmlService {
             catalog,
             parent_id,
             parent_schema,
-            tenant_context.map(|t| t.tenant_id.as_str()),
+            CatalogManager::own_tenant(tenant_context.map(|t| t.tenant_id.as_str())),
         )
         .await
     }

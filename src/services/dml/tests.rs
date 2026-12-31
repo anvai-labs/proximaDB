@@ -11582,3 +11582,29 @@ fn null_is_stored_or_refused_alike_for_every_column_type() {
         }
     }
 }
+
+/// A DELETE of a caller without a tenant is the default tenant's: its cascade looks for
+/// children among that tenant's tables alone.
+#[tokio::test]
+async fn a_delete_without_a_tenant_finds_no_child_of_another_tenant() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
+    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+    let parsed = |sql: &str| parser.parse_ddl(sql).expect("parse").expect("ddl");
+    // Declared before acme has a `parent`, so the reference is kept by name.
+    let child = "CREATE TABLE child (id INT PRIMARY KEY, \
+                 p INT REFERENCES parent(id) ON DELETE CASCADE)";
+    ddl.execute_scoped(parsed(child), Some("acme"))
+        .await
+        .expect("child");
+    ddl.execute(parsed("CREATE TABLE parent (id INT PRIMARY KEY)"))
+        .await
+        .expect("parent");
+    let dml = dml_over(&manager, Arc::new(ExplainOnlyRecordStore));
+    let locked = dml
+        .transaction_op_lock_set(&[("parent".to_string(), None, TxnLockScope::DeleteCascade)])
+        .await
+        .expect("lock set");
+    let names: Vec<_> = locked.iter().map(|id| id.name.as_str()).collect();
+    assert_eq!(names, ["parent"]);
+}

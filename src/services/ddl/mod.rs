@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
-use proximadb_catalog::sql_name::{DEFAULT_SCHEMA, Part, SqlName, shown_schema};
+use proximadb_catalog::sql_name::{CollectionName, DEFAULT_SCHEMA, Part, SqlName, shown_schema};
 use proximadb_catalog::{
     CatalogAuthorityMode, CatalogColumn, CatalogIndex, CatalogIndexType, CatalogPhysicalFormat,
     CatalogProjection, CatalogProjectionKind, CatalogSchemaEvolution, CatalogStorageLayout,
@@ -893,11 +893,18 @@ impl DdlService {
     /// before success/catalog-cache publication.
     async fn check_lease_for_write(&self, tenant: Option<&str>, collection_id: &str) -> Result<()> {
         // One lease for one table, however the statement spells it.
-        let resolved = self
+        let collection = self
             .catalog_manager
             .collection_name_of(collection_id, tenant)
             .await?;
-        let collection_id = resolved.as_str();
+        self.check_lease_of(tenant, &collection).await
+    }
+
+    async fn check_lease_of(
+        &self,
+        tenant: Option<&str>,
+        collection: &CollectionName,
+    ) -> Result<()> {
         // The shared write-lease authority (src/services/write_lease.rs): the
         // same logic the live delete publisher consults before its successor
         // CAS (the fence contract's gate 4), extracted so DDL and DML cannot
@@ -907,7 +914,7 @@ impl DdlService {
             self.primary_pod_registry.clone(),
             self.self_pod_id.clone(),
         )
-        .check("DDL", tenant, collection_id)
+        .check("DDL", tenant, collection)
         .await
     }
 
@@ -966,10 +973,7 @@ impl DdlService {
                 table_name,
                 if_exists,
                 purge,
-            } => {
-                self.check_lease_for_write(tenant, &table_name).await?;
-                self.drop_table(&table_name, if_exists, purge, tenant).await
-            }
+            } => self.drop_table(&table_name, if_exists, purge, tenant).await,
             DdlStatement::AlterTable {
                 table_name,
                 changes,
@@ -1407,9 +1411,8 @@ impl DdlService {
         // that collection's. A drop, and every other read by the collection's name,
         // finds the entry under its new key only while the two names agree: the
         // collection is named as the table is, below the tenant.
-        if replacement.properties.contains_key("collection.id")
-            && let Ok(name) = SqlName::of_collection(&to, tenant)
-        {
+        if replacement.properties.contains_key("collection.id") {
+            let name = SqlName::of_collection(&to, CatalogManager::own_tenant(tenant))?;
             replacement
                 .properties
                 .insert("collection.name".to_string(), name.to_string());
@@ -1463,6 +1466,16 @@ impl DdlService {
         self.drop_entry(&catalog, &table_id, purge, tenant).await
     }
 
+    async fn check_drop_lease(
+        &self,
+        table_id: &proximadb_catalog::TableIdentifier,
+        tenant: Option<&str>,
+    ) -> Result<()> {
+        let own = CatalogManager::own_tenant(tenant);
+        let collection = CollectionName::of_table(table_id, own)?;
+        self.check_lease_of(Some(own), &collection).await
+    }
+
     /// Remove one table's entry, its rows and the files of the collection behind it
     /// (ADR-106 D1). A published or imported copy stays, and the answer says so: a
     /// layout's location can come from a statement, so it proves no ownership.
@@ -1474,6 +1487,8 @@ impl DdlService {
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
         let table_name = table_id.name.as_str();
+        // Every drop of a table comes through here: none passes the write lease by.
+        self.check_drop_lease(table_id, tenant).await?;
         // Read BEFORE the catalog drop: the record purge keys partitions off the
         // schema's stable identity + name.
         let dropped_schema = catalog.get_table(table_id).await?;
@@ -2266,7 +2281,6 @@ impl DdlService {
         else {
             return Ok(Vec::new());
         };
-        let below_tenant = usize::from(tenant.is_some_and(|tenant| !tenant.is_empty()));
         let mut names = Vec::new();
         for schema in namespaces {
             let manager = &self.catalog_manager;
@@ -2275,7 +2289,8 @@ impl DdlService {
                 continue;
             }
             // SQL names a table in a nested namespace only after its catalog.
-            let levels = &namespace[below_tenant..];
+            // The schema is one of the tenant's: its first level is the tenant.
+            let levels = &namespace[1..];
             let nested_in = (levels.len() > 1).then(|| catalog.name());
             for table in Self::tables_in(catalog.as_ref(), &namespace).await? {
                 let parts = nested_in
@@ -2400,6 +2415,10 @@ impl DdlService {
         };
         let mut dropped: Vec<String> = Vec::new();
         let mut result = DdlResult::success(String::new());
+        // Refused before the first table goes, not half way.
+        for table in found.iter().flat_map(|one| &one.tables) {
+            self.check_drop_lease(table, tenant).await?;
+        }
         for one in found {
             for table in &one.tables {
                 let what = format!("table {}.{}", one.name, table.name);
@@ -4346,6 +4365,83 @@ mod tests {
             .expect("native catalog");
         let ddl = DdlService::new(manager.clone());
         (temp_dir, manager, ddl)
+    }
+
+    async fn run(ddl: &DdlService, sql: &str) -> DdlStatement {
+        let parsed = crate::query::sql_frontend::SqlFrontendParser::new().parse_ddl(sql);
+        let statement = parsed.expect("parse").expect("a DDL statement");
+        ddl.execute(statement.clone()).await.expect(sql);
+        statement
+    }
+
+    #[tokio::test]
+    async fn a_cascade_without_a_tenant_names_its_tables_below_the_default_tenant() {
+        let (_temp_dir, _manager, ddl) = service_in_its_own_directory().await;
+        run(&ddl, "CREATE SCHEMA shop").await;
+        run(&ddl, "CREATE TABLE shop.orders (id INT PRIMARY KEY)").await;
+        let drop = crate::query::sql_frontend::SqlFrontendParser::new()
+            .parse_ddl("DROP SCHEMA shop CASCADE")
+            .expect("parse")
+            .expect("a DDL statement");
+        let names = ddl.tables_of_cascade(&drop, None).await.expect("names");
+        assert_eq!(names, ["shop.orders"]);
+    }
+
+    #[tokio::test]
+    async fn a_rename_without_a_tenant_names_the_collection_as_the_table() {
+        let (_temp_dir, manager, ddl) = service_in_its_own_directory().await;
+        run(&ddl, "CREATE TABLE orders (id INT PRIMARY KEY)").await;
+        let catalog = manager.default_catalog().await.expect("catalog");
+        let (_, orders) = manager.resolve_table("orders").await.expect("orders");
+        // As a table made over pgwire: it has a collection of its own.
+        let mut schema = catalog.get_table(&orders).await.expect("entry");
+        for (key, value) in [("collection.id", "7"), ("collection.name", "orders")] {
+            schema.properties.insert(key.to_string(), value.to_string());
+        }
+        catalog
+            .rename_table_with_schema(&orders, &orders, Some(schema))
+            .await
+            .expect("record the collection");
+        run(&ddl, "ALTER TABLE orders RENAME TO sales").await;
+        let (_, sales) = manager.resolve_table("sales").await.expect("sales");
+        let renamed = catalog.get_table(&sales).await.expect("entry");
+        assert_eq!(
+            renamed
+                .properties
+                .get("collection.name")
+                .map(String::as_str),
+            Some("sales")
+        );
+    }
+
+    /// The REST namespace drop asks for the same lease as `DROP TABLE`.
+    #[tokio::test]
+    async fn a_namespace_drop_without_the_lease_of_one_table_removes_nothing() {
+        use crate::cluster::primary_pod_registry::{AssignmentReason, PrimaryPodRegistry};
+
+        let (_temp_dir, manager, ddl) = service_in_its_own_directory().await;
+        run(&ddl, "CREATE SCHEMA shop").await;
+        run(&ddl, "CREATE TABLE shop.a_first (id INT PRIMARY KEY)").await;
+        run(&ddl, "CREATE TABLE shop.b_second (id INT PRIMARY KEY)").await;
+        let registry = std::sync::Arc::new(PrimaryPodRegistry::new());
+        registry.assign(
+            "default",
+            "shop.b_second",
+            "pod-other",
+            AssignmentReason::Create,
+        );
+        let ddl = ddl
+            .with_primary_pod_registry(registry)
+            .with_self_pod_id("pod-self".to_string());
+        let namespace = vec!["default".to_string(), "shop".to_string()];
+        let error = ddl
+            .drop_catalog_namespace("native", namespace.clone())
+            .await
+            .expect_err("another pod holds one table");
+        assert!(error.to_string().contains("misrouted"), "{error:#}");
+        let catalog = manager.default_catalog().await.expect("catalog");
+        let left = catalog.list_tables(&namespace).await.expect("list");
+        assert_eq!(left.len(), 2, "{left:?}");
     }
 
     /// `CREATE SCHEMA` and `DROP SCHEMA` answer as PostgreSQL does, and a refused drop
