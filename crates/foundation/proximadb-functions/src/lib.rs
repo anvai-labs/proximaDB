@@ -561,6 +561,19 @@ pub fn register_builtin_scalars(reg: &ProximaFunctionRegistry) {
     reg.register_scalar(def("json_extract_text", ProximaType::String, |args| {
         json_extract_native("json_extract_text", args, true)
     }));
+    // document_path(json, step...): the value of a document at a path, of its own kind. pgwire
+    // reads `$.a.b` on a table made with `USING DOCUMENT` as this call, so that a path is a
+    // number, a text or a boolean wherever it stands: in a comparison and inside a function.
+    reg.register_scalar(ScalarFunctionDef {
+        signature: FunctionSignature {
+            name: "document_path".to_string(),
+            arg_types: Vec::new(),
+            variadic: true,
+            return_ty: ProximaType::Jsonb,
+            volatility: Volatility::Immutable,
+        },
+        kernel: Arc::new(|args| document_path_native("document_path", args)),
+    });
 
     // ------------------------------------------------------------------
     // ANSI tranche 1 (TD-OLAP-5 P1b): string / math / conditional /
@@ -1204,6 +1217,46 @@ fn json_extract_native(
     }
 }
 
+/// `document_path(json, step...)`: the value of a document at a path of keys and places, as
+/// a value of its own kind: a number is a number, text is text, `true` a boolean, an object
+/// or a list JSON. A path that nothing answers, and a JSON null, give SQL NULL.
+///
+/// pgwire reads `$.a.b` on a table made with `USING DOCUMENT` as this call. Each step is
+/// read by [`json_extract_native`], so the arrow operators and a document path walk a
+/// document one way; a number becomes the value the engine's `json_scalar` would make of it.
+fn document_path_native(name: &str, args: &[ProximaValue]) -> Result<ProximaValue, ExprError> {
+    if args.len() < 2 {
+        return Err(ExprError::WrongFunctionArity {
+            name: name.to_string(),
+            expected: 2,
+            got: args.len(),
+        });
+    }
+    let mut current = args[0].clone();
+    for step in &args[1..] {
+        // A place in a list is an integer; the reader takes it as its text.
+        let step = match step {
+            ProximaValue::Int64(place) => ProximaValue::String(place.to_string()),
+            other => other.clone(),
+        };
+        current = json_extract_native(name, &[current, step], false)?;
+    }
+    Ok(match current {
+        ProximaValue::Json(value) => match value {
+            serde_json::Value::Null => ProximaValue::Null,
+            number @ serde_json::Value::Number(_) => number
+                .as_i64()
+                .map(ProximaValue::Int64)
+                .or_else(|| number.as_f64().map(ProximaValue::Float64))
+                .unwrap_or(ProximaValue::Null),
+            serde_json::Value::Bool(truth) => ProximaValue::Boolean(truth),
+            serde_json::Value::String(text) => ProximaValue::String(text),
+            other => ProximaValue::Json(other),
+        },
+        other => other,
+    })
+}
+
 // =========================================================================
 // Builtin aggregate kernels (engine-neutral, NULL-skipping)
 // =========================================================================
@@ -1330,6 +1383,66 @@ mod tests {
 
     fn reg() -> ProximaFunctionRegistry {
         ProximaFunctionRegistry::with_builtins()
+    }
+
+    #[test]
+    fn a_document_path_answers_a_value_of_its_own_kind() {
+        use ProximaValue as V;
+        let document = V::Jsonb(serde_json::json!({
+            "n": 1, "f": 1.5, "t": "x", "yes": true, "none": null,
+            "a": {"b": 7}, "list": ["p", "q"]
+        }));
+        let path = |steps: &[&str]| {
+            let mut args = vec![document.clone()];
+            args.extend(steps.iter().map(|step| V::String((*step).into())));
+            document_path_native("document_path", &args)
+        };
+        // A number is a number, text is text, a boolean a boolean: wherever the value stands.
+        assert_eq!(path(&["n"]).unwrap(), V::Int64(1));
+        assert_eq!(path(&["f"]).unwrap(), V::Float64(1.5));
+        assert_eq!(path(&["t"]).unwrap(), V::String("x".into()));
+        assert_eq!(path(&["yes"]).unwrap(), V::Boolean(true));
+        // An object and a list stay JSON.
+        assert_eq!(path(&["a"]).unwrap(), V::Json(serde_json::json!({"b": 7})));
+        assert_eq!(
+            path(&["list"]).unwrap(),
+            V::Json(serde_json::json!(["p", "q"]))
+        );
+        // A path of steps; a place in a list by its number.
+        assert_eq!(path(&["a", "b"]).unwrap(), V::Int64(7));
+        assert_eq!(path(&["list", "1"]).unwrap(), V::String("q".into()));
+        assert_eq!(
+            document_path_native(
+                "document_path",
+                &[document.clone(), V::String("list".into()), V::Int64(0)],
+            )
+            .unwrap(),
+            V::String("p".into())
+        );
+        // Nothing at the path, and a JSON null: SQL NULL, which a function takes as NULL.
+        assert_eq!(path(&["nosuch"]).unwrap(), V::Null);
+        assert_eq!(path(&["none"]).unwrap(), V::Null);
+        assert_eq!(path(&["t", "deeper"]).unwrap(), V::Null);
+        // SQL NULL in, SQL NULL out; one argument alone is not a path.
+        assert_eq!(
+            document_path_native("document_path", &[V::Null, V::String("n".into())]).unwrap(),
+            V::Null
+        );
+        assert!(document_path_native("document_path", std::slice::from_ref(&document)).is_err());
+        // Through the registry, and beside a function: `length(document_path(doc, 't'))`.
+        let builtins = builtins();
+        assert!(
+            builtins
+                .lookup_scalar("document_path")
+                .unwrap()
+                .signature
+                .variadic
+        );
+        let length = builtins.lookup_scalar("length").unwrap();
+        assert_eq!(
+            (length.kernel)(&[path(&["t"]).unwrap()]).unwrap(),
+            V::Int64(1)
+        );
     }
 
     #[test]

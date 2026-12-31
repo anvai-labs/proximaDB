@@ -560,7 +560,7 @@ mod scanner_tests {
 
 /// The one `SELECT` in `sql`, as the SQL parser reads it: no comment, quote or word in
 /// the text can hide a clause.
-fn parse_query(sql: &str) -> Result<Query> {
+pub(crate) fn parse_query(sql: &str) -> Result<Query> {
     let mut statements = parse_admitted(sql, &PostgreSqlDialect {}).map_err(|error| {
         InvalidQueryInput(format!(
             "cannot parse statement: {error} (SQLSTATE {})",

@@ -1407,6 +1407,18 @@ impl<'a> LoweringCtx<'a> {
     }
 }
 
+/// Lower one expression over the columns of one table, in a position where no subquery is
+/// allowed: the lowering the relational path gives its WHERE and its ORDER BY keys. A reader
+/// that serves a table the planner builds no scan for (a table made with `USING DOCUMENT`)
+/// takes its predicates from here, so they are the executor's and not a second evaluation.
+pub fn lower_table_expression(
+    expr: &SqlExpr,
+    table_alias: &str,
+    schema: &RelationalSchema,
+) -> Result<Expr, FrontendError> {
+    lower_expr_sealed(expr, &Scope::from_table(table_alias, schema))
+}
+
 /// Lower an expression in a position where subqueries are not allowed. Builds a
 /// sealed [`LoweringCtx`]; a subquery encountered here errors `Unsupported`.
 fn lower_expr_sealed(expr: &SqlExpr, scope: &Scope) -> Result<Expr, FrontendError> {

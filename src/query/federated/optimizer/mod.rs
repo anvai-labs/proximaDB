@@ -25,6 +25,7 @@ use proximadb_kernel::error::VectorDBError;
 
 mod sql_parsing;
 use sql_parsing::NamedSource;
+pub(crate) use sql_parsing::{extract_limit_offset, parse_query};
 pub(crate) mod vector_query_parsing;
 
 pub mod cached_plan_builder;

@@ -6,6 +6,7 @@ use crate::services::dml::{
     RelationalSelectPredicateInput as SelectPredicate,
     RelationalSelectPredicateOperator as SelectPredicateOperator, SqlValueLiteral,
 };
+use proximadb_data_model::ProximaValue;
 use proximadb_records::{ProximaRecord, ProximaTreeNode};
 
 /// A WHERE that is there and cannot be read is refused: it must never become
@@ -138,10 +139,11 @@ fn document_json_output_preserves_jsonb_fields() {
         .collect(),
     };
 
-    let encoded = sql_object_to_json(&object);
-    let decoded: serde_json::Value =
-        serde_json::from_str(&encoded).expect("decode document JSON output");
-    assert_eq!(decoded["metadata"], document);
+    let row = crate::network::postgres::document_select::row_of("one", &object, 1);
+    let ProximaValue::Jsonb(shown) = &row[1] else {
+        panic!("the document column is JSONB: {:?}", row[1]);
+    };
+    assert_eq!(shown["metadata"], document);
 }
 
 #[test]

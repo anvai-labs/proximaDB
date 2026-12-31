@@ -10,6 +10,9 @@
 /// Pure pgvector helpers: WHERE metadata-filter extraction (TD-100) and
 /// extended-protocol parameter inference + result-column description (TD-102).
 pub mod describe;
+/// A `SELECT` on a table made with `USING DOCUMENT`: its WHERE, ORDER BY, LIMIT and OFFSET
+/// as the executor reads them.
+mod document_select;
 /// PostgreSQL's parameter-type inference for a Parse that leaves a `$N`
 /// parameter's type open (the ParameterDescription OIDs drivers encode by).
 mod param_inference;
@@ -43,6 +46,50 @@ use crate::graph::GraphService;
 use crate::observability::ObservabilityService;
 use crate::services::VectorOperationsService;
 use crate::storage::document::DocumentService;
+
+/// The order of two rows by their ORDER BY keys, each resolved to where its value stands in
+/// the row: by value (`order_of`), a NULL where its key says, the first key that differs
+/// deciding the row. The single-table readers share it, so a document table and a relational
+/// table sort one way.
+pub(crate) fn order_by_keys(
+    a: &[proximadb_data_model::ProximaValue],
+    b: &[proximadb_data_model::ProximaValue],
+    keys: &[(usize, bool, bool)],
+) -> std::cmp::Ordering {
+    for (idx, desc, nulls_first) in keys {
+        let a_val = a.get(*idx);
+        let b_val = b.get(*idx);
+        let a_null = matches!(a_val, None | Some(proximadb_data_model::ProximaValue::Null));
+        let b_null = matches!(b_val, None | Some(proximadb_data_model::ProximaValue::Null));
+        if a_null && b_null {
+            continue;
+        }
+        if a_null {
+            return if *nulls_first {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+        }
+        if b_null {
+            return if *nulls_first {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            };
+        }
+        // Neither cell is null here: those cases returned.
+        let (Some(av), Some(bv)) = (a_val, b_val) else {
+            continue;
+        };
+        let cmp = proximadb_data_model::value_order::order_of(av, bv);
+        let cmp = if *desc { cmp.reverse() } else { cmp };
+        if cmp != std::cmp::Ordering::Equal {
+            return cmp;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
 
 /// Optional canonical write dependencies for PostgreSQL wire DML.
 ///

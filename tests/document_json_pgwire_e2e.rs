@@ -182,32 +182,9 @@ fn fmt(res: &Result<Rows, String>) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn document_json_pgwire_accuracy() {
-    let server = TestPgServer::start().await.expect("server start");
-    let (client, conn) = tokio_postgres::connect(&server.conn_str(), tokio_postgres::NoTls)
-        .await
-        .expect("connect");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    let (_server, client) = document_server().await;
 
-    for (name, ddl) in SCHEMA {
-        let _ = client
-            .simple_query(&format!("DROP TABLE IF EXISTS {name}"))
-            .await;
-        client
-            .simple_query(ddl)
-            .await
-            .unwrap_or_else(|e| panic!("CREATE {name}: {}", pg_server::db_err(&e)));
-    }
-    eprintln!("✓ schema: {} tables created", SCHEMA.len());
-
-    for sql in DATA {
-        client
-            .simple_query(sql)
-            .await
-            .unwrap_or_else(|e| panic!("INSERT failed: {}\n  sql: {sql}", pg_server::db_err(&e)));
-    }
-    eprintln!("✓ data: {} documents loaded", DATA.len());
+    pg_server::load_schema(&client, SCHEMA, DATA, "documents").await;
 
     let queries = doc_queries();
 
@@ -321,5 +298,691 @@ async fn document_json_pgwire_accuracy() {
         "Document accuracy regressed: {} accurate < ratchet {}",
         accurate.len(),
         DOC_ACCURACY_RATCHET
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A table made with `USING DOCUMENT` — a document collection, not a relational table with a
+// JSON column. The `WHERE` of its `SELECT`, with `ORDER BY`, `LIMIT` and `OFFSET`, as PostgreSQL
+// 19 answers them. Two versioned lists, written against the oracle by
+// `scripts/pgwire_drivers/document_where_corpus.py`: `tests/fixtures/pgwire_document_where.tsv`
+// (the clauses with PostgreSQL's ids) and `tests/fixtures/pgwire_document_where_errors.tsv`
+// (the statements PostgreSQL refuses, with its SQLSTATE).
+// ---------------------------------------------------------------------------
+
+const DOCUMENT_WHERE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/pgwire_document_where.tsv"
+));
+
+/// The statements PostgreSQL 19 refuses, with the SQLSTATE it answers each by: the same table,
+/// the same documents, written by the same script.
+const DOCUMENT_WHERE_ERRORS: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/pgwire_document_where_errors.tsv"
+));
+
+const DOCUMENT_IDS: [&str; 4] = ["a", "b", "c", "d"];
+
+/// The clauses the server answers as PostgreSQL does: the whole list. A clause added to the
+/// list is one more to answer.
+const DOCUMENT_WHERE_RATCHET: usize = 22;
+
+/// The lines of a fixture after its header: the name, the clause ProximaDB is sent, the clause
+/// PostgreSQL was sent, and PostgreSQL's answer (its ids, or its SQLSTATE).
+fn fixture_lines(fixture: &str) -> Vec<[String; 4]> {
+    fixture
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with("--"))
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 4, "{line}");
+            let unescaped = |text: &str| text.replace("\\n", "\n");
+            [
+                fields[0].to_string(),
+                unescaped(fields[1]),
+                unescaped(fields[2]),
+                fields[3].to_string(),
+            ]
+        })
+        .collect()
+}
+
+/// The clauses of the fixture: name, the text after `WHERE`, and PostgreSQL's ids.
+fn document_where() -> Vec<(String, String, Vec<String>)> {
+    fixture_lines(DOCUMENT_WHERE)
+        .into_iter()
+        .map(|[name, clause, _, ids]| (name, clause, ids.split(' ').map(str::to_string).collect()))
+        .collect()
+}
+
+/// The statements PostgreSQL 19 refuses: name, the text after `WHERE`, and its SQLSTATE.
+fn document_where_errors() -> Vec<(String, String, String)> {
+    fixture_lines(DOCUMENT_WHERE_ERRORS)
+        .into_iter()
+        .map(|[name, clause, _, sqlstate]| (name, clause, sqlstate))
+        .collect()
+}
+
+/// The SQLSTATE the server answers a statement by: `00000` when it answers rows. The simple
+/// protocol, or the extended one (Parse, Bind, Describe, Execute).
+async fn sqlstate(client: &tokio_postgres::Client, sql: &str, extended: bool) -> String {
+    let error = if extended {
+        client.query(sql, &[]).await.err()
+    } else {
+        client.simple_query(sql).await.err()
+    };
+    error
+        .and_then(|error| error.as_db_error().map(|db| db.code().code().to_string()))
+        .unwrap_or_else(|| "00000".to_string())
+}
+
+/// A `json` cell as the binary protocol sends it: its text. It accepts no other type.
+struct JsonCell(String);
+
+impl<'a> tokio_postgres::types::FromSql<'a> for JsonCell {
+    fn from_sql(
+        _: &tokio_postgres::types::Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(String::from_utf8(raw.to_vec())?))
+    }
+
+    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+        *ty == tokio_postgres::types::Type::JSON
+    }
+}
+
+/// The first cell of every row a statement answers: the simple protocol, or the extended one.
+async fn first_cells(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    extended: bool,
+) -> Result<Vec<String>, String> {
+    if extended {
+        client
+            .query(sql, &[])
+            .await
+            .map(|rows| rows.iter().map(|row| row.get::<_, String>(0)).collect())
+            .map_err(|error| pg_server::db_err(&error))
+    } else {
+        collect(client, sql)
+            .await
+            .map(|rows| rows.iter().map(|row| row[0].clone()).collect())
+    }
+}
+
+/// A document into a collection over REST.
+async fn insert_document(
+    http: &reqwest::Client,
+    base: &str,
+    table: &str,
+    id: &str,
+    document: serde_json::Value,
+) {
+    let response = http
+        .post(format!(
+            "{base}/api/v2/document-collections/{table}/documents"
+        ))
+        .json(&serde_json::json!({"id": id, "document": document}))
+        .send()
+        .await
+        .expect("the document is sent");
+    assert!(response.status().is_success(), "insert {id} into {table}");
+}
+
+/// A server and a pgwire connection to it, for the tests of tables made with `USING DOCUMENT`.
+async fn document_server() -> (TestPgServer, tokio_postgres::Client) {
+    let server = TestPgServer::start().await.expect("server start");
+    // The shared fixture's connection: it waits for the pgwire listener on a loaded machine.
+    let client = server.connect().await.expect("connect");
+    (server, client)
+}
+
+/// A table made with `USING DOCUMENT`, created over pgwire.
+async fn create_document_table(client: &tokio_postgres::Client, table: &str) {
+    assert_eq!(
+        collect(
+            client,
+            &format!("CREATE TABLE {table} (id TEXT, data JSONB) USING DOCUMENT"),
+        )
+        .await,
+        Ok(Vec::<Vec<String>>::new()),
+        "CREATE TABLE {table} … USING DOCUMENT"
+    );
+}
+
+/// The four documents of the fixture, in their order.
+fn document_table() -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        ("a", serde_json::json!({"n": 1, "t": "x", "s": "p AND q"})),
+        ("b", serde_json::json!({"n": 2, "t": "x", "s": "p"})),
+        ("c", serde_json::json!({"n": 3, "t": "y", "s": "q"})),
+        ("d", serde_json::json!({"n": 4, "t": "y", "s": "p AND q"})),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_where_of_a_select_on_a_document_table_is_postgresql_s() {
+    let (server, client) = document_server().await;
+    create_document_table(&client, "notes").await;
+    // The table is the document reader's from its CREATE: it reads, empty and without an error.
+    assert_eq!(
+        collect(&client, "SELECT * FROM notes WHERE $.n = 1")
+            .await
+            .map(|rows| rows.len()),
+        Ok(0),
+        "the table right after its CREATE"
+    );
+    let (http, base) = server.rest_client().expect("the server's REST client");
+    for (id, document) in document_table() {
+        insert_document(&http, &base, "notes", id, document).await;
+    }
+
+    let clauses = document_where();
+    assert_eq!(clauses.len(), 22, "the versioned list");
+    let mut agreeing = 0;
+    let mut differing = Vec::new();
+    for (name, clause, postgresql) in &clauses {
+        let sql = if clause.is_empty() {
+            "SELECT * FROM notes".to_string()
+        } else {
+            format!("SELECT * FROM notes WHERE {clause}")
+        };
+        let answer = collect(&client, &sql).await.map(|rows| {
+            rows.iter()
+                .map(|row| row.first().cloned().unwrap_or_default())
+                .collect::<Vec<_>>()
+        });
+        // PostgreSQL promises no order without ORDER BY: those clauses compare as sets. A window
+        // without ORDER BY (`LIMIT 1 OFFSET 3`) picks any of the rows its WHERE keeps: as many as
+        // PostgreSQL, each one of PostgreSQL's.
+        let same = match (&answer, name.as_str()) {
+            (Ok(ids), "order by") => *ids == *postgresql,
+            (Ok(ids), "limit and offset") => {
+                ids.len() == postgresql.len()
+                    && ids.iter().all(|id| DOCUMENT_IDS.contains(&id.as_str()))
+            }
+            (Ok(ids), _) => {
+                let (mut a, mut b) = (ids.clone(), postgresql.clone());
+                a.sort();
+                b.sort();
+                a == b
+            }
+            (Err(_), _) => false,
+        };
+        if same {
+            agreeing += 1;
+        } else {
+            differing.push(format!(
+                "{}: {:?} answered {:?}; PostgreSQL {:?}",
+                name, clause, answer, postgresql
+            ));
+        }
+    }
+    assert!(
+        differing.is_empty(),
+        "{} clauses differ from PostgreSQL:\n{}",
+        differing.len(),
+        differing.join("\n")
+    );
+    assert_eq!(
+        agreeing, DOCUMENT_WHERE_RATCHET,
+        "clauses that agree with PostgreSQL: a clause added to the list is one more to answer"
+    );
+}
+
+/// A statement the reader refuses answers its error, with PostgreSQL's code: a failed query
+/// never reads as "no rows".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fault_of_a_select_on_a_document_table_is_postgresql_s_code() {
+    let (server, client) = document_server().await;
+    create_document_table(&client, "notes").await;
+    let (http, base) = server.rest_client().expect("the server's REST client");
+    for (id, document) in document_table() {
+        insert_document(&http, &base, "notes", id, document).await;
+    }
+
+    let faults = document_where_errors();
+    assert_eq!(faults.len(), 8, "the versioned list");
+    for (name, clause, postgresql) in &faults {
+        assert_eq!(
+            sqlstate(
+                &client,
+                &format!("SELECT * FROM notes WHERE {clause}"),
+                false
+            )
+            .await,
+            postgresql.as_str(),
+            "{name}: {clause:?}"
+        );
+    }
+    // The list after SELECT is read, never ignored. Before, the first two were answered with
+    // document rows behind a success (two rows for the count, all four for the maximum).
+    for (sql, code) in [
+        ("SELECT count(*) FROM notes WHERE $.n > 2", "0A000"),
+        ("SELECT max($.n) FROM notes", "0A000"),
+        ("SELECT count(*) FROM notes", "0A000"),
+        ("SELECT nosuch FROM notes", "42703"),
+        ("SELECT * FROM notes LIMIT -1", "2201W"),
+    ] {
+        for extended in [false, true] {
+            assert_eq!(sqlstate(&client, sql, extended).await, code, "{sql}");
+        }
+    }
+    // The arrows in the list, on both protocols: the wire's translator rewrites them, so the
+    // reader is given the statement as it was written. `->` answers JSON, `->>` text, and the
+    // extended protocol asks each in binary.
+    for extended in [false, true] {
+        assert_eq!(
+            first_cells(
+                &client,
+                "SELECT document->>'t' AS kind FROM notes WHERE id = 'a'",
+                extended
+            )
+            .await
+            .expect("->>"),
+            ["x"],
+            "extended protocol: {extended}"
+        );
+    }
+    let sql = "SELECT document->'n' FROM notes WHERE id = 'a'";
+    assert_eq!(first_cells(&client, sql, false).await.expect("->"), ["1"]);
+    let json = client.query(sql, &[]).await.expect("-> in binary");
+    assert_eq!(json[0].get::<_, JsonCell>(0).0, "1");
+    let binary = client
+        .query("SELECT version FROM notes WHERE id = 'a'", &[])
+        .await
+        .expect("a binary column");
+    assert_eq!(binary[0].get::<_, i64>(0), 1);
+    assert_eq!(
+        collect(&client, "SELECT id FROM notes WHERE NULL").await,
+        Ok(Vec::<Vec<String>>::new())
+    );
+    // The table still answers after its refusals.
+    assert_eq!(
+        collect(&client, "SELECT * FROM notes WHERE $.n = 1")
+            .await
+            .map(|rows| rows.len()),
+        Ok(1)
+    );
+}
+/// The ids of the whole scan whose document answers `true` to a predicate (`None` is NULL),
+/// and those the statement answers: the same set. The statement without a `WHERE` is the
+/// reference: read completely, the predicate applied to what it returned.
+async fn where_matches_whole_scan(
+    client: &tokio_postgres::Client,
+    whole: &[(String, serde_json::Value)],
+    sql: &'static str,
+    predicate: &dyn Fn(&serde_json::Value) -> Option<bool>,
+) {
+    let mut expected: Vec<String> = whole
+        .iter()
+        .filter(|(_, document)| predicate(document) == Some(true))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut got = first_cells(client, sql, false)
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    expected.sort();
+    got.sort();
+    assert_eq!(got, expected, "{sql}");
+}
+
+/// A table made with `USING DOCUMENT` is routed by its kind when its statement shows no JSON
+/// path, on both protocols (TD-PGDOC-1). The relational reader is asked first: a SQL table
+/// keeps its own answer, a name that is both a SQL table and a document collection is the SQL
+/// table's, and a name no store knows keeps the relational reader's error. A SQL table that
+/// the text of its own statement sends to the document reader (a `doc_` prefix on its name, a
+/// `$.` inside a literal) is answered by the relational reader, where the document reader
+/// answered nothing. Describe answers the three columns Execute sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_select_of_a_document_table_is_routed_by_the_kind_of_the_table() {
+    let (server, client) = document_server().await;
+    for statement in [
+        "CREATE TABLE plain_rows (id TEXT PRIMARY KEY, name TEXT)",
+        "INSERT INTO plain_rows VALUES ('r1', 'one'), ('r2', 'two')",
+        "CREATE TABLE doc_rows (id TEXT PRIMARY KEY, name TEXT)",
+        "INSERT INTO doc_rows VALUES ('p1', 'one')",
+        "CREATE TABLE both_kinds (id TEXT PRIMARY KEY, name TEXT)",
+        "CREATE TABLE both_kinds (id TEXT, data JSONB) USING DOCUMENT",
+    ] {
+        let answer = collect(&client, statement).await;
+        assert!(answer.is_ok(), "{statement}: {answer:?}");
+    }
+    create_document_table(&client, "notes").await;
+    let (http, base) = server.rest_client().expect("the server's REST client");
+    insert_document(&http, &base, "notes", "d1", serde_json::json!({"n": 1})).await;
+    insert_document(&http, &base, "notes", "d2", serde_json::json!({"n": 2})).await;
+    insert_document(
+        &http,
+        &base,
+        "both_kinds",
+        "d9",
+        serde_json::json!({"n": 9}),
+    )
+    .await;
+
+    for extended in [false, true] {
+        // Without a JSON path the statement used to be the relational reader's, which answered
+        // `42P01`.
+        let mut every = first_cells(&client, "SELECT * FROM notes", extended)
+            .await
+            .expect("every document");
+        every.sort();
+        assert_eq!(every, ["d1", "d2"], "extended protocol: {extended}");
+        assert_eq!(
+            first_cells(&client, "SELECT * FROM notes WHERE id = 'd2'", extended)
+                .await
+                .expect("one document"),
+            ["d2"],
+            "extended protocol: {extended}"
+        );
+        // With a JSON path: the same reader.
+        assert_eq!(
+            first_cells(&client, "SELECT * FROM notes WHERE $.n = 2", extended)
+                .await
+                .expect("one document"),
+            ["d2"]
+        );
+        // A SQL table keeps its own answer.
+        let mut every = first_cells(&client, "SELECT id FROM plain_rows", extended)
+            .await
+            .expect("the SQL table");
+        every.sort();
+        assert_eq!(every, ["r1", "r2"], "extended protocol: {extended}");
+        assert_eq!(
+            first_cells(
+                &client,
+                "SELECT id FROM plain_rows WHERE name = 'two'",
+                extended
+            )
+            .await
+            .expect("one row of the SQL table"),
+            ["r2"]
+        );
+        // A name that is both is the SQL table's: the document reader has no column `name`.
+        assert!(
+            first_cells(&client, "SELECT name FROM both_kinds", extended)
+                .await
+                .expect("the SQL table, not the document collection")
+                .is_empty(),
+            "extended protocol: {extended}"
+        );
+        // A name no store knows keeps the relational reader's error.
+        assert_eq!(
+            sqlstate(&client, "SELECT * FROM nosuch_table", extended).await,
+            "42P01",
+            "extended protocol: {extended}"
+        );
+        // With a JSON path too, where the document reader answered an empty result.
+        assert_eq!(
+            sqlstate(
+                &client,
+                "SELECT * FROM nosuch_table WHERE $.n = 1",
+                extended
+            )
+            .await,
+            "42P01",
+            "extended protocol: {extended}"
+        );
+        // A SQL table the router reads as a document table: by its name's prefix, or by a text
+        // with `$.` in a literal. The document service knows no collection of the name, so the
+        // relational reader answers.
+        assert_eq!(
+            first_cells(&client, "SELECT id FROM doc_rows", extended)
+                .await
+                .expect("the SQL table"),
+            ["p1"],
+            "extended protocol: {extended}"
+        );
+        let mut every = first_cells(
+            &client,
+            "SELECT id FROM plain_rows WHERE name <> '$.x'",
+            extended,
+        )
+        .await
+        .expect("the SQL table");
+        every.sort();
+        assert_eq!(every, ["r1", "r2"], "extended protocol: {extended}");
+    }
+
+    // A SQL table with a `doc_` prefix keeps its answer beside a document table of the name
+    // without it; a document table made with such a name is read under its own name.
+    for statement in [
+        "CREATE TABLE doc_notes (id TEXT PRIMARY KEY, name TEXT)",
+        "INSERT INTO doc_notes (id, name) VALUES ('p9', 'sql')",
+    ] {
+        client.simple_query(statement).await.expect(statement);
+    }
+    create_document_table(&client, "doc_things").await;
+    insert_document(
+        &http,
+        &base,
+        "doc_things",
+        "t1",
+        serde_json::json!({"n": 1}),
+    )
+    .await;
+    // `things` beside `doc_things`: two tables, each read under its own name.
+    create_document_table(&client, "things").await;
+    insert_document(&http, &base, "things", "o1", serde_json::json!({"n": 2})).await;
+    // A vector collection is no document table: its records are not an empty document table.
+    let created = http
+        .post(format!("{base}/api/v2/collections"))
+        .json(&serde_json::json!({"name": "vectors_by_rest", "dimension": 3}))
+        .send()
+        .await
+        .expect("the collection is created");
+    assert!(created.status().is_success(), "{}", created.status());
+    for extended in [false, true] {
+        for (sql, first) in [
+            ("SELECT id FROM doc_notes", "p9"),
+            ("SELECT id FROM doc_things", "t1"),
+            ("SELECT id FROM things", "o1"),
+            ("SELECT id FROM doc_things WHERE $.n > 0", "t1"),
+        ] {
+            assert_eq!(
+                first_cells(&client, sql, extended).await.expect(sql),
+                [first],
+                "extended protocol: {extended}"
+            );
+        }
+        assert_eq!(
+            sqlstate(&client, "SELECT * FROM vectors_by_rest", extended).await,
+            "42P01",
+            "extended protocol: {extended}"
+        );
+    }
+
+    // Describe answers what Execute sends: the columns of the statement's list.
+    use tokio_postgres::types::Type;
+    let named = client
+        .prepare("SELECT id AS key, $.n FROM notes LIMIT $1")
+        .await
+        .expect("a parameter in LIMIT is described");
+    let names: Vec<&str> = named.columns().iter().map(|column| column.name()).collect();
+    assert_eq!(names, ["key", "?column?"]);
+    let one = client
+        .prepare("SELECT id FROM notes")
+        .await
+        .expect("one column");
+    assert_eq!(one.columns().len(), 1);
+    for sql in ["SELECT * FROM notes", "SELECT * FROM notes WHERE $.n = 2"] {
+        let statement = client.prepare(sql).await.expect(sql);
+        let described: Vec<(&str, &Type)> = statement
+            .columns()
+            .iter()
+            .map(|column| (column.name(), column.type_()))
+            .collect();
+        assert_eq!(
+            described,
+            [
+                ("id", &Type::TEXT),
+                ("document", &Type::JSONB),
+                ("version", &Type::INT8)
+            ],
+            "Describe of {sql}"
+        );
+    }
+    // A parameter, on the extended protocol.
+    let rows = client
+        .query_typed(
+            "SELECT * FROM notes WHERE id = $1",
+            &[(
+                &"d2" as &(dyn tokio_postgres::types::ToSql + Sync),
+                Type::TEXT,
+            )],
+        )
+        .await
+        .expect("a statement with a parameter");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>(),
+        ["d2"]
+    );
+}
+
+/// A `WHERE` on a table of many documents of mixed kinds is the whole scan read by the
+/// executor's evaluation (TD-PGDOC-1). The reference is the statement without a `WHERE`, read
+/// completely, and the predicate applied to what it returned. More rows than the hundred the
+/// reader used to stop at; numbers, texts, a missing field and a null; a comparison that a text
+/// among the numbers makes the query's error; then the order, an offset and a limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_where_on_many_documents_is_the_whole_scan_read_by_the_executor() {
+    const DOCUMENTS: i64 = 260;
+    let (server, client) = document_server().await;
+    create_document_table(&client, "wide").await;
+    let (http, base) = server.rest_client().expect("the server's REST client");
+    for i in 0..DOCUMENTS {
+        let mut document = serde_json::json!({
+            "n": i,
+            // Half of the documents, more than the hundred rows the reader used to stop at.
+            "kind": if i % 2 == 0 { "x" } else { "y" },
+            "f": i as f64 + 0.5,
+        });
+        // A text where the others are numbers.
+        if i % 5 == 1 {
+            document["n"] = serde_json::Value::String(i.to_string());
+        }
+        // A number, a null, or no field at all.
+        if i % 7 == 0 {
+            document["opt"] = serde_json::json!(i);
+        } else if i % 7 == 1 {
+            document["opt"] = serde_json::Value::Null;
+        }
+        insert_document(&http, &base, "wide", &format!("d{i:04}"), document).await;
+    }
+
+    // The reference: every document, as the wire shows it.
+    let scan = collect(&client, "SELECT * FROM wide")
+        .await
+        .expect("the whole table");
+    assert_eq!(scan.len(), DOCUMENTS as usize, "no cap on the rows");
+    let whole: Vec<(String, serde_json::Value)> = scan
+        .iter()
+        .map(|row| {
+            (
+                row[0].clone(),
+                serde_json::from_str(&row[1]).expect("the document as the wire shows it"),
+            )
+        })
+        .collect();
+    assert!(
+        whole.iter().any(|(_, document)| document["n"].is_string()),
+        "a text among the numbers"
+    );
+    assert!(
+        whole
+            .iter()
+            .any(|(_, document)| document.get("opt").is_none()),
+        "a missing field"
+    );
+    assert!(
+        whole.iter().any(|(_, document)| document["opt"].is_null()),
+        "a null"
+    );
+
+    where_matches_whole_scan(
+        &client,
+        &whole,
+        "SELECT * FROM wide WHERE $.kind = 'x'",
+        &|document| document["kind"].as_str().map(|kind| kind == "x"),
+    )
+    .await;
+    where_matches_whole_scan(
+        &client,
+        &whole,
+        "SELECT * FROM wide WHERE $.f > 250.5",
+        &|document| document["f"].as_f64().map(|f| f > 250.5),
+    )
+    .await;
+    // A missing field and a null are not a number: no row, and no error.
+    where_matches_whole_scan(
+        &client,
+        &whole,
+        "SELECT * FROM wide WHERE $.opt = 14",
+        &|document| document["opt"].as_i64().map(|opt| opt == 14),
+    )
+    .await;
+    where_matches_whole_scan(
+        &client,
+        &whole,
+        "SELECT * FROM wide WHERE $.nosuch = 1",
+        &|document| document["nosuch"].as_i64().map(|n| n == 1),
+    )
+    .await;
+    assert!(
+        first_cells(
+            &client,
+            "SELECT * FROM wide WHERE $.kind = 'x' LIMIT 0",
+            false
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    // A text among the numbers: PostgreSQL's `42883`, never the rows whose field compares.
+    assert_eq!(
+        sqlstate(&client, "SELECT * FROM wide WHERE $.n > 100", false).await,
+        "42883"
+    );
+
+    // The order, an offset and a limit come after the WHERE.
+    let mut kept: Vec<String> = whole
+        .iter()
+        .filter(|(_, document)| document["kind"] == "x")
+        .map(|(id, _)| id.clone())
+        .collect();
+    kept.sort();
+    assert_eq!(
+        kept.len(),
+        130,
+        "more than the hundred rows the reader used to stop at"
+    );
+    assert_eq!(
+        first_cells(
+            &client,
+            "SELECT * FROM wide WHERE $.kind = 'x' ORDER BY id LIMIT 10 OFFSET 120",
+            false
+        )
+        .await
+        .unwrap(),
+        kept[120..130]
+    );
+    assert_eq!(
+        first_cells(
+            &client,
+            "SELECT * FROM wide WHERE $.kind = 'x' ORDER BY id DESC LIMIT 3",
+            false
+        )
+        .await
+        .unwrap(),
+        kept[127..130]
+            .iter()
+            .rev()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
     );
 }
