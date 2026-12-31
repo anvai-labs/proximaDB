@@ -6,7 +6,10 @@
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
+use futures::SinkExt;
 use pg_server::TestPgServer;
+use proximadb_catalog::{Catalog, CatalogTableSchema, TableIdentifier};
+use std::sync::Arc;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 /// The rows a statement answers, or `ERROR <SQLSTATE>`.
@@ -550,16 +553,25 @@ async fn a_delete_does_not_pass_a_child_it_cannot_check() {
     assert!(said.contains("improper name"), "{said}");
 }
 
-/// Leave `table`'s FOREIGN KEY naming a parent that cannot be read, as a damaged
-/// record would.
-async fn damage_reference(server: &TestPgServer, table: &str) {
-    use proximadb_catalog::ColumnConstraint::ForeignKey;
+/// The catalog entry of `table`, as the server's tenant calls it.
+async fn entry_of(
+    server: &TestPgServer,
+    table: &str,
+) -> (Arc<dyn Catalog>, TableIdentifier, CatalogTableSchema) {
     let catalogs = server.db().catalog_manager().expect("a catalog");
     let resolved = catalogs
         .resolve_table_scoped(table, Some("proximadb"))
         .await;
     let (catalog, id) = resolved.expect("a name");
-    let mut schema = catalog.get_table(&id).await.expect("the table");
+    let schema = catalog.get_table(&id).await.expect("the table");
+    (catalog, id, schema)
+}
+
+/// Leave `table`'s FOREIGN KEY naming a parent that cannot be read, as a damaged
+/// record would.
+async fn damage_reference(server: &TestPgServer, table: &str) {
+    use proximadb_catalog::ColumnConstraint::ForeignKey;
+    let (catalog, id, mut schema) = entry_of(server, table).await;
     for constraint in &mut schema.relational_capabilities.constraints {
         if let ForeignKey {
             references_table,
@@ -576,12 +588,7 @@ async fn damage_reference(server: &TestPgServer, table: &str) {
 
 /// The name the catalog records for the collection of `table`.
 async fn collection_name_of(server: &TestPgServer, table: &str) -> String {
-    let catalogs = server.db().catalog_manager().expect("a catalog");
-    let resolved = catalogs
-        .resolve_table_scoped(table, Some("proximadb"))
-        .await;
-    let (catalog, id) = resolved.expect("a name");
-    let schema = catalog.get_table(&id).await.expect("the table");
+    let (_, _, schema) = entry_of(server, table).await;
     schema.properties["collection.name"].clone()
 }
 
@@ -606,12 +613,7 @@ async fn the_collection_of_a_table_does_not_carry_the_statements_quotes() {
 /// The object id that `table`'s first FOREIGN KEY stored, and `table`'s own.
 async fn stored_reference(server: &TestPgServer, table: &str) -> (Option<u64>, Option<u64>) {
     use proximadb_catalog::ColumnConstraint::ForeignKey;
-    let catalogs = server.db().catalog_manager().expect("a catalog");
-    let resolved = catalogs
-        .resolve_table_scoped(table, Some("proximadb"))
-        .await;
-    let (catalog, id) = resolved.expect("a name");
-    let schema = catalog.get_table(&id).await.expect("the table");
+    let (_, _, schema) = entry_of(server, table).await;
     let constraints = schema.relational_capabilities.constraints.iter();
     let referred = constraints
         .filter_map(|constraint| match constraint {
@@ -672,4 +674,186 @@ async fn a_reference_declared_before_its_parent_follows_the_name() {
     )
     .await;
     assert_eq!(stored_reference(&server, "c").await.0, None);
+}
+
+/// `c` and `u` refer to the key and to a UNIQUE column of `shop."Parent"`, the one
+/// table `shop.parent` named when they were declared. Both namesakes made afterwards
+/// share the rows the children hold, `(1,10)`, with it and no other: `shop."parent"`
+/// has (2,20) and `public.parent` (5,50). So the set-up succeeds whichever table a
+/// statement checks, and each later answer tells which one it was.
+async fn referring_among_namesakes() -> (TestPgServer, Client) {
+    let (server, client) = connected().await;
+    let columns = "(id INT PRIMARY KEY, code INT UNIQUE)";
+    check(
+        &client,
+        &[
+            ("CREATE SCHEMA shop", None),
+            (&format!(r#"CREATE TABLE shop."Parent" {columns}"#), None),
+            (r#"INSERT INTO shop."Parent" VALUES (1,10),(3,30)"#, None),
+            (
+                "CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES shop.parent(id))",
+                None,
+            ),
+            (
+                "CREATE TABLE u (id INT PRIMARY KEY, code INT, FOREIGN KEY (code) REFERENCES shop.parent(code))",
+                None,
+            ),
+            (&format!(r#"CREATE TABLE shop."parent" {columns}"#), None),
+            (r#"INSERT INTO shop."parent" VALUES (1,10),(2,20)"#, None),
+            (&format!("CREATE TABLE parent {columns}"), None),
+            ("INSERT INTO parent VALUES (5,50)", None),
+            ("INSERT INTO c VALUES (1,1)", None),
+            ("INSERT INTO u VALUES (1,10)", None),
+        ],
+    )
+    .await;
+    (server, client)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_follows_the_referenced_table_not_its_name() {
+    let (_server, client) = referring_among_namesakes().await;
+    check(
+        &client,
+        &[
+            // The child's side.
+            ("UPDATE c SET p = 2 WHERE id = 1", Some("ERROR 23503")),
+            ("UPDATE c SET p = 5 WHERE id = 1", Some("ERROR 23503")),
+            ("UPDATE c SET p = 3 WHERE id = 1", None),
+            ("UPDATE u SET code = 20 WHERE id = 1", Some("ERROR 23503")),
+            // The parent's side: only the referenced table's value is held.
+            (r#"UPDATE shop."parent" SET code = 11 WHERE id = 1"#, None),
+            ("UPDATE parent SET code = 51 WHERE id = 5", None),
+            (
+                r#"UPDATE shop."Parent" SET code = 11 WHERE id = 1"#,
+                Some("ERROR 23503"),
+            ),
+            (r#"UPDATE shop."Parent" SET code = 31 WHERE id = 3"#, None),
+            ("SELECT * FROM c", Some("1,3")),
+            ("SELECT * FROM u", Some("1,10")),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upsert_follows_the_referenced_table_not_its_name() {
+    let (_server, client) = referring_among_namesakes().await;
+    let child = "ON CONFLICT (id) DO UPDATE SET p = excluded.p";
+    let parent = "ON CONFLICT (id) DO UPDATE SET code = excluded.code";
+    check(
+        &client,
+        &[
+            (
+                &format!("INSERT INTO c VALUES (2,2) {child}"),
+                Some("ERROR 23503"),
+            ),
+            (
+                &format!("INSERT INTO c VALUES (1,2) {child}"),
+                Some("ERROR 23503"),
+            ),
+            (&format!("INSERT INTO c VALUES (1,3) {child}"), None),
+            (&format!("INSERT INTO c VALUES (2,1) {child}"), None),
+            (
+                &format!(r#"INSERT INTO shop."parent" VALUES (1,11) {parent}"#),
+                None,
+            ),
+            (
+                &format!(r#"INSERT INTO shop."Parent" VALUES (1,11) {parent}"#),
+                Some("ERROR 23503"),
+            ),
+            ("SELECT * FROM c ORDER BY id", Some("1,3 2,1")),
+            (r#"SELECT code FROM shop."Parent" WHERE id = 1"#, Some("10")),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_insert_select_follows_the_referenced_table_not_its_name() {
+    let (_server, client) = referring_among_namesakes().await;
+    check(
+        &client,
+        &[
+            ("CREATE TABLE src (id INT PRIMARY KEY, p INT)", None),
+            ("INSERT INTO src VALUES (2,2)", None),
+            ("INSERT INTO c SELECT * FROM src", Some("ERROR 23503")),
+            ("UPDATE src SET p = 3 WHERE id = 2", None),
+            ("INSERT INTO c SELECT * FROM src", None),
+            ("SELECT * FROM c ORDER BY id", Some("1,1 2,3")),
+        ],
+    )
+    .await;
+}
+
+/// `COPY … FROM STDIN` of `rows`: the rows copied, or `ERROR <SQLSTATE>`.
+async fn copied(client: &Client, statement: &str, rows: &'static str) -> String {
+    let outcome = async {
+        let mut sink = std::pin::pin!(client.copy_in(statement).await?);
+        sink.send(bytes::Bytes::from_static(rows.as_bytes()))
+            .await?;
+        sink.as_mut().finish().await
+    };
+    match outcome.await {
+        Ok(rows) => rows.to_string(),
+        Err(error) => format!("ERROR {}", error.code().map_or("none", |code| code.code())),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_follows_the_referenced_table_not_its_name() {
+    let (_server, client) = referring_among_namesakes().await;
+    let into_c = "COPY c FROM STDIN";
+    assert_eq!(copied(&client, into_c, "2\t2\n").await, "ERROR 23503");
+    assert_eq!(copied(&client, into_c, "2\t3\n").await, "1");
+    let into_u = "COPY u FROM STDIN";
+    assert_eq!(copied(&client, into_u, "2\t20\n").await, "ERROR 23503");
+    assert_eq!(copied(&client, into_u, "2\t30\n").await, "1");
+    check(
+        &client,
+        &[
+            ("SELECT * FROM c ORDER BY id", Some("1,1 2,3")),
+            ("SELECT * FROM u ORDER BY id", Some("1,10 2,30")),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_follows_the_referenced_table_not_its_name() {
+    let (_server, client) = referring_among_namesakes().await;
+    for (statement, expected) in [
+        ("INSERT INTO c VALUES (2,2)", "ERROR 23503"),
+        ("UPDATE c SET p = 2 WHERE id = 1", "ERROR 23503"),
+        (r#"DELETE FROM shop."Parent" WHERE id = 1"#, "ERROR 23503"),
+        (
+            r#"UPDATE shop."Parent" SET code = 11 WHERE id = 1"#,
+            "ERROR 23503",
+        ),
+    ] {
+        check(&client, &[("BEGIN", None)]).await;
+        let mut got = answer(&client, statement).await;
+        // The refusal may be the statement's own or COMMIT's.
+        if !got.starts_with("ERROR") {
+            got = answer(&client, "COMMIT").await;
+        }
+        assert_eq!(got, expected, "{statement}");
+        check(&client, &[("ROLLBACK", None)]).await;
+    }
+    check(
+        &client,
+        &[
+            ("BEGIN", None),
+            ("INSERT INTO c VALUES (2,3)", None),
+            (r#"DELETE FROM shop."parent" WHERE id = 1"#, None),
+            ("COMMIT", None),
+            ("SELECT * FROM c ORDER BY id", Some("1,1 2,3")),
+            (r#"SELECT id FROM shop."parent""#, Some("2")),
+            (
+                r#"SELECT * FROM shop."Parent" ORDER BY id"#,
+                Some("1,10 3,30"),
+            ),
+        ],
+    )
+    .await;
 }

@@ -1186,15 +1186,21 @@ mod tests {
         Ok(())
     }
 
+    /// A manager whose default catalog is a native one in `dir`.
+    async fn native_manager(dir: &std::path::Path) -> Result<(CatalogManager, Arc<dyn Catalog>)> {
+        let manager = CatalogManager::new();
+        let catalog = manager
+            .create_native_catalog("default", &format!("file://{}", dir.display()))
+            .await?;
+        manager.set_default_catalog("default").await?;
+        Ok((manager, catalog))
+    }
+
     /// A stored object id stands only for a table of the caller's tenant.
     #[tokio::test]
     async fn a_reference_by_id_does_not_leave_the_tenant() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let manager = CatalogManager::new();
-        let catalog = manager
-            .create_native_catalog("default", &format!("file://{}", dir.path().display()))
-            .await?;
-        manager.set_default_catalog("default").await?;
+        let (manager, catalog) = native_manager(dir.path()).await?;
         let key = crate::collection_keys::collection_key("t", "acme");
         for depth in 1..=key.namespace.len() {
             catalog

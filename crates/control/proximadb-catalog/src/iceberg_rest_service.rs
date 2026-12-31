@@ -2163,18 +2163,25 @@ mod tests {
         assert_eq!(snaps[1].snapshot_id, snaps2[1].snapshot_id);
     }
 
+    /// A manager whose default catalog is a native one in `dir`.
+    async fn native_manager(dir: &std::path::Path) -> Arc<CatalogManager> {
+        let manager = Arc::new(CatalogManager::new());
+        let path = dir.to_str().unwrap();
+        manager
+            .create_native_catalog("default", path)
+            .await
+            .unwrap();
+        manager.set_default_catalog("default").await.unwrap();
+        manager
+    }
+
     /// The REST catalog finds a table where SQL keeps it: for the default tenant's
     /// `default`, and for a schema that is named like its tenant.
     #[tokio::test]
     async fn a_table_loads_from_the_key_that_sql_gave_it() {
         use crate::CatalogColumn;
         let dir = tempfile::tempdir().unwrap();
-        let manager = Arc::new(CatalogManager::new());
-        manager
-            .create_native_catalog("default", dir.path().to_str().unwrap())
-            .await
-            .unwrap();
-        manager.set_default_catalog("default").await.unwrap();
+        let manager = native_manager(dir.path()).await;
         let svc = IcebergRestService::new(manager.clone(), "wh", "grpc://h", "http://h/v1");
         for (tenant, name, schema) in [("default", "t", "default"), ("acme", "acme.t", "acme")] {
             let (catalog, key) = manager
