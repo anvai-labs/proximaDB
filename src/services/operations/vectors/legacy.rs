@@ -6680,16 +6680,7 @@ pub(crate) mod index_first_search_tests {
 
         let sst_engine = Arc::new(crate::storage::engines::sst::SstEngine::new().await?);
 
-        let wal_config = crate::storage::persistence::write_ahead_log::WALConfig::default();
-        let wal_manager = Arc::new(
-            crate::storage::persistence::write_ahead_log::WriteAheadLogManager::new(
-                std::sync::Arc::new(
-                    crate::storage::persistence::write_ahead_log::WalContext::new(),
-                ),
-                wal_config,
-            )
-            .await?,
-        );
+        let wal_manager = crate::testing::wal_manager_of_its_own().await?;
 
         let axis_manager = Arc::new(
             crate::index::axis::management::manager::AxisManager::new(

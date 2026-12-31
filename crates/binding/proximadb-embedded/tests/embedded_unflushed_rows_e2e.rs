@@ -142,7 +142,7 @@ fn act(role: &str) {
         _ => {}
     }
     match end {
-        "side_by_side" => {
+        "side_by_side" | "side_by_side_closed" => {
             // Both number their first collection alike.
             let names = ["v", "w"];
             let dbs = names.map(|name| open(&format!("{dir}/{name}")));
@@ -156,44 +156,13 @@ fn act(role: &str) {
                 }
             }
             println!("SEEN {} {}", rows(&dbs[0]), rows(&dbs[1]));
-            std::process::abort();
-        }
-        "side_by_side_closed" => {
-            // Both number their first collection alike.
-            let names = ["v", "w"];
-            let dbs = names.map(|name| open(&format!("{dir}/{name}")));
-            for db in &dbs {
-                db.create_collection("docs", 4, Some(engine))
-                    .expect("create");
+            if end == "side_by_side" {
+                std::process::abort();
             }
-            for (number, first) in [(0, 0.1), (2, 0.5)] {
-                for (db, name) in dbs.iter().zip(names) {
-                    insert(db, &format!("{name}{number}"), first);
-                }
-            }
-            println!("SEEN {} {}", rows(&dbs[0]), rows(&dbs[1]));
             for db in dbs {
                 db.close();
             }
             std::process::exit(0);
-        }
-        "flush_beside" => {
-            // Both number their first collection alike. Each writes, the first flushes while
-            // the second is open, and each writes again.
-            let dbs = ["v", "w"].map(|name| open(&format!("{dir}/{name}")));
-            for db in &dbs {
-                db.create_collection("docs", 4, Some(engine))
-                    .expect("create");
-            }
-            insert(&dbs[0], "v0", 0.1);
-            insert(&dbs[1], "w0", 0.1);
-            dbs[0].flush().expect("the first database flushes");
-            insert(&dbs[0], "v2", 0.5);
-            insert(&dbs[1], "w2", 0.5);
-            // The manifest is written behind the writes, every 100 ms: let it reach the disk.
-            std::thread::sleep(std::time::Duration::from_millis(800));
-            println!("SEEN {} {}", rows(&dbs[0]), rows(&dbs[1]));
-            std::process::abort();
         }
         "then_another" => {
             // The first stays open while the second is opened, written to and closed; then
@@ -451,51 +420,54 @@ fn check_two(test: &str, engine: &str, path: &str, own: [&str; 2], wrong: &mut V
     }
 }
 
+/// What `v` and `w` hold after each wrote `0` and `2`.
+const BOTH_KEPT: [&str; 2] = [
+    r#"["v0=0.1", "v2=0.5"] ["v0", "v2"] false"#,
+    r#"["w0=0.1", "w2=0.5"] ["w0", "w2"] false"#,
+];
+
+/// Run `end` on two databases in a new data directory, and note what they held while open.
+fn run_two(
+    test: &str,
+    end: &str,
+    engine: &str,
+    wrong: &mut Vec<String>,
+) -> (tempfile::TempDir, String) {
+    let (dir, path) = data_dir();
+    let seen = run(test, format!("{end}:{engine}:{path}"));
+    if seen != BOTH_KEPT.join(" ") {
+        wrong.push(format!("{engine}, open: {seen}"));
+    }
+    (dir, path)
+}
+
+/// Two databases side by side, ended as `end` says, hold their own rows while open and
+/// when each is opened again.
+fn side_by_side_keeps_its_own(test: &str, end: &str) {
+    if let Ok(role) = std::env::var(ROLE) {
+        return act(&role);
+    }
+    let mut wrong = Vec::new();
+    for engine in ENGINES {
+        let (_dir, path) = run_two(test, end, engine, &mut wrong);
+        check_two(test, engine, &path, BOTH_KEPT, &mut wrong);
+    }
+    assert!(wrong.is_empty(), "want {BOTH_KEPT:?}\n{}", wrong.join("\n"));
+}
+
 /// Two databases that one process has open keep their own rows, while it runs and after it
 /// died.
 #[test]
 fn two_databases_of_one_process_keep_their_own_vectors() {
     let test = "two_databases_of_one_process_keep_their_own_vectors";
-    if let Ok(role) = std::env::var(ROLE) {
-        return act(&role);
-    }
-    let kept = [
-        r#"["v0=0.1", "v2=0.5"] ["v0", "v2"] false"#,
-        r#"["w0=0.1", "w2=0.5"] ["w0", "w2"] false"#,
-    ];
-    let mut wrong = Vec::new();
-    for engine in ENGINES {
-        let (_dir, path) = data_dir();
-        let seen = run(test, format!("side_by_side:{engine}:{path}"));
-        if seen != kept.join(" ") {
-            wrong.push(format!("{engine}, open: {seen}"));
-        }
-        check_two(test, engine, &path, kept, &mut wrong);
-    }
-    assert!(wrong.is_empty(), "want {kept:?}\n{}", wrong.join("\n"));
+    side_by_side_keeps_its_own(test, "side_by_side");
 }
 
 /// The same after both were closed as one closes a database.
 #[test]
 fn two_databases_of_one_process_keep_their_own_vectors_after_a_clean_stop() {
     let test = "two_databases_of_one_process_keep_their_own_vectors_after_a_clean_stop";
-    if let Ok(role) = std::env::var(ROLE) {
-        return act(&role);
-    }
-    let kept = [
-        r#"["v0=0.1", "v2=0.5"] ["v0", "v2"] false"#,
-        r#"["w0=0.1", "w2=0.5"] ["w0", "w2"] false"#,
-    ];
-    let mut wrong = Vec::new();
-    for engine in ENGINES {
-        let (_dir, path) = data_dir();
-        let seen = run(test, format!("side_by_side_closed:{engine}:{path}"));
-        if seen != kept.join(" ") {
-            wrong.push(format!("{engine}, open: {seen}"));
-        }
-        check_two(test, engine, &path, kept, &mut wrong);
-    }
-    assert!(wrong.is_empty(), "want {kept:?}\n{}", wrong.join("\n"));
+    side_by_side_keeps_its_own(test, "side_by_side_closed");
 }
 
 /// A database that stays open while another is opened, written to and closed writes its next
@@ -557,17 +529,10 @@ fn each_database_s_manifest_speaks_of_its_own_batches() {
     if let Ok(role) = std::env::var(ROLE) {
         return act(&role);
     }
-    let kept = [
-        r#"["v0=0.1", "v2=0.5"] ["v0", "v2"] false"#,
-        r#"["w0=0.1", "w2=0.5"] ["w0", "w2"] false"#,
-    ];
+    let kept = BOTH_KEPT;
     let mut wrong = Vec::new();
     for engine in ENGINES {
-        let (_dir, path) = data_dir();
-        let seen = run(test, format!("flush_beside:{engine}:{path}"));
-        if seen != kept.join(" ") {
-            wrong.push(format!("{engine}, open: {seen}"));
-        }
+        let (_dir, path) = run_two(test, "flush_beside", engine, &mut wrong);
         for (name, other) in [("v", "w"), ("w", "v")] {
             let own_path = format!("{path}/{name}");
             let folder = std::path::Path::new(&own_path);

@@ -1204,9 +1204,7 @@ impl WalContext {
     /// and killing it at teardown leaves a `__flush/` staging straggler that startup cleanup
     /// deletes, so the next boot comes up segment-less (WAL-safe but cold).
     fn spawn_inline_flush(context: Arc<WalContext>, collection_id: String) {
-        use crate::storage::flush_materializer::{
-            flush_plan_from_collection_meta, materialize_collection_if_idle,
-        };
+        use crate::storage::flush_materializer::materialize_collection_if_idle;
 
         tokio::spawn(async move {
             let _ticket = context.inline_flush_started();
@@ -1226,11 +1224,8 @@ impl WalContext {
                 );
                 return;
             };
-            let plan = match flush_plan_from_collection_meta(
-                &meta.collection,
-                Some(meta.properties.clone()),
-            ) {
-                Ok(plan) => plan.with_schema_fingerprint(meta.schema_fingerprint),
+            let plan = match meta.flush_plan() {
+                Ok(plan) => plan,
                 Err(error) => {
                     tracing::warn!(
                         collection_id,
@@ -1423,6 +1418,19 @@ pub(crate) struct CatalogCollectionMeta {
     pub properties: std::collections::HashMap<String, String>,
     /// Deterministic 64-bit schema fingerprint from `CatalogTableSchema` (`0` = legacy/absent).
     pub schema_fingerprint: u64,
+}
+
+impl CatalogCollectionMeta {
+    /// How a flush of the collection this entry records goes.
+    pub(crate) fn flush_plan(
+        &self,
+    ) -> Result<crate::storage::flush_materializer::CollectionFlushPlan> {
+        crate::storage::flush_materializer::flush_plan_from_collection_meta(
+            &self.collection,
+            Some(self.properties.clone()),
+        )
+        .map(|plan| plan.with_schema_fingerprint(self.schema_fingerprint))
+    }
 }
 
 /// Count a batch this WAL has accepted in `ingested_bytes_total`: the one

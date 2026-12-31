@@ -1598,6 +1598,15 @@ impl ParallelRecoveryManager {
 
 #[cfg(test)]
 mod tests {
+    fn an_empty_write_buffer()
+    -> std::sync::Arc<crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper> {
+        std::sync::Arc::new(
+            crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper::new(
+                crate::storage::memtable::MemtableConfig::default(),
+            ),
+        )
+    }
+
     use super::*;
     use crate::storage::memtable::specialized::wal_behavior::WALVectorBatch;
     use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
@@ -1669,11 +1678,7 @@ mod tests {
         // Create recovery manager with temp_dir path
         let mut config = crate::storage::persistence::write_ahead_log::config::WALConfig::default();
         config.multi_disk.data_directories = vec![temp_dir.path().to_str().unwrap().to_string()];
-        let wal_behavior = Arc::new(
-            crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper::new(
-                crate::storage::memtable::MemtableConfig::default(),
-            ),
-        );
+        let wal_behavior = an_empty_write_buffer();
         let recovery_manager = RecoveryManager::new(
             std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new()),
             config,
@@ -2018,11 +2023,7 @@ mod tests {
         }
         let mut config = crate::storage::persistence::write_ahead_log::config::WALConfig::default();
         config.wal_local_dir = Some("file:///waldisk/".to_string());
-        let wal_behavior = Arc::new(
-            crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper::new(
-                crate::storage::memtable::MemtableConfig::default(),
-            ),
-        );
+        let wal_behavior = an_empty_write_buffer();
         let filesystem = Arc::new(
             FilesystemFactory::create(FilesystemConfig::default())
                 .await
@@ -2208,11 +2209,7 @@ mod tests {
         config.wal_local_dir = Some(new_root.clone());
         config.durability_mode =
             Some(crate::storage::persistence::write_ahead_log::config::DurabilityMode::LocalVolume);
-        let wal_behavior = Arc::new(
-            crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper::new(
-                crate::storage::memtable::MemtableConfig::default(),
-            ),
-        );
+        let wal_behavior = an_empty_write_buffer();
         let recovery_manager = RecoveryManager::new(
             std::sync::Arc::clone(&wal_context),
             config,

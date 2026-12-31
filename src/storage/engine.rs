@@ -364,9 +364,7 @@ impl StorageEngine {
     ) -> crate::storage::Result<
         crate::storage::persistence::write_ahead_log::flush_coordinator::FlushAllResult,
     > {
-        use crate::storage::flush_materializer::{
-            flush_plan_from_collection_meta, materialize_collection,
-        };
+        use crate::storage::flush_materializer::materialize_collection;
         use crate::storage::persistence::write_ahead_log::flush_coordinator::FlushAllResult;
 
         let empty_result = FlushAllResult {
@@ -422,11 +420,8 @@ impl StorageEngine {
                 continue;
             };
 
-            let plan = match flush_plan_from_collection_meta(
-                &meta.collection,
-                Some(meta.properties.clone()),
-            ) {
-                Ok(plan) => plan.with_schema_fingerprint(meta.schema_fingerprint),
+            let plan = match meta.flush_plan() {
+                Ok(plan) => plan,
                 Err(error) => {
                     tracing::warn!(
                         collection_id,

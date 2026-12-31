@@ -1182,3 +1182,57 @@ pub(crate) fn family_delta(
     }
     delta
 }
+
+/// A log manager of an engine of its own, as a test that stands alone needs.
+pub(crate) async fn wal_manager_of_its_own() -> anyhow::Result<
+    std::sync::Arc<crate::storage::persistence::write_ahead_log::WriteAheadLogManager>,
+> {
+    use crate::storage::persistence::write_ahead_log::{
+        WALConfig, WalContext, WriteAheadLogManager,
+    };
+    Ok(std::sync::Arc::new(
+        WriteAheadLogManager::new(std::sync::Arc::new(WalContext::new()), WALConfig::default())
+            .await?,
+    ))
+}
+
+/// Vector operations on SST and the collection service behind them, with a log state of
+/// their own and a catalog under a temporary folder that is left in place.
+pub(crate) async fn vector_service_of_its_own() -> anyhow::Result<(
+    std::sync::Arc<crate::services::operations::vectors::VectorOperationsService>,
+    std::sync::Arc<crate::services::collection::manager::CollectionService>,
+)> {
+    use std::sync::Arc;
+
+    let temp_dir = tempfile::tempdir()?;
+    let storage_url = format!("file:///{}", temp_dir.path().display());
+    let storage_engine = Arc::new(crate::storage::engines::sst::SstEngine::new().await?);
+    let wal_manager = wal_manager_of_its_own().await?;
+    let axis_manager =
+        Arc::new(crate::index::AxisManager::new(crate::index::axis::AxisConfig::default()).await?);
+    // The system catalog is the sole store of the collections.
+    let catalog_manager = Arc::new(crate::catalog::CatalogManager::new());
+    catalog_manager
+        .create_native_catalog("default", &storage_url)
+        .await?;
+    let storage_config = crate::core::config::StorageConfig {
+        metadata_url: storage_url,
+        ..Default::default()
+    };
+    let collection_service = Arc::new(
+        crate::services::collection::manager::CollectionService::new(storage_config)
+            .await?
+            .with_catalog_manager(catalog_manager),
+    );
+    let vector_service = Arc::new(
+        crate::services::operations::vectors::VectorOperationsService::new(
+            storage_engine,
+            wal_manager,
+            axis_manager,
+            collection_service.clone() as Arc<dyn proximadb_runtime::CollectionPort>,
+        ),
+    );
+    // Kept for the life of the test process.
+    std::mem::forget(temp_dir);
+    Ok((vector_service, collection_service))
+}

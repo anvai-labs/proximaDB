@@ -154,6 +154,13 @@ impl UnifiedTestEnvironment {
     pub async fn vector_operations_service(
         &self,
     ) -> Result<(Arc<VectorOperationsService>, Arc<CollectionService>)> {
+        let (vector_ops, collection_service) = self.vector_operations().await?;
+        Ok((Arc::new(vector_ops), collection_service))
+    }
+
+    /// The service of [`Self::vector_operations_service`] before it is shared, so that a
+    /// caller can wire more into it.
+    async fn vector_operations(&self) -> Result<(VectorOperationsService, Arc<CollectionService>)> {
         let metadata_url = format!("file://{}", self.persistent_dir.join("metadata").display());
 
         let sst_engine = Arc::new(SstEngine::new().await?);
@@ -185,12 +192,12 @@ impl UnifiedTestEnvironment {
                 .with_catalog_manager(catalog_manager),
         );
 
-        let vector_ops = Arc::new(VectorOperationsService::new(
+        let vector_ops = VectorOperationsService::new(
             sst_engine,
             wal_manager,
             axis_manager,
             collection_service.clone() as Arc<dyn CollectionPort>,
-        ));
+        );
         Ok((vector_ops, collection_service))
     }
 
@@ -203,40 +210,8 @@ impl UnifiedTestEnvironment {
         &self,
         enforcer: Arc<proximadb::security::rls::AbacEnforcer>,
     ) -> Result<(Arc<VectorOperationsService>, Arc<CollectionService>)> {
-        let metadata_url = format!("file://{}", self.persistent_dir.join("metadata").display());
-        let sst_engine = Arc::new(SstEngine::new().await?);
-        let wal_manager = Arc::new(
-            WriteAheadLogManager::new(
-                std::sync::Arc::new(
-                    proximadb::storage::persistence::write_ahead_log::WalContext::new(),
-                ),
-                WALConfig::default(),
-            )
-            .await?,
-        );
-        let axis_manager = Arc::new(AxisManager::new(AxisConfig::default()).await?);
-        let catalog_manager = Arc::new(CatalogManager::new());
-        catalog_manager
-            .create_native_catalog("default", &metadata_url)
-            .await?;
-        let storage_config = StorageConfig {
-            metadata_url,
-            ..Default::default()
-        };
-        let collection_service = Arc::new(
-            CollectionService::new(storage_config)
-                .await?
-                .with_catalog_manager(catalog_manager),
-        );
-        let vector_ops = Arc::new(
-            VectorOperationsService::new(
-                sst_engine,
-                wal_manager,
-                axis_manager,
-                collection_service.clone() as Arc<dyn CollectionPort>,
-            )
-            .with_abac_enforcer(enforcer),
-        );
+        let (vector_ops, collection_service) = self.vector_operations().await?;
+        let vector_ops = Arc::new(vector_ops.with_abac_enforcer(enforcer));
         Ok((vector_ops, collection_service))
     }
 

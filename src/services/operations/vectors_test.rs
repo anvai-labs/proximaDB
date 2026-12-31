@@ -94,17 +94,9 @@ mod tests {
         let sst_engine = Arc::new(SstEngine::new().await.expect("Failed to create SST engine"));
 
         // Create WAL manager
-        let wal_config = WALConfig::default();
-        let wal_manager = Arc::new(
-            crate::storage::persistence::write_ahead_log::WriteAheadLogManager::new(
-                std::sync::Arc::new(
-                    crate::storage::persistence::write_ahead_log::WalContext::new(),
-                ),
-                wal_config,
-            )
+        let wal_manager = crate::testing::wal_manager_of_its_own()
             .await
-            .expect("Failed to create WAL manager"),
-        );
+            .expect("Failed to create WAL manager");
 
         // Create required services for VectorOperationsService
         let axis_manager = Arc::new(
