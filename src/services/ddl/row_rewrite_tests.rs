@@ -203,6 +203,15 @@ impl Table {
         })
     }
 
+    async fn scanned(&self, id: &str) -> anyhow::Result<ProximaRecord> {
+        self.service
+            .list_all_records_by_id(&self.collection, None)
+            .await?
+            .into_iter()
+            .find(|record| record.oid == id)
+            .ok_or_else(|| anyhow::anyhow!("no row {id}"))
+    }
+
     async fn row(&self, id: &str) -> anyhow::Result<ProximaRecord> {
         self.service
             .vector(&self.collection, id, false, true)
@@ -292,8 +301,9 @@ async fn an_embedded_row_that_waited_for_the_fill_is_read_after_it() -> anyhow::
     tokio::time::timeout(LIMIT, alter).await???;
     tokio::time::timeout(LIMIT, embedded).await???;
 
+    // Read as a scan reads it, which is how SQL reads the table.
     assert_eq!(
-        prop(&table.row("a").await?, "c").as_deref(),
+        prop(&table.scanned("a").await?, "c").as_deref(),
         Some("new"),
         "an acknowledged update is there"
     );

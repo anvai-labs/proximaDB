@@ -1,0 +1,30 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-EMBEDREAD-1: a read by id misses what the background embedding writer wrote over an unflushed row
+:status: Open
+:filed: 2026-12-31
+:priority: P1 — a read answers an older row than a scan does
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.**
+| Component | `VectorReadCoordinator::live_records` in `src/services/operations/vectors/read.rs`; `BulkLoader::ingest_sorted_segment` in `src/services/bulk_load.rs`
+| Relates to | TD-ALTERFILL-1
+|===
+
+== Finding
+
+The background embedding writer (on only with a `[queue]` section or `PROXIMADB_QUEUE_ROOT`) writes a
+segment of its own, past the log. A read by id answers the log's unflushed copy of a row whenever it
+has a vector, without comparing it with the segments. A list or a scan compares the two by time. So an
+embedded upsert of a row that is not yet flushed reads new in a scan and old by id.
+
+Seen by a test on the SST engine (31 December 2026), with no other statement running: a row written
+over the record API, then upserted through the embedding writer's sink, read `old` by id and `new` in
+a listing. NOVA and HELIX were not run.
+
+== Acceptance
+
+A read by id and a scan answer the same copy after an embedded upsert of an unflushed row, on each
+engine that writes such a segment, with a test.

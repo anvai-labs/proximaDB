@@ -37,6 +37,8 @@ before, a read preferred the row the statement had written meanwhile (seen by a 
 * **SQL `UPDATE` and `INSERT … ON CONFLICT DO UPDATE`** also read a row and write it back, under
   the table's lock only. By reading, a record write of the same row made between the two is
   overwritten, as before this change. Not run.
+* **A read by id after an embedded upsert** of a row the log still holds answers the older copy, with
+  or without an `ALTER TABLE` (TD-EMBEDREAD-1).
 * **One server process.** Another process that writes the same collection is not held off.
 * **Writes wait, with no bound of their own**, for as long as the rewrite takes, which grows
   with the table. The request's own timeout applies.
