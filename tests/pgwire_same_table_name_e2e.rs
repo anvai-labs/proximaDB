@@ -523,6 +523,57 @@ async fn a_missing_quoted_table_is_named_without_its_quotes() {
     }
 }
 
+/// A child whose record cannot be read stops the parent's DELETE: it is never passed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_does_not_pass_a_child_it_cannot_check() {
+    let (server, client) = connected().await;
+    check(
+        &client,
+        &[
+            ("CREATE TABLE par (id INT PRIMARY KEY)", None),
+            (
+                "CREATE TABLE kid (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES par (id))",
+                None,
+            ),
+            ("INSERT INTO par VALUES (1)", None),
+            ("INSERT INTO kid VALUES (1, 1)", None),
+        ],
+    )
+    .await;
+    let healthy = client.simple_query("DELETE FROM par WHERE id = 1").await;
+    healthy.expect_err("a referenced row is kept");
+    damage_reference(&server, "kid").await;
+    assert_eq!(stored_reference(&server, "kid").await.0, None);
+    let answer = client.simple_query("DELETE FROM par WHERE id = 1").await;
+    let refused = answer.expect_err("the child cannot be checked");
+    let said = refused.as_db_error().expect("an error").message();
+    assert!(said.contains("improper name"), "{said}");
+}
+
+/// Leave `table`'s FOREIGN KEY naming a parent that cannot be read, as a damaged
+/// record would.
+async fn damage_reference(server: &TestPgServer, table: &str) {
+    use proximadb_catalog::ColumnConstraint::ForeignKey;
+    let catalogs = server.db().catalog_manager().expect("a catalog");
+    let resolved = catalogs
+        .resolve_table_scoped(table, Some("proximadb"))
+        .await;
+    let (catalog, id) = resolved.expect("a name");
+    let mut schema = catalog.get_table(&id).await.expect("the table");
+    for constraint in &mut schema.relational_capabilities.constraints {
+        if let ForeignKey {
+            references_table,
+            references_object_id,
+            ..
+        } = constraint
+        {
+            *references_table = "\"".to_string();
+            *references_object_id = None;
+        }
+    }
+    catalog.replace_table(&id, schema).await.expect("replaced");
+}
+
 /// The name the catalog records for the collection of `table`.
 async fn collection_name_of(server: &TestPgServer, table: &str) -> String {
     let catalogs = server.db().catalog_manager().expect("a catalog");

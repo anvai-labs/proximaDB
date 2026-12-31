@@ -25,3 +25,12 @@
   `INSERT`, `UPDATE` and `DELETE` against `__graph_collections.<graph>`, quoted and unquoted, all answer `42P01`; the
   entry is unchanged and the graph opens after a restart. No reserved-name check covers these statements; why they do
   not resolve has not been read.
+. **Statistics are keyed by the spelling of the statement that used the table.** `Inv` and `inv` naming one table
+  give two keys, so the other spelling gets no distinct-count estimate; the registry feeds only that planner estimate,
+  and no result changes. Releases before this one keyed by the text too. The key should come from the resolved table.
+  Whether an estimate survives `DROP` then `CREATE` of the same name has not been tested.
+. **`DROP SCHEMA ... CASCADE` reads the schema's tables twice:** once to lock them and drop their cached results, and
+  again when it drops them. A table created between the two is dropped without its lock or its cache invalidation.
+. **A cascade that fails halfway is not rolled back;** the error names what is gone.
+. **The REST drop of a catalog namespace takes no table locks and invalidates no result cache**
+  (`src/network/rest/canonical/catalog.rs`).

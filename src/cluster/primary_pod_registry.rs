@@ -297,7 +297,7 @@ impl PrimaryPodRegistry {
                         primary.reason = AssignmentReason::CatalogReplay;
                         registry
                             .assignments
-                            .insert((entry.tenant_id, entry.collection_id), primary);
+                            .insert(Self::key(&entry.tenant_id, &entry.collection_id), primary);
                     }
                 }
                 Err(err) => {
@@ -384,10 +384,15 @@ impl PrimaryPodRegistry {
             assigned_at_ns,
             reason,
         };
-        let key = (tenant_id.into(), collection_id.into());
+        let key = Self::key(&tenant_id.into(), &collection_id.into());
         let previous = self.assignments.insert(key, new_state);
         self.persist_if_configured();
         previous
+    }
+
+    /// One binding for one table, however a request spells its name.
+    fn key(tenant_id: &str, collection_id: &str) -> (String, String) {
+        (tenant_id.to_string(), SqlName::canonical(collection_id))
     }
 
     /// Remove the binding for `(tenant_id, collection_id)`. Returns
@@ -397,7 +402,7 @@ impl PrimaryPodRegistry {
     pub fn unassign(&self, tenant_id: &str, collection_id: &str) -> Option<PrimaryPod> {
         let result = self
             .assignments
-            .remove(&(tenant_id.to_string(), collection_id.to_string()))
+            .remove(&Self::key(tenant_id, collection_id))
             .map(|(_, state)| state);
         if result.is_some() {
             self.persist_if_configured();
@@ -430,7 +435,7 @@ impl PrimaryPodRegistry {
         // hydration runs at boot before any other writer touches the
         // registry, so `contains_key=false` followed by `insert` is
         // effectively serial.
-        let key = (tenant_id.into(), collection_id.into());
+        let key = Self::key(&tenant_id.into(), &collection_id.into());
         if self.assignments.contains_key(&key) {
             return false;
         }
@@ -444,7 +449,7 @@ impl PrimaryPodRegistry {
     /// this on every request — must be fast and lock-free.
     pub fn lookup(&self, tenant_id: &str, collection_id: &str) -> Option<PrimaryPod> {
         self.assignments
-            .get(&(tenant_id.to_string(), collection_id.to_string()))
+            .get(&Self::key(tenant_id, collection_id))
             .map(|entry| entry.clone())
     }
 
@@ -452,7 +457,7 @@ impl PrimaryPodRegistry {
     /// the caller doesn't need the value.
     pub fn is_assigned(&self, tenant_id: &str, collection_id: &str) -> bool {
         self.assignments
-            .contains_key(&(tenant_id.to_string(), collection_id.to_string()))
+            .contains_key(&Self::key(tenant_id, collection_id))
     }
 
     /// Total number of active assignments.
@@ -909,6 +914,20 @@ fn atomic_write_json(path: &Path, payload: &PersistedRegistry) -> std::io::Resul
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// One table has one assignment, however a request spells its name.
+    #[test]
+    fn a_binding_is_found_under_every_spelling() {
+        let registry = PrimaryPodRegistry::new();
+        let reason = AssignmentReason::Create;
+        registry.assign("acme", "Orders", "pod-b", reason.clone());
+        assert!(registry.lookup("acme", r#""Orders""#).is_some());
+        registry.assign("acme", "public.items", "pod-b", reason);
+        for name in ["items", r#""items""#, "public.items"] {
+            assert!(registry.is_assigned("acme", name), "{name}");
+        }
+        assert!(registry.unassign("acme", "items").is_some());
+    }
 
     #[test]
     fn new_registry_is_empty() {

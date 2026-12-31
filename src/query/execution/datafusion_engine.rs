@@ -772,7 +772,7 @@ impl proximadb_relational_frontend::CatalogLookup for ParquetSchemaCatalog {
         // A pinned table is registered as this planner reads its name.
         self.schemas
             .get(&SqlName::statement_key(name))
-            .or_else(|| self.schemas.get(&planner_reference(name).to_string()))
+            .or_else(|| self.schemas.get(&SqlName::folded_statement_key(name)))
             .map(std::sync::Arc::clone)
     }
 }
@@ -3403,5 +3403,34 @@ mod geometry_tests {
             total_rows, 0,
             "denied schema-qualified table returns 0 rows"
         );
+    }
+}
+
+#[cfg(all(test, feature = "datafusion-integration"))]
+mod lookup_tests {
+    use super::*;
+    use proximadb_relational_frontend::CatalogLookup;
+
+    /// A dot inside quotes is part of a name: `"shop.orders"` and `shop.orders` are
+    /// two tables, and neither stands for the other.
+    #[test]
+    fn a_dotted_name_is_not_a_schema_and_a_table() {
+        let holding = |name: &str| ParquetSchemaCatalog {
+            schemas: HashMap::from([(
+                SqlName::statement_key(name),
+                std::sync::Arc::new(RelationalSchema::new(Vec::new())),
+            )]),
+        };
+        for (held, asked) in [
+            ("shop.orders", r#""shop.orders""#),
+            (r#""shop.orders""#, "shop.orders"),
+        ] {
+            assert!(
+                holding(held).lookup_table(asked).is_none(),
+                "{held} {asked}"
+            );
+        }
+        // Without quotes another case is meant as the same name.
+        assert!(holding("shop.orders").lookup_table("Shop.Orders").is_some());
     }
 }

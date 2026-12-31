@@ -233,6 +233,16 @@ impl SqlName {
         name.without_default_schema().to_string()
     }
 
+    /// [`Self::statement_key`] as a planner that reads a part without quotes in lower
+    /// case would name it. The quotes stay: a dot inside them is part of a name.
+    pub fn folded_statement_key(name: &str) -> String {
+        let mut name = Self::parse(name).unwrap_or_else(|_| Self::bare(name));
+        for part in name.0.iter_mut().filter(|part| !part.quoted) {
+            part.text = part.text.to_lowercase();
+        }
+        name.without_default_schema().to_string()
+    }
+
     /// Why a name whose first part names no catalog stands for no table.
     pub fn no_such_catalog(&self) -> SqlNameError {
         if self.0.len() == 3 {

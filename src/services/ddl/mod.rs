@@ -896,7 +896,7 @@ impl DdlService {
         let resolved = self
             .catalog_manager
             .collection_name_of(collection_id, tenant)
-            .await;
+            .await?;
         let collection_id = resolved.as_str();
         // The shared write-lease authority (src/services/write_lease.rs): the
         // same logic the live delete publisher consults before its successor
@@ -1407,12 +1407,12 @@ impl DdlService {
         // that collection's. A drop, and every other read by the collection's name,
         // finds the entry under its new key only while the two names agree: the
         // collection is named as the table is, below the tenant.
-        if replacement.properties.contains_key("collection.id") {
-            if let Ok(name) = SqlName::of_collection(&to, tenant) {
-                replacement
-                    .properties
-                    .insert("collection.name".to_string(), name.to_string());
-            }
+        if replacement.properties.contains_key("collection.id")
+            && let Ok(name) = SqlName::of_collection(&to, tenant)
+        {
+            replacement
+                .properties
+                .insert("collection.name".to_string(), name.to_string());
         }
         catalog
             .rename_table_with_schema(table_id, &to, Some(replacement))
@@ -5114,6 +5114,7 @@ mod tests {
         let ddl = DdlService::new(manager);
         let parser = crate::query::sql_frontend::SqlFrontendParser::new();
 
+        let mut controls = 0;
         for statement in [
             "CREATE SCHEMA {s}",
             "DROP SCHEMA {s} CASCADE",
@@ -5123,23 +5124,38 @@ mod tests {
             "ALTER TABLE {s}.t MATERIALIZE",
             "COMPACT TABLE {s}.t",
         ] {
-            let mut answers = Vec::new();
-            for schema in ["__graph_collections", r#""__graph_collections""#] {
-                let sql = statement.replace("{s}", schema);
-                let parsed = parser.parse_ddl(&sql).expect(&sql).expect(&sql);
-                let answer = ddl.execute_scoped(parsed, Some("acme")).await;
-                let answer = match answer {
-                    Ok(done) => format!("done: {done:?}"),
-                    Err(refused) => format!("refused: {refused}"),
-                };
-                answers.push(answer.replace(['"', '\\'], ""));
+            for reserved in ["__graph_collections", "pg_x", "information_schema"] {
+                let mut answers = Vec::new();
+                // The last is a schema that is not reserved, new for each case.
+                controls += 1;
+                for written in [
+                    reserved.to_string(),
+                    format!(r#""{reserved}""#),
+                    format!("nosuch{controls}"),
+                ] {
+                    let sql = statement.replace("{s}", &written);
+                    let parsed = parser.parse_ddl(&sql).expect(&sql).expect(&sql);
+                    let answer = ddl.execute_scoped(parsed, Some("acme")).await;
+                    let answer = match answer {
+                        Ok(done) => format!("done: {done:?}"),
+                        Err(refused) => format!("refused: {refused}"),
+                    };
+                    let answer = answer.replace(['"', '\\'], "");
+                    answers.push(answer.replace(&written.replace('"', ""), "S"));
+                }
+                let case = format!("{statement} on {reserved}");
+                assert_eq!(answers[0], answers[1], "{case}");
+                // `pg_` is refused on CREATE SCHEMA, `information_schema` on both. The
+                // graphs' level is hidden from DROP and ALTER TABLE: not there.
+                let hidden = ["DROP TABLE", "ALTER TABLE {s}.t ADD"];
+                if (reserved == "__graph_collections"
+                    && !hidden.iter().any(|start| statement.starts_with(start)))
+                    || statement.starts_with("CREATE SCHEMA")
+                    || (statement.starts_with("DROP SCHEMA") && reserved == "information_schema")
+                {
+                    assert_ne!(answers[0], answers[2], "{case}");
+                }
             }
-            assert_eq!(answers[0], answers[1], "{statement}");
-            assert!(
-                answers[0].contains("refused"),
-                "{statement}: {}",
-                answers[0]
-            );
         }
     }
 

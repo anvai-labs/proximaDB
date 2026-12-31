@@ -844,6 +844,8 @@ impl CatalogManager {
         name: &SqlName,
         tenant: Option<&str>,
     ) -> Result<(Arc<dyn Catalog>, TableIdentifier)> {
+        // A look without a tenant is the default tenant's, as its statements are.
+        let tenant = Some(Self::own_tenant(tenant));
         let own = self.default_catalog().await?;
         let Some(first) = name.catalog() else {
             return Ok((own, name.key(tenant)));
@@ -899,14 +901,17 @@ impl CatalogManager {
     /// The name of the collection of the table `name` denotes ([`SqlName::of_collection`]
     /// of the entry found), never the statement's spelling of it: what backing
     /// collections, write leases and pod assignments are keyed by. A name that does not
-    /// resolve is given in its canonical form ([`SqlName::canonical`]).
-    pub async fn collection_name_of(&self, name: &str, tenant: Option<&str>) -> String {
-        let Ok((_, id)) = self.resolve_table_scoped(name, tenant).await else {
-            return SqlName::canonical(name);
+    /// the caller may not see is given in its canonical form ([`SqlName::canonical`]);
+    /// any other failure is an error, never another key.
+    pub async fn collection_name_of(&self, name: &str, tenant: Option<&str>) -> Result<String> {
+        let id = match self.resolve_table_scoped(name, tenant).await {
+            Ok((_, id)) => id,
+            Err(error) if error.downcast_ref::<TableNotVisible>().is_some() => {
+                return Ok(SqlName::canonical(name));
+            }
+            Err(error) => return Err(error),
         };
-        SqlName::of_collection(&id, tenant)
-            .map(|found| found.to_string())
-            .unwrap_or_else(|_| SqlName::canonical(name))
+        Ok(SqlName::of_collection(&id, Some(Self::own_tenant(tenant)))?.to_string())
     }
 
     /// The object id of the table `REFERENCES name` denotes now, `None` when it
@@ -920,7 +925,8 @@ impl CatalogManager {
     ) -> Result<Option<u64>> {
         let (catalog, id) = self.resolve_table_scoped(name, tenant).await?;
         if created == Some(&id) {
-            return Ok(Some(SELF_REFERENCE));
+            // A catalog that mints no ids would store the placeholder itself.
+            return Ok(catalog.identity_authority().map(|_| SELF_REFERENCE));
         }
         if !catalog.table_exists(&id).await? {
             return Ok(None);
@@ -942,11 +948,17 @@ impl CatalogManager {
                 "the stored FOREIGN KEY to '{name}' names no table: its record is damaged"
             ));
         }
-        let (catalog, named) = self.resolve_table_scoped(name, tenant).await?;
-        let id = match object_id {
-            Some(object_id) => catalog.get_table_by_object_id(object_id).await?,
-            None => catalog.table_exists(&named).await?.then_some(named),
+        let Some(object_id) = object_id else {
+            let (catalog, named) = self.resolve_table_scoped(name, tenant).await?;
+            let found = catalog.table_exists(&named).await?;
+            return Ok(found.then_some((catalog, named)));
         };
+        // The id is the authority; the name only says which catalog holds it.
+        let tenant = Self::level_of_tenant(tenant)?;
+        let (catalog, _) = self.key_of(&SqlName::parse(name)?, tenant).await?;
+        let own = Self::own_tenant(tenant);
+        let id = catalog.get_table_by_object_id(object_id).await?;
+        let id = id.filter(|id| id.namespace.first().is_some_and(|first| first == own));
         Ok(id.map(|id| (catalog, id)))
     }
 
@@ -959,7 +971,7 @@ impl CatalogManager {
     ) -> Result<(Arc<dyn Catalog>, Vec<String>)> {
         let tenant = Self::level_of_tenant(tenant)?;
         let catalog = self.default_catalog().await?;
-        let mut namespace: Vec<String> = tenant.map(str::to_string).into_iter().collect();
+        let mut namespace = vec![Self::own_tenant(tenant).to_string()];
         namespace.extend(stored_schema(schema));
         Ok((catalog, namespace))
     }
@@ -979,6 +991,13 @@ impl CatalogManager {
             Self::fold_schema(catalog.as_ref(), last, &mut namespace).await?;
         }
         Ok((catalog, namespace))
+    }
+
+    /// The tenant whose tables a caller means: the default tenant's without one.
+    fn own_tenant(tenant: Option<&str>) -> &str {
+        tenant
+            .filter(|tenant| !tenant.is_empty())
+            .unwrap_or(proximadb_tenant::DEFAULT_TENANT)
     }
 
     /// The tenant as level 0 of a namespace, so it must never be one of the reserved
@@ -1144,6 +1163,64 @@ mod tests {
             .err()
             .expect("refused");
         assert!(refused.to_string().contains("damaged"), "{refused}");
+    }
+
+    /// A look without a tenant is the default tenant's, as its statements are.
+    #[tokio::test]
+    async fn an_unscoped_name_is_the_default_tenants() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manager = CatalogManager::new();
+        manager
+            .create_native_catalog("default", &format!("file://{}", dir.path().display()))
+            .await?;
+        manager.set_default_catalog("default").await?;
+        let owned = crate::collection_keys::collection_key("t", "default");
+        assert_eq!(manager.resolve_table("t").await?.1, owned);
+        assert_eq!(manager.resolve_table_scoped("t", None).await?.1, owned);
+        let (_, schema) = manager.key_of_schema(&[], None).await?;
+        assert_eq!(schema, owned.namespace);
+        Ok(())
+    }
+
+    /// A stored object id stands only for a table of the caller's tenant.
+    #[tokio::test]
+    async fn a_reference_by_id_does_not_leave_the_tenant() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manager = CatalogManager::new();
+        let catalog = manager
+            .create_native_catalog("default", &format!("file://{}", dir.path().display()))
+            .await?;
+        manager.set_default_catalog("default").await?;
+        let key = crate::collection_keys::collection_key("t", "acme");
+        for depth in 1..=key.namespace.len() {
+            catalog
+                .create_namespace_for_tenant(&key.namespace[..depth], HashMap::new(), Some("acme"))
+                .await?;
+        }
+        let schema = CatalogTableSchema::new("t").with_column(CatalogColumn::new(
+            1,
+            "id",
+            ProximaType::Int64,
+        ));
+        let id = catalog.create_table(&key, schema).await?.object_id;
+        let own = manager.referenced_table("t", id, Some("acme")).await?;
+        assert_eq!(own.map(|(_, found)| found), Some(key));
+        let other = manager.referenced_table("t", id, Some("globex")).await?;
+        assert!(other.is_none(), "another tenant's table by its id");
+        Ok(())
+    }
+
+    /// A catalog that mints no ids stores no placeholder for a self-reference.
+    #[tokio::test]
+    async fn a_self_reference_without_minted_ids_stores_no_placeholder() -> Result<()> {
+        let manager = CatalogManager::new();
+        let stub: Arc<dyn Catalog> = Arc::new(StatisticsStub::default());
+        manager.register(stub).await?;
+        manager.set_default_catalog("statistics-stub").await?;
+        let (_, created) = manager.resolve_table_scoped("t", None).await?;
+        let bound = manager.bind_reference("t", None, Some(&created)).await?;
+        assert_eq!(bound, None);
+        Ok(())
     }
 
     #[tokio::test]

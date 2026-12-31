@@ -1883,9 +1883,10 @@ async fn child_references(
             }
             // Does this FK reference `parent_id`? Resolve under the SAME
             // tenant scope so cross-tenant FKs never match.
-            let Ok(Some((_, referenced_id))) = catalog_manager
+            // A child that cannot be checked stops the statement: it is never passed over.
+            let Some((_, referenced_id)) = catalog_manager
                 .referenced_table(references_table, *references_object_id, tenant)
-                .await
+                .await?
             else {
                 continue;
             };
@@ -7534,7 +7535,7 @@ impl DmlService {
                 let leased = self
                     .catalog_manager
                     .collection_name_of(table_name, tenant_id);
-                let leased = leased.await;
+                let leased = leased.await?;
                 lease
                     .check("live delete", tenant_id, &leased)
                     .await
@@ -7717,7 +7718,7 @@ impl DmlService {
                 let leased = self
                     .catalog_manager
                     .collection_name_of(table_name, tenant_id);
-                let leased = leased.await;
+                let leased = leased.await?;
                 lease
                     .check("live delete", tenant_id, &leased)
                     .await

@@ -5024,7 +5024,7 @@ impl PostgresProtocol {
                                 // catalog holds it under, not the statement's spelling.
                                 let table_name = self
                                     .name_in_the_catalog(table_name, ddl_scope.as_deref())
-                                    .await;
+                                    .await?;
                                 self.ensure_relational_backing_collection(
                                     &table_name,
                                     ddl_scope.as_deref(),
@@ -5257,10 +5257,14 @@ impl PostgresProtocol {
     }
 
     /// The name of the table's collection ([`CatalogManager::collection_name_of`]).
-    async fn name_in_the_catalog(&self, table_name: &str, tenant: Option<&str>) -> String {
+    async fn name_in_the_catalog(
+        &self,
+        table_name: &str,
+        tenant: Option<&str>,
+    ) -> anyhow::Result<String> {
         match &self.catalog_manager {
             Some(manager) => manager.collection_name_of(table_name, tenant).await,
-            None => table_name.to_string(),
+            None => Ok(table_name.to_string()),
         }
     }
 
