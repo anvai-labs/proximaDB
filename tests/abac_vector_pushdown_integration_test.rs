@@ -655,6 +655,7 @@ async fn dot_path_nested_abac_predicate_enforced_on_get_record_and_search() {
 #[tokio::test]
 async fn a_policy_on_tenant_id_reads_the_property_and_not_the_owner() {
     use proximadb::proto::proximadb_v1::{CollectionConfig, StorageEngine};
+    use proximadb_runtime::CollectionPort;
 
     let env = UnifiedTestEnvironment::new().await.expect("test env");
     let enforcer = enforcer_with_namespace_predicate(FilterExpression::Comparison {
@@ -691,20 +692,24 @@ async fn a_policy_on_tenant_id_reads_the_property_and_not_the_owner() {
         let subject = SubjectId("alice".into());
         for place in ["unflushed", "segment"] {
             let name = format!("abac_tenant_{}_{place}", engine as i32);
-            collections
-                .create_collection(&CollectionConfig {
+            let id = CollectionPort::create_collection(
+                &*collections,
+                CollectionConfig {
                     name: name.clone(),
                     dimension: DIM,
                     storage_engine: Some(engine as i32),
                     ..Default::default()
-                })
-                .await
-                .expect("create collection");
+                },
+                Some("default"),
+            )
+            .await
+            .expect("create collection")
+            .id;
             svc.insert_vectors_direct(&name, Arc::new(rows.clone()))
                 .await
                 .expect("insert");
             if place == "segment" {
-                svc.force_flush_collection(&name).await.expect("flush");
+                svc.force_flush_collection(&id).await.expect("flush");
             }
             // Control: with no policy in force both rows are there.
             let all = svc
@@ -754,6 +759,7 @@ async fn a_policy_on_tenant_id_reads_the_property_and_not_the_owner() {
 #[tokio::test]
 async fn a_caller_s_tenant_filter_beside_a_policy_that_names_it_reads_the_owner() {
     use proximadb::proto::proximadb_v1::{CollectionConfig, StorageEngine};
+    use proximadb_runtime::CollectionPort;
 
     let env = UnifiedTestEnvironment::new().await.expect("test env");
     let is = |field: &str, value: &str| FilterExpression::Comparison {
@@ -799,21 +805,25 @@ async fn a_caller_s_tenant_filter_beside_a_policy_that_names_it_reads_the_owner(
         StorageEngine::Helix,
     ] {
         let name = format!("abac_two_rules_{}", engine as i32);
-        collections
-            .create_collection(&CollectionConfig {
+        let id = CollectionPort::create_collection(
+            &*collections,
+            CollectionConfig {
                 name: name.clone(),
                 dimension: DIM,
                 storage_engine: Some(engine as i32),
                 ..Default::default()
-            })
-            .await
-            .expect("create collection");
+            },
+            Some("default"),
+        )
+        .await
+        .expect("create collection")
+        .id;
         svc.insert_vectors_direct(&name, Arc::new(rows.clone()))
             .await
             .expect("insert");
         for place in ["unflushed", "segment"] {
             if place == "segment" {
-                svc.force_flush_collection(&name).await.expect("flush");
+                svc.force_flush_collection(&id).await.expect("flush");
             }
             let context = svc
                 .resolve_vector_read_context(&subject, TENANT, &name)
