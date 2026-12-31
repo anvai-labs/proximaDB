@@ -232,10 +232,10 @@ fn prop(record: &ProximaRecord, name: &str) -> Option<String> {
 const SETTLE: Duration = Duration::from_millis(500);
 const LIMIT: Duration = Duration::from_secs(30);
 
-#[tokio::test]
-async fn an_update_acknowledged_during_the_fill_is_there_after_it() -> anyhow::Result<()> {
-    let table = Arc::new(Table::with_a_row().await?);
-    let alter = table.alter("ALTER TABLE t ADD COLUMN d INT DEFAULT 5");
+/// Upsert row `a` while the `ALTER` stands between its read and its write, and read it
+/// back once both are answered.
+async fn an_update_made_while_it_writes(table: Arc<Table>, sql: &str) -> anyhow::Result<()> {
+    let alter = table.alter(sql);
     tokio::time::timeout(LIMIT, table.door.arrived.notified()).await?;
     let upsert = tokio::spawn({
         let table = table.clone();
@@ -255,6 +255,12 @@ async fn an_update_acknowledged_during_the_fill_is_there_after_it() -> anyhow::R
     Ok(())
 }
 
+#[tokio::test]
+async fn an_update_acknowledged_during_the_fill_is_there_after_it() -> anyhow::Result<()> {
+    let table = Arc::new(Table::with_a_row().await?);
+    an_update_made_while_it_writes(table, "ALTER TABLE t ADD COLUMN d INT DEFAULT 5").await
+}
+
 /// The purge of a dropped column writes whole rows back, so a write between its read and
 /// its write-back would be lost as one during a fill would.
 #[tokio::test]
@@ -264,24 +270,7 @@ async fn an_update_acknowledged_during_the_purge_of_a_dropped_column_is_there_af
     tokio::time::timeout(LIMIT, table.alter("ALTER TABLE t ADD COLUMN gone TEXT")).await???;
     table.write("a", &[("c", "old"), ("gone", "x")]).await?;
 
-    let alter = table.alter("ALTER TABLE t DROP COLUMN gone");
-    tokio::time::timeout(LIMIT, table.door.arrived.notified()).await?;
-    let upsert = tokio::spawn({
-        let table = table.clone();
-        async move { table.upsert("a", "new").await }
-    });
-    tokio::time::sleep(SETTLE).await;
-    table.door.open.add_permits(1);
-    tokio::time::timeout(LIMIT, alter).await???;
-    tokio::time::timeout(LIMIT, upsert).await???;
-
-    let row = table.row("a").await?;
-    assert_eq!(
-        prop(&row, "c").as_deref(),
-        Some("new"),
-        "an acknowledged update is there"
-    );
-    Ok(())
+    an_update_made_while_it_writes(table, "ALTER TABLE t DROP COLUMN gone").await
 }
 
 /// The background embedding writer writes a segment with its own times, and a read takes
