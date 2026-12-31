@@ -1268,9 +1268,8 @@ impl OrionPersistence {
         Box::pin(async move {
             match op {
                 GraphOperation::CreateNode { graph_id: _, node } => {
-                    // An update is logged as a `CreateNode` too: the old node leaves the
-                    // label and property indexes.
-                    engine.memory_pool.remove_node(&node.id);
+                    // An update is logged as a `CreateNode` too: the insert replaces the old
+                    // node, and its entries in the label and property indexes with it.
                     engine.create_node(node).await?;
                 }
                 GraphOperation::CreateEdge { graph_id: _, edge } => {
@@ -1308,8 +1307,7 @@ impl OrionPersistence {
                         }
 
                         // Update the node (without re-logging to WAL during replay)
-                        engine.memory_pool.remove_node(&node_id);
-                        engine.memory_pool.insert_node(updated_node);
+                        engine.memory_pool.replace_node(updated_node);
                         debug!("Replayed UpdateNode for node_id: {}", node_id);
                     } else {
                         warn!("UpdateNode replay: node {} not found, skipping", node_id);
@@ -1359,8 +1357,7 @@ impl OrionPersistence {
                         }
 
                         // Update the edge (without re-logging to WAL during replay)
-                        engine.memory_pool.remove_edge(&edge_id);
-                        engine.memory_pool.insert_edge(updated_edge);
+                        engine.memory_pool.replace_edge(updated_edge);
                         debug!("Replayed UpdateEdge for edge_id: {}", edge_id);
                     } else {
                         warn!("UpdateEdge replay: edge {} not found, skipping", edge_id);

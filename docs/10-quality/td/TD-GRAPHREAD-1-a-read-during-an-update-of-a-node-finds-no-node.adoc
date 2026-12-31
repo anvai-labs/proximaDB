@@ -1,16 +1,16 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
 = TD-GRAPHREAD-1: a read of a graph node during an update of it can find no node
-:status: Open
+:status: Resolved
 :filed: 2026-12-31
 :priority: P2 — a read answers "not found" for a node that exists
 
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open.**
+| Status | **Resolved.** An update replaces the node, or the edge, in one step; a read by id beside it finds the old value or the new one.
 | Component | `update_node_to_end` in `crates/modalities/proximadb-orion-engine/src/lib.rs`; `remove_node` and `insert_node` in its `memory_pool.rs`
-| Relates to | TD-WAL-9
+| Relates to | TD-WAL-9, TD-GRAPHREAD-2 (lookups through an index)
 |===
 
 == Finding
@@ -31,3 +31,18 @@ By reading only: release 0.7.0 updates a node the same way, and `update_edge` wa
 A read of a node that exists, made during an update of it, answers the old node or the new one: a
 test that reads in a loop beside updates finds the node every time, and the label and property
 lookups are stated to do the same or recorded here as not doing it.
+
+== Fix
+
+`GraphMemoryPool::replace_node` puts the new node in the place of the old one in one step and then moves
+its index entries; `update_node` uses it. `update_edge` had the same gap, and a longer one, because
+it waited for the adjacency between its two steps: `replace_edge` and an insert into the map that
+`get_edge` reads close it. The adjacency holds an edge's two ends and its id, so an update that keeps
+both ends leaves it alone. An insert of an id that is already there is the same replace, and the
+replay of the log uses it.
+
+Two tests of the engine read a node, and an edge, in a loop beside updates of it. On the code before
+the fix 243,499 of 1,863,193 reads found no node and about 63,000 of 300,000 found no edge; with the
+fix none does. REST, gRPC and pgwire were not run.
+
+The label and property lookups do not do the same: they are recorded in TD-GRAPHREAD-2.

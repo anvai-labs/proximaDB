@@ -12,6 +12,13 @@ disk: a start does not read them and no row of them is served. To remove one, de
 `<base>/<collection id>/wal` (by default `<data dir>/wal/<collection id>/wal`) when no collection has that id
 (TD-FLUSH-8).
 
+**Fixed (graph updates):** while a node or an edge was being updated, a read of it by id could
+find nothing: the engine took the old one out and put the new one in as two steps. An update now
+replaces it in one step, so a read finds it as it was or as it is. Seen on the graph engine
+directly; it was not run over REST or gRPC, and no write was lost. An update of an edge that
+keeps both its ends no longer rebuilds the adjacency, and is counted as an update, not as a
+created edge.
+
 **Known limit (graphs with checkpoints on):** a checkpoint of a graph writes a snapshot and then
 deletes the log before it. If that snapshot is missing at the next start, the server starts with what is
 left of the log: the graph has its writes since the last checkpoint, not the ones before, and nothing tells

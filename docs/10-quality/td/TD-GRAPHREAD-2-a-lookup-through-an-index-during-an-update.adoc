@@ -1,0 +1,45 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-GRAPHREAD-2: a graph lookup through an index, made during an update, can answer by the other value
+:status: Open
+:filed: 2026-12-31
+:priority: P3 — a lookup by label, property or adjacency is briefly behind an update
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.**
+| Component | `GraphMemoryPool::replace_node`, `replace_edge` and the index functions in `crates/modalities/proximadb-orion-engine/src/memory_pool.rs`; `update_edge_to_end` in its `lib.rs`
+| Relates to | TD-GRAPHREAD-1
+|===
+
+== Finding
+
+By reading only; no run shows any of these. An update replaces the node or the edge first and then
+moves its index entries, and a reader takes no lock over the two.
+
+* A lookup by label or by property value made in between can return the node under a label or a
+  value it has just lost (the lookup does not check the node again), or miss it under one it keeps
+  or has just got. Before TD-GRAPHREAD-1 was fixed the same lookups could only miss the node.
+* An update that moves an end of an edge changes the adjacency after the edge: a traversal in
+  between can follow the old adjacency to an edge whose end is already elsewhere.
+* If the change of the adjacency fails after the edge is replaced, the edge is new and the adjacency
+  old, and the update answers an error. The steps before the fix could stop halfway too.
+* With no log attached nothing orders two updates of one id, so their index entries can mix. With a
+  log the turn of each write orders them.
+
+* The replay of an `UpdateEdge` frame replaces the edge in the pool and not in the map that a read
+  by id uses, as before this change. Today's writer logs an edge update as a delete and a create, so
+  only older logs carry that frame.
+
+No write is lost in the first four; for the fifth that was not checked (a full snapshot saves
+edges from the map the replay leaves old). The first two end when the update ends. The third and the fourth
+stay: a later update does not repair them. A restart that replays the log does; one that loads a
+checkpoint's snapshot taken meanwhile keeps the third and the fifth. With no log there is nothing to
+build from. In memory the fifth lasts until the next update of that edge.
+
+== Acceptance
+
+An update moves only the index entries that change (a label or a value the node keeps never leaves
+its list), and a lookup through an index answers by the node as it is read. A test reads by label
+and by property beside updates and finds the node under every label it keeps, every time.
