@@ -164,6 +164,24 @@ fn act(role: &str) {
             }
             std::process::exit(0);
         }
+        "flush_beside" => {
+            // Both number their first collection alike. Each writes, the first flushes while
+            // the second is open, and each writes again.
+            let dbs = ["v", "w"].map(|name| open(&format!("{dir}/{name}")));
+            for db in &dbs {
+                db.create_collection("docs", 4, Some(engine))
+                    .expect("create");
+            }
+            insert(&dbs[0], "v0", 0.1);
+            insert(&dbs[1], "w0", 0.1);
+            dbs[0].flush().expect("the first database flushes");
+            insert(&dbs[0], "v2", 0.5);
+            insert(&dbs[1], "w2", 0.5);
+            // The manifest is written behind the writes, every 100 ms: let it reach the disk.
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            println!("SEEN {} {}", rows(&dbs[0]), rows(&dbs[1]));
+            std::process::abort();
+        }
         "then_another" => {
             // The first stays open while the second is opened, written to and closed; then
             // the first writes again.
