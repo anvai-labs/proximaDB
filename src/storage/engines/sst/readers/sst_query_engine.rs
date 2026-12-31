@@ -6830,3 +6830,182 @@ fn json_value_to_string(value: &serde_json::Value) -> String {
         _ => value.to_string(),
     }
 }
+
+#[cfg(test)]
+mod record_field_filter_tests {
+    use super::*;
+    use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
+
+    /// Two records with a vector and no property: a filter on `id` finds one only where
+    /// the place that evaluates it reads the record's own fields (TD-FILT-ID-1).
+    fn two_records() -> Vec<proximadb_records::ProximaRecord> {
+        ["a", "b"]
+            .into_iter()
+            .map(|id| {
+                proximadb_records::ProximaRecord::from(
+                    proximadb_proto::proximadb_v1::VectorRecord {
+                        id: id.to_string(),
+                        vector: vec![1.0, 0.0],
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn id_is_b() -> proximadb_filter_expression::FilterExpression {
+        proximadb_filter_expression::FilterExpression::Comparison {
+            field: "id".to_string(),
+            operator: proximadb_filter_expression::ComparisonOperator::Equals,
+            value: serde_json::json!("b"),
+        }
+    }
+
+    async fn reader() -> UnifiedSstableReader {
+        let factory = Arc::new(
+            FilesystemFactory::create(FilesystemConfig::default())
+                .await
+                .expect("filesystem factory"),
+        );
+        let cached = Arc::new(UnifiedCachingFilesystem::new(
+            factory.get_filesystem("file://").expect("local filesystem"),
+            "c".to_string(),
+            "test".to_string(),
+        ));
+        UnifiedSstableReader::new(factory, cached, "c".to_string())
+    }
+
+    /// The smallest whole file the searches read: magic, header, index, one block.
+    fn one_block_file(block: &[u8]) -> Vec<u8> {
+        let mut header = SstableHeader {
+            version: 1,
+            level: 0,
+            entry_count: 2,
+            min_key: "a".to_string(),
+            max_key: "b".to_string(),
+            timestamp: 0,
+            algorithm: proximadb_compression::CompressionAlgorithm::None,
+            compression_level: 0,
+            has_bloom_filter: false,
+            has_global_bloom: false,
+            has_block_blooms: false,
+            metadata_column_count: 0,
+            block_size: 0,
+            batch_size: 0,
+            block_count: 1,
+            header_size: 0,
+            index_size: 0,
+            data_size: 0,
+            global_bloom_offset: 0,
+            global_bloom_size: 0,
+            block_index_offset: 0,
+            block_index_size: 0,
+            data_blocks_offset: 0,
+            vector_format: crate::storage::engines::sst::VectorFormat::Variable,
+            fixed_dimension: Some(2),
+            compression_ratio: 1.0,
+            centroid: None,
+            centroid_distance_sum: None,
+            min_distance_to_centroid: None,
+            max_distance_to_centroid: None,
+            schema_id: None,
+            schema_version: None,
+            schema_fingerprint: None,
+        };
+        // Offsets are fixed-width, so filling them in does not move anything.
+        let index_offset = 8 + bincode::serialize(&header).expect("header").len() as u64;
+        let index = |block_offset: u64| {
+            SstableIndex {
+                entries: vec![IndexEntry {
+                    block_id: 0,
+                    offset: block_offset,
+                    size: block.len() as u32,
+                    ..IndexEntry::default()
+                }],
+                metadata_stats: HashMap::new(),
+                vector_count: 2,
+                min_key: "a".to_string(),
+                max_key: "b".to_string(),
+                bplus_tree: None,
+            }
+            .serialize()
+            .expect("index")
+        };
+        let block_offset = index_offset + 4 + index(0).len() as u64;
+        let index = index(block_offset);
+        header.block_index_offset = index_offset;
+        header.data_blocks_offset = block_offset;
+        let header = bincode::serialize(&header).expect("header");
+
+        let mut file = b"SST1".to_vec();
+        file.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        file.extend_from_slice(&header);
+        file.extend_from_slice(&(index.len() as u32).to_le_bytes());
+        file.extend_from_slice(&index);
+        // A block is stored after its own length.
+        file.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        file.extend_from_slice(block);
+        file
+    }
+
+    fn ids(hits: Result<Vec<OptimizedSearchRecord>>) -> Vec<String> {
+        hits.expect("the search")
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect()
+    }
+
+    /// The three searches of a file, and the search of blocks already read.
+    #[tokio::test]
+    async fn every_sst_reader_search_reads_the_record_s_own_id() {
+        let reader = reader().await;
+        let block = ProximaDataBlock::new(two_records(), Default::default());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("one.sst");
+        let bytes = one_block_file(&block.serialize().expect("serialize"));
+        std::fs::write(&path, bytes).expect("write");
+        let file = format!("file://{}", path.display());
+        let collection = crate::proto::proximadb_v1::Collection::default();
+        let prune = crate::core::search::BlockPruneConfig::default();
+        let request = || SstFileSearchRequest {
+            file_path: &file,
+            query_vector: &[1.0, 0.0],
+            filter: Some(id_is_b()),
+            strict_security_filter: None,
+            k: 10,
+            distance_metric: proximadb_distance_kernel::DistanceMetric::Cosine,
+            collection: Some(&collection),
+            block_prune: &prune,
+        };
+        let b = vec!["b".to_string()];
+        assert_eq!(
+            ids(reader.search_with_filter_and_pruning(request()).await),
+            b
+        );
+        let morsels = reader.search_with_filter_parallel_morsels(request(), None);
+        assert_eq!(ids(morsels.await), b);
+        assert_eq!(
+            ids(reader.search_with_pipeline_execution(request()).await),
+            b
+        );
+
+        let params = SearchParams {
+            query_vectors: Some(vec![vec![1.0, 0.0]]),
+            filter_expression: Some(id_is_b()),
+            top_k: Some(10),
+            distance_metric: Some(proximadb_distance_kernel::DistanceMetric::Cosine),
+            ..Default::default()
+        };
+        let compute = UnifiedDistanceCompute::default();
+        let context = FilterContext::owned_by("t1");
+        let blocks = [block];
+        let hits = reader.search_in_blocks(&params, &blocks, &compute, &context);
+        assert_eq!(ids(hits.await), b);
+
+        // A filtered search that is not told its collection is refused, not answered.
+        let mut unnamed = request();
+        unnamed.collection = None;
+        let refused = reader.search_with_filter_and_pruning(unnamed).await;
+        assert!(refused.is_err(), "{refused:?}");
+    }
+}

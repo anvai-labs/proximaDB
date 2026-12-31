@@ -38,9 +38,8 @@ async fn ask_client_filter(cell: &mut Cell, stage: &str) {
 super::cells!(own_fields_in_a_filter, async |cell, stage| {
     ask_own_fields_in_a_filter(cell, stage, false).await
 });
-// `tenant_id` is read from the row where it carries one. SQL reads the owner of the collection
-// for this column. The rows this question writes over REST v2 carry no tenant (its context
-// has none), so over REST this filter finds nothing yet (TD-FILT-ID-3).
+// `tenant_id` is the tenant that owns the collection, over REST as in SQL, whatever the row
+// itself carries: the rows this question writes over REST v2 carry none (TD-FILT-ID-3).
 super::cells!(tenant_id_in_a_filter, async |cell, stage| {
     ask_tenant_id_in_a_filter(cell, stage).await
 });

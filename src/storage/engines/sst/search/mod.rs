@@ -7375,3 +7375,95 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod record_field_filter_tests {
+    use super::*;
+    use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
+
+    /// Two records with a vector and no property: a filter on `id` finds one only where
+    /// the place that evaluates it reads the record's own fields (TD-FILT-ID-1).
+    fn two_records() -> Vec<proximadb_records::ProximaRecord> {
+        ["a", "b"]
+            .into_iter()
+            .map(|id| {
+                proximadb_records::ProximaRecord::from(
+                    proximadb_proto::proximadb_v1::VectorRecord {
+                        id: id.to_string(),
+                        vector: vec![1.0, 0.0],
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn id_is_b() -> proximadb_filter_expression::FilterExpression {
+        proximadb_filter_expression::FilterExpression::Comparison {
+            field: "id".to_string(),
+            operator: proximadb_filter_expression::ComparisonOperator::Equals,
+            value: serde_json::json!("b"),
+        }
+    }
+
+    #[test]
+    fn a_scored_row_reads_the_record_s_own_id() {
+        let compute = proximadb_distance_kernel::engine::UnifiedDistanceCompute::default();
+        let filter = id_is_b();
+        let kept: Vec<String> = two_records()
+            .iter()
+            .filter_map(|record| {
+                SstEngine::score_filtered_record(
+                    record,
+                    &[1.0, 0.0],
+                    Some(&filter),
+                    None,
+                    &compute,
+                    DistanceMetric::Cosine,
+                    &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+                )
+            })
+            .map(|hit| hit.id)
+            .collect();
+        assert_eq!(kept, vec!["b".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_block_search_reads_the_record_s_own_id() {
+        use crate::storage::engines::core::formats::proximablocks::sst_io_layer::{
+            SharedSstFormatReader, SstMmapStrategy,
+        };
+        use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
+        let factory = std::sync::Arc::new(
+            FilesystemFactory::create(FilesystemConfig::default())
+                .await
+                .expect("filesystem factory"),
+        );
+        let reader = SharedSstFormatReader::new(
+            factory.clone(),
+            SstMmapStrategy {
+                always_mmap: Vec::new(),
+                conditional_mmap: Vec::new(),
+                never_mmap: Vec::new(),
+            },
+            factory.get_filesystem("file://").expect("local filesystem"),
+            "c".to_string(),
+        );
+        let block = ProximaDataBlock::new(two_records(), Default::default());
+        let filter = id_is_b();
+        let hits = reader
+            .search_blocks_with_predicate(
+                &[block],
+                &[1.0, 0.0],
+                Some(&filter),
+                10,
+                DistanceMetric::Cosine,
+                &proximadb_distance_kernel::engine::UnifiedDistanceCompute::default(),
+                &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+            )
+            .await
+            .expect("the search");
+        let ids: Vec<String> = hits.into_iter().map(|hit| hit.id).collect();
+        assert_eq!(ids, vec!["b".to_string()]);
+    }
+}

@@ -2747,3 +2747,81 @@ pub enum BranchFilterType {
     Slow,  // Full scan with complex predicates
     Mixed, // Hybrid approach
 }
+
+#[cfg(test)]
+mod record_field_filter_tests {
+    use super::*;
+
+    /// Two records with a vector and no property: a filter on `id` finds one only where
+    /// the place that evaluates it reads the record's own fields (TD-FILT-ID-1).
+    fn two_records() -> Vec<proximadb_records::ProximaRecord> {
+        ["a", "b"]
+            .into_iter()
+            .map(|id| {
+                proximadb_records::ProximaRecord::from(
+                    proximadb_proto::proximadb_v1::VectorRecord {
+                        id: id.to_string(),
+                        vector: vec![1.0, 0.0],
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn id_is_b() -> proximadb_filter_expression::FilterExpression {
+        proximadb_filter_expression::FilterExpression::Comparison {
+            field: "id".to_string(),
+            operator: proximadb_filter_expression::ComparisonOperator::Equals,
+            value: serde_json::json!("b"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_columnar_reader_reads_the_record_s_own_id() {
+        let factory = Arc::new(
+            FilesystemFactory::create(Default::default())
+                .await
+                .expect("filesystem factory"),
+        );
+        let cached = Arc::new(
+            crate::storage::persistence::filesystem::caching_filesystem::UnifiedCachingFilesystem::new(
+                factory.get_filesystem("file://").expect("local filesystem"),
+                "c".to_string(),
+                "test".to_string(),
+            ),
+        );
+        let reader = UnifiedParquetReader::new(
+            Vec::new(),
+            2,
+            factory,
+            cached,
+            "c".to_string(),
+            "test".to_string(),
+        )
+        .expect("a reader");
+        let context = crate::core::search::sql_value_filter::FilterContext::owned_by("t1");
+        let filter = id_is_b();
+        let kept: Vec<bool> = two_records()
+            .iter()
+            .map(|record| reader.matches_filter_expression(record, &filter, &context))
+            .collect();
+        assert_eq!(kept, vec![false, true]);
+
+        let legacy = MetadataFilter {
+            clauses: vec![crate::proto::proximadb_v1::FilterClause {
+                field: "id".to_string(),
+                value: Some(
+                    crate::proto::proximadb_v1::filter_clause::Value::StringValue("b".to_string()),
+                ),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let kept: Vec<bool> = two_records()
+            .iter()
+            .map(|record| reader.matches_extra_meta_filter(record, &legacy, &context))
+            .collect();
+        assert_eq!(kept, vec![false, true]);
+    }
+}
