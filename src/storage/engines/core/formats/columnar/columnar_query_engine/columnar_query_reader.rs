@@ -2274,7 +2274,7 @@ impl UnifiedParquetReader {
     ) -> bool {
         // Use centralized type-safe SqlValue filtering from core::search::sql_value_filter
         // ProximaRecord.metadata is map<string, SqlValue> per proto definition
-        crate::core::search::sql_value_filter::evaluate_filter_proxima(filter_expr, &record.props)
+        crate::core::search::sql_value_filter::evaluate_filter_on_record(filter_expr, record)
     }
 
     /// Row-at-a-time fallback for filtering a RecordBatch when the expression has no
@@ -2304,7 +2304,7 @@ impl UnifiedParquetReader {
         let filter_expr = self.convert_metadata_filter_to_expression(filter);
 
         // Use centralized filter evaluation
-        crate::core::search::sql_value_filter::evaluate_filter_proxima(&filter_expr, &record.props)
+        crate::core::search::sql_value_filter::evaluate_filter_on_record(&filter_expr, record)
     }
 
     /// Convert legacy MetadataFilter to FilterExpression

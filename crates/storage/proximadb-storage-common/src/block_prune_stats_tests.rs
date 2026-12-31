@@ -555,3 +555,32 @@ fn randomized_pruning_never_drops_a_block_holding_a_match() {
         "too few prunes to be meaningful: {pruned}/{checked}"
     );
 }
+
+/// A filter on a field of the record's own is not decided by the statistics of a property
+/// column of that name. They are built from the properties; a row without the property is
+/// answered by its record id, which the column never saw. So the block is kept (TD-FILT-ID-1).
+#[test]
+fn a_field_of_the_record_keeps_the_block() {
+    let columns = vec![PruneColumn {
+        name: "oid".into(),
+        column_id: 100,
+    }];
+    let mut builder = BlockPruneStatsBuilder::new(columns).unwrap();
+    // One row has the property `oid`, one has none.
+    builder.push_row(&props(&[("oid", s("other"))]));
+    builder.push_row(&props(&[]));
+    builder.cut_block(2);
+    let declared = builder.finish().unwrap();
+
+    let asked = cmp("oid", ComparisonOperator::Equals, json!("eng2"));
+    assert!(declared.block_may_match(0, &asked));
+    for operator in [ComparisonOperator::In, ComparisonOperator::LessThan] {
+        let name = format!("{operator:?}");
+        let asked = cmp("oid", operator, json!(["eng2"]));
+        assert!(declared.block_may_match(0, &asked), "{name}");
+    }
+    // The same rows under an ordinary column are pruned, as before.
+    let (ordinary, _) = table(&[vec![(s("other"), i(1)), (None, i(2))]]);
+    let asked = cmp(COL, ComparisonOperator::Equals, json!("eng2"));
+    assert!(!ordinary.block_may_match(0, &asked));
+}

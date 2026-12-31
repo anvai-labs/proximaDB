@@ -4708,12 +4708,15 @@ impl AxisManager {
         // add the synthetic identity fields the filter grammar may reference.
         let mut metadata =
             crate::core::search::sql_value_filter::proxima_tree_to_json_map(&record.props);
-        metadata.insert("id".to_string(), Value::String(record.oid.clone()));
-        metadata.insert("oid".to_string(), Value::String(record.oid.clone()));
-        metadata.insert(
-            "tenant_id".to_string(),
-            Value::String(record.tenant_id.clone()),
-        );
+        // Under a name a property already has, the property wins, as in every evaluator
+        // (`sql_value_filter::row_filter_literal`).
+        for name in ProximaRecord::IDENTITY_FIELDS {
+            if let Some(value) = record.identity_field(name)
+                && !metadata.contains_key(name)
+            {
+                metadata.insert(name.to_string(), Value::String(value.to_string()));
+            }
+        }
         metadata
     }
 

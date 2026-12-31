@@ -1161,3 +1161,116 @@ async fn grpc_index_specs(
     .expect("collection config")
     .index_specs
 }
+
+/// A vector for a row or a query of a collection with a filterable column named `id`.
+fn vector_at(offset: usize) -> Vec<f32> {
+    (0..32).map(|i| (i + offset) as f32 / 64.0).collect()
+}
+
+/// A collection created over gRPC with a filterable column named `id`. REST v2 refuses to
+/// declare a column named like the key (`oid`), so gRPC is the surface through which such a
+/// column exists. The vectors have 32 dimensions, the smallest this file uses for the default
+/// RaBitQ layout, the only one whose files carry summaries; and the collection is in record
+/// mode, without which the flush does not shred the filterable columns into them (TD-FPRUNE-1
+/// M1).
+async fn create_with_a_column_named_id(
+    grpc: &mut ProximaRecordServiceClient<tonic::transport::Channel>,
+    name: &str,
+) {
+    grpc.create_collection(V2CollectionConfig {
+        name: name.to_string(),
+        dimension: 32,
+        distance_metric: "cosine".to_string(),
+        storage_engine: "sst".to_string(),
+        filterable_columns: vec!["id".to_string()],
+        enable_proxima_record: Some(true),
+        ..Default::default()
+    })
+    .await
+    .expect("a create over gRPC accepts a filterable column named `id`");
+}
+
+/// Two rows of such a collection over REST: `eng1` carries the property `id`, with another
+/// value than its id; `eng2` carries none.
+async fn insert_one_row_with_the_property_and_one_without(
+    http: &reqwest::Client,
+    base: &str,
+    name: &str,
+) {
+    let inserted = http
+        .post(format!("{base}/api/v2/collections/{name}/records/batch"))
+        .json(&json!({"records": [
+            {"id": "eng1", "vector": vector_at(1), "props": {"id": "other"}},
+            {"id": "eng2", "vector": vector_at(2)}
+        ]}))
+        .send()
+        .await
+        .expect("REST insert");
+    let status = inserted.status();
+    let body = inserted.text().await.unwrap_or_default();
+    assert!(status.is_success(), "REST insert: {status} {body}");
+}
+
+/// TD-FILT-ID-1: a filterable column named like a field of the record's own. `eng1` carries
+/// the property, with another value than its id; `eng2` carries none, so a filter on `id`
+/// reads its record id. The summaries of flushed rows on SST (the block statistics and the
+/// zone maps) are built from the property alone. Decided by them, the block that holds
+/// `eng2` was skipped and the answer was empty.
+#[tokio::test]
+async fn a_filter_on_a_column_named_id_finds_the_row_without_the_property_e2e() {
+    let server = start_server().await.expect("server start");
+    let mut grpc = connect_grpc(server.grpc_port).await;
+    let (http, base) = server.rest_client().expect("REST client");
+    let name = "column_named_id";
+
+    create_with_a_column_named_id(&mut grpc, name).await;
+    insert_one_row_with_the_property_and_one_without(&http, &base, name).await;
+
+    // Once with the rows in memory, once with them in a file. The vector differs between the
+    // two rounds: a repeated request is answered from the query cache without the engine.
+    for (flushed, query, place) in [
+        (false, vector_at(8), "in memory"),
+        (true, vector_at(16), "in a file"),
+    ] {
+        if flushed {
+            server
+                .db()
+                .force_flush_tenant_collection("default", name)
+                .await
+                .expect("the flush writes a segment");
+        }
+        for (asked, want) in [
+            ("eng2", vec!["eng2"]),
+            ("other", vec!["eng1"]),
+            ("eng1", vec![]),
+        ] {
+            let response = http
+                .post(format!("{base}/api/v2/collections/{name}/search"))
+                .json(&json!({
+                    "vector": query,
+                    "top_k": 10,
+                    "filters": [{"field": "id", "op": "eq", "value": asked}],
+                }))
+                .send()
+                .await
+                .expect("REST search");
+            // An error answer has no results, which the question that wants none would accept.
+            assert!(
+                response.status().is_success(),
+                "id eq {asked}: {}",
+                response.status()
+            );
+            let answer: serde_json::Value = response.json().await.expect("REST search json");
+            let mut ids: Vec<String> = answer["results"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| row["id"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            ids.sort();
+            assert_eq!(ids, want, "id eq {asked}, rows {place}: {answer}");
+        }
+    }
+}

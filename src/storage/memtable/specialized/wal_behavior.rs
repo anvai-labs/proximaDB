@@ -149,6 +149,17 @@ impl WALVectorBatch {
                 let key_value = metadata_bloom_key(key, &value_str);
                 bloom_filter.insert(key_value.as_bytes());
             }
+            // A filter reads the record's own fields too, where no property has the name
+            // (`sql_value_filter::row_filter_literal`): the bloom holds their values, so a
+            // batch is not skipped for a field the properties do not carry.
+            for name in ProximaRecord::IDENTITY_FIELDS {
+                if !record.props.contains_key(name)
+                    && let Some(value) = record.identity_field(name)
+                {
+                    let key_value = metadata_bloom_key(name, value);
+                    bloom_filter.insert(key_value.as_bytes());
+                }
+            }
         }
 
         self.metadata_bloom_filter = Some(bloom_filter);
@@ -1653,6 +1664,23 @@ mod tests {
         ] {
             let bytes = size(nested);
             assert!((flat + 40_000..flat + 41_000).contains(&bytes), "{bytes}");
+        }
+    }
+
+    /// The bloom holds what a filter reads (TD-FILT-ID-1): a property, and a field of the
+    /// record that no property has the name of.
+    #[test]
+    fn the_bloom_holds_the_record_fields_a_filter_reads() {
+        let mut record = test_vector_record("eng1", vec![]);
+        record.tenant_id = "t1".to_string();
+        let mut batch = test_wal_batch(vec![record]);
+        batch.create_bloom_filter().expect("bloom");
+
+        for (field, value) in [("id", "eng1"), ("oid", "eng1"), ("tenant_id", "t1")] {
+            assert!(
+                batch.might_contain_metadata_value(field, value),
+                "{field}={value} is not in the bloom"
+            );
         }
     }
 

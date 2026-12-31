@@ -1,0 +1,37 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-FILT-ID-3: a filter on `tenant_id` over REST finds no row where SQL gives the rows
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-29)
+| Priority | **P2** (proposed): a row that exists is not returned, behind a 200, by a REST search or scan whose filter names `tenant_id`. The field is one no document names for a filter, and a property of that name is read.
+| Component | `identity_field` in `proximadb-records`, `row_filter_literal` in `sql_value_filter` (`proximadb-search-types`), the places that evaluate a caller's filter on a row, and the owner of a collection as SQL reads it (`src/services/dml/collection_columns.rs`)
+| Relates to | link:TD-FILT-ID-1-a-filter-on-id-finds-nothing.adoc[TD-FILT-ID-1]
+|===
+
+== Why this exists
+
+TD-FILT-ID-1 gave the record's own fields one rule in a filter: a property by that name and, where no property has it, the field of the record. It holds for `id` and `oid` on every row.
+
+A row's own `tenant_id` does not answer the tenant's name. The accessor of SQL says so, and reads something else: "The tenant every row of the collection belongs to, as access checks read it. A row's own `tenant_id` does not say: it is empty in the rows REST wrote" (`src/services/dml/collection_columns.rs`, `owner`). SQL answers `WHERE tenant_id = …` from the owner of the collection. What a write puts on a row differs by surface: a v1 write always stamps its tenant, a v2 write stamps the tenant of its context when it has one and nothing otherwise (`ensure_tenant_on_records`, `write_records_with_tenant_context`).
+
+Observed on 2026-12-29 on dataserver3, on develop 4b6d1670e with the fix of TD-FILT-ID-1, in what is now the question `filters::tenant_id_in_a_filter` of the conformance suite. Rows written over REST v2 with the tenant `conformance`, a filter `tenant_id eq "conformance"`:
+
+* by search and by scan, an empty answer with a 200, on SST, NOVA and HELIX, with the rows in memory, in files and after a restart;
+* the same condition in SQL, over REST and pgwire: the four rows.
+
+The question stays in the suite with these cells in the table of known faults.
+
+== What a fix has to bring
+
+The tenant of a row is the tenant that owns its collection, as SQL and the access checks read it. A filter on `tenant_id` has to read that, where no property has the name.
+
+* The owner reaches the row. The engines receive the collection and the tenant of the request (`StorageQueryContext`: `collection`, `tenant_context`). It already reaches one place beside the filter: SST builds a served record with the tenant of the request when the stored tenant is empty (`FlatRow::into_record`, called with `tenant_ctx` in `segment_format.rs`), while the filtered stage reads the stored tenant of the row. The fix reads one value in both places, and the same in the write-ahead log, in NOVA, in HELIX and in the scan of the service.
+* One rule stays: a property of the name wins, as for `id`.
+* Isolation is not this filter. A collection belongs to one tenant, and a request of another tenant does not reach it. The filter says what SQL says for the column; it guards nothing.
+
+== Verification
+
+`tests/conformance_e2e.rs`: `filters::tenant_id_in_a_filter`, whose row in `tests/conformance/known.rs` is deleted by the change that fixes this.

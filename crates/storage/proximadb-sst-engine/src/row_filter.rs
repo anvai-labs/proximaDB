@@ -44,7 +44,7 @@ impl SSTRowFilterEvaluator {
         );
 
         for (index, record) in records.iter().enumerate() {
-            if self.evaluate_filter_fast(filter_expr, &record.props) {
+            if self.evaluate_filter_fast(filter_expr, record) {
                 qualifying_indices.push(index);
             }
         }
@@ -134,13 +134,10 @@ impl SSTRowFilterEvaluator {
         Ok(metadata_map)
     }
 
-    /// Fast filter evaluation using unified filter evaluator
-    fn evaluate_filter_fast(
-        &self,
-        expr: &FilterExpression,
-        metadata: &proximadb_records::ProximaTree,
-    ) -> bool {
-        proximadb_search_types::sql_value_filter::evaluate_filter_proxima(expr, metadata)
+    /// The caller's filter on one record, by the shared rule: its properties, and its own
+    /// fields where no property has the name.
+    fn evaluate_filter_fast(&self, expr: &FilterExpression, record: &ProximaRecord) -> bool {
+        proximadb_search_types::sql_value_filter::evaluate_filter_on_record(expr, record)
     }
 
     /// Clear metadata cache to prevent memory bloat
@@ -173,9 +170,9 @@ impl SSTRowFilterEvaluator {
         );
 
         for (index, record) in records.iter().enumerate() {
-            if proximadb_search_types::sql_value_filter::evaluate_filter_proxima(
+            if proximadb_search_types::sql_value_filter::evaluate_filter_on_record(
                 filter_expr,
-                &record.props,
+                record,
             ) {
                 qualifying_indices.push(index);
             }

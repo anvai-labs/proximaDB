@@ -2395,9 +2395,9 @@ impl UnifiedSstableReader {
             for record in block.records {
                 // Apply metadata filtering at record level against canonical props.
                 if let Some(filter_expr) = &filter {
-                    let matches = crate::core::search::sql_value_filter::evaluate_filter_proxima(
+                    let matches = crate::core::search::sql_value_filter::evaluate_filter_on_record(
                         filter_expr,
-                        &record.props,
+                        &record,
                     );
                     trace!(
                         "Filter evaluation: record {} metadata={:?} matches={}",
@@ -2646,9 +2646,9 @@ impl UnifiedSstableReader {
                     for record in morsel_records {
                         // Apply filter if present
                         if let Some(filter_expr) = &filter_clone
-                            && !crate::core::search::sql_value_filter::evaluate_filter_proxima(
+                            && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
                                 filter_expr,
-                                &record.props,
+                                &record,
                             )
                         {
                             continue; // Skip filtered records
@@ -2750,9 +2750,9 @@ impl UnifiedSstableReader {
 
         for record in &all_records {
             if let Some(filter_expr) = &filter
-                && !crate::core::search::sql_value_filter::evaluate_filter_proxima(
+                && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
                     filter_expr,
-                    &record.props,
+                    record,
                 )
             {
                 continue;
@@ -3640,9 +3640,8 @@ impl UnifiedSstableReader {
 
                 // Type-safe metadata filtering against canonical props.
                 if let Some(filter) = filter_expr
-                    && !crate::core::search::sql_value_filter::evaluate_filter_proxima(
-                        filter,
-                        &record.props,
+                    && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
+                        filter, record,
                     )
                 {
                     filtered_out += 1;

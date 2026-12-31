@@ -545,9 +545,8 @@ impl SharedSstFormatReader {
             for record in &block.records {
                 // Apply filter expression against canonical ProximaRecord props.
                 if let Some(filter) = filter_expression
-                    && !proximadb_search_types::sql_value_filter::evaluate_filter_proxima(
-                        filter,
-                        &record.props,
+                    && !proximadb_search_types::sql_value_filter::evaluate_filter_on_record(
+                        filter, record,
                     )
                 {
                     continue; // Skip records that don't match filter

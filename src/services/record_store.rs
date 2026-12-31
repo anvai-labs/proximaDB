@@ -6247,6 +6247,99 @@ mod tests {
         );
     }
 
+    /// A vector-ANN table's store over an in-memory object store.
+    fn memory_vector_store() -> (ObjectStoreVectorRecordStore, CatalogTableSchema) {
+        use proximadb_iceberg_engine::IcebergObjectStoreBridge;
+
+        let bridge: Arc<dyn ObjectStoreBridge> =
+            Arc::new(IcebergObjectStoreBridge::from_url("memory://").unwrap());
+        let schema = table_of("vectors")
+            .with_workload_profile(CatalogWorkloadProfile::Vector)
+            .with_storage_specialization(CatalogStorageSpecialization::VectorAnn);
+        (ObjectStoreVectorRecordStore::new(bridge), schema)
+    }
+
+    /// TD-FILT-ID-1: a scan of the segments may skip a block by a stored column's statistics
+    /// only where SQL reads that column from the record. The key column a table declares is the
+    /// record's id. Every other column is a property of the row, whatever it is named: a column
+    /// named `id` beside a key named `oid`, and one named `created_at`, which is not the record's
+    /// creation time. The filter is the coarse one the scan skips by; the predicate is the
+    /// row-exact one, which reads a column as SQL does.
+    #[tokio::test]
+    async fn object_store_scan_decides_a_condition_only_on_what_sql_reads() {
+        use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
+
+        let (store, schema) = memory_vector_store();
+        let schema = schema.with_primary_key(vec!["oid".to_string()]);
+        store
+            .write_mutations(
+                &schema,
+                vec![TableRecordMutation::new(
+                    TableRecordMutationKind::Upsert,
+                    props_record(
+                        "eng1",
+                        &key_of("vectors"),
+                        vec![
+                            ("id", ProximaValue::String("other".to_string())),
+                            ("created_at", ProximaValue::Int64(-100)),
+                        ],
+                    ),
+                )],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let text = |value: &str| Some(ProximaValue::String(value.to_string()));
+        // (the column, the value the filter asks, the property the row holds for it or `None`
+        // for the key column, whether the row matches as SQL reads it)
+        let questions: [(&str, serde_json::Value, Option<ProximaValue>, bool); 5] = [
+            (
+                "created_at",
+                serde_json::json!(-100),
+                Some(ProximaValue::Int64(-100)),
+                true,
+            ),
+            ("id", serde_json::json!("other"), text("other"), true),
+            ("id", serde_json::json!("nobody"), text("nobody"), false),
+            ("oid", serde_json::json!("eng1"), None, true),
+            ("oid", serde_json::json!("nobody"), None, false),
+        ];
+        for (column, value, property, row_matches) in questions {
+            let filter = FilterExpression::Comparison {
+                field: column.to_string(),
+                operator: ComparisonOperator::Equals,
+                value: value.clone(),
+            };
+            // The key column is the record's id; any other column is a property of the row.
+            let predicate = |record: &ProximaRecord| match &property {
+                None => value.as_str() == Some(record.oid.as_str()),
+                Some(asked) => matches!(record.props.get(column),
+                    Some(ProximaTreeNode::Value(found)) if found == asked),
+            };
+            let got = store
+                .scan_records_filtered(
+                    &schema,
+                    TableRecordScanRequest {
+                        filter: Some(filter.clone()),
+                        table_id: "vectors".to_string(),
+                        limit: None,
+                        include_vector: false,
+                        include_props: true,
+                    },
+                    Some(&predicate),
+                    None,
+                    #[cfg(feature = "abac-policy")]
+                    &ReadContext::system(SystemReadReason::Statistics, "record_store::tests"),
+                )
+                .await
+                .unwrap();
+            let ids: Vec<_> = got.iter().map(|record| record.oid.as_str()).collect();
+            let want: Vec<&str> = if row_matches { vec!["eng1"] } else { vec![] };
+            assert_eq!(ids, want, "{filter:?}");
+        }
+    }
+
     fn props_record(oid: &str, table: &str, props: Vec<(&str, ProximaValue)>) -> ProximaRecord {
         let mut tree = HashMap::new();
         for (key, value) in props {
@@ -6367,14 +6460,7 @@ mod tests {
     /// embedding (the vector store's canonical payload) must survive.
     #[tokio::test]
     async fn vector_record_store_round_trips_pax_segment_through_object_store() {
-        use proximadb_iceberg_engine::IcebergObjectStoreBridge;
-
-        let bridge: Arc<dyn ObjectStoreBridge> =
-            Arc::new(IcebergObjectStoreBridge::from_url("memory://").unwrap());
-        let store = ObjectStoreVectorRecordStore::new(bridge);
-        let schema = table_of("vectors")
-            .with_workload_profile(CatalogWorkloadProfile::Vector)
-            .with_storage_specialization(CatalogStorageSpecialization::VectorAnn);
+        let (store, schema) = memory_vector_store();
 
         let mut props = HashMap::new();
         props.insert(
@@ -8445,6 +8531,22 @@ impl ObjectStoreVectorRecordStore {
         }
     }
 
+    /// The PAX segment objects under the `segments/` prefix of `schema`'s table.
+    async fn pax_segment_paths(
+        &self,
+        schema: &CatalogTableSchema,
+        tenant_context: Option<&TenantContext>,
+    ) -> Result<Vec<ObjectPath>> {
+        let base = object_store_write_base_path(schema, tenant_context)?;
+        let prefix = ObjectPath::from(format!("{base}segments"));
+        let segment_paths =
+            list_objects_with_suffix(&self.bridge, &prefix, PAX_SEGMENT_EXT).await?;
+        let tenant_id = tenant_context.map(|tc| tc.tenant_id.as_str());
+        record_object_store_op(tenant_id, "list_pax");
+        io_trace::record_op_str("list_pax");
+        Ok(segment_paths)
+    }
+
     /// Read every current record for `schema` by listing the PAX segment objects
     /// the write path produced under the table's `segments/` prefix and decoding
     /// each via the bridge's `fetch_vector_segment`.
@@ -8453,13 +8555,8 @@ impl ObjectStoreVectorRecordStore {
         schema: &CatalogTableSchema,
         tenant_context: Option<&TenantContext>,
     ) -> Result<Vec<ProximaRecord>> {
-        let base = object_store_write_base_path(schema, tenant_context)?;
-        let prefix = ObjectPath::from(format!("{base}segments"));
-        let segment_paths =
-            list_objects_with_suffix(&self.bridge, &prefix, PAX_SEGMENT_EXT).await?;
+        let segment_paths = self.pax_segment_paths(schema, tenant_context).await?;
         let tenant_id = tenant_context.map(|tc| tc.tenant_id.as_str());
-        record_object_store_op(tenant_id, "list_pax");
-        io_trace::record_op_str("list_pax");
 
         let mut records = Vec::new();
         for path in segment_paths {
@@ -8695,15 +8792,12 @@ impl TableRecordStore for ObjectStoreVectorRecordStore {
         };
 
         let limit = request.limit.unwrap_or(usize::MAX);
-        let base = object_store_write_base_path(table_schema, tenant_context)?;
-        let prefix = ObjectPath::from(format!("{base}segments"));
-        let segment_paths =
-            list_objects_with_suffix(&self.bridge, &prefix, PAX_SEGMENT_EXT).await?;
+        let segment_paths = self.pax_segment_paths(table_schema, tenant_context).await?;
         let tenant_id = tenant_context.map(|tc| tc.tenant_id.as_str());
-        record_object_store_op(tenant_id, "list_pax");
-        io_trace::record_op_str("list_pax");
+        // What a name in the filter denotes in this table is SQL's to say: only a declared
+        // key column is a column of the record, every other one a property of the row.
         let field_to_col: &(dyn Fn(&str) -> Option<i32> + Sync) =
-            &crate::storage::engines::sst::segment_format::pax_field_to_col;
+            &|field| crate::services::dml::collection_columns::column_holding(table_schema, field);
 
         let mut out = Vec::new();
         'segments: for path in segment_paths {

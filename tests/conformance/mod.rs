@@ -41,23 +41,34 @@ macro_rules! cells {
             crate::conformance::harness::through_the_stages(cell, $write, $check).await
         });
     };
+    // The collection has an in-memory index, and the server uses it.
+    (@indexed $question:ident, $check:expr) => {
+        crate::conformance::cells!(@indexed $question, async |cell| cell.write_the_rows().await, $check);
+    };
+    (@indexed $question:ident, $write:expr, $check:expr) => {
+        crate::conformance::cells!(@on [sst_local nova_local helix_local sst_s3 nova_s3 helix_s3]
+            $question, true, async |cell| {
+                crate::conformance::harness::through_the_stages(cell, $write, $check).await
+            });
+    };
     (@run $question:ident, $run:expr) => {
         crate::conformance::cells!(@on [sst_local nova_local helix_local sst_s3 nova_s3 helix_s3]
-            $question, $run);
+            $question, false, $run);
     };
     // A question about the files themselves, on local disk.
     (@local $question:ident, $run:expr) => {
-        crate::conformance::cells!(@on [sst_local nova_local helix_local] $question, $run);
+        crate::conformance::cells!(@on [sst_local nova_local helix_local] $question, false, $run);
     };
     // A question for SST only: what SQL makes is always an SST table.
     (@sst $question:ident, $run:expr) => {
-        crate::conformance::cells!(@on [sst_local sst_s3] $question, $run);
+        crate::conformance::cells!(@on [sst_local sst_s3] $question, false, $run);
     };
-    (@on [$($column:ident)+] $question:ident, $run:expr) => {
+    (@on [$($column:ident)+] $question:ident, $indexed:expr, $run:expr) => {
         mod $question {
             #[allow(unused_imports)]
             use super::*;
             use crate::conformance::harness::{Engine, Store, run};
+            const INDEXED: bool = $indexed;
             $(crate::conformance::cells!(@column $column, $run);)+
         }
     };
@@ -88,7 +99,7 @@ macro_rules! cells {
         $(#[$ignore])?
         async fn $name() {
             let test = concat!(module_path!(), "::", stringify!($name));
-            run(test, $engine, $store, $run).await;
+            run(test, $engine, $store, INDEXED, $run).await;
         }
     };
 }

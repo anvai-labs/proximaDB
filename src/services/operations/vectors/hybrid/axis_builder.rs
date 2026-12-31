@@ -8,8 +8,10 @@ use anyhow::{Result, anyhow};
 /// Build an AXIS hybrid query from ProximaDB search parameters.
 ///
 /// This function converts ProximaDB's filter expression format into AXIS's
-/// hybrid query format, separating ID filters from metadata filters for
-/// optimized query execution.
+/// hybrid query format. Every comparison becomes a metadata filter, a filter
+/// on `id` or `oid` included: the index holds both for a vector as a filter
+/// reads them (a property of that name, else the record's id), so the filter
+/// is answered from what it holds.
 ///
 /// # Arguments
 ///
@@ -23,8 +25,7 @@ use anyhow::{Result, anyhow};
 /// # Errors
 ///
 /// Returns an error if:
-/// - ID filters use non-string values
-/// - The filter expression contains unsupported operators (OR, NOT)
+/// - The filter expression contains unsupported operators (OR, NOT, a regular expression)
 pub fn build_axis_hybrid_query(
     collection_id: &str,
     search_params: &crate::core::search::SearchParams,
@@ -69,12 +70,11 @@ pub fn build_axis_hybrid_query_with_policy(
     fn flatten_filter_expression(
         expr: &FilterExpression,
         metadata_filters: &mut Vec<MetadataFilter>,
-        id_filters: &mut Vec<String>,
     ) -> Result<()> {
         match expr {
             FilterExpression::And(parts) => {
                 for part in parts {
-                    flatten_filter_expression(part, metadata_filters, id_filters)?;
+                    flatten_filter_expression(part, metadata_filters)?;
                 }
                 Ok(())
             }
@@ -118,36 +118,11 @@ pub fn build_axis_hybrid_query_with_policy(
                     }
                 };
 
-                if field == "id"
-                    && matches!(axis_operator, FilterOperator::Equals | FilterOperator::In)
-                {
-                    match axis_operator {
-                        FilterOperator::Equals => {
-                            let vector_id = value.as_str().ok_or_else(|| {
-                                anyhow!("id equality filters must use string values")
-                            })?;
-                            id_filters.push(vector_id.to_string());
-                        }
-                        FilterOperator::In => {
-                            let values = value.as_array().ok_or_else(|| {
-                                anyhow!("id IN filters must use an array of strings")
-                            })?;
-                            for item in values {
-                                let vector_id = item.as_str().ok_or_else(|| {
-                                    anyhow!("id IN filters must use an array of strings")
-                                })?;
-                                id_filters.push(vector_id.to_string());
-                            }
-                        }
-                        _ => {}
-                    }
-                } else {
-                    metadata_filters.push(MetadataFilter {
-                        field: field.clone(),
-                        operator: axis_operator,
-                        value: value.clone(),
-                    });
-                }
+                metadata_filters.push(MetadataFilter {
+                    field: field.clone(),
+                    operator: axis_operator,
+                    value: value.clone(),
+                });
 
                 Ok(())
             }
@@ -177,10 +152,9 @@ pub fn build_axis_hybrid_query_with_policy(
     };
 
     let mut metadata_filters = Vec::new();
-    let mut id_filters = Vec::new();
 
     if let Some(filter_expression) = &search_params.filter_expression {
-        flatten_filter_expression(filter_expression, &mut metadata_filters, &mut id_filters)?;
+        flatten_filter_expression(filter_expression, &mut metadata_filters)?;
     } else if let Some(filters) = &search_params.filters {
         for (field, value) in filters {
             metadata_filters.push(MetadataFilter {
@@ -207,7 +181,7 @@ pub fn build_axis_hybrid_query_with_policy(
         collection_id: collection_id.to_string(),
         vector_query,
         metadata_filters,
-        id_filters,
+        id_filters: Vec::new(),
         top_k: search_params.top_k.unwrap_or(10) as usize,
         include_expired: search_params.include_expired.unwrap_or(false),
         ann_filtering_mode,
@@ -224,6 +198,22 @@ pub fn build_axis_hybrid_query_with_policy(
 mod tests {
     use super::*;
     use crate::core::search::{ComparisonOperator, FilterExpression, SearchParams};
+    use crate::index::axis::management::manager::{FilterOperator, HybridQuery};
+
+    /// The query built for one comparison on the vector `[1, 2, 3]`.
+    fn built_with_one_comparison(field: &str, value: serde_json::Value) -> HybridQuery {
+        let filter = FilterExpression::Comparison {
+            field: field.to_string(),
+            operator: ComparisonOperator::Equals,
+            value,
+        };
+        let search_params = SearchParams {
+            vector: Some(vec![1.0, 2.0, 3.0]),
+            filter_expression: Some(filter),
+            ..Default::default()
+        };
+        build_axis_hybrid_query("test_collection", &search_params).unwrap()
+    }
 
     #[test]
     fn test_build_axis_hybrid_query_basic() {
@@ -242,43 +232,25 @@ mod tests {
 
     #[test]
     fn test_build_axis_hybrid_query_with_filter() {
-        let filter = FilterExpression::Comparison {
-            field: "category".to_string(),
-            operator: ComparisonOperator::Equals,
-            value: serde_json::json!("test"),
-        };
-
-        let search_params = SearchParams {
-            vector: Some(vec![1.0, 2.0, 3.0]),
-            filter_expression: Some(filter),
-            ..Default::default()
-        };
-
-        let result = build_axis_hybrid_query("test_collection", &search_params).unwrap();
+        let result = built_with_one_comparison("category", serde_json::json!("test"));
 
         assert_eq!(result.metadata_filters.len(), 1);
         assert_eq!(result.metadata_filters[0].field, "category");
     }
 
+    /// A filter on `id` is a filter on what the index holds for `id`: a
+    /// property of that name, else the record's id. It is not a list of ids,
+    /// which would read the record's id over a property of that name.
     #[test]
     fn test_build_axis_hybrid_query_id_filter() {
-        let filter = FilterExpression::Comparison {
-            field: "id".to_string(),
-            operator: ComparisonOperator::Equals,
-            value: serde_json::json!("vec123"),
-        };
+        let result = built_with_one_comparison("id", serde_json::json!("vec123"));
 
-        let search_params = SearchParams {
-            vector: Some(vec![1.0, 2.0, 3.0]),
-            filter_expression: Some(filter),
-            ..Default::default()
-        };
-
-        let result = build_axis_hybrid_query("test_collection", &search_params).unwrap();
-
-        assert_eq!(result.id_filters.len(), 1);
-        assert_eq!(result.id_filters[0], "vec123");
-        assert!(result.metadata_filters.is_empty());
+        assert!(result.id_filters.is_empty());
+        assert_eq!(result.metadata_filters.len(), 1);
+        let filter = &result.metadata_filters[0];
+        assert_eq!(filter.field, "id");
+        assert_eq!(filter.operator, FilterOperator::Equals);
+        assert_eq!(filter.value, serde_json::json!("vec123"));
     }
 
     #[test]

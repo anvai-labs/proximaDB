@@ -32,6 +32,224 @@ async fn ask_client_filter(cell: &mut Cell, stage: &str) {
     }
 }
 
+// A filter names the record's own fields as it names a property: `id` and its other name
+// `oid`. By search and by scan, wherever the rows are. SQL over the collection gives the
+// same rows; it names the record's id `oid`. Asked again with the in-memory index on.
+super::cells!(own_fields_in_a_filter, async |cell, stage| {
+    ask_own_fields_in_a_filter(cell, stage, false).await
+});
+// `tenant_id` is read from the row where it carries one. SQL reads the owner of the collection
+// for this column. The rows this question writes over REST v2 carry no tenant (its context
+// has none), so over REST this filter finds nothing yet (TD-FILT-ID-3).
+super::cells!(tenant_id_in_a_filter, async |cell, stage| {
+    ask_tenant_id_in_a_filter(cell, stage).await
+});
+
+async fn ask_tenant_id_in_a_filter(cell: &mut Cell, stage: &str) {
+    let all = ["eng1", "eng2", "hr1", "hr2"];
+    let pgwire = cell.sql().await;
+    let asked = "tenant_id eq conformance";
+    let filter = json!([{"field": "tenant_id", "op": "eq", "value": TENANT}]);
+    ask_both_surfaces(cell, stage, asked, filter, &all[..], false).await;
+    ask_in_sql(
+        cell,
+        &pgwire,
+        stage,
+        asked,
+        "tenant_id = 'conformance'",
+        &all[..],
+    )
+    .await;
+}
+super::cells!(
+    @indexed own_fields_in_a_filter_with_an_index,
+    async |cell, stage| ask_own_fields_in_a_filter(cell, stage, true).await
+);
+
+async fn ask_own_fields_in_a_filter(cell: &mut Cell, stage: &str, index: bool) {
+    let all = ["eng1", "eng2", "hr1", "hr2"];
+    let others = ["eng2", "hr1", "hr2"];
+    let engineering = ["eng1", "eng2"];
+    let pgwire = cell.sql().await;
+    // (what is asked, the field, the operator, the value, the same condition in SQL, the ids)
+    for (asked, field, op, value, condition, want) in [
+        (
+            "id eq eng1",
+            "id",
+            "eq",
+            json!("eng1"),
+            Some("oid = 'eng1'"),
+            &all[..1],
+        ),
+        (
+            "oid eq eng1",
+            "oid",
+            "eq",
+            json!("eng1"),
+            Some("oid = 'eng1'"),
+            &all[..1],
+        ),
+        (
+            "id neq eng1",
+            "id",
+            "neq",
+            json!("eng1"),
+            Some("oid <> 'eng1'"),
+            &others[..],
+        ),
+        // The other operators read the record's id the same way.
+        (
+            "id in [eng1, hr1]",
+            "id",
+            "in",
+            json!(["eng1", "hr1"]),
+            Some("oid IN ('eng1', 'hr1')"),
+            &["eng1", "hr1"][..],
+        ),
+        (
+            "id lt h",
+            "id",
+            "lt",
+            json!("h"),
+            Some("oid < 'h'"),
+            &engineering[..],
+        ),
+        (
+            "id starts_with e",
+            "id",
+            "starts_with",
+            json!("e"),
+            Some("oid LIKE 'e%'"),
+            &engineering[..],
+        ),
+        // A property, for control. It is not a column of this collection, so SQL is not
+        // asked for it.
+        (
+            "dept eq eng",
+            "dept",
+            "eq",
+            json!("eng"),
+            None,
+            &engineering[..],
+        ),
+    ] {
+        let filter = json!([{"field": field, "op": op, "value": value}]);
+        ask_both_surfaces(cell, stage, asked, filter, want, index).await;
+        if let Some(condition) = condition {
+            ask_in_sql(cell, &pgwire, stage, asked, condition, want).await;
+        }
+    }
+}
+
+/// SQL over the collection, by REST and by pgwire, gives the same rows for `condition`.
+async fn ask_in_sql(
+    cell: &mut Cell,
+    pgwire: &tokio_postgres::Client,
+    stage: &str,
+    asked: &str,
+    condition: &str,
+    want: &[&str],
+) {
+    let sql = format!("SELECT oid FROM {TABLE} WHERE {condition} ORDER BY oid");
+    let (status, answer) = cell
+        .rest_v2("POST", "/sql", Some(json!({"query": sql})))
+        .await;
+    let got: Vec<&str> = match answer["rows"].as_array() {
+        Some(rows) => rows.iter().filter_map(|row| row["oid"].as_str()).collect(),
+        None => panic!("{sql}: {status} {answer}"),
+    };
+    let want: Vec<&str> = want.to_vec();
+    cell.expect(format!("{stage}/sql {asked}"), got, want.clone());
+    let answer = pgwire.simple_query(&sql).await;
+    let answer = answer.unwrap_or_else(|e| panic!("{sql}: {}", db_err(&e)));
+    let got: Vec<&str> = answer
+        .iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::Row(row) => row.get(0),
+            _ => None,
+        })
+        .collect();
+    cell.expect(format!("{stage}/pgwire {asked}"), got, want);
+}
+
+/// Search and scan answer the same rows for `filter`. With `index`, `nprobe` makes the
+/// search approximate: an exact one never asks the in-memory index.
+async fn ask_both_surfaces(
+    cell: &mut Cell,
+    stage: &str,
+    asked: &str,
+    filter: Value,
+    want: &[&str],
+    index: bool,
+) {
+    let mut search = json!({"vector": Cell::near_hr1(), "top_k": 10, "filters": filter});
+    if index {
+        search["nprobe"] = json!(4);
+    }
+    let scan = json!({"limit": 10, "filter": filter});
+    for (surface, path, list, body) in [
+        ("search", "search", "results", search),
+        ("scan", "records/scan", "records", scan),
+    ] {
+        let mut got = Cell::ids(
+            cell.rest("POST", &format!("/{TABLE}/{path}"), Some(body))
+                .await,
+            list,
+        );
+        if let Ok(ids) = &mut got {
+            ids.sort();
+        }
+        let want: Vec<String> = want.iter().map(|id| id.to_string()).collect();
+        cell.expect(format!("{stage}/{surface} {asked}"), got, Ok(want));
+    }
+}
+
+// Where a property has the name of a record's own field, the filter reads the property. Each
+// name is read on its own: `eng1` has a property `id` of another value and no property `oid`.
+// Asked again with the in-memory index on, which put the record's value over the property.
+super::cells!(
+    property_named_as_a_field,
+    async |cell| write_a_property_named_id(cell).await,
+    async |cell, stage| ask_property_named_as_a_field(cell, stage, false).await
+);
+super::cells!(
+    @indexed property_named_as_a_field_with_an_index,
+    async |cell| write_a_property_named_id(cell).await,
+    async |cell, stage| ask_property_named_as_a_field(cell, stage, true).await
+);
+
+async fn write_a_property_named_id(cell: &mut Cell) {
+    cell.create().await;
+    let records = [
+        (json!("eng1"), json!({"id": "other", "dept": "eng"})),
+        (json!("eng2"), json!({"dept": "eng"})),
+    ]
+    .into_iter()
+    .map(|(id, props)| json!({"id": id, "vector": Cell::near_hr1(), "props": props}))
+    .collect::<Vec<_>>();
+    let body = Some(json!({"records": records}));
+    let (status, body) = cell
+        .rest("POST", &format!("/{TABLE}/records/batch"), body)
+        .await;
+    assert!(status < 300, "write: {status} {body}");
+}
+
+async fn ask_property_named_as_a_field(cell: &mut Cell, stage: &str, index: bool) {
+    for (asked, field, op, value, want) in [
+        // No property of that name: the record's own field.
+        ("id eq eng2", "id", "eq", "eng2", &["eng2"][..]),
+        ("oid eq eng2", "oid", "eq", "eng2", &["eng2"][..]),
+        // A property of that name: the property.
+        ("id eq other", "id", "eq", "other", &["eng1"][..]),
+        ("id eq eng1", "id", "eq", "eng1", &[][..]),
+        // The other name of the same field has no property here: the record's own field.
+        ("oid eq eng1", "oid", "eq", "eng1", &["eng1"][..]),
+    ] {
+        let filter = json!([{"field": field, "op": op, "value": value}]);
+        ask_both_surfaces(cell, stage, asked, filter, want, index).await;
+    }
+}
+
 /// Id, `price` (declared `float`) and `quantity` (declared `integer`). JSON has one kind
 /// of number, so either column gets whole numbers and fractions. In each half `price` has
 /// its largest number whole, and `quantity` starts with 0 and has its largest a fraction.
@@ -126,42 +344,11 @@ async fn ask_numbers(cell: &mut Cell, stage: &str, halves: usize) {
                 _ => value == bound,
             }
         };
-        let want: Vec<String> = rows.iter().filter(holds).map(|r| r.0.into()).collect();
+        let want: Vec<&str> = rows.iter().filter(holds).map(|r| r.0).collect();
         let asked = format!("{field} {sign} {bound}");
         let filter = json!([{"field": field, "op": op, "value": bound}]);
-        let near = json!({"vector": Cell::near_hr1(), "top_k": 10, "filters": filter});
-        let scan = json!({"limit": 10, "filter": filter});
-        for (surface, path, list, body) in [
-            ("search", "search", "results", near),
-            ("scan", "records/scan", "records", scan),
-        ] {
-            let path = format!("/{TABLE}/{path}");
-            let mut got = Cell::ids(cell.rest("POST", &path, Some(body)).await, list);
-            if let Ok(ids) = &mut got {
-                ids.sort();
-            }
-            cell.expect(format!("{stage}/{surface} {asked}"), got, Ok(want.clone()));
-        }
-        let sql = format!("SELECT oid FROM {TABLE} WHERE {asked} ORDER BY oid");
-        let (status, answer) = cell
-            .rest_v2("POST", "/sql", Some(json!({"query": sql})))
-            .await;
-        let got: Vec<&str> = match answer["rows"].as_array() {
-            Some(rows) => rows.iter().filter_map(|r| r["oid"].as_str()).collect(),
-            None => panic!("{sql}: {status} {answer}"),
-        };
-        let want: Vec<&str> = want.iter().map(String::as_str).collect();
-        cell.expect(format!("{stage}/sql {asked}"), got, want.clone());
-        let answer = pgwire.simple_query(&sql).await;
-        let answer = answer.unwrap_or_else(|e| panic!("{sql}: {}", db_err(&e)));
-        let got: Vec<&str> = answer
-            .iter()
-            .filter_map(|message| match message {
-                SimpleQueryMessage::Row(row) => row.get(0),
-                _ => None,
-            })
-            .collect();
-        cell.expect(format!("{stage}/pgwire {asked}"), got, want);
+        ask_both_surfaces(cell, stage, &asked, filter, &want, false).await;
+        ask_in_sql(cell, &pgwire, stage, &asked, &asked, &want).await;
     }
     // No row lacks a value, whatever its column's copy in a file can hold.
     let sql = format!("SELECT count(*) AS n FROM {TABLE} WHERE price IS NULL OR quantity IS NULL");

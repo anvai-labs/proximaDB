@@ -4112,9 +4112,9 @@ impl SstEngine {
         use std::sync::Arc;
 
         if let Some(filter_expr) = filter_expression
-            && !crate::core::search::sql_value_filter::evaluate_filter_proxima(
+            && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
                 filter_expr,
-                &record.props,
+                record,
             )
         {
             return None;

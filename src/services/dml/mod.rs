@@ -1495,7 +1495,7 @@ enum RowWriteConstraintMode<'a> {
     },
 }
 
-mod collection_columns;
+pub(super) mod collection_columns;
 
 /// DML Service for executing DML statements
 pub struct DmlService {
@@ -6425,7 +6425,7 @@ impl DmlService {
         let stored = match record.props.get(&column.name) {
             Some(ProximaTreeNode::Value(ProximaValue::Null)) => return None,
             Some(ProximaTreeNode::Value(value)) => Cow::Borrowed(value),
-            _ if table_schema.primary_key.first() == Some(&column.name) => {
+            _ if collection_columns::is_the_key(&column.name, table_schema) => {
                 Cow::Owned(ProximaValue::String(record.oid.clone()))
             }
             _ => return None,

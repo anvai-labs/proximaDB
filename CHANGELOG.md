@@ -21,6 +21,13 @@ REST and gRPC too. A binary from before group frames (v0.4.1 and older) cannot r
 Rolling back across this change is unsupported: before upgrading, keep a copy of the data
 directory if you may need the older binary. There is no switch that turns it off.
 
+**Fixed (filters on `id` and `oid`):** a REST search or scan with a filter on one of them answered
+200 with no row, on SST, NOVA and HELIX, before and after a flush. A filter now reads them as it
+reads a property. Where a property has the same name, the filter reads the property
+(TD-FILT-ID-1); with the in-memory index on, that is a change for a property named `id`, over
+which the index held the record's id. A filter on `tenant_id` is not answered over REST yet where the row does not carry
+it; SQL reads the owner of the collection for that column (TD-FILT-ID-3).
+
 **Fixed (SST):** columns declared `integer`, `date` or `timestamp` whose values the chosen encoding
 cannot hold are stored raw, so the flush succeeds. An encoding of integers is used only when
 its result reads back equal.

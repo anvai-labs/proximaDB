@@ -103,13 +103,16 @@ impl TestPgServer {
     }
 
     /// [`start_in_dir`], with the collections' files at `data_url` (an object
-    /// store, for instance); the WAL and the catalog stay in `dir`.
-    pub fn start_in_dir_with_data_url(
+    /// store, for instance); the WAL and the catalog stay in `dir`. `customize`
+    /// is the hook of [`start_with`].
+    pub fn start_in_dir_with_data_url<'a>(
         dir: std::path::PathBuf,
-        data_url: &str,
-    ) -> ServerStart<'_, Self> {
+        data_url: &'a str,
+        customize: impl FnOnce(&mut Config) + 'a,
+    ) -> ServerStart<'a, Self> {
         Box::pin(async move {
             Self::start_in(dir, None, |config| {
+                customize(config);
                 config.storage.storage_locations[0].url = data_url.to_string();
                 // A server refuses to map files that are not on a local disk.
                 config.storage.optimization.enable_mmap &= data_url.starts_with("file://");

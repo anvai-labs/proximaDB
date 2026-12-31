@@ -5,7 +5,8 @@
 //! A collection's schema lists the record itself: who owns it, when it was written, and
 //! `props`, the whole metadata object. The record holds these outside its props, so a
 //! lookup by column name finds nothing there, or a metadata field that has the same name.
-//! This module maps them in both directions.
+//! This module maps them in both directions. [`column_holding`] is the map a scan of stored
+//! rows follows when it skips data by a condition on a column.
 
 use std::collections::HashMap;
 
@@ -36,7 +37,7 @@ pub(super) fn read(
         return None;
     }
     let name = column.name.as_str();
-    if schema.primary_key.first() == Some(&column.name) {
+    if is_the_key(name, schema) {
         return Some(ProximaValue::String(record.oid.clone()));
     }
     // The record's vector is the first vector column. Another one is a metadata field.
@@ -122,6 +123,30 @@ pub(super) fn can_push_down(column: &CatalogColumn, schema: &CatalogTableSchema)
     !SERVER_SET.contains(&column.name.as_str()) || !is_collection(schema)
 }
 
+/// Whether `name` is the name of the key column a table declares. SQL reads the record's id
+/// for it: on a collection always; on a SQL table where the row does not carry the key among
+/// its properties. A column named `id` in a table that declares no key is not one: SQL reads
+/// its value from the row.
+pub(super) fn is_the_key(name: &str, schema: &CatalogTableSchema) -> bool {
+    schema.primary_key.first().map(String::as_str) == Some(name)
+}
+
+/// The stored column whose statistics describe what SQL reads for a column named `name` of
+/// `schema`, or `None` when no stored column does: a scan must then keep every block it
+/// would decide by it.
+///
+/// The record's id column holds the key column a table declares ([`is_the_key`]), and only
+/// where the key is that one column: under a key of several columns the id holds them all
+/// joined, so its statistics do not describe any one of them. Every other column is read from the row's properties, whatever it is named: `id` in a table
+/// that declares no key or beside a key named otherwise, and `created_at`, which is not the
+/// record's creation time. A scan that resolved a name to the record's own column by the
+/// name alone skipped blocks that held matching rows (TD-FILT-ID-1). `read` and the
+/// accessor of predicates in the DML service ask [`is_the_key`] for the same answer.
+pub(in crate::services) fn column_holding(schema: &CatalogTableSchema, name: &str) -> Option<i32> {
+    (schema.primary_key.len() == 1 && is_the_key(name, schema))
+        .then_some(proximadb_block_format::col_id::OID)
+}
+
 /// Whether `name` is a column whose value is kept among the metadata fields: a declared one,
 /// and the copies of the key and the vector.
 fn is_kept_in_props(name: &str, schema: &CatalogTableSchema) -> bool {
@@ -177,5 +202,118 @@ fn object(value: ProximaValue) -> Result<ProximaTree> {
             "column \"props\" of a collection takes a JSON object",
         )
         .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the key column a table declares is the record's id. Every other column is read
+    /// from the row, whatever it is named.
+    #[test]
+    fn only_a_declared_key_column_is_held_by_the_record_s_id() {
+        let mut table = CatalogTableSchema::new("keyless_events");
+        assert_eq!(column_holding(&table, "id"), None);
+        assert_eq!(column_holding(&table, "created_at"), None);
+        assert_eq!(column_holding(&table, "tenant_id"), None);
+
+        table.primary_key = vec!["id".to_string()];
+        assert_eq!(
+            column_holding(&table, "id"),
+            Some(proximadb_block_format::col_id::OID)
+        );
+        assert_eq!(column_holding(&table, "created_at"), None);
+
+        // A collection made over REST declares `oid`; a declared column `id` beside it is a
+        // property.
+        table.primary_key = vec!["oid".to_string()];
+        assert_eq!(
+            column_holding(&table, "oid"),
+            Some(proximadb_block_format::col_id::OID)
+        );
+        assert_eq!(column_holding(&table, "id"), None);
+
+        // Under a key of two columns the record's id is neither of them.
+        table.primary_key = vec!["region".to_string(), "name".to_string()];
+        assert_eq!(column_holding(&table, "region"), None);
+        assert_eq!(column_holding(&table, "name"), None);
+    }
+
+    /// A scan may decide a comparison on the record's id column exactly where SQL reads the
+    /// record's id for the column, for every name that could be read two ways. The row's id
+    /// is `record`; a property under the asked name says `property`, except the key's, which a
+    /// row carries as its id.
+    #[test]
+    fn the_scan_decides_on_the_record_s_id_only_where_sql_reads_it() {
+        use proximadb_catalog::table_properties::{
+            COLLECTION_ID_PROPERTY, COLLECTION_PROVENANCE_PROPERTY, COLLECTION_PROVENANCE_VALUE,
+        };
+        let made = |name: &str, key: Option<&str>, collection: bool| {
+            let mut schema = CatalogTableSchema::new(name)
+                .with_primary_key(key.iter().map(|key| (*key).to_string()).collect());
+            if collection {
+                schema.properties.insert(
+                    COLLECTION_PROVENANCE_PROPERTY.into(),
+                    COLLECTION_PROVENANCE_VALUE.into(),
+                );
+                schema
+                    .properties
+                    .insert(COLLECTION_ID_PROPERTY.into(), "7".into());
+            }
+            schema
+        };
+        let schemas = [
+            ("a table keyed by id", made("a", Some("id"), false)),
+            (
+                "a table keyed by name, with a column id",
+                made("b", Some("name"), false),
+            ),
+            ("a table with no key", made("c", None, false)),
+            ("a collection keyed by oid", made("d", Some("oid"), true)),
+            ("a collection keyed by id", made("e", Some("id"), true)),
+        ];
+        for (what, schema) in &schemas {
+            let key = schema.primary_key.first().map(String::as_str);
+            for name in [
+                "id",
+                "oid",
+                "tenant_id",
+                "created_at",
+                "updated_at",
+                "valid_from",
+                "valid_to",
+                "tier",
+            ] {
+                let column = CatalogColumn::new(0, name, ProximaType::String);
+                for value in [
+                    Some(if key == Some(name) {
+                        "record"
+                    } else {
+                        "property"
+                    }),
+                    None,
+                ] {
+                    let mut record = ProximaRecord::default();
+                    record.oid = "record".into();
+                    if let Some(value) = value {
+                        record.props.insert(
+                            name.into(),
+                            ProximaTreeNode::Value(ProximaValue::String(value.to_string())),
+                        );
+                    }
+                    let read = super::super::DmlService::record_column_value_for_predicate(
+                        &record, &column, schema,
+                    );
+                    let from_the_record = matches!(
+                        read.as_deref(),
+                        Some(ProximaValue::String(value)) if value == "record"
+                    );
+                    let held =
+                        column_holding(schema, name) == Some(proximadb_block_format::col_id::OID);
+                    assert_eq!(held, from_the_record, "{what}: {name}, property {value:?}");
+                }
+            }
+        }
     }
 }
