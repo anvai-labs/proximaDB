@@ -25,7 +25,8 @@ after an embedded upsert of a row that is not yet flushed:
 * an SQL `UPDATE` of that row reads the old copy and writes it back. The embedded write is then gone
   from every read.
 
-The wrong read is the read by id (`live_records`); the scan is right.
+The wrong read is the read by id; the scan is right. The cause, by reading: `live_records`
+answers a live unflushed copy without looking at the segments.
 
 Seen on 31 December 2026 by one test on the SST engine, on develop `e8cb18948` (before TD-ALTERFILL-1's
 change), with no other statement running: a row written over the record API, upserted through the
@@ -37,7 +38,7 @@ By reading only: an `ALTER TABLE` that rewrites the rows puts every row into the
 next flush an embedded upsert of any row is exposed.
 
 The test is kept as `an_update_after_an_embedded_upsert_keeps_it` in
-`src/services/ddl/row_rewrite_tests.rs`, ignored until this is fixed.
+`src/services/ddl/embedded_read_tests.rs`, ignored until this is fixed.
 
 == Acceptance
 

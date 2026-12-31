@@ -3228,6 +3228,8 @@ fn canonical_option_value(value: &str) -> String {
 }
 
 #[cfg(all(test, feature = "axis"))]
+mod embedded_read_tests;
+#[cfg(all(test, feature = "axis"))]
 mod row_rewrite_tests;
 
 #[cfg(test)]

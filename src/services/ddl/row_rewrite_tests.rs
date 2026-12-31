@@ -4,23 +4,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use proximadb_data_model::ProximaValue;
-use proximadb_records::{EmbeddingCell, ProximaRecord, ProximaTreeNode};
 use tokio::sync::{Notify, Semaphore};
 
-use proximadb_runtime::CollectionPort;
-
-use crate::api_handlers::record_ops_service::RecordOpsService;
-use crate::services::bulk_load::{BulkLoadDrainerSink, BulkLoader};
-use crate::services::dml::DmlService;
-use crate::services::operations::vectors::{
-    VectorOperationsService, create_test_service_with_catalog,
-};
+use super::embedded_read_tests::{FedCollection, prop, record};
+use crate::services::DdlService;
 use crate::services::record_store::{
     RowWritesHeld, TableRecordGetRequest, TableRecordGetResponse, TableRecordMutation,
     TableRecordScanRequest, TableRecordScanResponse, TableRecordStore, TableRecordWriteResult,
 };
-use crate::services::{DdlService, DrainerInsertSink, EmbeddedRecord};
 use crate::storage::tenant::context::TenantContext;
 
 /// The record store the server's DDL service is given, with a door before each write of a statement.
@@ -89,109 +80,35 @@ impl TableRecordStore for Door {
     }
 }
 
-fn record(id: &str, c: &str) -> ProximaRecord {
-    let mut record = ProximaRecord {
-        oid: id.to_string(),
-        embeddings: vec![EmbeddingCell::new_fp32(
-            "default",
-            "vector",
-            3,
-            vec![1.0, 0.0, 0.0],
-        )],
-        ..Default::default()
-    };
-    record.props.insert(
-        "c".to_string(),
-        ProximaTreeNode::Value(ProximaValue::String(c.to_string())),
-    );
-    record
-}
-
 /// A table `t` of the default tenant with the row `a`, whose `ALTER TABLE` stops at the
 /// door before it writes.
 struct Table {
-    service: Arc<VectorOperationsService>,
+    fed: FedCollection,
     ddl: Arc<DdlService>,
     door: Arc<Door>,
-    /// SQL statements, past the door.
-    dml: DmlService,
-    collection: String,
-    /// The background embedding writer's way in: a segment of its own, past the log.
-    embedded: BulkLoadDrainerSink,
-    _root: tempfile::TempDir,
+}
+
+impl std::ops::Deref for Table {
+    type Target = FedCollection;
+
+    fn deref(&self) -> &FedCollection {
+        &self.fed
+    }
 }
 
 impl Table {
     async fn with_a_row() -> anyhow::Result<Self> {
-        let (service, root, catalog, collections) = create_test_service_with_catalog().await?;
-        let config = crate::proto::proximadb_v1::CollectionConfig {
-            name: "t".to_string(),
-            dimension: 3,
-            ..Default::default()
-        };
-        let collection = CollectionPort::create_collection(&*collections, config, Some("default"))
-            .await?
-            .id;
-        let loader = BulkLoader::new(
-            Arc::new(RecordOpsService::new(collections, service.clone())),
-            service.clone(),
-            format!("file://{}", root.path().join("data").display()),
-        );
-        let dml = DmlService::new(catalog.clone(), service.clone());
+        let fed = FedCollection::new().await?;
         let door = Arc::new(Door {
             // The store that routes a table to its own, as the server builds it.
-            inner: dml.record_store(),
+            inner: fed.dml.record_store(),
             arrived: Notify::new(),
             open: Semaphore::new(0),
         });
-        let ddl = Arc::new(DdlService::new(catalog).with_record_store(door.clone()));
-        let table = Self {
-            service,
-            ddl,
-            door,
-            dml,
-            collection,
-            embedded: BulkLoadDrainerSink::new(Arc::new(loader)),
-            _root: root,
-        };
+        let ddl = Arc::new(DdlService::new(fed.catalog.clone()).with_record_store(door.clone()));
+        let table = Self { fed, ddl, door };
         table.upsert("a", "old").await?;
         Ok(table)
-    }
-
-    /// A write of the record API, as REST and gRPC make it.
-    async fn upsert(&self, id: &str, c: &str) -> anyhow::Result<()> {
-        self.write(id, &[("c", c)]).await
-    }
-
-    async fn write(&self, id: &str, props: &[(&str, &str)]) -> anyhow::Result<()> {
-        let mut row = record(id, "");
-        for (name, value) in props {
-            row.props.insert(
-                name.to_string(),
-                ProximaTreeNode::Value(ProximaValue::String(value.to_string())),
-            );
-        }
-        let tenant = TenantContext::for_tenant_id("default");
-        let result = self
-            .service
-            .insert_records_with_tenant_context(&self.collection, vec![row], Some(&tenant))
-            .await?;
-        anyhow::ensure!(result.success, "{:?}", result.errors);
-        Ok(())
-    }
-
-    async fn embed(&self, id: &str, c: &str) -> anyhow::Result<()> {
-        let row = EmbeddedRecord {
-            oid: id.to_string(),
-            text: String::new(),
-            vector: vec![1.0, 0.0, 0.0],
-            vector_dim: 3,
-            metadata: [("c".to_string(), c.to_string())].into(),
-            target_precision: None,
-        };
-        self.embedded
-            .insert(&self.collection, "default", vec![row])
-            .await
     }
 
     fn alter(&self, sql: &str) -> tokio::task::JoinHandle<anyhow::Result<()>> {
@@ -205,30 +122,6 @@ impl Table {
             ddl.execute_scoped(statement, Some("default")).await?;
             Ok(())
         })
-    }
-
-    async fn scanned(&self, id: &str) -> anyhow::Result<ProximaRecord> {
-        self.service
-            .list_all_records_by_id(&self.collection, None)
-            .await?
-            .into_iter()
-            .find(|record| record.oid == id)
-            .ok_or_else(|| anyhow::anyhow!("no row {id}"))
-    }
-
-    async fn row(&self, id: &str) -> anyhow::Result<ProximaRecord> {
-        self.service
-            .vector(&self.collection, id, false, true)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("no row {id}"))
-    }
-}
-
-fn prop(record: &ProximaRecord, name: &str) -> Option<String> {
-    match record.props.get(name) {
-        Some(ProximaTreeNode::Value(ProximaValue::String(text))) => Some(text.clone()),
-        Some(ProximaTreeNode::Value(value)) => Some(format!("{value:?}")),
-        _ => None,
     }
 }
 
@@ -300,34 +193,6 @@ async fn an_embedded_row_that_waited_for_the_fill_is_read_after_it() -> anyhow::
         Some("new"),
         "an acknowledged update is there"
     );
-    Ok(())
-}
-
-/// No `ALTER` runs beside anything here: a read by key answers the log's unflushed copy
-/// over the segment the embedding writer wrote later, and an `UPDATE` writes that copy back.
-#[tokio::test]
-#[ignore = "TD-EMBEDREAD-1: a read by key misses the embedding writer's copy of an unflushed row"]
-async fn an_update_after_an_embedded_upsert_keeps_it() -> anyhow::Result<()> {
-    let table = Table::with_a_row().await?;
-    table.door.open.add_permits(Semaphore::MAX_PERMITS / 2);
-    tokio::time::timeout(LIMIT, table.alter("ALTER TABLE t ADD COLUMN d TEXT")).await???;
-    table.embed("a", "new").await?;
-
-    let update = "UPDATE t SET d = 'x' WHERE oid = 'a'";
-    let statement = crate::query::sql_frontend::SqlFrontendParser::new()
-        .parse_dml(update)?
-        .ok_or_else(|| anyhow::anyhow!("not a statement"))?;
-    let tenant = TenantContext::for_tenant_id("default");
-    table.dml.execute_scoped(statement, Some(&tenant)).await?;
-
-    let row = table.scanned("a").await?;
-    assert_eq!(prop(&row, "d").as_deref(), Some("x"));
-    assert_eq!(
-        prop(&row, "c").as_deref(),
-        Some("new"),
-        "the embedded write is there after an UPDATE of another column"
-    );
-    assert_eq!(prop(&table.row("a").await?, "c").as_deref(), Some("new"));
     Ok(())
 }
 
