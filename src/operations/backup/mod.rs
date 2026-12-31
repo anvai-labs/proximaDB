@@ -17,15 +17,16 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 use crate::storage::persistence::filesystem::caching_filesystem::UnifiedCachingFilesystem;
-use crate::storage::persistence::write_ahead_log::wal_operations::UnifiedWALWriter;
+use crate::storage::persistence::write_ahead_log::wal_operations::SharedWalWriter;
 
 /// Backup manager for creating incremental snapshots
 #[allow(dead_code)]
 pub struct BackupManager {
     /// Base path for backup storage
     base_path: PathBuf,
-    /// WAL writer for checkpointing
-    wal_writer: Arc<tokio::sync::Mutex<Option<UnifiedWALWriter>>>,
+    /// The log, for checkpointing. Every writer holds it: writers that arrive while a flush
+    /// runs share the next one.
+    wal_writer: Option<SharedWalWriter>,
     /// Storage filesystem for data file access
     storage: Arc<UnifiedCachingFilesystem>,
     /// Backup configuration
@@ -161,7 +162,7 @@ impl BackupManager {
     /// Create a new backup manager
     pub fn new(
         base_path: &Path,
-        wal_writer: Arc<tokio::sync::Mutex<Option<UnifiedWALWriter>>>,
+        wal_writer: Option<SharedWalWriter>,
         storage: Arc<UnifiedCachingFilesystem>,
         config: BackupConfig,
     ) -> Result<Self> {
@@ -287,7 +288,7 @@ impl BackupManager {
 
     /// Flush WAL to get consistent LSN for backup
     async fn flush_wal_for_backup(&self) -> Result<(u64, u64)> {
-        if self.wal_writer.lock().await.is_some() {
+        if self.wal_writer.is_some() {
             // For now, use a dummy LSN range since current_lsn() doesn't exist
             // In production, this would query the WAL for its current position
             let current_lsn = 0u64;
@@ -650,37 +651,28 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    #[tokio::test]
-    async fn test_backup_manager_creation() -> Result<()> {
-        let temp_dir = TempDir::new()
-            .map_err(|e| anyhow::anyhow!("Failed to create temp directory: {}", e))
-            .expect("Failed to create temp directory for test");
-        let base_path = temp_dir.path();
-        let wal_writer = Arc::new(tokio::sync::Mutex::new(None));
+    /// A backup manager on a folder of its own, and the folder.
+    async fn manager() -> Result<(TempDir, BackupManager)> {
+        let folder = TempDir::new()
+            .map_err(|e| anyhow::anyhow!("Failed to create temp directory: {}", e))?;
+        let base_path = folder.path();
         let storage = UnifiedCachingFilesystem::new_local(base_path)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to create UnifiedCachingFilesystem: {}", e))?;
-        let config = BackupConfig::default();
+        let manager = BackupManager::new(base_path, None, storage, BackupConfig::default())
+            .map_err(|e| anyhow::anyhow!("Failed to create BackupManager: {}", e))?;
+        Ok((folder, manager))
+    }
 
-        let backup_manager = BackupManager::new(base_path, wal_writer, storage, config);
-        assert!(backup_manager.is_ok());
+    #[tokio::test]
+    async fn test_backup_manager_creation() -> Result<()> {
+        assert!(manager().await.is_ok());
         Ok(())
     }
 
     #[tokio::test]
     async fn test_generate_backup_id() -> Result<()> {
-        let temp_dir = TempDir::new()
-            .map_err(|e| anyhow::anyhow!("Failed to create temp directory: {}", e))
-            .expect("Failed to create temp directory for test");
-        let base_path = temp_dir.path();
-        let wal_writer = Arc::new(tokio::sync::Mutex::new(None));
-        let storage = UnifiedCachingFilesystem::new_local(base_path)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to create UnifiedCachingFilesystem: {}", e))?;
-        let config = BackupConfig::default();
-
-        let backup_manager = BackupManager::new(base_path, wal_writer, storage, config)
-            .map_err(|e| anyhow::anyhow!("Failed to create BackupManager: {}", e))?;
+        let (_folder, backup_manager) = manager().await?;
 
         let id1 = backup_manager.generate_backup_id();
         let id2 = backup_manager.generate_backup_id();
@@ -693,18 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_calculate_checksum() -> Result<()> {
-        let temp_dir = TempDir::new()
-            .map_err(|e| anyhow::anyhow!("Failed to create temp directory: {}", e))
-            .expect("Failed to create temp directory for test");
-        let base_path = temp_dir.path();
-        let wal_writer = Arc::new(tokio::sync::Mutex::new(None));
-        let storage = UnifiedCachingFilesystem::new_local(base_path)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to create UnifiedCachingFilesystem: {}", e))?;
-        let config = BackupConfig::default();
-
-        let backup_manager = BackupManager::new(base_path, wal_writer, storage, config)
-            .map_err(|e| anyhow::anyhow!("Failed to create BackupManager: {}", e))?;
+        let (_folder, backup_manager) = manager().await?;
 
         let data = b"Hello, World!";
         let checksum1 = backup_manager.calculate_checksum(data);
@@ -717,18 +698,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_find_latest_backup_none() -> Result<()> {
-        let temp_dir = TempDir::new()
-            .map_err(|e| anyhow::anyhow!("Failed to create temp directory: {}", e))
-            .expect("Failed to create temp directory for test");
-        let base_path = temp_dir.path();
-        let wal_writer = Arc::new(tokio::sync::Mutex::new(None));
-        let storage = UnifiedCachingFilesystem::new_local(base_path)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to create UnifiedCachingFilesystem: {}", e))?;
-        let config = BackupConfig::default();
-
-        let backup_manager = BackupManager::new(base_path, wal_writer, storage, config)
-            .map_err(|e| anyhow::anyhow!("Failed to create BackupManager: {}", e))?;
+        let (_folder, backup_manager) = manager().await?;
 
         let latest = backup_manager
             .find_latest_backup()
@@ -740,18 +710,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_backups_empty() -> Result<()> {
-        let temp_dir = TempDir::new()
-            .map_err(|e| anyhow::anyhow!("Failed to create temp directory: {}", e))
-            .expect("Failed to create temp directory for test");
-        let base_path = temp_dir.path();
-        let wal_writer = Arc::new(tokio::sync::Mutex::new(None));
-        let storage = UnifiedCachingFilesystem::new_local(base_path)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to create UnifiedCachingFilesystem: {}", e))?;
-        let config = BackupConfig::default();
-
-        let backup_manager = BackupManager::new(base_path, wal_writer, storage, config)
-            .map_err(|e| anyhow::anyhow!("Failed to create BackupManager: {}", e))?;
+        let (_folder, backup_manager) = manager().await?;
 
         let backups = backup_manager
             .list_backups()

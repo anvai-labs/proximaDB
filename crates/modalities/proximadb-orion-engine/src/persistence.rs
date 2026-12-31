@@ -270,7 +270,10 @@ pub struct OrionPersistence {
     /// root as the unified WAL writer), so it never names the concrete writer
     /// or the unified operation type — a prerequisite for extracting ORION into
     /// its own crate without a cyclic dependency on the root storage layer.
-    wal_writer: Option<Arc<tokio::sync::Mutex<dyn proximadb_storage_ports::GraphWalPort>>>,
+    ///
+    /// Many tasks call it at once, and none holds a lock of its own across a
+    /// flush: writers that arrive while a flush runs share the next one.
+    wal_writer: Option<Arc<dyn proximadb_storage_ports::GraphWalPort>>,
 
     /// WAL reader for recovery. The engine replays through the
     /// [`GraphWalReaderPort`] dependency-inversion port (injected by the
@@ -285,6 +288,13 @@ pub struct OrionPersistence {
 
     /// Snapshot configuration
     max_snapshots: usize,
+}
+
+/// The error of a write to the log that did not succeed.
+fn log_write_failed<E: std::fmt::Display>(error: E) -> ProximaDBError {
+    ProximaDBError::Storage(proximadb_kernel::error::StorageError::Serialization(
+        error.to_string(),
+    ))
 }
 
 impl std::fmt::Debug for OrionPersistence {
@@ -875,8 +885,6 @@ impl OrionPersistence {
             use proximadb_graph_model::MarkerKind;
 
             wal_writer
-                .lock()
-                .await
                 .append_graph_marker(MarkerKind::CanonicalEmission(lsn))
                 .await
                 .map_err(|e| {
@@ -884,9 +892,7 @@ impl OrionPersistence {
                         lsn, error = ?e,
                         "canonical-emission marker WAL append failed"
                     );
-                    ProximaDBError::Storage(proximadb_kernel::error::StorageError::Serialization(
-                        e.to_string(),
-                    ))
+                    log_write_failed(e)
                 })?;
             tracing::debug!(lsn, "canonical-emission marker appended to engine WAL");
         }
@@ -914,8 +920,6 @@ impl OrionPersistence {
     pub async fn truncate_wal_through_checkpoint(&self, checkpoint_lsn: u64) -> Result<u64> {
         if let Some(ref wal_writer) = self.wal_writer {
             let reclaimed = wal_writer
-                .lock()
-                .await
                 .truncate_through_canonical_marker(checkpoint_lsn)
                 .await
                 .map_err(|e| {
@@ -923,9 +927,7 @@ impl OrionPersistence {
                         checkpoint_lsn, error = ?e,
                         "engine WAL truncation through checkpoint failed"
                     );
-                    ProximaDBError::Storage(proximadb_kernel::error::StorageError::Serialization(
-                        e.to_string(),
-                    ))
+                    log_write_failed(e)
                 })?;
             self.last_truncate_reclaimed
                 .store(reclaimed, std::sync::atomic::Ordering::Relaxed);
@@ -941,221 +943,140 @@ impl OrionPersistence {
         Ok(0)
     }
 
-    /// Write node operation to WAL
-    pub async fn write_node_operation(&self, node: Node) -> Result<()> {
+    /// Put `graph_op` in the log and give the writer's turn back with it. `None` when nothing
+    /// was written: this engine is replaying its log, or has no log.
+    ///
+    /// The turn is the caller's until the change the operation stands for is made (`LogTurn`).
+    async fn logged(
+        &self,
+        graph_op: GraphOperation,
+        what: &str,
+    ) -> Result<Option<Box<dyn proximadb_storage_ports::LogTurn>>> {
         if self.is_replaying() {
-            return Ok(());
+            return Ok(None);
         }
-        if let Some(ref wal_writer) = self.wal_writer {
-            tracing::debug!("Writing node operation to WAL for node: {}", node.id);
+        let Some(wal_writer) = &self.wal_writer else {
+            tracing::warn!("No WAL writer available: {what} is not persisted!");
+            return Ok(None);
+        };
+        tracing::debug!("Writing {what} to the WAL");
+        let (_, turn) = wal_writer.append_graph_op(graph_op).await.map_err(|e| {
+            tracing::error!("WAL append failed for {what}: {:?}", e);
+            log_write_failed(e)
+        })?;
+        tracing::debug!("{what} is in the WAL");
+        Ok(Some(turn))
+    }
 
-            let graph_op = GraphOperation::CreateNode {
+    /// Write node operation to WAL
+    pub async fn write_node_operation(
+        &self,
+        node: Node,
+    ) -> Result<Option<Box<dyn proximadb_storage_ports::LogTurn>>> {
+        let what = format!("node {}", node.id);
+        self.logged(
+            GraphOperation::CreateNode {
                 graph_id: self.graph_id.clone(),
                 node,
-            };
-
-            wal_writer
-                .lock()
-                .await
-                .append_graph_op(graph_op)
-                .await
-                .map_err(|e| {
-                    tracing::error!("WAL append failed: {:?}", e);
-                    ProximaDBError::Storage(proximadb_kernel::error::StorageError::Serialization(
-                        e.to_string(),
-                    ))
-                })?;
-
-            tracing::debug!("WAL write completed successfully");
-        } else {
-            tracing::warn!("No WAL writer available - operations will not be persisted!");
-        }
-
-        Ok(())
+            },
+            &what,
+        )
+        .await
     }
 
     /// Write edge operation to WAL
-    pub async fn write_edge_operation(&self, edge: Edge) -> Result<()> {
-        if self.is_replaying() {
-            return Ok(());
-        }
-        if let Some(ref wal_writer) = self.wal_writer {
-            let graph_op = GraphOperation::CreateEdge {
+    pub async fn write_edge_operation(
+        &self,
+        edge: Edge,
+    ) -> Result<Option<Box<dyn proximadb_storage_ports::LogTurn>>> {
+        let what = format!("edge {}", edge.id);
+        self.logged(
+            GraphOperation::CreateEdge {
                 graph_id: self.graph_id.clone(),
                 edge,
-            };
-
-            wal_writer
-                .lock()
-                .await
-                .append_graph_op(graph_op)
-                .await
-                .map_err(|e| {
-                    ProximaDBError::Storage(proximadb_kernel::error::StorageError::Serialization(
-                        e.to_string(),
-                    ))
-                })?;
-        }
-
-        Ok(())
+            },
+            &what,
+        )
+        .await
     }
 
     /// Write a batch of edge operations to WAL in a single record
-    pub async fn write_edge_batch_operation(&self, edges: &[Edge]) -> Result<()> {
-        if self.is_replaying() {
-            return Ok(());
-        }
+    pub async fn write_edge_batch_operation(
+        &self,
+        edges: &[Edge],
+    ) -> Result<Option<Box<dyn proximadb_storage_ports::LogTurn>>> {
         if edges.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-
-        if let Some(ref wal_writer) = self.wal_writer {
-            // Wrap all CreateEdge operations in a single batch GraphOp to reduce WAL traffic
-            let batch = GraphOperation::BatchOperation {
-                operations: edges
-                    .iter()
-                    .cloned()
-                    .map(|edge| GraphOperation::CreateEdge {
-                        graph_id: self.graph_id.clone(),
-                        edge,
-                    })
-                    .collect(),
-            };
-
-            wal_writer
-                .lock()
-                .await
-                .append_graph_op(batch)
-                .await
-                .map_err(|e| {
-                    ProximaDBError::Storage(proximadb_kernel::error::StorageError::Serialization(
-                        e.to_string(),
-                    ))
-                })?;
-        }
-
-        Ok(())
+        // Wrap all CreateEdge operations in a single batch GraphOp to reduce WAL traffic
+        let batch = GraphOperation::BatchOperation {
+            operations: edges
+                .iter()
+                .cloned()
+                .map(|edge| GraphOperation::CreateEdge {
+                    graph_id: self.graph_id.clone(),
+                    edge,
+                })
+                .collect(),
+        };
+        self.logged(batch, "a batch of edges").await
     }
 
     /// Write a batch of node operations to WAL in a single record
-    pub async fn write_node_batch_operation(&self, nodes: &[Node]) -> Result<()> {
-        if self.is_replaying() {
-            return Ok(());
-        }
+    pub async fn write_node_batch_operation(
+        &self,
+        nodes: &[Node],
+    ) -> Result<Option<Box<dyn proximadb_storage_ports::LogTurn>>> {
         if nodes.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-
-        if let Some(ref wal_writer) = self.wal_writer {
-            // Wrap all CreateNode operations in a single batch GraphOp to reduce WAL traffic
-            let batch = GraphOperation::BatchOperation {
-                operations: nodes
-                    .iter()
-                    .cloned()
-                    .map(|node| GraphOperation::CreateNode {
-                        graph_id: self.graph_id.clone(),
-                        node,
-                    })
-                    .collect(),
-            };
-
-            wal_writer
-                .lock()
-                .await
-                .append_graph_op(batch)
-                .await
-                .map_err(|e| {
-                    ProximaDBError::Storage(proximadb_kernel::error::StorageError::Serialization(
-                        e.to_string(),
-                    ))
-                })?;
-        }
-
-        Ok(())
+        // Wrap all CreateNode operations in a single batch GraphOp to reduce WAL traffic
+        let batch = GraphOperation::BatchOperation {
+            operations: nodes
+                .iter()
+                .cloned()
+                .map(|node| GraphOperation::CreateNode {
+                    graph_id: self.graph_id.clone(),
+                    node,
+                })
+                .collect(),
+        };
+        self.logged(batch, "a batch of nodes").await
     }
 
     /// Write node update operation to WAL
-    /// For updates, we write the full updated node (upsert semantic)
-    pub async fn write_update_node_operation(&self, node: Node) -> Result<()> {
-        if self.is_replaying() {
-            return Ok(());
-        }
-        if let Some(ref wal_writer) = self.wal_writer {
-            tracing::debug!("Writing update node operation to WAL for node: {}", node.id);
-
-            // Use CreateNode with upsert semantic - during recovery, this will overwrite existing node
-            let graph_op = GraphOperation::CreateNode {
-                graph_id: self.graph_id.clone(),
-                node,
-            };
-
-            wal_writer
-                .lock()
-                .await
-                .append_graph_op(graph_op)
-                .await
-                .map_err(|e| {
-                    tracing::error!("WAL append failed for update node: {:?}", e);
-                    ProximaDBError::Storage(proximadb_kernel::error::StorageError::Serialization(
-                        e.to_string(),
-                    ))
-                })?;
-
-            tracing::debug!("Update node WAL write completed");
-        } else {
-            tracing::warn!(
-                "No WAL writer available - update node operation will not be persisted!"
-            );
-        }
-
-        Ok(())
+    /// For updates, we write the full updated node (upsert semantic): a replay applies it as
+    /// CreateNode and overwrites the existing node
+    pub async fn write_update_node_operation(
+        &self,
+        node: Node,
+    ) -> Result<Option<Box<dyn proximadb_storage_ports::LogTurn>>> {
+        self.write_node_operation(node).await
     }
 
     /// Write node delete operation to WAL
-    pub async fn write_delete_node_operation(&self, node_id: &NodeId) -> Result<()> {
-        if self.is_replaying() {
-            return Ok(());
-        }
-        if let Some(ref wal_writer) = self.wal_writer {
-            tracing::debug!("Writing delete node operation to WAL for node: {}", node_id);
-
-            let graph_op = GraphOperation::DeleteNode {
+    pub async fn write_delete_node_operation(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<Option<Box<dyn proximadb_storage_ports::LogTurn>>> {
+        self.logged(
+            GraphOperation::DeleteNode {
                 graph_id: self.graph_id.clone(),
                 node_id: node_id.clone(),
-            };
-
-            wal_writer
-                .lock()
-                .await
-                .append_graph_op(graph_op)
-                .await
-                .map_err(|e| {
-                    tracing::error!("WAL append failed for delete node: {:?}", e);
-                    ProximaDBError::Storage(proximadb_kernel::error::StorageError::Serialization(
-                        e.to_string(),
-                    ))
-                })?;
-
-            tracing::debug!("Delete node WAL write completed");
-        } else {
-            tracing::warn!(
-                "No WAL writer available - delete node operation will not be persisted!"
-            );
-        }
-
-        Ok(())
+            },
+            &format!("the delete of node {node_id}"),
+        )
+        .await
     }
 
     /// Write edge update operation to WAL: the old edge goes and the new one comes, in one
     /// frame. A replay leaves out a `CreateEdge` for an edge that is there.
-    pub async fn write_update_edge_operation(&self, edge: &Edge) -> Result<()> {
-        if self.is_replaying() {
-            return Ok(());
-        }
-        if let Some(ref wal_writer) = self.wal_writer {
-            tracing::debug!("Writing update edge operation to WAL for edge: {}", edge.id);
-
-            let graph_op = GraphOperation::BatchOperation {
+    pub async fn write_update_edge_operation(
+        &self,
+        edge: &Edge,
+    ) -> Result<Option<Box<dyn proximadb_storage_ports::LogTurn>>> {
+        self.logged(
+            GraphOperation::BatchOperation {
                 operations: vec![
                     GraphOperation::DeleteEdge {
                         graph_id: self.graph_id.clone(),
@@ -1166,81 +1087,41 @@ impl OrionPersistence {
                         edge: edge.clone(),
                     },
                 ],
-            };
-
-            wal_writer
-                .lock()
-                .await
-                .append_graph_op(graph_op)
-                .await
-                .map_err(|e| {
-                    tracing::error!("WAL append failed for update edge: {:?}", e);
-                    ProximaDBError::Storage(proximadb_kernel::error::StorageError::Serialization(
-                        e.to_string(),
-                    ))
-                })?;
-
-            tracing::debug!("Update edge WAL write completed");
-        } else {
-            tracing::warn!(
-                "No WAL writer available - update edge operation will not be persisted!"
-            );
-        }
-
-        Ok(())
+            },
+            &format!("the update of edge {}", edge.id),
+        )
+        .await
     }
 
     /// Write edge delete operation to WAL
-    pub async fn write_delete_edge_operation(&self, edge_id: &EdgeId) -> Result<()> {
-        if self.is_replaying() {
-            return Ok(());
-        }
-        if let Some(ref wal_writer) = self.wal_writer {
-            tracing::debug!("Writing delete edge operation to WAL for edge: {}", edge_id);
-
-            let graph_op = GraphOperation::DeleteEdge {
+    pub async fn write_delete_edge_operation(
+        &self,
+        edge_id: &EdgeId,
+    ) -> Result<Option<Box<dyn proximadb_storage_ports::LogTurn>>> {
+        self.logged(
+            GraphOperation::DeleteEdge {
                 graph_id: self.graph_id.clone(),
                 edge_id: edge_id.clone(),
-            };
-
-            wal_writer
-                .lock()
-                .await
-                .append_graph_op(graph_op)
-                .await
-                .map_err(|e| {
-                    tracing::error!("WAL append failed for delete edge: {:?}", e);
-                    ProximaDBError::Storage(proximadb_kernel::error::StorageError::Serialization(
-                        e.to_string(),
-                    ))
-                })?;
-
-            tracing::debug!("Delete edge WAL write completed");
-        } else {
-            tracing::warn!(
-                "No WAL writer available - delete edge operation will not be persisted!"
-            );
-        }
-
-        Ok(())
+            },
+            &format!("the delete of edge {edge_id}"),
+        )
+        .await
     }
 
     /// Log a generic graph operation to WAL
-    pub async fn log_operation(&self, op: GraphOperation) -> Result<()> {
+    pub async fn log_operation(
+        &self,
+        op: GraphOperation,
+    ) -> Result<Option<Box<dyn proximadb_storage_ports::LogTurn>>> {
         if let Some(ref wal_writer) = self.wal_writer {
-            wal_writer
-                .lock()
-                .await
+            let (_, turn) = wal_writer
                 .append_graph_op(op)
                 .await
-                .map_err(|e| {
-                    ProximaDBError::Storage(proximadb_kernel::error::StorageError::Serialization(
-                        e.to_string(),
-                    ))
-                })?;
+                .map_err(log_write_failed)?;
+            return Ok(Some(turn));
         }
 
-        Ok(())
+        Ok(None)
     }
 
     /// Replay WAL operations from all segments.

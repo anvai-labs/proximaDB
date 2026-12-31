@@ -308,7 +308,7 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
     (
         'RecordRoutePort::ensure_collection',
         'src/storage/document/service.rs',
-        'create_collection',
+        'create_collection_to_end',
         'route',
     ): ('stamped', "the scoped key's tenant: a named tenant is stamped, a bare key is the default tenant's"),
     (
@@ -320,7 +320,7 @@ CLASSIFIED: dict[tuple[str, str, str, str], tuple[str, str]] = {
     (
         'DocumentService::ensure_or_create_collection',
         'src/storage/document/service.rs',
-        'insert_document_record',
+        'insert_document_record_to_end',
         'self',
     ): ('stamped', 'first write under a tenant-scoped key'),
     (
@@ -535,7 +535,7 @@ NOT_A_CREATION_PATH: dict[tuple[str, str, str, str], str] = {
     (
         'Catalog::create_index',
         'src/storage/document/service.rs',
-        'create_collection',
+        'create_collection_to_end',
         'self.index_manager',
     ): "the document service's own index manager (document indexes), not a catalog index",
     (

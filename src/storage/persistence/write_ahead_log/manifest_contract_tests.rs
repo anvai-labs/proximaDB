@@ -1,7 +1,10 @@
 // Copyright (C) 2026 ProximaDB
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::metrics::provider_meter::IoTraceProviderMeterSink;
+use proximadb_io_trace::io_trace::{IoTrace, ScopeOwner};
+use proximadb_object_store::provider_meter::ProviderMeterSink;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -18,6 +21,7 @@ use super::serialization::SerializationFormat;
 use crate::storage::persistence::filesystem::{
     FilesystemFactory, test_object_store::TestObjectStore,
 };
+use proximadb_storage_filesystem_types::FileSystem;
 
 const WAL: &str = "s3://manifest-contract/wal";
 
@@ -122,6 +126,198 @@ forward_filesystem_impl! {
     }
 }
 
+/// A door in front of a store for the frames of a log (TD-WAL-9). It counts each flush, holds
+/// the next one at the door until the test opens it, and can make that one fail when the test
+/// asks. It keeps what came to it, in order, so a test can tell what went first.
+///
+/// A flush of frames is an append, or a write of a segment that is not empty. The empty file a
+/// segment starts as is not one.
+#[derive(Debug)]
+pub(crate) struct FlushDoor {
+    owners: Mutex<Vec<Option<ScopeOwner>>>,
+    inner: Arc<dyn FileSystem>,
+    /// The flushes that began.
+    flushes: AtomicUsize,
+    door: Mutex<Shut>,
+    /// Tells the test that a flush arrived at the door.
+    arrivals: tokio::sync::watch::Sender<u64>,
+
+    /// What came to the door, in order: `flush` for a flush of frames, `list` for a listing.
+    events: Mutex<Vec<&'static str>>,
+}
+
+#[derive(Debug, Default)]
+struct Shut {
+    /// The next flush to arrive waits at the door.
+    shut: bool,
+    /// The flush that waits at the door now. A flush begins only when the one before it has
+    /// ended, so there is never a second one.
+    waiting: Option<Waiting>,
+}
+
+#[derive(Debug, Default)]
+struct Waiting {
+    /// The test opened the door.
+    open: bool,
+    /// The test asked that this flush fail.
+    fails: bool,
+}
+
+impl FlushDoor {
+    pub(crate) fn new(inner: Arc<dyn FileSystem>) -> Arc<Self> {
+        Arc::new(Self {
+            owners: Mutex::default(),
+            inner,
+            flushes: AtomicUsize::new(0),
+            door: Mutex::default(),
+            arrivals: tokio::sync::watch::channel(0).0,
+            events: Mutex::default(),
+        })
+    }
+
+    /// The next flush to arrive waits at the door until [`Self::open`].
+    pub(crate) fn shut(&self) {
+        self.door.lock().expect("door").shut = true;
+    }
+
+    /// Waits until a flush waits at the door.
+    pub(crate) async fn held(&self) {
+        let mut arrivals = self.arrivals.subscribe();
+        loop {
+            if self.door.lock().expect("door").waiting.is_some() {
+                return;
+            }
+            if arrivals.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The flush that waits at the door fails when it goes through.
+    pub(super) fn fail_the_waiting(&self) {
+        let mut door = self.door.lock().expect("door");
+        let waiting = door.waiting.as_mut().expect("no flush waits at the door");
+        waiting.fails = true;
+    }
+
+    /// Let the flush that waits at the door through.
+    pub(crate) fn open(&self) {
+        let mut door = self.door.lock().expect("door");
+        if let Some(waiting) = &mut door.waiting {
+            waiting.open = true;
+        }
+        drop(door);
+        self.arrivals.send_modify(|arrivals| *arrivals += 1);
+    }
+
+    /// The flushes that began.
+    /// Whom the provider meter would charge for each flush, in the order of the flushes.
+    pub(crate) fn owners(&self) -> Vec<Option<ScopeOwner>> {
+        self.owners.lock().expect("owners").clone()
+    }
+
+    /// A factory whose `file` backend is the disk of `wal` behind a door, and the door.
+    pub(crate) async fn over_disk(
+        wal: &str,
+    ) -> anyhow::Result<(Arc<FilesystemFactory>, Arc<FlushDoor>)> {
+        let mut filesystem = FilesystemFactory::create(Default::default()).await?;
+        let door = FlushDoor::new(filesystem.get_filesystem(wal)?);
+        filesystem.register_test_backend("file", door.clone());
+        Ok((Arc::new(filesystem), door))
+    }
+
+    pub(crate) fn flushes(&self) -> usize {
+        self.flushes.load(Ordering::SeqCst)
+    }
+
+    /// What came to the door, in order.
+    pub(super) fn events(&self) -> Vec<&'static str> {
+        self.events.lock().expect("events").clone()
+    }
+
+    /// A flush began. Whether it waits at the door, where the test is told so.
+    fn stop_at_the_door(&self) -> bool {
+        let mut door = self.door.lock().expect("door");
+        if !std::mem::take(&mut door.shut) {
+            return false;
+        }
+        door.waiting = Some(Waiting::default());
+        drop(door);
+        self.arrivals.send_modify(|arrivals| *arrivals += 1);
+        true
+    }
+
+    /// Whether the flush at the door may go through.
+    fn opened(&self) -> bool {
+        self.door
+            .lock()
+            .expect("door")
+            .waiting
+            .as_ref()
+            .is_none_or(|waiting| waiting.open)
+    }
+
+    async fn arrive(&self) -> FsResult<()> {
+        let charged = IoTraceProviderMeterSink
+            .capture()
+            .and_then(|owner| owner.downcast::<IoTrace>())
+            .and_then(|trace| trace.provider_owner().cloned());
+        self.owners.lock().expect("owners").push(charged);
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+        self.events.lock().expect("events").push("flush");
+        if !self.stop_at_the_door() {
+            return Ok(());
+        }
+        let mut arrivals = self.arrivals.subscribe();
+        while !self.opened() {
+            if arrivals.changed().await.is_err() {
+                return Err(FilesystemError::Network(
+                    "the door of the log went away".to_string(),
+                ));
+            }
+        }
+        let fails = {
+            let mut door = self.door.lock().expect("door");
+            door.waiting.take().is_some_and(|waiting| waiting.fails)
+        };
+        if fails {
+            return Err(FilesystemError::Network(
+                "the flush that waited at the door failed".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+forward_filesystem_impl! {
+    impl FileSystem for FlushDoor => inner;
+    forward [
+        as_any, filesystem_type, supports_mmap, range_coalesce_policy, read, read_range,
+        read_ranges, get_mmap, supports_bounded_local_file_write, supports_append,
+        supports_conditional_replace, exists, metadata, publish_immutable_file,
+        write_local_file, write_if_absent, compare_exchange, delete, create_dir, create_dir_all,
+        remove_dir_all, copy, copy_with_options, move_file, sync, sync_file, sync_data, open_file,
+    ];
+    {
+        async fn list(&self, path: &str) -> FsResult<Vec<DirEntry>> {
+            self.events.lock().expect("events").push("list");
+            self.inner.list(path).await
+        }
+
+        async fn write(&self, path: &str, bytes: &[u8], opts: Option<FileOptions>) -> FsResult<()> {
+            if !bytes.is_empty() {
+                self.arrive().await?;
+            }
+            self.inner.write(path, bytes, opts).await
+        }
+
+        async fn append(&self, path: &str, bytes: &[u8]) -> FsResult<()> {
+            self.arrive().await?;
+            self.inner.append(path, bytes).await
+        }
+    }
+}
+
 pub(super) struct Fixture {
     pub(super) store: Arc<ManifestTestStore>,
     pub(super) filesystem: Arc<FilesystemFactory>,
@@ -140,6 +336,14 @@ impl Fixture {
             store,
             filesystem: Arc::new(filesystem),
         })
+    }
+
+    /// A factory whose `s3` backend is this fixture's store behind a [`FlushDoor`], and the door.
+    pub(super) async fn behind_a_door(&self) -> Result<(Arc<FlushDoor>, Arc<FilesystemFactory>)> {
+        let door = FlushDoor::new(self.store.clone());
+        let mut filesystem = FilesystemFactory::create(Default::default()).await?;
+        filesystem.register_test_backend("s3", door.clone());
+        Ok((door, Arc::new(filesystem)))
     }
 
     async fn open(&self) -> Result<Arc<GlobalManifestService>> {

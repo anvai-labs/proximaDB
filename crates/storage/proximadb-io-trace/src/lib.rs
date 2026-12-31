@@ -34,3 +34,6 @@ pub mod trace_fingerprint;
 pub mod trace_retention;
 /// Trace sampling policy — LLD-anchored down-sampling by tier + load.
 pub mod trace_sampling;
+
+/// A store's write runs to its end whether or not its caller still waits.
+pub mod write_tasks;

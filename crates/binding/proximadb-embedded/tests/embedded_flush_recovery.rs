@@ -612,7 +612,7 @@ fn cold_read_recall_survives_flush_and_reopen() {
 /// Graph data must survive a close/reopen cycle in the in-process engine.
 ///
 /// Graph writes go through another log than the vectors of the test above. Each is durable
-/// in it before it answers success (`UnifiedWALWriter::append_durable`).
+/// in it before it answers success (`SharedWalWriter::append_durable`).
 ///
 /// Deliberately asserts through a REOPEN rather than in-memory stats: only a
 /// reopen can tell durability from bookkeeping.

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::metrics::collectors::DocumentMetricsCollector;
@@ -23,7 +23,7 @@ use crate::proto::proximadb_v1::{
     DocumentCollectionConfig, DocumentFilter, DocumentUpdate, SqlObject, SqlValue, UpdateOperation,
 };
 use crate::storage::persistence::write_ahead_log::wal_operations::{
-    DocumentOperation, UnifiedWALOperation, UnifiedWALWriter,
+    DocumentOperation, SharedWalWriter, UnifiedWALOperation, WriterTurn,
 };
 use crate::storage::traits::UnifiedStorageFormat;
 #[cfg(feature = "canonical-document-store")]
@@ -83,6 +83,7 @@ pub fn unscope_document_collection(scoped: &str) -> (Option<&str>, &str) {
 }
 
 /// Document service for CRUD operations
+#[derive(Clone)]
 pub struct DocumentService {
     /// Storage engine for persistence (vector-centric, used for legacy flush path)
     storage_engine: Arc<dyn UnifiedStorageFormat>,
@@ -107,8 +108,9 @@ pub struct DocumentService {
     /// compatibility/projection surfaces during migration.
     #[cfg(feature = "canonical-document-store")]
     canonical_record_store: Option<Arc<dyn RecordStorage>>,
-    /// WAL writer for durability
-    wal_writer: Arc<Mutex<Option<UnifiedWALWriter>>>,
+    /// The log of the documents. Every writer holds it: writers that arrive while a flush
+    /// runs share the next one.
+    wal_writer: Option<SharedWalWriter>,
     /// Base path for WAL files
     wal_path: String,
     /// Optional metrics collector for observability
@@ -125,6 +127,8 @@ pub struct DocumentService {
     /// the shared `document_service` handle), so the route is injected once, post-construction,
     /// through the already-`Arc`-shared facade — never mutated again.
     record_route: std::sync::OnceLock<Arc<dyn proximadb_runtime::RecordRoutePort>>,
+    /// The tasks the writes run in. A clone of the service shares them.
+    writes: proximadb_io_trace::write_tasks::WriteTasks,
 }
 
 /// Runtime gate for the canonical-vector document route (ADR-009), **DEFAULT-ON**
@@ -163,14 +167,6 @@ pub fn doc_canonical_vector_enabled(collection: &str) -> bool {
     }
 }
 
-/// Open the document log's writer at `wal_path`. On an object store a segment of it is at
-/// most 1 MiB: that is the writer's own rule there.
-async fn open_document_wal_writer(wal_path: &str) -> Result<UnifiedWALWriter> {
-    UnifiedWALWriter::new(wal_path.to_string())
-        .await
-        .context("Failed to create document WAL writer")
-}
-
 impl DocumentService {
     /// Shared constructor core: every field except the ones each public
     /// constructor actually varies (`document_engine`,
@@ -179,7 +175,7 @@ impl DocumentService {
     fn from_parts(
         storage_engine: Arc<dyn UnifiedStorageFormat>,
         document_engine: Option<Arc<dyn DocumentStorageEngine>>,
-        wal_writer: Option<UnifiedWALWriter>,
+        wal_writer: Option<SharedWalWriter>,
         wal_path: String,
         metrics_collector: Option<Arc<DocumentMetricsCollector>>,
     ) -> Self {
@@ -192,10 +188,11 @@ impl DocumentService {
             documents: Arc::new(DashMap::new()),
             #[cfg(feature = "canonical-document-store")]
             canonical_record_store: None,
-            wal_writer: Arc::new(Mutex::new(wal_writer)),
+            wal_writer,
             wal_path,
             metrics_collector,
             record_route: std::sync::OnceLock::new(),
+            writes: Default::default(),
         }
     }
 
@@ -262,15 +259,23 @@ impl DocumentService {
         record_store: Arc<dyn RecordStorage>,
         wal_base_path: &str,
     ) -> Result<Self> {
-        let wal_path = document_wal_dir(wal_base_path);
-        let wal_writer = open_document_wal_writer(&wal_path).await?;
-
+        let (wal_path, wal_writer) = Self::open_log(wal_base_path).await?;
         let mut service = Self::from_parts(storage_engine, None, Some(wal_writer), wal_path, None);
         service.canonical_record_store = Some(record_store);
 
         service.recover_from_wal().await?;
 
         Ok(service)
+    }
+
+    /// The log of the documents below `wal_base_path`: where it is, and the writer every
+    /// writer of a document holds.
+    async fn open_log(wal_base_path: &str) -> Result<(String, SharedWalWriter)> {
+        let wal_path = document_wal_dir(wal_base_path);
+        let writer = SharedWalWriter::new(wal_path.clone())
+            .await
+            .context("Failed to create document WAL writer")?;
+        Ok((wal_path, writer))
     }
 
     /// Create a new document service with WAL support.
@@ -303,9 +308,7 @@ impl DocumentService {
              path is fallback-only after the ADR-055 default-ON cutover. Migrate to \
              with_canonical_record_store_and_wal (retirement tracked by TD-DOC-RETIRE-1)."
         );
-        let wal_path = document_wal_dir(wal_base_path);
-        let wal_writer = open_document_wal_writer(&wal_path).await?;
-
+        let (wal_path, wal_writer) = Self::open_log(wal_base_path).await?;
         let mut service = Self::from_parts(
             storage_engine,
             None,
@@ -572,21 +575,514 @@ impl DocumentService {
         Ok(())
     }
 
+    async fn create_collection_to_end(
+        &self,
+        name: &str,
+        config: DocumentCollectionConfig,
+    ) -> Result<String> {
+        info!("Creating document collection: {}", name);
+
+        // Check if collection already exists
+        {
+            let collections = self.collections.read().await;
+            if collections.contains_key(name) {
+                return Err(anyhow!("Collection '{}' already exists", name));
+            }
+        }
+
+        // Write to WAL first (durability before in-memory update)
+        let config_json =
+            serde_json::to_string(&config).context("Failed to serialize collection config")?;
+        let _turn = self
+            .write_to_wal(DocumentOperation::CreateCollection {
+                collection_id: name.to_string(),
+                config_json,
+            })
+            .await?;
+
+        // Create collection metadata
+        let collection = DocumentCollection::new(name.to_string(), config.clone());
+
+        // Initialize indexes
+        for index_def in &config.indexes {
+            self.index_manager
+                .create_index(name, index_def)
+                .await
+                .context("Failed to create index")?;
+        }
+
+        // Store collection metadata
+        {
+            let mut collections = self.collections.write().await;
+            collections.insert(name.to_string(), collection);
+        }
+        // The change the log entry stands for is made: the writes behind this one are not held
+        // back by what follows.
+        drop(_turn);
+
+        // P-Provision (ADR-055): also provision the canonical (record/vector) collection so this
+        // document collection CONVERGES on the shared store instead of the legacy path — even for
+        // pure-document (vectorless) use. Uses the CLEAN name (the catalog registers bare names,
+        // resolved per-tenant); dimension 0 = vectorless (documents that carry vectors are inserted
+        // through the metered /documents path). Best-effort + mixed-safe: on failure we warn and
+        // keep the legacy path (the canonical route's capability check just stays false).
+        // `ensure_or_create_collection` funnels through here too, so first-write auto-create is
+        // covered without a second hook.
+        if let Some(route) = self.record_route.get() {
+            let (tenant, clean_collection) = unscope_document_collection(name);
+            // P-Shred follow-up (ADR-055): seed props-auto-promotion from the collection's declared
+            // indexes so those hot fields shred into typed columns at flush. Only simple top-level
+            // SCALAR keys shred usefully (a nested `$.user.email` top-level is a Map, not a scalar);
+            // skip nested/array paths rather than promoting a column that would never populate.
+            let promote_keys: Vec<String> = config
+                .indexes
+                .iter()
+                .filter_map(|idx| {
+                    let key = idx.path.trim_start_matches('$').trim_start_matches('.');
+                    if key.is_empty() || key.contains('.') || key.contains('[') {
+                        None
+                    } else {
+                        Some(key.to_string())
+                    }
+                })
+                .collect();
+            // TD-METERDIR-1 step 14: the tenant is the scoped key's. A named
+            // tenant is recorded as the owner of the canonical collection; a
+            // bare key is the default tenant's and is created with no owner, as
+            // before. This create is reached with a bare name only by the
+            // default tenant's requests, since every other caller scopes the
+            // name (`scoped_document_collection`).
+            if let Err(e) = route
+                .ensure_collection(
+                    clean_collection,
+                    0,
+                    proximadb_tenant::RequestTenant::scoped_key(tenant),
+                    &promote_keys,
+                )
+                .await
+            {
+                warn!(
+                    "P-Provision: canonical collection provision for '{}' failed (staying on legacy path): {}",
+                    name, e
+                );
+            }
+        }
+
+        info!("Created document collection: {}", name);
+        Ok(name.to_string())
+    }
+
+    async fn delete_collection_to_end(&self, name: &str) -> Result<bool> {
+        info!("Deleting document collection: {}", name);
+
+        // Check if collection exists first
+        let exists = {
+            let collections = self.collections.read().await;
+            collections.contains_key(name)
+        };
+
+        if !exists {
+            return Ok(false);
+        }
+
+        // Write to WAL first (durability before in-memory update)
+        let _turn = self
+            .write_to_wal(DocumentOperation::DeleteCollection {
+                collection_id: name.to_string(),
+            })
+            .await?;
+
+        // Remove from cache
+        {
+            let mut collections = self.collections.write().await;
+            collections.remove(name);
+        }
+
+        // Drop indexes
+        self.index_manager.drop_collection_indexes(name).await?;
+
+        // Remove documents
+        {
+            let documents = &*self.documents;
+            documents.remove(name);
+        }
+
+        Ok(true)
+    }
+
+    async fn insert_document_record_to_end(
+        &self,
+        collection: &str,
+        record: DocumentRecord,
+    ) -> Result<DocumentRecord> {
+        let start = std::time::Instant::now();
+        let doc_id = record.id.clone();
+        debug!(
+            "Inserting document {} into collection: {}",
+            doc_id, collection
+        );
+
+        // Get — or lazily provision — the collection (get-or-create). A tenant-scoped first write
+        // auto-registers its collection under the scoped key, so named-tenant document create→use
+        // works without an out-of-band scoped create (TD-DOC-TENANT-1). The default tenant's
+        // collections are bare and already exist, so they are found, not recreated.
+        let _collection_meta = match self.ensure_or_create_collection(collection).await {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.record_insert_metrics(start, true).await;
+                return Err(e);
+            }
+        };
+
+        // ADR-009 canonical-vector route (gate ON, per-collection opt-in): persist to the
+        // shared record/vector store — the exact path REST v2 uses — so the document is
+        // visible cross-surface, metered, and stored once. The legacy `document_wal`/DashMap
+        // is skipped on this path (the vector WAL owns recovery); pre-cutover docs stay
+        // reachable via the read-fallback in `get_document`/`query_documents`.
+        if let Some(route) = self.canonical_route(collection).await {
+            let (tenant, clean_collection) = unscope_document_collection(collection);
+            let proxima = Self::canonical_document_record(&record, clean_collection, tenant);
+            match route
+                .insert_records(clean_collection, vec![proxima], tenant)
+                .await
+            {
+                Ok(_) => {
+                    debug!(
+                        "Inserted document {} into {} via canonical-vector route",
+                        doc_id, clean_collection
+                    );
+                    self.record_insert_metrics(start, false).await;
+                    return Ok(record);
+                }
+                Err(e) => {
+                    self.record_insert_metrics(start, true).await;
+                    return Err(e.context("canonical-vector document insert failed"));
+                }
+            }
+        }
+
+        // Write to WAL first (durability before in-memory update)
+        let turn = match self.write_document_upsert_to_wal(collection, &record).await {
+            Ok(turn) => turn,
+            Err(e) => {
+                self.record_insert_metrics(start, true).await;
+                return Err(e);
+            }
+        };
+
+        // Phase 2 migration path: when configured, canonical records are the
+        // durable truth and legacy maps/indexes are compatibility projections.
+        #[cfg(feature = "canonical-document-store")]
+        let record = if let Some(record_store) = &self.canonical_record_store {
+            let stored = record_store
+                .upsert_record(legacy_document_to_proxima_record(&record))
+                .await
+                .context("Failed to upsert canonical document record")?;
+
+            proxima_record_to_legacy_document(&stored).ok_or_else(|| {
+                anyhow!(
+                    "Canonical document record '{}' could not be rebuilt",
+                    stored.oid
+                )
+            })?
+        } else {
+            record
+        };
+
+        // Update indexes
+        if let Err(e) = self.index_document_projection(collection, &record).await {
+            self.record_insert_metrics(start, true).await;
+            return Err(e);
+        }
+
+        // Store document in memory (backed by WAL for durability)
+        {
+            let documents = &*self.documents;
+            let mut collection_docs = documents.entry(collection.to_string()).or_default();
+            collection_docs.insert(doc_id.clone(), record.clone());
+        }
+
+        // Update collection stats
+        {
+            let mut collections = self.collections.write().await;
+            if let Some(coll) = collections.get_mut(collection) {
+                coll.document_count += 1;
+                coll.updated_at_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+            }
+        }
+
+        debug!("Inserted document {} into {}", doc_id, collection);
+        self.record_insert_metrics(start, false).await;
+        drop(turn);
+        Ok(record)
+    }
+
+    async fn update_document_to_end(
+        &self,
+        collection: &str,
+        id: &str,
+        updates: Vec<DocumentUpdate>,
+        expected_version: Option<u64>,
+    ) -> Result<DocumentRecord> {
+        let start = std::time::Instant::now();
+        debug!("Updating document {} in {}", id, collection);
+
+        // Get existing document
+        let mut record = match self
+            .get_document(collection, id, None)
+            .await?
+            .ok_or_else(|| anyhow!("Document '{}' not found", id))
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.record_update_metrics(start, true).await;
+                return Err(e);
+            }
+        };
+
+        // Check version for optimistic locking
+        if let Some(expected) = expected_version
+            && record.version != expected
+        {
+            self.record_update_metrics(start, true).await;
+            return Err(anyhow!(
+                "Version mismatch: expected {}, got {}",
+                expected,
+                record.version
+            ));
+        }
+
+        // Apply updates onto the canonical props tree (TD-106 Slice 7d).
+        for update in &updates {
+            if let Err(e) = self.apply_update(&mut record.props, update) {
+                self.record_update_metrics(start, true).await;
+                return Err(e);
+            }
+        }
+
+        // Increment version
+        let new_version = record.version + 1;
+        record.version = new_version;
+        record.updated_at_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+
+        // ADR-009 canonical-vector route: write the updated document back to the shared
+        // vector store (upsert on the raw-id OID) so the update is visible cross-surface.
+        if let Some(route) = self.canonical_route(collection).await {
+            let (tenant, clean_collection) = unscope_document_collection(collection);
+            let proxima = Self::canonical_document_record(&record, clean_collection, tenant);
+            match route
+                .insert_records(clean_collection, vec![proxima], tenant)
+                .await
+            {
+                Ok(_) => {
+                    debug!(
+                        "Updated document {} in {} via canonical-vector route",
+                        id, clean_collection
+                    );
+                    self.record_update_metrics(start, false).await;
+                    return Ok(record);
+                }
+                Err(e) => {
+                    self.record_update_metrics(start, true).await;
+                    return Err(e.context("canonical-vector document update failed"));
+                }
+            }
+        }
+
+        // Write to WAL first (durability before in-memory update)
+        // Store full updated document for proper recovery replay
+        let turn = match self.write_document_upsert_to_wal(collection, &record).await {
+            Ok(turn) => turn,
+            Err(e) => {
+                self.record_update_metrics(start, true).await;
+                return Err(e);
+            }
+        };
+
+        // Phase 2 migration path: when configured, persist the updated
+        // document as canonical durable state before refreshing projections.
+        #[cfg(feature = "canonical-document-store")]
+        if let Some(record_store) = &self.canonical_record_store {
+            let stored = record_store
+                .upsert_record(legacy_document_to_proxima_record(&record))
+                .await
+                .context("Failed to upsert updated canonical document record")?;
+
+            record = proxima_record_to_legacy_document(&stored).ok_or_else(|| {
+                anyhow!(
+                    "Canonical document record '{}' could not be rebuilt",
+                    stored.oid
+                )
+            })?;
+        }
+
+        // Update indexes
+        if let Err(e) = self.reindex_document_projection(collection, &record).await {
+            self.record_update_metrics(start, true).await;
+            return Err(e);
+        }
+
+        // Persist updated document to in-memory store
+        {
+            let documents = &*self.documents;
+            if let Some(mut collection_docs) = documents.get_mut(collection) {
+                collection_docs.insert(id.to_string(), record.clone());
+            }
+        }
+
+        debug!("Updated document {} in {}", id, collection);
+        self.record_update_metrics(start, false).await;
+        drop(turn);
+        Ok(record)
+    }
+
+    async fn delete_document_to_end(&self, collection: &str, id: &str) -> Result<bool> {
+        let start = std::time::Instant::now();
+        debug!("Deleting document {} from {}", id, collection);
+
+        // ADR-009 canonical-vector route: tombstone in the shared vector store (visible
+        // cross-surface), and also drop any pre-cutover legacy copy under the scoped key so
+        // it cannot resurface (mixed-read-safe). Returns true if either store held the doc.
+        if let Some(route) = self.canonical_route(collection).await {
+            let (tenant, clean_collection) = unscope_document_collection(collection);
+            let deleted = route
+                .delete_records(clean_collection, vec![id.to_string()], tenant)
+                .await
+                .context("canonical-vector document delete failed")?;
+            let legacy_present = self
+                .documents
+                .get(collection)
+                .is_some_and(|docs| docs.contains_key(id));
+            if legacy_present {
+                let _turn = match self.write_document_delete_to_wal(collection, id).await {
+                    Ok(turn) => turn,
+                    Err(e) => {
+                        self.record_delete_metrics(start, true).await;
+                        return Err(e);
+                    }
+                };
+                let _ = self.remove_document_projection(collection, id).await;
+                if let Some(mut docs) = self.documents.get_mut(collection) {
+                    docs.remove(id);
+                }
+            }
+            self.record_delete_metrics(start, false).await;
+            return Ok(deleted > 0 || legacy_present);
+        }
+
+        // Verify collection exists
+        if let Err(e) = self
+            .get_collection(collection)
+            .await?
+            .ok_or_else(|| anyhow!("Collection '{}' not found", collection))
+        {
+            self.record_delete_metrics(start, true).await;
+            return Err(e);
+        }
+
+        // Check if document exists before WAL write. In canonical mode the
+        // RecordStore is authoritative; otherwise use the legacy hot map.
+        #[cfg(feature = "canonical-document-store")]
+        let canonical_key = RecordKey::new(DocumentRecordKey::new(collection, id).canonical_oid());
+
+        let exists = {
+            #[cfg(feature = "canonical-document-store")]
+            if let Some(record_store) = &self.canonical_record_store {
+                record_store
+                    .get_record(&canonical_key)
+                    .await
+                    .context("Failed to check canonical document record existence")?
+                    .is_some()
+            } else {
+                let documents = &*self.documents;
+                documents
+                    .get(collection)
+                    .is_some_and(|docs| docs.contains_key(id))
+            }
+
+            #[cfg(not(feature = "canonical-document-store"))]
+            {
+                let documents = &*self.documents;
+                documents
+                    .get(collection)
+                    .is_some_and(|docs| docs.contains_key(id))
+            }
+        };
+
+        if !exists {
+            self.record_delete_metrics(start, false).await;
+            return Ok(false);
+        }
+
+        // Write to WAL first (durability before in-memory update)
+        let turn = match self.write_document_delete_to_wal(collection, id).await {
+            Ok(turn) => turn,
+            Err(e) => {
+                self.record_delete_metrics(start, true).await;
+                return Err(e);
+            }
+        };
+
+        #[cfg(feature = "canonical-document-store")]
+        if let Some(record_store) = &self.canonical_record_store {
+            record_store
+                .delete_record(&canonical_key)
+                .await
+                .context("Failed to delete canonical document record")?;
+        }
+
+        // Remove from indexes
+        if let Err(e) = self.remove_document_projection(collection, id).await {
+            self.record_delete_metrics(start, true).await;
+            return Err(e);
+        }
+
+        // Remove from in-memory store
+        {
+            let documents = &*self.documents;
+            if let Some(mut collection_docs) = documents.get_mut(collection) {
+                collection_docs.remove(id);
+            }
+        }
+
+        // Update collection stats
+        {
+            let mut collections = self.collections.write().await;
+            if let Some(coll) = collections.get_mut(collection) {
+                if coll.document_count > 0 {
+                    coll.document_count -= 1;
+                }
+                coll.updated_at_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+            }
+        }
+
+        debug!("Deleted document {} from {}", id, collection);
+        self.record_delete_metrics(start, false).await;
+        drop(turn);
+        Ok(true)
+    }
+
     /// Write operation to WAL (if enabled), durable before it returns.
     ///
     /// Every caller acknowledges its write once this returns. On `file://` it is an append
     /// plus fsync of the segment, on an object store a PUT of the segment image. A write that
-    /// fails is not written by a later one.
-    async fn write_to_wal(&self, operation: DocumentOperation) -> Result<()> {
-        let mut wal_guard = self.wal_writer.lock().await;
-        if let Some(ref mut writer) = *wal_guard {
-            let wal_op = UnifiedWALOperation::DocumentOp(operation);
-            writer
-                .append_durable(wal_op)
-                .await
-                .context("Failed to make the document WAL entry durable")?;
-        }
-        Ok(())
+    /// fails is not written by a later one. A flush that is running when the operation arrives
+    /// does not carry it: it is written by the next one, with the operations that arrive
+    /// until then.
+    ///
+    /// The turn of the write comes back with it. Hold it until the change of the write is
+    /// made: the writers of one flush are answered in the order of the log, so the service
+    /// changes its memory in that order.
+    async fn write_to_wal(&self, operation: DocumentOperation) -> Result<WriterTurn> {
+        let Some(writer) = &self.wal_writer else {
+            return Ok(WriterTurn::none());
+        };
+        let wal_op = UnifiedWALOperation::DocumentOp(operation);
+        let (_, turn) = writer
+            .append_durable(wal_op)
+            .await
+            .context("Failed to make the document WAL entry durable")?;
+        Ok(turn)
     }
 
     /// Write a document upsert to WAL using canonical record intent when the
@@ -595,7 +1091,7 @@ impl DocumentService {
         &self,
         collection: &str,
         record: &DocumentRecord,
-    ) -> Result<()> {
+    ) -> Result<WriterTurn> {
         #[cfg(feature = "canonical-document-store")]
         if self.canonical_record_store.is_some() {
             return self
@@ -615,7 +1111,7 @@ impl DocumentService {
 
     /// Write a document delete to WAL using canonical record identity when the
     /// canonical store is active, otherwise use the legacy document entry.
-    async fn write_document_delete_to_wal(&self, collection: &str, id: &str) -> Result<()> {
+    async fn write_document_delete_to_wal(&self, collection: &str, id: &str) -> Result<WriterTurn> {
         #[cfg(feature = "canonical-document-store")]
         if self.canonical_record_store.is_some() {
             let record_oid = DocumentRecordKey::new(collection, id).canonical_oid();
@@ -916,92 +1412,11 @@ impl DocumentService {
         name: &str,
         config: DocumentCollectionConfig,
     ) -> Result<String> {
-        info!("Creating document collection: {}", name);
-
-        // Check if collection already exists
-        {
-            let collections = self.collections.read().await;
-            if collections.contains_key(name) {
-                return Err(anyhow!("Collection '{}' already exists", name));
-            }
-        }
-
-        // Write to WAL first (durability before in-memory update)
-        let config_json =
-            serde_json::to_string(&config).context("Failed to serialize collection config")?;
-        self.write_to_wal(DocumentOperation::CreateCollection {
-            collection_id: name.to_string(),
-            config_json,
-        })
-        .await?;
-
-        // Create collection metadata
-        let collection = DocumentCollection::new(name.to_string(), config.clone());
-
-        // Initialize indexes
-        for index_def in &config.indexes {
-            self.index_manager
-                .create_index(name, index_def)
-                .await
-                .context("Failed to create index")?;
-        }
-
-        // Store collection metadata
-        {
-            let mut collections = self.collections.write().await;
-            collections.insert(name.to_string(), collection);
-        }
-
-        // P-Provision (ADR-055): also provision the canonical (record/vector) collection so this
-        // document collection CONVERGES on the shared store instead of the legacy path — even for
-        // pure-document (vectorless) use. Uses the CLEAN name (the catalog registers bare names,
-        // resolved per-tenant); dimension 0 = vectorless (documents that carry vectors are inserted
-        // through the metered /documents path). Best-effort + mixed-safe: on failure we warn and
-        // keep the legacy path (the canonical route's capability check just stays false).
-        // `ensure_or_create_collection` funnels through here too, so first-write auto-create is
-        // covered without a second hook.
-        if let Some(route) = self.record_route.get() {
-            let (tenant, clean_collection) = unscope_document_collection(name);
-            // P-Shred follow-up (ADR-055): seed props-auto-promotion from the collection's declared
-            // indexes so those hot fields shred into typed columns at flush. Only simple top-level
-            // SCALAR keys shred usefully (a nested `$.user.email` top-level is a Map, not a scalar);
-            // skip nested/array paths rather than promoting a column that would never populate.
-            let promote_keys: Vec<String> = config
-                .indexes
-                .iter()
-                .filter_map(|idx| {
-                    let key = idx.path.trim_start_matches('$').trim_start_matches('.');
-                    if key.is_empty() || key.contains('.') || key.contains('[') {
-                        None
-                    } else {
-                        Some(key.to_string())
-                    }
-                })
-                .collect();
-            // TD-METERDIR-1 step 14: the tenant is the scoped key's. A named
-            // tenant is recorded as the owner of the canonical collection; a
-            // bare key is the default tenant's and is created with no owner, as
-            // before. This create is reached with a bare name only by the
-            // default tenant's requests, since every other caller scopes the
-            // name (`scoped_document_collection`).
-            if let Err(e) = route
-                .ensure_collection(
-                    clean_collection,
-                    0,
-                    proximadb_tenant::RequestTenant::scoped_key(tenant),
-                    &promote_keys,
-                )
-                .await
-            {
-                warn!(
-                    "P-Provision: canonical collection provision for '{}' failed (staying on legacy path): {}",
-                    name, e
-                );
-            }
-        }
-
-        info!("Created document collection: {}", name);
-        Ok(name.to_string())
+        let service = self.clone();
+        let name = name.to_string();
+        self.writes
+            .run_to_end(async move { service.create_collection_to_end(&name, config).await })
+            .await?
     }
 
     /// Get collection metadata
@@ -1061,40 +1476,11 @@ impl DocumentService {
 
     /// Delete a collection
     pub async fn delete_collection(&self, name: &str) -> Result<bool> {
-        info!("Deleting document collection: {}", name);
-
-        // Check if collection exists first
-        let exists = {
-            let collections = self.collections.read().await;
-            collections.contains_key(name)
-        };
-
-        if !exists {
-            return Ok(false);
-        }
-
-        // Write to WAL first (durability before in-memory update)
-        self.write_to_wal(DocumentOperation::DeleteCollection {
-            collection_id: name.to_string(),
-        })
-        .await?;
-
-        // Remove from cache
-        {
-            let mut collections = self.collections.write().await;
-            collections.remove(name);
-        }
-
-        // Drop indexes
-        self.index_manager.drop_collection_indexes(name).await?;
-
-        // Remove documents
-        {
-            let documents = &*self.documents;
-            documents.remove(name);
-        }
-
-        Ok(true)
+        let service = self.clone();
+        let name = name.to_string();
+        self.writes
+            .run_to_end(async move { service.delete_collection_to_end(&name).await })
+            .await?
     }
 
     /// Insert a single document
@@ -1123,102 +1509,15 @@ impl DocumentService {
         collection: &str,
         record: DocumentRecord,
     ) -> Result<DocumentRecord> {
-        let start = std::time::Instant::now();
-        let doc_id = record.id.clone();
-        debug!(
-            "Inserting document {} into collection: {}",
-            doc_id, collection
-        );
-
-        // Get — or lazily provision — the collection (get-or-create). A tenant-scoped first write
-        // auto-registers its collection under the scoped key, so named-tenant document create→use
-        // works without an out-of-band scoped create (TD-DOC-TENANT-1). The default tenant's
-        // collections are bare and already exist, so they are found, not recreated.
-        let _collection_meta = match self.ensure_or_create_collection(collection).await {
-            Ok(meta) => meta,
-            Err(e) => {
-                self.record_insert_metrics(start, true).await;
-                return Err(e);
-            }
-        };
-
-        // ADR-009 canonical-vector route (gate ON, per-collection opt-in): persist to the
-        // shared record/vector store — the exact path REST v2 uses — so the document is
-        // visible cross-surface, metered, and stored once. The legacy `document_wal`/DashMap
-        // is skipped on this path (the vector WAL owns recovery); pre-cutover docs stay
-        // reachable via the read-fallback in `get_document`/`query_documents`.
-        if let Some(route) = self.canonical_route(collection).await {
-            let (tenant, clean_collection) = unscope_document_collection(collection);
-            let proxima = Self::canonical_document_record(&record, clean_collection, tenant);
-            match route
-                .insert_records(clean_collection, vec![proxima], tenant)
-                .await
-            {
-                Ok(_) => {
-                    debug!(
-                        "Inserted document {} into {} via canonical-vector route",
-                        doc_id, clean_collection
-                    );
-                    self.record_insert_metrics(start, false).await;
-                    return Ok(record);
-                }
-                Err(e) => {
-                    self.record_insert_metrics(start, true).await;
-                    return Err(e.context("canonical-vector document insert failed"));
-                }
-            }
-        }
-
-        // Write to WAL first (durability before in-memory update)
-        if let Err(e) = self.write_document_upsert_to_wal(collection, &record).await {
-            self.record_insert_metrics(start, true).await;
-            return Err(e);
-        }
-
-        // Phase 2 migration path: when configured, canonical records are the
-        // durable truth and legacy maps/indexes are compatibility projections.
-        #[cfg(feature = "canonical-document-store")]
-        let record = if let Some(record_store) = &self.canonical_record_store {
-            let stored = record_store
-                .upsert_record(legacy_document_to_proxima_record(&record))
-                .await
-                .context("Failed to upsert canonical document record")?;
-
-            proxima_record_to_legacy_document(&stored).ok_or_else(|| {
-                anyhow!(
-                    "Canonical document record '{}' could not be rebuilt",
-                    stored.oid
-                )
-            })?
-        } else {
-            record
-        };
-
-        // Update indexes
-        if let Err(e) = self.index_document_projection(collection, &record).await {
-            self.record_insert_metrics(start, true).await;
-            return Err(e);
-        }
-
-        // Store document in memory (backed by WAL for durability)
-        {
-            let documents = &*self.documents;
-            let mut collection_docs = documents.entry(collection.to_string()).or_default();
-            collection_docs.insert(doc_id.clone(), record.clone());
-        }
-
-        // Update collection stats
-        {
-            let mut collections = self.collections.write().await;
-            if let Some(coll) = collections.get_mut(collection) {
-                coll.document_count += 1;
-                coll.updated_at_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-            }
-        }
-
-        debug!("Inserted document {} into {}", doc_id, collection);
-        self.record_insert_metrics(start, false).await;
-        Ok(record)
+        let service = self.clone();
+        let collection = collection.to_string();
+        self.writes
+            .run_to_end(async move {
+                service
+                    .insert_document_record_to_end(&collection, record)
+                    .await
+            })
+            .await?
     }
 
     /// Insert multiple documents in batch
@@ -1378,112 +1677,15 @@ impl DocumentService {
         updates: Vec<DocumentUpdate>,
         expected_version: Option<u64>,
     ) -> Result<DocumentRecord> {
-        let start = std::time::Instant::now();
-        debug!("Updating document {} in {}", id, collection);
-
-        // Get existing document
-        let mut record = match self
-            .get_document(collection, id, None)
+        let service = self.clone();
+        let (collection, id) = (collection.to_string(), id.to_string());
+        self.writes
+            .run_to_end(async move {
+                service
+                    .update_document_to_end(&collection, &id, updates, expected_version)
+                    .await
+            })
             .await?
-            .ok_or_else(|| anyhow!("Document '{}' not found", id))
-        {
-            Ok(r) => r,
-            Err(e) => {
-                self.record_update_metrics(start, true).await;
-                return Err(e);
-            }
-        };
-
-        // Check version for optimistic locking
-        if let Some(expected) = expected_version
-            && record.version != expected
-        {
-            self.record_update_metrics(start, true).await;
-            return Err(anyhow!(
-                "Version mismatch: expected {}, got {}",
-                expected,
-                record.version
-            ));
-        }
-
-        // Apply updates onto the canonical props tree (TD-106 Slice 7d).
-        for update in &updates {
-            if let Err(e) = self.apply_update(&mut record.props, update) {
-                self.record_update_metrics(start, true).await;
-                return Err(e);
-            }
-        }
-
-        // Increment version
-        let new_version = record.version + 1;
-        record.version = new_version;
-        record.updated_at_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-
-        // ADR-009 canonical-vector route: write the updated document back to the shared
-        // vector store (upsert on the raw-id OID) so the update is visible cross-surface.
-        if let Some(route) = self.canonical_route(collection).await {
-            let (tenant, clean_collection) = unscope_document_collection(collection);
-            let proxima = Self::canonical_document_record(&record, clean_collection, tenant);
-            match route
-                .insert_records(clean_collection, vec![proxima], tenant)
-                .await
-            {
-                Ok(_) => {
-                    debug!(
-                        "Updated document {} in {} via canonical-vector route",
-                        id, clean_collection
-                    );
-                    self.record_update_metrics(start, false).await;
-                    return Ok(record);
-                }
-                Err(e) => {
-                    self.record_update_metrics(start, true).await;
-                    return Err(e.context("canonical-vector document update failed"));
-                }
-            }
-        }
-
-        // Write to WAL first (durability before in-memory update)
-        // Store full updated document for proper recovery replay
-        if let Err(e) = self.write_document_upsert_to_wal(collection, &record).await {
-            self.record_update_metrics(start, true).await;
-            return Err(e);
-        }
-
-        // Phase 2 migration path: when configured, persist the updated
-        // document as canonical durable state before refreshing projections.
-        #[cfg(feature = "canonical-document-store")]
-        if let Some(record_store) = &self.canonical_record_store {
-            let stored = record_store
-                .upsert_record(legacy_document_to_proxima_record(&record))
-                .await
-                .context("Failed to upsert updated canonical document record")?;
-
-            record = proxima_record_to_legacy_document(&stored).ok_or_else(|| {
-                anyhow!(
-                    "Canonical document record '{}' could not be rebuilt",
-                    stored.oid
-                )
-            })?;
-        }
-
-        // Update indexes
-        if let Err(e) = self.reindex_document_projection(collection, &record).await {
-            self.record_update_metrics(start, true).await;
-            return Err(e);
-        }
-
-        // Persist updated document to in-memory store
-        {
-            let documents = &*self.documents;
-            if let Some(mut collection_docs) = documents.get_mut(collection) {
-                collection_docs.insert(id.to_string(), record.clone());
-            }
-        }
-
-        debug!("Updated document {} in {}", id, collection);
-        self.record_update_metrics(start, false).await;
-        Ok(record)
     }
 
     /// Apply a single update operation to the canonical props tree.
@@ -1715,122 +1917,11 @@ impl DocumentService {
 
     /// Delete a document by ID
     pub async fn delete_document(&self, collection: &str, id: &str) -> Result<bool> {
-        let start = std::time::Instant::now();
-        debug!("Deleting document {} from {}", id, collection);
-
-        // ADR-009 canonical-vector route: tombstone in the shared vector store (visible
-        // cross-surface), and also drop any pre-cutover legacy copy under the scoped key so
-        // it cannot resurface (mixed-read-safe). Returns true if either store held the doc.
-        if let Some(route) = self.canonical_route(collection).await {
-            let (tenant, clean_collection) = unscope_document_collection(collection);
-            let deleted = route
-                .delete_records(clean_collection, vec![id.to_string()], tenant)
-                .await
-                .context("canonical-vector document delete failed")?;
-            let legacy_present = self
-                .documents
-                .get(collection)
-                .is_some_and(|docs| docs.contains_key(id));
-            if legacy_present {
-                if let Err(e) = self.write_document_delete_to_wal(collection, id).await {
-                    self.record_delete_metrics(start, true).await;
-                    return Err(e);
-                }
-                let _ = self.remove_document_projection(collection, id).await;
-                if let Some(mut docs) = self.documents.get_mut(collection) {
-                    docs.remove(id);
-                }
-            }
-            self.record_delete_metrics(start, false).await;
-            return Ok(deleted > 0 || legacy_present);
-        }
-
-        // Verify collection exists
-        if let Err(e) = self
-            .get_collection(collection)
+        let service = self.clone();
+        let (collection, id) = (collection.to_string(), id.to_string());
+        self.writes
+            .run_to_end(async move { service.delete_document_to_end(&collection, &id).await })
             .await?
-            .ok_or_else(|| anyhow!("Collection '{}' not found", collection))
-        {
-            self.record_delete_metrics(start, true).await;
-            return Err(e);
-        }
-
-        // Check if document exists before WAL write. In canonical mode the
-        // RecordStore is authoritative; otherwise use the legacy hot map.
-        #[cfg(feature = "canonical-document-store")]
-        let canonical_key = RecordKey::new(DocumentRecordKey::new(collection, id).canonical_oid());
-
-        let exists = {
-            #[cfg(feature = "canonical-document-store")]
-            if let Some(record_store) = &self.canonical_record_store {
-                record_store
-                    .get_record(&canonical_key)
-                    .await
-                    .context("Failed to check canonical document record existence")?
-                    .is_some()
-            } else {
-                let documents = &*self.documents;
-                documents
-                    .get(collection)
-                    .is_some_and(|docs| docs.contains_key(id))
-            }
-
-            #[cfg(not(feature = "canonical-document-store"))]
-            {
-                let documents = &*self.documents;
-                documents
-                    .get(collection)
-                    .is_some_and(|docs| docs.contains_key(id))
-            }
-        };
-
-        if !exists {
-            self.record_delete_metrics(start, false).await;
-            return Ok(false);
-        }
-
-        // Write to WAL first (durability before in-memory update)
-        if let Err(e) = self.write_document_delete_to_wal(collection, id).await {
-            self.record_delete_metrics(start, true).await;
-            return Err(e);
-        }
-
-        #[cfg(feature = "canonical-document-store")]
-        if let Some(record_store) = &self.canonical_record_store {
-            record_store
-                .delete_record(&canonical_key)
-                .await
-                .context("Failed to delete canonical document record")?;
-        }
-
-        // Remove from indexes
-        if let Err(e) = self.remove_document_projection(collection, id).await {
-            self.record_delete_metrics(start, true).await;
-            return Err(e);
-        }
-
-        // Remove from in-memory store
-        {
-            let documents = &*self.documents;
-            if let Some(mut collection_docs) = documents.get_mut(collection) {
-                collection_docs.remove(id);
-            }
-        }
-
-        // Update collection stats
-        {
-            let mut collections = self.collections.write().await;
-            if let Some(coll) = collections.get_mut(collection) {
-                if coll.document_count > 0 {
-                    coll.document_count -= 1;
-                }
-                coll.updated_at_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-            }
-        }
-
-        debug!("Deleted document {} from {}", id, collection);
-        self.record_delete_metrics(start, false).await;
-        Ok(true)
     }
 
     /// Run the in-memory query executor and assemble the result, recording

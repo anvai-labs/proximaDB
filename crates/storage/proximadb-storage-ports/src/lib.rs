@@ -267,6 +267,18 @@ pub trait CacheAccessPatternPort: Send + Sync {
     fn track_access(&self, key: String, cache_kind: CacheKind);
 }
 
+/// A writer's turn to change what its write to a log is about.
+///
+/// The writer of a log hands a turn to a writer together with its answer, in the order of the
+/// log: a writer gets its answer only when every writer before it in the log has given its turn
+/// back. So a store changes its memory in the order of the log, and a writer is answered only
+/// after its own change and those of the writers before it are made.
+///
+/// Hold the turn until that change is made. It is given back when it is dropped, also when the
+/// holder goes away or fails. A holder must not wait, inside its change, for a writer of the same
+/// log that asked after it: that writer waits for this turn.
+pub trait LogTurn: Send {}
+
 /// Dependency-inversion port for a graph engine's WAL sink (ORION extraction).
 ///
 /// ORION (and future graph engines) append graph operations + canonical-sync
@@ -275,22 +287,28 @@ pub trait CacheAccessPatternPort: Send + Sync {
 /// cyclic dependency on the root crate's storage layer. The composition root
 /// injects a concrete impl (e.g. the unified WAL writer, which wraps
 /// [`GraphOperation`] / [`MarkerKind`] into the unified operation enum).
+///
+/// Many tasks call the port at once. Every method takes `&self`, so a caller holds no lock of
+/// its own across a flush: the writer it is given carries that, and writers that arrive while a
+/// flush runs share the one after it.
 #[async_trait::async_trait]
 pub trait GraphWalPort: Send + Sync {
-    /// Append a graph operation; returns the assigned sequence number (LSN). The operation
-    /// is durable when this returns: the engine applies it to memory, and answers success,
-    /// only then.
-    async fn append_graph_op(&mut self, op: GraphOperation) -> Result<u64>;
+    /// Append a graph operation; returns the assigned sequence number (LSN) with the writer's
+    /// [`LogTurn`]. The operation is durable when this returns. This returns when every writer
+    /// before it in the log has made its change; the engine makes the change this operation
+    /// stands for while it holds the turn, and answers success only then.
+    async fn append_graph_op(&self, op: GraphOperation) -> Result<(u64, Box<dyn LogTurn>)>;
 
     /// Append a non-data canonical-sync marker, durable as an operation is; returns the
-    /// assigned sequence number (LSN).
-    async fn append_graph_marker(&mut self, marker: MarkerKind) -> Result<u64>;
+    /// assigned sequence number (LSN). It returns when every write before it in the log is made,
+    /// so a snapshot taken after it holds them.
+    async fn append_graph_marker(&self, marker: MarkerKind) -> Result<u64>;
 
     /// Reclaim WAL segments fully covered by a durable snapshot whose canonical
     /// checkpoint is at `checkpoint_lsn` (every segment whose frames all precede
     /// the matching `CanonicalEmission(checkpoint_lsn)` marker). Returns the
     /// number of segments reclaimed.
-    async fn truncate_through_canonical_marker(&mut self, checkpoint_lsn: u64) -> Result<u64>;
+    async fn truncate_through_canonical_marker(&self, checkpoint_lsn: u64) -> Result<u64>;
 }
 
 /// The page that says what an operator may do about a log or a snapshot that cannot be read.
@@ -326,12 +344,9 @@ pub trait GraphWalReaderPort: Send + Sync {
 /// engine↔root boundary.
 #[async_trait::async_trait]
 pub trait GraphWalFactory: Send + Sync {
-    /// Build a graph WAL writer backed by `wal_path`, wrapped in the async mutex
-    /// the writer is shared under (`append` & friends take `&mut self`).
-    async fn make_writer(
-        &self,
-        wal_path: &str,
-    ) -> Result<Arc<tokio::sync::Mutex<dyn GraphWalPort>>>;
+    /// Build a graph WAL writer backed by `wal_path`. Many tasks hold it at once, without a
+    /// lock of their own: see [`GraphWalPort`].
+    async fn make_writer(&self, wal_path: &str) -> Result<Arc<dyn GraphWalPort>>;
 
     /// Build a graph WAL reader backed by `wal_path`. Opens no files until a
     /// read is issued; tolerant of an absent/empty WAL.

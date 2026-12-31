@@ -36,6 +36,7 @@ proximadb-compression-types.workspace = true
 proximadb-distance-kernel.workspace = true
 proximadb-graph-engine-traits.workspace = true
 proximadb-graph-model.workspace = true
+proximadb-io-trace.workspace = true
 proximadb-kernel.workspace = true
 proximadb-proto.workspace = true
 # Storage-tier leaf deps (WAL/filesystem/cache ports + tenant + common WAL types)
