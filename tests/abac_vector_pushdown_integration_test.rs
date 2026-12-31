@@ -654,9 +654,7 @@ async fn dot_path_nested_abac_predicate_enforced_on_get_record_and_search() {
 /// rows are.
 #[tokio::test]
 async fn a_policy_on_tenant_id_reads_the_property_and_not_the_owner() {
-    use proximadb::api_handlers::record_ops_service::RecordOpsService;
     use proximadb::proto::proximadb_v1::{CollectionConfig, StorageEngine};
-    use proximadb::services::bulk_load::{BulkLoadOptions, BulkLoader};
 
     let env = UnifiedTestEnvironment::new().await.expect("test env");
     let enforcer = enforcer_with_namespace_predicate(FilterExpression::Comparison {
@@ -674,13 +672,21 @@ async fn a_policy_on_tenant_id_reads_the_property_and_not_the_owner() {
         StorageEngine::Nova,
         StorageEngine::Helix,
     ] {
-        let mut named = record("named", "eng", vec![0.0, 1.0, 0.0, 0.0]);
-        named.props.insert(
-            "tenant_id".to_string(),
-            ProximaTreeNode::Value(ProximaValue::String("default".to_string())),
-        );
-        let unnamed = record("unnamed", "eng", vec![1.0, 0.0, 0.0, 0.0]);
-        let rows = vec![named, unnamed];
+        // The rows that do not name the tenant are the nearest to the query.
+        let mut rows = Vec::new();
+        for n in 0..3 {
+            let mut named = record(&format!("named{n}"), "eng", vec![0.0, 1.0, 0.0, 0.0]);
+            named.props.insert(
+                "tenant_id".to_string(),
+                ProximaTreeNode::Value(ProximaValue::String("default".to_string())),
+            );
+            rows.push(named);
+            rows.push(record(
+                &format!("unnamed{n}"),
+                "eng",
+                vec![1.0, 0.0, 0.0, 0.0],
+            ));
+        }
 
         let subject = SubjectId("alice".into());
         for place in ["unflushed", "segment"] {
@@ -694,28 +700,11 @@ async fn a_policy_on_tenant_id_reads_the_property_and_not_the_owner() {
                 })
                 .await
                 .expect("create collection");
-            if place == "unflushed" {
-                svc.insert_vectors_direct(&name, Arc::new(rows.clone()))
-                    .await
-                    .expect("insert");
-            } else if engine == StorageEngine::Helix {
-                // HELIX writes no segment past the log.
-                continue;
-            } else {
-                let loader = BulkLoader::new(
-                    Arc::new(RecordOpsService::new(collections.clone(), svc.clone())),
-                    svc.clone(),
-                    format!("file://{}", env.persistent_dir.join("data").display()),
-                );
-                loader
-                    .ingest_sorted_segment(
-                        name.clone(),
-                        Some("default"),
-                        rows.clone(),
-                        BulkLoadOptions::default(),
-                    )
-                    .await
-                    .expect("segment");
+            svc.insert_vectors_direct(&name, Arc::new(rows.clone()))
+                .await
+                .expect("insert");
+            if place == "segment" {
+                svc.force_flush_collection(&name).await.expect("flush");
             }
             // Control: with no policy in force both rows are there.
             let all = svc
@@ -730,7 +719,7 @@ async fn a_policy_on_tenant_id_reads_the_property_and_not_the_owner() {
                 )
                 .await
                 .expect("system search");
-            assert_eq!(all.len(), 2, "{engine:?} {place}: the rows are not there");
+            assert_eq!(all.len(), 6, "{engine:?} {place}: the rows are not there");
             let context = svc
                 .resolve_vector_read_context(&subject, TENANT, &name)
                 .await
@@ -740,7 +729,7 @@ async fn a_policy_on_tenant_id_reads_the_property_and_not_the_owner() {
                 .unified_search_native_with_tenant_context(
                     &name,
                     vec![1.0, 0.0, 0.0, 0.0],
-                    1,
+                    3,
                     None,
                     None,
                     None,
@@ -752,7 +741,102 @@ async fn a_policy_on_tenant_id_reads_the_property_and_not_the_owner() {
                 .map(|hit| hit.id)
                 .collect();
             ids.sort();
-            if ids != ["named"] {
+            if ids != ["named0", "named1", "named2"] {
+                wrong.push(format!("{engine:?} {place}: {ids:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A caller's condition reads the owner where a row has no `tenant_id`, also beside a policy
+/// that names `tenant_id`, and answers the same before and after a flush.
+#[tokio::test]
+async fn a_caller_s_tenant_filter_beside_a_policy_that_names_it_reads_the_owner() {
+    use proximadb::proto::proximadb_v1::{CollectionConfig, StorageEngine};
+
+    let env = UnifiedTestEnvironment::new().await.expect("test env");
+    let is = |field: &str, value: &str| FilterExpression::Comparison {
+        field: field.to_string(),
+        operator: ComparisonOperator::Equals,
+        value: json!(value),
+    };
+    let enforcer = enforcer_with_namespace_predicate(FilterExpression::Or(vec![
+        is("dept", "eng"),
+        is("tenant_id", "x"),
+    ]));
+    let (svc, collections) = env
+        .vector_operations_service_with_abac(enforcer)
+        .await
+        .expect("vector service with abac");
+    // Three `unnamed` rows are admitted and have no property. Nearer to the query are rows
+    // the caller's condition refuses (`other`, admitted, names another tenant) and rows the
+    // policy refuses (`hidden`).
+    let mut rows = Vec::new();
+    for n in 0..3 {
+        rows.push(record(
+            &format!("unnamed{n}"),
+            "eng",
+            vec![0.0, 1.0, 0.0, 0.0],
+        ));
+        let mut other = record(&format!("other{n}"), "hr", vec![1.0, 0.0, 0.0, 0.0]);
+        other.props.insert(
+            "tenant_id".to_string(),
+            ProximaTreeNode::Value(ProximaValue::String("x".to_string())),
+        );
+        rows.push(other);
+        rows.push(record(
+            &format!("hidden{n}"),
+            "hr",
+            vec![1.0, 0.0, 0.0, 0.0],
+        ));
+    }
+    let subject = SubjectId("alice".into());
+    let mut wrong = Vec::new();
+    for engine in [
+        StorageEngine::Sst,
+        StorageEngine::Nova,
+        StorageEngine::Helix,
+    ] {
+        let name = format!("abac_two_rules_{}", engine as i32);
+        collections
+            .create_collection(&CollectionConfig {
+                name: name.clone(),
+                dimension: DIM,
+                storage_engine: Some(engine as i32),
+                ..Default::default()
+            })
+            .await
+            .expect("create collection");
+        svc.insert_vectors_direct(&name, Arc::new(rows.clone()))
+            .await
+            .expect("insert");
+        for place in ["unflushed", "segment"] {
+            if place == "segment" {
+                svc.force_flush_collection(&name).await.expect("flush");
+            }
+            let context = svc
+                .resolve_vector_read_context(&subject, TENANT, &name)
+                .await
+                .expect("enforcer wired")
+                .expect("alice admitted");
+            let mut ids: Vec<String> = svc
+                .unified_search_native_with_tenant_context(
+                    &name,
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    3,
+                    Some(is("tenant_id", "default")),
+                    None,
+                    None,
+                    &ReadContext::Client(context),
+                )
+                .await
+                .expect("search")
+                .into_iter()
+                .map(|hit| hit.id)
+                .collect();
+            ids.sort();
+            if ids != ["unnamed0", "unnamed1", "unnamed2"] {
                 wrong.push(format!("{engine:?} {place}: {ids:?}"));
             }
         }

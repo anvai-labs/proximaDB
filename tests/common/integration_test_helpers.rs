@@ -166,15 +166,10 @@ impl UnifiedTestEnvironment {
         let sst_engine = Arc::new(SstEngine::new().await?);
 
         let wal_config = WALConfig::default();
-        let wal_manager = Arc::new(
-            WriteAheadLogManager::new(
-                std::sync::Arc::new(
-                    proximadb::storage::persistence::write_ahead_log::WalContext::new(),
-                ),
-                wal_config,
-            )
-            .await?,
-        );
+        let wal_context =
+            Arc::new(proximadb::storage::persistence::write_ahead_log::WalContext::new());
+        let wal_manager =
+            Arc::new(WriteAheadLogManager::new(wal_context.clone(), wal_config).await?);
 
         let axis_manager = Arc::new(AxisManager::new(AxisConfig::default()).await?);
 
@@ -182,8 +177,10 @@ impl UnifiedTestEnvironment {
         catalog_manager
             .create_native_catalog("default", &metadata_url)
             .await?;
-        // Collections are placed under this environment's directory, as a segment written
-        // past the log must be.
+        // A flush reads the collection from this catalog, as the server sets it.
+        wal_context.set_catalog(catalog_manager.clone()).await;
+        // Collections are placed under this environment's directory: at the default location
+        // one test would read the rows another flushed.
         let storage_config = StorageConfig {
             metadata_url,
             storage_locations: vec![proximadb::core::config::StorageLocation {
