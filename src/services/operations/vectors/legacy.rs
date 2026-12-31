@@ -6656,13 +6656,13 @@ pub(crate) mod index_first_search_tests {
         Ok((service, temp_dir))
     }
 
-    /// The service with the catalog its collections are recorded in, and the port that
-    /// creates them.
+    /// The service with the catalog its collections are recorded in, and the collection
+    /// service that creates them.
     pub(crate) async fn create_test_service_with_catalog() -> Result<(
         Arc<VectorOperationsService>,
         TempDir,
         Arc<crate::catalog::CatalogManager>,
-        Arc<dyn proximadb_runtime::CollectionPort>,
+        Arc<crate::services::collection::manager::CollectionService>,
     )> {
         let temp_dir = TempDir::new()?;
 
@@ -6709,11 +6709,10 @@ pub(crate) mod index_first_search_tests {
             sst_engine,
             wal_manager,
             axis_manager,
-            collection_service as Arc<dyn proximadb_runtime::CollectionPort>,
+            collection_service.clone() as Arc<dyn proximadb_runtime::CollectionPort>,
         ));
 
-        let collections = service.collection_port.clone();
-        Ok((service, temp_dir, catalog_manager, collections))
+        Ok((service, temp_dir, catalog_manager, collection_service))
     }
 
     /// TD-COLLNAME-1 PR-2: vector operations resolve a name within the request

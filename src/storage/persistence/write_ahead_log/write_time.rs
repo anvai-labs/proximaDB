@@ -23,7 +23,7 @@ fn reserve(last: &AtomicI64, now_ns: i64, count: i64) -> i64 {
 }
 
 /// Set `updated_at_ns` of `records`, in their order, to the time of this write.
-pub(super) fn stamp(records: &mut [ProximaRecord]) {
+pub(crate) fn stamp(records: &mut [ProximaRecord]) {
     if records.is_empty() {
         return;
     }

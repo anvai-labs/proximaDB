@@ -28,8 +28,15 @@ A lock per collection, in the service every record write goes through. The state
 alone from before it reads the rows to its end; each record write holds it shared. It serves
 its waiters in order, so writes that arrive while the statement waits go behind it.
 
+The background embedding writer writes a segment of its own, past the log, so it holds the lock
+too, and gives its rows the server's write time after the wait: with the time it had taken
+before, a read preferred the row the statement had written meanwhile (seen by a test).
+
 == Limits
 
+* **SQL `UPDATE` and `INSERT … ON CONFLICT DO UPDATE`** also read a row and write it back, under
+  the table's lock only. By reading, a record write of the same row made between the two is
+  overwritten, as before this change. Not run.
 * **One server process.** Another process that writes the same collection is not held off.
 * **Writes wait, with no bound of their own**, for as long as the rewrite takes, which grows
   with the table. The request's own timeout applies.

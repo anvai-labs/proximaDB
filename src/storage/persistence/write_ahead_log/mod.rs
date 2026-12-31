@@ -123,7 +123,7 @@ mod unified_wal_shared_flush_tests;
 // Optimized WAL components (Phase 1 implementation) - now consolidated into WriteAheadLogManager
 pub mod simple_atomic_sync;
 pub mod wal_operations; // WAL operations for vector and graph
-mod write_time;
+pub(crate) mod write_time;
 
 // Embedding-precision rollout (PR 4 of EMBEDDING_PRECISION_LLD_2026_05_22).
 pub use proximadb_wal_segment_header::v2_segment_header;

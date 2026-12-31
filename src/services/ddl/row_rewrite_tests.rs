@@ -8,20 +8,24 @@ use proximadb_data_model::ProximaValue;
 use proximadb_records::{EmbeddingCell, ProximaRecord, ProximaTreeNode};
 use tokio::sync::{Notify, Semaphore};
 
-use crate::services::DdlService;
+use proximadb_runtime::CollectionPort;
+
+use crate::api_handlers::record_ops_service::RecordOpsService;
+use crate::services::bulk_load::{BulkLoadDrainerSink, BulkLoader};
+use crate::services::dml::DmlService;
 use crate::services::operations::vectors::{
     VectorOperationsService, create_test_service_with_catalog,
 };
 use crate::services::record_store::{
     RowWritesHeld, TableRecordGetRequest, TableRecordGetResponse, TableRecordMutation,
     TableRecordScanRequest, TableRecordScanResponse, TableRecordStore, TableRecordWriteResult,
-    VectorOpsTableRecordStore,
 };
+use crate::services::{DdlService, DrainerInsertSink, EmbeddedRecord};
 use crate::storage::tenant::context::TenantContext;
 
-/// The vector table's record store, with a door before each write of a statement.
+/// The record store the server's DDL service is given, with a door before each write of a statement.
 struct Door {
-    inner: VectorOpsTableRecordStore,
+    inner: Arc<dyn TableRecordStore>,
     arrived: Notify,
     open: Semaphore,
 }
@@ -110,6 +114,8 @@ struct Table {
     ddl: Arc<DdlService>,
     door: Arc<Door>,
     collection: String,
+    /// The background embedding writer's way in: a segment of its own, past the log.
+    embedded: BulkLoadDrainerSink,
     _root: tempfile::TempDir,
 }
 
@@ -121,12 +127,17 @@ impl Table {
             dimension: 3,
             ..Default::default()
         };
-        let collection = collections
-            .create_collection(config, Some("default"))
+        let collection = CollectionPort::create_collection(&*collections, config, Some("default"))
             .await?
             .id;
+        let loader = BulkLoader::new(
+            Arc::new(RecordOpsService::new(collections, service.clone())),
+            service.clone(),
+            format!("file://{}", root.path().join("data").display()),
+        );
         let door = Arc::new(Door {
-            inner: VectorOpsTableRecordStore::new(service.clone()),
+            // The store that routes a table to its own, as the server builds it.
+            inner: DmlService::new(catalog.clone(), service.clone()).record_store(),
             arrived: Notify::new(),
             open: Semaphore::new(0),
         });
@@ -136,6 +147,7 @@ impl Table {
             ddl,
             door,
             collection,
+            embedded: BulkLoadDrainerSink::new(Arc::new(loader)),
             _root: root,
         };
         table.upsert("a", "old").await?;
@@ -162,6 +174,20 @@ impl Table {
             .await?;
         anyhow::ensure!(result.success, "{:?}", result.errors);
         Ok(())
+    }
+
+    async fn embed(&self, id: &str, c: &str) -> anyhow::Result<()> {
+        let row = EmbeddedRecord {
+            oid: id.to_string(),
+            text: String::new(),
+            vector: vec![1.0, 0.0, 0.0],
+            vector_dim: 3,
+            metadata: [("c".to_string(), c.to_string())].into(),
+            target_precision: None,
+        };
+        self.embedded
+            .insert(&self.collection, "default", vec![row])
+            .await
     }
 
     fn alter(&self, sql: &str) -> tokio::task::JoinHandle<anyhow::Result<()>> {
@@ -249,6 +275,31 @@ async fn an_update_acknowledged_during_the_purge_of_a_dropped_column_is_there_af
     Ok(())
 }
 
+/// The background embedding writer writes a segment with its own times, and a read takes
+/// the later copy of a row: one that waited for the fill must not be older than it.
+#[tokio::test]
+async fn an_embedded_row_that_waited_for_the_fill_is_read_after_it() -> anyhow::Result<()> {
+    let table = Arc::new(Table::with_a_row().await?);
+    let alter = table.alter("ALTER TABLE t ADD COLUMN d INT DEFAULT 5");
+    tokio::time::timeout(LIMIT, table.door.arrived.notified()).await?;
+    let embedded = tokio::spawn({
+        let table = table.clone();
+        async move { table.embed("a", "new").await }
+    });
+    tokio::time::sleep(SETTLE).await;
+    assert!(!embedded.is_finished(), "the segment write did not wait");
+    table.door.open.add_permits(1);
+    tokio::time::timeout(LIMIT, alter).await???;
+    tokio::time::timeout(LIMIT, embedded).await???;
+
+    assert_eq!(
+        prop(&table.row("a").await?, "c").as_deref(),
+        Some("new"),
+        "an acknowledged update is there"
+    );
+    Ok(())
+}
+
 /// The `ALTER` waits for the writes that are under way, and a write that arrives while it
 /// waits goes behind it, so a stream of writes cannot keep it waiting for ever.
 #[tokio::test]
@@ -257,8 +308,8 @@ async fn an_alter_waits_for_the_writes_under_way_and_later_writes_wait_behind_it
     let table = Arc::new(Table::with_a_row().await?);
     let under_way = table.service.writing_rows(&table.collection).await;
     let alter = table.alter("ALTER TABLE t ADD COLUMN d INT DEFAULT 5");
-    tokio::time::sleep(SETTLE).await;
-    assert!(!alter.is_finished(), "the ALTER did not wait");
+    let early = tokio::time::timeout(SETTLE, table.door.arrived.notified()).await;
+    assert!(early.is_err(), "the ALTER did not wait");
     let later = tokio::spawn({
         let table = table.clone();
         async move { table.upsert("a", "new").await }
@@ -271,6 +322,7 @@ async fn an_alter_waits_for_the_writes_under_way_and_later_writes_wait_behind_it
 
     table.door.open.add_permits(1);
     drop(under_way);
+    tokio::time::timeout(LIMIT, table.door.arrived.notified()).await?;
     tokio::time::timeout(LIMIT, alter).await???;
     tokio::time::timeout(LIMIT, later).await???;
     assert_eq!(prop(&table.row("a").await?, "c").as_deref(), Some("new"));

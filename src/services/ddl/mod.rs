@@ -3227,7 +3227,7 @@ fn canonical_option_value(value: &str) -> String {
     value.trim().to_ascii_lowercase().replace('_', "-")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "axis"))]
 mod row_rewrite_tests;
 
 #[cfg(test)]

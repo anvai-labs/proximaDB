@@ -64,7 +64,7 @@ mod compaction;
 // Legacy main service implementation (being decomposed)
 mod legacy;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "axis"))]
 pub(crate) use legacy::index_first_search_tests::create_test_service_with_catalog;
 
 // Public exports

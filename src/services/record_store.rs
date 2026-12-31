@@ -2111,9 +2111,13 @@ impl TableRecordStore for VectorOpsTableRecordStore {
         &self,
         table_schema: &CatalogTableSchema,
     ) -> Result<Option<RowWritesHeld>> {
+        // No collection, so no writer of the record API reaches the table.
+        let Ok(recorded) = table_collection_id(table_schema) else {
+            return Ok(None);
+        };
         let collection_id = self
             .vector_ops
-            .resolve_collection_object_id(table_collection_id(table_schema)?)
+            .resolve_collection_object_id(recorded)
             .await?
             .to_string();
         Ok(Some(self.vector_ops.rewriting_rows(&collection_id).await))

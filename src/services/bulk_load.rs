@@ -196,7 +196,11 @@ impl BulkLoader {
             // consume the clone and we never use the original — but
             // until every engine migrates we can't risk a no-op
             // override losing the records.
-            let engine_records = records.clone();
+            let mut engine_records = records.clone();
+            // The time of this write is now, as the log's writes get it: the caller's time
+            // is older than a row an `ALTER TABLE` wrote while this write waited, and a
+            // read would take that row instead.
+            crate::storage::persistence::write_ahead_log::write_time::stamp(&mut engine_records);
             match engine
                 .ingest_sorted_segment(resolved_id, &base_path, engine_records)
                 .await
