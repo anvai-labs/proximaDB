@@ -32,7 +32,8 @@ moves its index entries, and a reader takes no lock over the two.
   by id uses, as before this change. Today's writer logs an edge update as a delete and a create, so
   only older logs carry that frame.
 
-No write is lost in any of them. The first two end when the update ends. The third and the fourth
+No write is lost in the first four; for the fifth that was not checked (a full snapshot saves
+edges from the map the replay leaves old). The first two end when the update ends. The third and the fourth
 stay: a later update does not repair them. A restart that replays the log does; one that loads a
 checkpoint's snapshot taken meanwhile keeps the third and the fifth. With no log there is nothing to
 build from. In memory the fifth lasts until the next update of that edge.
