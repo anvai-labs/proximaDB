@@ -4394,14 +4394,10 @@ mod tests {
         let catalog = manager.default_catalog().await.expect("catalog");
         let (_, orders) = manager.resolve_table("orders").await.expect("orders");
         // As a table made over pgwire: it has a collection of its own.
-        let mut schema = catalog.get_table(&orders).await.expect("entry");
         for (key, value) in [("collection.id", "7"), ("collection.name", "orders")] {
-            schema.properties.insert(key.to_string(), value.to_string());
+            let written = catalog.set_table_property(&orders, key, value).await;
+            written.expect("record the collection");
         }
-        catalog
-            .rename_table_with_schema(&orders, &orders, Some(schema))
-            .await
-            .expect("record the collection");
         run(&ddl, "ALTER TABLE orders RENAME TO sales").await;
         let (_, sales) = manager.resolve_table("sales").await.expect("sales");
         let renamed = catalog.get_table(&sales).await.expect("entry");

@@ -11592,8 +11592,8 @@ async fn a_delete_without_a_tenant_finds_no_child_of_another_tenant() {
     let parser = crate::query::sql_frontend::SqlFrontendParser::new();
     let parsed = |sql: &str| parser.parse_ddl(sql).expect("parse").expect("ddl");
     // Declared before acme has a `parent`, so the reference is kept by name.
-    let child = "CREATE TABLE child (id INT PRIMARY KEY, \
-                 p INT REFERENCES parent(id) ON DELETE CASCADE)";
+    let child = "CREATE TABLE child (id INT PRIMARY KEY, p INT, \
+                 FOREIGN KEY (p) REFERENCES parent(id) ON DELETE CASCADE)";
     ddl.execute_scoped(parsed(child), Some("acme"))
         .await
         .expect("child");
