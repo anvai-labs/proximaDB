@@ -6967,6 +6967,11 @@ mod record_field_filter_tests {
         let file = format!("file://{}", path.display());
         let collection = crate::proto::proximadb_v1::Collection::default();
         let prune = crate::core::search::BlockPruneConfig::default();
+        let tenant_is = |tenant: &str| FilterExpression::Comparison {
+            field: "tenant_id".to_string(),
+            operator: proximadb_filter_expression::ComparisonOperator::Equals,
+            value: serde_json::json!(tenant),
+        };
         let request = || SstFileSearchRequest {
             file_path: &file,
             query_vector: &[1.0, 0.0],
@@ -7001,6 +7006,34 @@ mod record_field_filter_tests {
         let blocks = [block];
         let hits = reader.search_in_blocks(&params, &blocks, &compute, &context);
         assert_eq!(ids(hits.await), b);
+
+        // The vectorized search takes the same rule, for a field no column of a batch
+        // would hold: the collection names no tenant, so it is `default`'s, and the rows
+        // carry none.
+        for (tenant, expected) in [("default", 2), ("t9", 0)] {
+            let mut by_tenant = request();
+            by_tenant.filter = Some(tenant_is(tenant));
+            let found = ids(reader.search_with_filter_vectorized(by_tenant).await);
+            assert_eq!(found.len(), expected, "{tenant}: {found:?}");
+        }
+
+        // The morsel search works in parallel only over two morsels of rows.
+        let mut many = two_records();
+        let template = many[0].clone();
+        many.extend((0..2 * 4096).map(|n| {
+            let mut other = template.clone();
+            other.oid = format!("c{n}");
+            other
+        }));
+        let block = ProximaDataBlock::new(many, Default::default());
+        let large = dir.path().join("many.sst");
+        let bytes = one_block_file(&block.serialize().expect("serialize"));
+        std::fs::write(&large, bytes).expect("write");
+        let large = format!("file://{}", large.display());
+        let mut in_morsels = request();
+        in_morsels.file_path = &large;
+        let found = reader.search_with_filter_parallel_morsels(in_morsels, None);
+        assert_eq!(ids(found.await), b);
 
         // A filtered search that is not told its collection is refused, not answered.
         let mut unnamed = request();
