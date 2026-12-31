@@ -135,6 +135,9 @@ pub const KNOWN: &[Known] = &[
             "filters::tenant_id_in_a_filter::sst_local",
             "filters::tenant_id_in_a_filter::nova_local",
             "filters::tenant_id_in_a_filter::helix_local",
+            "filters::tenant_id_in_a_filter::sst_s3",
+            "filters::tenant_id_in_a_filter::nova_s3",
+            "filters::tenant_id_in_a_filter::helix_s3",
         ],
         at: &[
             "unflushed/search tenant_id eq conformance",
