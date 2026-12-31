@@ -4410,7 +4410,8 @@ mod tests {
         );
     }
 
-    /// The REST namespace drop asks for the same lease as `DROP TABLE`.
+    /// `DROP SCHEMA … CASCADE` and the REST namespace drop ask for the same lease as
+    /// `DROP TABLE`, for every table before the first goes.
     #[tokio::test]
     async fn a_namespace_drop_without_the_lease_of_one_table_removes_nothing() {
         use crate::cluster::primary_pod_registry::{AssignmentReason, PrimaryPodRegistry};
@@ -4429,6 +4430,15 @@ mod tests {
         let ddl = ddl
             .with_primary_pod_registry(registry)
             .with_self_pod_id("pod-self".to_string());
+        let cascade = crate::query::sql_frontend::SqlFrontendParser::new()
+            .parse_ddl("DROP SCHEMA shop CASCADE")
+            .expect("parse")
+            .expect("a DDL statement");
+        let error = ddl
+            .execute(cascade)
+            .await
+            .expect_err("another pod holds one table");
+        assert!(error.to_string().contains("misrouted"), "{error:#}");
         let namespace = vec!["default".to_string(), "shop".to_string()];
         let error = ddl
             .drop_catalog_namespace("native", namespace.clone())
