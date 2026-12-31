@@ -32,8 +32,10 @@ moves its index entries, and a reader takes no lock over the two.
   by id uses, as before this change. Today's writer logs an edge update as a delete and a create, so
   only older logs carry that frame.
 
-No write is lost in any of them. The first two end when the update ends; the third and the fourth
-stay until the next update of that id or a restart.
+No write is lost in any of them. The first two end when the update ends. The third and the fourth
+stay: a later update does not repair them, and a restart does, because it builds memory again from
+the log (with no log there is nothing to build from). The fifth lasts until the next update of that
+edge.
 
 == Acceptance
 
