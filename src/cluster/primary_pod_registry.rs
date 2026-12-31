@@ -927,6 +927,21 @@ mod tests {
             assert!(registry.is_assigned("acme", name), "{name}");
         }
         assert!(registry.unassign("acme", "items").is_some());
+
+        // A binding read back from the catalog at start is under the same key.
+        let state = PrimaryPod {
+            pod: "pod-c".into(),
+            assigned_at_ns: 1,
+            reason: AssignmentReason::CatalogReplay,
+        };
+        assert!(registry.hydrate_if_absent("acme", "public.parts", state.clone()));
+        assert!(!registry.hydrate_if_absent("acme", "parts", state.clone()));
+        assert!(registry.hydrate_if_absent("acme", r#""Parts""#, state));
+        for name in ["parts", r#""parts""#, "Parts", r#""Parts""#] {
+            assert!(registry.is_assigned("acme", name), "{name}");
+        }
+        assert!(registry.is_assigned("acme", "Orders"));
+        assert!(!registry.is_assigned("acme", "orders"));
     }
 
     #[test]

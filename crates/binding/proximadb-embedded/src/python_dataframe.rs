@@ -301,7 +301,7 @@ impl PyDataFusionSession {
                 .db
                 .shared_services()
                 .catalog_manager
-                .resolve_table(table_name)
+                .resolve_table_scoped(table_name, Some(self.db.lookup_tenant()))
                 .await
             {
                 Ok((catalog, id)) => catalog.get_table(&id).await.ok(),

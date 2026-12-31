@@ -742,7 +742,7 @@ mod tests {
             .expect("Expected resolve_table to succeed");
         assert_eq!(catalog.name(), "default");
         assert_eq!(id.name, "users");
-        assert_eq!(id.namespace, vec!["default"]);
+        assert_eq!(id.namespace, vec!["default", "default"]);
 
         // Clean up
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
@@ -766,7 +766,7 @@ mod tests {
             .expect("Expected resolve_table to succeed");
         assert_eq!(catalog.name(), "default");
         assert_eq!(id.name, "users");
-        assert_eq!(id.namespace, vec!["mydb"]);
+        assert_eq!(id.namespace, vec!["default", "mydb"]);
 
         // Clean up
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
@@ -790,7 +790,7 @@ mod tests {
             .expect("Expected resolve_table to succeed");
         assert_eq!(catalog.name(), "mycat");
         assert_eq!(id.name, "users");
-        assert_eq!(id.namespace, vec!["mydb"]);
+        assert_eq!(id.namespace, vec!["default", "mydb"]);
 
         // Clean up
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
@@ -814,7 +814,7 @@ mod tests {
             .expect("Expected resolve_table to succeed");
         assert_eq!(catalog.name(), "catalog");
         assert_eq!(id.name, "users");
-        assert_eq!(id.namespace, vec!["db", "schema"]);
+        assert_eq!(id.namespace, vec!["default", "db", "schema"]);
 
         // Clean up
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;

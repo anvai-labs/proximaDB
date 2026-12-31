@@ -2108,7 +2108,9 @@ impl DdlService {
 
     /// A schema as SQL calls it, for a message.
     fn schema_name(namespace: &[String], tenant: Option<&str>) -> String {
-        let below_tenant = usize::from(tenant.is_some_and(|tenant| !tenant.is_empty()));
+        // A namespace resolved for a caller has the tenant above the schema.
+        let own = CatalogManager::own_tenant(tenant);
+        let below_tenant = usize::from(namespace.len() > 1 && namespace[0] == own);
         match &namespace[below_tenant..] {
             [one] => shown_schema(one).to_string(),
             levels => levels.join("."),
@@ -2118,8 +2120,8 @@ impl DdlService {
     /// Whether `namespace` is a tenant's `public`. The first table in it makes its entry,
     /// so a statement that needs it, or drops it, finds it also without one.
     fn is_default_schema(namespace: &[String], tenant: Option<&str>) -> bool {
-        let below_tenant = usize::from(tenant.is_some_and(|tenant| !tenant.is_empty()));
-        matches!(&namespace[below_tenant..], [one] if one == DEFAULT_SCHEMA)
+        let own = CatalogManager::own_tenant(tenant);
+        matches!(namespace, [level, schema] if level == own && schema == DEFAULT_SCHEMA)
     }
 
     fn no_such_schema(name: &str) -> anyhow::Error {
@@ -4213,9 +4215,9 @@ mod tests {
     }
 
     /// Without a multi-tenant mode nothing changes: a request that learned no
-    /// tenant creates under the default namespace, as it always did.
+    /// tenant creates what the default tenant reads.
     #[tokio::test]
-    async fn ownerless_ddl_is_unchanged_without_a_multi_tenant_mode() {
+    async fn ownerless_ddl_is_the_default_tenants_without_a_multi_tenant_mode() {
         let (_temp_dir, manager, ddl) = service_in_its_own_directory().await;
         let statement = crate::query::sql_frontend::SqlFrontendParser::new()
             .parse_ddl("CREATE TABLE orders (id INT PRIMARY KEY)")
@@ -4238,16 +4240,15 @@ mod tests {
         let catalog = manager.default_catalog().await.expect("default catalog");
         assert!(
             catalog
-                .table_exists(&proximadb_catalog::TableIdentifier::new(
-                    vec!["default".to_string()],
-                    "orders"
+                .table_exists(&proximadb_catalog::collection_keys::collection_key(
+                    "orders", "default"
                 ))
                 .await
                 .expect("table_exists")
         );
         assert!(
             catalog
-                .namespace_exists(&["analytics".to_string()])
+                .namespace_exists(&["default".into(), "analytics".into()])
                 .await
                 .expect("namespace_exists")
         );

@@ -868,8 +868,8 @@ impl CatalogManager {
     }
 
     /// Resolve a table's name ([`SqlName`]'s text form) for `tenant`, whose schemas are
-    /// apart from every other tenant's (TD-064). No or an empty tenant: a single-tenant
-    /// server's internal look.
+    /// apart from every other tenant's (TD-064). No or an empty tenant is the default
+    /// tenant.
     ///
     /// The name as written wins. A part WITHOUT quotes that names nothing may stand for the
     /// one schema or table that differs from it only in case (TD-OLAP-18, gate
@@ -901,9 +901,13 @@ impl CatalogManager {
     /// The name of the collection of the table `name` denotes ([`SqlName::of_collection`]
     /// of the entry found), never the statement's spelling of it: what backing
     /// collections, write leases and pod assignments are keyed by. A name that does not
-    /// the caller may not see is given in its canonical form ([`SqlName::canonical`]);
-    /// any other failure is an error, never another key.
+    /// the caller may not see is given in its canonical form ([`SqlName::canonical`]),
+    /// as is every name while there is no catalog; any other failure is an error,
+    /// never another key.
     pub async fn collection_name_of(&self, name: &str, tenant: Option<&str>) -> Result<String> {
+        if self.default_catalog.read().await.is_none() {
+            return Ok(SqlName::canonical(name));
+        }
         let id = match self.resolve_table_scoped(name, tenant).await {
             Ok((_, id)) => id,
             Err(error) if error.downcast_ref::<TableNotVisible>().is_some() => {
@@ -994,7 +998,7 @@ impl CatalogManager {
     }
 
     /// The tenant whose tables a caller means: the default tenant's without one.
-    fn own_tenant(tenant: Option<&str>) -> &str {
+    pub fn own_tenant(tenant: Option<&str>) -> &str {
         tenant
             .filter(|tenant| !tenant.is_empty())
             .unwrap_or(proximadb_tenant::DEFAULT_TENANT)

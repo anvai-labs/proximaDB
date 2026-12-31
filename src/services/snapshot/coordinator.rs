@@ -333,7 +333,8 @@ mod tests {
         manager.set_default_catalog("default").await.unwrap();
 
         let catalog = manager.default_catalog().await.unwrap();
-        let identifier = TableIdentifier::new(vec!["default".to_string()], collection.to_string());
+        let namespace = vec!["default".to_string(), "default".to_string()];
+        let identifier = TableIdentifier::new(namespace, collection.to_string());
         catalog
             .create_namespace(&identifier.namespace, std::collections::HashMap::new())
             .await
