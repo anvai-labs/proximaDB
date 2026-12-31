@@ -3210,6 +3210,9 @@ fn canonical_option_value(value: &str) -> String {
 }
 
 #[cfg(test)]
+mod row_rewrite_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

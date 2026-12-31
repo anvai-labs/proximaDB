@@ -6417,7 +6417,7 @@ mod migration_example {
 //    - Easier to test and debug
 
 #[cfg(all(test, feature = "axis"))]
-mod index_first_search_tests {
+pub(crate) mod index_first_search_tests {
     use super::*;
     use crate::compute::distance_computation::DistanceMetric;
     use crate::core::search::{ComparisonOperator, FilterExpression, SearchParams};
@@ -6556,6 +6556,18 @@ mod index_first_search_tests {
 
     #[allow(dead_code)]
     async fn create_test_service() -> Result<(Arc<VectorOperationsService>, TempDir)> {
+        let (service, temp_dir, ..) = create_test_service_with_catalog().await?;
+        Ok((service, temp_dir))
+    }
+
+    /// The service with the catalog its collections are recorded in, and the port that
+    /// creates them.
+    pub(crate) async fn create_test_service_with_catalog() -> Result<(
+        Arc<VectorOperationsService>,
+        TempDir,
+        Arc<crate::catalog::CatalogManager>,
+        Arc<dyn proximadb_runtime::CollectionPort>,
+    )> {
         let temp_dir = TempDir::new()?;
 
         let mut config = crate::core::Config::default();
@@ -6604,7 +6616,8 @@ mod index_first_search_tests {
             collection_service as Arc<dyn proximadb_runtime::CollectionPort>,
         ));
 
-        Ok((service, temp_dir))
+        let collections = service.collection_port.clone();
+        Ok((service, temp_dir, catalog_manager, collections))
     }
 
     /// TD-COLLNAME-1 PR-2: vector operations resolve a name within the request

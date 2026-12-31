@@ -64,6 +64,9 @@ mod compaction;
 // Legacy main service implementation (being decomposed)
 mod legacy;
 
+#[cfg(test)]
+pub(crate) use legacy::index_first_search_tests::create_test_service_with_catalog;
+
 // Public exports
 pub use compaction::{CompactionUnsupported, compaction_unsupported, ensure_takes_compaction};
 pub use config::{SearchPlanHints, UnifiedSearchConfig};
