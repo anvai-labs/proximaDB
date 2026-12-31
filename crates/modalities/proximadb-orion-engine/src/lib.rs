@@ -1523,7 +1523,7 @@ mod tests {
             }
         });
         // The updates start only when the reader has read once, so every update runs beside it.
-        while !reading.load(Ordering::Acquire) {
+        while !reading.load(Ordering::Acquire) && !reader.is_finished() {
             tokio::task::yield_now().await;
         }
         updates.await;
@@ -1680,7 +1680,7 @@ mod tests {
             ["c"]
         );
 
-        // Three edge updates were counted as updates, and two edges as created.
+        // The three edge updates were counted as updates.
         let stats = engine.get_stats().await;
         assert_eq!(stats.edges_updated, 3);
 

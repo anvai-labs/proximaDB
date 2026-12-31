@@ -9,7 +9,7 @@
 |===
 | Field | Value
 | Status | **Open.**
-| Component | `replace_node`, `replace_edge` and the index functions in `crates/modalities/proximadb-orion-engine/src/memory_pool.rs`; `update_edge_to_end` in its `lib.rs`
+| Component | `GraphMemoryPool::replace_node`, `replace_edge` and the index functions in `crates/modalities/proximadb-orion-engine/src/memory_pool.rs`; `update_edge_to_end` in its `lib.rs`
 | Relates to | TD-GRAPHREAD-1
 |===
 
@@ -28,7 +28,12 @@ moves its index entries, and a reader takes no lock over the two.
 * With no log attached nothing orders two updates of one id, so their index entries can mix. With a
   log the turn of each write orders them.
 
-Nothing is lost in any of them, and each ends when the update ends, the third excepted.
+* The replay of an `UpdateEdge` frame replaces the edge in the pool and not in the map that a read
+  by id uses, as before this change. Today's writer logs an edge update as a delete and a create, so
+  only older logs carry that frame.
+
+No write is lost in any of them. The first two end when the update ends; the third and the fourth
+stay until the next update of that id or a restart.
 
 == Acceptance
 

@@ -34,7 +34,7 @@ lookups are stated to do the same or recorded here as not doing it.
 
 == Fix
 
-`MemoryPool::replace_node` puts the new node in the place of the old one in one step and then moves
+`GraphMemoryPool::replace_node` puts the new node in the place of the old one in one step and then moves
 its index entries; `update_node` uses it. `update_edge` had the same gap, and a longer one, because
 it waited for the adjacency between its two steps: `replace_edge` and an insert into the map that
 `get_edge` reads close it. The adjacency holds an edge's two ends and its id, so an update that keeps
