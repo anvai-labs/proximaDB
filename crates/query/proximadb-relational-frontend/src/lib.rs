@@ -6046,13 +6046,16 @@ mod td_rel_lower_order_by {
         let names: Vec<_> = outputs.iter().map(|out| out.name.as_str()).collect();
         assert_eq!(names, ["id", "id"]);
         assert_ne!(outputs[0].expr, outputs[1].expr, "two different columns");
-        let first = outputs[0].expr.clone();
         let LogicalNode::Sort { keys, .. } = lower_sql(&format!("{sql} ORDER BY 1"), &catalog())
             .expect("a position names the first output")
         else {
             panic!("expected a sort");
         };
-        assert_eq!(keys[0].expr, first);
+        // A key above the projection reads its output, which the plan types as nullable.
+        let Expr::Column(key) = &keys[0].expr else {
+            panic!("a position names an output column");
+        };
+        assert_eq!((key.ordinal, key.name.as_str()), (0, "id"));
         for reference in ["ORDER BY id", "ORDER BY a.id", "ORDER BY \"id\""] {
             let lowered = lower_sql(&format!("{sql} {reference}"), &catalog());
             assert!(
