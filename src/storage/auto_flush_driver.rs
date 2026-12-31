@@ -35,7 +35,7 @@
 //!   first post-recovery write — so a restart-recovered memtable drains only
 //!   after that first write plus `time_floor_secs`, not at boot.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -64,6 +64,9 @@ pub struct AutoFlushDriver {
     /// observation). Feeds the time trigger's RPO decision; one clock, read by the
     /// decision and reset on a successful flush.
     flush_clock: Arc<RwLock<HashMap<String, Instant>>>,
+    /// Ids with unflushed rows that no lookup resolved, already reported. An id is reported
+    /// once and then left alone: nothing of it is removed (TD-FLUSH-8).
+    reported_unresolved: Arc<RwLock<HashSet<String>>>,
 }
 
 impl AutoFlushDriver {
@@ -85,6 +88,7 @@ impl AutoFlushDriver {
             axis_index_manager,
             storage_write_fence,
             flush_clock: Arc::new(RwLock::new(HashMap::new())),
+            reported_unresolved: Arc::new(RwLock::new(HashSet::new())),
         };
         tracing::info!(
             "🕒 ADR-069 auto-flush driver armed: tick={}s time_floor={}s capacity_budget={}B",
@@ -186,15 +190,26 @@ impl AutoFlushDriver {
                 }
             };
             let Some(meta) = resolved_fallback.as_ref() else {
-                wal_flush_metrics::inc_catalog_unresolved(collection_id);
-                tracing::error!(
-                    collection_id,
-                    "🚨 ADR-069/TD-FLUSH-8 auto-flush: WAL collection id is NOT \
-                     catalog-resolvable (identity-invariant violation) — flush \
-                     skipped; unflushed window keeps growing"
-                );
+                // Asked again on every tick, reported once: an id that never resolves
+                // was otherwise reported for as long as the server ran.
+                if self
+                    .reported_unresolved
+                    .write()
+                    .await
+                    .insert(collection_id.to_string())
+                {
+                    wal_flush_metrics::inc_catalog_unresolved(collection_id);
+                    tracing::error!(
+                        collection_id,
+                        "🚨 ADR-069/TD-FLUSH-8 auto-flush: WAL collection id is NOT \
+                         catalog-resolvable (identity-invariant violation) — flush \
+                         skipped; its unflushed rows and its log stay. Reported once \
+                         for this id"
+                    );
+                }
                 continue;
             };
+            self.reported_unresolved.write().await.remove(collection_id);
             let plan = match crate::storage::flush_materializer::flush_plan_from_collection_meta(
                 &meta.collection,
                 // Read from the catalog: LOADED (empty = the collection set none).

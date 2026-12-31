@@ -439,6 +439,12 @@ pub struct CollectionService {
     /// `with_catalog_manager` (which builds the cache). `None` ⇒ hot → canonical.
     syscat_warm_dir: Option<std::path::PathBuf>,
 
+    /// The log manager of this server, once it is built (the service is built first). A drop
+    /// asks it where the collection's log can be and removes it there (TD-FLUSH-8).
+    write_log: std::sync::OnceLock<
+        Arc<crate::storage::persistence::write_ahead_log::WriteAheadLogManager>,
+    >,
+
     // NEW: Multi-tenant integration
     /// Optional tenant manager for multi-tenant isolation
     tenant_manager: Option<Arc<crate::storage::tenant::TenantManager>>,
@@ -507,8 +513,9 @@ impl CollectionService {
             catalog_manager: None,
             syscat_cache: None,    // Built in `with_catalog_manager`.
             syscat_warm_dir: None, // Set via `with_syscat_warm_dir` / env.
-            tenant_manager: None,  // Will be set via with_tenant_manager()
-            rbac_enforcer: None,   // Will be set via with_rbac_enforcer()
+            write_log: std::sync::OnceLock::new(),
+            tenant_manager: None, // Will be set via with_tenant_manager()
+            rbac_enforcer: None,  // Will be set via with_rbac_enforcer()
             tenant_mode: proximadb_tenant::TenantDeploymentMode::single_tenant_default(),
             #[cfg(feature = "experimental-turboquant")]
             turboquant_registry: None, // Will be set via with_turboquant_registry()
@@ -616,6 +623,15 @@ impl CollectionService {
         &self,
     ) -> Option<&Arc<crate::services::collection::reservation::ReservationRegistry>> {
         self.reservations.as_ref()
+    }
+
+    /// Give the service the log manager of this server, so a drop can remove the log of the
+    /// collection it drops (TD-FLUSH-8). The first one given is kept.
+    pub(crate) fn attach_write_log(
+        &self,
+        log: Arc<crate::storage::persistence::write_ahead_log::WriteAheadLogManager>,
+    ) {
+        let _ = self.write_log.set(log);
     }
 
     /// Attach a TurboQuant store registry (Phase P — Quantization Trait
@@ -2508,11 +2524,30 @@ impl CollectionService {
         &self,
         record: &Collection,
     ) -> Result<proximadb_runtime::service_ports::StorageRemoval> {
-        let owns_storage = {
+        let storage_base = record
+            .storage_assignment
+            .as_ref()
+            .map(|assignment| assignment.base_location.trim_end_matches('/'));
+        let (owns_storage, log_bases) = {
             let _rmw = COLLECTION_CONFIG_RMW.lock().await;
-            self.drop_collection_catalog_asset(record).await?
+            // Asked while the catalog still holds the collection: afterwards its log's
+            // place can no longer be resolved.
+            let mut log_bases = match self.write_log.get() {
+                Some(log) => log.log_bases_of(&record.id, storage_base).await,
+                None => Vec::new(),
+            };
+            let owns_storage = self.drop_collection_catalog_asset(record).await?;
+            // A location over another system's files is never a place a drop removes
+            // from, nor is anything under it, even where the writer put a log there.
+            if !owns_storage && let Some(foreign) = storage_base {
+                let under = format!("{foreign}/");
+                log_bases.retain(|base| base != foreign && !base.starts_with(&under));
+            }
+            (owns_storage, log_bases)
         };
-        Ok(self.finish_collection_drop(record, owns_storage).await)
+        Ok(self
+            .finish_collection_drop(record, owns_storage, log_bases)
+            .await)
     }
 
     /// Everything a drop does once the collection is out of the catalog. The removal of the files starts before anything is
@@ -2521,17 +2556,44 @@ impl CollectionService {
         &self,
         record: &Collection,
         owns_storage: bool,
+        log_bases: Vec<String>,
     ) -> proximadb_runtime::service_ports::StorageRemoval {
         let name = record.config.as_ref().map(|config| config.name.as_str());
         let cleanup = self.cleanup_storage_directories(
             name.unwrap_or(&record.id),
             owns_storage.then_some(record),
         );
+        // The rows the collection still holds in the write buffer and its log go the same
+        // way, in a task of their own (TD-FLUSH-8): before, a drop left both. The catalog
+        // entry is out, so this id is gone for good. The log is this server's own, so it
+        // goes even for a table over another system's files.
         let owner = record
             .config
             .as_ref()
             .and_then(|config| config.owner.as_deref())
             .filter(|owner| !owner.is_empty());
+        let id = record.id.clone();
+        let factory = self.filesystem_factory.clone();
+        // The buffer of the log manager this server writes with.
+        let buffer = self
+            .write_log
+            .get()
+            .map(|log| log.get_wal_behavior_wrapper());
+        let scope = owner.map(str::to_string);
+        let forgotten = tokio::spawn(async move {
+            // The listing and the deletes are the owner's work (ADR-100 D3).
+            crate::observability::io_trace::with_collection_scope(
+                scope.as_deref(),
+                "bg:ddl",
+                crate::storage::persistence::write_ahead_log::forget_collection(
+                    &id,
+                    buffer.as_deref(),
+                    &log_bases,
+                    &factory,
+                ),
+            )
+            .await
+        });
         for tenant in [Some(Self::DEFAULT_VERSION_TENANT), owner]
             .into_iter()
             .flatten()
@@ -2552,12 +2614,18 @@ impl CollectionService {
             }
         }
         Box::pin(async move {
-            cleanup
+            let mut left = cleanup
                 .await
                 .err()
-                .map(|e| format!("{e:#}"))
-                .into_iter()
-                .collect()
+                .map(|e| vec![format!("{e:#}")])
+                .unwrap_or_default();
+            match forgotten.await {
+                Ok(still_left) => left.extend(still_left),
+                Err(error) => left.push(format!(
+                    "the rows in the write buffer and the log of the collection: {error}"
+                )),
+            }
+            left
         })
     }
 
@@ -9496,6 +9564,31 @@ mod tests {
     /// What a drop deletes, by who owns the files: a table over another
     /// system's files loses its catalog entry only, and a table with a published
     /// warehouse copy loses the collection's own files, not that copy.
+    /// A path resolver that answers `{root}/{collection id}`.
+    struct UnderRoot(String);
+
+    #[async_trait::async_trait]
+    impl crate::storage::trait_components::path_resolver::CollectionPathResolver for UnderRoot {
+        fn name(&self) -> &'static str {
+            "under_root"
+        }
+
+        async fn resolve_base_location(&self, collection_id: &str) -> Result<String> {
+            Ok(format!("{}/{collection_id}", self.0))
+        }
+
+        async fn resolve_storage_assignment(
+            &self,
+            _collection_id: &str,
+        ) -> Result<crate::storage::trait_components::path_resolver::StorageAssignment> {
+            anyhow::bail!("a drop asks this resolver for a base only")
+        }
+
+        async fn collection_exists(&self, _collection_id: &str) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
     #[tokio::test]
     async fn drop_deletes_only_files_proximadb_owns() -> Result<()> {
         use crate::storage::persistence::filesystem::object_store_fs::test_support::over_store;
@@ -9563,11 +9656,31 @@ mod tests {
                 layouts.push(layout);
                 catalog.set_storage_layouts(&key, layouts).await?;
             }
+            // As the server does: a drop also removes the collection's log. Its
+            // configured places are the storage locations.
+            let mut config =
+                crate::storage::persistence::write_ahead_log::config::WALConfig::default();
+            config.multi_disk.data_directories = vec!["s3://bucket/own".to_string()];
+            // A resolver answers a folder under the root it is given: here under the
+            // other system's location, which is never a place to remove from.
+            svc.attach_write_log(Arc::new(
+                crate::storage::persistence::write_ahead_log::WriteAheadLogManager::new_with_path_resolver(
+                    config,
+                    "resolved".to_string(),
+                    Arc::new(UnderRoot("s3://bucket/lake/lake_events".to_string())),
+                )
+                .await?,
+            ));
+            let log = format!("{}/log.bcwal", own.trim_end_matches("/data/L0_a.pax"));
+            let log = log.replace("/log.bcwal", "/wal/log.bcwal");
+            let beside = own.replace("/data/L0_a.pax", "/beside");
             let kept = [
                 format!("{foreign}/a.parquet"),
                 format!("{foreign}/{id}/b.parquet"),
+                format!("{foreign}/{id}/wal/c.bcwal"),
+                format!("{foreign}/{id}/{id}/wal/d.bcwal"),
             ];
-            for file in kept.iter().chain([&own]) {
+            for file in kept.iter().chain([&own, &log, &beside]) {
                 store.put(&file.as_str().into(), "x".into()).await?;
             }
 
@@ -9582,6 +9695,12 @@ mod tests {
             }
             let own = store.head(&own.as_str().into()).await;
             assert_eq!(own.is_ok(), external, "{name}: the collection's own file");
+            assert!(
+                store.head(&log.as_str().into()).await.is_err(),
+                "{name}: the log goes"
+            );
+            let beside = store.head(&beside.as_str().into()).await;
+            assert_eq!(beside.is_ok(), external, "{name}: a file beside the log");
         }
         Ok(())
     }

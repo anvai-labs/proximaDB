@@ -79,7 +79,7 @@ use tracing::{debug, info, trace, warn};
 use crate::core::bloom::BloomFilterStrategy;
 
 use crate::core::{String, VectorId};
-use crate::storage::memtable::specialized::wal_behavior::WALVectorBatch;
+use crate::storage::memtable::specialized::wal_behavior::{WALBehaviorWrapper, WALVectorBatch};
 use crate::storage::traits::{FlushResult, UnifiedStorageFormat};
 use proximadb_distance_kernel::DistanceMetric;
 use proximadb_distance_kernel::engine::{DistanceComputeProvider, UnifiedDistanceCompute};
@@ -1261,6 +1261,80 @@ async fn collections_from_catalog_walk(
     collections
 }
 
+/// The log folders of a collection: [`WriteAheadLogDiskManager::log_folder`] under each of
+/// `log_bases` ([`WriteAheadLogManager::log_bases_of`]), each once. The id must name a folder
+/// of its own: any other would name the folder of every collection, or one outside of them.
+pub(crate) fn collection_log_dirs(
+    collection_id: &str,
+    log_bases: &[String],
+) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        !matches!(collection_id, "" | "." | "..") && !collection_id.contains(['/', '\\']),
+        "collection id {collection_id:?} names no folder of its own"
+    );
+    let mut dirs = Vec::new();
+    for base in log_bases {
+        if base.trim_end_matches('/').is_empty() {
+            continue;
+        }
+        let dir = WriteAheadLogDiskManager::log_folder(base, collection_id);
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    Ok(dirs)
+}
+
+/// Forget a collection that a drop has taken out of the catalog: its rows leave `buffer` and its
+/// log folders under `log_bases` go, those folders only and nothing beside them. Answers with
+/// what could not be removed; an empty list when nothing is left.
+///
+/// The caller answers for the drop, and for the bases: they are the ones the write path
+/// of its own engine can choose for this collection, so that one database of a process never
+/// removes the log of another's collection with the same id. A drop removes the catalog entry
+/// itself.
+pub(crate) async fn forget_collection(
+    collection_id: &str,
+    buffer: Option<&WALBehaviorWrapper>,
+    log_bases: &[String],
+    factory: &crate::storage::FilesystemFactory,
+) -> Vec<String> {
+    let mut left = Vec::new();
+    if let Some(buffer) = buffer
+        && let Err(error) = buffer.drop_collection(collection_id).await
+    {
+        left.push(format!("the write buffer: {error}"));
+    }
+    let dirs = match collection_log_dirs(collection_id, log_bases) {
+        Ok(dirs) => dirs,
+        Err(error) => {
+            left.push(format!("{error:#}"));
+            return left;
+        }
+    };
+    for dir in dirs {
+        let filesystem = match factory.get_filesystem(&dir) {
+            Ok(filesystem) => filesystem,
+            Err(error) => {
+                left.push(format!("{dir}: {error}"));
+                continue;
+            }
+        };
+        match filesystem.remove_dir_all(&dir).await {
+            Ok(()) => {
+                tracing::info!("🗑️ Removed the log folder of a dropped collection: {dir}")
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "Failed to remove the log folder of collection {collection_id} at {dir}: {error}"
+                );
+                left.push(format!("{dir}: {error}"));
+            }
+        }
+    }
+    left
+}
+
 /// TD-FLUSH-8: the namespaces to walk when the catalog is the authority for the
 /// full collection set — every namespace `list_namespaces(None)` reports, plus a
 /// guaranteed `["default"]` even when the listing omits it (mirrors the write
@@ -1845,6 +1919,35 @@ impl WriteAheadLogManager {
             collection_id
         );
         Ok(self.get_fallback_base_location())
+    }
+
+    /// The bases this manager's write path can choose for the log of `collection_id`, whose
+    /// storage location is `storage_base` (`None` when it is not known, or is over another
+    /// system's files): the local log directory, a path resolver's answer, the storage
+    /// location, and every configured data directory, the first of which is the fallback.
+    /// A drop asks while the catalog still holds the collection (TD-FLUSH-8).
+    pub(crate) async fn log_bases_of(
+        &self,
+        collection_id: &str,
+        storage_base: Option<&str>,
+    ) -> Vec<String> {
+        let resolved = match &self.path_resolver {
+            Some(resolver) => resolver.resolve_base_location(collection_id).await.ok(),
+            None => None,
+        };
+        let mut bases: Vec<String> = Vec::new();
+        for base in local_wal_dir(&self.config)
+            .into_iter()
+            .chain(resolved)
+            .chain(storage_base.map(str::to_string))
+            .chain(self.config.multi_disk.data_directories.iter().cloned())
+        {
+            let base = base.trim_end_matches('/').to_string();
+            if !base.is_empty() && !bases.contains(&base) {
+                bases.push(base);
+            }
+        }
+        bases
     }
 
     /// Get fallback base location from config
@@ -4503,6 +4606,181 @@ mod td_flush_8_catalog_walk_tests {
             .expect("the walk resolves the collection the index misnamed");
         assert_eq!(meta.collection.id, "1");
         assert_eq!(meta.collection.config.expect("config").name, "diag_coll");
+    }
+}
+
+#[cfg(test)]
+mod dropped_collection_log_tests {
+    use super::*;
+
+    /// Where a collection's log can be: under each base given, each once. An id that names no
+    /// folder of its own is refused.
+    #[test]
+    fn the_log_folders_of_a_collection() {
+        let bases: Vec<String> = ["file:///data/", "file:///wal/", "file:///data", ""]
+            .map(str::to_string)
+            .to_vec();
+        assert_eq!(
+            collection_log_dirs("7", &bases).unwrap(),
+            vec![
+                "file:///data/7/wal/".to_string(),
+                "file:///wal/7/wal/".to_string()
+            ]
+        );
+        for id in ["", ".", "..", "a/b", "a\\b"] {
+            assert!(collection_log_dirs(id, &bases).is_err(), "{id:?}");
+        }
+    }
+
+    fn one_record(id: &str) -> Arc<Vec<ProximaRecord>> {
+        Arc::new(vec![ProximaRecord {
+            oid: id.to_string(),
+            embeddings: vec![proximadb_records::EmbeddingCell::new_fp32(
+                "test",
+                "dense_vector",
+                3,
+                vec![0.1, 0.2, 0.3],
+            )],
+            ..Default::default()
+        }])
+    }
+
+    /// A manager on `config`, with `resolver` when one is injected, that has written one row
+    /// of `collection`; and the one folder that holds its log, among those the manager says
+    /// its write path can choose.
+    async fn where_the_log_goes(
+        config: WALConfig,
+        resolver: Option<Arc<dyn CollectionPathResolver>>,
+        collection: &str,
+    ) -> (WriteAheadLogManager, String) {
+        let manager = match resolver {
+            Some(resolver) => WriteAheadLogManager::new_with_path_resolver(
+                config,
+                collection.to_string(),
+                resolver,
+            )
+            .await
+            .expect("a manager with the resolver"),
+            None => WriteAheadLogManager::new(config).await.expect("a manager"),
+        };
+        manager
+            .write_vector_batch_native_arc(collection, one_record("r1"))
+            .await
+            .expect("the write");
+        let bases = manager.log_bases_of(collection, None).await;
+        let mut written = collection_log_dirs(collection, &bases)
+            .expect("the folders of the log")
+            .into_iter()
+            .filter(|dir| exists(dir));
+        let dir = written.next().expect("one of them holds the log");
+        assert_eq!(written.next(), None, "only one holds it: {bases:?}");
+        (manager, dir)
+    }
+
+    fn exists(dir: &str) -> bool {
+        dir.strip_prefix("file://")
+            .is_some_and(|path| std::path::Path::new(path).is_dir())
+    }
+
+    async fn forgotten(manager: &WriteAheadLogManager, dir: &str, collection: &str) {
+        let bases = manager.log_bases_of(collection, None).await;
+        let beside = std::path::PathBuf::from(dir.trim_start_matches("file://"))
+            .parent()
+            .expect("the folder of the collection")
+            .join("beside");
+        std::fs::write(&beside, b"not the log").expect("a file beside the log");
+        let factory = crate::storage::FilesystemFactory::create_default()
+            .await
+            .expect("a filesystem factory");
+        assert!(
+            forget_collection(collection, None, &bases, &factory)
+                .await
+                .is_empty()
+        );
+        assert!(!exists(dir), "the folder of the log is gone");
+        assert!(beside.is_file(), "what is beside the log stays");
+    }
+
+    fn on(config: &mut WALConfig, fallback: String) {
+        config.multi_disk.data_directories = vec![fallback];
+    }
+
+    fn url(dir: &tempfile::TempDir, name: &str) -> String {
+        format!("file://{}", dir.path().join(name).display())
+    }
+
+    /// The base of a log is the one the write path chose, and a forgotten collection loses
+    /// its log there. A local log directory comes first, wherever the configured fallback
+    /// points (ADR-069 S1).
+    #[tokio::test]
+    async fn a_log_under_a_local_directory_is_forgotten_there() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let local = url(&dir, "local");
+        let fallback = url(&dir, "fallback");
+        let mut config = WALConfig::default();
+        config.wal_local_dir = Some(local.clone());
+        on(&mut config, fallback.clone());
+        let (manager, written) = where_the_log_goes(config, None, "71").await;
+        assert_eq!(
+            written,
+            format!("{local}/71/wal/"),
+            "not under the fallback"
+        );
+        forgotten(&manager, &written, "71").await;
+        assert!(!dir.path().join("fallback").join("71").exists());
+    }
+
+    /// The same for the configured fallback (ADR-069 S1 unset): the log is under the first
+    /// configured data directory.
+    #[tokio::test]
+    async fn a_log_under_the_configured_fallback_is_forgotten_there() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let fallback = url(&dir, "wal");
+        let mut config = WALConfig::default();
+        on(&mut config, fallback.clone());
+        let (manager, written) = where_the_log_goes(config, None, "72").await;
+        assert_eq!(written, format!("{fallback}/72/wal/"));
+        forgotten(&manager, &written, "72").await;
+    }
+
+    /// The same for the base of an injected path resolver.
+    #[tokio::test]
+    async fn a_log_under_the_base_of_a_path_resolver_is_forgotten_there() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let resolved = url(&dir, "resolved");
+        let fallback = url(&dir, "fallback");
+        let mut config = WALConfig::default();
+        on(&mut config, fallback.clone());
+        let (manager, written) = where_the_log_goes(
+            config,
+            Some(Arc::new(ConfigFallbackResolver::new(resolved.clone()))),
+            "73",
+        )
+        .await;
+        // This resolver answers the collection's own root, and the write path puts the
+        // collection's folder under what it answers.
+        assert_eq!(
+            written,
+            format!("{resolved}/73/73/wal/"),
+            "not under the fallback"
+        );
+        assert!(!dir.path().join("fallback").join("73").exists());
+        forgotten(&manager, &written, "73").await;
+    }
+
+    /// Two databases of one process can each hold a collection with the same id. Forgetting
+    /// it in one leaves the other's log.
+    #[tokio::test]
+    async fn forgetting_a_collection_leaves_the_log_of_another_database() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let mut first = WALConfig::default();
+        on(&mut first, url(&dir, "first"));
+        let mut second = WALConfig::default();
+        on(&mut second, url(&dir, "second"));
+        let (first, first_log) = where_the_log_goes(first, None, "74").await;
+        let (_second, second_log) = where_the_log_goes(second, None, "74").await;
+        forgotten(&first, &first_log, "74").await;
+        assert!(exists(&second_log), "the other database's log stays");
     }
 }
 

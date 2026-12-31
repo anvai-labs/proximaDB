@@ -4,6 +4,14 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (dropping a collection):** a drop left the collection's unflushed rows in memory and its
+log on disk. It now removes both, trying once; a removal that fails is a warning in the server's
+log and the drop still succeeds. `DROP SCHEMA ... CASCADE` does not do this yet. The flush driver reports rows
+it cannot place once, not on every tick. Logs that drops under older releases left behind stay on
+disk: a start does not read them and no row of them is served. To remove one, delete the folder
+`<base>/<collection id>/wal` (by default `<data dir>/wal/<collection id>/wal`) when no collection has that id
+(TD-FLUSH-8).
+
 **Known limit (graphs with checkpoints on):** a checkpoint of a graph writes a snapshot and then
 deletes the log before it. If that snapshot is missing at the next start, the server starts with what is
 left of the log: the graph has its writes since the last checkpoint, not the ones before, and nothing tells
