@@ -294,6 +294,7 @@ impl NovaSearchOperations {
                     global.observe(nova_hit_id(record), key);
                 }
                 let now_ns = proximadb_kernel::time::now_unix_ns();
+                let filter_context = ctx.filter_context();
                 let mut file_hits: Vec<(OptimizedSearchRecord, proximadb_records::VersionKey)> =
                     records
                         .into_iter()
@@ -303,7 +304,7 @@ impl NovaSearchOperations {
                                 && !record.is_dead(now_ns)
                                 && record.has_vector()
                                 && filter_expression.is_none_or(|filter| {
-                                    evaluate_filter_on_record(filter, &record)
+                                    evaluate_filter_on_record(filter, &record, &filter_context)
                                 }))
                             .then(|| (self.build_hit(record, query_vector, ctx), key))
                         })

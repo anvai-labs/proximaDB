@@ -60,6 +60,7 @@ pub use kv::{FsKV, StorageKV};
 pub use query::{
     ParsedQuantizationConfig, QuantizationLevel, QuantizationType, RlsRecordPredicate,
     StorageQueryContext, StorageQueryMetadata, collection_declares_axis_index,
+    collection_filter_context,
 };
 pub use results::{
     CompactionResult, EngineHealth, EngineStatistics, FlushResult, FullCompactionMetrics,

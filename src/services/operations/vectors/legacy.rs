@@ -51,6 +51,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
+use crate::core::search::sql_value_filter::FilterContext;
 use crate::security::validation::{MetadataValidationConfig, MetadataValidator};
 use crate::storage::traits::UnifiedStorageFormat;
 
@@ -194,13 +195,15 @@ fn filter_fail_loud_for_value(value: Option<&str>) -> bool {
 fn evaluate_v2_filter_for_record(
     filter: &FilterExpression,
     record: &ProximaRecord,
+    context: &FilterContext,
 ) -> Result<bool> {
-    evaluate_v2_filter_for_record_with_mode(filter, record, filter_fail_loud_enabled())
+    evaluate_v2_filter_for_record_with_mode(filter, record, context, filter_fail_loud_enabled())
 }
 
 fn evaluate_v2_filter_for_record_with_mode(
     filter: &FilterExpression,
     record: &ProximaRecord,
+    context: &FilterContext,
     fail_loud: bool,
 ) -> Result<bool> {
     if fail_loud {
@@ -208,7 +211,7 @@ fn evaluate_v2_filter_for_record_with_mode(
             filter,
             &record.props,
             &record.oid,
-            &record.tenant_id,
+            context,
         )
         .map_err(|e| {
             anyhow::anyhow!(
@@ -221,7 +224,11 @@ fn evaluate_v2_filter_for_record_with_mode(
             )
         })
     } else {
-        Ok(crate::core::search::sql_value_filter::evaluate_filter_on_record(filter, record))
+        Ok(
+            crate::core::search::sql_value_filter::evaluate_filter_on_record(
+                filter, record, context,
+            ),
+        )
     }
 }
 
@@ -1522,12 +1529,19 @@ impl VectorOperationsService {
         let mut records = self
             .list_all_records_with_tenant_context(&collection_id, tenant_context)
             .await?;
+        let filter_context = self
+            .filter_context_of(&collection_id, filter.is_some())
+            .await?;
         records.retain(|record| {
             if !record.is_visible_at(now_ns) {
                 return false;
             }
             if let Some(filter) = filter
-                && !crate::core::search::sql_value_filter::evaluate_filter_on_record(filter, record)
+                && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
+                    filter,
+                    record,
+                    &filter_context,
+                )
             {
                 return false;
             }
@@ -2469,6 +2483,7 @@ impl VectorOperationsService {
         distance_metric: crate::compute::distance_computation::DistanceMetric,
         optimized_results: Vec<crate::core::search::results::OptimizedSearchRecord>,
         stage1_wal_delta: Option<Stage1WalDeltaCapture>,
+        filter_context: &FilterContext,
     ) -> Result<(
         Vec<crate::core::search::results::OptimizedSearchRecord>,
         Option<crate::query::explain::VectorObjectEconomyExplain>,
@@ -2519,6 +2534,7 @@ impl VectorOperationsService {
                         filter,
                         strict_security_filter,
                         freshness_mode,
+                        filter_context,
                     )
                     .await?;
                 let scanned_records = delta_outcome.as_ref().map(|d| d.len() as u64);
@@ -2603,6 +2619,7 @@ impl VectorOperationsService {
         metadata_filters: Option<&crate::core::search::FilterExpression>,
         strict_security_filter: Option<&crate::core::search::FilterExpression>,
         freshness_mode: &crate::core::search::VectorFreshnessMode,
+        filter_context: &FilterContext,
     ) -> Result<(
         Option<u64>,
         Option<Vec<crate::core::search::results::OptimizedSearchRecord>>,
@@ -2647,6 +2664,7 @@ impl VectorOperationsService {
                 strict_security_filter,
                 /* include_vectors */ true,
                 /* include_metadata */ true,
+                filter_context,
             )
             .await?;
         Ok((Some(current_lsn), Some(records)))
@@ -3808,6 +3826,9 @@ impl VectorOperationsService {
                 distance_metric,
                 optimized_results,
                 stage1_wal_delta,
+                &self
+                    .filter_context_of(collection_id, delta_filter.is_some())
+                    .await?,
             )
             .await?;
 
@@ -4475,6 +4496,9 @@ impl VectorOperationsService {
                 distance_metric,
                 optimized_results,
                 stage1_wal_delta,
+                &self
+                    .filter_context_of(collection_id, delta_filter.is_some())
+                    .await?,
             )
             .await?;
 
@@ -5012,6 +5036,9 @@ impl VectorOperationsService {
                 strict_security.as_ref(),
                 true,
                 true,
+                &self
+                    .filter_context_of(collection_id, filter.is_some())
+                    .await?,
             );
         let stage1_wal_capture = Stage1WalDeltaCapture {
             records_scanned: wal_optimized_results.len() as u64,
@@ -5267,6 +5294,23 @@ impl VectorOperationsService {
             self.collection_port.clone(),
             self.wal_manager.clone(),
         )
+    }
+
+    /// The [`FilterContext`] of `collection_id`, from its record. Without a filter no
+    /// record is looked up.
+    async fn filter_context_of(
+        &self,
+        collection_id: &str,
+        has_filter: bool,
+    ) -> Result<FilterContext> {
+        if !has_filter {
+            return Ok(FilterContext {
+                collection_tenant: None,
+            });
+        }
+        Ok(crate::storage::traits::collection_filter_context(
+            &*self.get_or_load_collection(collection_id).await?,
+        ))
     }
 
     async fn get_or_load_collection(&self, collection_id: &str) -> Result<Arc<Collection>> {
@@ -6216,8 +6260,13 @@ mod tenant_tests {
             };
             for fail_loud in [false, true] {
                 assert_eq!(
-                    evaluate_v2_filter_for_record_with_mode(&filter, &record, fail_loud)
-                        .expect("`id` resolves"),
+                    evaluate_v2_filter_for_record_with_mode(
+                        &filter,
+                        &record,
+                        &FilterContext::owned_by("t1"),
+                        fail_loud
+                    )
+                    .expect("`id` resolves"),
                     matches,
                     "id eq {asked}, fail loud {fail_loud}"
                 );
@@ -6240,11 +6289,22 @@ mod tenant_tests {
         };
 
         assert!(
-            !evaluate_v2_filter_for_record_with_mode(&filter, &record, false)
-                .expect("legacy evaluator returns bool")
+            !evaluate_v2_filter_for_record_with_mode(
+                &filter,
+                &record,
+                &FilterContext::owned_by("t1"),
+                false
+            )
+            .expect("legacy evaluator returns bool")
         );
 
-        let err = evaluate_v2_filter_for_record_with_mode(&filter, &record, true).unwrap_err();
+        let err = evaluate_v2_filter_for_record_with_mode(
+            &filter,
+            &record,
+            &FilterContext::owned_by("t1"),
+            true,
+        )
+        .unwrap_err();
 
         assert!(
             err.to_string()
@@ -8375,15 +8435,18 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
             .list_all_records_with_tenant_context(&resolved, tenant_ctx.as_ref())
             .await?;
 
+        let filter_context = crate::storage::traits::collection_filter_context(
+            &*self.get_or_load_collection(&resolved).await?,
+        );
         let matching = records
             .into_iter()
-            .filter_map(
-                |record| match evaluate_v2_filter_for_record(&expr, &record) {
+            .filter_map(|record| {
+                match evaluate_v2_filter_for_record(&expr, &record, &filter_context) {
                     Ok(true) => Some(Ok(record)),
                     Ok(false) => None,
                     Err(e) => Some(Err(e)),
-                },
-            )
+                }
+            })
             .map(|record| {
                 let record = record?;
                 // Mirror the v2 scan serializer's id selection (oid, then the

@@ -65,6 +65,7 @@ pub async fn search_sstable(
     filter_expression: Option<&proximadb_filter_expression::FilterExpression>,
     candidate_ids: Option<&[String]>, // Optional IDs to check via bloom filter
     prune: &crate::core::search::BlockPruneConfig,
+    filter_context: &crate::core::search::sql_value_filter::FilterContext,
 ) -> Result<HelixSstableResults> {
     // Check bloom filter if candidate IDs provided
     if let Some(ids) = candidate_ids
@@ -94,6 +95,7 @@ pub async fn search_sstable(
         distance_compute,
         filter_expression, // Pass FilterExpression for type-safe filtering
         prune,
+        filter_context,
     )
     .await?;
 
@@ -356,6 +358,7 @@ pub async fn parallel_search(
     distance_compute: Arc<proximadb_distance_kernel::engine::UnifiedDistanceCompute>,
     filter_expression: Option<proximadb_filter_expression::FilterExpression>,
     block_prune: crate::core::search::BlockPruneConfig,
+    filter_context: crate::core::search::sql_value_filter::FilterContext,
 ) -> Result<Vec<OptimizedSearchRecord>> {
     if sstables.is_empty() {
         return Ok(Vec::new());
@@ -375,6 +378,7 @@ pub async fn parallel_search(
         let dist_compute = distance_compute.clone();
         let filter_clone = filter_expression.clone();
         let prune_config = block_prune.clone();
+        let filter_context = filter_context.clone();
 
         tokio::spawn(async move {
             trace!(
@@ -393,6 +397,7 @@ pub async fn parallel_search(
                 filter_clone.as_ref(),
                 None, // No candidate IDs for now
                 &prune_config,
+                &filter_context,
             )
             .await
             .with_context(|| format!("searching HELIX segment {}", sstable.path.display()));
@@ -475,6 +480,7 @@ mod tests {
             Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
             None,
             crate::core::search::BlockPruneConfig::default(),
+            crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
         )
         .await
         .expect_err("a missing segment must fail the search");

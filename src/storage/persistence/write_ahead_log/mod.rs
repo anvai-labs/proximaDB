@@ -3053,6 +3053,7 @@ impl WriteAheadLogManager {
         strict_security_filter: Option<&proximadb_filter_expression::FilterExpression>,
         include_vectors: bool,
         include_metadata: bool,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Result<Vec<crate::core::search::results::OptimizedSearchRecord>> {
         let snapshot = self.unflushed_snapshot(collection_id).await?;
         let index = Self::freshest_unflushed_index(&snapshot);
@@ -3066,6 +3067,7 @@ impl WriteAheadLogManager {
             strict_security_filter,
             include_vectors,
             include_metadata,
+            filter_context,
         ))
     }
 
@@ -3095,6 +3097,7 @@ impl WriteAheadLogManager {
         strict_security_filter: Option<&proximadb_filter_expression::FilterExpression>,
         include_vectors: bool,
         include_metadata: bool,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Vec<crate::core::search::results::OptimizedSearchRecord> {
         use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
         if index.is_empty() {
@@ -3129,6 +3132,7 @@ impl WriteAheadLogManager {
                 && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
                     filter_expr,
                     record,
+                    filter_context,
                 )
             {
                 continue;
@@ -5080,6 +5084,7 @@ mod freshest_unflushed_tests {
             None,
             false,
             true,
+            &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
         )
     }
 

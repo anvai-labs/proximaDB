@@ -6,6 +6,7 @@
 use proximadb_proto::proximadb_v1::{Collection, CollectionConfig};
 pub use proximadb_quantization_types::QuantizationType;
 use proximadb_search_types::block_prune::BlockPruneMode;
+use proximadb_search_types::sql_value_filter::FilterContext;
 use proximadb_storage_ports::{
     collection_data_path_typed, typed_identity_from_storage_assignment, typed_path_identity,
 };
@@ -61,6 +62,22 @@ impl RlsRecordPredicate {
             .is_none_or(|principal| record.is_accessible_by(principal));
 
         tenant_matches && principal_matches
+    }
+}
+
+/// What a caller's filter reads about the rows of `collection` that they do not carry.
+pub fn collection_filter_context(collection: &Collection) -> FilterContext {
+    FilterContext {
+        collection_tenant: proximadb_tenant::collection_owner(collection)
+            .row_tenant()
+            .map(Into::into),
+    }
+}
+
+impl StorageQueryContext {
+    /// The [`FilterContext`] of the collection this query reads.
+    pub fn filter_context(&self) -> FilterContext {
+        collection_filter_context(&self.collection)
     }
 }
 

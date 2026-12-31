@@ -1916,6 +1916,7 @@ impl UnifiedStorageFormat for HelixEngine {
                     self.distance_compute.clone(),
                     filter_expression.cloned(),
                     effective_block_prune.clone(), // Pass block prune config (force_exact for Exact mode)
+                    ctx.filter_context(),
                 )
                 .await?;
 
@@ -1943,6 +1944,7 @@ impl UnifiedStorageFormat for HelixEngine {
                         filter_expression, // Pass FilterExpression for type-safe filtering
                         None,              // No specific IDs to check
                         &effective_block_prune,
+                        &ctx.filter_context(),
                     )
                     .await?;
 

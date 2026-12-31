@@ -1572,8 +1572,10 @@ pub(crate) async fn pax_filtered_row_allow(
     filter: &proximadb_filter_expression::FilterExpression,
     cache: Option<&SegmentInvariantsCache>,
     known_size: Option<u64>,
+    filter_context: &crate::core::search::sql_value_filter::FilterContext,
 ) -> Result<Option<(proximadb_block_format::RowAllow, FilteredRowAllowStats)>> {
-    pax_filtered_row_allow_with_security(fs, path, filter, None, cache, known_size).await
+    pax_filtered_row_allow_with_security(fs, path, filter, None, cache, known_size, filter_context)
+        .await
 }
 
 /// Variant of [`pax_filtered_row_allow`] that also enforces a strict 3-valued
@@ -1586,6 +1588,7 @@ pub(crate) async fn pax_filtered_row_allow_with_security(
     strict_security: Option<&proximadb_filter_expression::FilterExpression>,
     cache: Option<&SegmentInvariantsCache>,
     known_size: Option<u64>,
+    filter_context: &crate::core::search::sql_value_filter::FilterContext,
 ) -> Result<Option<(proximadb_block_format::RowAllow, FilteredRowAllowStats)>> {
     use proximadb_block_format::{RowAllow, evaluate_block};
     use proximadb_storage_common::segment_layout::{SegmentFooterIndex, SegmentHeaderPrefix};
@@ -1662,6 +1665,7 @@ pub(crate) async fn pax_filtered_row_allow_with_security(
     let ctx = std::sync::Arc::new(StageFDecodeCtx {
         path: path.to_string(),
         filter: filter.clone(),
+        filter_context: filter_context.clone(),
         strict_security: strict_security.cloned(),
         field_map: footer
             .shred_field_map
@@ -2128,6 +2132,7 @@ const STAGE_F_WAVE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 struct StageFDecodeCtx {
     path: String,
     filter: proximadb_filter_expression::FilterExpression,
+    filter_context: crate::core::search::sql_value_filter::FilterContext,
     strict_security: Option<proximadb_filter_expression::FilterExpression>,
     /// User shred columns only (R5): filter field name → PAX col-id.
     field_map: std::collections::HashMap<String, i32>,
@@ -2181,7 +2186,7 @@ fn stage_f_decode_block(
             &ctx.filter,
             &props,
             &flat.oid,
-            &flat.tenant_id,
+            &ctx.filter_context,
         ) && ctx.strict_security.as_ref().is_none_or(|sec| {
             crate::core::search::sql_value_filter::evaluate_filter_proxima_type_strict(sec, &props)
         }) {

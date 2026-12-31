@@ -726,23 +726,48 @@ pub fn resolve_filter_literal(props: &ProximaTree, field: &str) -> Option<serde_
     resolve_proxima_value(props, field).map(|value| proxima_value_to_filter_literal(value.as_ref()))
 }
 
+/// What a caller's filter reads about a row that the row does not carry. Whoever
+/// evaluates a filter is given it by its caller, from the collection record the request
+/// resolved. It has no `Default`: a place that does not know the owner does not make one
+/// up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterContext {
+    /// The tenant that owns the collection, which is what `tenant_id` answers on every
+    /// row, as in SQL. A row's own `tenant_id` does not say: it is empty in the rows REST
+    /// wrote. `None` where the catalog's record names no one owner.
+    pub collection_tenant: Option<std::sync::Arc<str>>,
+}
+
+impl FilterContext {
+    /// The context of a collection that `tenant` owns.
+    pub fn owned_by(tenant: impl Into<std::sync::Arc<str>>) -> Self {
+        Self {
+            collection_tenant: Some(tenant.into()),
+        }
+    }
+
+    fn tenant(&self) -> &str {
+        self.collection_tenant.as_deref().unwrap_or("")
+    }
+}
+
 /// The literal a caller's filter reads for `field` on one row: what
 /// [`resolve_filter_literal`] reads in the properties and, where no property has the name,
-/// one of the record's own fields (`id`, `oid`, `tenant_id`:
-/// [`proximadb_records::identity_field`]). A property that has the name wins whatever it
+/// one of the record's own fields (`id`, `oid`) or the tenant that owns the collection
+/// (`tenant_id`, from `context`). A property that has the name wins whatever it
 /// holds: one that holds an object is read as no comparable value, not passed over for the
 /// record's field. This is the one rule for those fields: every place that evaluates a
 /// caller's filter on a row reads it from here.
 pub fn row_filter_literal(
     props: &ProximaTree,
     oid: &str,
-    tenant_id: &str,
+    context: &FilterContext,
     field: &str,
 ) -> Option<serde_json::Value> {
     if props.contains_key(field) {
         return resolve_filter_literal(props, field);
     }
-    proximadb_records::identity_field(oid, tenant_id, field)
+    proximadb_records::identity_field(oid, context.tenant(), field)
         .map(serde_json::Value::from)
         .or_else(|| resolve_filter_literal(props, field))
 }
@@ -761,15 +786,15 @@ pub fn names_identity_field(expr: &FilterExpression) -> bool {
     filter_fields(expr).into_iter().any(is_identity_field)
 }
 
-/// A caller's filter on one row, given as a record's properties, its id and its tenant.
+/// A caller's filter on one row, given as a record's properties and its id.
 pub fn evaluate_filter_on_row(
     expr: &FilterExpression,
     props: &ProximaTree,
     oid: &str,
-    tenant_id: &str,
+    context: &FilterContext,
 ) -> bool {
     evaluate_filter_resolved(expr, &|field| {
-        row_filter_literal(props, oid, tenant_id, field)
+        row_filter_literal(props, oid, context, field)
     })
 }
 
@@ -779,8 +804,9 @@ pub fn evaluate_filter_on_row(
 pub fn evaluate_filter_on_record(
     expr: &FilterExpression,
     record: &proximadb_records::ProximaRecord,
+    context: &FilterContext,
 ) -> bool {
-    evaluate_filter_on_row(expr, &record.props, &record.oid, &record.tenant_id)
+    evaluate_filter_on_row(expr, &record.props, &record.oid, context)
 }
 
 /// Every field a filter's comparisons read, sorted and deduplicated. A
@@ -919,7 +945,7 @@ pub fn evaluate_filter_on_row_strict(
     expr: &FilterExpression,
     props: &ProximaTree,
     oid: &str,
-    tenant_id: &str,
+    context: &FilterContext,
 ) -> Result<bool, FilterEvalError> {
     evaluate_filter_strict_with(expr, &|field| {
         // The precedence of [`row_filter_literal`]: a property that has the name is
@@ -927,7 +953,7 @@ pub fn evaluate_filter_on_row_strict(
         if props.contains_key(field) {
             return resolve_proxima_value(props, field);
         }
-        proximadb_records::identity_field(oid, tenant_id, field)
+        proximadb_records::identity_field(oid, context.tenant(), field)
             .map(|value| Cow::Owned(ProximaValue::String(value.to_string())))
             .or_else(|| resolve_proxima_value(props, field))
     })
@@ -2815,30 +2841,44 @@ mod record_field_tests {
     use proximadb_records::ProximaRecord;
     use serde_json::json;
 
+    /// The collection of these tests belongs to `t1`.
+    fn owner() -> FilterContext {
+        FilterContext::owned_by("t1")
+    }
+
+    /// A collection whose record names no one owner.
+    fn no_owner() -> FilterContext {
+        FilterContext {
+            collection_tenant: None,
+        }
+    }
+
     fn literal(record: &ProximaRecord, field: &str) -> Option<serde_json::Value> {
-        row_filter_literal(&record.props, &record.oid, &record.tenant_id, field)
+        row_filter_literal(&record.props, &record.oid, &owner(), field)
     }
 
     #[test]
     fn a_field_of_the_record_is_read_where_no_property_has_its_name() {
         let record = ProximaRecord {
             oid: "eng1".into(),
-            tenant_id: "t1".into(),
             ..Default::default()
         };
         for field in ["id", "oid"] {
             assert_eq!(literal(&record, field), Some(json!("eng1")));
             assert!(evaluate_filter_on_record(
                 &comparison(field, Equals, json!("eng1")),
-                &record
+                &record,
+                &owner()
             ));
             assert!(!evaluate_filter_on_record(
                 &comparison(field, NotEquals, json!("eng1")),
-                &record
+                &record,
+                &owner()
             ));
             assert!(!evaluate_filter_on_record(
                 &comparison(field, Equals, json!("hr1")),
-                &record
+                &record,
+                &owner()
             ));
             // The properties alone answer nothing for either name.
             assert!(!evaluate_filter_proxima(
@@ -2849,7 +2889,8 @@ mod record_field_tests {
         assert_eq!(literal(&record, "tenant_id"), Some(json!("t1")));
         assert!(evaluate_filter_on_record(
             &comparison("tenant_id", Equals, json!("t1")),
-            &record
+            &record,
+            &owner()
         ));
         assert_eq!(literal(&record, "dept"), None);
         assert_eq!(literal(&record, "id.dept"), None);
@@ -2884,13 +2925,15 @@ mod record_field_tests {
             assert_eq!(literal(&record, "id"), value_of_id, "{shape}");
             assert!(!evaluate_filter_on_record(
                 &comparison("id", Equals, json!("eng1")),
-                &record
+                &record,
+                &owner()
             ));
             // Each name is read on its own.
             assert_eq!(literal(&record, "oid"), Some(json!("eng1")), "{shape}");
             assert!(evaluate_filter_on_record(
                 &comparison("oid", Equals, json!("eng1")),
-                &record
+                &record,
+                &owner()
             ));
             // The fail-loud walk does not read the record's id in its place either: a scalar
             // property is compared, one that holds an object fails loud, as it does for any
@@ -2900,7 +2943,7 @@ mod record_field_tests {
                     &comparison("id", Equals, json!("eng1")),
                     &record.props,
                     "eng1",
-                    ""
+                    &owner()
                 ),
                 strict,
                 "{shape}"
@@ -2919,25 +2962,60 @@ mod record_field_tests {
         };
         assert!(evaluate_filter_on_record(
             &comparison("id", Equals, json!("other")),
-            &record
+            &record,
+            &owner()
         ));
     }
 
     #[test]
-    fn a_record_without_a_tenant_has_no_tenant_to_read() {
+    fn a_tenant_is_the_owner_of_the_collection_whatever_the_row_holds() {
+        for stored in ["", "t9"] {
+            let record = ProximaRecord {
+                oid: "eng1".into(),
+                tenant_id: stored.into(),
+                ..Default::default()
+            };
+            assert_eq!(literal(&record, "tenant_id"), Some(json!("t1")), "{stored}");
+            for (value, expected) in [("t1", true), ("t9", false)] {
+                assert_eq!(
+                    evaluate_filter_on_record(
+                        &comparison("tenant_id", Equals, json!(value)),
+                        &record,
+                        &owner()
+                    ),
+                    expected,
+                    "{stored:?} {value}"
+                );
+            }
+        }
+        // A property of the name wins.
         let record = ProximaRecord {
             oid: "eng1".into(),
-            tenant_id: String::new(),
+            props: ProximaTree::from_iter([(
+                "tenant_id".to_string(),
+                ProximaTreeNode::Value(ProximaValue::String("t9".into())),
+            )]),
             ..Default::default()
         };
-        assert_eq!(literal(&record, "tenant_id"), None);
+        assert_eq!(literal(&record, "tenant_id"), Some(json!("t9")));
+    }
+
+    #[test]
+    fn a_collection_with_no_one_owner_has_no_tenant_to_read() {
+        let record = ProximaRecord {
+            oid: "eng1".into(),
+            tenant_id: "t1".into(),
+            ..Default::default()
+        };
         assert!(!evaluate_filter_on_record(
-            &comparison("tenant_id", Equals, json!("default")),
-            &record
+            &comparison("tenant_id", Equals, json!("t1")),
+            &record,
+            &no_owner()
         ));
         assert!(evaluate_filter_on_record(
             &comparison("tenant_id", IsNull, json!(null)),
-            &record
+            &record,
+            &no_owner()
         ));
     }
 
@@ -2948,7 +3026,7 @@ mod record_field_tests {
             tenant_id: "t1".into(),
             ..Default::default()
         };
-        let (props, oid, tenant) = (&record.props, record.oid.as_str(), "t1");
+        let (props, oid, tenant) = (&record.props, record.oid.as_str(), &owner());
         // On the properties alone the walk fails on a field no property has.
         assert!(matches!(
             evaluate_filter_proxima_strict(&comparison("id", Equals, json!("eng1")), props),
@@ -2964,7 +3042,7 @@ mod record_field_tests {
             let filter = comparison(field, operator, value);
             assert_eq!(
                 evaluate_filter_on_row_strict(&filter, props, oid, tenant),
-                Ok(evaluate_filter_on_record(&filter, &record)),
+                Ok(evaluate_filter_on_record(&filter, &record, &owner())),
                 "{asked}"
             );
         }
@@ -3015,7 +3093,7 @@ mod record_field_tests {
             )]),
             ..Default::default()
         };
-        let (props, oid, tenant) = (&record.props, record.oid.as_str(), "");
+        let (props, oid, tenant) = (&record.props, record.oid.as_str(), &no_owner());
         // A leaf inside a JSON value is read under NOT as the comparisons read it.
         let leaf = |field: &str, value: &str| comparison(field, Equals, json!(value));
         let not = FilterExpression::Not(Box::new(leaf("doc.key", "x")));
@@ -3053,7 +3131,7 @@ mod record_field_tests {
                 "{asked}"
             );
             assert_eq!(
-                evaluate_filter_on_record(&filter, &record),
+                evaluate_filter_on_record(&filter, &record, &owner()),
                 expected,
                 "{asked}"
             );

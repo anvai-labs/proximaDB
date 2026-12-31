@@ -7,7 +7,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_sst_row_filter_performance() {
-        let mut evaluator = SSTRowFilterEvaluator::new();
+        let mut evaluator = SSTRowFilterEvaluator::new(
+            proximadb_search_types::sql_value_filter::FilterContext::owned_by("t1"),
+        );
 
         // Create test records with metadata
         let records = create_test_vector_records(1000);
@@ -33,7 +35,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_parallel_and_or_evaluation() {
-        let mut evaluator = SSTBatchFilterEvaluator::new();
+        let mut evaluator = SSTBatchFilterEvaluator::new(
+            proximadb_search_types::sql_value_filter::FilterContext::owned_by("t1"),
+        );
         let records = create_test_vector_records(1000);
 
         // Complex AND/OR filter

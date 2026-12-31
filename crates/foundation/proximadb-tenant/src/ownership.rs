@@ -38,6 +38,18 @@ pub enum CollectionOwner {
     Conflicting(Vec<String>),
 }
 
+impl CollectionOwner {
+    /// The tenant every row of the collection belongs to, as SQL and a filter read it.
+    /// `None` where the record names several: no one owns it.
+    pub fn row_tenant(self) -> Option<String> {
+        match self {
+            Self::Tenant(tenant) => Some(tenant),
+            Self::Unattributed => Some(crate::DEFAULT_TENANT.to_string()),
+            Self::Conflicting(_) => None,
+        }
+    }
+}
+
 /// Read the owner recorded on `collection`.
 pub fn collection_owner(collection: &Collection) -> CollectionOwner {
     let Some(config) = collection.config.as_ref() else {

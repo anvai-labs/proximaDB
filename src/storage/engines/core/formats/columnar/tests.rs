@@ -365,6 +365,7 @@ async fn test_branched_filtering_fast_vs_slow_path() {
             file_path.to_str().unwrap(),
             &fast_filter,
             true, // allow_slow_queries
+            &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
         )
         .await
         .unwrap();
@@ -406,6 +407,7 @@ async fn test_branched_filtering_fast_vs_slow_path() {
             file_path.to_str().unwrap(),
             &slow_filter,
             false, // Don't allow slow queries
+            &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
         )
         .await;
 
@@ -428,6 +430,7 @@ async fn test_branched_filtering_fast_vs_slow_path() {
             file_path.to_str().unwrap(),
             &slow_filter,
             true, // Allow slow queries
+            &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
         )
         .await
         .unwrap();
@@ -471,6 +474,7 @@ async fn test_branched_filtering_fast_vs_slow_path() {
             file_path.to_str().unwrap(),
             &mixed_filter,
             true, // Allow slow queries for mixed
+            &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
         )
         .await
         .unwrap();
@@ -1080,7 +1084,14 @@ async fn a_row_without_a_vector_is_read_back_and_an_old_file_still_opens() {
             let scored = query_vector.is_some();
             let plan = search_plan(&path, query_vector);
             let context = reader.get_collection_context().await;
-            let found = reader.search_vectors(&plan, &context).await.unwrap();
+            let found = reader
+                .search_vectors(
+                    &plan,
+                    &context,
+                    &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+                )
+                .await
+                .unwrap();
             let mut found: Vec<(String, usize)> = found
                 .results
                 .iter()

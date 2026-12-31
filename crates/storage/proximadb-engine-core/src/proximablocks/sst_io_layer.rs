@@ -533,6 +533,7 @@ impl SharedSstFormatReader {
         k: usize,
         distance_metric: proximadb_distance_kernel::DistanceMetric,
         distance_compute: &proximadb_distance_kernel::engine::UnifiedDistanceCompute, // ✅ Pass from caller for reuse
+        filter_context: &proximadb_search_types::sql_value_filter::FilterContext,
     ) -> Result<Vec<proximadb_search_types::results::OptimizedSearchRecord>, ProximaDBError> {
         let mut all_results = Vec::new();
 
@@ -546,7 +547,9 @@ impl SharedSstFormatReader {
                 // Apply filter expression against canonical ProximaRecord props.
                 if let Some(filter) = filter_expression
                     && !proximadb_search_types::sql_value_filter::evaluate_filter_on_record(
-                        filter, record,
+                        filter,
+                        record,
+                        filter_context,
                     )
                 {
                     continue; // Skip records that don't match filter

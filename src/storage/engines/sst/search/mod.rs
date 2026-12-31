@@ -1089,6 +1089,7 @@ impl SstEngine {
         known_size: Option<u64>,
         deferred: Option<&deferred::DeferredRehydrate>,
         shortlist: ShortlistPolicy,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> anyhow::Result<Option<Vec<VersionedCandidate>>> {
         // PR-D L4: one top-k block stash per segment cascade, shared by its
         // Region-D OID resolve and its rehydration (one block wave, not two).
@@ -1161,6 +1162,7 @@ impl SstEngine {
                                 strict_security_filter,
                                 self.segment_invariants_cache.as_deref(),
                                 known_size,
+                                filter_context,
                             )
                             .await
                             {
@@ -2314,8 +2316,7 @@ impl SstEngine {
                                             snapshot_lsn,
                                             known_size,
                                             deferred.as_deref(),
-                                            shortlist,
-                                        ),
+                                            shortlist, &ctx.filter_context()),
                                     ),
                                     sstable_path,
                                 )
@@ -2335,8 +2336,7 @@ impl SstEngine {
                                     filter_owned.clone(),
                                     strict_security_owned.clone(),
                                     fetch_k,
-                                    distance_metric,
-                                )
+                                    distance_metric, &ctx.filter_context())
                                 .await
                                 .map(SegmentScanOutput::from_plain)
                             } else if sstable_path.ends_with(".pax") {
@@ -2348,8 +2348,7 @@ impl SstEngine {
                                     fetch_k,
                                     distance_metric,
                                     snapshot_lsn,
-                                    prune_config.force_exact,
-                                )
+                                    prune_config.force_exact, &ctx.filter_context())
                                 .await
                             } else {
                                 self.sstable_reader()
@@ -2435,6 +2434,7 @@ impl SstEngine {
                                     known_size,
                                     deferred.as_deref(),
                                     shortlist,
+                                    &ctx.filter_context(),
                                 ),
                             ),
                             sstable_path,
@@ -2468,6 +2468,7 @@ impl SstEngine {
                         ctx.search_params.strict_security_filter.clone(),
                         fetch_k,
                         distance_metric,
+                        &ctx.filter_context(),
                     )
                     .await
                     .map(SegmentScanOutput::from_plain)
@@ -2487,6 +2488,7 @@ impl SstEngine {
                         distance_metric,
                         snapshot_lsn,
                         prune_config.force_exact,
+                        &ctx.filter_context(),
                     )
                     .await
                 } else {
@@ -2840,6 +2842,7 @@ impl SstEngine {
                         known_size,
                         deferred,
                         shortlist,
+                        &crate::storage::traits::collection_filter_context(collection),
                     ),
                     sstable_path,
                 )
@@ -2861,6 +2864,7 @@ impl SstEngine {
                 strict_security_filter.cloned(),
                 k,
                 distance_metric,
+                &crate::storage::traits::collection_filter_context(collection),
             )
             .await
         } else if sstable_path.ends_with(".pax") {
@@ -2873,6 +2877,7 @@ impl SstEngine {
                 distance_metric,
                 snapshot_lsn,
                 prune_config.force_exact,
+                &crate::storage::traits::collection_filter_context(collection),
             )
             .await
             .map(|out| out.candidates.into_iter().map(|(r, _)| r).collect())
@@ -4107,6 +4112,7 @@ impl SstEngine {
         strict_security_filter: Option<&FilterExpression>,
         distance_computer: &proximadb_distance_kernel::engine::UnifiedDistanceCompute,
         distance_metric: DistanceMetric,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Option<OptimizedSearchRecord> {
         use proximadb_distance_kernel::engine::SimilarityResult;
         use std::sync::Arc;
@@ -4115,6 +4121,7 @@ impl SstEngine {
             && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
                 filter_expr,
                 record,
+                filter_context,
             )
         {
             return None;
@@ -4158,6 +4165,7 @@ impl SstEngine {
         strict_security_filter: Option<FilterExpression>,
         limit: usize,
         distance_metric: DistanceMetric,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Result<Vec<OptimizedSearchRecord>> {
         use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
 
@@ -4197,6 +4205,7 @@ impl SstEngine {
                 strict_security_filter.as_ref(),
                 &distance_computer,
                 distance_metric,
+                filter_context,
             ) {
                 candidates.push(hit);
             }
@@ -4240,6 +4249,7 @@ impl SstEngine {
         distance_metric: DistanceMetric,
         snapshot_lsn: u64,
         require_exact_authority: bool,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Result<SegmentScanOutput> {
         use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
 
@@ -4331,6 +4341,7 @@ impl SstEngine {
                 strict_security_filter.as_ref(),
                 &distance_computer,
                 distance_metric,
+                filter_context,
             ) {
                 stamp_persisted_version(&mut hit, record);
                 scored.push((hit, version_key));

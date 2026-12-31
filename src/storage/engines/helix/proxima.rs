@@ -817,6 +817,7 @@ pub async fn search_helix_sstable(
     distance_compute: &Arc<proximadb_distance_kernel::engine::UnifiedDistanceCompute>,
     filter_expression: Option<&proximadb_filter_expression::FilterExpression>,
     prune: &crate::core::search::BlockPruneConfig,
+    filter_context: &crate::core::search::sql_value_filter::FilterContext,
 ) -> Result<HelixSegmentScan> {
     // One clock reading per search.
     let now_ns = proximadb_kernel::time::now_unix_ns();
@@ -891,7 +892,11 @@ pub async fn search_helix_sstable(
                 continue;
             }
             if filter_expression.is_some_and(|filter| {
-                !crate::core::search::sql_value_filter::evaluate_filter_on_record(filter, record)
+                !crate::core::search::sql_value_filter::evaluate_filter_on_record(
+                    filter,
+                    record,
+                    filter_context,
+                )
             }) {
                 continue;
             }

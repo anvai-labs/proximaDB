@@ -49,6 +49,7 @@ use super::block_filter::{BlockFilter, IntelligentBlockFilter};
 use crate::core::bloom::BloomFilterConfig;
 use crate::core::bloom::SstableBloomFilter;
 use crate::core::search::SearchParams;
+use crate::core::search::sql_value_filter::FilterContext;
 use crate::storage::engines::core::coalesce_strategy::{
     CoalesceStrategy, choose_read_strategy, is_cloud_path, read_strategy_chooser_enabled,
 };
@@ -2273,6 +2274,25 @@ pub struct SstFileSearchRequest<'a> {
     pub block_prune: &'a crate::core::search::BlockPruneConfig,
 }
 
+/// The [`FilterContext`] of the collection a search reads. A search with a filter and no
+/// record of its collection is refused: nothing here may guess the collection's owner.
+fn filter_context_for(
+    collection: Option<&crate::proto::proximadb_v1::Collection>,
+    has_filter: bool,
+) -> Result<FilterContext> {
+    match collection {
+        Some(collection) => Ok(crate::storage::traits::collection_filter_context(
+            collection,
+        )),
+        None if has_filter => Err(anyhow::anyhow!(
+            "a filtered search needs the record of its collection, and none was given"
+        )),
+        None => Ok(FilterContext {
+            collection_tenant: None,
+        }),
+    }
+}
+
 impl UnifiedSstableReader {
     #[inline]
     fn record_matches_strict_security(
@@ -2352,6 +2372,7 @@ impl UnifiedSstableReader {
             req.file_path, req.block_prune.force_exact
         );
 
+        let filter_context = filter_context_for(req.collection, req.filter.is_some())?;
         let blocks = self.load_modular_search_blocks(&req).await?;
         let SstFileSearchRequest {
             query_vector,
@@ -2398,6 +2419,7 @@ impl UnifiedSstableReader {
                     let matches = crate::core::search::sql_value_filter::evaluate_filter_on_record(
                         filter_expr,
                         &record,
+                        &filter_context,
                     );
                     trace!(
                         "Filter evaluation: record {} metadata={:?} matches={}",
@@ -2581,6 +2603,7 @@ impl UnifiedSstableReader {
             req.file_path
         );
 
+        let filter_context = filter_context_for(req.collection, req.filter.is_some())?;
         let blocks = self.load_modular_search_blocks(&req).await?;
 
         trace!(
@@ -2634,6 +2657,7 @@ impl UnifiedSstableReader {
         let morsel_results = scheduler
             .process_morsels(all_records, move |morsel_records| {
                 let filter_clone = filter_arc.clone();
+                let filter_context = filter_context.clone();
                 let strict_security_clone = strict_security_arc.clone();
                 let qv = query_vec_owned.clone();
                 async move {
@@ -2649,6 +2673,7 @@ impl UnifiedSstableReader {
                             && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
                                 filter_expr,
                                 &record,
+                                &filter_context,
                             )
                         {
                             continue; // Skip filtered records
@@ -2721,6 +2746,7 @@ impl UnifiedSstableReader {
             req.file_path
         );
 
+        let filter_context = filter_context_for(req.collection, req.filter.is_some())?;
         let blocks = self.load_modular_search_blocks(&req).await?;
         let SstFileSearchRequest {
             query_vector,
@@ -2753,6 +2779,7 @@ impl UnifiedSstableReader {
                 && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
                     filter_expr,
                     record,
+                    &filter_context,
                 )
             {
                 continue;
@@ -3119,7 +3146,11 @@ impl UnifiedSstableReader {
             .await?;
 
         // Perform vector search on loaded data
-        self.perform_vector_search_on_blocks(&relevant_blocks, params)
+        let filter_context = filter_context_for(
+            collection_context.collection.as_deref(),
+            params.filter_expression.is_some(),
+        )?;
+        self.perform_vector_search_on_blocks(&relevant_blocks, params, &filter_context)
             .await
     }
 
@@ -3208,12 +3239,13 @@ impl UnifiedSstableReader {
         &self,
         blocks: &[ProximaDataBlock],
         params: &SearchParams,
+        filter_context: &FilterContext,
     ) -> Result<Vec<OptimizedSearchRecord>> {
         // Create distance compute locally per query to avoid cross-query contamination
         let distance_compute = UnifiedDistanceCompute::default();
 
         // Perform the actual search
-        self.search_in_blocks(params, blocks, &distance_compute)
+        self.search_in_blocks(params, blocks, &distance_compute, filter_context)
             .await
     }
 
@@ -3266,7 +3298,15 @@ impl UnifiedSstableReader {
 
         // 3. Perform vector search on loaded data
         let results = self
-            .search_in_blocks(params, &relevant_blocks, &distance_compute)
+            .search_in_blocks(
+                params,
+                &relevant_blocks,
+                &distance_compute,
+                &filter_context_for(
+                    collection_context.collection.as_deref(),
+                    params.filter_expression.is_some(),
+                )?,
+            )
             .await?;
         debug!(
             "🎯 Found {} search results after filtering and scoring",
@@ -3586,6 +3626,7 @@ impl UnifiedSstableReader {
         params: &SearchParams,
         blocks: &[ProximaDataBlock],
         distance_compute: &UnifiedDistanceCompute,
+        filter_context: &FilterContext,
     ) -> Result<Vec<OptimizedSearchRecord>> {
         let query_vector = params
             .first_query_vector()
@@ -3641,7 +3682,9 @@ impl UnifiedSstableReader {
                 // Type-safe metadata filtering against canonical props.
                 if let Some(filter) = filter_expr
                     && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
-                        filter, record,
+                        filter,
+                        record,
+                        filter_context,
                     )
                 {
                     filtered_out += 1;
