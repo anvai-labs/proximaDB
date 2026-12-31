@@ -580,32 +580,21 @@ mod tests {
     #[test]
     fn the_parallel_search_reads_the_record_s_own_id() {
         let search = ParallelWALSearch::new(DistanceMetric::Cosine, FilterContext::owned_by("t1"));
-        let kept: Vec<bool> = two_records()
-            .iter()
-            .map(|record| {
-                search.evaluate_filter(
-                    record,
-                    &proximadb_filter_expression::FilterExpression::equals(
-                        "id",
-                        serde_json::json!("b"),
-                    ),
-                )
-            })
-            .collect();
-        assert_eq!(kept, vec![false, true]);
-        // `tenant_id` is the owner the search was given.
-        for (tenant, expected) in [("t1", true), ("t9", false)] {
-            let by_tenant = proximadb_filter_expression::FilterExpression::equals(
-                "tenant_id",
-                serde_json::json!(tenant),
+        // `id` is the record's own; `tenant_id` is the owner the search was given.
+        for (field, value, expected) in [
+            ("id", "b", [false, true]),
+            ("tenant_id", "t1", [true, true]),
+            ("tenant_id", "t9", [false, false]),
+        ] {
+            let filter = proximadb_filter_expression::FilterExpression::equals(
+                field,
+                serde_json::json!(value),
             );
-            for record in two_records() {
-                assert_eq!(
-                    search.evaluate_filter(&record, &by_tenant),
-                    expected,
-                    "{tenant}"
-                );
-            }
+            let kept: Vec<bool> = two_records()
+                .iter()
+                .map(|record| search.evaluate_filter(record, &filter))
+                .collect();
+            assert_eq!(kept, expected, "{field}={value}");
         }
     }
 }
