@@ -62,3 +62,27 @@ fn default_is_single_tenant_unchanged() {
 // Risk-coverage scenarios (docs/10-quality/RISK_CONTRACT.toml :: tenant-isolation):
 //   scenario: tenant-stamped        — configured tenant is stamped on stored records
 //   scenario: default-single-tenant — default (no tenant) keeps empty tenant_id (non-breaking)
+
+/// A table with a vector column made by a library that names no tenant is the default
+/// tenant's, and its directory opens again.
+#[test]
+fn a_vector_table_made_without_a_tenant_is_there_after_a_restart() {
+    let tmp = TempDir::new().expect("tempdir");
+    let open = || {
+        let path = tmp.path().to_string_lossy();
+        let mut config = EmbeddedConfig::for_low_memory(path.as_ref());
+        config.enable_wal = true;
+        config.wal_sync_mode = "immediate".to_string();
+        EmbeddedProximaDB::new(config).expect("the directory opens")
+    };
+    let db = open();
+    let create = "CREATE TABLE items (id INT PRIMARY KEY, v VECTOR(3))";
+    db.execute_sql(create, None, None).expect("create");
+    drop(db);
+
+    let db = open();
+    db.execute_sql("SELECT id FROM items", None, None)
+        .expect("select");
+    let listed = db.list_collections().expect("list");
+    assert_eq!(listed.len(), 1, "{listed:?}");
+}
