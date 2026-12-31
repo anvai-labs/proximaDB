@@ -77,11 +77,6 @@ mod tests {
     /// paths resolve with `resolve_table_scoped` and the request tenant.
     const ALLOWED_UNSCOPED_RESOLVE: &[(&str, usize, &str)] = &[
         (
-            "crates/binding/proximadb-embedded/src/python_dataframe.rs",
-            1,
-            "embedded single-process library: no request tenant exists",
-        ),
-        (
             "crates/binding/proximadb-embedded/src/tests.rs",
             1,
             "unit tests",
@@ -92,7 +87,12 @@ mod tests {
             "metamodel name lookup within an explicit namespace (a different resolver)",
         ),
         ("src/catalog/mod.rs", 5, "unit tests"),
-        ("src/services/ddl/mod.rs", 5, "unit tests"),
+        ("src/services/ddl/mod.rs", 7, "unit tests"),
+        (
+            "crates/control/proximadb-catalog/src/manager.rs",
+            1,
+            "unit test: a caller without a tenant gets the default tenant's key",
+        ),
         (
             "src/services/dml/tests.rs",
             29,
@@ -185,7 +185,7 @@ mod tests {
         ),
         (
             "src/services/ddl/mod.rs",
-            6,
+            8,
             "a drop compares its catalog with the default one and reads nothing from it; \
              unit tests",
         ),
