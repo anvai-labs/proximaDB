@@ -113,7 +113,7 @@ impl SqlName {
             schema
                 .iter()
                 .chain([&key.name])
-                .map(canonical_part)
+                .map(|text| canonical_part(text))
                 .collect(),
         )
     }
@@ -262,9 +262,9 @@ impl SqlName {
 
 /// `text` as a part of a canonical name. Quotes are asked for where the case is meant;
 /// [`Display`](std::fmt::Display) adds them where the text cannot stand without.
-fn canonical_part(text: &String) -> Part {
+fn canonical_part(text: &str) -> Part {
     Part {
-        text: text.clone(),
+        text: text.to_string(),
         quoted: text.chars().any(char::is_uppercase),
     }
 }
