@@ -1,11 +1,15 @@
 use super::*;
+use crate::storage::persistence::write_ahead_log::manifest_contract_tests::FlushDoor;
+use crate::storage::persistence::write_ahead_log::unified_wal_listing_tests::a_later_writer_that_must_wait;
 // The convergence tests call `RecordRoutePort` methods (collection_exists / ensure_collection)
 // directly on the mock, so the trait must be in scope (the impls use the fully-qualified path).
 use crate::proto::proximadb_v1::{
     DocFilterCondition, DocFilterOperator, DocIndexType, DocumentCollectionConfig, DocumentFilter,
     DocumentUpdate, IndexDefinition, SqlObject, SqlValue, UpdateOperation, sql_value,
 };
-use crate::storage::persistence::write_ahead_log::wal_operations::OBJECT_STORE_SEGMENT_BYTES;
+use crate::storage::persistence::write_ahead_log::wal_operations::{
+    OBJECT_STORE_SEGMENT_BYTES, UnifiedWALWriter,
+};
 use crate::storage::traits::{
     CompactionParameters, CompactionResult, FlushParameters, FlushResult, StorageFormatStrategy,
     UnifiedStorageFormat,
@@ -2275,4 +2279,132 @@ async fn a_document_query_over_the_record_route_under_the_limit_is_whole() {
             "{name}"
         );
     }
+}
+
+/// The document log is one for all tenants. A tenant's caller that goes away while it flushes
+/// for both takes only its own answer with it: the other tenant's insert succeeds, and both
+/// documents are there to read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_that_goes_away_fails_no_write_of_another_tenant() -> Result<()> {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+    const TENANTS: [&str; 2] = ["tenant-a/notes", "tenant-b/notes"];
+    for dropped in 0..2 {
+        let folder = tempfile::tempdir()?;
+        let (service, writer, door) = a_service_behind_a_door(folder.path()).await?;
+        for name in TENANTS.iter().chain(&["tenant-c/notes"]) {
+            service.ensure_or_create_collection(name).await?;
+        }
+        let insert = |name: &'static str| {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                service
+                    .insert_document(name, Some("d"), Default::default())
+                    .await
+                    .map(|record| record.id)
+            })
+        };
+        let queued = |count: usize| {
+            let writer = writer.clone();
+            async move {
+                tokio::time::timeout(WAIT, async {
+                    while writer.calls_in_flight() < count {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("a writer did not queue");
+            }
+        };
+
+        // A third tenant's flush waits at the door; the two queue behind it.
+        door.shut();
+        let opener = insert("tenant-c/notes");
+        tokio::time::timeout(WAIT, door.held())
+            .await
+            .expect("no flush");
+        door.shut();
+        let mut callers = Vec::new();
+        for (at, name) in TENANTS.into_iter().enumerate() {
+            callers.push(insert(name));
+            queued(at + 2).await;
+        }
+        door.open();
+        opener.await??;
+        tokio::time::timeout(WAIT, door.held())
+            .await
+            .expect("no shared flush");
+
+        let gone = callers.remove(dropped);
+        let stays = callers.remove(0);
+        gone.abort();
+        assert!(gone.await.is_err(), "the caller was not stopped");
+        door.open();
+
+        tokio::time::timeout(WAIT, stays)
+            .await
+            .expect("the other tenant's insert did not end")?
+            .map_err(|e| {
+                anyhow::anyhow!("{} dropped: the other tenant got {e:#}", TENANTS[dropped])
+            })?;
+        for name in TENANTS {
+            tokio::time::timeout(WAIT, async {
+                while service
+                    .get_document(name, "d", None)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{name}: the document is in the log and not in the store"));
+        }
+    }
+    Ok(())
+}
+
+/// A document service whose log is behind a door, its writer and the door.
+async fn a_service_behind_a_door(
+    folder: &std::path::Path,
+) -> Result<(Arc<DocumentService>, SharedWalWriter, Arc<FlushDoor>)> {
+    let wal = format!("file://{}/documents", folder.display());
+    let (filesystem, door) = FlushDoor::over_disk(&wal).await?;
+    let writer = SharedWalWriter::new_with_filesystem(wal.clone(), filesystem).await?;
+    let service = Arc::new(DocumentService::from_parts(
+        Arc::new(MockStorageEngine),
+        None,
+        Some(writer.clone()),
+        wal,
+        None,
+    ));
+    Ok((service, writer, door))
+}
+
+/// A later writer of the document log is answered only when the insert before it has changed
+/// the store: the change is held open at the map of collections, the last thing an insert
+/// changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_writer_waits_until_the_insert_before_it_is_in_memory() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let (service, writer, door) = a_service_behind_a_door(folder.path()).await?;
+    service.ensure_or_create_collection("notes").await?;
+    door.shut();
+    let insert = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move {
+            service
+                .insert_document("notes", Some("d"), Default::default())
+                .await
+        }
+    });
+    door.held().await;
+    let change_held_open = service.collections.write().await;
+    door.open();
+    let later = a_later_writer_that_must_wait(&writer, &door, 3).await;
+    drop(change_held_open);
+    later.await??;
+    insert.await??;
+    Ok(())
 }

@@ -81,6 +81,8 @@ pub struct TsPoint {
 /// collection name. Collection configs are registered per `(tenant, name)`. Logical collection
 /// names stay tenant-clean; the tenant is the structural key dimension, applied once here.
 pub struct TimeSeriesService {
+    /// The tasks the writes run in.
+    writes: proximadb_io_trace::write_tasks::WriteTasks,
     /// Root under which each tenant's engine hangs (`<base_path>/<tenant>`).
     base_path: PathBuf,
     /// One engine per tenant, created lazily. Each `insert_record` needs `&mut engine`, so every
@@ -96,6 +98,7 @@ impl TimeSeriesService {
     /// hang off `<base_path>/<tenant>`.
     pub fn new(base_path: PathBuf) -> Result<Self> {
         Ok(Self {
+            writes: Default::default(),
             base_path,
             engines: RwLock::new(HashMap::new()),
             collections: RwLock::new(HashMap::new()),
@@ -217,10 +220,14 @@ impl TimeSeriesService {
         }
         let inserted = records.len();
         let engine_handle = self.engine_for(tenant).await?;
-        let mut engine = engine_handle.write().await;
-        engine
-            .insert_records(collection, records)
-            .await
+        // To its end whether or not the caller still waits: the log, then the partitions.
+        let collection = collection.to_string();
+        self.writes
+            .run_to_end(async move {
+                let mut engine = engine_handle.write_owned().await;
+                engine.insert_records(&collection, records).await
+            })
+            .await?
             .map_err(|e| anyhow!("insert_records failed: {e}"))?;
         Ok(inserted)
     }

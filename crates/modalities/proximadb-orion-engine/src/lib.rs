@@ -178,6 +178,9 @@ pub struct OrionGraphEngine {
     /// same deferral: replay sets it on one handle while inserts may run
     /// through another.
     csr_rebuild_deferred: Arc<std::sync::atomic::AtomicBool>,
+
+    /// The tasks the writes run in. A clone of the engine shares them.
+    writes: proximadb_io_trace::write_tasks::WriteTasks,
 }
 
 /// Backwards-compat alias for [`OrionEngineStats`].
@@ -226,6 +229,7 @@ impl OrionGraphEngine {
             index_to_node: Arc::new(RwLock::new(Vec::new())),
             stats: Arc::new(RwLock::new(OrionEngineStats::default())),
             csr_rebuild_deferred: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            writes: Default::default(),
             persistence: None,
         }
     }
@@ -234,14 +238,7 @@ impl OrionGraphEngine {
     pub fn with_memory_pool(memory_pool: Arc<GraphMemoryPool>) -> Self {
         Self {
             memory_pool,
-            csr_outgoing: Arc::new(RwLock::new(storage::CsrStorage::new())),
-            csr_incoming: Arc::new(RwLock::new(storage::CsrStorage::new())),
-            edge_metadata: Arc::new(DashMap::new()),
-            node_to_index: Arc::new(DashMap::new()),
-            index_to_node: Arc::new(RwLock::new(Vec::new())),
-            stats: Arc::new(RwLock::new(OrionEngineStats::default())),
-            csr_rebuild_deferred: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            persistence: None,
+            ..Self::new()
         }
     }
 
@@ -260,15 +257,8 @@ impl OrionGraphEngine {
         );
 
         Ok(Self {
-            memory_pool: Arc::new(GraphMemoryPool::new()),
-            csr_outgoing: Arc::new(RwLock::new(storage::CsrStorage::new())),
-            csr_incoming: Arc::new(RwLock::new(storage::CsrStorage::new())),
-            edge_metadata: Arc::new(DashMap::new()),
-            node_to_index: Arc::new(DashMap::new()),
-            index_to_node: Arc::new(RwLock::new(Vec::new())),
-            stats: Arc::new(RwLock::new(OrionEngineStats::default())),
-            csr_rebuild_deferred: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistence: Some(persistence),
+            ..Self::new()
         })
     }
 
@@ -311,15 +301,8 @@ impl OrionGraphEngine {
         let persistence = Arc::new(persistence);
 
         Ok(Self {
-            memory_pool: Arc::new(GraphMemoryPool::new()),
-            csr_outgoing: Arc::new(RwLock::new(storage::CsrStorage::new())),
-            csr_incoming: Arc::new(RwLock::new(storage::CsrStorage::new())),
-            edge_metadata: Arc::new(DashMap::new()),
-            node_to_index: Arc::new(DashMap::new()),
-            index_to_node: Arc::new(RwLock::new(Vec::new())),
-            stats: Arc::new(RwLock::new(OrionEngineStats::default())),
-            csr_rebuild_deferred: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistence: Some(persistence),
+            ..Self::new()
         })
     }
 
@@ -750,21 +733,9 @@ impl OrionGraphEngine {
     /// Insert edge without validation for callers that have already performed
     /// graph-level validation.
     pub async fn insert_edge_unchecked(&self, edge: Edge) -> Result<Arc<Edge>> {
-        tracing::debug!("insert_edge_unchecked called for edge: {}", edge.id);
-
-        // Write to WAL SYNCHRONOUSLY if persistence is enabled
-        if let Some(persistence) = &self.persistence {
-            tracing::debug!("Persistence is enabled, calling write_edge_operation");
-            persistence.write_edge_operation(edge.clone()).await?;
-            tracing::debug!("write_edge_operation completed successfully");
-        } else {
-            tracing::warn!(
-                "Persistence is None - WAL writes disabled for edge {}",
-                edge.id
-            );
-        }
-
-        self.place_edge(edge).await
+        let engine = self.clone();
+        self.to_end(async move { engine.insert_edge_unchecked_to_end(edge).await })
+            .await
     }
 
     /// Both nodes of the edge exist.
@@ -807,23 +778,66 @@ impl OrionGraphEngine {
     }
 }
 
-#[async_trait::async_trait]
-impl GraphEngine for OrionGraphEngine {
-    async fn insert_node(&self, node: Node) -> Result<Arc<Node>> {
+/// The writes, each the log and then memory. Every caller reaches them through the method of
+/// the same name without `_to_end`, which runs them to their end.
+impl OrionGraphEngine {
+    /// Run a write to its end whether or not its caller still waits (`WriteTasks`).
+    async fn to_end<T: Send + 'static>(
+        &self,
+        write: impl std::future::Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        self.writes
+            .run_to_end(write)
+            .await
+            .map_err(|lost| ProximaDBError::Internal(lost.to_string()))?
+    }
+
+    async fn insert_edge_unchecked_to_end(&self, edge: Edge) -> Result<Arc<Edge>> {
+        tracing::debug!("insert_edge_unchecked called for edge: {}", edge.id);
+
+        // Write to WAL SYNCHRONOUSLY if persistence is enabled. The turn of this write is held
+        // until the edge is in memory, so memory changes in the order of the log.
+        let _turn = match &self.persistence {
+            Some(persistence) => {
+                tracing::debug!("Persistence is enabled, calling write_edge_operation");
+                let turn = persistence.write_edge_operation(edge.clone()).await?;
+                tracing::debug!("write_edge_operation completed successfully");
+                turn
+            }
+            None => {
+                tracing::warn!(
+                    "Persistence is None - WAL writes disabled for edge {}",
+                    edge.id
+                );
+                None
+            }
+        };
+
+        self.place_edge(edge).await
+    }
+
+    async fn insert_node_to_end(&self, node: Node) -> Result<Arc<Node>> {
         tracing::debug!("insert_node called for node: {}", node.id);
 
         // Write to WAL SYNCHRONOUSLY if persistence is enabled
-        // This ensures durability - method only returns after WAL write completes
-        if let Some(persistence) = &self.persistence {
-            tracing::debug!("Persistence is enabled, calling write_node_operation");
-            persistence.write_node_operation(node.clone()).await?;
-            tracing::debug!("write_node_operation completed successfully");
-        } else {
-            tracing::warn!(
-                "Persistence is None - WAL writes disabled for node {}",
-                node.id
-            );
-        }
+        // This ensures durability - method only returns after WAL write completes.
+        // The turn of this write is held until the node is in memory, so memory changes in the
+        // order of the log.
+        let _turn = match &self.persistence {
+            Some(persistence) => {
+                tracing::debug!("Persistence is enabled, calling write_node_operation");
+                let turn = persistence.write_node_operation(node.clone()).await?;
+                tracing::debug!("write_node_operation completed successfully");
+                turn
+            }
+            None => {
+                tracing::warn!(
+                    "Persistence is None - WAL writes disabled for node {}",
+                    node.id
+                );
+                None
+            }
+        };
 
         // Insert into memory pool
         let node_arc = self.memory_pool.insert_node(node.clone());
@@ -844,28 +858,29 @@ impl GraphEngine for OrionGraphEngine {
         Ok(node_arc)
     }
 
-    fn get_node(&self, id: &NodeId) -> Result<Option<Arc<Node>>> {
-        Ok(self.memory_pool.get_node(id))
-    }
-
-    async fn update_node(&self, node: Node) -> Result<Arc<Node>> {
+    async fn update_node_to_end(&self, node: Node) -> Result<Arc<Node>> {
         let node_id = node.id.clone();
         tracing::debug!("update_node called for node: {}", node_id);
 
-        // Write to WAL SYNCHRONOUSLY if persistence is enabled
-        // This ensures durability - method only returns after WAL write completes
-        if let Some(persistence) = &self.persistence {
-            tracing::debug!("Persistence is enabled, calling write_update_node_operation");
-            persistence
-                .write_update_node_operation(node.clone())
-                .await?;
-            tracing::debug!("write_update_node_operation completed successfully");
-        } else {
-            tracing::warn!(
-                "Persistence is None - WAL writes disabled for node update {}",
-                node_id
-            );
-        }
+        // The turn of this write is held until the node is changed in memory, so memory changes
+        // in the order of the log.
+        let _turn = match &self.persistence {
+            Some(persistence) => {
+                tracing::debug!("Persistence is enabled, calling write_update_node_operation");
+                let turn = persistence
+                    .write_update_node_operation(node.clone())
+                    .await?;
+                tracing::debug!("write_update_node_operation completed successfully");
+                turn
+            }
+            None => {
+                tracing::warn!(
+                    "Persistence is None - WAL writes disabled for node update {}",
+                    node_id
+                );
+                None
+            }
+        };
 
         // Remove old node from indexes
         if let Some(old_node) = self.memory_pool.remove_node(&node_id) {
@@ -890,21 +905,26 @@ impl GraphEngine for OrionGraphEngine {
         Ok(node_arc)
     }
 
-    async fn delete_node(&self, id: &NodeId) -> Result<Option<Arc<Node>>> {
+    async fn delete_node_to_end(&self, id: &NodeId) -> Result<Option<Arc<Node>>> {
         tracing::debug!("delete_node called for node: {}", id);
 
-        // Write to WAL SYNCHRONOUSLY if persistence is enabled
-        // This ensures durability - method only returns after WAL write completes
-        if let Some(persistence) = &self.persistence {
-            tracing::debug!("Persistence is enabled, calling write_delete_node_operation");
-            persistence.write_delete_node_operation(id).await?;
-            tracing::debug!("write_delete_node_operation completed successfully");
-        } else {
-            tracing::warn!(
-                "Persistence is None - WAL writes disabled for node delete {}",
-                id
-            );
-        }
+        // The turn of this write is held until the node is gone from memory, so memory changes
+        // in the order of the log.
+        let _turn = match &self.persistence {
+            Some(persistence) => {
+                tracing::debug!("Persistence is enabled, calling write_delete_node_operation");
+                let turn = persistence.write_delete_node_operation(id).await?;
+                tracing::debug!("write_delete_node_operation completed successfully");
+                turn
+            }
+            None => {
+                tracing::warn!(
+                    "Persistence is None - WAL writes disabled for node delete {}",
+                    id
+                );
+                None
+            }
+        };
 
         let removed = self.memory_pool.remove_node(id);
 
@@ -925,7 +945,7 @@ impl GraphEngine for OrionGraphEngine {
         Ok(removed)
     }
 
-    async fn bulk_insert_nodes(&self, nodes: Vec<Node>) -> Result<Vec<Arc<Node>>> {
+    async fn bulk_insert_nodes_to_end(&self, nodes: Vec<Node>) -> Result<Vec<Arc<Node>>> {
         if nodes.is_empty() {
             return Ok(Vec::new());
         }
@@ -933,16 +953,26 @@ impl GraphEngine for OrionGraphEngine {
         // One frame and one flush for the batch: it is durable before it is in memory.
         // TEST MODE: Set PROXIMADB_DISABLE_WAL=1 to skip WAL writes for benchmarking
         let disable_wal = std::env::var("PROXIMADB_DISABLE_WAL").unwrap_or_default() == "1";
-        if !disable_wal {
-            if let Some(persistence) = &self.persistence {
-                persistence.write_node_batch_operation(&nodes).await?;
-                tracing::debug!("WAL write for {} nodes completed", nodes.len());
-            } else {
-                tracing::warn!("Persistence is None - WAL writes disabled for batch node insert");
+        // The turn of this write is held until the nodes are in memory, so memory changes in
+        // the order of the log.
+        let _turn = if !disable_wal {
+            match &self.persistence {
+                Some(persistence) => {
+                    let turn = persistence.write_node_batch_operation(&nodes).await?;
+                    tracing::debug!("WAL write for {} nodes completed", nodes.len());
+                    turn
+                }
+                None => {
+                    tracing::warn!(
+                        "Persistence is None - WAL writes disabled for batch node insert"
+                    );
+                    None
+                }
             }
         } else {
             tracing::warn!("TEST MODE: WAL writes disabled via PROXIMADB_DISABLE_WAL=1");
-        }
+            None
+        };
 
         // Insert into memory pool
         let mut inserted_nodes = Vec::with_capacity(nodes.len());
@@ -965,28 +995,17 @@ impl GraphEngine for OrionGraphEngine {
         Ok(inserted_nodes)
     }
 
-    async fn insert_edge(&self, edge: Edge) -> Result<Arc<Edge>> {
+    async fn insert_edge_to_end(&self, edge: Edge) -> Result<Arc<Edge>> {
         tracing::debug!("insert_edge called for edge: {}", edge.id);
 
         self.check_endpoints(&edge)?;
 
-        // Write to WAL SYNCHRONOUSLY if persistence is enabled
-        // This ensures durability - method only returns after WAL write completes
-        if let Some(persistence) = &self.persistence {
-            tracing::debug!("Persistence is enabled, calling write_edge_operation");
-            persistence.write_edge_operation(edge.clone()).await?;
-            tracing::debug!("write_edge_operation completed successfully");
-        } else {
-            tracing::warn!(
-                "Persistence is None - WAL writes disabled for edge {}",
-                edge.id
-            );
-        }
-
-        self.place_edge(edge).await
+        // The log first, then memory: `insert_edge_unchecked` writes the log and holds the turn
+        // of that write until the edge is in memory, so memory changes in the order of the log.
+        self.insert_edge_unchecked(edge).await
     }
 
-    async fn bulk_insert_edges(&self, edges: Vec<Edge>) -> Result<Vec<Arc<Edge>>> {
+    async fn bulk_insert_edges_to_end(&self, edges: Vec<Edge>) -> Result<Vec<Arc<Edge>>> {
         let total_start = std::time::Instant::now();
 
         if edges.is_empty() {
@@ -1004,16 +1023,26 @@ impl GraphEngine for OrionGraphEngine {
         // TEST MODE: Set PROXIMADB_DISABLE_WAL=1 to skip WAL writes for benchmarking
         let wal_start = std::time::Instant::now();
         let disable_wal = std::env::var("PROXIMADB_DISABLE_WAL").unwrap_or_default() == "1";
-        if !disable_wal {
-            if let Some(persistence) = &self.persistence {
-                persistence.write_edge_batch_operation(&edges).await?;
-                tracing::debug!("WAL write for {} edges completed", edges.len());
-            } else {
-                tracing::warn!("Persistence is None - WAL writes disabled for batch edge insert");
+        // The turn of this write is held until the edges are in memory, so memory changes in
+        // the order of the log.
+        let _turn = if !disable_wal {
+            match &self.persistence {
+                Some(persistence) => {
+                    let turn = persistence.write_edge_batch_operation(&edges).await?;
+                    tracing::debug!("WAL write for {} edges completed", edges.len());
+                    turn
+                }
+                None => {
+                    tracing::warn!(
+                        "Persistence is None - WAL writes disabled for batch edge insert"
+                    );
+                    None
+                }
             }
         } else {
             tracing::warn!("TEST MODE: WAL writes disabled via PROXIMADB_DISABLE_WAL=1");
-        }
+            None
+        };
         let wal_time = wal_start.elapsed();
 
         // Insert into memory pool + metadata
@@ -1157,18 +1186,16 @@ impl GraphEngine for OrionGraphEngine {
         Ok(inserted_edges)
     }
 
-    fn get_edge(&self, id: &EdgeId) -> Result<Option<Arc<Edge>>> {
-        Ok(self.edge_metadata.get(id).map(|entry| Arc::clone(&entry)))
-    }
-
-    async fn update_edge(&self, edge: Edge) -> Result<Arc<Edge>> {
+    async fn update_edge_to_end(&self, edge: Edge) -> Result<Arc<Edge>> {
         tracing::debug!("update_edge called for edge: {}", edge.id);
         self.check_endpoints(&edge)?;
 
-        // First the log: if that fails, the old edge stays.
-        if let Some(persistence) = &self.persistence {
-            persistence.write_update_edge_operation(&edge).await?;
-        }
+        // First the log: if that fails, the old edge stays. The turn of this write is held
+        // until the edge is changed in memory, so memory changes in the order of the log.
+        let _turn = match &self.persistence {
+            Some(persistence) => persistence.write_update_edge_operation(&edge).await?,
+            None => None,
+        };
 
         if let Some(old_edge) = self.memory_pool.remove_edge(&edge.id) {
             // Remove from CSR SYNCHRONOUSLY (critical for query correctness!)
@@ -1178,21 +1205,28 @@ impl GraphEngine for OrionGraphEngine {
         self.place_edge(edge).await
     }
 
-    async fn delete_edge(&self, id: &EdgeId) -> Result<Option<Arc<Edge>>> {
+    async fn delete_edge_to_end(&self, id: &EdgeId) -> Result<Option<Arc<Edge>>> {
         tracing::debug!("delete_edge called for edge: {}", id);
 
         // Write to WAL SYNCHRONOUSLY if persistence is enabled
-        // This ensures durability - method only returns after WAL write completes
-        if let Some(persistence) = &self.persistence {
-            tracing::debug!("Persistence is enabled, calling write_delete_edge_operation");
-            persistence.write_delete_edge_operation(id).await?;
-            tracing::debug!("write_delete_edge_operation completed successfully");
-        } else {
-            tracing::warn!(
-                "Persistence is None - WAL writes disabled for edge delete {}",
-                id
-            );
-        }
+        // This ensures durability - method only returns after WAL write completes.
+        // The turn of this write is held until the edge is gone from memory, so memory changes
+        // in the order of the log.
+        let _turn = match &self.persistence {
+            Some(persistence) => {
+                tracing::debug!("Persistence is enabled, calling write_delete_edge_operation");
+                let turn = persistence.write_delete_edge_operation(id).await?;
+                tracing::debug!("write_delete_edge_operation completed successfully");
+                turn
+            }
+            None => {
+                tracing::warn!(
+                    "Persistence is None - WAL writes disabled for edge delete {}",
+                    id
+                );
+                None
+            }
+        };
 
         let removed = self.memory_pool.remove_edge(id);
 
@@ -1216,6 +1250,67 @@ impl GraphEngine for OrionGraphEngine {
         }
 
         Ok(removed)
+    }
+}
+
+#[async_trait::async_trait]
+impl GraphEngine for OrionGraphEngine {
+    async fn insert_node(&self, node: Node) -> Result<Arc<Node>> {
+        let engine = self.clone();
+        self.to_end(async move { engine.insert_node_to_end(node).await })
+            .await
+    }
+
+    fn get_node(&self, id: &NodeId) -> Result<Option<Arc<Node>>> {
+        Ok(self.memory_pool.get_node(id))
+    }
+
+    async fn update_node(&self, node: Node) -> Result<Arc<Node>> {
+        let engine = self.clone();
+        self.to_end(async move { engine.update_node_to_end(node).await })
+            .await
+    }
+
+    async fn delete_node(&self, id: &NodeId) -> Result<Option<Arc<Node>>> {
+        let engine = self.clone();
+        let id = id.clone();
+        self.to_end(async move { engine.delete_node_to_end(&id).await })
+            .await
+    }
+
+    async fn bulk_insert_nodes(&self, nodes: Vec<Node>) -> Result<Vec<Arc<Node>>> {
+        let engine = self.clone();
+        self.to_end(async move { engine.bulk_insert_nodes_to_end(nodes).await })
+            .await
+    }
+
+    async fn insert_edge(&self, edge: Edge) -> Result<Arc<Edge>> {
+        let engine = self.clone();
+        self.to_end(async move { engine.insert_edge_to_end(edge).await })
+            .await
+    }
+
+    async fn bulk_insert_edges(&self, edges: Vec<Edge>) -> Result<Vec<Arc<Edge>>> {
+        let engine = self.clone();
+        self.to_end(async move { engine.bulk_insert_edges_to_end(edges).await })
+            .await
+    }
+
+    fn get_edge(&self, id: &EdgeId) -> Result<Option<Arc<Edge>>> {
+        Ok(self.edge_metadata.get(id).map(|entry| Arc::clone(&entry)))
+    }
+
+    async fn update_edge(&self, edge: Edge) -> Result<Arc<Edge>> {
+        let engine = self.clone();
+        self.to_end(async move { engine.update_edge_to_end(edge).await })
+            .await
+    }
+
+    async fn delete_edge(&self, id: &EdgeId) -> Result<Option<Arc<Edge>>> {
+        let engine = self.clone();
+        let id = id.clone();
+        self.to_end(async move { engine.delete_edge_to_end(&id).await })
+            .await
     }
 
     fn get_outgoing_edges(

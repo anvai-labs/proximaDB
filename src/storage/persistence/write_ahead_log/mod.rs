@@ -102,7 +102,7 @@ pub mod flush_policy; // ADR-069/TD-WAL-1: the single flush-decision boundary
 pub mod flush_result_optimization;
 pub mod manifest; // Global WAL manifest system (unified)
 #[cfg(test)]
-mod manifest_contract_tests;
+pub(crate) mod manifest_contract_tests;
 pub mod memtable_manager; // New centralized memtable operations
 pub mod optimized_write_buffer_writer;
 pub mod parallel_search;
@@ -114,9 +114,11 @@ pub mod serialization; // New pure serialization layer // Slug codec for collect
 pub mod unreadable_wal;
 
 #[cfg(test)]
-mod unified_wal_listing_tests;
+pub(crate) mod unified_wal_listing_tests;
 #[cfg(test)]
 mod unified_wal_round_trip_tests;
+#[cfg(test)]
+mod unified_wal_shared_flush_tests;
 
 // Optimized WAL components (Phase 1 implementation) - now consolidated into WriteAheadLogManager
 pub mod simple_atomic_sync;

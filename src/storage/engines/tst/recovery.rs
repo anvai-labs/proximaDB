@@ -6,20 +6,18 @@
 //!
 //! ## Design
 //!
-//! The TST engine uses the unified WAL infrastructure (`UnifiedWALWriter`/`UnifiedWALReader`)
+//! The TST engine uses the unified WAL infrastructure (`SharedWalWriter`/`UnifiedWALReader`)
 //! with `TimeSeriesOperation` variants for time-series-specific operations. On recovery,
 //! WAL entries are replayed in sequence order to reconstruct partition state.
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::proto::proximadb_v1::VectorRecord;
 use crate::storage::persistence::write_ahead_log::wal_operations::{
-    TimeSeriesOperation, UnifiedWALOperation, UnifiedWALReader, UnifiedWALWriter,
+    SharedWalWriter, TimeSeriesOperation, UnifiedWALOperation, UnifiedWALReader,
 };
 use proximadb_records::ProximaRecord;
 
@@ -235,12 +233,13 @@ impl TstWalRecovery {
     }
 }
 
-/// Wrapper around `UnifiedWALWriter` for TST-specific WAL writes.
+/// The unified log for TST-specific WAL writes.
 ///
 /// Provides convenience methods for logging time-series operations
-/// to the unified WAL before they are applied to the engine.
+/// to the unified WAL before they are applied to the engine. Writers that arrive while a
+/// flush runs share the next one.
 pub struct TstWalWriter {
-    writer: Arc<Mutex<UnifiedWALWriter>>,
+    writer: SharedWalWriter,
 }
 
 impl TstWalWriter {
@@ -251,10 +250,8 @@ impl TstWalWriter {
             .ok_or_else(|| anyhow::anyhow!("Invalid WAL path: {:?}", wal_path))?
             .to_string();
 
-        let writer = UnifiedWALWriter::new(wal_path_str).await?;
-        Ok(Self {
-            writer: Arc::new(Mutex::new(writer)),
-        })
+        let writer = SharedWalWriter::new(wal_path_str).await?;
+        Ok(Self { writer })
     }
 
     /// Log the records of one request to the WAL, with one flush. They are durable when this
@@ -273,8 +270,15 @@ impl TstWalWriter {
             })
         };
         let operations = records.iter().map(operation).collect();
-        let mut writer = self.writer.lock().await;
-        writer.append_all_durable(operations).await
+        self.logged(operations).await
+    }
+
+    /// Write `operations` to the log and give the turn back at once. The service holds the
+    /// lock of the tenant's engine from before the write until after the change the write
+    /// stands for, so a later writer reaches the log only after that change is made.
+    async fn logged(&self, operations: Vec<UnifiedWALOperation>) -> Result<u64> {
+        let (first, _turn) = self.writer.append_all_durable(operations).await?;
+        Ok(first)
     }
 
     /// Log an OHLC bar insert to the WAL
@@ -299,9 +303,7 @@ impl TstWalWriter {
             close,
             volume,
         });
-        let mut writer = self.writer.lock().await;
-        let seq = writer.append_durable(op).await?;
-        Ok(seq)
+        self.logged(vec![op]).await
     }
 
     /// Log a partition creation to the WAL
@@ -314,9 +316,7 @@ impl TstWalWriter {
             collection_id: collection_id.to_string(),
             partition_key_ms: partition_key.timestamp_millis(),
         });
-        let mut writer = self.writer.lock().await;
-        let seq = writer.append_durable(op).await?;
-        Ok(seq)
+        self.logged(vec![op]).await
     }
 
     /// Log a partition drop to the WAL
@@ -329,9 +329,7 @@ impl TstWalWriter {
             collection_id: collection_id.to_string(),
             partition_key_ms: partition_key.timestamp_millis(),
         });
-        let mut writer = self.writer.lock().await;
-        let seq = writer.append_durable(op).await?;
-        Ok(seq)
+        self.logged(vec![op]).await
     }
 }
 
@@ -339,6 +337,7 @@ impl TstWalWriter {
 mod tests {
     use super::*;
     use crate::storage::engines::tst::TimeSeriesConfig;
+    use crate::storage::persistence::write_ahead_log::wal_operations::UnifiedWALWriter;
     use tempfile::TempDir;
 
     #[tokio::test]

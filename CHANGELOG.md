@@ -144,19 +144,20 @@ answered success, it is in the log on disk, or in the object store, as a documen
 This holds for updates and deletes, for every API, and for every `sync_mode`: that setting is for
 the vector log only. A request is one flush, so send many rows in one request, with two exceptions: a REST
 request that writes many documents is one flush for each of them, and deleting a node with its edges is
-one flush for each (TD-WAL-9). Writers of one graph,
-and all writers of logs, metrics and traces, wait for each other's flush (TD-WAL-9). On an object
-store a segment of this log is at most 1 MiB, or one request.
+one flush for each (TD-WAL-9). Writers that arrive while a flush runs share the next one (TD-WAL-9). On an
+object store a segment of this log is at most 1 MiB, or one request.
 **Changed (cost of a single small write):** a log entry, a metric sample, a trace span, a time
 series point, a graph node or a graph edge that is sent on its own now waits for one disk sync
 before it is answered: on a local SSD about 6 ms instead of a fraction of a millisecond (measured on a
 loaded machine in a debug build), so a server process takes about 170 such single writes a second where it
 took thousands. Send many rows in one
-request: a request is one sync, and 1,000 log entries in one request take about 23 ms. Senders of
-one graph or of the logs wait for each other's sync; a shared sync is the first change of the next
-release (TD-WAL-9).
+request: a request is one sync, and 1,000 log entries in one request take about 23 ms. Senders
+that come at the same time share a sync: see the next entry.
 
-* A write that the log does not take is an error, and is not read afterwards. For logs, metrics and
+* A write that the log does not take is answered with an error, never as success, and the running
+  server does not apply it. An error does not say that nothing was written: when bytes of it
+  reached the disk or the object store before the failure, a later start can read them, all or a
+  part of the request, and of the writes that shared one flush some and not others. For logs, metrics and
   traces that is an error for the whole request, no longer a count in `failed`.
 * A namespace for logs and metrics is there after a restart: writes to it go on, and creating it
   again is refused.
@@ -170,6 +171,31 @@ release (TD-WAL-9).
   stops the start.
 * A graph node that holds a value of a declared unique constraint can be deleted: the request never
   returned before.
+
+**Changed (writers that arrive during a flush share it):** writers of one graph, writers of
+documents, and all writers of logs, metrics and traces, share a flush of the log. (A new document
+of a collection on the canonical-vector route is written to the vector log, not to the document
+log.) A flush whose writes are all of one tenant is counted on that tenant; one that carries writes of
+more than one tenant, or a write of no tenant, is counted on the operator's line
+(`shared_wal_flush`). A write that
+arrives while a flush runs goes into the next one, together with every write that arrives until
+then: one disk sync, or one PUT on an object store, for all of them. Each write is answered only
+when the flush that carries it has succeeded, and a flush that fails is an error for every write in
+it, at once. A write waits for the flush that is running and then for its own; a truncation of the
+log that came before it, and requests larger than a segment of the log that go with or before it,
+are more writes to wait for. The writes of one flush are answered in the order of the log, and the
+graph engine, the store of logs, metrics and traces and the document service change their memory in
+that order: two writes to one node or one document that share a flush end the same way before a
+restart and after it. (What the graph service does outside the engine, the canonical copy and the
+unique constraints, is not ordered by the log, before this change and now.) A request that is given
+up after its write began (the client went away, a timeout) is still carried out: it fails no other
+write, and what it wrote is there to read, although nobody got its answer. A store runs at most
+1,024 writes at a time; a write beyond that waits before it begins.
+With 64 senders at once, about 3,100 log entries a second where one flush a request gave
+150, and with 4 about 290 where 150; one sender alone is unchanged, about 175 a second (a
+developer Mac, debug build; the method and the other rows are in TD-WAL-9). Time series points do not share a flush yet: a tenant's time series
+still takes one write at a time. The log of logs and metrics is never shortened (TD-WAL-9,
+TD-OBSSTORE-3).
 
 **Fixed (full disk):** after a write to the log of graphs, or of logs and metrics, that failed part
 way, the log goes on in a new file, so no entry follows a cut-off one. An entry that is in two files,

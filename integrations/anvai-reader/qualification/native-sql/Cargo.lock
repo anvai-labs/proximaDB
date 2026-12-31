@@ -6194,6 +6194,7 @@ dependencies = [
  "proximadb-graph",
  "proximadb-graph-engine-traits",
  "proximadb-graph-model",
+ "proximadb-io-trace",
  "proximadb-kernel",
  "proximadb-proto",
  "proximadb-storage-common",
@@ -6836,7 +6837,6 @@ dependencies = [
  "proximadb-storage-common",
  "proximadb-storage-filesystem-types",
  "serde",
- "tokio",
 ]
 
 [[package]]
