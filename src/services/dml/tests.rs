@@ -19,7 +19,7 @@ async fn catalog_with_default_namespace(
         .expect("native catalog");
     let ddl = DdlService::new(manager.clone());
     ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
+        namespace: vec!["default".into()],
         if_not_exists: true,
         properties: HashMap::new(),
     })
@@ -4565,7 +4565,7 @@ async fn an_update_outside_the_default_namespace_rewrites() {
     .await;
     let ddl = DdlService::new(manager.clone());
     ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["analytics".to_string()],
+        namespace: vec!["analytics".into()],
         if_not_exists: true,
         properties: HashMap::new(),
     })
@@ -6053,7 +6053,7 @@ async fn delete_enforces_cross_namespace_fk() {
     let ddl = DdlService::new(manager.clone());
     for ns in ["xns_a", "xns_b"] {
         ddl.execute(DdlStatement::CreateNamespace {
-            namespace: vec![ns.to_string()],
+            namespace: vec![ns.into()],
             if_not_exists: true,
             properties: HashMap::new(),
         })
@@ -6933,7 +6933,7 @@ impl StatementCostFixture {
 
         DdlService::new(manager.clone())
             .execute(DdlStatement::CreateNamespace {
-                namespace: vec!["default".to_string()],
+                namespace: vec!["default".into()],
                 if_not_exists: true,
                 properties: HashMap::new(),
             })
@@ -8698,7 +8698,7 @@ async fn native_table_fixture(
         .expect("native catalog");
     let ddl = DdlService::new(manager.clone());
     ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
+        namespace: vec!["default".into()],
         if_not_exists: true,
         properties: HashMap::new(),
     })

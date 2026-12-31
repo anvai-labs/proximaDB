@@ -62,7 +62,8 @@ use serde::{Deserialize, Serialize};
 use crate::cluster::primary_pod_registry::{AssignmentReason, PrimaryPod};
 use crate::network::rest::canonical::handlers::AppState;
 use crate::security::rbac_service::{UnifiedPermission, UnifiedUserContext};
-use proximadb_catalog::{CatalogPrimaryPod, TableIdentifier};
+use proximadb_catalog::CatalogPrimaryPod;
+use proximadb_catalog::collection_keys::collection_key;
 
 // ── Catalog mirror (Slice 5b.2) ────────────────────────────────────
 //
@@ -104,14 +105,6 @@ impl MirrorFailure {
     }
 }
 
-/// Convention: (tenant_id, collection_id) maps to TableIdentifier
-/// `[tenant_id] :: collection_id`. Matches the multi-tenant catalog
-/// layout used elsewhere in v1 (cf. `src/network/rest/canonical/catalog.rs`)
-/// where namespace = tenant scope and table name = collection.
-fn table_id_for(tenant_id: &str, collection_id: &str) -> TableIdentifier {
-    TableIdentifier::new(vec![tenant_id.to_string()], collection_id)
-}
-
 /// Mirror an assign to the catalog. Returns `Ok(())` on success, or
 /// a `MirrorFailure` describing why the mirror was a no-op. Callers
 /// must NOT propagate this as a REST error — log and continue.
@@ -125,7 +118,7 @@ async fn mirror_assign_to_catalog(
         .default_catalog()
         .await
         .map_err(|_| MirrorFailure::NoDefaultCatalog)?;
-    let id = table_id_for(tenant_id, collection_id);
+    let id = collection_key(collection_id, tenant_id);
     let cp: CatalogPrimaryPod = primary.into();
     catalog
         .set_primary_pod(&id, Some(cp))
@@ -144,7 +137,7 @@ async fn mirror_unassign_from_catalog(
         .default_catalog()
         .await
         .map_err(|_| MirrorFailure::NoDefaultCatalog)?;
-    let id = table_id_for(tenant_id, collection_id);
+    let id = collection_key(collection_id, tenant_id);
     catalog
         .set_primary_pod(&id, None)
         .await
@@ -560,11 +553,13 @@ mod tests {
 
     async fn seed_table(mgr: &CatalogManager, tenant_id: &str, collection_id: &str) {
         let catalog = mgr.default_catalog().await.unwrap();
-        catalog
-            .create_namespace(&[tenant_id.to_string()], std::collections::HashMap::new())
-            .await
-            .expect("namespace");
-        let id = TableIdentifier::new(vec![tenant_id.to_string()], collection_id);
+        let id = proximadb_catalog::collection_keys::collection_key(collection_id, tenant_id);
+        for depth in 1..=id.namespace.len() {
+            catalog
+                .create_namespace(&id.namespace[..depth], std::collections::HashMap::new())
+                .await
+                .expect("namespace");
+        }
         let schema = CatalogTableSchema::new(collection_id).with_column(CatalogColumn::new(
             1,
             "id",
@@ -595,7 +590,7 @@ mod tests {
             .await
             .expect("mirror succeeds against native catalog");
 
-        let id = TableIdentifier::new(vec!["tenant-a".to_string()], "events");
+        let id = proximadb_catalog::collection_keys::collection_key("events", "tenant-a");
         let schema = mgr
             .default_catalog()
             .await
@@ -620,7 +615,7 @@ mod tests {
             .await
             .unwrap();
 
-        let id = TableIdentifier::new(vec!["tenant-b".to_string()], "orders");
+        let id = proximadb_catalog::collection_keys::collection_key("orders", "tenant-b");
         let schema = mgr
             .default_catalog()
             .await

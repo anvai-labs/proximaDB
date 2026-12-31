@@ -303,9 +303,9 @@ query endpoint, and `/api/v2/query` is *not* SQL-over-REST. Route by language:
   one statement, as in PostgreSQL. A FROM-less `SELECT` is never taken for a catalog query, so
   it reaches the engine. A `FROM` inside `IS DISTINCT FROM`, `EXTRACT` or `SUBSTRING`
   leaves the statement subject to the same limits. An empty result is still possible for
-  a catalog `SELECT` the catalog service does not serve, and a read of a collection
-  of another store (document, vector, log, metric) that does not exist, where PostgreSQL answers
-  42P01; and pgwire's single-table reader answers `WHERE id = ANY (ARRAY[…])` with no rows. A write against a catalog relation is an error. A statement is read by its tokens —
+  a catalog `SELECT` the catalog service does not serve. A `SELECT` of a name that is neither a
+  table, a collection nor a document collection is 42P01, whatever the name begins with; graphs,
+  logs, metrics and traces are read through their own services, not by a name in SQL. And pgwire's single-table reader answers `WHERE id = ANY (ARRAY[…])` with no rows. A write against a catalog relation is an error. A statement is read by its tokens —
   outside string literals, quoted names and comments — and on its parse tree for all of this, so
   a value that says `FROM PG_CATALOG` or `version()` is a value, text that does not tokenize is
   a syntax error, and a FROM-less `SELECT`'s parameters are of the types its description

@@ -28,6 +28,14 @@ use crate::storage::tenant::context::TenantContext;
 #[cfg(feature = "abac-policy")]
 use proximadb_abac::ReadContext;
 
+/// The error for a constraint whose referenced table is gone (42P01).
+pub(crate) fn missing_parent(references_table: &str) -> anyhow::Error {
+    let name = proximadb_catalog::sql_name::SqlName::parse(references_table)
+        .map(|name| name.table().text.clone())
+        .unwrap_or_else(|_| references_table.to_string());
+    anyhow::anyhow!(r#"relation "{name}" does not exist"#)
+}
+
 /// How a FOREIGN KEY's referenced columns identify a parent row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReferencedKey {

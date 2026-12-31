@@ -159,6 +159,9 @@ fn classify_unsupported(msg: &str) -> &'static str {
 /// Resolve a table name to its schema. The frontend stays pure
 /// — no catalog crate dependency — by taking this trait object.
 ///
+/// `name` is the text form of the catalog's `SqlName`: parts between dots, `"…"` around
+/// one that the statement has in quotes of any style.
+///
 /// Returns a shared `Arc` so hot implementors (per-connection snapshot
 /// catalogs) can serve lookups by refcount instead of deep-cloning the
 /// schema's column list per call.
@@ -1224,6 +1227,19 @@ fn lower_table_with_joins(
     Ok((plan, scope))
 }
 
+/// A table's name as [`CatalogLookup::lookup_table`] reads it, and without its quotes.
+fn table_text(name: &ObjectName) -> Result<(String, String), FrontendError> {
+    let idents: Option<Vec<_>> = name.0.iter().map(|part| part.as_ident()).collect();
+    let idents = idents.ok_or_else(|| FrontendError::Unsupported(format!("table name {name}")))?;
+    let quoted = |ident: &&sqlparser::ast::Ident| match ident.quote_style {
+        Some(_) => format!("\"{}\"", ident.value.replace('"', "\"\"")),
+        None => ident.value.clone(),
+    };
+    let text: Vec<_> = idents.iter().map(quoted).collect();
+    let spelled: Vec<_> = idents.iter().map(|ident| ident.value.as_str()).collect();
+    Ok((text.join("."), spelled.join(".")))
+}
+
 fn lower_table_factor(
     tf: &TableFactor,
     catalog: &dyn CatalogLookup,
@@ -1238,17 +1254,16 @@ fn lower_table_factor(
             Err(FrontendError::Unsupported("table-valued function".into()))
         }
         TableFactor::Table { name, alias, .. } => {
-            let table_name = name.to_string();
+            let (table_name, spelled) = table_text(name)?;
             let schema = catalog
                 .lookup_table(&table_name)
                 .ok_or_else(|| FrontendError::TableNotFound(table_name.clone()))?;
-            // Scope names carry no quote characters: a quoted `FROM "CaseTbl"`
-            // serializes with its quotes in `table_name`, but qualified column
-            // references compare against the bare identifier value.
+            // Scope names carry no quote characters: qualified column references
+            // compare against the bare identifier value.
             let scope_name = alias
                 .as_ref()
                 .map(|a| a.name.value.clone())
-                .unwrap_or_else(|| table_name.trim_matches('"').to_string());
+                .unwrap_or(spelled);
             let scope = Scope::from_table(&scope_name, &schema);
             let plan = LogicalNode::Scan {
                 table: TableId::new(table_name),
@@ -3432,14 +3447,28 @@ impl Scope {
     }
 
     fn from_schema(schema: &RelationalSchema) -> Self {
-        // No table alias context (e.g. post-projection scope).
+        // No table alias context (e.g. post-projection scope). Two outputs of one
+        // name (`SELECT a.id, b.id`, as PostgreSQL allows) name no column for a
+        // reference above them: each gets a qualifier of its own, so that a lookup
+        // by that name is ambiguous there.
+        let mut seen = std::collections::HashSet::new();
+        let twice: std::collections::HashSet<&str> = schema
+            .columns
+            .iter()
+            .filter(|c| !seen.insert(c.name.as_str()))
+            .map(|c| c.name.as_str())
+            .collect();
         Self {
             columns: schema
                 .columns
                 .iter()
                 .enumerate()
                 .map(|(i, c)| ScopeColumn {
-                    table: String::new(),
+                    table: if twice.contains(c.name.as_str()) {
+                        format!("\u{1}{i}")
+                    } else {
+                        String::new()
+                    },
                     column: c.clone(),
                     ordinal: i,
                     qualified_only: false,
@@ -3544,7 +3573,7 @@ impl Scope {
     /// Resolve a qualified `table.column` reference. Exact match wins; when the
     /// COLUMN part was unquoted and nothing matched exactly, the pair resolves
     /// case-insensitively if unique (TD-OLAP-18 ANSI folding — the table/alias
-    /// part always folds, matching `normalize_table_key`'s table semantics).
+    /// part always folds).
     fn resolve_qualified(
         &self,
         table: &str,
@@ -6000,6 +6029,36 @@ mod td_rel_lower_order_by {
                 ),
                 Err(FrontendError::InvalidLiteral(_)),
             ));
+        }
+    }
+
+    /// PostgreSQL answers rows for two outputs of one name (`SELECT a.id, b.id`), and
+    /// refuses a reference to that name above them (42702). The plan keeps both
+    /// outputs; a position names one; the name, with or without a qualifier, is ambiguous.
+    #[test]
+    fn two_outputs_of_one_name_lower_and_that_name_is_ambiguous_above() {
+        let sql = "SELECT a.id, b.name AS id FROM users a JOIN users b ON a.id = b.id";
+        let LogicalNode::Project { outputs, .. } =
+            lower_sql(sql, &catalog()).expect("two outputs of one name lower")
+        else {
+            panic!("expected a projection");
+        };
+        let names: Vec<_> = outputs.iter().map(|out| out.name.as_str()).collect();
+        assert_eq!(names, ["id", "id"]);
+        assert_ne!(outputs[0].expr, outputs[1].expr, "two different columns");
+        let first = outputs[0].expr.clone();
+        let LogicalNode::Sort { keys, .. } = lower_sql(&format!("{sql} ORDER BY 1"), &catalog())
+            .expect("a position names the first output")
+        else {
+            panic!("expected a sort");
+        };
+        assert_eq!(keys[0].expr, first);
+        for reference in ["ORDER BY id", "ORDER BY a.id", "ORDER BY \"id\""] {
+            let lowered = lower_sql(&format!("{sql} {reference}"), &catalog());
+            assert!(
+                matches!(lowered, Err(FrontendError::AmbiguousColumn(_))),
+                "{reference}"
+            );
         }
     }
 

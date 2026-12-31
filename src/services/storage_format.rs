@@ -12,7 +12,7 @@
 //! Binaries older than the marker cannot check it: rolling back across the
 //! format-1 → 2 transition is not supported.
 //!
-//! **Format 3** (now 6, [`OBJECT_SPILL_FORMAT`]) marks a directory whose spill
+//! **Format 3** (now 9, [`OBJECT_SPILL_FORMAT`]) marks a directory whose spill
 //! segments may sit at an object-store prefix; it is recorded only by a
 //! directory's first object placement.
 //!
@@ -20,6 +20,11 @@
 //! them by its name, so that two tables of one name in different schemas shared
 //! their rows, and older collections have segments that are no longer read. A
 //! directory in one of those formats is refused, whatever it holds.
+//!
+//! **Format 8** keys every catalog entry below its tenant, the default tenant's
+//! `public` included (`default.default`). Formats 5 to 7 keyed the default
+//! tenant's entries without it: a table of one would be answered as missing, so
+//! such a directory is refused as well. 6 and 7 became 9 and 10.
 //!
 //! Defaults: rotation, truncation and the spill are ON. Each gate's env var
 //! still sets the value; `0` or `off` turns it off.
@@ -77,22 +82,22 @@ pub use proximadb_storage_common::gate_value::default_on_gate_value;
 use proximadb_storage_common::gate_value::is_off_like;
 
 /// The format this binary writes by default.
-pub const CURRENT_FORMAT: u32 = 5;
+pub const CURRENT_FORMAT: u32 = 8;
 
-/// **Format 6**: spill segments may live at an object-store prefix
+/// **Format 9**: spill segments may live at an object-store prefix
 /// (`PROXIMADB_RELATIONAL_SPILL_URL`), not only beside the WAL. Recorded
 /// ([`raise_data_format`]) before a directory's first object placement, so a
 /// binary that only knows local segments refuses the directory instead of
 /// serving it without them.
-pub const OBJECT_SPILL_FORMAT: u32 = 6;
+pub const OBJECT_SPILL_FORMAT: u32 = 9;
 
-/// **Format 7**: sealed canonical-WAL segments may carry an in-file summary
+/// **Format 10**: sealed canonical-WAL segments may carry an in-file summary
 /// section (TD-WALBOOT-1 cost-1). Recorded by the appender before the FIRST
-/// section a WAL directory sees; a format-6 binary reading this marker
+/// section a WAL directory sees; a format-9 binary reading this marker
 /// refuses the directory (its strict sealed-segment decoder would fail on
 /// the section bytes), while this binary reads both shapes. The newest
 /// format this binary can read.
-pub const WAL_SECTION_FORMAT: u32 = 7;
+pub const WAL_SECTION_FORMAT: u32 = 10;
 
 /// The directory in a server's data directory that holds the canonical WAL, the spilled
 /// rows and [`FORMAT_MARKER`]. Whoever writes or looks for one of them asks here.
@@ -426,6 +431,9 @@ mod tests {
             (Some(2), "0.7.0", None, old),
             (Some(4), "0.7.0", Some("canonical-records.wal"), old),
             (Some(2), version, None, same),
+            (Some(5), "0.7.0", Some("canonical-records.wal"), old),
+            (Some(6), "0.7.0", None, old),
+            (Some(7), version, Some("canonical-records.wal"), same),
             (
                 Some(CURRENT_FORMAT),
                 "0.7.0",
@@ -477,6 +485,14 @@ mod tests {
                         root.path().display()
                     );
                     assert!(said.starts_with(&start), "{said}");
+                    let unread = proximadb_catalog::collection_keys::OLDER_DATA_NOT_READ;
+                    assert!(said.ends_with(unread), "{said}");
+                    for told in [
+                        "export it with the version that wrote it",
+                        "empty data directory",
+                    ] {
+                        assert!(said.to_lowercase().contains(told), "{said}");
+                    }
                     assert_eq!(std::fs::read(&marker).ok(), before, "{said}");
                 }
                 (_, other) => panic!("{format:?} {writer} {file:?}: {other:?}"),

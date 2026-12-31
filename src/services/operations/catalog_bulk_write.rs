@@ -661,12 +661,8 @@ mod tests {
             .expect("the default tenant's write");
 
         let catalog = manager.default_catalog().await.expect("catalog");
-        assert!(
-            catalog
-                .table_exists(&TableIdentifier::new(vec!["default".to_string()], "events"))
-                .await
-                .expect("table_exists")
-        );
+        let key = proximadb_catalog::collection_keys::collection_key("events", "default");
+        assert!(catalog.table_exists(&key).await.expect("table_exists"));
     }
 
     #[test]

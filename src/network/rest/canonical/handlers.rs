@@ -1333,8 +1333,8 @@ pub async fn explain_table_write_route(
         WriteMode,
     };
 
-    let target = logical_table_ref_from_name(&request.target_table)?;
-    let target_table_name = target.qualified_name();
+    let target = table_from_name(&request.target_table)?;
+    let target_table_name = target.to_string();
     let (catalog, table_id) = state
         .catalog_manager
         .resolve_table_scoped(&target_table_name, Some(&tenant.tenant_id))
@@ -1430,10 +1430,10 @@ async fn resolve_table_write_explain_source(
             "source_table or source_sql is required".to_string(),
         )),
         (Some(table_name), None) => {
-            let table = logical_table_ref_from_name(table_name)?;
+            let table = table_from_name(table_name)?;
             let (catalog, table_id) = state
                 .catalog_manager
-                .resolve_table_scoped(&table.qualified_name(), Some(tenant))
+                .resolve_table_scoped(&table.to_string(), Some(tenant))
                 .await
                 .map_err(|error| ApiError::NotFound(error.to_string()))?;
             if !catalog
@@ -1443,7 +1443,7 @@ async fn resolve_table_write_explain_source(
             {
                 return Err(ApiError::NotFound(format!(
                     "Source table '{}' does not exist",
-                    table.qualified_name()
+                    table
                 )));
             }
             let schema = catalog
@@ -1464,26 +1464,9 @@ async fn resolve_table_write_explain_source(
     }
 }
 
-fn logical_table_ref_from_name(
-    name: &str,
-) -> ApiResult<crate::query::table_write_plan::LogicalTableRef> {
-    let parts: Vec<_> = name
-        .split('.')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect();
-    let Some(table_name) = parts.last() else {
-        return Err(ApiError::InvalidArgument(
-            "table name cannot be empty".to_string(),
-        ));
-    };
-    Ok(crate::query::table_write_plan::LogicalTableRef {
-        namespace: parts[..parts.len().saturating_sub(1)]
-            .iter()
-            .map(|part| (*part).to_string())
-            .collect(),
-        name: (*table_name).to_string(),
-    })
+fn table_from_name(name: &str) -> ApiResult<proximadb_catalog::sql_name::SqlName> {
+    proximadb_catalog::sql_name::SqlName::parse(name)
+        .map_err(|error| ApiError::InvalidArgument(error.to_string()))
 }
 
 fn parse_table_write_mode(
@@ -2040,7 +2023,13 @@ pub fn create_router(state: AppState) -> axum::Router {
         let catalog_router = {
             use crate::network::rest::canonical::catalog::{self, CatalogApiState};
 
-            let catalog_state = CatalogApiState::new(state.catalog_manager.clone());
+            let catalog_state = CatalogApiState::new(
+                state.catalog_manager.clone(),
+                state
+                    .query_adapter
+                    .as_ref()
+                    .and_then(|adapter| adapter.ddl_service().cloned()),
+            );
             catalog::configure_routes().with_state(catalog_state)
         };
         // Nested under /api/v2 (the sole canonical prefix, SUPPORTED_SURFACE):

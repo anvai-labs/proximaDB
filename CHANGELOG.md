@@ -106,6 +106,22 @@ and the compaction keeps every input. A wrong byte in the stored vectors, a head
 footer is still not noticed (TD-SEGSUM-1), and there is no command yet that reads the rest of
 a damaged segment (TD-SEGREPAIR-1).
 
+**Breaking (schemas and table names):** a schema now lies below its tenant, the default tenant's
+`public` included, so no name of one tenant is the key of another's table. The data format is 8: a
+data directory written by an earlier development build is refused at the start, and nothing in it is
+changed. Export the data with the build that wrote it, then start with an empty directory and load it
+again.
+
+**Fixed (pgwire, schemas and table names):** tables of one name in several schemas are several
+tables, in every statement. `CREATE SCHEMA` and `DROP SCHEMA` answer as PostgreSQL 19 does,
+`CASCADE` drops each table as `DROP TABLE` does, `ALTER TABLE ... RENAME TO` renames, and a name
+in quotes is exact. A relation is found in the catalog or the document store, never by what its
+name begins with: a `SELECT` of a `graph_`, `log_` or `doc_` name that neither knows answers
+`42P01`. `DROP TABLE a, b` is still refused (`0A000`). What still differs from PostgreSQL,
+including that a name keeps the case it was created with, is listed in TD-PGSCHEMA-1. Once a
+table is published, a join or a subquery over it and a table whose name differs only in case can
+answer `0A000` (TD-OLAP-18).
+
 **Fixed (pgwire, tables made with `USING DOCUMENT`):** a `SELECT` of such a table reached the
 document reader only when its text had a JSON path. `SELECT * FROM notes` and
 `SELECT * FROM notes WHERE id = 'a'` answered `42P01`, "Table 'notes' does not exist". They are

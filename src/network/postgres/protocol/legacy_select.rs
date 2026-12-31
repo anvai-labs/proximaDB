@@ -149,11 +149,20 @@ impl LegacySelect {
         if is_unquoted_only(name) {
             return Some(Err("FROM ONLY"));
         }
+        // [`SqlName`]'s text form: a quoted part keeps its quotes, so that the
+        // reader names the table exactly what the statement wrote.
+        let spelled: Option<Vec<String>> = name
+            .0
+            .iter()
+            .map(|part| {
+                part.as_ident().map(|ident| match ident.quote_style {
+                    Some(_) => format!("\"{}\"", ident.value.replace('"', "\"\"")),
+                    None => ident.value.clone(),
+                })
+            })
+            .collect();
         Some(
-            name.0
-                .iter()
-                .map(|part| part.as_ident().map(|ident| ident.value.as_str()))
-                .collect::<Option<Vec<_>>>()
+            spelled
                 .map(|parts| Some(parts.join(".")))
                 .ok_or("a computed table name"),
         )
@@ -198,11 +207,24 @@ impl LegacySelect {
         {
             return Err(LegacySelectUnsupported("joins or column renaming in FROM").into());
         }
-        if name.0.iter().any(|part| {
-            part.as_ident()
-                .is_none_or(|ident| ident.value.contains('.'))
-        }) {
-            return Err(LegacySelectUnsupported("this relation name").into());
+        // A quoted identifier may hold a dot (`FROM "Shop.solo"`): it is one
+        // name, which the resolver reads from the text form that
+        // [`Self::source_table`] gives it. A name of several parts is the
+        // resolver's to answer too (another database, too many parts).
+        // The search has declined the statement, and nothing here evaluates the
+        // operator (TD-PGVEC-1).
+        let has_distance = visit_expressions(query, |expr| {
+            match crate::network::postgres::relational_pipeline::pgvector_distance_expr(expr) {
+                Some(_) => ControlFlow::Break(()),
+                None => ControlFlow::Continue(()),
+            }
+        });
+        if has_distance.is_break() {
+            return Err(LegacySelectUnsupported(
+                "a vector distance outside a nearest-neighbour search: project the distance \
+                 itself and ORDER BY it, ascending, by its operator, alias or position",
+            )
+            .into());
         }
         // List every AST field so a parser upgrade cannot silently admit a
         // clause the record reader does not execute.
@@ -565,7 +587,7 @@ mod tests {
         let quoted = r#"SELECT id FROM "ONLY" AS t"#;
         assert_eq!(
             LegacySelect::source_table(quoted),
-            Some(Ok(Some("ONLY".to_string())))
+            Some(Ok(Some("\"ONLY\"".to_string())))
         );
         assert!(LegacySelect::parse(quoted).is_ok());
         assert!(LegacySelect::has_only_source(

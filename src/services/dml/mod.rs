@@ -69,8 +69,7 @@ use crate::query::table_write_executor::{
 };
 use crate::query::table_write_plan::{
     ConflictPolicy, CopyIntoPlan, DistributionMode, DmlWritePlanRequest, DmlWritePlanner,
-    LogicalTableRef, ReadSource, RoutedExecutionPlan, TableWriteRouteExplanation,
-    WriteIntentOverrides, WriteMode,
+    ReadSource, RoutedExecutionPlan, TableWriteRouteExplanation, WriteIntentOverrides, WriteMode,
 };
 use crate::services::layer_a_snapshot::LayerARowAccess;
 use crate::services::operations::VectorOps;
@@ -88,6 +87,7 @@ use crate::services::{
 use crate::storage::tenant::context::TenantContext;
 use crate::storage::trait_components::path_resolver::DrPathBuilder;
 use proximadb_catalog::TableIdentifier;
+use proximadb_catalog::sql_name::SqlName;
 use proximadb_catalog::table_properties::is_collection;
 use proximadb_data_model::numeric_order::DecimalRef;
 use proximadb_data_model::value_order::order_within_kind;
@@ -698,14 +698,14 @@ impl DmlStatement {
     }
 
     /// Return the logical target table for all DML variants.
-    pub fn target_table_name(&self) -> &str {
+    pub fn target_table_name(&self) -> std::borrow::Cow<'_, str> {
         match self {
             Self::Insert { table_name, .. }
             | Self::Update { table_name, .. }
             | Self::Delete { table_name, .. }
-            | Self::Upsert { table_name, .. } => table_name,
+            | Self::Upsert { table_name, .. } => table_name.into(),
             Self::InsertSelect { plan, .. } | Self::InsertOverwrite { plan, .. } => {
-                &plan.target.name
+                plan.target.to_string().into()
             }
         }
     }
@@ -751,7 +751,8 @@ impl ReturningItem {
         use sqlparser::ast::{
             Expr as SqlExpr, Ident, ObjectNamePart, SelectItem, SelectItemQualifiedWildcardKind,
         };
-        let target = target.rsplit('.').next().unwrap_or(target);
+        let parsed = proximadb_catalog::sql_name::SqlName::parse(target)?;
+        let target = parsed.table().text.as_str();
         let names_target = |ident: &Ident| ident.value.eq_ignore_ascii_case(target);
         // PostgreSQL folds an unquoted identifier to lowercase; a quoted one
         // keeps its spelling.
@@ -1460,18 +1461,19 @@ impl ParentTableResolver for CatalogManagerParentResolver {
     async fn resolve_parent_table(
         &self,
         references_table: &str,
+        references_object_id: Option<u64>,
         tenant: Option<&str>,
     ) -> Result<Option<ResolvedParentTable>> {
-        let (parent_catalog, parent_table_id) = self
+        let referenced = self
             .catalog_manager
-            .resolve_table_scoped(references_table, tenant)
+            .referenced_table(references_table, references_object_id, tenant)
             .await
             .map_err(|err| {
                 anyhow!("FOREIGN KEY references table '{references_table}' which cannot be resolved: {err}")
             })?;
-        if !parent_catalog.table_exists(&parent_table_id).await? {
+        let Some((parent_catalog, parent_table_id)) = referenced else {
             return Ok(None);
-        }
+        };
         let schema = parent_catalog.get_table(&parent_table_id).await?;
         Ok(Some(ResolvedParentTable {
             schema,
@@ -1868,6 +1870,7 @@ async fn child_references(
             let proximadb_catalog::ColumnConstraint::ForeignKey {
                 columns,
                 references_table,
+                references_object_id,
                 references_columns,
                 on_delete,
                 on_update,
@@ -1880,8 +1883,8 @@ async fn child_references(
             }
             // Does this FK reference `parent_id`? Resolve under the SAME
             // tenant scope so cross-tenant FKs never match.
-            let Ok((_, referenced_id)) = catalog_manager
-                .resolve_table_scoped(references_table, tenant)
+            let Ok(Some((_, referenced_id))) = catalog_manager
+                .referenced_table(references_table, *references_object_id, tenant)
                 .await
             else {
                 continue;
@@ -3192,9 +3195,10 @@ impl DmlService {
         sql_name: &str,
         tenant: Option<&str>,
     ) -> Result<CatalogTableSchema> {
+        let exact = SqlName::parse(sql_name)?.into_exact().to_string();
         let (catalog, table_id) = self
             .catalog_manager
-            .resolve_table_scoped_exact(sql_name, tenant)
+            .resolve_table_scoped(&exact, tenant)
             .await?;
         catalog.get_table(&table_id).await
     }
@@ -5321,6 +5325,19 @@ impl DmlService {
         Ok((table_schema, table_id_name, full_selected))
     }
 
+    /// Whether `table_name` is a table or collection that `tenant` can name.
+    pub async fn table_exists(&self, table_name: &str, tenant: Option<&str>) -> Result<bool> {
+        let resolved = self
+            .catalog_manager
+            .resolve_table_scoped(table_name, tenant)
+            .await;
+        match resolved {
+            Ok((catalog, table_id)) => catalog.table_exists(&table_id).await,
+            Err(error) if proximadb_catalog::TableNotVisible::is(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn resolve_select_table(
         &self,
         table_name: &str,
@@ -5332,7 +5349,10 @@ impl DmlService {
             .await?;
 
         if !catalog.table_exists(&table_id).await? {
-            return Err(anyhow!("Table '{table_name}' does not exist"));
+            return Err(anyhow!(
+                "Table '{}' does not exist",
+                table_name.replace('"', "")
+            ));
         }
 
         Ok((catalog.get_table(&table_id).await?, table_id.name.clone()))
@@ -5497,7 +5517,7 @@ impl DmlService {
                 values,
             } => {
                 let row_count = values.len() as u64;
-                let plan = CopyIntoPlan::insert_select(LogicalTableRef::new(&table_name), "VALUES");
+                let plan = CopyIntoPlan::insert_select(SqlName::parse(&table_name)?, "VALUES");
                 let mut overrides = write_intent_overrides.cloned().unwrap_or_default();
                 overrides.row_count_hint = Some(row_count);
                 let plan = CopyIntoPlan {
@@ -5525,7 +5545,7 @@ impl DmlService {
                 overrides.row_count_hint = Some(row_count);
                 let plan = CopyIntoPlan {
                     source: ReadSource::QuerySql("VALUES".to_string()),
-                    target: LogicalTableRef::new(&table_name),
+                    target: SqlName::parse(&table_name)?,
                     write_mode: WriteMode::Upsert,
                     conflict_policy: ConflictPolicy::Upsert,
                     distribution: DistributionMode::Auto,
@@ -5543,7 +5563,7 @@ impl DmlService {
             DmlStatement::Update { table_name, .. } => {
                 let plan = CopyIntoPlan {
                     source: ReadSource::QuerySql("UPDATE".to_string()),
-                    target: LogicalTableRef::new(&table_name),
+                    target: SqlName::parse(&table_name)?,
                     write_mode: WriteMode::Upsert,
                     conflict_policy: ConflictPolicy::Upsert,
                     distribution: DistributionMode::Auto,
@@ -5561,7 +5581,7 @@ impl DmlService {
             DmlStatement::Delete { table_name, .. } => {
                 let plan = CopyIntoPlan {
                     source: ReadSource::QuerySql("DELETE".to_string()),
-                    target: LogicalTableRef::new(&table_name),
+                    target: SqlName::parse(&table_name)?,
                     write_mode: WriteMode::Append,
                     conflict_policy: ConflictPolicy::Error,
                     distribution: DistributionMode::Auto,
@@ -5595,7 +5615,7 @@ impl DmlService {
         }
         let (table_schema, target_stats) = self
             .resolve_table_metadata(
-                &plan.target.qualified_name(),
+                &plan.target.to_string(),
                 tenant_context.map(|tc| tc.tenant_id.as_str()),
             )
             .await?;
@@ -5617,7 +5637,7 @@ impl DmlService {
         let (_catalog, target_table_id) = self
             .catalog_manager
             .resolve_table_scoped(
-                &plan.target.qualified_name(),
+                &plan.target.to_string(),
                 tenant_context.map(|tc| tc.tenant_id.as_str()),
             )
             .await?;
@@ -5642,7 +5662,7 @@ impl DmlService {
         // parts; review finding 1). Tenant-scoped like the write itself.
         let parent_has_deletes = self
             .published_parent_has_deletes(
-                &plan.target.qualified_name(),
+                &plan.target.to_string(),
                 tenant_context.map(|tc| tc.tenant_id.as_str()),
             )
             .await;
@@ -5668,7 +5688,7 @@ impl DmlService {
             let guard = materialize_stream::publish_lock(&target_table_id).await;
             if self
                 .published_parent_has_deletes(
-                    &plan.target.qualified_name(),
+                    &plan.target.to_string(),
                     tenant_context.map(|tc| tc.tenant_id.as_str()),
                 )
                 .await
@@ -5707,7 +5727,7 @@ impl DmlService {
         if routed.write_lane_decision.lane == WriteLane::BulkAppendCommit
             && let Some(prefix) = self
                 .resolve_warehouse_object_prefix(
-                    &plan.target.qualified_name(),
+                    &plan.target.to_string(),
                     tenant_context.map(|tc| tc.tenant_id.as_str()),
                     table_schema.object_id,
                 )
@@ -5741,7 +5761,7 @@ impl DmlService {
                 // After the write: the new row count, and the corpus version
                 // that retires plans cached for the old one.
                 self.bump_row_count_stats(
-                    &plan.target.qualified_name(),
+                    &plan.target.to_string(),
                     tenant_context.map(|tc| tc.tenant_id.as_str()),
                     execution.rows_written as i64,
                 )
@@ -5842,7 +5862,7 @@ impl DmlService {
         write_intent_overrides: Option<&WriteIntentOverrides>,
         tenant: Option<&str>,
     ) -> Result<RoutedExecutionPlan> {
-        let target_table_name = plan.target.qualified_name();
+        let target_table_name = plan.target.to_string();
         // Route/EXPLAIN planning resolves within the caller's tenant (round 3,
         // L7) — the same scope the execution path `plan_table_write` uses, so
         // EXPLAIN never discloses another tenant's table.
@@ -6724,7 +6744,7 @@ impl DmlService {
             return Ok(None);
         };
 
-        let source_table_name = table.qualified_name();
+        let source_table_name = table.to_string();
         // Resolve the SELECT source within the tenant scope (TD-064/TD-113) so a
         // tenant reads its own source table, not the default namespace's.
         let (catalog, table_id) = self
@@ -7121,7 +7141,10 @@ impl DmlService {
             .resolve_table_scoped(table_name, tenant_context.map(|t| t.tenant_id.as_str()))
             .await?;
         if !catalog.table_exists(&table_id).await? {
-            return Err(anyhow!("Table '{table_name}' does not exist"));
+            return Err(anyhow!(
+                "Table '{}' does not exist",
+                table_name.replace('"', "")
+            ));
         }
         Ok((catalog, table_id))
     }
@@ -7508,8 +7531,12 @@ impl DmlService {
             // deletes on a displaced pod stay uncounted no-ops (#2275
             // review, finding 2).
             if let Some(lease) = &self.publish_lease {
+                let leased = self
+                    .catalog_manager
+                    .collection_name_of(table_name, tenant_id);
+                let leased = leased.await;
                 lease
-                    .check("live delete", tenant_id, table_name)
+                    .check("live delete", tenant_id, &leased)
                     .await
                     .map_err(|e| anyhow!("live delete: the publish lease refused: {e:#}"))?;
             }
@@ -7687,8 +7714,12 @@ impl DmlService {
             // check orphans that Puffin — the contract's accepted "crash
             // mid-phase 3" posture.
             if let Some(lease) = &self.publish_lease {
+                let leased = self
+                    .catalog_manager
+                    .collection_name_of(table_name, tenant_id);
+                let leased = leased.await;
                 lease
-                    .check("live delete", tenant_id, table_name)
+                    .check("live delete", tenant_id, &leased)
                     .await
                     .map_err(|e| anyhow!("live delete: the publish lease refused: {e:#}"))?;
             }
@@ -11118,6 +11149,7 @@ impl DmlService {
             let proximadb_catalog::ColumnConstraint::ForeignKey {
                 columns,
                 references_table,
+                references_object_id,
                 references_columns,
                 ..
             } = constraint
@@ -11135,9 +11167,13 @@ impl DmlService {
             }
             let fk_columns = columns;
 
-            let (parent_catalog, parent_table_id) = self
+            let Some((parent_catalog, parent_table_id)) = self
                 .catalog_manager
-                .resolve_table_scoped(references_table, tenant_context.map(|t| t.tenant_id.as_str()))
+                .referenced_table(
+                    references_table,
+                    *references_object_id,
+                    tenant_context.map(|t| t.tenant_id.as_str()),
+                )
                 .await
                 .map_err(|err| {
                     anyhow!(
@@ -11146,15 +11182,10 @@ impl DmlService {
                         table_schema.name,
                         references_table
                     )
-                })?;
-            if !parent_catalog.table_exists(&parent_table_id).await? {
-                return Err(anyhow!(
-                    "FOREIGN KEY ({}) on table '{}' references missing table '{}'",
-                    fk_columns.join(", "),
-                    table_schema.name,
-                    references_table
-                ));
-            }
+                })?
+            else {
+                return Err(crate::services::referential::missing_parent(references_table));
+            };
             let parent_schema = parent_catalog.get_table(&parent_table_id).await?;
             // TD-RELIDEQ-2: the referenced columns must be the parent's
             // DECLARED primary key (the row oid) or one of its UNIQUE sets

@@ -4,6 +4,7 @@ use super::admission::parse_admitted;
 use crate::core::pg_numeric::{PgNumeric, float4_digits, float8_digits};
 use anyhow::{Result, anyhow};
 use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
+use proximadb_catalog::sql_name::{Part, SqlName};
 use sqlparser::ast::{
     BinaryOperator, ConflictTarget, CreateTableOptions, Cte as SqlCte, Expr as SqlExpr,
     FunctionArg, FunctionArgExpr, GroupByExpr, Join as SqlJoin, JoinConstraint, JoinOperator,
@@ -23,8 +24,7 @@ use crate::services::dml::{
 };
 
 use crate::query::table_write_plan::{
-    ConflictPolicy, CopyIntoPlan, DistributionMode, LogicalTableRef, ReadSource, SnapshotRef,
-    WriteMode,
+    ConflictPolicy, CopyIntoPlan, DistributionMode, ReadSource, SnapshotRef, WriteMode,
 };
 
 use crate::query::ast::{
@@ -1618,10 +1618,10 @@ impl SqlFrontendParser {
         // The target table, and the name `RETURNING` qualifies its columns by.
         let target = |factor: &TableFactor| match factor {
             TableFactor::Table { name, alias, .. } => {
-                let table = unquote_object_name(&name.to_string());
+                let table = table_name(name).ok()?;
                 let qualifier = alias
                     .as_ref()
-                    .map_or_else(|| table.clone(), |alias| alias.name.value.clone());
+                    .map_or_else(|| spelled(&table), |alias| alias.name.value.clone());
                 Some((table, qualifier))
             }
             _ => None,
@@ -1629,8 +1629,8 @@ impl SqlFrontendParser {
         let ((table, qualifier), returning): ((String, String), &Option<Vec<SelectItem>>) =
             match statement {
                 Statement::Insert(insert) => {
-                    let table = unquote_object_name(&insert.table.to_string());
-                    ((table.clone(), table), &insert.returning)
+                    let table = insert_target(insert)?;
+                    ((table.clone(), spelled(&table)), &insert.returning)
                 }
                 Statement::Update(update) => (
                     target(&update.table.relation)
@@ -1738,7 +1738,7 @@ impl SqlFrontendParser {
     /// Convert INSERT statement to DmlStatement
     fn convert_insert(&self, insert: &sqlparser::ast::Insert) -> Result<DmlStatement> {
         // Get table name
-        let table_name = unquote_object_name(&insert.table.to_string());
+        let table_name = insert_target(insert)?;
 
         // Get column names
         let columns: Vec<String> = insert
@@ -1757,7 +1757,7 @@ impl SqlFrontendParser {
                     "INSERT ... SELECT with ON CONFLICT is not supported yet"
                 ));
             }
-            let target = LogicalTableRef::new(table_name.clone());
+            let target = SqlName::parse(&table_name)?;
             let source = self
                 .simple_catalog_table_source(source)
                 .unwrap_or_else(|| ReadSource::QuerySql(source.to_string()));
@@ -1792,11 +1792,8 @@ impl SqlFrontendParser {
             // is still a parse error, tracked in TD-DML-3).
             let target_qualifier = match &insert.table_alias {
                 Some(alias) => unquote_identifier_text(&alias.alias.to_string()),
-                None => table_name
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(table_name.as_str())
-                    .to_string(),
+                // The table part of the name, without the quotes it was written in.
+                None => SqlName::parse(&table_name)?.table().text.clone(),
             };
             let on_conflict = self.convert_insert_conflict_clause(on_insert, target_qualifier)?;
             return Ok(DmlStatement::Upsert {
@@ -1900,16 +1897,8 @@ impl SqlFrontendParser {
             return None;
         }
 
-        let mut parts = unquote_object_name(&name.to_string())
-            .split('.')
-            .map(|part| part.to_string())
-            .collect::<Vec<_>>();
-        let table_name = parts.pop()?;
         Some(ReadSource::CatalogTable {
-            table: LogicalTableRef {
-                namespace: parts,
-                name: table_name,
-            },
+            table: sql_name(name).ok()?,
             snapshot: SnapshotRef::Latest,
         })
     }
@@ -1953,7 +1942,7 @@ impl SqlFrontendParser {
                             .collect(),
                     ),
                     Some(ConflictTarget::OnConstraint(name)) => {
-                        OnConflictTarget::Constraint(unquote_object_name(&name.to_string()))
+                        OnConflictTarget::Constraint(spelled(&name.to_string()))
                     }
                     None => OnConflictTarget::AnyUnique,
                 };
@@ -2854,7 +2843,7 @@ impl SqlFrontendParser {
     ) -> Result<DmlStatement> {
         // Get table name
         let table_name = match &table.relation {
-            TableFactor::Table { name, .. } => unquote_object_name(&name.to_string()),
+            TableFactor::Table { name, .. } => table_name(name)?,
             _ => return Err(anyhow!("UPDATE requires a table name")),
         };
 
@@ -2952,7 +2941,7 @@ impl SqlFrontendParser {
             FromTable::WithFromKeyword(tables) => {
                 if let Some(first) = tables.first() {
                     match &first.relation {
-                        TableFactor::Table { name, .. } => unquote_object_name(&name.to_string()),
+                        TableFactor::Table { name, .. } => table_name(name)?,
                         _ => return Err(anyhow!("DELETE requires a table name")),
                     }
                 } else {
@@ -2962,7 +2951,7 @@ impl SqlFrontendParser {
             FromTable::WithoutKeyword(tables) => {
                 if let Some(first) = tables.first() {
                     match &first.relation {
-                        TableFactor::Table { name, .. } => unquote_object_name(&name.to_string()),
+                        TableFactor::Table { name, .. } => table_name(name)?,
                         _ => return Err(anyhow!("DELETE requires a table name")),
                     }
                 } else {
@@ -4557,7 +4546,7 @@ mod tests {
                 table_name,
                 changes,
             } => {
-                assert_eq!(table_name, "Tenant One.Event Store");
+                assert_eq!(table_name, "\"Tenant One\".\"Event Store\"");
                 assert_eq!(changes.len(), 1);
                 match &changes[0] {
                     AlterTableChange::ChangeType {
@@ -4586,7 +4575,7 @@ mod tests {
                 table_name,
                 changes,
             } => {
-                assert_eq!(table_name, "Tenant One.Event Store");
+                assert_eq!(table_name, "\"Tenant One\".\"Event Store\"");
                 assert_eq!(changes.len(), 1);
                 match &changes[0] {
                     AlterTableChange::RenameColumn { old_name, new_name } => {
@@ -4612,7 +4601,7 @@ mod tests {
                 table_name,
                 changes,
             } => {
-                assert_eq!(table_name, "Tenant One.Event Store");
+                assert_eq!(table_name, "\"Tenant One\".\"Event Store\"");
                 assert_eq!(changes.len(), 1);
                 match &changes[0] {
                     AlterTableChange::AddConstraint {
@@ -4657,7 +4646,7 @@ mod tests {
                 table_name,
                 changes,
             } => {
-                assert_eq!(table_name, "Tenant One.Event Store");
+                assert_eq!(table_name, "\"Tenant One\".\"Event Store\"");
                 assert_eq!(changes.len(), 1);
                 match &changes[0] {
                     AlterTableChange::DropConstraint { constraint_name } => {
@@ -4748,7 +4737,7 @@ mod tests {
             ..
         } = statement
         {
-            assert_eq!(table_name, "agent_store");
+            assert_eq!(table_name, "\"agent_store\"");
             assert!(if_not_exists);
             assert_eq!(
                 properties.get("storage_engine").map(String::as_str),
@@ -4879,7 +4868,7 @@ mod tests {
                 columns,
                 values,
             } => {
-                assert_eq!(table_name, "agent_store");
+                assert_eq!(table_name, "\"agent_store\"");
                 assert_eq!(columns, vec!["record_id", "payload", "embedding"]);
                 assert_eq!(values.len(), 2);
                 assert!(matches!(values[0][1], SqlValueLiteral::String(_)));
@@ -4912,7 +4901,7 @@ mod tests {
                 on_conflict,
                 ..
             } => {
-                assert_eq!(table_name, "agent_store");
+                assert_eq!(table_name, "\"agent_store\"");
                 assert_eq!(columns, vec!["record_id", "payload", "embedding"]);
                 assert_eq!(
                     on_conflict.target,
@@ -4977,7 +4966,7 @@ mod tests {
         match statement {
             DmlStatement::InsertSelect { plan, columns } => {
                 assert_eq!(columns, vec!["id", "payload"]);
-                assert_eq!(plan.target.name, "facts");
+                assert_eq!(plan.target.to_string(), "facts");
                 assert!(matches!(
                     plan.write_mode,
                     crate::query::table_write_plan::WriteMode::Append
@@ -5005,14 +4994,13 @@ mod tests {
         match statement {
             DmlStatement::InsertSelect { plan, columns } => {
                 assert!(columns.is_empty());
-                assert_eq!(plan.target.name, "facts");
+                assert_eq!(plan.target.to_string(), "facts");
                 match plan.source {
                     crate::query::table_write_plan::ReadSource::CatalogTable {
                         table,
                         snapshot,
                     } => {
-                        assert_eq!(table.name, "staging");
-                        assert!(table.namespace.is_empty());
+                        assert_eq!(table.to_string(), "staging");
                         assert!(matches!(
                             snapshot,
                             crate::query::table_write_plan::SnapshotRef::Latest
@@ -5037,7 +5025,7 @@ mod tests {
         match statement {
             DmlStatement::InsertOverwrite { plan, columns } => {
                 assert!(columns.is_empty());
-                assert_eq!(plan.target.name, "facts");
+                assert_eq!(plan.target.to_string(), "facts");
                 assert!(matches!(
                     plan.write_mode,
                     crate::query::table_write_plan::WriteMode::OverwriteTable
@@ -5067,7 +5055,7 @@ mod tests {
                 assignments,
                 where_clause: Some(where_clause),
             } => {
-                assert_eq!(table_name, "agent_store");
+                assert_eq!(table_name, "\"agent_store\"");
                 assert_eq!(assignments.len(), 2);
                 assert_eq!(assignments[0].0, "payload");
                 assert!(matches!(assignments[0].1, SqlValueLiteral::String(_)));
@@ -5128,7 +5116,7 @@ mod tests {
 
         match statement {
             DmlStatement::Delete { table_name, .. } => {
-                assert_eq!(table_name, "agent_store");
+                assert_eq!(table_name, "\"agent_store\"");
             }
             other => panic!("expected delete statement, got {other:?}"),
         }
@@ -6274,7 +6262,7 @@ mod tests {
             (
                 "CREATE INDEX IF NOT EXISTS \"Payload Index\" ON \"Tenant One\".\"Event Store\" (\"Payload Field\");",
                 "Payload Index",
-                "Tenant One.Event Store",
+                "\"Tenant One\".\"Event Store\"",
                 vec!["Payload Field".to_string()],
                 true,
             ),
@@ -6359,7 +6347,7 @@ mod tests {
             ("DROP TABLE demo;", "demo", false, false),
             (
                 "DROP TABLE IF EXISTS \"Tenant One\".\"Event Store\";",
-                "Tenant One.Event Store",
+                "\"Tenant One\".\"Event Store\"",
                 true,
                 false,
             ),
@@ -6373,7 +6361,6 @@ mod tests {
 
             if let DdlStatement::DropTable {
                 table_name,
-                exact_name,
                 if_exists,
                 purge,
             } = statement
@@ -6387,7 +6374,6 @@ mod tests {
                     "IF EXISTS mismatch for `{sql}`"
                 );
                 assert_eq!(purge, expected_purge, "PURGE mismatch for `{sql}`");
-                assert_eq!(exact_name, sql.contains('"'), "`{sql}`");
             } else {
                 panic!("expected drop table statement");
             }
@@ -6395,94 +6381,61 @@ mod tests {
     }
 
     #[test]
-    fn parse_ddl_create_namespace_routes_through_pre_parser() {
+    fn schemas_and_namespaces_are_created_and_dropped_by_the_same_statements() {
         let parser = SqlFrontendParser::new();
-
-        let cases = [
-            ("CREATE NAMESPACE analytics", vec!["analytics"], false),
+        let read = |sql: &str| match parser.parse_ddl(sql) {
+            Ok(Some(DdlStatement::CreateNamespace {
+                namespace,
+                if_not_exists,
+                ..
+            })) => {
+                let name = SqlName::new(namespace).expect("a name");
+                format!("create {name} {if_not_exists}")
+            }
+            Ok(Some(DdlStatement::DropNamespace {
+                namespaces,
+                if_exists,
+                cascade,
+            })) => {
+                let names: Vec<_> = namespaces
+                    .into_iter()
+                    .map(|name| SqlName::new(name).expect("a name").to_string())
+                    .collect();
+                format!("drop {} {if_exists} {cascade}", names.join(" "))
+            }
+            Ok(other) => panic!("{sql}: {other:?}"),
+            Err(error) => error.to_string().chars().take(5).collect(),
+        };
+        for (sql, expected) in [
+            ("CREATE NAMESPACE analytics", "create analytics false"),
             (
                 "CREATE NAMESPACE IF NOT EXISTS acmecorp.analytics;",
-                vec!["acmecorp", "analytics"],
-                true,
+                "create acmecorp.analytics true",
             ),
             (
-                "create namespace if not exists \"Tenant One\".\"Event Store\"",
-                vec!["Tenant One", "Event Store"],
-                true,
+                r#"create namespace if not exists "Tenant One"."Event Store""#,
+                r#"create "Tenant One"."Event Store" true"#,
             ),
-        ];
-
-        for (sql, expected_namespace, expected_if_not_exists) in cases {
-            let statement = parser
-                .parse_ddl(sql)
-                .unwrap_or_else(|e| panic!("parse failed for `{sql}`: {e}"))
-                .expect("expected create namespace ddl");
-
-            match statement {
-                DdlStatement::CreateNamespace {
-                    namespace,
-                    if_not_exists,
-                    properties,
-                } => {
-                    assert_eq!(
-                        namespace, expected_namespace,
-                        "namespace mismatch for `{sql}`"
-                    );
-                    assert_eq!(
-                        if_not_exists, expected_if_not_exists,
-                        "IF NOT EXISTS mismatch for `{sql}`"
-                    );
-                    assert!(properties.is_empty());
-                }
-                other => panic!("expected CreateNamespace for `{sql}`, got {:?}", other),
-            }
-        }
-    }
-
-    #[test]
-    fn parse_ddl_drop_namespace_routes_through_pre_parser() {
-        let parser = SqlFrontendParser::new();
-
-        let cases = [
-            ("DROP NAMESPACE analytics", vec!["analytics"], false, false),
+            ("CREATE SCHEMA Shop", "create Shop false"),
+            (
+                r#"CREATE SCHEMA IF NOT EXISTS "a.b""#,
+                r#"create "a.b" true"#,
+            ),
+            ("CREATE SCHEMA a.b", "42601"),
+            ("CREATE SCHEMA shop AUTHORIZATION joe", "0A000"),
+            ("DROP NAMESPACE analytics", "drop analytics false false"),
             (
                 "DROP NAMESPACE IF EXISTS acmecorp.analytics CASCADE;",
-                vec!["acmecorp", "analytics"],
-                true,
-                true,
+                "drop acmecorp.analytics true true",
             ),
             (
-                "drop namespace if exists \"Tenant One\".\"Event Store\" restrict",
-                vec!["Tenant One", "Event Store"],
-                true,
-                false,
+                r#"drop schema if exists shop, "Shop" cascade"#,
+                r#"drop shop "Shop" true true"#,
             ),
-        ];
-
-        for (sql, expected_namespace, expected_if_exists, expected_cascade) in cases {
-            let statement = parser
-                .parse_ddl(sql)
-                .unwrap_or_else(|e| panic!("parse failed for `{sql}`: {e}"))
-                .expect("expected drop namespace ddl");
-
-            match statement {
-                DdlStatement::DropNamespace {
-                    namespace,
-                    if_exists,
-                    cascade,
-                } => {
-                    assert_eq!(
-                        namespace, expected_namespace,
-                        "namespace mismatch for `{sql}`"
-                    );
-                    assert_eq!(
-                        if_exists, expected_if_exists,
-                        "IF EXISTS mismatch for `{sql}`"
-                    );
-                    assert_eq!(cascade, expected_cascade, "CASCADE mismatch for `{sql}`");
-                }
-                other => panic!("expected DropNamespace for `{sql}`, got {:?}", other),
-            }
+            ("DROP SCHEMA shop RESTRICT", "drop shop false false"),
+            ("DROP SCHEMA a.b", "42601"),
+        ] {
+            assert_eq!(read(sql), expected, "{sql}");
         }
     }
 
@@ -6492,11 +6445,11 @@ mod tests {
 
         for (sql, expect_full, expect_name) in [
             ("COMPACT TABLE inv", false, "inv"),
-            ("compact table \"inv\";", false, "inv"),
+            ("compact table \"inv\";", false, "\"inv\""),
             (
                 "COMPACT TABLE \"Tenant One\".\"Event Store\" FULL",
                 true,
-                "Tenant One.Event Store",
+                "\"Tenant One\".\"Event Store\"",
             ),
             ("COMPACT TABLE events FULL", true, "events"),
         ] {
@@ -6546,9 +6499,11 @@ mod tests {
             match statement {
                 DdlStatement::MaterializeTable { name } => {
                     let expected = if sql.contains("Tenant One") {
-                        "Tenant One.Event Store"
+                        "\"Tenant One\".\"Event Store\""
                     } else if sql.contains("tenant.with.dot") {
-                        "tenant.with.dot.events.with.dot"
+                        "\"tenant.with.dot\".\"events.with.dot\""
+                    } else if sql.contains("\"inv\"") {
+                        "\"inv\""
                     } else {
                         "inv"
                     };
@@ -6581,7 +6536,7 @@ mod tests {
             (
                 "DROP INDEX IF EXISTS \"Payload Index\" ON \"Tenant One\".\"Event Store\";",
                 "Payload Index",
-                "Tenant One.Event Store",
+                "\"Tenant One\".\"Event Store\"",
                 true,
             ),
         ];
@@ -6701,13 +6656,13 @@ mod tests {
             ),
             (
                 "ALTER TABLE \"Tenant One\".\"Event Store\" PROMOTE PROPS KEY payload TYPE JSONB",
-                "Tenant One.Event Store",
+                "\"Tenant One\".\"Event Store\"",
                 "payload",
                 "Jsonb",
             ),
             (
                 "ALTER TABLE \"tenant.with.dot\".\"events.with.dot\" PROMOTE PROPS KEY payload TYPE JSONB",
-                "tenant.with.dot.events.with.dot",
+                "\"tenant.with.dot\".\"events.with.dot\"",
                 "payload",
                 "Jsonb",
             ),
@@ -6859,13 +6814,9 @@ impl SqlFrontendParser {
         if let Some(result) = try_parse_create_function(sql)? {
             return Ok(Some(result));
         }
-        // Pattern: CREATE NAMESPACE [IF NOT EXISTS] <qualified_namespace>
-        if let Some(result) = try_parse_create_namespace(sql)? {
-            return Ok(Some(result));
-        }
-        // Pattern: DROP NAMESPACE [IF EXISTS] <qualified_namespace> [CASCADE|RESTRICT]
-        if let Some(result) = try_parse_drop_namespace(sql)? {
-            return Ok(Some(result));
+        // Pattern: CREATE | DROP NAMESPACE, which may name a namespace inside another
+        if let Some(sql) = namespace_as_schema(sql) {
+            return self.schema_ddl(&self.only_statement(&sql)?, true);
         }
         // Pattern: ALTER TABLE <name> MATERIALIZE (warehouse publish → Parquet-backed)
         if let Some(result) = self.try_parse_materialize_table(sql)? {
@@ -6905,7 +6856,7 @@ impl SqlFrontendParser {
         if tokens.len() == 4 && !full {
             return Ok(None);
         }
-        let name = unquote_object_name(&tokens[2]);
+        let name = SqlName::parse(&tokens[2])?.to_string();
         if name.is_empty() {
             return Ok(None);
         }
@@ -6934,7 +6885,7 @@ impl SqlFrontendParser {
             return Ok(None);
         }
 
-        let name = unquote_object_name(&tokens[2]);
+        let name = SqlName::parse(&tokens[2])?.to_string();
         if name.is_empty() {
             return Ok(None);
         }
@@ -6975,7 +6926,7 @@ impl SqlFrontendParser {
             return Ok(None);
         }
 
-        let table_name = unquote_object_name(&tokens[2]);
+        let table_name = SqlName::parse(&tokens[2])?.to_string();
         let key = unquote_identifier_text(&tokens[6]);
         // Remaining tokens after TYPE form the type string (e.g. "VARCHAR(255)").
         let type_str = tokens[8..].join(" ");
@@ -7006,14 +6957,61 @@ impl SqlFrontendParser {
         }))
     }
 
+    /// `CREATE SCHEMA` and `DROP SCHEMA`, `None` for any other statement. A schema has one
+    /// name; with `nested` it may lie in another.
+    fn schema_ddl(&self, statement: &Statement, nested: bool) -> Result<Option<DdlStatement>> {
+        use sqlparser::ast::{ObjectType, SchemaName};
+
+        let parts = |name: &sqlparser::ast::ObjectName| -> Result<Vec<Part>> {
+            let parts = sql_name(name)?.parts().to_vec();
+            if parts.len() > 1 && !nested {
+                return Err(anyhow!("42601: a schema has one name: {name}"));
+            }
+            Ok(parts)
+        };
+        match statement {
+            Statement::CreateSchema {
+                schema_name: SchemaName::Simple(name),
+                or_replace: false,
+                if_not_exists,
+                with: None,
+                options: None,
+                default_collate_spec: None,
+                clone: None,
+            } => Ok(Some(DdlStatement::CreateNamespace {
+                namespace: parts(name)?,
+                if_not_exists: *if_not_exists,
+                properties: HashMap::new(),
+            })),
+            Statement::CreateSchema { .. } => Err(anyhow!(
+                "0A000: CREATE SCHEMA takes a name and IF NOT EXISTS, nothing else"
+            )),
+            Statement::Drop {
+                object_type: ObjectType::Schema,
+                if_exists,
+                names,
+                cascade,
+                ..
+            } => Ok(Some(DdlStatement::DropNamespace {
+                namespaces: names.iter().map(parts).collect::<Result<_>>()?,
+                if_exists: *if_exists,
+                cascade: *cascade,
+            })),
+            _ => Ok(None),
+        }
+    }
+
     /// Try to convert a statement to DDL, returning None for non-DDL statements
     fn try_convert_ddl(&self, statement: &Statement) -> Result<Option<DdlStatement>> {
         use sqlparser::ast::{AlterTableOperation, ColumnOption, ObjectType as SqlObjectType};
 
+        if let Some(ddl) = self.schema_ddl(statement, false)? {
+            return Ok(Some(ddl));
+        }
         match statement {
             Statement::AlterTable(alter) => {
                 let (name, operations) = (&alter.name, &alter.operations);
-                let table_name = unquote_object_name(&name.to_string());
+                let table_name = table_name(name)?;
                 let mut changes = Vec::new();
 
                 for op in operations {
@@ -7165,6 +7163,19 @@ impl SqlFrontendParser {
                                 }
                             }
                         }
+                        AlterTableOperation::RenameTable {
+                            table_name: renamed_to,
+                        } => {
+                            // `ALTER TABLE t RENAME TO u`: the table keeps its schema.
+                            // `RENAME AS u` is MySQL's spelling of the same thing.
+                            let new_name = match renamed_to {
+                                sqlparser::ast::RenameTableNameKind::To(name)
+                                | sqlparser::ast::RenameTableNameKind::As(name) => name,
+                            };
+                            changes.push(AlterTableChange::RenameTable {
+                                new_name: self::table_name(new_name)?,
+                            });
+                        }
                         AlterTableOperation::SetOptionsParens { options } => {
                             // ALTER TABLE <name> SET (key = 'value', ...)
                             use sqlparser::ast::SqlOption as SqlOpt;
@@ -7211,7 +7222,7 @@ impl SqlFrontendParser {
                     ));
                 }
 
-                let table_name = unquote_object_name(&create_table.name.to_string());
+                let table_name = table_name(&create_table.name)?;
                 let if_not_exists = create_table.if_not_exists;
                 let mut columns = create_table
                     .columns
@@ -7248,7 +7259,7 @@ impl SqlFrontendParser {
                     .map(|name| name.to_string())
                     .ok_or_else(|| anyhow!("CREATE INDEX requires an index name"))?;
                 let index_name = unquote_identifier_text(&index_name);
-                let table_name = unquote_object_name(&create_index.table_name.to_string());
+                let table_name = table_name(&create_index.table_name)?;
                 let columns = create_index
                     .columns
                     .iter()
@@ -7277,15 +7288,9 @@ impl SqlFrontendParser {
                     let [name] = names.as_slice() else {
                         return Err(anyhow!("0A000: DROP TABLE takes one table"));
                     };
-                    let table_name = unquote_object_name(&name.to_string());
-                    let exact_name = name
-                        .0
-                        .iter()
-                        .filter_map(|part| part.as_ident())
-                        .any(|part| part.quote_style.is_some());
+                    let table_name = table_name(name)?;
                     Ok(Some(DdlStatement::DropTable {
                         table_name,
-                        exact_name,
                         if_exists: *if_exists,
                         purge: *purge,
                     }))
@@ -7296,11 +7301,10 @@ impl SqlFrontendParser {
                         .ok_or_else(|| anyhow!("DROP INDEX requires an index name"))?
                         .to_string();
                     let index_name = unquote_identifier_text(&index_name);
-                    let table_name = table
+                    let table = table
                         .as_ref()
-                        .map(|table_name| table_name.to_string())
                         .ok_or_else(|| anyhow!("DROP INDEX requires a table name"))?;
-                    let table_name = unquote_object_name(&table_name);
+                    let table_name = table_name(table)?;
 
                     Ok(Some(DdlStatement::DropIndex {
                         index_name,
@@ -7618,7 +7622,7 @@ fn apply_table_constraints(
 
                 table_constraints.push(TableConstraint::ForeignKey {
                     columns: fk_columns,
-                    references_table: unquote_object_name(&foreign_table.to_string()),
+                    references_table: table_name(foreign_table)?,
                     references_columns,
                     on_delete: on_delete.map(map_referential_action),
                     on_update: on_update.map(map_referential_action),
@@ -7675,16 +7679,42 @@ fn sql_option_value_to_string(value: &SqlExpr) -> String {
     }
 }
 
-pub fn unquote_object_name(value: &str) -> String {
-    parse_qualified_identifier_parts(value, "qualified identifier")
-        .map(|parts| parts.join("."))
-        .unwrap_or_else(|_| {
-            value
-                .split('.')
-                .map(unquote_identifier_text)
-                .collect::<Vec<_>>()
-                .join(".")
+/// The table that a parsed name names, with what was in quotes.
+fn sql_name(name: &sqlparser::ast::ObjectName) -> Result<SqlName> {
+    let part = |part: &sqlparser::ast::ObjectNamePart| {
+        let ident = part
+            .as_ident()
+            .ok_or_else(|| anyhow!("42601: improper name: {name}"))?;
+        Ok(Part {
+            text: ident.value.clone(),
+            quoted: ident.quote_style.is_some(),
         })
+    };
+    let parts = name.0.iter().map(part).collect::<Result<Vec<_>>>()?;
+    Ok(SqlName::new(parts)?)
+}
+
+/// [`sql_name`] as the text that the layers below read back.
+pub(crate) fn table_name(name: &sqlparser::ast::ObjectName) -> Result<String> {
+    Ok(sql_name(name)?.to_string())
+}
+
+fn insert_target(insert: &sqlparser::ast::Insert) -> Result<String> {
+    match &insert.table {
+        sqlparser::ast::TableObject::TableName(name) => table_name(name),
+        _ => Err(anyhow!("INSERT requires a table name")),
+    }
+}
+
+/// A name without its quotes, as a column's qualifier spells it.
+fn spelled(name: &str) -> String {
+    SqlName::parse(name).map_or_else(
+        |_| name.to_string(),
+        |name| {
+            let parts: Vec<_> = name.parts().iter().map(|part| part.text.as_str()).collect();
+            parts.join(".")
+        },
+    )
 }
 
 pub fn unquote_identifier_text(value: &str) -> String {
@@ -7712,79 +7742,14 @@ fn consume_keyword<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
     Some(rest)
 }
 
-fn parse_qualified_identifier_parts(input: &str, statement_name: &str) -> Result<Vec<String>> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut chars = input.trim().chars().peekable();
-    let mut in_quotes = false;
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                if in_quotes && chars.peek() == Some(&'"') {
-                    current.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = !in_quotes;
-                }
-            }
-            '.' if !in_quotes => {
-                let part = current.trim();
-                if part.is_empty() {
-                    return Err(anyhow!(
-                        "{statement_name} contains an empty identifier part"
-                    ));
-                }
-                parts.push(part.to_string());
-                current.clear();
-            }
-            ch if ch.is_whitespace() && !in_quotes => {
-                return Err(anyhow!(
-                    "{statement_name} expects a single qualified namespace identifier"
-                ));
-            }
-            _ => current.push(ch),
-        }
-    }
-
-    if in_quotes {
-        return Err(anyhow!(
-            "{statement_name} has an unterminated quoted identifier"
-        ));
-    }
-
-    let part = current.trim();
-    if part.is_empty() {
-        return Err(anyhow!("{statement_name} requires a namespace name"));
-    }
-    parts.push(part.to_string());
-    Ok(parts)
-}
-
-fn try_parse_create_namespace(sql: &str) -> Result<Option<DdlStatement>> {
-    let normalised = sql.trim().trim_end_matches(';').trim();
-    let Some(rest) = consume_keyword(normalised, "CREATE") else {
-        return Ok(None);
-    };
-    let Some(mut rest) = consume_keyword(rest, "NAMESPACE") else {
-        return Ok(None);
-    };
-
-    let mut if_not_exists = false;
-    if let Some(after_if) = consume_keyword(rest, "IF")
-        && let Some(after_not) = consume_keyword(after_if, "NOT")
-        && let Some(after_exists) = consume_keyword(after_not, "EXISTS")
-    {
-        if_not_exists = true;
-        rest = after_exists;
-    }
-
-    let namespace = parse_qualified_identifier_parts(rest, "CREATE NAMESPACE")?;
-    Ok(Some(DdlStatement::CreateNamespace {
-        namespace,
-        if_not_exists,
-        properties: HashMap::new(),
-    }))
+/// `CREATE | DROP NAMESPACE …`, which sqlparser does not have, as the same statement about
+/// a schema.
+fn namespace_as_schema(sql: &str) -> Option<String> {
+    let sql = crate::core::utils::skip_leading_ws_and_comments(sql);
+    ["CREATE", "DROP"].into_iter().find_map(|verb| {
+        let rest = consume_keyword(consume_keyword(sql, verb)?, "NAMESPACE")?;
+        Some(format!("{verb} SCHEMA {rest}"))
+    })
 }
 
 fn split_sql_words_respecting_quotes(input: &str, statement_name: &str) -> Result<Vec<String>> {
@@ -7822,52 +7787,6 @@ fn split_sql_words_respecting_quotes(input: &str, statement_name: &str) -> Resul
         words.push(current);
     }
     Ok(words)
-}
-
-fn try_parse_drop_namespace(sql: &str) -> Result<Option<DdlStatement>> {
-    let normalised = sql.trim().trim_end_matches(';').trim();
-    let Some(rest) = consume_keyword(normalised, "DROP") else {
-        return Ok(None);
-    };
-    let Some(mut rest) = consume_keyword(rest, "NAMESPACE") else {
-        return Ok(None);
-    };
-
-    let mut if_exists = false;
-    if let Some(after_if) = consume_keyword(rest, "IF")
-        && let Some(after_exists) = consume_keyword(after_if, "EXISTS")
-    {
-        if_exists = true;
-        rest = after_exists;
-    }
-
-    let mut words = split_sql_words_respecting_quotes(rest, "DROP NAMESPACE")?;
-    if words.is_empty() {
-        return Err(anyhow!("DROP NAMESPACE requires a namespace name"));
-    }
-
-    let mut cascade = false;
-    if let Some(last) = words.last() {
-        if last.eq_ignore_ascii_case("CASCADE") {
-            cascade = true;
-            words.pop();
-        } else if last.eq_ignore_ascii_case("RESTRICT") {
-            words.pop();
-        }
-    }
-
-    if words.len() != 1 {
-        return Err(anyhow!(
-            "DROP NAMESPACE expects a single qualified namespace identifier"
-        ));
-    }
-
-    let namespace = parse_qualified_identifier_parts(&words[0], "DROP NAMESPACE")?;
-    Ok(Some(DdlStatement::DropNamespace {
-        namespace,
-        if_exists,
-        cascade,
-    }))
 }
 
 // =========================================================================

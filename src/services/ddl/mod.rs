@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use proximadb_catalog::relational::{RelationalConstraintKind, RelationalConstraintViolation};
+use proximadb_catalog::sql_name::{DEFAULT_SCHEMA, Part, SqlName, shown_schema};
 use proximadb_catalog::{
     CatalogAuthorityMode, CatalogColumn, CatalogIndex, CatalogIndexType, CatalogPhysicalFormat,
     CatalogProjection, CatalogProjectionKind, CatalogSchemaEvolution, CatalogStorageLayout,
@@ -80,7 +81,6 @@ pub enum DdlStatement {
         /// Name of the table to drop.
         table_name: String,
         /// The name was quoted: another case of it is another table.
-        exact_name: bool,
         /// When `true`, silently succeeds if the table does not exist.
         if_exists: bool,
         /// When `true`, also removes all underlying data files.
@@ -126,19 +126,19 @@ pub enum DdlStatement {
         /// When `true`, silently succeeds if the index does not exist.
         if_exists: bool,
     },
-    /// CREATE NAMESPACE [IF NOT EXISTS] namespace_name
+    /// CREATE NAMESPACE | SCHEMA [IF NOT EXISTS] name
     CreateNamespace {
         /// Hierarchical namespace path components.
-        namespace: Vec<String>,
+        namespace: Vec<Part>,
         /// When `true`, silently succeeds if the namespace already exists.
         if_not_exists: bool,
         /// Additional namespace-level properties.
         properties: HashMap<String, String>,
     },
-    /// DROP NAMESPACE [IF EXISTS] namespace_name
+    /// DROP NAMESPACE | SCHEMA [IF EXISTS] name [, ...]
     DropNamespace {
-        /// Hierarchical namespace path components.
-        namespace: Vec<String>,
+        /// The path components of each namespace.
+        namespaces: Vec<Vec<Part>>,
         /// When `true`, silently succeeds if the namespace does not exist.
         if_exists: bool,
         /// When `true`, also drops all tables contained in the namespace.
@@ -301,6 +301,12 @@ pub enum AlterTableChange {
         /// Current name of the column.
         old_name: String,
         /// New name for the column.
+        new_name: String,
+    },
+    /// RENAME TO new_name: the same table under another name, in the same schema. The
+    /// name is [`SqlName`]'s text form, so it keeps its quotes.
+    RenameTable {
+        /// The table's new name, alone.
         new_name: String,
     },
     /// ALTER COLUMN column_name SET DATA TYPE type
@@ -516,6 +522,24 @@ pub struct DdlResult {
     /// The files of dropped tables, being deleted: see [`Self::finished`].
     storage_removals:
         Vec<futures::future::Shared<proximadb_runtime::service_ports::StorageRemoval>>,
+}
+
+/// A namespace that is there, and the tables that go with it.
+struct NamespaceToDrop {
+    catalog: Arc<dyn proximadb_catalog::Catalog>,
+    namespace: Vec<String>,
+    name: String,
+    tables: Vec<proximadb_catalog::TableIdentifier>,
+}
+
+/// The schema of the database system that `schema` names: it has no entry in the catalog.
+fn system_schema(schema: &[Part]) -> Option<&'static str> {
+    let [part] = schema else {
+        return None;
+    };
+    ["information_schema", "pg_catalog"]
+        .into_iter()
+        .find(|name| part.matches(name))
 }
 
 impl DdlResult {
@@ -868,6 +892,12 @@ impl DdlService {
     /// table-scoped operations; the post-operation check detects displacement
     /// before success/catalog-cache publication.
     async fn check_lease_for_write(&self, tenant: Option<&str>, collection_id: &str) -> Result<()> {
+        // One lease for one table, however the statement spells it.
+        let resolved = self
+            .catalog_manager
+            .collection_name_of(collection_id, tenant)
+            .await;
+        let collection_id = resolved.as_str();
         // The shared write-lease authority (src/services/write_lease.rs): the
         // same logic the live delete publisher consults before its successor
         // CAS (the fence contract's gate 4), extracted so DDL and DML cannot
@@ -934,13 +964,11 @@ impl DdlService {
             }
             DdlStatement::DropTable {
                 table_name,
-                exact_name,
                 if_exists,
                 purge,
             } => {
                 self.check_lease_for_write(tenant, &table_name).await?;
-                self.drop_table(&table_name, exact_name, if_exists, purge, tenant)
-                    .await
+                self.drop_table(&table_name, if_exists, purge, tenant).await
             }
             DdlStatement::AlterTable {
                 table_name,
@@ -951,8 +979,7 @@ impl DdlService {
                     .await
             }
             DdlStatement::CompactTable { name, full } => {
-                let parsed = proximadb_catalog::TableIdentifier::parse(&name);
-                Self::ensure_not_internal_graph_namespace(&parsed.namespace)?;
+                Self::ensure_name_not_internal(&name)?;
                 self.check_lease_for_write(tenant, &name).await?;
                 let compactor = self.collection_compactor.as_ref().ok_or_else(|| {
                     anyhow!(
@@ -999,8 +1026,7 @@ impl DdlService {
                 )))
             }
             DdlStatement::MaterializeTable { name } => {
-                let parsed = proximadb_catalog::TableIdentifier::parse(&name);
-                Self::ensure_not_internal_graph_namespace(&parsed.namespace)?;
+                Self::ensure_name_not_internal(&name)?;
                 self.check_lease_for_write(tenant, &name).await?;
                 let materializer = self.materializer.as_ref().ok_or_else(|| {
                     anyhow!(
@@ -1072,11 +1098,11 @@ impl DdlService {
                     .await
             }
             DdlStatement::DropNamespace {
-                namespace,
+                namespaces,
                 if_exists,
                 cascade,
             } => {
-                self.drop_namespace(&namespace, if_exists, cascade, tenant)
+                self.drop_namespaces(&namespaces, if_exists, cascade, tenant)
                     .await
             }
             DdlStatement::CreateCollection {
@@ -1281,7 +1307,7 @@ impl DdlService {
             if if_not_exists {
                 return Ok(DdlResult::already_exists("Table", table_name));
             }
-            return Err(anyhow!("Table '{}' already exists", table_name));
+            return Err(Self::table_is_taken(table_name));
         }
         let (catalog, table_id) = resolved?;
         Self::ensure_not_internal_graph_namespace(&table_id.namespace)?;
@@ -1294,7 +1320,7 @@ impl DdlService {
                 result.provision_backing_collection = !is_catalog_only_external_table(&schema);
                 return Ok(result);
             } else {
-                return Err(anyhow!("Table '{}' already exists", table_name));
+                return Err(Self::table_is_taken(table_name));
             }
         }
 
@@ -1315,20 +1341,14 @@ impl DdlService {
         }
 
         // Build catalog schema
-        let schema = self.build_catalog_schema(&table_id.name, columns, constraints, properties)?;
+        let mut schema =
+            self.build_catalog_schema(&table_id.name, columns, constraints, properties)?;
+        let declared = schema.relational_capabilities.constraints.iter_mut();
+        self.bind_references(declared.collect(), tenant, Some(&table_id))
+            .await?;
         let provision_backing_collection = !is_catalog_only_external_table(&schema);
 
-        // PostgreSQL clients routinely create unqualified tables without
-        // explicitly creating a schema first. Keep the native catalog path
-        // aligned with the OLTP catalog by materializing the resolved namespace.
-        if !catalog.namespace_exists(&table_id.namespace).await? {
-            // Record the owning tenant on the auto-created namespace (TD-113) so it
-            // is DR-addressable and the warehouse path resolver can assert tenant
-            // ownership / route by storage pool.
-            catalog
-                .create_namespace_for_tenant(&table_id.namespace, HashMap::new(), tenant)
-                .await?;
-        }
+        Self::ensure_schema_of(catalog.as_ref(), &table_id, tenant).await?;
 
         // Create the table
         catalog.create_table(&table_id, schema).await?;
@@ -1339,21 +1359,88 @@ impl DdlService {
         Ok(result)
     }
 
+    /// `ALTER TABLE … RENAME TO new_name`: the same table under another name, in the same
+    /// schema. Its rows, indexes and constraints stay; the entry's name changes, and
+    /// with it the name of the collection behind the table.
+    async fn rename_table(
+        &self,
+        catalog: &Arc<dyn proximadb_catalog::Catalog>,
+        table_id: &proximadb_catalog::TableIdentifier,
+        table_name: &str,
+        new_name: &str,
+        tenant: Option<&str>,
+    ) -> Result<DdlResult> {
+        let new = SqlName::parse(new_name)?;
+        if new.parts().len() != 1 {
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::SyntaxError,
+                format!("improper relation name \"{}\"", new_name.replace('"', "")),
+            )
+            .into());
+        }
+        let spelled = |name: &str| name.replace('"', "");
+        let mut to = table_id.clone();
+        to.name = new.table().text.clone();
+        if to == *table_id {
+            // PostgreSQL renames a table to the name it has with success.
+            return Ok(DdlResult::success(format!(
+                "Table '{}' is already named '{}'",
+                spelled(table_name),
+                to.name
+            )));
+        }
+        // The new name is not another table's in this schema, whichever way that table's
+        // name is written: an unquoted name stands for one in another case too.
+        let mut taken: Option<String> = None;
+        for other in Self::tables_in(catalog.as_ref(), &table_id.namespace).await? {
+            if other.name != table_id.name && new.table().matches(&other.name) {
+                taken = Some(other.name.clone());
+                break;
+            }
+        }
+        if let Some(taken) = taken {
+            return Err(Self::table_is_taken(&taken));
+        }
+        let mut replacement = catalog.get_table(table_id).await?;
+        replacement.name = to.name.clone();
+        // A table made over pgwire has a collection of its own, and its entry is
+        // that collection's. A drop, and every other read by the collection's name,
+        // finds the entry under its new key only while the two names agree: the
+        // collection is named as the table is, below the tenant.
+        if replacement.properties.contains_key("collection.id") {
+            if let Ok(name) = SqlName::of_collection(&to, tenant) {
+                replacement
+                    .properties
+                    .insert("collection.name".to_string(), name.to_string());
+            }
+        }
+        catalog
+            .rename_table_with_schema(table_id, &to, Some(replacement))
+            .await?;
+        // A plan cached under either name is about a name that changed.
+        if let Some(tenant_id) = table_id.namespace.first() {
+            let registry = crate::catalog::CorpusVersionRegistry::global();
+            registry.bump(tenant_id, &table_id.name).await;
+            registry.bump(tenant_id, &to.name).await;
+        }
+        info!(table = %table_name, new_name = %to.name, "Renamed table");
+        Ok(DdlResult::success(format!(
+            "Renamed table '{}' to '{}'",
+            spelled(table_name),
+            to.name
+        )))
+    }
+
     /// Drop a table from the catalog, optionally purging its data.
     async fn drop_table(
         &self,
         table_name: &str,
-        exact_name: bool,
         if_exists: bool,
         purge: bool,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
         let manager = &self.catalog_manager;
-        let resolved = if exact_name {
-            manager.resolve_table_scoped_exact(table_name, tenant).await
-        } else {
-            manager.resolve_table_scoped(table_name, tenant).await
-        };
+        let resolved = manager.resolve_table_scoped(table_name, tenant).await;
         // An entry this tenant may not see is answered exactly as a missing one.
         if let Err(error) = &resolved
             && proximadb_catalog::TableNotVisible::is(error)
@@ -1635,7 +1722,10 @@ impl DdlService {
             .await?;
         Self::ensure_not_internal_graph_namespace(&table_id.namespace)?;
         if !catalog.table_exists(&table_id).await? {
-            return Err(anyhow!("Table '{}' does not exist", table_name));
+            return Err(anyhow!(
+                "Table '{}' does not exist",
+                table_name.replace('"', "")
+            ));
         }
         Ok((catalog, table_id))
     }
@@ -1668,6 +1758,23 @@ impl DdlService {
                 "Pinned external table '{}' is read-only",
                 table_name
             ));
+        }
+
+        // RENAME TO is a statement of its own, as in PostgreSQL.
+        if let Some(new_name) = changes.iter().find_map(|change| match change {
+            AlterTableChange::RenameTable { new_name } => Some(new_name),
+            _ => None,
+        }) {
+            if changes.len() != 1 {
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::SyntaxError,
+                    "RENAME TO cannot be combined with other actions".to_string(),
+                )
+                .into());
+            }
+            return self
+                .rename_table(&catalog, &table_id, table_name, new_name, tenant)
+                .await;
         }
 
         // TD-DML-3: a dropped column's values must never come back. Rows keep
@@ -1722,7 +1829,16 @@ impl DdlService {
         // A change that is refused rewrites nothing: the schema the statement makes is
         // built on a copy first, with the function that applies it for real.
         let uniques = added_uniques(&changes, &schema.name);
-        let evolution = self.build_schema_evolution(changes)?;
+        let mut evolution = self.build_schema_evolution(changes)?;
+        let declared = evolution
+            .changes
+            .iter_mut()
+            .filter_map(|change| match change {
+                SchemaChange::AddConstraint { constraint, .. } => Some(constraint),
+                _ => None,
+            });
+        self.bind_references(declared.collect(), tenant, None)
+            .await?;
         let evolved = proximadb_catalog::schema::apply_evolution(&schema, &evolution)?;
         // A DEFAULT is read against the schema the statement makes: a SET DEFAULT is
         // taken with the TYPE the same statement gives the column.
@@ -1982,51 +2098,125 @@ impl DdlService {
         Ok(())
     }
 
-    fn tenant_scoped_namespace(namespace: &[String], tenant: Option<&str>) -> Result<Vec<String>> {
-        Self::ensure_not_internal_graph_namespace(namespace)?;
-        let Some(tenant) = tenant.filter(|tenant| !tenant.is_empty()) else {
-            return Ok(namespace.to_vec());
-        };
-        if tenant.starts_with('_') {
-            anyhow::bail!(
-                "tenant '{tenant}' is invalid: tenant identifiers must not begin with '_' \
-                 (reserved for system/control-plane catalog subtrees)"
-            );
-        }
-        if namespace.first().is_some_and(|segment| segment == tenant) {
-            return Ok(namespace.to_vec());
-        }
+    /// The reserved-level check for a statement that carries a name: on its parts, so
+    /// that a quoted level is the level it names.
+    fn ensure_name_not_internal(name: &str) -> Result<()> {
+        let name = proximadb_catalog::sql_name::SqlName::parse(name)?;
+        let levels: Vec<String> = name.parts().iter().map(|part| part.text.clone()).collect();
+        Self::ensure_not_internal_graph_namespace(&levels[..levels.len() - 1])
+    }
 
-        let mut scoped = Vec::with_capacity(namespace.len() + 1);
-        scoped.push(tenant.to_string());
-        scoped.extend(namespace.iter().cloned());
-        Self::ensure_not_internal_graph_namespace(&scoped)?;
-        Ok(scoped)
+    /// A schema as SQL calls it, for a message.
+    fn schema_name(namespace: &[String], tenant: Option<&str>) -> String {
+        let below_tenant = usize::from(tenant.is_some_and(|tenant| !tenant.is_empty()));
+        match &namespace[below_tenant..] {
+            [one] => shown_schema(one).to_string(),
+            levels => levels.join("."),
+        }
+    }
+
+    /// Whether `namespace` is a tenant's `public`. The first table in it makes its entry,
+    /// so a statement that needs it, or drops it, finds it also without one.
+    fn is_default_schema(namespace: &[String], tenant: Option<&str>) -> bool {
+        let below_tenant = usize::from(tenant.is_some_and(|tenant| !tenant.is_empty()));
+        matches!(&namespace[below_tenant..], [one] if one == DEFAULT_SCHEMA)
+    }
+
+    fn no_such_schema(name: &str) -> anyhow::Error {
+        RelationalConstraintViolation::new(
+            RelationalConstraintKind::UndefinedSchema,
+            format!("schema \"{name}\" does not exist"),
+        )
+        .into()
+    }
+
+    /// A table of that name is there: PostgreSQL's 42P07.
+    fn table_is_taken(name: &str) -> anyhow::Error {
+        RelationalConstraintViolation::new(
+            RelationalConstraintKind::DuplicateTable,
+            format!("relation \"{}\" already exists", name.replace('"', "")),
+        )
+        .into()
+    }
+
+    fn schema_exists(name: &str) -> anyhow::Error {
+        RelationalConstraintViolation::new(
+            RelationalConstraintKind::DuplicateSchema,
+            format!("schema \"{name}\" already exists"),
+        )
+        .into()
+    }
+
+    /// A table or collection is made in a schema that exists. The default one gets its entry
+    /// with the first table: clients create tables without a schema of their own.
+    async fn ensure_schema_of(
+        catalog: &dyn proximadb_catalog::Catalog,
+        table_id: &proximadb_catalog::TableIdentifier,
+        tenant: Option<&str>,
+    ) -> Result<()> {
+        let namespace = &table_id.namespace;
+        if catalog.namespace_exists(namespace).await? {
+            return Ok(());
+        }
+        if !Self::is_default_schema(namespace, tenant) {
+            let name = Self::schema_name(namespace, tenant);
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::UndefinedSchema,
+                format!("schema \"{name}\" does not exist; run CREATE SCHEMA {name} first"),
+            )
+            .into());
+        }
+        // Record the owning tenant on the namespace (TD-113) so it is DR-addressable and
+        // the warehouse path resolver can assert tenant ownership / route by storage pool.
+        catalog
+            .create_namespace_for_tenant(namespace, HashMap::new(), tenant)
+            .await?;
+        Ok(())
     }
 
     /// Create a new namespace (schema grouping) in the default catalog.
     async fn create_namespace(
         &self,
-        namespace: &[String],
+        schema: &[Part],
         if_not_exists: bool,
         properties: HashMap<String, String>,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
         // TD-METERDIR-1 step 14: a namespace is created only for a request that
         // learned its tenant on a multi-tenant server.
+        let written: Vec<_> = schema.iter().map(|part| part.text.as_str()).collect();
         self.catalog_manager
-            .require_resolved_tenant(tenant, &format!("namespace '{}'", namespace.join(".")))?;
-        let catalog = self.catalog_manager.default_catalog().await?;
-        let namespace = Self::tenant_scoped_namespace(namespace, tenant)?;
-        let ns_name = namespace.join(".");
-
-        // Check if namespace exists
-        if catalog.namespace_exists(&namespace).await? {
+            .require_resolved_tenant(tenant, &format!("namespace '{}'", written.join(".")))?;
+        if let Some(part) = schema.last()
+            && let Some(start) = part.text.get(..3)
+            && (start == "pg_" || (!part.quoted && start.eq_ignore_ascii_case("pg_")))
+        {
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::ReservedName,
+                format!(
+                    "unacceptable schema name \"{}\": the prefix \"pg_\" is reserved for system schemas",
+                    part.text
+                ),
+            )
+            .into());
+        }
+        if let Some(system) = system_schema(schema) {
             if if_not_exists {
-                return Ok(DdlResult::already_exists("Namespace", &ns_name));
-            } else {
-                return Err(anyhow!("Namespace '{}' already exists", ns_name));
+                return Ok(DdlResult::already_exists("Namespace", system));
             }
+            return Err(Self::schema_exists(system));
+        }
+        // As written: `"Shop"` and `shop` are two schemas.
+        let (catalog, namespace) = self.catalog_manager.key_of_schema(schema, tenant).await?;
+        Self::ensure_not_internal_graph_namespace(&namespace)?;
+        let name = Self::schema_name(&namespace, tenant);
+
+        let has_entry = catalog.namespace_exists(&namespace).await?;
+        if has_entry && if_not_exists {
+            return Ok(DdlResult::already_exists("Namespace", &name));
+        }
+        if has_entry {
+            return Err(Self::schema_exists(&name));
         }
 
         // Create the namespace. In a tenant-scoped request, persist the owning
@@ -2044,42 +2234,193 @@ impl DdlService {
             }
         }
 
-        info!(namespace = %ns_name, "Created namespace");
-        Ok(DdlResult::success(format!(
-            "Created namespace '{}'",
-            ns_name
-        )))
+        info!(namespace = %namespace.join("."), "Created namespace");
+        Ok(DdlResult::success(format!("Created namespace '{name}'")))
     }
 
-    /// Drop a namespace, optionally cascading to all contained tables.
-    async fn drop_namespace(
-        &self,
+    /// The tables of exactly `namespace`: a listing may answer with more.
+    async fn tables_in(
+        catalog: &dyn proximadb_catalog::Catalog,
         namespace: &[String],
+    ) -> Result<Vec<proximadb_catalog::TableIdentifier>> {
+        let mut tables = catalog.list_tables(namespace).await?;
+        tables.retain(|table| table.namespace == namespace);
+        Ok(tables)
+    }
+
+    /// The tables that a `DROP SCHEMA … CASCADE` drops, as SQL calls them: its caller locks
+    /// them and clears their cached results, as for a `DROP TABLE`. None for any other
+    /// statement, and none in a schema that does not exist: the drop itself reports that.
+    pub async fn tables_of_cascade(
+        &self,
+        statement: &DdlStatement,
+        tenant: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let DdlStatement::DropNamespace {
+            namespaces,
+            cascade: true,
+            ..
+        } = statement
+        else {
+            return Ok(Vec::new());
+        };
+        let below_tenant = usize::from(tenant.is_some_and(|tenant| !tenant.is_empty()));
+        let mut names = Vec::new();
+        for schema in namespaces {
+            let manager = &self.catalog_manager;
+            let (catalog, namespace) = manager.resolve_schema_scoped(schema, tenant).await?;
+            if !catalog.namespace_exists(&namespace).await? {
+                continue;
+            }
+            // SQL names a table in a nested namespace only after its catalog.
+            let levels = &namespace[below_tenant..];
+            let nested_in = (levels.len() > 1).then(|| catalog.name());
+            for table in Self::tables_in(catalog.as_ref(), &namespace).await? {
+                let parts = nested_in
+                    .into_iter()
+                    .chain(levels.iter().map(String::as_str))
+                    .chain([table.name.as_str()]);
+                names.push(SqlName::exact(parts)?.to_string());
+            }
+        }
+        Ok(names)
+    }
+
+    /// What a drop of `namespace`, called `name`, removes. An error if it holds something
+    /// that stays: a table without `cascade`, or another namespace.
+    async fn namespace_to_drop(
+        catalog: Arc<dyn proximadb_catalog::Catalog>,
+        namespace: Vec<String>,
+        name: String,
+        cascade: bool,
+    ) -> Result<NamespaceToDrop> {
+        // Some catalogs ignore the parent that a listing is asked for.
+        let namespaces = catalog.list_namespaces(Some(&namespace)).await?;
+        let holds_namespace = namespaces.iter().any(|other| {
+            other.levels.len() > namespace.len() && other.levels.starts_with(&namespace)
+        });
+        let tables = Self::tables_in(catalog.as_ref(), &namespace).await?;
+        if holds_namespace || (!cascade && !tables.is_empty()) {
+            let what = if holds_namespace {
+                "another namespace".to_string()
+            } else {
+                format!("{} table(s)", tables.len())
+            };
+            return Err(RelationalConstraintViolation::new(
+                RelationalConstraintKind::DependentObjects,
+                format!("cannot drop schema \"{name}\": it holds {what}"),
+            )
+            .into());
+        }
+        Ok(NamespaceToDrop {
+            catalog,
+            namespace,
+            name,
+            tables,
+        })
+    }
+
+    /// Drop namespaces of the default catalog, with `cascade` also the tables that lie in
+    /// exactly these. Nothing is dropped when one of them is missing, or holds something
+    /// that stays.
+    async fn drop_namespaces(
+        &self,
+        schemas: &[Vec<Part>],
         if_exists: bool,
         cascade: bool,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
-        let catalog = self.catalog_manager.default_catalog().await?;
-        let namespace = Self::tenant_scoped_namespace(namespace, tenant)?;
-        let ns_name = namespace.join(".");
-
-        // Check if namespace exists
-        if !catalog.namespace_exists(&namespace).await? {
-            if if_exists {
-                return Ok(DdlResult::not_found("Namespace", &ns_name));
-            } else {
-                return Err(anyhow!("Namespace '{}' does not exist", ns_name));
+        let mut found: Vec<NamespaceToDrop> = Vec::new();
+        let mut missing = Vec::new();
+        for schema in schemas {
+            if let Some(system) = system_schema(schema) {
+                return Err(RelationalConstraintViolation::new(
+                    RelationalConstraintKind::DependentObjects,
+                    format!(
+                        "cannot drop schema {system} because it is required by the database system"
+                    ),
+                )
+                .into());
+            }
+            let manager = &self.catalog_manager;
+            let (catalog, namespace) = manager.resolve_schema_scoped(schema, tenant).await?;
+            Self::ensure_not_internal_graph_namespace(&namespace)?;
+            let name = Self::schema_name(&namespace, tenant);
+            if !catalog.namespace_exists(&namespace).await? {
+                if !if_exists && !Self::is_default_schema(&namespace, tenant) {
+                    return Err(Self::no_such_schema(&name));
+                }
+                missing.push(name);
+            } else if found.iter().all(|other| other.namespace != namespace) {
+                found.push(Self::namespace_to_drop(catalog, namespace, name, cascade).await?);
             }
         }
+        if found.is_empty() {
+            return Ok(DdlResult::not_found("Namespace", &missing.join(", ")));
+        }
+        self.drop_found(&found, tenant).await
+    }
 
-        // Drop the namespace
-        catalog.drop_namespace(&namespace, cascade).await?;
+    /// Drop one namespace of any registered catalog and the tables in it: the operator's
+    /// drop over REST, whose namespace is the catalog's own key. The rows of a table in
+    /// ProximaDB's catalog belong to the tenant that the namespace's entry names.
+    pub async fn drop_catalog_namespace(
+        &self,
+        catalog: &str,
+        namespace: Vec<String>,
+    ) -> Result<DdlResult> {
+        Self::ensure_not_internal_graph_namespace(&namespace)?;
+        let catalog = self.catalog_manager.get_catalog(catalog).await?;
+        let name = namespace.join(".");
+        if !catalog.namespace_exists(&namespace).await? {
+            return Ok(DdlResult::not_found("Namespace", &name));
+        }
+        let tenant = catalog.get_namespace(&namespace).await?.tenant_id;
+        let found = Self::namespace_to_drop(catalog, namespace, name, true).await?;
+        self.drop_found(&[found], tenant.as_deref()).await
+    }
 
-        info!(namespace = %ns_name, cascade = cascade, "Dropped namespace");
-        Ok(DdlResult::success(format!(
-            "Dropped namespace '{}'",
-            ns_name
-        )))
+    /// Each table by [`Self::drop_entry`], then its namespace. An error names what is
+    /// gone by then.
+    async fn drop_found(
+        &self,
+        found: &[NamespaceToDrop],
+        tenant: Option<&str>,
+    ) -> Result<DdlResult> {
+        let stopped = |what: String, dropped: &[String], error: anyhow::Error| {
+            let gone = if dropped.is_empty() {
+                "nothing was dropped before it".to_string()
+            } else {
+                format!("dropped before it: {}", dropped.join(", "))
+            };
+            let text = format!("the drop stopped at {what} ({gone}): {error:#}");
+            error.context(text)
+        };
+        let mut dropped: Vec<String> = Vec::new();
+        let mut result = DdlResult::success(String::new());
+        for one in found {
+            for table in &one.tables {
+                let what = format!("table {}.{}", one.name, table.name);
+                match self.drop_entry(&one.catalog, table, true, tenant).await {
+                    Ok(table) => {
+                        result.warnings.extend(table.warnings);
+                        result.storage_removals.extend(table.storage_removals);
+                    }
+                    Err(error) => return Err(stopped(what, &dropped, error)),
+                }
+                dropped.push(what);
+            }
+            let what = format!("schema {}", one.name);
+            // Never a cascade of the catalog's own: a table that came meanwhile stops it.
+            if let Err(error) = one.catalog.drop_namespace(&one.namespace, false).await {
+                return Err(stopped(what, &dropped, error));
+            }
+            dropped.push(what);
+        }
+        info!(?dropped, "Dropped namespaces");
+        result.message = format!("Dropped {}", dropped.join(", "));
+        result.affected_count = found.len() as u32;
+        Ok(result)
     }
 
     // ========================
@@ -2175,11 +2516,7 @@ impl DdlService {
 
         let schema = self.build_catalog_schema(&table_id.name, columns, Vec::new(), properties)?;
 
-        if !catalog.namespace_exists(&table_id.namespace).await? {
-            catalog
-                .create_namespace_for_tenant(&table_id.namespace, HashMap::new(), tenant)
-                .await?;
-        }
+        Self::ensure_schema_of(catalog.as_ref(), &table_id, tenant).await?;
         // Create the collection/table
         catalog.create_table(&table_id, schema).await?;
 
@@ -2366,6 +2703,29 @@ impl DdlService {
         Ok(())
     }
 
+    /// Bind each declared FOREIGN KEY to the table its name denotes now.
+    async fn bind_references(
+        &self,
+        constraints: Vec<&mut ColumnConstraint>,
+        tenant: Option<&str>,
+        created: Option<&proximadb_catalog::TableIdentifier>,
+    ) -> Result<()> {
+        for constraint in constraints {
+            if let ColumnConstraint::ForeignKey {
+                references_table,
+                references_object_id,
+                ..
+            } = constraint
+            {
+                *references_object_id = self
+                    .catalog_manager
+                    .bind_reference(references_table, tenant, created)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     fn build_relational_capabilities(
         &self,
         primary_key: &[String],
@@ -2398,6 +2758,7 @@ impl DdlService {
                     capabilities.constraints.push(ColumnConstraint::ForeignKey {
                         columns,
                         references_table,
+                        references_object_id: None,
                         references_columns,
                         on_delete,
                         on_update,
@@ -2595,6 +2956,7 @@ impl DdlService {
                         } => ColumnConstraint::ForeignKey {
                             columns,
                             references_table,
+                            references_object_id: None,
                             references_columns,
                             on_delete,
                             on_update,
@@ -2636,6 +2998,10 @@ impl DdlService {
                         anyhow::bail!("invalid table property: {error}");
                     }
                     SchemaChange::SetTableOption { key, value }
+                }
+                // `alter_table` answers a RENAME before it comes here.
+                AlterTableChange::RenameTable { .. } => {
+                    anyhow::bail!("RENAME TO cannot be combined with other actions")
                 }
             };
             schema_changes.push(catalog_change);
@@ -3392,6 +3758,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_spelling_of_a_table_asks_for_one_lease() {
+        use crate::cluster::primary_pod_registry::{AssignmentReason, PrimaryPodRegistry};
+        let registry = std::sync::Arc::new(PrimaryPodRegistry::new());
+        registry.assign("tenant-a", "orders", "pod-other", AssignmentReason::Create);
+        let ddl = lease_ddl()
+            .with_primary_pod_registry(registry)
+            .with_self_pod_id("pod-self".to_string());
+        for name in ["orders", r#""orders""#, "public.orders"] {
+            let checked = ddl.check_lease_for_write(Some("tenant-a"), name).await;
+            let refused = checked.expect_err(name).to_string();
+            assert!(refused.contains("pod-other"), "{name}: {refused}");
+        }
+    }
+
+    #[tokio::test]
     async fn check_lease_for_write_rejects_misrouted_ddl() {
         use crate::cluster::primary_pod_registry::{AssignmentReason, PrimaryPodRegistry};
         let registry = std::sync::Arc::new(PrimaryPodRegistry::new());
@@ -3636,17 +4017,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_agentic_pgwire_ddl_executes_into_catalog_schema() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let manager = Arc::new(CatalogManager::new());
-        manager
-            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-            .await
-            .expect("native catalog");
+        let (_temp_dir, manager, service) = service_in_its_own_directory().await;
 
-        let service = DdlService::new(manager.clone());
         service
             .execute(DdlStatement::CreateNamespace {
-                namespace: vec!["default".to_string()],
+                namespace: vec!["default".into()],
                 if_not_exists: true,
                 properties: HashMap::new(),
             })
@@ -3765,16 +4140,10 @@ mod tests {
     /// namespace, which is its isolation; no owner is written.
     #[tokio::test]
     async fn ownerless_ddl_is_refused_on_a_multi_tenant_server() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let manager = Arc::new(CatalogManager::new());
-        manager
-            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-            .await
-            .expect("native catalog");
+        let (_temp_dir, manager, ddl) = service_in_its_own_directory().await;
         assert!(
             manager.set_tenant_deployment_mode(proximadb_tenant::TenantDeploymentMode::MultiTenant)
         );
-        let ddl = DdlService::new(manager.clone());
         let create_table = || {
             crate::query::sql_frontend::SqlFrontendParser::new()
                 .parse_ddl("CREATE TABLE orders (id INT PRIMARY KEY)")
@@ -3786,7 +4155,7 @@ mod tests {
             (create_table(), "table 'orders'"),
             (
                 DdlStatement::CreateNamespace {
-                    namespace: vec!["analytics".to_string()],
+                    namespace: vec!["analytics".into()],
                     if_not_exists: false,
                     properties: HashMap::new(),
                 },
@@ -3847,13 +4216,7 @@ mod tests {
     /// tenant creates under the default namespace, as it always did.
     #[tokio::test]
     async fn ownerless_ddl_is_unchanged_without_a_multi_tenant_mode() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let manager = Arc::new(CatalogManager::new());
-        manager
-            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-            .await
-            .expect("native catalog");
-        let ddl = DdlService::new(manager.clone());
+        let (_temp_dir, manager, ddl) = service_in_its_own_directory().await;
         let statement = crate::query::sql_frontend::SqlFrontendParser::new()
             .parse_ddl("CREATE TABLE orders (id INT PRIMARY KEY)")
             .expect("parse")
@@ -3863,7 +4226,7 @@ mod tests {
             .expect("unscoped create");
         ddl.execute_scoped(
             DdlStatement::CreateNamespace {
-                namespace: vec!["analytics".to_string()],
+                namespace: vec!["analytics".into()],
                 if_not_exists: false,
                 properties: HashMap::new(),
             },
@@ -3896,13 +4259,7 @@ mod tests {
     /// storage listing, so the SQL door refuses them like `owner`.
     #[tokio::test]
     async fn created_by_and_ownership_are_refused_on_the_sql_door() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let manager = Arc::new(CatalogManager::new());
-        manager
-            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-            .await
-            .expect("native catalog");
-        let ddl = DdlService::new(manager.clone());
+        let (_temp_dir, manager, ddl) = service_in_its_own_directory().await;
         let statement = DdlStatement::CreateTable {
             table_name: "claimed".to_string(),
             columns: vec![DdlColumnDefinition {
@@ -3947,24 +4304,9 @@ mod tests {
 
     #[tokio::test]
     async fn scoped_create_namespace_records_owning_tenant() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let manager = Arc::new(CatalogManager::new());
-        manager
-            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-            .await
-            .expect("native catalog");
+        let (_temp_dir, manager, ddl) = service_in_its_own_directory().await;
 
-        let ddl = DdlService::new(manager.clone());
-        ddl.execute_scoped(
-            DdlStatement::CreateNamespace {
-                namespace: vec!["analytics".to_string()],
-                if_not_exists: false,
-                properties: HashMap::new(),
-            },
-            Some("acmecorp"),
-        )
-        .await
-        .expect("tenant-scoped create namespace");
+        create_schema_for(&ddl, "acmecorp").await;
 
         let catalog = manager.default_catalog().await.expect("default catalog");
         let ns = catalog
@@ -3977,30 +4319,126 @@ mod tests {
         assert!(ns.is_dr_addressable(), "namespace must be DR-addressable");
     }
 
-    #[tokio::test]
-    async fn scoped_drop_namespace_uses_tenant_prefixed_namespace() {
+    /// `CREATE SCHEMA analytics` for a tenant, through the service.
+    async fn create_schema_for(ddl: &DdlService, tenant: &str) {
+        ddl.execute_scoped(
+            DdlStatement::CreateNamespace {
+                namespace: vec!["analytics".into()],
+                if_not_exists: false,
+                properties: HashMap::new(),
+            },
+            Some(tenant),
+        )
+        .await
+        .expect("tenant-scoped create namespace");
+    }
+
+    /// A DDL service over a catalog in a directory of its own: the setup of the tests of this
+    /// module. The directory lives as long as the first of the three answers.
+    async fn service_in_its_own_directory() -> (tempfile::TempDir, Arc<CatalogManager>, DdlService)
+    {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let manager = Arc::new(CatalogManager::new());
         manager
             .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
             .await
             .expect("native catalog");
-
         let ddl = DdlService::new(manager.clone());
-        ddl.execute_scoped(
-            DdlStatement::CreateNamespace {
-                namespace: vec!["analytics".to_string()],
+        (temp_dir, manager, ddl)
+    }
+
+    /// `CREATE SCHEMA` and `DROP SCHEMA` answer as PostgreSQL does, and a refused drop
+    /// drops nothing.
+    #[tokio::test]
+    async fn schemas_are_created_and_dropped_as_in_postgresql() {
+        let (_temp_dir, _manager, ddl) = service_in_its_own_directory().await;
+        let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+        for (sql, expected) in [
+            ("CREATE SCHEMA shop", "OK"),
+            ("CREATE SCHEMA shop", "42P06"),
+            ("CREATE SCHEMA \"Blog\"", "OK"),
+            ("CREATE SCHEMA blog", "OK"),
+            ("DROP SCHEMA BLOG", "3F000"),
+            ("DROP SCHEMA \"Blog\", blog", "OK"),
+            ("CREATE SCHEMA IF NOT EXISTS shop", "OK"),
+            // `public` has its entry from the first table on, or from here.
+            ("DROP SCHEMA public CASCADE", "OK"),
+            ("CREATE SCHEMA public", "OK"),
+            ("CREATE SCHEMA public", "42P06"),
+            ("CREATE SCHEMA IF NOT EXISTS public", "OK"),
+            ("CREATE SCHEMA pg_mine", "42939"),
+            ("CREATE SCHEMA IF NOT EXISTS pg_catalog", "42939"),
+            ("CREATE SCHEMA information_schema", "42P06"),
+            ("CREATE SCHEMA IF NOT EXISTS information_schema", "OK"),
+            ("DROP SCHEMA information_schema CASCADE", "2BP01"),
+            ("DROP SCHEMA pg_catalog", "2BP01"),
+            ("CREATE TABLE nosuch.t (id INT PRIMARY KEY)", "3F000"),
+            ("CREATE TABLE shop.t (id INT PRIMARY KEY)", "OK"),
+            ("CREATE TABLE t (id INT PRIMARY KEY)", "OK"),
+            ("DROP SCHEMA shop", "2BP01"),
+            ("DROP SCHEMA shop, nosuch CASCADE", "3F000"),
+            // The table is still there: the drops above dropped nothing.
+            ("DROP SCHEMA shop RESTRICT", "2BP01"),
+            ("CREATE NAMESPACE shop.inner", "OK"),
+            ("DROP SCHEMA shop CASCADE", "2BP01"),
+            ("DROP NAMESPACE shop.inner", "OK"),
+            ("DROP SCHEMA \"SHOP\" CASCADE", "3F000"),
+            ("DROP SCHEMA SHOP CASCADE", "OK"),
+            ("DROP SCHEMA shop", "3F000"),
+            ("DROP SCHEMA IF EXISTS shop CASCADE", "OK"),
+            // The schema named like the tenant is not the tenant itself.
+            ("DROP SCHEMA acmecorp CASCADE", "3F000"),
+            ("DROP SCHEMA public", "2BP01"),
+            ("DROP SCHEMA public CASCADE", "OK"),
+            ("CREATE TABLE t (id INT PRIMARY KEY)", "OK"),
+            ("CREATE SCHEMA public", "42P06"),
+            ("DROP TABLE t", "OK"),
+            ("DROP SCHEMA public", "OK"),
+        ] {
+            let statement = parser.parse_ddl(sql).expect(sql).expect("a DDL statement");
+            let answer = match ddl.execute_scoped(statement, Some("acmecorp")).await {
+                Ok(_) => "OK",
+                Err(error) => {
+                    proximadb_catalog::relational::find_relational_constraint_violation(&error)
+                        .unwrap_or_else(|| panic!("{sql}: {error:#}"))
+                        .sqlstate()
+                }
+            };
+            assert_eq!(answer, expected, "{sql}");
+        }
+
+        // A collection made by the DDL service follows the rule of a table.
+        for (collection_name, expected) in [("nosuch.docs", Some("3F000")), ("docs", None)] {
+            let statement = DdlStatement::CreateCollection {
+                collection_name: collection_name.to_string(),
+                dimension: 2,
+                engine: None,
                 if_not_exists: false,
                 properties: HashMap::new(),
-            },
-            Some("acmecorp"),
-        )
-        .await
-        .expect("tenant-scoped create namespace");
+            };
+            let made = ddl.execute_scoped(statement, Some("acmecorp")).await;
+            let code = made.err().map(|error| {
+                assert!(
+                    error.to_string().contains("CREATE SCHEMA nosuch"),
+                    "{error}"
+                );
+                proximadb_catalog::relational::find_relational_constraint_violation(&error)
+                    .expect("a typed error")
+                    .sqlstate()
+            });
+            assert_eq!(code, expected, "{collection_name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_drop_namespace_uses_tenant_prefixed_namespace() {
+        let (_temp_dir, manager, ddl) = service_in_its_own_directory().await;
+
+        create_schema_for(&ddl, "acmecorp").await;
 
         ddl.execute_scoped(
             DdlStatement::DropNamespace {
-                namespace: vec!["analytics".to_string()],
+                namespaces: vec![vec!["analytics".into()]],
                 if_exists: false,
                 cascade: false,
             },
@@ -4021,14 +4459,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_pgwire_table_options_shape_oltp_olap_htap_and_open_table_layouts() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let manager = Arc::new(CatalogManager::new());
-        manager
-            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-            .await
-            .expect("native catalog");
+        let (_temp_dir, manager, service) = service_in_its_own_directory().await;
 
-        let service = DdlService::new(manager.clone());
         let parser = crate::query::sql_frontend::SqlFrontendParser::new();
         let create_table = parser
             .parse_ddl(
@@ -4128,14 +4560,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_pgwire_options_can_select_sst_for_legacy_vector_specialty() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let manager = Arc::new(CatalogManager::new());
-        manager
-            .create_native_catalog("native", temp_dir.path().to_string_lossy().as_ref())
-            .await
-            .expect("native catalog");
+        let (_temp_dir, manager, service) = service_in_its_own_directory().await;
 
-        let service = DdlService::new(manager.clone());
         let parser = crate::query::sql_frontend::SqlFrontendParser::new();
         let create_table = parser
             .parse_ddl(
@@ -4674,6 +5100,49 @@ mod tests {
         });
     }
 
+    /// Every DDL statement answers a quoted reserved name as it answers the unquoted one.
+    #[tokio::test]
+    async fn a_reserved_name_is_reserved_however_it_is_quoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(CatalogManager::new());
+        let path = dir.path().to_str().unwrap();
+        manager
+            .create_native_catalog("default", path)
+            .await
+            .unwrap();
+        manager.set_default_catalog("default").await.unwrap();
+        let ddl = DdlService::new(manager);
+        let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+
+        for statement in [
+            "CREATE SCHEMA {s}",
+            "DROP SCHEMA {s} CASCADE",
+            "CREATE TABLE {s}.t (id BIGINT PRIMARY KEY)",
+            "DROP TABLE {s}.t",
+            "ALTER TABLE {s}.t ADD COLUMN c TEXT",
+            "ALTER TABLE {s}.t MATERIALIZE",
+            "COMPACT TABLE {s}.t",
+        ] {
+            let mut answers = Vec::new();
+            for schema in ["__graph_collections", r#""__graph_collections""#] {
+                let sql = statement.replace("{s}", schema);
+                let parsed = parser.parse_ddl(&sql).expect(&sql).expect(&sql);
+                let answer = ddl.execute_scoped(parsed, Some("acme")).await;
+                let answer = match answer {
+                    Ok(done) => format!("done: {done:?}"),
+                    Err(refused) => format!("refused: {refused}"),
+                };
+                answers.push(answer.replace(['"', '\\'], ""));
+            }
+            assert_eq!(answers[0], answers[1], "{statement}");
+            assert!(
+                answers[0].contains("refused"),
+                "{statement}: {}",
+                answers[0]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn ddl_refuses_internal_graph_namespace_and_reserved_graph_properties() {
         let dir = tempfile::tempdir().unwrap();
@@ -4689,7 +5158,7 @@ mod tests {
         assert!(
             ddl.execute_scoped(
                 DdlStatement::CreateNamespace {
-                    namespace: vec![proximadb_catalog::GRAPH_COLLECTIONS_NAMESPACE.to_string()],
+                    namespace: vec![proximadb_catalog::GRAPH_COLLECTIONS_NAMESPACE.into()],
                     if_not_exists: false,
                     properties: HashMap::new(),
                 },
@@ -4701,7 +5170,7 @@ mod tests {
         assert!(
             ddl.execute_scoped(
                 DdlStatement::DropNamespace {
-                    namespace: vec![proximadb_catalog::GRAPH_COLLECTIONS_NAMESPACE.to_string()],
+                    namespaces: vec![vec![proximadb_catalog::GRAPH_COLLECTIONS_NAMESPACE.into()]],
                     if_exists: true,
                     cascade: true,
                 },
@@ -4710,6 +5179,22 @@ mod tests {
             .await
             .is_err()
         );
+
+        // However the name is quoted: the reserved level is read from its parts.
+        let quoted = format!(r#""{}".t"#, proximadb_catalog::GRAPH_COLLECTIONS_NAMESPACE);
+        for statement in [
+            DdlStatement::CompactTable {
+                name: quoted.clone(),
+                full: false,
+            },
+            DdlStatement::MaterializeTable {
+                name: quoted.clone(),
+            },
+        ] {
+            let refused = ddl.execute_scoped(statement, Some("acme")).await;
+            let refused = refused.expect_err(&quoted).to_string();
+            assert!(refused.contains("reserved"), "{refused}");
+        }
 
         let id_col = || DdlColumnDefinition {
             name: "id".to_string(),

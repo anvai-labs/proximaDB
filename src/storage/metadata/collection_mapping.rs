@@ -705,15 +705,6 @@ pub(crate) fn collection_from_catalog_schema(
     }))
 }
 
-pub(crate) fn collection_table_identifier(config: &CollectionConfig) -> TableIdentifier {
-    let parsed = TableIdentifier::parse(&config.name);
-    if parsed.namespace.is_empty() {
-        TableIdentifier::new(vec!["default".to_string()], parsed.name)
-    } else {
-        parsed
-    }
-}
-
 pub(crate) fn catalog_schema_from_collection(
     collection: &Collection,
 ) -> Result<CatalogTableSchema> {
@@ -721,7 +712,7 @@ pub(crate) fn catalog_schema_from_collection(
         .config
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Collection has no config"))?;
-    let identifier = collection_table_identifier(config);
+    let identifier = proximadb_catalog::collection_keys::collection_name_identifier(&config.name);
     let mut embedding_column = CatalogColumn::new(
         20,
         "embedding",

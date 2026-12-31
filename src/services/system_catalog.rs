@@ -1986,7 +1986,11 @@ impl SystemCatalog {
         // SQL-created table, and the relational ABAC path denies on absent ids
         // (dml/mod.rs:1466) — so relational policy bindings and grants could
         // never take effect at all.
-        schema.object_id = Some(self.mint_object_id(schema.object_id)?);
+        let object_id = self.mint_object_id(schema.object_id)?;
+        schema.object_id = Some(object_id);
+        schema
+            .relational_capabilities
+            .bind_self_reference(object_id);
         for column in &mut schema.columns {
             column.object_id = Some(self.mint_object_id(column.object_id)?);
         }
@@ -3980,7 +3984,7 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let cat = catalog(dir.path()).await;
-        let from = collection_key("docs", "default");
+        let from = proximadb_catalog::collection_keys::collection_name_identifier("docs");
         let to = collection_key("docs", "acme");
         for key in [&from, &to] {
             cat.create_namespace(&key.namespace, HashMap::new()).await?;
@@ -4079,7 +4083,7 @@ mod tests {
 
         // A later incompatible backing must block the entire plan, including
         // an unrelated, ordinary move that sorts before it.
-        let plain = collection_key("alpha", "default");
+        let plain = proximadb_catalog::collection_keys::collection_name_identifier("alpha");
         let mut ordinary = vec_schema("alpha");
         ordinary.properties.extend([
             ("collection.name".into(), "alpha".into()),

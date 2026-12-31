@@ -857,40 +857,6 @@ fn decode_binary_vector_roundtrips_pgvector_layout() {
 
 #[test]
 fn test_store_type_detection_vector() {
-    // Vector queries contain <->, <=>, or <#> operators (pgvector syntax)
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM embeddings ORDER BY vec <-> '[0.1, 0.2, 0.3]' LIMIT 10",
-            "embeddings",
-            None,
-        ),
-        DataModel::Vector
-    );
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT id, vec <=> '[0.5, 0.5]' AS similarity FROM items",
-            "items",
-            None,
-        ),
-        DataModel::Vector
-    );
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT id FROM products ORDER BY embedding <#> $1 LIMIT 5",
-            "products",
-            None,
-        ),
-        DataModel::Vector
-    );
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT id FROM products ORDER BY VECTOR_DISTANCE(embedding, [0.1, 0.2], 'l2') LIMIT 5",
-            "products",
-            None,
-        ),
-        DataModel::Vector
-    );
-
     // CREATE TABLE with VECTOR column type
     assert_eq!(
         multimodal_router::detect_store_type_from_create(
@@ -910,60 +876,6 @@ fn test_store_type_detection_vector() {
 
 #[test]
 fn test_store_type_detection_document() {
-    // Document queries use JSON path expressions ($.)
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM products WHERE data $.price > 100",
-            "products",
-            None,
-        ),
-        DataModel::Document
-    );
-
-    // Document tables detected by doc_ prefix
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM doc_users WHERE active = true",
-            "doc_users",
-            None,
-        ),
-        DataModel::Document
-    );
-
-    // document_ prefix also works
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM document_orders",
-            "document_orders",
-            None,
-        ),
-        DataModel::Document
-    );
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM products WHERE JSON_EXTRACT_TEXT(metadata, 'tenant') = 'acme'",
-            "products",
-            None,
-        ),
-        DataModel::Document
-    );
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM products WHERE JSON_CONTAINS(metadata, '{\"role\":\"planner\"}')",
-            "products",
-            None,
-        ),
-        DataModel::Document
-    );
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM DOCUMENT_QUERY('agent_docs', '$.role = \"planner\"')",
-            "agent_queries",
-            None,
-        ),
-        DataModel::Document
-    );
-
     // CREATE with JSONB column
     assert_eq!(
         multimodal_router::detect_store_type_from_create(
@@ -983,44 +895,6 @@ fn test_store_type_detection_document() {
 
 #[test]
 fn test_store_type_detection_graph() {
-    // Graph tables detected by graph_ prefix
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM graph_social WHERE node_type = 'person'",
-            "graph_social",
-            None,
-        ),
-        DataModel::Graph
-    );
-
-    // node_ prefix
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM node_users",
-            "node_users",
-            None,
-        ),
-        DataModel::Graph
-    );
-
-    // edge_ prefix
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM edge_follows",
-            "edge_follows",
-            None,
-        ),
-        DataModel::Graph
-    );
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM GRAPH_QUERY('MATCH (n:Agent)-[:CALLS]->(m) RETURN m')",
-            "agent_queries",
-            None,
-        ),
-        DataModel::Graph
-    );
-
     // CREATE with explicit USING GRAPH
     assert_eq!(
         multimodal_router::detect_store_type_from_create(
@@ -1032,52 +906,6 @@ fn test_store_type_detection_graph() {
 
 #[test]
 fn test_store_type_detection_observability() {
-    // log_ prefix -> Observability
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM log_application WHERE severity = 'error'",
-            "log_application",
-            None,
-        ),
-        DataModel::Observability
-    );
-
-    // metric_ prefix -> Observability
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM metric_http_requests",
-            "metric_http_requests",
-            None,
-        ),
-        DataModel::Observability
-    );
-
-    // trace_ prefix -> Observability
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM trace_spans WHERE service = 'gateway'",
-            "trace_spans",
-            None,
-        ),
-        DataModel::Observability
-    );
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM LOGS('production') WHERE severity = 'ERROR'",
-            "ops_queries",
-            None,
-        ),
-        DataModel::Observability
-    );
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM METRICS('system') WHERE metric_name = 'cpu_usage'",
-            "ops_queries",
-            None,
-        ),
-        DataModel::Observability
-    );
-
     // CREATE with USING OBSERVABILITY
     assert_eq!(
         multimodal_router::detect_store_type_from_create(
@@ -1097,33 +925,12 @@ fn test_store_type_detection_observability() {
 
 #[test]
 fn test_store_type_detection_relational() {
-    // Standard SQL without any special markers -> Relational (default)
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT id, name, email FROM users WHERE active = true",
-            "users",
-            None,
-        ),
-        DataModel::Relational
-    );
-
     // CREATE TABLE without USING clause or special column types
     assert_eq!(
         multimodal_router::detect_store_type_from_create(
             "CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(255), email TEXT)",
         ),
         DataModel::Relational
-    );
-
-    // Verify priority: vector operators override table name prefix
-    // Even with a graph_ prefix, <-> forces Vector detection
-    assert_eq!(
-        multimodal_router::detect_store_type_from_query(
-            "SELECT * FROM graph_nodes ORDER BY embedding <-> '[0.1]' LIMIT 5",
-            "graph_nodes",
-            None,
-        ),
-        DataModel::Vector
     );
 }
 
@@ -2058,7 +1865,8 @@ fn unrouted_statements_are_errors_unless_drivers_send_them() {
         ("discard plans", "DISCARD"),
         ("DEALLOCATE ALL", "DEALLOCATE ALL"),
         ("DEALLOCATE s1", "DEALLOCATE"),
-        ("CLOSE ALL", "CLOSE CURSOR"),
+        ("CLOSE ALL", "CLOSE CURSOR ALL"),
+        ("CLOSE c1", "CLOSE CURSOR"),
         ("UNLISTEN *", "UNLISTEN"),
         ("ANALYZE", "ANALYZE"),
         ("VACUUM t", "VACUUM"),
@@ -2430,6 +2238,26 @@ fn single_value_queries_name_their_column_and_set_time_zone_parses() {
             "current_schema",
         ),
         (
+            "SELECT current_schemas(true)",
+            SingleValueQuery::CurrentSchemas,
+            "current_schemas",
+        ),
+        (
+            "SELECT pg_catalog.set_config('search_path', '', false)",
+            SingleValueQuery::SetConfig,
+            "set_config",
+        ),
+        (
+            "SELECT set_config($1, CAST(NULL AS TEXT), CAST('f' AS BOOLEAN)) AS c",
+            SingleValueQuery::SetConfig,
+            "c",
+        ),
+        (
+            "SELECT pg_advisory_unlock_all();",
+            SingleValueQuery::AdvisoryUnlockAll,
+            "pg_advisory_unlock_all",
+        ),
+        (
             "SELECT pg_catalog.current_schema() AS s",
             SingleValueQuery::CurrentSchema,
             "s",
@@ -2493,6 +2321,10 @@ fn single_value_queries_name_their_column_and_set_time_zone_parses() {
         "SELECT session_user()",
         "SELECT pg_catalog.current_user",
         "SELECT id FROM pg_settings",
+        "SELECT set_config('search_path', '')",
+        "SELECT set_config('search_path', name, false)",
+        "SELECT public.set_config('search_path', '', false)",
+        "SELECT current_schemas()",
         "SELECT pg_catalog.session_user() FROM",
         "SELECT pg_catalog.session_user() WHERE",
         "SELECT pg_catalog.session_user() UNION",
@@ -2506,6 +2338,14 @@ fn single_value_queries_name_their_column_and_set_time_zone_parses() {
     }
     assert_eq!(SingleValueQuery::classify("SELECT 1", true), None);
     assert_eq!(SingleValueQuery::classify("SELECT 1", false), None);
+    assert_eq!(
+        PostgresProtocol::parse_set_parameter("SET search_path TO \"$user\", 'public'").unwrap(),
+        ("search_path".to_string(), "\"$user\", 'public'".to_string())
+    );
+    assert_eq!(
+        PostgresProtocol::parse_set_parameter("SET SCHEMA 'public'").unwrap(),
+        ("search_path".to_string(), "'public'".to_string())
+    );
     assert_eq!(
         PostgresProtocol::parse_set_parameter("SET TIME ZONE 'UTC'").unwrap(),
         ("timezone".to_string(), "UTC".to_string())

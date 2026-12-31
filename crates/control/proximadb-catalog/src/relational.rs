@@ -51,6 +51,19 @@ pub enum RelationalConstraintKind {
     /// A column is qualified with a name the statement's table does not have —
     /// SQLSTATE `42P01` (undefined_table).
     MissingFromClauseEntry,
+    /// A table of this name exists — SQLSTATE `42P07` (duplicate_table).
+    DuplicateTable,
+    /// A schema of this name exists — SQLSTATE `42P06` (duplicate_schema).
+    DuplicateSchema,
+    /// A new schema has a name that is the system's — SQLSTATE `42939`
+    /// (reserved_name).
+    ReservedName,
+    /// A statement names a schema that does not exist — SQLSTATE `3F000`
+    /// (invalid_schema_name).
+    UndefinedSchema,
+    /// A schema that holds something is dropped without it — SQLSTATE `2BP01`
+    /// (dependent_objects_still_exist).
+    DependentObjects,
     /// An unqualified column reference names a column of two rows — an
     /// `ON CONFLICT DO UPDATE` expression's target and proposed rows — SQLSTATE
     /// `42702` (ambiguous_column).
@@ -109,6 +122,11 @@ impl RelationalConstraintKind {
             Self::UndefinedConstraint => "42704",
             Self::UndefinedColumn => "42703",
             Self::MissingFromClauseEntry => "42P01",
+            Self::DuplicateTable => "42P07",
+            Self::DuplicateSchema => "42P06",
+            Self::ReservedName => "42939",
+            Self::UndefinedSchema => "3F000",
+            Self::DependentObjects => "2BP01",
             Self::AmbiguousColumn => "42702",
             Self::FeatureNotSupported => "0A000",
             Self::InvalidEscapeSequence => "22025",
@@ -1676,6 +1694,7 @@ mod tests {
                 constraints: vec![ColumnConstraint::ForeignKey {
                     columns: vec!["customer_id".to_string()],
                     references_table: "customers".to_string(),
+                    references_object_id: None,
                     references_columns: vec!["id".to_string()],
                     on_delete: None,
                     on_update: None,

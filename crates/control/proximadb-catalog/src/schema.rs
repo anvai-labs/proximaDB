@@ -1988,6 +1988,7 @@ mod tests {
                         constraint: ColumnConstraint::ForeignKey {
                             columns: vec!["name".to_string()],
                             references_table: "other".to_string(),
+                            references_object_id: None,
                             references_columns: vec!["name".to_string()],
                             on_delete: None,
                             on_update: None,

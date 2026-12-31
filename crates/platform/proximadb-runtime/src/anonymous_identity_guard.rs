@@ -91,11 +91,6 @@ mod tests {
             1,
             "metamodel name lookup within an explicit namespace (a different resolver)",
         ),
-        (
-            "crates/control/proximadb-catalog/src/manager.rs",
-            1,
-            "resolve_table_scoped's own base resolution before tenant prefixing",
-        ),
         ("src/catalog/mod.rs", 5, "unit tests"),
         ("src/services/ddl/mod.rs", 5, "unit tests"),
         (
@@ -124,6 +119,12 @@ mod tests {
             "apps/proximadb-migrate/tests/rekey_cli.rs",
             1,
             "offline migration test seeds a misplaced entry in a disposable catalog",
+        ),
+        (
+            "crates/binding/proximadb-catalog-introspection/src/lib.rs",
+            2,
+            "the listings read the default catalog's name, for the row of `public` and of the \
+             system schemas; the schemas and tables themselves come from the tenant's levels",
         ),
         (
             "crates/control/proximadb-catalog/src/iceberg_rest_service.rs",
@@ -184,9 +185,9 @@ mod tests {
         ),
         (
             "src/services/ddl/mod.rs",
-            8,
-            "namespace DDL scoped via tenant_scoped_namespace; a drop compares its catalog with the \
-             default one and reads nothing from it; unit tests",
+            6,
+            "a drop compares its catalog with the default one and reads nothing from it; \
+             unit tests",
         ),
         (
             "src/services/dml/mod.rs",

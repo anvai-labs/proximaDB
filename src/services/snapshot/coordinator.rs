@@ -444,13 +444,13 @@ mod tests {
         assert!(coord.active_projection("20001").await?.is_none());
         assert!(
             coord
-                .active_projection_for_tenant("acme.default.orders", "acme", "10001")
+                .active_projection_for_tenant("default.orders", "acme", "10001")
                 .await?
                 .is_some()
         );
         assert!(
             coord
-                .active_projection_for_tenant("acme.default.orders", "globex", "10001")
+                .active_projection_for_tenant("default.orders", "globex", "10001")
                 .await?
                 .is_none()
         );

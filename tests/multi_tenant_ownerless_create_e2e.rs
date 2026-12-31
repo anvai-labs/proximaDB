@@ -326,15 +326,12 @@ async fn multi_tenant_legacy_document_create_belongs_to_the_session_tenant_e2e()
 /// The legacy document read resolves the collection in the session's tenant,
 /// the scope its `USING DOCUMENT` create uses. Tenant A creates a document
 /// table through pgwire, a request as A inserts through REST, and A's session
-/// reads the row back through pgwire; B's session reads none of it.
-///
-/// The table's name carries no `doc_` prefix on purpose: the legacy read
-/// strips that prefix from the table name, so only a name without one
-/// resolves the collection the create wrote.
+/// reads the row back through pgwire; B's session reads none of it. The name
+/// begins with `doc_`, which means nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_tenant_legacy_document_read_is_scoped_to_the_session_tenant_e2e() {
     let server = start_multi_tenant_server().await.expect("server start");
-    let table = server.unique_name("notes");
+    let table = server.unique_name("doc_notes");
 
     let acme = connect_as(&server, ACME).await.expect("connect as acme");
     let statement = format!("CREATE TABLE {table} (id TEXT, data JSONB) USING DOCUMENT");

@@ -227,20 +227,16 @@ impl TableRecordSourceReader for TableRecordStoreSourceReader {
         let Some(scan_schema) = request.source_schema else {
             return Err(TableRecordSourceError::new(
                 TableRecordSourceErrorClass::PermanentReadFailure,
-                format!(
-                    "Catalog-table source '{}' has no schema",
-                    table.qualified_name()
-                ),
+                format!("Catalog-table source '{}' has no schema", table),
             )
             .into());
         };
-        if scan_schema.name != table.name {
+        if !table.table().matches(&scan_schema.name) {
             return Err(TableRecordSourceError::new(
                 TableRecordSourceErrorClass::TypeViolation,
                 format!(
                     "Catalog-table source '{}' does not match resolved schema '{}'",
-                    table.qualified_name(),
-                    scan_schema.name
+                    table, scan_schema.name
                 ),
             )
             .into());
@@ -255,7 +251,7 @@ impl TableRecordSourceReader for TableRecordStoreSourceReader {
                     scan_schema,
                     TableRecordScanRequest {
                         filter: None,
-                        table_id: table.qualified_name(),
+                        table_id: table.to_string(),
                         limit: None,
                         include_vector: true,
                         include_props: true,
@@ -307,6 +303,7 @@ pub trait ParentTableResolver: Send + Sync {
     async fn resolve_parent_table(
         &self,
         references_table: &str,
+        references_object_id: Option<u64>,
         tenant: Option<&str>,
     ) -> Result<Option<ResolvedParentTable>>;
 }
@@ -509,6 +506,7 @@ async fn enforce_foreign_keys_for_batch(
         let ColumnConstraint::ForeignKey {
             columns,
             references_table,
+            references_object_id,
             references_columns,
             ..
         } = constraint
@@ -528,15 +526,13 @@ async fn enforce_foreign_keys_for_batch(
         let Some(parent) = resolver
             .resolve_parent_table(
                 references_table,
+                *references_object_id,
                 tenant_context.map(|tc| tc.tenant_id.as_str()),
             )
             .await?
         else {
-            return Err(anyhow!(
-                "FOREIGN KEY ({}) on table '{}' references missing table '{}'",
-                columns.join(", "),
-                target_schema.name,
-                references_table
+            return Err(crate::services::referential::missing_parent(
+                references_table,
             ));
         };
         // TD-RELIDEQ-2: the parent's declared key (its oid) or a UNIQUE set —
@@ -1120,6 +1116,11 @@ impl TableWriteExecutor for DataFusionTableWriteExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proximadb_catalog::sql_name::SqlName;
+
+    fn named(name: &str) -> SqlName {
+        SqlName::parse(name).expect("a name")
+    }
 
     /// Without a published location each table has a prefix of its own: not that of
     /// another tenant, nor of another table of its name.
@@ -1138,8 +1139,7 @@ mod tests {
     }
 
     use crate::query::table_write_plan::{
-        CopyIntoPlan, CostEstimate, LogicalTableRef, TableWriteRouter, WriteIntentOverrides,
-        WriteMode,
+        CopyIntoPlan, CostEstimate, TableWriteRouter, WriteIntentOverrides, WriteMode,
     };
     use crate::services::operations::OperationMetrics;
     use crate::services::record_store::{
@@ -1568,8 +1568,7 @@ mod tests {
         source_schema: Option<&'a CatalogTableSchema>,
         target_schema: &'a CatalogTableSchema,
     ) -> TableWriteExecutionRequest<'a> {
-        let mut plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
+        let mut plan = CopyIntoPlan::insert_select(named("orders"), "SELECT * FROM staging");
         plan.source = source;
         TableWriteExecutionRequest {
             source_schema,
@@ -1596,8 +1595,7 @@ mod tests {
     async fn planned_executor_reports_selected_route_without_committing() {
         let schema = CatalogTableSchema::new("orders")
             .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("orders"), "SELECT * FROM staging");
         let routed = route(&schema, &plan, None);
 
         let result = PlannedOnlyTableWriteExecutor::new()
@@ -1623,7 +1621,7 @@ mod tests {
                 source: crate::query::table_write_plan::ReadSource::QuerySql(
                     "SELECT * FROM staging".to_string(),
                 ),
-                target: LogicalTableRef::new("orders"),
+                target: named("orders"),
                 write_mode: WriteMode::Append,
                 conflict_policy: Default::default(),
                 distribution: Default::default(),
@@ -1693,7 +1691,7 @@ mod tests {
             .next_batch(
                 &read_request(
                     ReadSource::CatalogTable {
-                        table: LogicalTableRef::new("orders"),
+                        table: named("orders"),
                         snapshot: Default::default(),
                     },
                     Some(&source_schema),
@@ -1712,8 +1710,7 @@ mod tests {
     async fn native_executor_writes_source_batches_through_record_store() {
         let schema = CatalogTableSchema::new("orders")
             .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("orders"), "SELECT * FROM staging");
         let routed = route(&schema, &plan, None);
         assert_eq!(routed.backend, ComputeBackend::Native);
 
@@ -1752,6 +1749,7 @@ mod tests {
         async fn resolve_parent_table(
             &self,
             _references_table: &str,
+            _references_object_id: Option<u64>,
             _tenant: Option<&str>,
         ) -> Result<Option<ResolvedParentTable>> {
             Ok(Some(ResolvedParentTable {
@@ -1839,6 +1837,7 @@ mod tests {
             .push(ColumnConstraint::ForeignKey {
                 columns: vec!["customer_id".to_string()],
                 references_table: "customers".to_string(),
+                references_object_id: None,
                 references_columns: vec!["id".to_string()],
                 on_delete: None,
                 on_update: None,
@@ -1847,8 +1846,7 @@ mod tests {
     }
 
     fn fk_routed_plan(schema: &CatalogTableSchema) -> RoutedExecutionPlan {
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("orders"), "SELECT * FROM staging");
         let routed = route(schema, &plan, None);
         assert_eq!(routed.backend, ComputeBackend::Native);
         routed
@@ -1948,8 +1946,7 @@ mod tests {
                 ],
                 ..Default::default()
             });
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("members"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("members"), "SELECT * FROM staging");
         let routed = route(&schema, &plan, None);
         assert_eq!(routed.backend, ComputeBackend::Native);
 
@@ -1994,7 +1991,7 @@ mod tests {
         });
         let reader = TableRecordStoreSourceReader::with_batch_size(source, 2);
         let read_source = ReadSource::CatalogTable {
-            table: crate::query::table_write_plan::LogicalTableRef::new("staging"),
+            table: named("staging"),
             snapshot: Default::default(),
         };
         let mut cursor = TableRecordSourceCursor::default();
@@ -2012,8 +2009,7 @@ mod tests {
     async fn native_executor_rejects_merge_until_predicates_exist() {
         let schema = CatalogTableSchema::new("orders")
             .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
-        let mut plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
+        let mut plan = CopyIntoPlan::insert_select(named("orders"), "SELECT * FROM staging");
         plan.write_mode = WriteMode::Merge;
         let routed = route(&schema, &plan, None);
 
@@ -2072,8 +2068,7 @@ mod tests {
     async fn native_executor_empty_source_completes_with_zero_rows() {
         let schema = CatalogTableSchema::new("orders")
             .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("orders"), "SELECT * FROM staging");
         let routed = route(&schema, &plan, None);
 
         let result = NativeTableWriteExecutor::new(
@@ -2094,8 +2089,7 @@ mod tests {
     async fn native_executor_propagates_store_write_failure() {
         let schema = CatalogTableSchema::new("orders")
             .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("orders"), "SELECT * FROM staging");
         let routed = route(&schema, &plan, None);
 
         let err = NativeTableWriteExecutor::new(
@@ -2114,8 +2108,7 @@ mod tests {
     async fn native_executor_rejects_direct_commit_lanes_until_implemented() {
         let schema = CatalogTableSchema::new("facts")
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM staging");
         let overrides = WriteIntentOverrides {
             row_count_hint: Some(DEFAULT_BULK_ROW_THRESHOLD),
             estimated_bytes: Some(DEFAULT_BULK_BYTES_THRESHOLD),
@@ -2144,8 +2137,7 @@ mod tests {
         let schema = CatalogTableSchema::new("facts")
             .with_workload_profile(CatalogWorkloadProfile::Olap)
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM staging");
         let routed = route(&schema, &plan, None);
         assert_eq!(routed.backend, ComputeBackend::DataFusionLocal);
 
@@ -2187,8 +2179,7 @@ mod tests {
             if backend == ComputeBackend::DataFusionLocal {
                 schema = schema.with_workload_profile(CatalogWorkloadProfile::Olap);
             }
-            let plan =
-                CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+            let plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM staging");
             let routed = route(&schema, &plan, None);
             assert_eq!(routed.backend, backend);
             let source = Arc::new(VecSourceReader::new(vec![
@@ -2223,8 +2214,7 @@ mod tests {
                 "warehouse/facts",
             ))
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM staging");
         let overrides = WriteIntentOverrides {
             row_count_hint: Some(DEFAULT_BULK_ROW_THRESHOLD),
             estimated_bytes: Some(DEFAULT_BULK_BYTES_THRESHOLD),
@@ -2269,8 +2259,7 @@ mod tests {
             .with_object_id(42)
             .with_workload_profile(CatalogWorkloadProfile::Olap)
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM staging");
         let overrides = WriteIntentOverrides {
             row_count_hint: Some(DEFAULT_BULK_ROW_THRESHOLD),
             estimated_bytes: Some(DEFAULT_BULK_BYTES_THRESHOLD),
@@ -2303,8 +2292,7 @@ mod tests {
                 "warehouse/facts",
             ))
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM staging");
         let overrides = WriteIntentOverrides {
             row_count_hint: Some(DEFAULT_BULK_ROW_THRESHOLD),
             batch_local_constraints_sufficient: Some(true),
@@ -2363,8 +2351,7 @@ mod tests {
                 "warehouse/facts",
             ))
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM staging");
         let overrides = WriteIntentOverrides {
             row_count_hint: Some(DEFAULT_BULK_ROW_THRESHOLD),
             batch_local_constraints_sufficient: Some(true),
@@ -2423,8 +2410,7 @@ mod tests {
                 layout_location,
             ))
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM staging");
         let overrides = WriteIntentOverrides {
             row_count_hint: Some(DEFAULT_BULK_ROW_THRESHOLD),
             batch_local_constraints_sufficient: Some(true),
@@ -2651,8 +2637,7 @@ mod tests {
             .with_workload_profile(CatalogWorkloadProfile::Olap)
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
         schema.location = Some("tables/data".to_string());
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM staging");
         let overrides = WriteIntentOverrides {
             row_count_hint: Some(DEFAULT_BULK_ROW_THRESHOLD),
             batch_local_constraints_sufficient: Some(true),

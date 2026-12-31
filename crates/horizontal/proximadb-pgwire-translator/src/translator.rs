@@ -81,7 +81,8 @@ impl QueryTranslator {
             "SERVER_ENCODING" => "SELECT 'UTF8' AS server_encoding".to_string(),
             "CLIENT_ENCODING" => "SELECT 'UTF8' AS client_encoding".to_string(),
             "TIMEZONE" => "SELECT 'UTC' AS timezone".to_string(),
-            "SEARCH_PATH" => "SELECT 'public' AS search_path".to_string(),
+            // The value is the session's, which the caller reads.
+            "SEARCH_PATH" => "SELECT '' AS search_path".to_string(),
             "TRANSACTION ISOLATION LEVEL" => {
                 "SELECT 'read committed' AS transaction_isolation".to_string()
             }

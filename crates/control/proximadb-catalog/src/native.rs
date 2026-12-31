@@ -464,7 +464,11 @@ impl NativeCatalog {
     /// `identifier` is unused: kept for signature symmetry with
     /// [`Self::check_namespace_and_mint_identity`], which needs it.
     fn mint_table_identity(&self, _identifier: &TableIdentifier, schema: &mut CatalogTableSchema) {
-        schema.object_id = Some(self.mint_object_id(schema.object_id));
+        let object_id = self.mint_object_id(schema.object_id);
+        schema.object_id = Some(object_id);
+        schema
+            .relational_capabilities
+            .bind_self_reference(object_id);
         for column in &mut schema.columns {
             column.object_id = Some(self.mint_object_id(column.object_id));
         }

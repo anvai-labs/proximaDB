@@ -125,6 +125,7 @@ pub mod tenant_posture;
 /// TD-COLLNAME-1: where a collection's catalog entry lives (keyed by tenant).
 pub mod collection_keys;
 pub mod manager;
+pub mod sql_name;
 pub mod table_properties;
 pub use manager::{
     CatalogFilesystemResolver, CatalogManager, TableNotVisible, TableOpLockRegistry,

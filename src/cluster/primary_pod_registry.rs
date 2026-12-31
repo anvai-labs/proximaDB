@@ -74,6 +74,8 @@
 
 use anyhow::Context;
 use dashmap::DashMap;
+use proximadb_catalog::collection_keys::collection_key;
+use proximadb_catalog::sql_name::SqlName;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -823,16 +825,15 @@ pub async fn hydrate_from_catalog(
             };
             report.seen += 1;
 
-            // The catalog stores `(namespace_path, table_name)`. The
-            // registry keys on `(tenant_id, collection_id)`. Per the
-            // convention locked in by `table_id_for` in the REST
-            // handler, `namespace = [tenant_id]` and `table_name =
-            // collection_id`. If a future catalog backend exposes
-            // multi-segment namespaces, the join below preserves
-            // them — a defensive choice that keeps the registry key
-            // round-trippable.
-            let tenant_id = table_id.namespace.join(".");
-            let collection_id = table_id.name.clone();
+            // The inverse of `collection_key`: the tenant is the first level,
+            // the id the collection's name below it.
+            let Some(tenant_id) = table_id.namespace.first().cloned() else {
+                continue;
+            };
+            let Ok(name) = SqlName::of_collection(&table_id, Some(&tenant_id)) else {
+                continue;
+            };
+            let collection_id = name.to_string();
             let state: PrimaryPod = (&cp).into();
             if registry.hydrate_if_absent(tenant_id, collection_id, state) {
                 report.inserted += 1;
@@ -867,13 +868,7 @@ pub async fn migrate_registry_to_catalog(
 
     for (tenant_id, collection_id, primary) in registry.list() {
         report.seen += 1;
-        // Convention matches the REST handler's `table_id_for`. Slice
-        // 5c's `hydrate_from_catalog` joins `namespace.levels` back
-        // to `tenant_id` with `.`; we round-trip the same way here so
-        // the boot-time hydrate-then-migrate cycle is symmetric and
-        // can't double-write.
-        let id =
-            proximadb_catalog::TableIdentifier::new(vec![tenant_id.clone()], collection_id.clone());
+        let id = collection_key(&collection_id, &tenant_id);
 
         let schema = match catalog.get_table(&id).await {
             Ok(s) => s,
@@ -1156,7 +1151,6 @@ mod tests {
     use crate::catalog::CatalogManager;
     use proximadb_catalog::{
         CatalogColumn, CatalogPrimaryPod, CatalogPrimaryPodReason, CatalogTableSchema,
-        TableIdentifier,
     };
     use proximadb_data_model::ProximaType;
 
@@ -1171,10 +1165,12 @@ mod tests {
             .await
             .expect("native catalog");
         let cat = mgr.default_catalog().await.unwrap();
-        cat.create_namespace(&[tenant.to_string()], std::collections::HashMap::new())
-            .await
-            .unwrap();
-        let id = TableIdentifier::new(vec![tenant.to_string()], collection);
+        let id = proximadb_catalog::collection_keys::collection_key(collection, tenant);
+        for depth in 1..=id.namespace.len() {
+            cat.create_namespace(&id.namespace[..depth], std::collections::HashMap::new())
+                .await
+                .unwrap();
+        }
         let schema = CatalogTableSchema::new(collection).with_column(CatalogColumn::new(
             1,
             "id",
@@ -1291,7 +1287,7 @@ mod tests {
         assert_eq!(report.skipped_table_missing, 0);
         assert_eq!(report.failed, 0);
 
-        let id = TableIdentifier::new(vec!["tenant-a".to_string()], "coll-1");
+        let id = proximadb_catalog::collection_keys::collection_key("coll-1", "tenant-a");
         let schema = mgr
             .default_catalog()
             .await
@@ -1332,7 +1328,7 @@ mod tests {
         // authoritative for any entry it already holds. Otherwise a
         // stale sidecar after a failover could clobber the current
         // catalog state.
-        let id = TableIdentifier::new(vec!["tenant-b".to_string()], "coll-2");
+        let id = proximadb_catalog::collection_keys::collection_key("coll-2", "tenant-b");
         let schema = mgr
             .default_catalog()
             .await

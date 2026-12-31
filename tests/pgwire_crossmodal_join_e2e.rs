@@ -1466,6 +1466,109 @@ async fn a_dropped_table_leaves_the_segments_of_its_namesake() {
     }
 }
 
+/// The usual reset, `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`, takes every table
+/// of the tenant's `public` with its rows and segments, those made over REST too, and
+/// nothing of another tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_public_empties_one_tenant() {
+    let server = TestPgServer::start().await.expect("server start");
+    let (http, base) = server.rest_client().expect("rest client");
+    // A table of rows, a table with a vector, a collection made over REST.
+    let names = ["plain", "vec", "rest"].map(|name| server.unique_name(name));
+    let [plain, vec, rest] = &names;
+    let fill = async |tenant: &str, client: &tokio_postgres::Client| {
+        for sql in [
+            format!("CREATE TABLE {plain} (id INT PRIMARY KEY)"),
+            format!("INSERT INTO {plain} VALUES (1)"),
+            format!("CREATE TABLE {vec} (id VARCHAR PRIMARY KEY, embedding VECTOR(2))"),
+            format!("INSERT INTO {vec} (id, embedding) VALUES ('a', '[1,0]'::vector)"),
+        ] {
+            let done = client.simple_query(&sql).await;
+            done.unwrap_or_else(|e| panic!("{sql}: {}", pg_server::db_err(&e)));
+        }
+        for (path, body) in [
+            (
+                String::new(),
+                serde_json::json!({ "name": rest, "dimension": 2, "distance_metric": "euclidean" }),
+            ),
+            (
+                format!("/{rest}/records/batch"),
+                serde_json::json!({ "records": [{ "id": "a", "vector": [1.0, 0.0] }] }),
+            ),
+        ] {
+            let answer = http
+                .post(format!("{base}/api/v2/collections{path}"))
+                .header("x-tenant-id", tenant)
+                .json(&body)
+                .send()
+                .await
+                .expect("request");
+            assert!(answer.status().is_success(), "{path}: {answer:?}");
+        }
+        for table in [vec, rest] {
+            let flushed = server.db().force_flush_tenant_collection(tenant, table);
+            flushed.await.expect("flush");
+        }
+    };
+    let rows = async |client: &tokio_postgres::Client| {
+        let mut counts = Vec::new();
+        for name in &names {
+            counts.push(count(client, &format!("SELECT count(*) FROM {name}")).await);
+        }
+        counts
+    };
+
+    let other = connect_db(&server, "other").await;
+    fill("other", &other).await;
+    let others = vector_segments(&server);
+    assert!(!others.is_empty(), "a flush writes a segment");
+
+    let client = connect_db(&server, "proximadb").await;
+    let mut failures = Vec::new();
+    for script in [
+        vec!["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"],
+        vec!["DROP SCHEMA public CASCADE; CREATE SCHEMA public;"],
+    ] {
+        // The second round fills the schema that the first one made: the names are free,
+        // and the tables start empty.
+        fill("proximadb", &client).await;
+        assert_eq!(rows(&client).await, [1, 1, 1]);
+        // The bare name of a collection made over REST is a name in `public`.
+        let sql = format!("SELECT count(*) FROM public.{rest}");
+        assert_eq!(count(&client, &sql).await, 1, "{sql}");
+        let refused = client.simple_query("DROP SCHEMA public").await;
+        let code = refused.err().and_then(|e| e.code().cloned());
+        assert_eq!(code.map(|c| c.code().to_string()).as_deref(), Some("2BP01"));
+        assert_eq!(
+            rows(&client).await,
+            [1, 1, 1],
+            "a refused drop drops nothing"
+        );
+
+        for sql in &script {
+            let done = client.simple_query(sql).await;
+            done.unwrap_or_else(|e| panic!("{sql}: {}", pg_server::db_err(&e)));
+        }
+        for name in &names {
+            let gone = client
+                .simple_query(&format!("SELECT count(*) FROM {name}"))
+                .await;
+            let code = gone.err().and_then(|e| e.code().cloned());
+            if code != Some(tokio_postgres::error::SqlState::UNDEFINED_TABLE) {
+                failures.push(format!("{script:?}: {name} answers {code:?}"));
+            }
+        }
+        let left = vector_segments(&server);
+        if left != others {
+            failures.push(format!("{script:?}: {left:?}, only {others:?} should stay"));
+        }
+        if rows(&other).await != [1, 1, 1] {
+            failures.push(format!("{script:?}: the other tenant lost rows"));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
 /// A vector table without a JSON column writes to the vector engine. Its rows
 /// stay readable from SQL after the engine flushes them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

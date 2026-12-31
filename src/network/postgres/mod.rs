@@ -25,6 +25,8 @@ pub mod relational_pipeline;
 /// Server-side SCRAM-SHA-256 (RFC 7677) — pure SASL state machine backing the
 /// pgwire `SCRAM-SHA-256` authentication mode (TD-PGWIRE-AUTH-1).
 pub mod scram;
+/// The schemas an unqualified name is looked up in.
+mod search_path;
 /// Session management for PostgreSQL client connections
 pub mod session;
 /// SQL-to-ProximaDB query translator (pgvector compatibility)

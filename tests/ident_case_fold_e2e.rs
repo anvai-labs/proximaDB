@@ -317,9 +317,7 @@ async fn kill_switch_restores_case_exact_resolution_inner() {
     // …but the folded TABLE reference must NOT resolve with the switch off.
     // (Column-level ci on the DML SELECT path predates the gate — the
     // projection/predicate resolvers were already case-insensitive — so the
-    // kill switch's observable edge is table resolution. The aggregate/GROUP-BY
-    // route is also out of scope: its table key is normalize_table_key, which
-    // lowercases by design, gate-independently.)
+    // kill switch's observable edge is table resolution.)
     let err = client.simple_query("SELECT MyCol FROM killtbl").await;
     assert!(
         err.is_err(),

@@ -40,7 +40,7 @@ pub fn table_statistics_key(tenant: Option<&str>, table: &str) -> String {
     format!(
         "{}/{}",
         proximadb_tenant::resolve_request_tenant(tenant),
-        table
+        proximadb_catalog::sql_name::SqlName::canonical(table)
     )
 }
 pub use summary::{FieldAccumulator, StatisticsSummary};
@@ -335,5 +335,19 @@ mod tests {
             !GOLDEN.contains("\"price"),
             "envelope must not carry pricing (consumer-owned, not the engine's concern)"
         );
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    /// The estimate that MATERIALIZE records is found by a SELECT that names the
+    /// table another way.
+    #[test]
+    fn one_table_has_one_statistics_key() {
+        let key = |name| super::table_statistics_key(Some("acme"), name);
+        for name in [r#""inv""#, "public.inv", r#"public."inv""#] {
+            assert_eq!(key(name), key("inv"), "{name}");
+        }
+        assert_ne!(key(r#""Inv""#), key("inv"));
     }
 }

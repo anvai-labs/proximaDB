@@ -680,7 +680,7 @@ async fn table_object_id(server: &TestPgServer, table: &str) -> u64 {
     let catalog =
         proximadb::services::system_catalog_state::SystemCatalogState::from_wal_entries(&entries)
             .expect("replay catalog WAL");
-    let identifier = proximadb_catalog::TableIdentifier::new(vec![TENANT.to_string()], table);
+    let identifier = proximadb_catalog::collection_keys::collection_key(table, TENANT);
     catalog
         .get_table(&identifier)
         .unwrap_or_else(|| panic!("catalog missing table {identifier:?}"))

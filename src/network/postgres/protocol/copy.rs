@@ -21,7 +21,7 @@ use tracing::{debug, info};
 use super::{DmlVerb, FatalSent, MAX_PGWIRE_MESSAGE_LEN, PostgresProtocol};
 use crate::network::arrow_ipc::ArrowProtoCodec;
 use crate::query::sql_frontend::admission::parse_admitted;
-use crate::query::sql_frontend::parser::{unquote_identifier_text, unquote_object_name};
+use crate::query::sql_frontend::parser::{table_name as sql_table_name, unquote_identifier_text};
 use crate::services::DmlService;
 use crate::services::dml::{DmlStatement, SqlValueLiteral};
 use crate::storage::tenant::context::TenantContext;
@@ -241,7 +241,8 @@ impl CopyStatement {
             ));
         }
         Ok(Self {
-            table: unquote_object_name(&table_name.to_string()),
+            table: sql_table_name(&table_name)
+                .map_err(|error| CopyError::new("42601", error.to_string()))?,
             columns: columns
                 .iter()
                 .map(|column| unquote_identifier_text(&column.to_string()))
@@ -879,7 +880,7 @@ mod tests {
             assert_eq!(format(&sql), Ok(expected), "{sql}");
         }
         let quoted = parse("COPY public.\"My T\" (\"A b\", c) FROM STDIN;").unwrap();
-        assert_eq!(quoted.table, "public.My T");
+        assert_eq!(quoted.table, "public.\"My T\"");
         assert_eq!(quoted.columns, ["A b", "c"]);
         for (sql, sqlstate) in [
             ("COPY t TO STDOUT", "0A000"),

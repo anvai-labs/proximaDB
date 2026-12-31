@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_table_scoped_does_not_double_prefix_explicit_tenant_namespace() {
+    async fn a_schema_with_the_tenants_own_name_lies_below_the_tenant() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let manager = CatalogManager::new();
         manager
@@ -323,7 +323,7 @@ mod tests {
 
         assert_eq!(
             table_id.namespace,
-            vec!["acmecorp".to_string(), "analytics".to_string()]
+            ["acmecorp", "acmecorp", "analytics"].map(String::from)
         );
         assert_eq!(table_id.name, "events");
     }

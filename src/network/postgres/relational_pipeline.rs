@@ -24,14 +24,13 @@
 //!   table is seeded with 3 rows so operators can demonstrate
 //!   the new path end-to-end via psql.
 
-use crate::query::execution::{
-    ExecutionControls, ExecutionPipelineResult, NativeVolcanoEngine, normalize_table_key,
-};
+use crate::query::execution::{ExecutionControls, ExecutionPipelineResult, NativeVolcanoEngine};
 #[cfg(feature = "datafusion-integration")]
-use crate::query::execution::{QueryExecutionContext, execute_sql_with_backend};
+use crate::query::execution::{ExecutionError, QueryExecutionContext, execute_sql_with_backend};
 use crate::services::ddl::is_pinned_external_layout;
 use async_trait::async_trait;
 use once_cell::sync::Lazy;
+use proximadb_catalog::sql_name::{Part, SqlName};
 use proximadb_data_model::{ProximaType, ProximaValue, StatsTrust};
 use proximadb_functions::builtins;
 use proximadb_relational_algebra::TableId;
@@ -522,7 +521,7 @@ fn same_identifier(a: &sqlparser::ast::Ident, b: &sqlparser::ast::Ident) -> bool
 /// `expr` as a pgvector distance: its metric and its two operands. A cast to a
 /// floating-point type keeps the order; any other cast changes what the
 /// statement sorts by, so such an expression is not the distance.
-fn pgvector_distance_expr(
+pub(super) fn pgvector_distance_expr(
     expr: &SqlExpr,
 ) -> Option<(proximadb_distance_types::DistanceMetric, &SqlExpr, &SqlExpr)> {
     match expr {
@@ -1562,22 +1561,7 @@ pub(super) fn is_catalog_read(sql: &str) -> bool {
     impl sqlparser::ast::Visitor for CatalogRelations {
         type Break = ();
         fn pre_visit_relation(&mut self, table: &sqlparser::ast::ObjectName) -> ControlFlow<()> {
-            use sqlparser::ast::ObjectNamePart::Identifier;
-            let catalog = match table.0.as_slice() {
-                [Identifier(name)] => {
-                    name.quote_style.is_none() && name.value.eq_ignore_ascii_case("pg_class")
-                }
-                [Identifier(schema), Identifier(_)] if schema.quote_style.is_none() => [
-                    "pg_catalog",
-                    "information_schema",
-                    "xcatalog",
-                    "proximadb_catalog",
-                ]
-                .iter()
-                .any(|s| schema.value.eq_ignore_ascii_case(s)),
-                _ => false,
-            };
-            if !catalog {
+            if crate::services::catalog_introspection::system_relation(table).is_none() {
                 return ControlFlow::Break(());
             }
             self.0 = true;
@@ -1930,6 +1914,11 @@ pub(super) async fn try_run_select_typed(
     } else {
         sql_names
     };
+    // The table behind each name of the statement in lower case.
+    #[cfg(feature = "datafusion-integration")]
+    let mut in_lower_case: HashMap<Vec<String>, Option<u64>> = HashMap::new();
+    #[cfg(feature = "datafusion-integration")]
+    let mut names_differ_only_in_case = false;
     let mut in_vector_store = false;
     // Whether the calling transaction staged a write to a table this query reads.
     #[cfg(feature = "datafusion-integration")]
@@ -1971,11 +1960,20 @@ pub(super) async fn try_run_select_typed(
         if !seen_sql_names.insert((raw.as_str(), sql_name.clone())) {
             continue;
         }
+        // The catalog's own names stand for nothing else, whatever tables the user has.
+        if is_system_catalog_relation(raw) {
+            unresolved.get_or_insert_with(|| (raw, anyhow::anyhow!("a system relation")));
+            continue;
+        }
         let exact = dml.resolve_relational_schema_exact(&sql_name, tenant).await;
+        // Whether the engines' own rule, lower case without quotes, reads this name as written.
+        let as_written = SqlName::parse(raw).is_ok_and(|name| {
+            let mut parts = name.parts().iter();
+            parts.all(|part| part.quoted || !part.text.bytes().any(|b| b.is_ascii_uppercase()))
+        });
         let resolved = match exact {
             Ok(schema)
-                if raw == &sql_name
-                    || schema.storage_layouts.iter().any(is_pinned_external_layout) =>
+                if as_written || schema.storage_layouts.iter().any(is_pinned_external_layout) =>
             {
                 Ok(schema)
             }
@@ -2017,9 +2015,17 @@ pub(super) async fn try_run_select_typed(
                     }
                     continue;
                 }
-                let key = normalize_table_key(raw);
+                let key = SqlName::statement_key(raw);
                 if tables.contains_key(&key) {
                     continue;
+                }
+                #[cfg(feature = "datafusion-integration")]
+                if let Ok(name) = SqlName::parse(&key) {
+                    let table_id = catalog_schema.object_id;
+                    let lower = name.parts().iter().map(|part| part.text.to_lowercase());
+                    if let Some(other) = in_lower_case.insert(lower.collect(), table_id) {
+                        names_differ_only_in_case |= other.is_none() || other != table_id;
+                    }
                 }
                 #[cfg(feature = "datafusion-integration")]
                 if let Some(location) = catalog_table_is_parquet_backed(&catalog_schema) {
@@ -2080,9 +2086,6 @@ pub(super) async fn try_run_select_typed(
                 tables.insert(key, PreparedTable::from_catalog(raw, &catalog_schema));
             }
             Err(e) => {
-                if tables.contains_key(&normalize_table_key(raw)) {
-                    continue;
-                }
                 tracing::debug!(
                     target: "proximadb::pgwire::new_pipeline",
                     "relational schema resolve for `{raw}` failed: {e}; falling through to legacy"
@@ -2473,7 +2476,7 @@ pub(super) async fn try_run_select_typed(
             // case costs no scan.
             #[cfg(feature = "duckdb")]
             crate::query::table_write_plan::ComputeBackend::DuckDbCompat
-                if !relational_abac_required =>
+                if !relational_abac_required && !names_differ_only_in_case =>
             {
                 let duckdb_delta_clean = {
                     use crate::query::execution::olap_delta_merge::OlapDeltaSource;
@@ -2591,6 +2594,7 @@ pub(super) async fn try_run_select_typed(
                     tables: olap_delta_tables,
                 })
             },
+            names_differ_only_in_case,
             // Full ANSI SQL over pgwire: when the shared relational frontend can't
             // yet lower a query (e.g. typed DATE literals, certain subquery/window
             // shapes), execute it through DataFusion's own ANSI SQL planner over the
@@ -2686,6 +2690,9 @@ pub(super) async fn try_run_select_typed(
                     error = %e,
                     "ABAC Parquet lowering declined at scan open; falling back to Volcano"
                 );
+            }
+            Err(ExecutionError::Planning(refusal)) if split_coded_error(&refusal).is_some() => {
+                return Some(Err(refusal));
             }
             Err(e) => return Some(Err(e.to_string())),
         }
@@ -3799,14 +3806,14 @@ impl CatalogLookup for SnapshotCatalog {
     fn lookup_table(&self, name: &str) -> Option<std::sync::Arc<RelationalSchema>> {
         // Refcount bump — the per-lookup schema deep clone is gone.
         self.tables
-            .get(&normalize_table_key(name))
+            .get(&SqlName::statement_key(name))
             .map(|t| std::sync::Arc::clone(&t.schema))
     }
 }
 
 impl ReaderFactory for SnapshotCatalog {
     fn open_reader(&self, table: &TableId) -> Result<Box<dyn RelationalReader>, ExecError> {
-        let key = normalize_table_key(&table.name);
+        let key = SqlName::statement_key(&table.name);
         let prepared = self
             .tables
             .get(&key)
@@ -3851,14 +3858,14 @@ impl CapabilityResolver for SnapshotCapabilities {
 
     fn primary_key(&self, table: &TableId) -> Vec<usize> {
         self.pk_by_table
-            .get(&normalize_table_key(&table.name))
+            .get(&SqlName::statement_key(&table.name))
             .cloned()
             .unwrap_or_default()
     }
 
     fn secondary_index_columns(&self, table: &TableId) -> Vec<String> {
         self.secondary_by_table
-            .get(&normalize_table_key(&table.name))
+            .get(&SqlName::statement_key(&table.name))
             .cloned()
             .unwrap_or_default()
     }
@@ -4589,7 +4596,7 @@ async fn build_snapshot(
     collect_table_names(query, &mut names);
     let mut tables: HashMap<String, PreparedTable> = HashMap::new();
     for raw in &names {
-        let key = normalize_table_key(raw);
+        let key = SqlName::statement_key(raw);
         if tables.contains_key(&key) {
             continue;
         }
@@ -4620,18 +4627,22 @@ fn public_bare_names(names: &[String]) -> Option<Vec<&str>> {
     if !names.iter().any(|n| n.starts_with("public.")) {
         return None;
     }
-    names
-        .iter()
-        .map(|name| {
-            let bare = name.strip_prefix("public.").unwrap_or(name);
-            (!bare.is_empty() && !bare.contains('.')).then_some(bare)
-        })
+    let bare = names.iter().map(|name| without_public(name));
+    bare.map(|name| (!name.contains('.')).then_some(name))
         .collect()
 }
 
-/// PGWire exposes the default schema as public. A catalog can also
-/// have a literal namespace of that name. Never shadow it, broaden
-/// search_path, case-fold a quoted identifier, or rewrite SQL text.
+/// The bare name of a table that `name` puts in the schema `public`: the engine registers
+/// a published input under it. Any other name is kept.
+#[cfg(feature = "native-sql-tiles")]
+fn without_public(name: &str) -> &str {
+    name.strip_prefix("public.")
+        .filter(|bare| !bare.is_empty() && !bare.contains('.'))
+        .unwrap_or(name)
+}
+
+/// PGWire exposes the default schema as public. Never broaden search_path, case-fold a
+/// quoted identifier, or rewrite SQL text.
 #[cfg(feature = "native-sql-tiles")]
 pub(super) async fn published_public_inputs(
     names: &[String],
@@ -4647,7 +4658,6 @@ pub(super) async fn published_public_inputs(
 }
 
 /// Preserve a partial published match even when a missing input comes first.
-/// A literal public namespace always takes precedence over its default alias.
 #[cfg(feature = "native-sql-tiles")]
 async fn lookup_published_inputs(
     names: &[String],
@@ -4657,16 +4667,7 @@ async fn lookup_published_inputs(
     let mut tables = HashMap::new();
     let mut incomplete = false;
     for original in names {
-        let name = match original.strip_prefix("public.") {
-            Some(bare) if !bare.is_empty() && !bare.contains('.') => {
-                match dml.table_visible_for_tenant(original, tenant).await {
-                    Ok(false) => bare,
-                    Ok(true) => original.as_str(),
-                    Err(_) => return Err("0A000: cannot resolve published namespace".into()),
-                }
-            }
-            _ => original.as_str(),
-        };
+        let name = without_public(original);
         if tables.contains_key(name) {
             continue;
         }
@@ -6075,11 +6076,21 @@ fn unresolved_window_decline(
     ))
 }
 
-/// `pg_catalog.*` / `information_schema.*` — served by pgwire's introspection
-/// stubs, never by the relational pipeline.
+/// `pg_catalog.*`, written with or without the schema, and `information_schema.*`:
+/// served by pgwire's introspection, never by the relational pipeline.
 fn is_system_catalog_relation(relation: &str) -> bool {
-    let lower = relation.trim().to_ascii_lowercase();
-    lower.starts_with("pg_catalog.") || lower.starts_with("information_schema.")
+    let Ok(name) = SqlName::parse(relation) else {
+        return false;
+    };
+    let folded = |part: &Part| match part.quoted {
+        true => part.text.clone(),
+        false => part.text.to_ascii_lowercase(),
+    };
+    match name.parts() {
+        [table] => crate::services::catalog_introspection::is_system_relation(&folded(table)),
+        [schema, _] => matches!(folded(schema).as_str(), "pg_catalog" | "information_schema"),
+        _ => false,
+    }
 }
 
 fn set_expr_engages(body: &SetExpr) -> bool {
@@ -6953,7 +6964,10 @@ mod tests {
         assert!(unresolved.contains("nosuch") && unresolved.contains("does not exist"));
         assert!(is_system_catalog_relation("PG_CATALOG.pg_proc"));
         assert!(is_system_catalog_relation("information_schema.columns"));
-        assert!(!is_system_catalog_relation("public.t"));
+        assert!(is_system_catalog_relation("PG_Type"));
+        for user in ["public.t", "public.pg_type", "pg_values", "\"PG_TYPE\""] {
+            assert!(!is_system_catalog_relation(user), "{user}");
+        }
         assert!(engages(
             "SELECT coalesce(lag(val) OVER (ORDER BY id), 0) FROM t"
         ));
@@ -7427,7 +7441,7 @@ mod tests {
     fn collect_table_names_covers_join_and_normalizes() {
         let statements = Parser::parse_sql(
             &GenericDialect {},
-            "SELECT * FROM Emp JOIN \"dept\" ON Emp.d = dept.id",
+            "SELECT * FROM public.Emp JOIN \"dept\" ON Emp.d = dept.id",
         )
         .expect("parse");
         let [Statement::Query(query)] = statements.as_slice() else {
@@ -7435,9 +7449,8 @@ mod tests {
         };
         let mut names = Vec::new();
         collect_table_names(query, &mut names);
-        let keys: Vec<String> = names.iter().map(|n| normalize_table_key(n)).collect();
-        assert!(keys.contains(&"emp".to_string()), "got {keys:?}");
-        assert!(keys.contains(&"dept".to_string()), "got {keys:?}");
+        let keys: Vec<String> = names.iter().map(|n| SqlName::statement_key(n)).collect();
+        assert_eq!(keys, ["Emp", r#""dept""#]);
     }
 
     fn parse_query(sql: &str) -> SqlQuery {
@@ -7703,7 +7716,7 @@ mod tests {
         };
         let mut names = Vec::new();
         collect_table_names(query, &mut names);
-        let keys: Vec<String> = names.iter().map(|n| normalize_table_key(n)).collect();
+        let keys: Vec<String> = names.iter().map(|n| SqlName::statement_key(n)).collect();
         // Both the outer table AND the subquery table must be collected so the
         // snapshot prepares `dept` (else the Semi-join subquery can't lower).
         assert!(keys.contains(&"emp".to_string()), "got {keys:?}");
@@ -7791,7 +7804,7 @@ mod tests {
         );
         let mut names = Vec::new();
         collect_table_names(&query, &mut names);
-        let keys: Vec<String> = names.iter().map(|n| normalize_table_key(n)).collect();
+        let keys: Vec<String> = names.iter().map(|n| SqlName::statement_key(n)).collect();
         assert!(
             keys.contains(&"knows".to_string()),
             "CTE body base table must be collected, got {keys:?}"
@@ -7846,7 +7859,7 @@ mod tests {
 
         // Single-col PK table → planner can pick PkLookup (name normalized).
         assert_eq!(resolver.primary_key(&TableId::new("users")), vec![0]);
-        assert_eq!(resolver.primary_key(&TableId::new("USERS")), vec![0]);
+        assert_eq!(resolver.primary_key(&TableId::new("public.users")), vec![0]);
         // Composite/no-PK and unknown tables → empty → planner keeps full scan.
         assert!(resolver.primary_key(&TableId::new("edges")).is_empty());
         assert!(resolver.primary_key(&TableId::new("unknown")).is_empty());
@@ -7866,7 +7879,7 @@ mod tests {
         // TD-127: secondary-indexed columns surfaced per-table (name-normalized);
         // unknown tables → empty → planner keeps a full scan.
         assert_eq!(
-            resolver.secondary_index_columns(&TableId::new("USERS")),
+            resolver.secondary_index_columns(&TableId::new("public.users")),
             vec!["name".to_string()]
         );
         assert!(
@@ -8062,6 +8075,9 @@ mod tests {
             "SELECT * FROM /* introspect */ pg_catalog.pg_class",
             "SELECT * FROM information_schema.columns",
             "SELECT * FROM xcatalog.tables",
+            "SELECT * FROM pg_type",
+            "SELECT * FROM \"pg_catalog\".\"pg_type\"",
+            "SELECT * FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace",
         ] {
             assert!(is_catalog_read(sql), "{sql:?}");
         }
@@ -8069,6 +8085,8 @@ mod tests {
             "SELECT id FROM /* comment */ pg_catalog_backup",
             "SELECT id FROM t WHERE id IS DISTINCT FROM pg_catalog.version()",
             "SELECT * FROM pg_class, t",
+            "SELECT * FROM public.pg_type",
+            "SELECT * FROM pg_values",
             "WITH c AS (SELECT 1), d AS (SELECT 2) SELECT * FROM c, d",
             "SELECT 1 UNION SELECT id FROM t",
             "select * from t;",
