@@ -4384,7 +4384,7 @@ mod tests {
             .expect("parse")
             .expect("a DDL statement");
         let names = ddl.tables_of_cascade(&drop, None).await.expect("names");
-        assert_eq!(names, ["shop.orders"]);
+        assert_eq!(names, [r#""shop"."orders""#]);
     }
 
     #[tokio::test]
