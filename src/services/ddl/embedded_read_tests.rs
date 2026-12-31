@@ -17,7 +17,7 @@ use crate::services::operations::vectors::{
 use crate::services::{DdlService, DrainerInsertSink, EmbeddedRecord};
 use crate::storage::tenant::context::TenantContext;
 
-fn record(id: &str, c: &str) -> ProximaRecord {
+pub(super) fn record(id: &str, c: &str) -> ProximaRecord {
     let mut record = ProximaRecord {
         oid: id.to_string(),
         embeddings: vec![EmbeddingCell::new_fp32(
