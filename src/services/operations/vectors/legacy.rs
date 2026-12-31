@@ -2160,7 +2160,7 @@ impl VectorOperationsService {
         // REST / gRPC inserts into a non-fp32 collection produce the
         // right typed cells (and the right per-precision metric
         // accumulation at WAL flush). The queue-drainer path gets this
-        // via BulkLoadDrainerSink + CanonicalPrecisionResolver; this
+        // via RecordUpsertSink + CanonicalPrecisionResolver; this
         // is the equivalent for the direct insert path, using the
         // collection the request tenant resolved.
         if let Some(cfg) = collection.config.as_ref()

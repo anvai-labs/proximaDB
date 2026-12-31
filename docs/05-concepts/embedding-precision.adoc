@@ -102,7 +102,7 @@ coerces records to that precision before WAL append:
 * REST / gRPC `POST /api/v1/vectors/batch` — coerced at
   `VectorOperationsService::vector_batch_v1`.
 * Async embedding drainer (queue-driven ingest) — coerced at
-  `BulkLoadDrainerSink`.
+  `RecordUpsertSink`.
 * Compaction read+rewrite — preserves the source precision via the
   `precision_hint` channel from the compaction scheduler.
 

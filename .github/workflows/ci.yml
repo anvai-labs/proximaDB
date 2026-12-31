@@ -3958,7 +3958,6 @@ jobs:
               --test jsonb_integration_test \
               --test logical_operators_tests \
               --test mtls_integration_test \
-              --test nova_ingest_sorted_segment \
               --test objstore_segment_path_guard_test \
               --test objstore_url_construction_test \
               --test objstore_zero_vector_recovery_test \

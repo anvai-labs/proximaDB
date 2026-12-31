@@ -125,44 +125,6 @@ impl UnifiedStorageFormat for SstEngine {
         Ok(())
     }
 
-    /// SST's LSM bulk-load override (Phase 2F-b).
-    ///
-    /// Same shape as NOVA's override — SST's `flush_implementation`
-    /// already takes `FlushParameters { vector_records, collection_config, .. }`
-    /// and writes a single SSTable file via the existing writer, so
-    /// the trait method just builds a synthetic params and delegates.
-    /// WAL + memtable are bypassed because we never call into the
-    /// per-record insert path.
-    ///
-    /// SST adds quantization on top of NOVA's path (Binary → INT8 →
-    /// FP32 progressive search), so bulk-loaded segments inherit the
-    /// same hierarchical bloom filters and progressive quantization
-    /// the normal flush produces.
-    async fn ingest_sorted_segment(
-        &self,
-        collection_id: &str,
-        base_path: &str,
-        records: Vec<proximadb_records::ProximaRecord>,
-    ) -> Result<crate::storage::traits::SegmentIngestResult> {
-        use crate::storage::engines::core::ops::bulk_ingest::{
-            build_bulk_flush_parameters, empty_segment_result, segment_result_from_flush,
-        };
-
-        let count = records.len();
-        if count == 0 {
-            return Ok(empty_segment_result(collection_id));
-        }
-
-        let params = build_bulk_flush_parameters(collection_id, base_path, records, "SST")?;
-        let flush_result = self.flush_implementation(&params).await?;
-        Ok(segment_result_from_flush(
-            collection_id,
-            count,
-            &flush_result,
-            "sst",
-        ))
-    }
-
     /// SST implements the cross-level FULL collapse (`compact_collection_full`),
     /// so it honours `full` and `full_target_segments`.
     fn supports_full_compaction(&self) -> bool {

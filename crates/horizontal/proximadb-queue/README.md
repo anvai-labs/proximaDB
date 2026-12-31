@@ -64,21 +64,12 @@ respect them; deviations require explicit revision of this document.
    in-process `DashMap`-backed lease enforces this within a single
    ProximaDB process; cross-process disk-backed leases extend the same
    guarantee across replicas when the disk tier lands.
-5. **The async drainer bypasses WAL+memtable and bulk-loads SST
-   segments directly.** This is LSM-aware: per-record WAL+memtable
-   ingestion is optimal at p99-latency-budgeted batch-of-one writes;
-   batched bulk-load is optimal once you've amortized over more than a
-   handful of records. The queue's disk tier already provides
-   durability before the drainer pulls, so the WAL is redundant
-   overhead on the async path. The drainer:
-   (a) pulls a batch from one partition,
-   (b) embeds them in one inference call,
-   (c) sorts by oid,
-   (d) writes a single SST segment with one fsync,
-   (e) atomically commits the segment to the collection's manifest,
-   (f) acks the queue messages.
-   Crash recovery is "replay the queue from the last ack" — the SST
-   segment is either committed or it isn't; there's no half-state.
+5. **The async drainer writes through the unified log.** Each batch is an
+   upsert of the record API, as every other record write is, so a read
+   sees the rows before they are flushed and there is one write path into
+   a collection (TD-EMBEDREAD-1). It writes no segment past the log. A
+   large import that commits data files with one log record would be a
+   design of its own.
 6. **Queue partitions are aligned with tenant-to-instance assignment.**
    The drainer for partition K only consumes messages for tenants
    whose target collection lives on the local instance. This avoids
@@ -148,34 +139,29 @@ the optimal LSM ingestion pattern differs by batch size.
                           │             sort by oid
                           │                       │
                           ▼                       ▼
-              ┌──────────────────┐      ┌─────────────────────────┐
-              │ WAL append       │      │ BULK-LOAD: write SST    │
-              │   ↓ fsync        │      │ segment directly        │
-              │ memtable insert  │      │   ↓ one fsync per batch │
-              │   ↓ (async flush)│      │ atomic manifest commit  │
-              │ SST segment      │      │   ↓                     │
-              │   ↓ (compaction) │      │ queue.ack               │
-              │ merged tiers     │      │                         │
-              └──────────────────┘      └─────────────────────────┘
-                       │                          │
-                       └─────────┬────────────────┘
-                                 ▼
+                          └───────────┬───────────┘
+                                      ▼
+                        ┌───────────────────────────┐
+                        │ WAL append (upsert)       │
+                        │   ↓ memtable insert       │
+                        │   ↓ (async flush)         │
+                        │ segment → compaction      │
+                        │ (drainer then queue.ack)  │
+                        └───────────────────────────┘
+                                      ▼
                           searchable corpus
 ```
 
-### Why the two paths converge at SST but take different routes
+### What differs between the two paths
 
-| Path | Latency budget | LSM pattern | Why |
+| Path | Latency budget | How it writes | Why |
 |---|---|---|---|
-| **Sync** | < 2s p99 | WAL → memtable → SST (background flush) | One record at a time; latency-dominated; memtable serves immediate reads before flush; cheap fsync amortized over the request lifecycle |
-| **Async** | 202 in <10ms; searchable in <5min | Queue → bulk-load SST (skip WAL + memtable) | Drainer accumulates N records per batch; one SST write + one fsync amortizes across N; skipping memtable avoids memory pressure from large backfills; sorted-on-write avoids compaction churn |
+| **Sync** | < 2s p99 | embed inline → WAL → memtable → flush | One record at a time; latency-dominated |
+| **Async** | 202 in <10ms; searchable in <5min | queue → batched embed → WAL → memtable → flush | The saving is in the batched inference; the storage write is the same |
 
-**Async deliberately bypasses WAL and memtable.** Durability is provided
-by the queue's disk tier — the drainer only pulls messages that have
-already been fsync'd. On drainer crash mid-SST-write, recovery is:
-replay queue (idempotent via `message_id`) → re-derive the SST segment.
-This is the LSM bulk-load pattern used by RocksDB `IngestExternalFile`,
-Cassandra `SSTableLoader`, and DuckDB COPY.
+The queue's disk tier holds a message until the drainer has written it and
+acknowledged it. After a crash the drainer replays from its last
+acknowledgement; a row written twice is replaced, not duplicated.
 
 ### Storage isolation — queue files never reach the search index
 
@@ -222,7 +208,7 @@ in its own subdirectory:
 
 | Modality | Topic name | Use |
 |---|---|---|
-| Vector | `embed-ingest` | text → vector embedding before SST bulk-load |
+| Vector | `embed-ingest` | text → vector embedding before the upsert |
 | Document | `doc-index` | tokenize + chunk before document collection write |
 | Graph | `graph-edge-discovery` | edge inference before graph mutation |
 | Observability | `obs-aggregation` | rollup events before observability collection write |
@@ -237,14 +223,11 @@ The drainer wraps each batch in a four-step boundary:
 loop:
   msgs    = consumer.poll(batch_size)        # [A] in-flight; not deleted
   vectors = EmbeddingService.embed(msgs)     # [B] pure compute, no side effect
-  sst     = bulk_load_sst(vectors, msgs)     # [C] write SST + atomic manifest swap
+  upsert_record_batch(vectors, msgs)         # [C] into the unified log
   consumer.ack(msg_ids)                      # [D] offset commit → segment reapable
 ```
 
-The atomic boundary is `[C]`: the SST file is staged as a temp file
-under `{collection_root}/{name}/sst/.tmp/`, then a single
-compare-and-swap on the collection's manifest publishes it. Either the
-segment is committed or it isn't — there's no half-state.
+The atomic boundary is `[C]`, the log's append of the batch.
 
 #### Crash recovery scenarios
 
@@ -329,8 +312,8 @@ throughput; the sync path has no such buffer.
 A 32-record drainer batch costs ~1.5× a single-record inference (model
 load + tokenizer setup amortized) → **~21× more records per unit of
 compute** vs the sync path. This is the structural reason async ingest
-is roughly 5-10× cheaper per record at the inference layer alone (the
-LSM bulk-load on top adds further savings at the storage layer).
+is roughly 5-10× cheaper per record at the inference layer. The storage
+write costs the same on both paths.
 
 This throughput differential is the architectural basis for the higher
 sync price tier in AnvaiOps pricing (the public-facing rate uses a +33%

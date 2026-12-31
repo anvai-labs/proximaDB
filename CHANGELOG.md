@@ -11,6 +11,14 @@ its manifest in a folder of its own below the configured location, named by an i
 its system catalog. A manifest segment that could not be synced is no longer reported as written
 (TD-WAL-8).
 
+**Fixed (background embedding):** after the background embedding writer replaced a row that was not yet flushed, a read
+by id and an SQL point lookup still answered the old row, and an SQL `UPDATE` of it wrote the old row back over the new
+one. The writer now writes through the unified log, as an upsert, as every other record write does. On the HELIX engine,
+where it went into the log already, it was refused a row whose id was held; it now replaces it.
+
+**Breaking:** the writer's direct segment path is removed, with `ingest_sorted_segment` of the storage engine trait. Its
+batches now pass the checks of a record write (validation, quotas), and are in the log before they are in a segment.
+
 **Fixed (writes beside `ALTER TABLE`):** a record written over REST, gRPC or Arrow Flight while an `ALTER TABLE` added a
 column, or purged a dropped one, could be acknowledged and then overwritten with the older row. Such a write now waits for
 the statement. It waits as long as the statement takes to rewrite the rows, and the statement waits, with no bound, for

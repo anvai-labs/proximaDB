@@ -38,11 +38,6 @@
 //!
 //! ## What's still deferred
 //!
-//! - **SST bulk-load bypass** (Phase 2F): today, the drainer's insert
-//!   goes through the normal WAL → memtable path. Locked invariant #5
-//!   says async should bulk-load SST segments directly. The
-//!   [`DrainerInsertSink`] trait makes this swap-in-place when the
-//!   storage-engine refactor lands.
 //! - **DLQ on max_attempts**: a failed batch terminates the drainer and
 //!   releases its consumer lease so a supervisor-created replacement can
 //!   replay from durable progress; no explicit DLQ promotion yet.
@@ -300,10 +295,6 @@ impl EmbeddingDrainer {
 
     /// Process one polled batch: parse → embed → insert → ack.
     ///
-    /// This is the function the SST-bulk-load optimization (deferred
-    /// Phase 2F) will rewrite. Today it loops sink.insert per message;
-    /// future version groups all batch records, sorts by oid, and
-    /// calls a `BulkLoader::ingest_sorted_segment` once.
     async fn process_batch(
         &self,
         consumer: &proximadb_queue::Consumer,
@@ -1371,7 +1362,7 @@ mod tests {
     /// With a resolver attached and a fp16 collection in the catalog,
     /// the drainer must stamp `EmbeddedRecord.target_precision = Some(Fp16)`
     /// on every record routed to that collection. The sink (in
-    /// production: BulkLoadDrainerSink) then coerces the fp32 vector
+    /// production: RecordUpsertSink) then coerces the fp32 vector
     /// to fp16 before constructing the ProximaRecord. End-to-end ingest
     /// for an fp16 collection now produces fp16 records.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -250,8 +250,8 @@ impl VectorWriteCoordinator {
                 .await;
         }
 
-        // Large-batch path. It remains WAL-backed until direct segment commit
-        // has an accepted durability proof.
+        // Large-batch path. It is WAL-backed, as every record write is: no path
+        // writes a segment past the log (TD-EMBEDREAD-1).
         info!(
             "🚀 Using WAL-backed bulk path for batch: {} vectors (reason: {})",
             vector_count, decision.reason

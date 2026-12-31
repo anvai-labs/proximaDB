@@ -9,7 +9,7 @@ use proximadb_runtime::CollectionPort;
 
 use crate::api_handlers::record_ops_service::RecordOpsService;
 use crate::proto::proximadb_v1::{CollectionConfig, StorageEngine};
-use crate::services::bulk_load::{BulkLoadDrainerSink, BulkLoader};
+use crate::services::embedding_sink::RecordUpsertSink;
 use crate::services::operations::vectors::{
     VectorOperationsService, create_test_service_with_catalog,
 };
@@ -26,7 +26,7 @@ const ENGINES: [StorageEngine; 3] = [
 struct Rows {
     service: Arc<VectorOperationsService>,
     collection: String,
-    embedded: BulkLoadDrainerSink,
+    embedded: RecordUpsertSink,
     _root: tempfile::TempDir,
 }
 
@@ -44,15 +44,13 @@ impl Rows {
         let collection = CollectionPort::create_collection(&*collections, config, Some("default"))
             .await?
             .id;
-        let loader = BulkLoader::new(
-            Arc::new(RecordOpsService::new(collections, service.clone())),
-            service.clone(),
-            format!("file://{}", root.path().join("data").display()),
-        );
         Ok(Self {
-            service,
+            service: service.clone(),
             collection,
-            embedded: BulkLoadDrainerSink::new(Arc::new(loader)),
+            embedded: RecordUpsertSink::new(Arc::new(RecordOpsService::new(
+                collections,
+                service.clone(),
+            ))),
             _root: root,
         })
     }

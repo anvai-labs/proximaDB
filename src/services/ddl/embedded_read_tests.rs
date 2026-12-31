@@ -9,8 +9,8 @@ use proximadb_runtime::CollectionPort;
 
 use crate::api_handlers::record_ops_service::RecordOpsService;
 use crate::catalog::CatalogManager;
-use crate::services::bulk_load::{BulkLoadDrainerSink, BulkLoader};
 use crate::services::dml::DmlService;
+use crate::services::embedding_sink::RecordUpsertSink;
 use crate::services::operations::vectors::{
     VectorOperationsService, create_test_service_with_catalog,
 };
@@ -51,8 +51,8 @@ pub(super) struct FedCollection {
     pub(super) dml: DmlService,
     /// The collection's id.
     pub(super) collection: String,
-    /// The background embedding writer's way in: a segment of its own, past the log.
-    embedded: BulkLoadDrainerSink,
+    /// The background embedding writer's way in: an upsert through the log.
+    embedded: RecordUpsertSink,
     _root: tempfile::TempDir,
 }
 
@@ -67,17 +67,15 @@ impl FedCollection {
         let collection = CollectionPort::create_collection(&*collections, config, Some("default"))
             .await?
             .id;
-        let loader = BulkLoader::new(
-            Arc::new(RecordOpsService::new(collections, service.clone())),
-            service.clone(),
-            format!("file://{}", root.path().join("data").display()),
-        );
         Ok(Self {
             dml: DmlService::new(catalog.clone(), service.clone()),
-            service,
+            service: service.clone(),
             catalog,
             collection,
-            embedded: BulkLoadDrainerSink::new(Arc::new(loader)),
+            embedded: RecordUpsertSink::new(Arc::new(RecordOpsService::new(
+                collections,
+                service.clone(),
+            ))),
             _root: root,
         })
     }
@@ -135,8 +133,8 @@ impl FedCollection {
     }
 }
 
-/// No statement runs beside anything here: a read by key answers the log's unflushed copy
-/// over the segment the embedding writer wrote later, and an `UPDATE` writes that copy back.
+/// No statement runs beside anything here: the embedding writer's copy is the newest one a
+/// read by key answers, and an `UPDATE` keeps it.
 #[tokio::test]
 async fn an_update_after_an_embedded_upsert_keeps_it() -> anyhow::Result<()> {
     let fed = FedCollection::new().await?;

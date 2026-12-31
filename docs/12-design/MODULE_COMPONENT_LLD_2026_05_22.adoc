@@ -1101,7 +1101,6 @@ classDiagram
     +do_compact(CompactionParameters) CompactionResult
     +vector_by_id(collection_id, base_path, vector_id) Option~ProximaRecord~
     +search_vectors_unified(StorageQueryContext) Vec~OptimizedSearchRecord~
-    +ingest_sorted_segment(collection_id, base_path, records) SegmentIngestResult
     +create_scan(collection_id, strategy, config) ScanIterator
     +supports_atomic_operations() bool
   }
