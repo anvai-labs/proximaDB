@@ -8,7 +8,6 @@ use tracing::{debug, info};
 
 use crate::core::search::bounded_queue::BoundedPriorityQueue;
 use crate::core::search::results::OptimizedSearchRecord;
-use crate::core::search::sql_value_filter::evaluate_filter_on_record;
 use crate::storage::persistence::filesystem::FilesystemFactory;
 use proximadb_distance_kernel::DistanceMetric;
 
@@ -67,20 +66,20 @@ impl NovaSearchOperations {
         let k = ctx.top_k();
         let _distance_metric = ctx.distance_metric();
         let collection_id = &ctx.collection.id;
-        let filter_expression = ctx.search_params.filter_expression.as_ref();
+        let restricts = ctx.row_rule().restricts();
 
         info!(
             "🔍 NOVA: Searching with k={}, query_dim={}, filters={:?}",
             k,
             query_vector.len(),
-            filter_expression.is_some()
+            restricts
         );
 
         let collection_size = 1000; // Default collection size estimate
 
         // For now, implement direct search logic here
         // Check if we should use progressive search
-        if self.should_use_progressive_search(k, collection_size, filter_expression.is_some()) {
+        if self.should_use_progressive_search(k, collection_size, restricts) {
             self.search_with_progressive_refinement(ctx, collection_id)
                 .await
         } else if self.should_use_streaming_search(k, collection_size) {
@@ -122,7 +121,7 @@ impl NovaSearchOperations {
             .query_vector()
             .ok_or_else(|| anyhow::anyhow!("No query vector provided"))?;
         let k = ctx.top_k();
-        let filter_expression = ctx.search_params.filter_expression.as_ref();
+        let rule = ctx.row_rule();
 
         // Get files for the collection
         // NOVA stores files in {base_location}/{collection_id}/data (standard path)
@@ -202,7 +201,7 @@ impl NovaSearchOperations {
         // top-k candidate (Euclidean clamp-gap lower bound > current k-th best).
         let prune_enabled = matches!(ctx.distance_metric(), DistanceMetric::Euclidean)
             && !ctx.search_params.block_prune.force_exact
-            && filter_expression.is_none()
+            && !rule.restricts()
             && !vector_bounds_prune_disabled();
         let mut bounds_pruned_total: u64 = 0;
 
@@ -294,7 +293,6 @@ impl NovaSearchOperations {
                     global.observe(nova_hit_id(record), key);
                 }
                 let now_ns = proximadb_kernel::time::now_unix_ns();
-                let filter_context = ctx.filter_context();
                 let mut file_hits: Vec<(OptimizedSearchRecord, proximadb_records::VersionKey)> =
                     records
                         .into_iter()
@@ -303,9 +301,7 @@ impl NovaSearchOperations {
                             (local.is_newest(nova_hit_id(&record), &key)
                                 && !record.is_dead(now_ns)
                                 && record.has_vector()
-                                && filter_expression.is_none_or(|filter| {
-                                    evaluate_filter_on_record(filter, &record, &filter_context)
-                                }))
+                                && rule.keeps(&record))
                             .then(|| (self.build_hit(record, query_vector, ctx), key))
                         })
                         .collect();

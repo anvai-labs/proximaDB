@@ -58,7 +58,7 @@ mod types;
 // Re-exports from decomposed submodules for backward compatibility
 pub use kv::{FsKV, StorageKV};
 pub use query::{
-    ParsedQuantizationConfig, QuantizationLevel, QuantizationType, RlsRecordPredicate,
+    ParsedQuantizationConfig, QuantizationLevel, QuantizationType, RlsRecordPredicate, RowRule,
     StorageQueryContext, StorageQueryMetadata, collection_declares_axis_index,
     collection_filter_context,
 };

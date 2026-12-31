@@ -3935,35 +3935,22 @@ impl VectorOperationsService {
         .map_err(|e| super::input_validation::label_client_collection(e, collection_id))
     }
 
-    /// TD-SHAPE-1 S5 / ADR-105 D7: ALWAYS fold the subject's compiled ABAC
-    /// security predicate into `filter_for_search` (for pre-candidate
-    /// enforcement in SST Stage F, exact scan, and WAL — all of which evaluate
-    /// full `And`/`Or`/`Not`), and ALSO return `Some(security)` as the strict
-    /// 3-valued predicate for pre-candidate strict checks and defense-in-depth
-    /// refinement. Never defers an `Or`/`Not` security predicate to post-shortlist
-    /// truncation. `None` enforcer or a `System` context ⇒ passthrough.
+    /// TD-SHAPE-1 S5 / ADR-105 D7: the subject's compiled security predicate, returned
+    /// beside the caller's filter and never merged into it: each has its own rule for a row
+    /// (`RowRule`). WAL, SST, NOVA and HELIX apply both before a row is a candidate, and the
+    /// predicate is applied again to the answer. `None` enforcer or a `System` context ⇒
+    /// passthrough.
     #[cfg(feature = "abac-policy")]
     fn apply_abac_vector_filter(
         &self,
         user_filter: Option<FilterExpression>,
         read_context: &ReadContext,
     ) -> (Option<FilterExpression>, Option<FilterExpression>) {
-        use crate::services::operations::secure_operations::combine_filters;
-        let enforcer = match self.abac_enforcer.as_ref() {
-            Some(enforcer) => enforcer,
-            None => return (user_filter, None),
+        let security = match (self.abac_enforcer.as_ref(), read_context) {
+            (Some(enforcer), ReadContext::Client(ctx)) => enforcer.security_filter_for_context(ctx),
+            _ => None,
         };
-        let security = match read_context {
-            ReadContext::Client(ctx) => enforcer.security_filter_for_context(ctx),
-            ReadContext::System(_) => return (user_filter, None),
-        };
-        match security {
-            None => (user_filter, None),
-            Some(security) => (
-                combine_filters(user_filter, Some(security.clone())),
-                Some(security),
-            ),
-        }
+        (user_filter, security)
     }
 
     pub async fn unified_search_native(

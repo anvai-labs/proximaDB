@@ -3,10 +3,13 @@
 //! This module provides types used by storage engines during query execution,
 //! including row-level security predicates, search parameters, and metadata.
 
+use proximadb_filter_expression::FilterExpression;
 use proximadb_proto::proximadb_v1::{Collection, CollectionConfig};
 pub use proximadb_quantization_types::QuantizationType;
 use proximadb_search_types::block_prune::BlockPruneMode;
-use proximadb_search_types::sql_value_filter::FilterContext;
+use proximadb_search_types::sql_value_filter::{
+    FilterContext, evaluate_filter_on_record, evaluate_filter_proxima_type_strict,
+};
 use proximadb_storage_ports::{
     collection_data_path_typed, typed_identity_from_storage_assignment, typed_path_identity,
 };
@@ -70,24 +73,59 @@ pub fn collection_filter_context(collection: &Collection) -> FilterContext {
     FilterContext::of(proximadb_tenant::collection_owner(collection).row_tenant())
 }
 
+/// What a row of a search must pass: the caller's condition and the row policy, each by
+/// its own rule. The condition reads the owner for a `tenant_id` the row does not hold; the
+/// policy reads properties only, and an unknown answer denies.
+#[derive(Debug, Clone)]
+pub struct RowRule {
+    condition: Option<FilterExpression>,
+    policy: Option<FilterExpression>,
+    context: FilterContext,
+}
+
+impl RowRule {
+    pub fn new(
+        condition: Option<FilterExpression>,
+        policy: Option<FilterExpression>,
+        context: FilterContext,
+    ) -> Self {
+        Self {
+            condition,
+            policy,
+            context,
+        }
+    }
+
+    pub fn keeps(&self, record: &proximadb_records::ProximaRecord) -> bool {
+        self.condition
+            .as_ref()
+            .is_none_or(|condition| evaluate_filter_on_record(condition, record, &self.context))
+            && self
+                .policy
+                .as_ref()
+                .is_none_or(|policy| evaluate_filter_proxima_type_strict(policy, &record.props))
+    }
+
+    /// Whether any row can be refused: where it can, a search may not stop at the nearest
+    /// rows by distance alone.
+    pub fn restricts(&self) -> bool {
+        self.condition.is_some() || self.policy.is_some()
+    }
+}
+
 impl StorageQueryContext {
     /// The [`FilterContext`] of the collection this query reads.
-    ///
-    /// A row policy reads properties only. Where one names `tenant_id`, the scan reads it
-    /// the same way.
     pub fn filter_context(&self) -> FilterContext {
-        let policy_names_the_tenant = self
-            .search_params
-            .strict_security_filter
-            .as_ref()
-            .is_some_and(|policy| {
-                proximadb_search_types::sql_value_filter::filter_fields(policy)
-                    .contains(&"tenant_id")
-            });
-        if policy_names_the_tenant {
-            return FilterContext::without_owner();
-        }
         collection_filter_context(&self.collection)
+    }
+
+    /// The [`RowRule`] of this search.
+    pub fn row_rule(&self) -> RowRule {
+        RowRule::new(
+            self.search_params.filter_expression.clone(),
+            self.search_params.strict_security_filter.clone(),
+            self.filter_context(),
+        )
     }
 }
 
