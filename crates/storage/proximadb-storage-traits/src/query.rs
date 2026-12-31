@@ -73,8 +73,8 @@ pub fn collection_filter_context(collection: &Collection) -> FilterContext {
 impl StorageQueryContext {
     /// The [`FilterContext`] of the collection this query reads.
     ///
-    /// A row policy reads properties only. Where one names `tenant_id`, the scan answers it
-    /// the same way, so that a row the policy refuses takes no place among the results.
+    /// A row policy reads properties only. Where one names `tenant_id`, the scan reads it
+    /// the same way.
     pub fn filter_context(&self) -> FilterContext {
         let policy_names_the_tenant = self
             .search_params

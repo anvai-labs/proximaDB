@@ -650,8 +650,8 @@ async fn dot_path_nested_abac_predicate_enforced_on_get_record_and_search() {
     assert_eq!(ids, vec!["nested-json-eng", "nested-map-eng"]);
 }
 
-/// A policy reads properties. A filter's `tenant_id` answers the collection's owner
-/// (TD-FILT-ID-3); a policy that names it must not, on any engine and in any place.
+/// A policy reads properties, `tenant_id` among them, on every engine and wherever the
+/// rows are.
 #[tokio::test]
 async fn a_policy_on_tenant_id_reads_the_property_and_not_the_owner() {
     use proximadb::api_handlers::record_ops_service::RecordOpsService;
@@ -740,7 +740,6 @@ async fn a_policy_on_tenant_id_reads_the_property_and_not_the_owner() {
                 .unified_search_native_with_tenant_context(
                     &name,
                     vec![1.0, 0.0, 0.0, 0.0],
-                    // The nearest row is one the policy refuses: it may not take the place.
                     1,
                     None,
                     None,
