@@ -4,6 +4,13 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (graph updates):** while a node or an edge was being updated, a read of it by id could
+find nothing: the engine took the old one out and put the new one in as two steps. An update now
+replaces it in one step, so a read finds it as it was or as it is. Seen on the graph engine
+directly; it was not run over REST or gRPC, and no write was lost. An update of an edge that
+keeps both its ends no longer rebuilds the adjacency, and is counted as an update, not as a
+created edge.
+
 **Fixed (dropping a collection):** a drop left the collection's unflushed rows in memory and its
 log on disk. It now removes both, trying once; a removal that fails is a warning in the server's
 log and the drop still succeeds. `DROP SCHEMA ... CASCADE` does not do this yet. The flush driver reports rows

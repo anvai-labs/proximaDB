@@ -882,13 +882,8 @@ impl OrionGraphEngine {
             }
         };
 
-        // Remove old node from indexes
-        if let Some(old_node) = self.memory_pool.remove_node(&node_id) {
-            drop(old_node); // Let Arc handle cleanup
-        }
-
-        // Insert updated node
-        let node_arc = self.memory_pool.insert_node(node);
+        // One step: a read beside this update finds the node as it was or as it is.
+        let (node_arc, _replaced) = self.memory_pool.replace_node(node);
 
         // Update stats
         tokio::spawn({
@@ -1197,12 +1192,25 @@ impl OrionGraphEngine {
             None => None,
         };
 
-        if let Some(old_edge) = self.memory_pool.remove_edge(&edge.id) {
-            // Remove from CSR SYNCHRONOUSLY (critical for query correctness!)
-            self.remove_edge_from_csr(&old_edge).await?;
-            self.edge_metadata.remove(&edge.id);
+        // One step for a read by id: the edge is replaced where it is read from, never taken
+        // out first. The adjacency holds only the two ends and the id, so it changes only
+        // when an end does (or when the edge was not there).
+        let (edge_arc, replaced) = self.memory_pool.replace_edge(edge);
+        self.edge_metadata
+            .insert(edge_arc.id.clone(), Arc::clone(&edge_arc));
+        let same_ends = replaced.as_ref().is_some_and(|old| {
+            old.from_node_id == edge_arc.from_node_id && old.to_node_id == edge_arc.to_node_id
+        });
+        if !same_ends {
+            if let Some(old_edge) = &replaced {
+                self.remove_edge_from_csr(old_edge).await?;
+            }
+            self.add_edge_to_csr(&edge_arc).await?;
         }
-        self.place_edge(edge).await
+        if let Ok(mut stats) = self.stats.write() {
+            stats.edges_updated += 1;
+        }
+        Ok(edge_arc)
     }
 
     async fn delete_edge_to_end(&self, id: &EdgeId) -> Result<Option<Arc<Edge>>> {

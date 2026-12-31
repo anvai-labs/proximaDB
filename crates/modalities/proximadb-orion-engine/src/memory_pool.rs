@@ -122,6 +122,33 @@ impl GraphMemoryPool {
         edge_arc
     }
 
+    /// Put `node` in the place of the node of its id, in one step: a reader finds the node as
+    /// it was or as it is, never no node. Gives back the new node and the one it replaced.
+    pub fn replace_node(&self, node: Node) -> (Arc<Node>, Option<Arc<Node>>) {
+        let node_arc = Arc::new(node);
+        let old = self
+            .nodes
+            .insert(node_arc.id.clone(), Arc::clone(&node_arc));
+        if let Some(old) = &old {
+            let _ = self.remove_node_indexes(old);
+        }
+        let _ = self.update_node_indexes(&node_arc);
+        (node_arc, old)
+    }
+
+    /// The same for an edge.
+    pub fn replace_edge(&self, edge: Edge) -> (Arc<Edge>, Option<Arc<Edge>>) {
+        let edge_arc = Arc::new(edge);
+        let old = self
+            .edges
+            .insert(edge_arc.id.clone(), Arc::clone(&edge_arc));
+        if let Some(old) = &old {
+            let _ = self.remove_edge_indexes(old);
+        }
+        let _ = self.update_edge_indexes(&edge_arc);
+        (edge_arc, old)
+    }
+
     /// Remove a node
     pub fn remove_node(&self, id: &NodeId) -> Option<Arc<Node>> {
         if let Some((_, node)) = self.nodes.remove(id) {
