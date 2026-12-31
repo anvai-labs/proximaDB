@@ -913,9 +913,10 @@ impl UnifiedWALWriter {
 /// requests, where each alone would have written alone. A writer that arrives while a flush runs
 /// joins the one after it, with the writers that arrive until then, and waits for no more than
 /// that one. Each writer returns when the flush that carries its request has ended, with the
-/// result of that flush: a flush that fails is an error for every writer in it. The writers of
-/// one flush return in the order of the log, each only when the writers before it gave their
-/// turns back ([`LogTurn`]): so a store changes its memory in the order of the log.
+/// result of that flush: a flush that fails is an error for every writer in it. A writer of a
+/// flush returns only when every writer before it in the log has given its turn back
+/// ([`LogTurn`]): so a store changes its memory in the order of the log. The order in which the
+/// callers then see their answers is not promised.
 ///
 /// A step that needs the writer alone, such as the truncation, waits in the same queue: it runs
 /// after all that arrived before it, and before all that arrived after it.
@@ -1436,9 +1437,9 @@ impl SharedWalWriter {
     /// its own request. After an error the operations are not written again: as with
     /// [`UnifiedWALWriter::append_all_durable`], an error says that the outcome is not known.
     ///
-    /// The writers of one flush are answered in the order of the log: a writer returns only when
-    /// every writer before it in the log has given its turn back. So hold the turn until the
-    /// change this request stands for is made, then let it go: a store changes its memory in
+    /// A writer of a flush returns only when every writer before it in the log has given its
+    /// turn back; the order in which callers then see their answers is not promised. So hold the
+    /// turn until the change this request stands for is made, then let it go: a store changes its memory in
     /// the order of the log, and a writer is answered only after its own change and those of
     /// the writers before it are made. A call with no operation writes nothing and holds no
     /// turn.

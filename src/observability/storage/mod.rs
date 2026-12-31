@@ -407,8 +407,9 @@ impl ObservabilityStorage {
     /// requests that arrive until then.
     ///
     /// The turn of the request comes with it. Hold it until the change of the request is made:
-    /// the writers of one flush are answered in the order of the log, so the store changes its
-    /// memory in that order.
+    /// a writer returns from the log only when every writer before it has given its turn back,
+    /// so the store changes its memory in the order of the log. The order in which callers see
+    /// their answers is not promised.
     async fn write_to_wal(&self, operations: Vec<ObservabilityOperation>) -> Result<WriterTurn> {
         let Some(writer) = &self.wal_writer else {
             return Ok(WriterTurn::none());

@@ -1057,8 +1057,8 @@ async fn answered(holder: &Holder) {
     .expect("a writer was not answered");
 }
 
-/// The writers of one flush are answered in the order of the log. A writer that keeps its turn
-/// keeps the ones behind it from being answered, until it gives the turn back.
+/// A writer of a flush returns from the log only when every writer before it has given its turn
+/// back. A writer that keeps its turn keeps the ones behind it waiting, until it gives it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_writer_is_answered_after_the_writers_before_it_gave_their_turns_back() -> Result<()> {
     for on in EVERYWHERE {
