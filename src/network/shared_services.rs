@@ -1523,6 +1523,7 @@ impl SharedServices {
             // plus the global write buffer, never a `WALBatchStrategy` object.
             Arc::new(WriteAheadLogManager::new(wal_config.clone()).await?)
         };
+        collection_service.attach_write_log(wal_manager.clone());
         debug!("✅ SharedServices::new - WAL manager created successfully");
 
         // Resolve the global manifest singleton as the engine's committed-LSN

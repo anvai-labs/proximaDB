@@ -559,6 +559,23 @@ impl BatchCoordinator {
         );
         Ok(cleared_count)
     }
+
+    /// Forget a collection: every batch of it, flushed or not, and every entry that
+    /// indexes its rows. For a collection that was dropped, whose rows must not outlive
+    /// it here. Answers with the number of rows forgotten; 0 when it holds none.
+    fn remove_collection(&mut self, collection_id: &str) -> usize {
+        let Some(batches) = self.batches.remove(collection_id) else {
+            return 0;
+        };
+        self.vector_index
+            .retain(|_, (indexed_collection, _, _)| indexed_collection != collection_id);
+        self.predicted_per_batch.remove(collection_id);
+        self.predicted_unflushed.remove(collection_id);
+        batches
+            .values()
+            .map(|batch| batch.vector_records.len())
+            .sum()
+    }
 }
 
 /// Write Buffer-specific behavior wrapper around global partitioned memtable implementation
@@ -1488,10 +1505,16 @@ impl WALBehaviorWrapper {
         }
     }
 
-    /// Drop collection from memtable (MODERN)
+    /// Forget a dropped collection: its rows leave the write buffer and its bookkeeping,
+    /// flushed batches and unflushed ones. From here on the flush driver's list no longer
+    /// names it. Answers with the number of rows that were held; 0 when it held none.
     pub async fn drop_collection(&self, collection_id: &str) -> Result<usize> {
-        // Use the collection-specific clear method for efficient removal
-        self.inner.clear_flushed_batches(collection_id).await
+        let forgotten = {
+            let mut coordinator = self.batch_coordinator.write().await;
+            coordinator.remove_collection(collection_id)
+        };
+        let removed = self.inner.remove_collection(collection_id).await?;
+        Ok(forgotten.max(removed))
     }
 
     /// Perform maintenance operations
@@ -1635,6 +1658,78 @@ mod tests {
             is_flushed: false,
             metadata_bloom_filter: None,
         }
+    }
+
+    /// A dropped collection leaves the write buffer: the flush driver's list no longer
+    /// names it, it holds no bytes, and its rows are gone, the flushed ones too. Another
+    /// collection is untouched.
+    #[tokio::test]
+    async fn a_dropped_collection_leaves_the_write_buffer() {
+        let wrapper = WALBehaviorWrapper::new(MemtableConfig::default());
+        for (collection, ids) in [("dropped", vec!["d1", "d2"]), ("kept", vec!["k1"])] {
+            for id in ids {
+                let records = vec![test_vector_record(id, vec![0.1, 0.2, 0.3])];
+                wrapper
+                    .add_vector_batch(collection, test_wal_batch(records))
+                    .await
+                    .expect("a batch is added");
+            }
+        }
+        let first = wrapper
+            .get_unflushed_batches("dropped")
+            .await
+            .expect("the unflushed batches")
+            .remove(0);
+        wrapper
+            .mark_batch_flushed("dropped", &first.batch_id.to_base62())
+            .await
+            .expect("the batch is marked flushed");
+        let listed = wrapper.list_collections_with_unflushed_data().await;
+        assert!(
+            listed.contains(&"dropped".to_string()) && listed.contains(&"kept".to_string()),
+            "{listed:?}"
+        );
+        assert!(wrapper.unflushed_bytes("dropped").await > 0);
+
+        let forgotten = wrapper.drop_collection("dropped").await.expect("dropped");
+        assert_eq!(
+            forgotten, 2,
+            "both rows of the collection, the flushed one too"
+        );
+
+        let listed = wrapper.list_collections_with_unflushed_data().await;
+        assert_eq!(listed, vec!["kept".to_string()], "{listed:?}");
+        assert_eq!(wrapper.unflushed_bytes("dropped").await, 0);
+        assert!(
+            wrapper
+                .get_collection_vectors("dropped")
+                .await
+                .expect("the rows of the dropped collection")
+                .is_empty()
+        );
+        assert!(
+            wrapper
+                .vector_by_id("dropped", "d2")
+                .await
+                .expect("a row by id")
+                .is_none()
+        );
+        assert_eq!(
+            wrapper
+                .get_collection_vectors("kept")
+                .await
+                .expect("the rows of the other collection")
+                .len(),
+            1
+        );
+        assert_eq!(
+            wrapper
+                .drop_collection("dropped")
+                .await
+                .expect("dropped again"),
+            0,
+            "nothing is held the second time"
+        );
     }
 
     /// A property is charged for the data it holds, wherever it is nested.

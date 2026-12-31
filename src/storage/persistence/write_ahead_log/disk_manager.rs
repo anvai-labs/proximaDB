@@ -171,10 +171,17 @@ impl WriteAheadLogDiskManager {
         &self.wal_base_url
     }
 
+    /// The folder of a collection's log under `base`: `{base}/{collection_id}/wal/`. The one
+    /// place it is named: what writes, reads and removes a log asks here, so a removal can
+    /// only reach what the writer calls the log.
+    pub(crate) fn log_folder(base: &str, collection_id: &str) -> String {
+        Self::join_url(base, &[collection_id, "wal"], true)
+    }
+
     /// Build the WAL URL for a collection: {base}/{collection_id}/wal/
     pub fn collection_wal_url(&self, collection_id: &str) -> String {
         // Use collection_id directly - collection IDs are already short base62 UUIDs
-        Self::join_url(&self.wal_base_url, &[collection_id, "wal"], true)
+        Self::log_folder(&self.wal_base_url, collection_id)
     }
 
     /// Build WAL batch URL: .../{collection_id}/wal/<batch_id>.<ext>
@@ -191,7 +198,7 @@ impl WriteAheadLogDiskManager {
             SerializationFormat::Avro => "avwal",
         };
         let fname = format!("{}.{}", batch_id.to_base62(), ext);
-        Self::join_url(&self.wal_base_url, &[collection_id, "wal", &fname], false)
+        Self::join_url(&self.collection_wal_url(collection_id), &[&fname], false)
     }
 
     fn tokenized_batch_url(
@@ -213,15 +220,15 @@ impl WriteAheadLogDiskManager {
             batch_id.to_base62(),
             ext
         );
-        Self::join_url(&self.wal_base_url, &[collection_id, "wal", &fname], false)
+        Self::join_url(&self.collection_wal_url(collection_id), &[&fname], false)
     }
 
     /// Build manifest URL: .../{collection_id}/wal/manifest.log
     pub fn manifest_url(&self, collection_id: &str) -> String {
         // Use collection_id directly - collection IDs are already short base62 UUIDs
         Self::join_url(
-            &self.wal_base_url,
-            &[collection_id, "wal", "manifest.log"],
+            &self.collection_wal_url(collection_id),
+            &["manifest.log"],
             false,
         )
     }

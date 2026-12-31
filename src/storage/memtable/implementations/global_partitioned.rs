@@ -1223,6 +1223,24 @@ impl GlobalPartitionedMemtable {
         }
     }
 
+    /// Remove a collection with all of its entries, flushed or not. For a collection that
+    /// was dropped. Answers with the number of entries that were held; 0 when it held none.
+    pub async fn remove_collection(&self, collection_id: &str) -> Result<usize> {
+        let mut collections = self.collections.write().await;
+        let Some(partition) = collections.remove(collection_id) else {
+            return Ok(0);
+        };
+        let removed = partition.vector_count;
+        let mut metrics = self.metrics.write().await;
+        metrics.entry_count = metrics.entry_count.saturating_sub(removed);
+        tracing::debug!(
+            "🗑️ Removed collection {} from the memtable ({} entries)",
+            collection_id,
+            removed
+        );
+        Ok(removed)
+    }
+
     /// Get collections that need flushing based on thresholds
     pub async fn collections_needing_flush(&self, size_threshold: usize) -> Result<Vec<String>> {
         let collections = self.collections.read().await;
