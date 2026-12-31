@@ -113,6 +113,8 @@ struct Table {
     service: Arc<VectorOperationsService>,
     ddl: Arc<DdlService>,
     door: Arc<Door>,
+    /// SQL statements, past the door.
+    dml: DmlService,
     collection: String,
     /// The background embedding writer's way in: a segment of its own, past the log.
     embedded: BulkLoadDrainerSink,
@@ -135,9 +137,10 @@ impl Table {
             service.clone(),
             format!("file://{}", root.path().join("data").display()),
         );
+        let dml = DmlService::new(catalog.clone(), service.clone());
         let door = Arc::new(Door {
             // The store that routes a table to its own, as the server builds it.
-            inner: DmlService::new(catalog.clone(), service.clone()).record_store(),
+            inner: dml.record_store(),
             arrived: Notify::new(),
             open: Semaphore::new(0),
         });
@@ -146,6 +149,7 @@ impl Table {
             service,
             ddl,
             door,
+            dml,
             collection,
             embedded: BulkLoadDrainerSink::new(Arc::new(loader)),
             _root: root,
@@ -290,12 +294,40 @@ async fn an_embedded_row_that_waited_for_the_fill_is_read_after_it() -> anyhow::
     tokio::time::timeout(LIMIT, alter).await???;
     tokio::time::timeout(LIMIT, embedded).await???;
 
-    // Read as a scan reads it, which is how SQL reads the table.
+    // Read as a scan reads it. A read by key does not see it yet (TD-EMBEDREAD-1).
     assert_eq!(
         prop(&table.scanned("a").await?, "c").as_deref(),
         Some("new"),
         "an acknowledged update is there"
     );
+    Ok(())
+}
+
+/// No `ALTER` runs beside anything here: a read by key answers the log's unflushed copy
+/// over the segment the embedding writer wrote later, and an `UPDATE` writes that copy back.
+#[tokio::test]
+#[ignore = "TD-EMBEDREAD-1: a read by key misses the embedding writer's copy of an unflushed row"]
+async fn an_update_after_an_embedded_upsert_keeps_it() -> anyhow::Result<()> {
+    let table = Table::with_a_row().await?;
+    table.door.open.add_permits(Semaphore::MAX_PERMITS / 2);
+    tokio::time::timeout(LIMIT, table.alter("ALTER TABLE t ADD COLUMN d TEXT")).await???;
+    table.embed("a", "new").await?;
+
+    let update = "UPDATE t SET d = 'x' WHERE oid = 'a'";
+    let statement = crate::query::sql_frontend::SqlFrontendParser::new()
+        .parse_dml(update)?
+        .ok_or_else(|| anyhow::anyhow!("not a statement"))?;
+    let tenant = TenantContext::for_tenant_id("default");
+    table.dml.execute_scoped(statement, Some(&tenant)).await?;
+
+    let row = table.scanned("a").await?;
+    assert_eq!(prop(&row, "d").as_deref(), Some("x"));
+    assert_eq!(
+        prop(&row, "c").as_deref(),
+        Some("new"),
+        "the embedded write is there after an UPDATE of another column"
+    );
+    assert_eq!(prop(&table.row("a").await?, "c").as_deref(), Some("new"));
     Ok(())
 }
 
