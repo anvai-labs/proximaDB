@@ -46,9 +46,10 @@ This constructor leaves SQL planning and routing unchanged.
 1. At the trusted host, validate and recover the run request and committed
    record, pinned identity, effective principal and access generation.
    Prevalidate the expected Arrow schema, including names, nullability,
-   order, types and field-ID metadata. An unfiltered empty input has no
-   batch to compare. With a bound hint the reader checks the transport
-   projection even if pruning eliminates every group.
+   order, types and field-ID metadata. The adapter supplies this
+   schema when it opens a directory, REST or direct S3 scan. The reader
+   checks the projection even when deletes or pruning leave no rows.
+   The adapter also checks each batch before delivery.
    Supply an engine-owned work permit and restrict simultaneous scans.
 2. Construct `AnvaiReaderScan::new(schema, outstanding_batches, retained_bytes,
    move |host| ...)`. Move the permit and enrolled values into the callback.

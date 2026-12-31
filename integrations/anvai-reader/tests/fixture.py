@@ -130,7 +130,11 @@ for generation in (vector, control, empty):
         print("snapshot", generation["table"]["snapshot_id"], flush=True)
         filters = []
         if generation is empty:
-            filters = ["--exact", "visible_count_commits_one_scalar_only_after_successful_close"]
+            filters = [
+                "--exact",
+                "visible_count_commits_one_scalar_only_after_successful_close",
+                "native_pipeline_rejects_schema_and_generation_changes",
+            ]
         subprocess.run(
             [
                 "cargo",

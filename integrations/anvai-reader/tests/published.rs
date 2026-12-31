@@ -243,26 +243,50 @@ fn native_pipeline_checks_live_grant_per_pull_and_discards_on_loss() {
 #[test]
 #[ignore = "run with the generated Iceberg fixture"]
 fn native_pipeline_rejects_schema_and_generation_changes() {
+    use proximadb_execution_contracts::ExecutionError;
+
+    // Also run on the all-deleted generation. No batch can expose stale
+    // metadata there, and only the enrolled projection may certify EOF.
     block_on(async {
-        for (schema, generation) in [(true, false), (false, true)] {
-            let (pipe, _) = native(
+        for (projection, changed_generation) in [
+            (Projection::Enrolled, false),
+            (Projection::Stale, false),
+            (Projection::Extra, false),
+            (Projection::Enrolled, true),
+            (Projection::Stale, true),
+        ] {
+            let (op, expected) = source(
                 Arc::new(AtomicBool::new(true)),
-                schema,
-                generation,
+                projection,
+                changed_generation,
                 false,
-                8,
+                1,
                 None,
             );
+            let completion = op.completion();
+            let pipe = Pipeline::new(vec![Box::new(op)]);
             let mut out = pipe.execute(stream::empty().boxed()).await.unwrap();
-            let reason = out.try_next().await.unwrap_err();
-            assert_eq!(
-                matches!(
-                    reason,
-                    proximadb_execution_contracts::ExecutionError::Schema(_)
-                ),
-                schema
-            );
+            if changed_generation {
+                assert!(matches!(
+                    out.try_next().await,
+                    Err(ExecutionError::Execution(_))
+                ));
+            } else if projection != Projection::Enrolled {
+                assert!(matches!(
+                    out.try_next().await,
+                    Err(ExecutionError::Schema(detail)) if detail == "published projection changed"
+                ));
+            } else {
+                let mut rows = 0;
+                while let Some(batch) = out.try_next().await.unwrap() {
+                    rows += batch.num_rows();
+                }
+                assert_eq!(rows, expected.len());
+                assert!(completion.get().is_some());
+                continue;
+            }
             assert!(out.next().await.is_none());
+            assert!(completion.get().is_none());
         }
     });
 }

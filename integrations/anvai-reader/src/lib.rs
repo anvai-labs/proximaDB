@@ -55,6 +55,8 @@ enum Delivery {
     End(CompletedRunObservation, Option<i64>),
 }
 
+const PROJECTION_CHANGED: &str = "published projection changed";
+
 // Defer terminal delivery until the opener and its Reader stream have
 // returned. Even an error can wake a consumer that retries immediately.
 enum Terminal {
@@ -66,9 +68,7 @@ enum Terminal {
 impl Terminal {
     fn reply(self, success: bool, count: Option<i64>) -> Answer {
         match self {
-            Self::ProjectionChanged => Err(ExecutionError::Schema(
-                "published projection changed".into(),
-            )),
+            Self::ProjectionChanged => Err(ExecutionError::Schema(PROJECTION_CHANGED.into())),
             Self::Complete(observation) if success => Ok(Delivery::End(observation, count)),
             _ => Err(failed()),
         }
@@ -447,15 +447,12 @@ impl NativeRun {
             ReadSource::Directory => false,
             ReadSource::Rest | ReadSource::DirectS3 => true,
         };
-        // Pruning may suppress all batches. Validate the schema before
-        // returning empty EOF or committing an inventory hit or fill.
-        let check_schema = self.count.is_some()
-            || !self.pruning.is_empty()
-            || matches!(source, ReadSource::DirectS3)
-            || (catalog && (self.evidence.configured() || self.caches.inventory.is_some()));
+        // Even an unfiltered scan can lose every row to deletes. Validate
+        // the enrolled projection at open, before any successful empty EOF.
         let mut options = self
             .limits()
             .with_integer_pruning(std::mem::take(&mut self.pruning))
+            .with_expected_schema(self.schema.clone())
             .with_decode_batch_rows(self.decode_batch_rows);
         if let Some(growth) = self.read_window_growth() {
             options = options.with_read_window_growth(growth);
@@ -465,9 +462,6 @@ impl NativeRun {
         }
         if let Some(owner) = &self.reader_admission {
             options = options.with_admission(owner);
-        }
-        if check_schema {
-            options = options.with_expected_schema(self.schema.clone());
         }
         if !catalog {
             if self.evidence.configured() {
@@ -497,8 +491,8 @@ impl NativeRun {
         mut grant: impl FnMut() -> Result<RunAccess, VisibleReadError>,
     ) -> Result<(), VisibleReadError> {
         let options = self.begin(ReadSource::Rest)?;
-        let mut reader = binding.open(assignment, credentials, options, |_| grant())?;
-        self.serve(&mut reader)
+        let opened = binding.open(assignment, credentials, options, |_| grant());
+        self.serve(opened, || {})
     }
 
     /// Direct S3 catalog resolution. Supply the enrolled storage root,
@@ -516,16 +510,15 @@ impl NativeRun {
         on_open: impl FnOnce(),
     ) -> Result<(), VisibleReadError> {
         let options = self.begin(ReadSource::DirectS3)?;
-        let mut reader = binding.table.open(
+        let opened = binding.table.open(
             &binding.enrollment,
             assignment,
             credentials,
             options,
             grant,
             resolve_metadata,
-        )?;
-        on_open();
-        self.serve(&mut reader)
+        );
+        self.serve(opened, on_open)
     }
 
     /// Open a trusted directory only after checking the run and grant.
@@ -543,7 +536,7 @@ impl NativeRun {
         >,
     ) -> Result<(), VisibleReadError> {
         let options = self.begin(ReadSource::Directory)?;
-        let mut reader = reader::published_reader::local_run::LocalRunBinding::open_with_table(
+        let opened = reader::published_reader::local_run::LocalRunBinding::open_with_table(
             enrollment,
             assignment,
             metadata_uri,
@@ -551,8 +544,8 @@ impl NativeRun {
             options,
             grant,
             acquire,
-        )?;
-        self.serve(&mut reader)
+        );
+        self.serve(opened, || {})
     }
 
     fn wait_for_pull(&self) -> Option<Reply> {
@@ -595,7 +588,21 @@ impl NativeRun {
             .map_err(|_| Self::interrupted())
     }
 
-    fn serve(&mut self, source: &mut RunStream<'_>) -> Result<(), VisibleReadError> {
+    fn serve(
+        &mut self,
+        opened: Result<RunStream<'_>, VisibleReadError>,
+        on_open: impl FnOnce(),
+    ) -> Result<(), VisibleReadError> {
+        // The pinned Reader uses BindingChanged for other failures too.
+        // Only its exact projection rejection gets the same fixed host
+        // diagnostic as the defensive per-batch check below.
+        let mut source = opened.inspect_err(|error| {
+            if matches!(error, VisibleReadError::BindingChanged(detail) if detail == PROJECTION_CHANGED)
+            {
+                self.terminal = Terminal::ProjectionChanged;
+            }
+        })?;
+        on_open();
         loop {
             self.check_demand()?;
             // RunStream checks the live grant before and after each pull.
@@ -611,9 +618,7 @@ impl NativeRun {
                 let batch = retained.record_batch();
                 if batch.schema() != self.schema {
                     self.terminal = Terminal::ProjectionChanged;
-                    return Err(VisibleReadError::BindingChanged(
-                        "published projection changed".into(),
-                    ));
+                    return Err(VisibleReadError::BindingChanged(PROJECTION_CHANGED.into()));
                 }
                 if let Some(total) = &mut self.count {
                     // No array can carry a zero-column batch's slot. Fold
