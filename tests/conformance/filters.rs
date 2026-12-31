@@ -60,6 +60,14 @@ async fn ask_tenant_id_in_a_filter(cell: &mut Cell, stage: &str) {
         &all[..],
     )
     .await;
+    // Another tenant's name holds for no row of this collection.
+    for (asked, op, value) in [
+        ("tenant_id eq another", "eq", "another"),
+        ("tenant_id neq conformance", "neq", TENANT),
+    ] {
+        let filter = json!([{"field": "tenant_id", "op": op, "value": value}]);
+        ask_both_surfaces(cell, stage, asked, filter, &[], false).await;
+    }
 }
 super::cells!(
     @indexed own_fields_in_a_filter_with_an_index,
@@ -221,7 +229,10 @@ super::cells!(
 async fn write_a_property_named_id(cell: &mut Cell) {
     cell.create().await;
     let records = [
-        (json!("eng1"), json!({"id": "other", "dept": "eng"})),
+        (
+            json!("eng1"),
+            json!({"id": "other", "tenant_id": "elsewhere", "dept": "eng"}),
+        ),
         (json!("eng2"), json!({"dept": "eng"})),
     ]
     .into_iter()
@@ -244,6 +255,22 @@ async fn ask_property_named_as_a_field(cell: &mut Cell, stage: &str, index: bool
         ("id eq eng1", "id", "eq", "eng1", &[][..]),
         // The other name of the same field has no property here: the record's own field.
         ("oid eq eng1", "oid", "eq", "eng1", &["eng1"][..]),
+        // The same for the tenant: the property where a row has one, else the owner of
+        // the collection.
+        (
+            "tenant_id eq elsewhere",
+            "tenant_id",
+            "eq",
+            "elsewhere",
+            &["eng1"][..],
+        ),
+        (
+            "tenant_id eq conformance",
+            "tenant_id",
+            "eq",
+            TENANT,
+            &["eng2"][..],
+        ),
     ] {
         let filter = json!([{"field": field, "op": op, "value": value}]);
         ask_both_surfaces(cell, stage, asked, filter, want, index).await;
