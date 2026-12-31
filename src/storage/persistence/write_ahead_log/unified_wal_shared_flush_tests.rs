@@ -762,7 +762,7 @@ async fn a_store_changes_its_memory_in_the_order_of_the_log() -> Result<()> {
             .map_err(engine_error)?;
 
         // One update's flush waits at the door; two more queue behind it, and one flush
-        // carries those two. Each of the two notes when it is answered.
+        // carries those two. The last of them reads the node as soon as it is answered.
         graph.door.shut();
         let opener = update(&graph.engine, 9);
         tokio::time::timeout(WAIT, graph.door.held())

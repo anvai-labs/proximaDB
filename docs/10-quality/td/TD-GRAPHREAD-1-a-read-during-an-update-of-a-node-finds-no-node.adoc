@@ -20,8 +20,8 @@ takes no lock over the two steps, so a read between them finds no node.
 
 Seen on 31 December 2026 by a test on the engine itself, on develop `e8cb18948`: a task that read
 node `n` as soon as its update was answered, while a second update of `n` was running, got no node.
-That test failed in 300 of 300 runs of up to 200 rounds; the message was read from one further run,
-and it said the node was not in the engine. REST, gRPC and pgwire were not run. Nothing is lost: the
+It was a probe that is not in this change: it failed in 300 of 300 runs of up to 200 rounds; the
+message was read from one further run, and it said the node was not in the engine. REST, gRPC and pgwire were not run. Nothing is lost: the
 node is there when the update ends.
 
 By reading only: release 0.7.0 updates a node the same way, and `update_edge` was not looked at.
