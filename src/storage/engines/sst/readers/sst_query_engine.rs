@@ -2283,9 +2283,7 @@ fn filter_context_for(
         None if has_filter => Err(anyhow::anyhow!(
             "a filtered search needs the record of its collection, and none was given"
         )),
-        None => Ok(FilterContext {
-            collection_tenant: None,
-        }),
+        None => Ok(FilterContext::without_owner()),
     }
 }
 
@@ -6728,6 +6726,34 @@ mod record_field_filter_tests {
         let blocks = [block];
         let hits = reader.search_in_blocks(&params, &blocks, &compute, &context);
         assert_eq!(ids(hits.await), b);
+
+        // `tenant_id` answers the owner on every path. A request names its collection,
+        // which records no tenant and so is `default`'s; the block search is given `t1`.
+        for (tenant, expected) in [("default", 2), ("t9", 0)] {
+            let by_tenant = || {
+                let mut by_tenant = request();
+                by_tenant.filter = Some(tenant_is(tenant));
+                by_tenant
+            };
+            let found = [
+                ids(reader.search_with_filter_and_pruning(by_tenant()).await),
+                ids(reader
+                    .search_with_filter_parallel_morsels(by_tenant(), None)
+                    .await),
+                ids(reader.search_with_pipeline_execution(by_tenant()).await),
+            ];
+            for found in found {
+                assert_eq!(found.len(), expected, "{tenant}: {found:?}");
+            }
+        }
+        for (tenant, expected) in [("t1", 2), ("t9", 0)] {
+            let params = SearchParams {
+                filter_expression: Some(tenant_is(tenant)),
+                ..params.clone()
+            };
+            let hits = reader.search_in_blocks(&params, &blocks, &compute, &context);
+            assert_eq!(ids(hits.await).len(), expected, "{tenant}");
+        }
 
         // The vectorized search takes the same rule, for a field no column of a batch
         // would hold: the collection names no tenant, so it is `default`'s, and the rows

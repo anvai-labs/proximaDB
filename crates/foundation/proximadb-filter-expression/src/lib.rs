@@ -30,6 +30,7 @@ pub enum FilterExpression {
     Not(Box<FilterExpression>),
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl FilterExpression {
     /// `field` equals `value`.
     pub fn equals(field: impl Into<String>, value: serde_json::Value) -> Self {

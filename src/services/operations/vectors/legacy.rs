@@ -5307,9 +5307,7 @@ impl VectorOperationsService {
         has_filter: bool,
     ) -> Result<FilterContext> {
         if !has_filter {
-            return Ok(FilterContext {
-                collection_tenant: None,
-            });
+            return Ok(FilterContext::without_owner());
         }
         Ok(crate::storage::traits::collection_filter_context(
             &*self.get_or_load_collection(collection_id).await?,

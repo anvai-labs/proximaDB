@@ -593,5 +593,19 @@ mod tests {
             })
             .collect();
         assert_eq!(kept, vec![false, true]);
+        // `tenant_id` is the owner the search was given.
+        for (tenant, expected) in [("t1", true), ("t9", false)] {
+            let by_tenant = proximadb_filter_expression::FilterExpression::equals(
+                "tenant_id",
+                serde_json::json!(tenant),
+            );
+            for record in two_records() {
+                assert_eq!(
+                    search.evaluate_filter(&record, &by_tenant),
+                    expected,
+                    "{tenant}"
+                );
+            }
+        }
     }
 }

@@ -735,10 +735,25 @@ pub struct FilterContext {
     /// The tenant that owns the collection, which is what `tenant_id` answers on every
     /// row, as in SQL. A row's own `tenant_id` does not say: it is empty in the rows REST
     /// wrote. `None` where the catalog's record names no one owner.
-    pub collection_tenant: Option<std::sync::Arc<str>>,
+    collection_tenant: Option<std::sync::Arc<str>>,
 }
 
 impl FilterContext {
+    /// No owner: `tenant_id` is read from the properties alone. For a request with no
+    /// filter to evaluate, and for a row policy, which reads properties only.
+    pub fn without_owner() -> Self {
+        Self {
+            collection_tenant: None,
+        }
+    }
+
+    /// The context of a collection whose record names `tenant`, or no one owner.
+    pub fn of(tenant: Option<String>) -> Self {
+        Self {
+            collection_tenant: tenant.map(Into::into),
+        }
+    }
+
     /// The context of a collection that `tenant` owns.
     pub fn owned_by(tenant: impl Into<std::sync::Arc<str>>) -> Self {
         Self {

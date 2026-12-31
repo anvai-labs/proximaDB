@@ -2800,5 +2800,24 @@ mod record_field_filter_tests {
             .map(|record| reader.matches_extra_meta_filter(record, &legacy, &context))
             .collect();
         assert_eq!(kept, vec![false, true]);
+
+        // `tenant_id` is the owner the reader was given, on every row.
+        for (tenant, expected) in [("t1", true), ("t9", false)] {
+            let by_tenant = proximadb_filter_expression::FilterExpression::equals(
+                "tenant_id",
+                serde_json::json!(tenant),
+            );
+            let mut legacy = legacy.clone();
+            legacy.clauses[0].field = "tenant_id".to_string();
+            legacy.clauses[0].value = Some(
+                crate::proto::proximadb_v1::filter_clause::Value::StringValue(tenant.to_string()),
+            );
+            for record in two_records() {
+                let kept = reader.matches_filter_expression(&record, &by_tenant, &context);
+                assert_eq!(kept, expected, "{tenant}");
+                let kept = reader.matches_extra_meta_filter(&record, &legacy, &context);
+                assert_eq!(kept, expected, "{tenant}");
+            }
+        }
     }
 }

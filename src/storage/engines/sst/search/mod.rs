@@ -7373,6 +7373,25 @@ mod record_field_filter_tests {
             .map(|hit| hit.id)
             .collect();
         assert_eq!(kept, vec!["b".to_string()]);
+        // `tenant_id` is the owner the scorer was given.
+        for (tenant, expected) in [("t1", true), ("t9", false)] {
+            let by_tenant = proximadb_filter_expression::FilterExpression::equals(
+                "tenant_id",
+                serde_json::json!(tenant),
+            );
+            for record in two_records() {
+                let hit = SstEngine::score_filtered_record(
+                    &record,
+                    &[1.0, 0.0],
+                    Some(&by_tenant),
+                    None,
+                    &compute,
+                    DistanceMetric::Cosine,
+                    &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+                );
+                assert_eq!(hit.is_some(), expected, "{tenant}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -7413,5 +7432,25 @@ mod record_field_filter_tests {
             .expect("the search");
         let ids: Vec<String> = hits.into_iter().map(|hit| hit.id).collect();
         assert_eq!(ids, vec!["b".to_string()]);
+        // `tenant_id` is the owner the search was given.
+        for (tenant, expected) in [("t1", 2), ("t9", 0)] {
+            let by_tenant = proximadb_filter_expression::FilterExpression::equals(
+                "tenant_id",
+                serde_json::json!(tenant),
+            );
+            let hits = reader
+                .search_blocks_with_predicate(
+                    &[ProximaDataBlock::new(two_records(), Default::default())],
+                    &[1.0, 0.0],
+                    Some(&by_tenant),
+                    10,
+                    DistanceMetric::Cosine,
+                    &proximadb_distance_kernel::engine::UnifiedDistanceCompute::default(),
+                    &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+                )
+                .await
+                .expect("the search");
+            assert_eq!(hits.len(), expected, "{tenant}");
+        }
     }
 }

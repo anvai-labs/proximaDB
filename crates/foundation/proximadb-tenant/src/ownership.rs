@@ -84,19 +84,16 @@ pub fn collection_owner(collection: &Collection) -> CollectionOwner {
 /// The tenant a collection belongs to for request scoping, or `None` when its
 /// recorded ownership is conflicting (fail closed).
 pub fn effective_owner(collection: &Collection) -> Option<String> {
-    match collection_owner(collection) {
-        CollectionOwner::Tenant(tenant) => Some(tenant),
-        CollectionOwner::Unattributed => Some(crate::DEFAULT_TENANT.to_string()),
-        CollectionOwner::Conflicting(tenants) => {
-            tracing::error!(
-                collection = %collection.id,
-                recorded = ?tenants,
-                "collection records conflicting owners; it is not resolvable by any tenant \
-                 until its owner tags are corrected"
-            );
-            None
-        }
+    let owner = collection_owner(collection);
+    if let CollectionOwner::Conflicting(tenants) = &owner {
+        tracing::error!(
+            collection = %collection.id,
+            recorded = ?tenants,
+            "collection records conflicting owners; it is not resolvable by any tenant \
+             until its owner tags are corrected"
+        );
     }
+    owner.row_tenant()
 }
 
 /// THE scoping rule: may a request acting as `request_tenant` (raw signal;

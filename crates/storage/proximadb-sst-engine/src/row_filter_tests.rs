@@ -167,5 +167,16 @@ mod tests {
             &proximadb_filter_expression::FilterExpression::equals("id", serde_json::json!("b")),
         );
         assert_eq!(kept.unwrap(), vec![1]);
+        // `tenant_id` is the owner the evaluator was given, on every row.
+        for (tenant, expected) in [("t1", vec![0, 1]), ("t9", vec![])] {
+            let by_tenant = proximadb_filter_expression::FilterExpression::equals(
+                "tenant_id",
+                serde_json::json!(tenant),
+            );
+            let kept = evaluator.filter_records_fast(&records, &by_tenant);
+            assert_eq!(kept.unwrap(), expected, "{tenant}");
+            let kept = evaluator.filter_vector_records_immutable(&records, &by_tenant);
+            assert_eq!(kept.unwrap(), expected, "{tenant}");
+        }
     }
 }

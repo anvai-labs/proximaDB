@@ -67,11 +67,7 @@ impl RlsRecordPredicate {
 
 /// What a caller's filter reads about the rows of `collection` that they do not carry.
 pub fn collection_filter_context(collection: &Collection) -> FilterContext {
-    FilterContext {
-        collection_tenant: proximadb_tenant::collection_owner(collection)
-            .row_tenant()
-            .map(Into::into),
-    }
+    FilterContext::of(proximadb_tenant::collection_owner(collection).row_tenant())
 }
 
 impl StorageQueryContext {
@@ -89,9 +85,7 @@ impl StorageQueryContext {
                     .contains(&"tenant_id")
             });
         if policy_names_the_tenant {
-            return FilterContext {
-                collection_tenant: None,
-            };
+            return FilterContext::without_owner();
         }
         collection_filter_context(&self.collection)
     }
