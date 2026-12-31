@@ -44,6 +44,34 @@ super::cells!(tenant_id_in_a_filter, async |cell, stage| {
     ask_tenant_id_in_a_filter(cell, stage).await
 });
 
+// Asked again with the in-memory index on, over rows that carry a tenant and rows that carry
+// none: SQL writes its row with the tenant, REST v2 writes without.
+super::cells!(
+    @indexed tenant_id_in_a_filter_with_an_index,
+    async |cell| write_rows_with_and_without_a_tenant(cell).await,
+    async |cell, stage| ask_tenant_id_with_an_index(cell, stage).await
+);
+
+async fn write_rows_with_and_without_a_tenant(cell: &mut Cell) {
+    cell.write_the_rows().await;
+    let pgwire = cell.sql().await;
+    let insert = format!("INSERT INTO {TABLE} (oid, embedding) VALUES ('sql1', '[9,9]')");
+    let answer = pgwire.simple_query(&insert).await;
+    answer.unwrap_or_else(|e| panic!("{insert}: {}", db_err(&e)));
+}
+
+async fn ask_tenant_id_with_an_index(cell: &mut Cell, stage: &str) {
+    let all = ["eng1", "eng2", "hr1", "hr2", "sql1"];
+    for (asked, op, value, want) in [
+        ("tenant_id eq conformance", "eq", TENANT, &all[..]),
+        ("tenant_id neq conformance", "neq", TENANT, &[][..]),
+        ("tenant_id eq another", "eq", "another", &[][..]),
+    ] {
+        let filter = json!([{"field": "tenant_id", "op": op, "value": value}]);
+        ask_both_surfaces(cell, stage, asked, filter, want, true).await;
+    }
+}
+
 async fn ask_tenant_id_in_a_filter(cell: &mut Cell, stage: &str) {
     let all = ["eng1", "eng2", "hr1", "hr2"];
     let pgwire = cell.sql().await;
