@@ -25,13 +25,13 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 use self::traces::{TraceSpan, TraceSummary};
 use crate::proto::proximadb_v1::{LogEntry, MetricSample, ObservabilityNamespaceConfig};
 use crate::storage::persistence::write_ahead_log::wal_operations::{
-    ObservabilityOperation, UnifiedWALOperation, UnifiedWALReader, UnifiedWALWriter,
+    ObservabilityOperation, SharedWalWriter, UnifiedWALOperation, UnifiedWALReader, WriterTurn,
 };
 
 /// Directory, below the observability store's base, that holds the observability
@@ -64,15 +64,19 @@ pub fn is_observability_wal_key(key: &str) -> bool {
 /// - Time-series metric storage with downsampling
 /// - Trace storage with span assembly
 /// - Namespace isolation
+#[derive(Clone)]
 pub struct ObservabilityStorage {
     /// Namespace configurations
-    namespaces: RwLock<HashMap<String, NamespaceStorage>>,
+    namespaces: Arc<RwLock<HashMap<String, NamespaceStorage>>>,
     /// Base path for storage
     base_path: String,
-    /// WAL writer for durability
-    wal_writer: Arc<Mutex<Option<UnifiedWALWriter>>>,
+    /// The log of the store. Every writer holds it: writers that arrive while a flush runs
+    /// share the next one.
+    wal_writer: Option<SharedWalWriter>,
     /// WAL path
     wal_path: String,
+    /// The tasks the writes run in.
+    writes: proximadb_io_trace::write_tasks::WriteTasks,
 }
 
 /// Storage for a single namespace
@@ -112,9 +116,10 @@ impl ObservabilityStorage {
     /// Create a new observability storage (without WAL)
     pub fn new(base_path: &str) -> Self {
         Self {
-            namespaces: RwLock::new(HashMap::new()),
+            namespaces: Arc::new(RwLock::new(HashMap::new())),
+            writes: Default::default(),
             base_path: base_path.to_string(),
-            wal_writer: Arc::new(Mutex::new(None)),
+            wal_writer: None,
             wal_path: String::new(),
         }
     }
@@ -122,14 +127,15 @@ impl ObservabilityStorage {
     /// Create a new observability storage with WAL support
     pub async fn new_with_wal(base_path: &str) -> Result<Self> {
         let wal_path = observability_wal_dir(base_path);
-        let wal_writer = UnifiedWALWriter::new(wal_path.clone())
+        let wal_writer = SharedWalWriter::new(wal_path.clone())
             .await
             .context("Failed to create observability WAL writer")?;
 
         let mut storage = Self {
-            namespaces: RwLock::new(HashMap::new()),
+            namespaces: Arc::new(RwLock::new(HashMap::new())),
+            writes: Default::default(),
             base_path: base_path.to_string(),
-            wal_writer: Arc::new(Mutex::new(Some(wal_writer))),
+            wal_writer: Some(wal_writer),
             wal_path,
         };
 
@@ -276,15 +282,141 @@ impl ObservabilityStorage {
         Ok(())
     }
 
-    /// Write the operations of one request to the log with one flush. They are durable when
-    /// this returns; without a log they are not written.
-    async fn write_to_wal(&self, operations: Vec<ObservabilityOperation>) -> Result<()> {
-        if let Some(writer) = self.wal_writer.lock().await.as_mut() {
-            let operations = operations.into_iter();
-            let operations = operations.map(UnifiedWALOperation::ObservabilityOp);
-            writer.append_all_durable(operations.collect()).await?;
+    async fn create_namespace_to_end(
+        &self,
+        name: &str,
+        config: &ObservabilityNamespaceConfig,
+    ) -> Result<()> {
+        info!("Creating observability namespace: {}", name);
+        let taken = || anyhow::anyhow!("Namespace '{name}' already exists");
+        let storage = NamespaceStorage::new(&self.base_path, name, config.clone())?;
+
+        let config_json =
+            serde_json::to_string(config).context("Failed to serialize namespace config")?;
+        let operation = ObservabilityOperation::CreateNamespace {
+            namespace: name.to_string(),
+            config_json,
+        };
+        let mut namespaces = self.namespaces.write().await;
+        if namespaces.contains_key(name) {
+            return Err(taken());
         }
+        let _turn = self.write_to_wal(vec![operation]).await?;
+
+        // No other request can have created it meanwhile: the namespaces are held for writing.
+        match namespaces.entry(name.to_string()) {
+            Entry::Vacant(free) => {
+                free.insert(storage);
+                Ok(())
+            }
+            Entry::Occupied(_) => Err(taken()),
+        }
+    }
+
+    async fn delete_namespace_to_end(&self, name: &str) -> Result<()> {
+        info!("Deleting observability namespace: {}", name);
+        let mut namespaces = self.namespaces.write().await;
+        namespaces.get(name).ok_or_else(|| missing(name))?;
+        // Also of an unlogged one: it may be in the log from an earlier run.
+        let operation = ObservabilityOperation::DeleteNamespace {
+            namespace: name.to_string(),
+        };
+        let _turn = self.write_to_wal(vec![operation]).await?;
+        namespaces.remove(name);
+
+        info!("Deleted observability namespace: {}", name);
         Ok(())
+    }
+
+    async fn write_logs_to_end(&self, namespace: &str, logs: Vec<LogEntry>) -> Result<()> {
+        // One entry for each: an entry of the log has a largest size.
+        let held = self.namespaces.read().await;
+        let (ns, logged) = Self::logged(&held, namespace)?;
+        // The turn of the write is held until the entries are in memory.
+        let turn = if logged {
+            let operations = logs
+                .iter()
+                .map(|log| ObservabilityOperation::WriteLog {
+                    namespace: namespace.to_string(),
+                    log: log.clone(),
+                })
+                .collect();
+            Some(self.write_to_wal(operations).await?)
+        } else {
+            None
+        };
+        ns.logs.write_batch(&logs).await?;
+        drop(turn);
+        Ok(())
+    }
+
+    async fn write_metrics_to_end(
+        &self,
+        namespace: &str,
+        metrics: Vec<MetricSample>,
+    ) -> Result<()> {
+        let held = self.namespaces.read().await;
+        let (ns, logged) = Self::logged(&held, namespace)?;
+        // The turn of the write is held until the samples are in memory.
+        let turn = if logged {
+            let operations = metrics
+                .iter()
+                .map(|metric| ObservabilityOperation::WriteMetric {
+                    namespace: namespace.to_string(),
+                    metric: metric.clone(),
+                })
+                .collect();
+            Some(self.write_to_wal(operations).await?)
+        } else {
+            None
+        };
+        for metric in &metrics {
+            ns.metrics.write(metric).await?;
+        }
+        drop(turn);
+        Ok(())
+    }
+
+    async fn write_spans_to_end(&self, namespace: &str, spans: Vec<TraceSpan>) -> Result<()> {
+        let held = self.namespaces.read().await;
+        let (ns, logged) = Self::logged(&held, namespace)?;
+        // The turn of the write is held until the spans are in memory.
+        let turn = if logged {
+            let mut operations = Vec::with_capacity(spans.len());
+            for span in &spans {
+                operations.push(ObservabilityOperation::WriteSpan {
+                    namespace: namespace.to_string(),
+                    span_json: serde_json::to_string(span)
+                        .context("Failed to serialize trace span")?,
+                });
+            }
+            Some(self.write_to_wal(operations).await?)
+        } else {
+            None
+        };
+        for span in &spans {
+            ns.traces.write(span).await?;
+        }
+        drop(turn);
+        Ok(())
+    }
+
+    /// Write the operations of one request to the log with one flush. They are durable when
+    /// this returns; without a log they are not written. A flush that is running when the
+    /// request arrives does not carry it: the request is written by the next one, with the
+    /// requests that arrive until then.
+    ///
+    /// The turn of the request comes with it. Hold it until the change of the request is made:
+    /// the writers of one flush are answered in the order of the log, so the store changes its
+    /// memory in that order.
+    async fn write_to_wal(&self, operations: Vec<ObservabilityOperation>) -> Result<WriterTurn> {
+        let Some(writer) = &self.wal_writer else {
+            return Ok(WriterTurn::none());
+        };
+        let operations = operations.into_iter();
+        let operations = operations.map(UnifiedWALOperation::ObservabilityOp);
+        let (_, turn) = writer.append_all_durable(operations.collect()).await?;
+        Ok(turn)
     }
 
     /// The namespace `name`, and whether what is written to it goes to the log. The caller
@@ -298,34 +430,20 @@ impl ObservabilityStorage {
     }
 
     /// Create a new namespace. An error if there is one of this name.
+    ///
+    /// The namespaces are held for writing from before the log write, as a delete holds them.
+    /// So a create and a delete wait for each other before either is in the log, and neither
+    /// waits for the other's turn with the namespaces in hand.
     pub async fn create_namespace(
         &self,
         name: &str,
         config: &ObservabilityNamespaceConfig,
     ) -> Result<()> {
-        info!("Creating observability namespace: {}", name);
-        let taken = || anyhow::anyhow!("Namespace '{name}' already exists");
-        if self.namespaces.read().await.contains_key(name) {
-            return Err(taken());
-        }
-        let storage = NamespaceStorage::new(&self.base_path, name, config.clone())?;
-
-        let config_json =
-            serde_json::to_string(config).context("Failed to serialize namespace config")?;
-        let operation = ObservabilityOperation::CreateNamespace {
-            namespace: name.to_string(),
-            config_json,
-        };
-        self.write_to_wal(vec![operation]).await?;
-
-        // Another request may have created it meanwhile. That one stays, here and in a replay.
-        match self.namespaces.write().await.entry(name.to_string()) {
-            Entry::Vacant(free) => {
-                free.insert(storage);
-                Ok(())
-            }
-            Entry::Occupied(_) => Err(taken()),
-        }
+        let store = self.clone();
+        let (name, config) = (name.to_string(), config.clone());
+        self.writes
+            .run_to_end(async move { store.create_namespace_to_end(&name, &config).await })
+            .await?
     }
 
     /// Make the namespace one whose data is in memory only; create it if there is none.
@@ -353,80 +471,40 @@ impl ObservabilityStorage {
     /// Delete a namespace. The namespaces are held for writing from before the log write:
     /// no write to the namespace is logged after its delete, so none is answered after it.
     pub async fn delete_namespace(&self, name: &str) -> Result<()> {
-        info!("Deleting observability namespace: {}", name);
-        let mut namespaces = self.namespaces.write().await;
-        namespaces.get(name).ok_or_else(|| missing(name))?;
-        // Also of an unlogged one: it may be in the log from an earlier run.
-        let operation = ObservabilityOperation::DeleteNamespace {
-            namespace: name.to_string(),
-        };
-        self.write_to_wal(vec![operation]).await?;
-        namespaces.remove(name);
-
-        info!("Deleted observability namespace: {}", name);
-        Ok(())
+        let store = self.clone();
+        let name = name.to_string();
+        self.writes
+            .run_to_end(async move { store.delete_namespace_to_end(&name).await })
+            .await?
     }
 
     /// Write log entries. They are all durable when this returns; after an error none of
     /// them is read. The namespaces stay read from the look-up to the end: a delete holds them
     /// for writing from before its own log write, so no write is logged behind it.
     pub async fn write_logs(&self, namespace: &str, logs: Vec<LogEntry>) -> Result<()> {
-        // One entry for each: an entry of the log has a largest size.
-        let held = self.namespaces.read().await;
-        let (ns, logged) = Self::logged(&held, namespace)?;
-        if logged {
-            let operations = logs
-                .iter()
-                .map(|log| ObservabilityOperation::WriteLog {
-                    namespace: namespace.to_string(),
-                    log: log.clone(),
-                })
-                .collect();
-            self.write_to_wal(operations).await?;
-        }
-        ns.logs.write_batch(&logs).await?;
-        Ok(())
+        let store = self.clone();
+        let namespace = namespace.to_string();
+        self.writes
+            .run_to_end(async move { store.write_logs_to_end(&namespace, logs).await })
+            .await?
     }
 
     /// Write metric samples, as [`Self::write_logs`] does.
     pub async fn write_metrics(&self, namespace: &str, metrics: Vec<MetricSample>) -> Result<()> {
-        let held = self.namespaces.read().await;
-        let (ns, logged) = Self::logged(&held, namespace)?;
-        if logged {
-            let operations = metrics
-                .iter()
-                .map(|metric| ObservabilityOperation::WriteMetric {
-                    namespace: namespace.to_string(),
-                    metric: metric.clone(),
-                })
-                .collect();
-            self.write_to_wal(operations).await?;
-        }
-        for metric in &metrics {
-            ns.metrics.write(metric).await?;
-        }
-        Ok(())
+        let store = self.clone();
+        let namespace = namespace.to_string();
+        self.writes
+            .run_to_end(async move { store.write_metrics_to_end(&namespace, metrics).await })
+            .await?
     }
 
     /// Write trace spans, as [`Self::write_logs`] does.
     pub async fn write_spans(&self, namespace: &str, spans: Vec<TraceSpan>) -> Result<()> {
-        let held = self.namespaces.read().await;
-        let (ns, logged) = Self::logged(&held, namespace)?;
-        if logged {
-            let mut operations = Vec::with_capacity(spans.len());
-            for span in &spans {
-                operations.push(ObservabilityOperation::WriteSpan {
-                    namespace: namespace.to_string(),
-                    span_json: serde_json::to_string(span)
-                        .context("Failed to serialize trace span")?,
-                });
-            }
-            self.write_to_wal(operations).await?;
-        }
-        for span in &spans {
-            ns.traces.write(span).await?;
-        }
-        Ok(())
+        let store = self.clone();
+        let namespace = namespace.to_string();
+        self.writes
+            .run_to_end(async move { store.write_spans_to_end(&namespace, spans).await })
+            .await?
     }
 
     /// Query logs
@@ -637,6 +715,8 @@ impl crate::observability::ObservabilityStoragePort for ObservabilityStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::persistence::write_ahead_log::manifest_contract_tests::FlushDoor;
+    use crate::storage::persistence::write_ahead_log::unified_wal_listing_tests::a_later_writer_that_must_wait;
 
     #[test]
     fn test_storage_stats() {
@@ -681,6 +761,79 @@ mod tests {
         let storage = ObservabilityStorage::new_with_wal(&base).await?;
         let logs = storage.query_logs("shop", 0, i64::MAX, 10).await?;
         assert_eq!(logs, [log.clone(), log]);
+        Ok(())
+    }
+
+    /// A store with the namespace `ns`, its log behind a door.
+    async fn a_store_behind_a_door(
+        folder: &std::path::Path,
+    ) -> Result<(Arc<ObservabilityStorage>, SharedWalWriter, Arc<FlushDoor>)> {
+        let wal = format!("file://{}/observability_wal", folder.display());
+        let (filesystem, door) = FlushDoor::over_disk(&wal).await?;
+        let writer = SharedWalWriter::new_with_filesystem(wal.clone(), filesystem).await?;
+        let mut store = ObservabilityStorage::new(&folder.to_string_lossy());
+        store.wal_writer = Some(writer.clone());
+        store.wal_path = wal;
+        store.create_namespace("ns", &Default::default()).await?;
+        Ok((Arc::new(store), writer, door))
+    }
+
+    fn a_line() -> Vec<LogEntry> {
+        vec![LogEntry {
+            timestamp_ns: 1,
+            message: "a line".to_string(),
+            ..Default::default()
+        }]
+    }
+
+    async fn lines(store: &ObservabilityStorage) -> usize {
+        let namespaces = store.namespaces.read().await;
+        let found = namespaces["ns"].logs.query(0, i64::MAX, 10).await;
+        found.map_or(0, |found| found.len())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_later_writer_waits_until_the_lines_before_it_are_in_memory() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let (store, writer, door) = a_store_behind_a_door(folder.path()).await?;
+        let namespaces = store.namespaces.read().await;
+        let change_held_open = namespaces["ns"].logs.hold_writes().await;
+        let write = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { store.write_logs("ns", a_line()).await }
+        });
+        while door.flushes() < 2 {
+            tokio::task::yield_now().await;
+        }
+        let later = a_later_writer_that_must_wait(&writer, &door, 3).await;
+        drop(change_held_open);
+        drop(namespaces);
+        later.await??;
+        write.await??;
+        assert_eq!(lines(&store).await, 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lines_whose_caller_goes_away_during_the_flush_are_still_there() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let (store, _writer, door) = a_store_behind_a_door(folder.path()).await?;
+        door.shut();
+        let caller = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { store.write_logs("ns", a_line()).await }
+        });
+        door.held().await;
+        caller.abort();
+        assert!(caller.await.is_err(), "the caller was not stopped");
+        door.open();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while lines(&store).await < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the lines are in the log and the store never held them");
         Ok(())
     }
 }

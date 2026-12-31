@@ -17,10 +17,6 @@ proximadb-config.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 serde.workspace = true
-# tokio: GraphWalFactory returns Arc<tokio::sync::Mutex<dyn GraphWalPort>> (the
-# async-mutex the writer is shared under). Precedent: distance-kernel/records/
-# tenant/storage-common/storage-traits all depend on tokio.
-tokio = { workspace = true, features = ["sync"] }
 proximadb-proto.workspace = true
 proximadb-storage-common.workspace = true
 # Foundation-tier: FilterExpression (ScanStrategy::FilteredScan predicates) +

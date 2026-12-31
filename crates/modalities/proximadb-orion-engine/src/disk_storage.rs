@@ -64,7 +64,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 
 use super::compaction::{CompactionConfig, CompactionManager, CompactionStats};
 
@@ -205,7 +205,7 @@ pub struct DiskCsrStorage {
     dirty: bool,
 
     /// WAL writer for crash recovery (optional)
-    wal_writer: Option<Arc<Mutex<dyn proximadb_storage_ports::GraphWalPort>>>,
+    wal_writer: Option<Arc<dyn proximadb_storage_ports::GraphWalPort>>,
 
     /// WAL enabled flag
     wal_enabled: bool,
@@ -253,7 +253,7 @@ impl DiskCsrStorage {
     /// Enable WAL integration for crash recovery
     pub async fn enable_wal(
         &mut self,
-        wal_writer: Arc<Mutex<dyn proximadb_storage_ports::GraphWalPort>>,
+        wal_writer: Arc<dyn proximadb_storage_ports::GraphWalPort>,
     ) -> Result<()> {
         self.wal_writer = Some(wal_writer);
         self.wal_enabled = true;
@@ -341,7 +341,7 @@ impl DiskCsrStorage {
                 edge_id
             );
 
-            // Note: In production, this would write to UnifiedWALWriter
+            // Note: In production, this would write to SharedWalWriter
             // wal_writer.log_operation(operation).await?;
         }
 
@@ -537,7 +537,7 @@ impl DiskCsrStorage {
 
         let start = std::time::Instant::now();
 
-        // Deferred: Implement actual WAL replay from UnifiedWALWriter
+        // Deferred: Implement actual WAL replay from the unified log (UnifiedWALReader)
         // For now, this is a placeholder
         tracing::info!("WAL recovery initiated for disk-based graph storage");
 

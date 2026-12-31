@@ -3,6 +3,8 @@
 //! A listing that fails is not an empty log. This log holds graphs, documents and
 //! observability data.
 
+use super::manifest_contract_tests::FlushDoor;
+use super::wal_operations::SharedWalWriter;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -12,7 +14,8 @@ use proximadb_storage_filesystem_types::{
 
 use super::manifest_contract_tests::{Fault, Fixture};
 use super::wal_operations::{
-    MarkerKind, UnifiedWALOperation, UnifiedWALReader, UnifiedWALWriter, wal_segment_name,
+    MarkerKind, UnifiedWALEntry, UnifiedWALOperation, UnifiedWALReader, UnifiedWALWriter,
+    wal_segment_name,
 };
 use crate::graph::Node;
 use crate::storage::memtable::implementations::graph_memtable::GraphOperation;
@@ -20,7 +23,7 @@ use crate::storage::persistence::filesystem::FilesystemFactory;
 
 const WAL: &str = "s3://unified-wal/graph";
 
-fn node(id: &str) -> UnifiedWALOperation {
+pub(super) fn node(id: &str) -> UnifiedWALOperation {
     UnifiedWALOperation::GraphOp(GraphOperation::CreateNode {
         graph_id: "g".to_string(),
         node: Node {
@@ -43,22 +46,27 @@ async fn logged(fixture: &Fixture) -> Result<Vec<(u64, String)>> {
     logged_at(WAL, &fixture.filesystem).await
 }
 
-async fn logged_at(wal: &str, filesystem: &Arc<FilesystemFactory>) -> Result<Vec<(u64, String)>> {
+pub(super) async fn logged_at(
+    wal: &str,
+    filesystem: &Arc<FilesystemFactory>,
+) -> Result<Vec<(u64, String)>> {
     let entries = UnifiedWALReader::new_with_filesystem(wal.to_string(), filesystem.clone())
         .read_all()
         .await?;
-    Ok(entries
-        .into_iter()
-        .filter_map(|entry| match entry.operation {
-            UnifiedWALOperation::GraphOp(GraphOperation::CreateNode { node, .. }) => {
-                Some((entry.sequence_number, node.id))
-            }
-            _ => None,
-        })
-        .collect())
+    Ok(entries.into_iter().filter_map(node_of).collect())
 }
 
-fn nodes(expected: &[(u64, &str)]) -> Vec<(u64, String)> {
+/// The node a log entry created, with its sequence number.
+pub(super) fn node_of(entry: UnifiedWALEntry) -> Option<(u64, String)> {
+    match entry.operation {
+        UnifiedWALOperation::GraphOp(GraphOperation::CreateNode { node, .. }) => {
+            Some((entry.sequence_number, node.id))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn nodes(expected: &[(u64, &str)]) -> Vec<(u64, String)> {
     expected
         .iter()
         .map(|(sequence, id)| (*sequence, id.to_string()))
@@ -248,9 +256,17 @@ async fn damage_is_an_error_and_an_interrupted_write_is_not() -> anyhow::Result<
 
 /// A disk that is full once: an append writes as many bytes as there is room for and fails.
 #[derive(Debug)]
-struct FullOnce {
+pub(super) struct FullOnce {
     disk: Arc<dyn FileSystem>,
-    room: Mutex<Option<usize>>,
+    pub(super) room: Mutex<Option<usize>>,
+}
+
+/// The disk of `wal`, not full yet.
+pub(super) fn a_disk_full_once(filesystem: &FilesystemFactory, wal: &str) -> Result<Arc<FullOnce>> {
+    Ok(Arc::new(FullOnce {
+        disk: filesystem.get_filesystem(wal)?,
+        room: Mutex::new(None),
+    }))
 }
 
 forward_filesystem_impl! {
@@ -290,10 +306,7 @@ async fn a_request_that_failed_on_a_full_disk_costs_no_other_write() -> Result<(
         let folder = tempfile::tempdir()?;
         let wal = format!("file://{}", folder.path().display());
         let mut filesystem = FilesystemFactory::create(Default::default()).await?;
-        let disk = Arc::new(FullOnce {
-            disk: filesystem.get_filesystem(&wal)?,
-            room: Mutex::new(None),
-        });
+        let disk = a_disk_full_once(&filesystem, &wal)?;
         filesystem.register_test_backend("file", disk.clone());
         let filesystem = Arc::new(filesystem);
 
@@ -320,4 +333,29 @@ async fn a_request_that_failed_on_a_full_disk_costs_no_other_write() -> Result<(
         }
     }
     Ok(())
+}
+
+/// A writer that asks after a write whose change of memory is held open: its flush, the
+/// `flushes`th of the log, begins, and it is not answered. Its task, for after the change.
+pub(crate) async fn a_later_writer_that_must_wait(
+    writer: &SharedWalWriter,
+    door: &FlushDoor,
+    flushes: usize,
+) -> tokio::task::JoinHandle<anyhow::Result<u64>> {
+    let writer = writer.clone();
+    let later = tokio::spawn(async move {
+        writer
+            .append_all_durable(vec![node("later")])
+            .await
+            .map(|(sequence, _turn)| sequence)
+    });
+    while door.flushes() < flushes {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !later.is_finished(),
+        "the later writer was answered while the write before it was not in memory"
+    );
+    later
 }

@@ -5,20 +5,83 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open** (filed 2026-12-28).
+| Status | **Implemented** (filed 2026-12-28) for graphs, documents, logs, metrics and traces; measured 2026-12-30. Open: time series, and the shortening of the log of logs and metrics (TD-OBSSTORE-3).
 | Priority | **MEDIUM**: a limit on throughput, not on correctness.
-| Component | `UnifiedWALWriter` (`src/storage/persistence/write_ahead_log/wal_operations.rs`) and its callers.
+| Component | `SharedWalWriter` over `UnifiedWALWriter` (`src/storage/persistence/write_ahead_log/wal_operations.rs`) and the stores that hold it.
 | Relates to | TD-WAL-2 (one log for every kind of data), TD-WAL-7.
 |===
 
 == Now
 
 The log of graphs, documents, time series, and logs and metrics makes each request durable before
-it answers success: an fsync on a local disk, a PUT of the current segment on an object store. One
-request is one flush (`append_all_durable`). The writer sits behind a mutex that is held for the
-flush, so writers of one log wait for each other. There is one log for each graph, one for each
-tenant's time series, one for all documents, and one for all namespaces of an observability store.
-Readers do not take this mutex; those of time series wait, because their engine lock is held.
+it answers success: an fsync on a local disk, a PUT of the current segment on an object store.
+
+Every store writes through `SharedWalWriter`, the one writer of a log. A writer gives its
+operations their sequence numbers and their frames under a lock that is held for that step alone,
+and leaves them in the queue. The writer that finds no flush running takes the writer and every
+request that is waiting, and writes them: all that fit behind one another in a segment with one
+write. It holds no lock while it writes. A writer that arrives while a flush runs joins the next
+one, with the writers that arrive until then, so a writer waits for the running flush and then for
+its own. Two things add to that wait: a truncation that stands before it in the queue, and requests
+larger than a segment, which are written one segment after another. Each
+writer returns when the flush that carries its own request has ended, with the result of that
+flush: a flush that fails is an error for every writer in it. A step that needs the writer alone,
+the truncation, waits in the same queue: after all that arrived before it, and before all that
+arrived after it.
+
+The writers of one flush are answered in the order of the log. A writer gets a turn with its
+answer (`LogTurn`) and gives it back when it has made the change its write stands for; the writer
+whose request is next in the log gets its answer only then. So a store changes its memory in the
+order of the log: two writes to one node, or to one document, that one flush carries end the same
+way in memory, before a restart and after it. Without the turn the writers of one flush were
+answered at the same moment and changed memory in either order, while the log kept the order of
+the queue; `a_store_changes_its_memory_in_the_order_of_the_log` shows it, and is red on the code
+before the turn. A holder of a turn must not wait, inside its change, for a writer of the same log
+that asked after it: so the create of a namespace of logs holds the namespaces for writing from
+before its log write, as a delete does. A marker of a checkpoint returns when every write before
+it in the log is made: a snapshot taken after it holds them. An error is a writer's answer at
+once.
+
+*A queued write runs to its end whether or not its caller still waits.* A request future can be
+dropped at any point: a client that disconnected, a request that timed out. So no caller owns a
+flush: the writer that starts one hands it to a task of the log, one at a time for a log. And no
+caller owns the change that follows: each store runs the log write and its change in a task of its
+own (`WriteTasks`), at most 1,024 at a time for a store; a caller beyond that waits before anything
+of its write begins. A caller that goes away loses its answer and nothing else: the others get
+theirs, and its entry is applied now, not only by the replay of a later start. The first form of
+the shared flush ran the flush in one caller's future, so a caller that went away gave every other
+writer of its flush an error, across tenants in the document log.
+
+By reading, what a caller that still waits gets at an orderly end: a server that stops ends its
+listener tasks, so the caller gets no answer and its connection closes, as before this change, and
+whether its entry reached the log is not known; an embedded `close()` leaves the runtime running,
+so a call that another thread is in ends with its normal answer.
+
+The order is the order of each engine's own memory. What the graph service does around the engine
+(the canonical record, the unique constraints, the adjacency projection) runs outside the turn, as
+it did before this change.
+
+The turn puts every apply on a log in one line, across tenants in a log they share, and no
+timeout bounds it: an apply that hangs stalls every later writer of that log.
+
+The object-store requests of a flush are charged by the requests it carries, not by who started
+its task: to the tenant when all of them are that tenant's, and otherwise (two tenants, or a
+writer of no tenant) to the operator's line, reason `shared_wal_flush` (ADR-100).
+
+No store holds a lock around the log's writer, but for one case: a namespace of the observability
+store is created and deleted under the lock of the namespaces, held across the log write, and every
+other write of the store waits for it. The graph engine reaches the log through
+`GraphWalPort`, whose methods take `&self`; it held a mutex around the writer for a whole call.
+Time series is the exception in another way: its service holds the lock of the engine for a whole
+write, the log write included (see *Still open*).
+
+There is one log for each graph, one for each tenant's time series, one for all documents, and one
+for all namespaces of an observability store.
+
+== Before the change
+
+One request is one flush (`append_all_durable`), and the writer sat behind a mutex that was held
+for the flush, so writers of one log waited for each other.
 
 == Wanted
 
@@ -27,7 +90,7 @@ Readers do not take this mutex; those of time series wait, because their engine 
 . Entries go into memory in the order of the log.
 . A measurement of concurrent small writes, on a local disk and on an object store, before and after.
 
-== What one flush a request costs today (measured 2026-12-28)
+== What one flush a request cost before the shared flush (measured 2026-12-28)
 
 Local disk, this developer's Mac, debug builds of the server without and with the change that made
 every acknowledged write durable, the same small requests over REST in four rounds that alternated the
@@ -71,12 +134,104 @@ servers compare; they are no capacity figure.
 
 Before, the log entry and the node were acknowledged from memory and were gone after a kill. After,
 each costs one `fsync` and survives it, at about half the latency of a vector row, which is flushed
-per batch. The two last rows of senders that wait for each other are what a group commit removes:
+per batch. The two last rows of senders that wait for each other are what the shared flush removes:
 writers that arrive during a flush share it.
+
+== What the shared flush costs and gains (measured 2026-12-30)
+
+Single writes over REST against a server on the same machine (a developer Mac, debug builds),
+"before" a server whose log flushes once a request, "after" the shared flush. Medians of three
+rounds, before and after in turn; other compiles ran during the second and third round, so read
+the factors, not the last digit. The one-sender rows are from five more rounds with one other
+compile running.
+
+[cols="3,1,1", options="header"]
+|===
+| Request | Before | After
+| One log entry, one after the other | 177 a second, 5.4 ms | 176 a second, 5.8 ms
+| One graph node, one after the other | 172 a second, 6.0 ms | 169 a second, 6.0 ms
+| Log entries, 4 senders | 149 a second, 26 ms | 288 a second, 11 ms
+| Graph nodes, 4 senders | 170 a second, 23 ms | 297 a second, 12 ms
+| Log entries, 64 senders | 149 a second, 430 ms | 3,150 a second, 17 ms
+| Graph nodes, 64 senders | 166 a second, 384 ms | 1,989 a second, 31 ms
+| Log entries, 256 senders | 136 a second, 1,811 ms | 3,118 a second, 77 ms
+| Graph nodes, 256 senders | 158 a second, 1,587 ms | 1,604 a second, 160 ms
+|===
+
+Times are the median request. A sender alone is unchanged: its write was one flush before and is
+one now. The numbers compare two servers and are no capacity figure.
+
+== The tests
+
+`unified_wal_shared_flush_tests.rs`. Each runs on an object store and on a disk, except the three
+with a truncation (an object store), the two with a graph engine and the one of a replay (a
+disk). The log is behind a
+door that counts each flush, holds the next one until the test opens it, and can make that one
+fail. Every writer asks from its own task.
+
+* `writers_that_arrive_during_a_flush_share_the_next_one`: three writers that queue behind a held
+  flush are written by one flush, where each wrote alone, and the sequence numbers are in the
+  order in which the writers queued.
+* `a_writer_that_goes_away_during_a_shared_flush_fails_no_other_writer`;
+  `a_write_whose_caller_goes_away_while_it_waits_its_turn_is_still_applied` (a graph engine); and,
+  in the document service's tests, `a_caller_that_goes_away_fails_no_write_of_another_tenant`.
+* `a_writer_returns_with_the_flush_that_carries_it`: a writer that arrives during a flush returns
+  only when the next flush has ended, the one that carries it and the writers that came meanwhile.
+* `a_replay_reads_what_the_disk_took_of_a_shared_flush_that_failed`: an error says that a write is
+  not acknowledged, not that it is gone. The disk takes one frame and a half of the three; each
+  writer gets the error and a replay reads the first. A group that is all or nothing at replay
+  needs a boundary in the log, which is a change of its format and is not made here; it would
+  not cover a write that reaches the disk whole and fails afterwards.
+* `a_failed_flush_is_an_error_for_every_writer_in_it`: three writers whose flush fails each get an
+  error; a writer that arrived during that flush gets the result of its own flush.
+* `a_writer_does_not_get_the_error_of_the_flush_before_its_own`.
+* `a_shared_flush_keeps_the_operations_of_a_writer_in_one_segment`: two writers to a segment where
+  three would not fit, and the operations of one writer are never split.
+* `a_writer_that_goes_away_while_it_waits_writes_nothing`. Its sequence number is used up, as
+  that of a write that failed: numbers are given when a writer arrives.
+* `a_truncation_runs_after_the_writes_that_came_before_it`.
+* `a_truncation_that_goes_away_while_it_waits_holds_no_writer_back`.
+* `a_writer_that_arrives_after_a_truncation_is_written_after_it`: the truncation, which waits for
+  a flush, runs before a writer that queued behind it.
+* `a_flush_of_one_tenant_is_charged_to_it`,
+  `a_shared_flush_is_charged_to_no_tenant_of_its_writers` and
+  `a_later_flush_of_a_task_is_charged_by_what_it_carries`.
+* In the document service's tests and the observability store's:
+  `a_later_writer_waits_until_the_insert_before_it_is_in_memory`,
+  `a_later_writer_waits_until_the_lines_before_it_are_in_memory` and
+  `lines_whose_caller_goes_away_during_the_flush_are_still_there`; for the bound of the tasks,
+  `a_full_store_waits_and_begins_nothing` (`proximadb-io-trace`).
+* `a_store_changes_its_memory_in_the_order_of_the_log`: a graph engine over a log behind the
+  door; two updates of one node that one flush carries. The writer that is first in the log
+  is answered first, a read holds the last write of the log, and the same read after a
+  restart holds the same.
+* `a_writer_is_answered_after_the_writers_before_it_gave_their_turns_back`: a writer that
+  keeps its turn keeps the ones behind it from being answered, until it gives the turn
+  back.
+* `a_writer_that_goes_away_after_its_answer_holds_no_later_writer_back`.
+* `a_failed_flush_is_answered_at_once_while_the_writer_before_it_keeps_its_turn`.
+
+They were written first, to say what the writer as it was does not do. The test of the
+order was written before the turn, and is red without it; with the wait for the turn turned
+off (a mutation: a writer is answered whatever came before it) it is red again.
+
+== Still open
+
+. Wake-ups. One channel wakes every writer that waits on a log at each change of the queue, and
+  each takes the lock and looks for itself: the cost grows with the square of the writers waiting.
+  Graph nodes fall from 1,989 a second with 64 senders to 1,604 with 256 (log entries stay level);
+  whether this is the cause is not measured. A wake-up for each request is the fix.
+. The log of logs and metrics is never shortened: TD-OBSSTORE-3.
+. Metering. A mixed flush's cost is not yet split among the tenants by the bytes of their frames
+  in it: it is the operator's.
+. Time series. `TimeSeriesService` holds the lock of a tenant's engine for a whole write, the log
+  write included, so writers of one tenant's time series still reach the log one at a time.
+  To log outside that lock is a change of the engine: with the turn of a write (see *Now*)
+  the order of memory against the log would be kept.
 
 == Requests with more than one flush
 
-These can use `append_all_durable` without a group commit:
+These are several flushes of one request, one after the other, and do not need the shared flush:
 
 * a REST batch of documents: one for each document;
 * `delete_node_detach`: one for each edge, and one for the node;

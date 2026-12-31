@@ -100,6 +100,25 @@ macro_rules! forward_filesystem_impl {
     };
 
     // ---- reads --------------------------------------------------------------
+    (@munch $ty:ty, $inner:ident, [$($acc:tt)*], [read $(, $rest:ident)*]) => {
+        $crate::forward_filesystem_impl!(@munch $ty, $inner, [$($acc)*
+            async fn read(&self, path: &str) -> $crate::FsResult<Vec<u8>> {
+                self.$inner.read(path).await
+            }
+        ], [$($rest),*]);
+    };
+    (@munch $ty:ty, $inner:ident, [$($acc:tt)*], [read_range $(, $rest:ident)*]) => {
+        $crate::forward_filesystem_impl!(@munch $ty, $inner, [$($acc)*
+            async fn read_range(
+                &self,
+                path: &str,
+                offset: u64,
+                length: u64,
+            ) -> $crate::FsResult<Vec<u8>> {
+                self.$inner.read_range(path, offset, length).await
+            }
+        ], [$($rest),*]);
+    };
     (@munch $ty:ty, $inner:ident, [$($acc:tt)*], [read_ranges $(, $rest:ident)*]) => {
         $crate::forward_filesystem_impl!(@munch $ty, $inner, [$($acc)*
             async fn read_ranges(

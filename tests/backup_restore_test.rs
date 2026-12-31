@@ -46,7 +46,7 @@ async fn setup_backup_manager(
     let backup_base = base_path.join("backups");
     tokio::fs::create_dir_all(&backup_base).await?;
 
-    let wal_writer = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+    let wal_writer = None;
     let factory = std::sync::Arc::new(FilesystemFactory::create(Default::default()).await?);
     let base_path_str = base_path.to_string_lossy().to_string();
     let base_fs = factory.get_filesystem(&base_path_str)?;

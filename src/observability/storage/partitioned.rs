@@ -196,6 +196,12 @@ impl PartitionedStorage {
         Ok(())
     }
 
+    /// Holds every write of this store until the guard is let go.
+    #[cfg(test)]
+    pub(super) async fn hold_writes(&self) -> impl Sized + Send + '_ {
+        self.partitions.write().await
+    }
+
     /// Write a batch of log entries efficiently
     ///
     /// Groups entries by partition key and acquires each partition's write lock
