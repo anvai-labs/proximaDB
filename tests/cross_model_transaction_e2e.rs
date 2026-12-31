@@ -163,6 +163,10 @@ impl TableRecordStore for MockTableRecordStore {
     ) -> Result<TableRecordGetResponse> {
         Ok(None)
     }
+
+    async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
+        Ok(None)
+    }
 }
 
 /// Graph engine wrapper that delegates every operation to a real ORION engine,

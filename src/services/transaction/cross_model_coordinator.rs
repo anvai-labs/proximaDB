@@ -562,6 +562,10 @@ mod tests {
         ) -> Result<TableRecordGetResponse> {
             Ok(None)
         }
+
+        async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
+            Ok(None)
+        }
     }
 
     /// Helper: Create a test coordinator.

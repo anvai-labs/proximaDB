@@ -417,6 +417,10 @@ impl TableRecordStore for ExplainOnlyRecordStore {
     ) -> Result<TableRecordScanResponse> {
         Ok(Vec::new())
     }
+
+    async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
+        Ok(None)
+    }
 }
 
 fn update_test_schema() -> CatalogTableSchema {
@@ -9247,6 +9251,14 @@ struct FailNextWriteStore {
 #[cfg(all(test, feature = "oltp-integrity"))]
 #[async_trait::async_trait]
 impl TableRecordStore for FailNextWriteStore {
+    // The wrapped store says.
+    async fn hold_row_writes(
+        &self,
+        table_schema: &proximadb_catalog::CatalogTableSchema,
+    ) -> anyhow::Result<crate::services::record_store::RowWritesHeld> {
+        self.inner.hold_row_writes(table_schema).await
+    }
+
     async fn write_mutations(
         &self,
         table_schema: &CatalogTableSchema,

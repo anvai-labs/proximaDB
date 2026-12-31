@@ -999,7 +999,7 @@ pub mod fa_b_bypass_does_not_compile {
 }
 
 /// The hold [`TableRecordStore::hold_row_writes`] answers.
-pub type RowWritesHeld = tokio::sync::OwnedRwLockWriteGuard<()>;
+pub type RowWritesHeld = Option<tokio::sync::OwnedRwLockWriteGuard<()>>;
 
 #[async_trait]
 pub trait TableRecordStore: Send + Sync {
@@ -1013,14 +1013,9 @@ pub trait TableRecordStore: Send + Sync {
 
     /// Holds off the writes of the table's rows that take no table lock (the record
     /// API's) until the guard is dropped, for a statement that rewrites the rows. The
-    /// caller holds the table's operation lock. Default: there is no such writer.
-    async fn hold_row_writes(
-        &self,
-        table_schema: &CatalogTableSchema,
-    ) -> Result<Option<RowWritesHeld>> {
-        let _ = table_schema;
-        Ok(None)
-    }
+    /// caller holds the table's operation lock. `None`: the store has no such writer.
+    /// There is no default, so that every store says which it is.
+    async fn hold_row_writes(&self, table_schema: &CatalogTableSchema) -> Result<RowWritesHeld>;
 
     /// Drop ALL record state for the table (the record-tier half of
     /// `DROP TABLE`; the catalog entry is the caller's concern).
@@ -1841,10 +1836,7 @@ impl CatalogRoutingTableRecordStore {
 
 #[async_trait]
 impl TableRecordStore for CatalogRoutingTableRecordStore {
-    async fn hold_row_writes(
-        &self,
-        table_schema: &CatalogTableSchema,
-    ) -> Result<Option<RowWritesHeld>> {
+    async fn hold_row_writes(&self, table_schema: &CatalogTableSchema) -> Result<RowWritesHeld> {
         self.store_for_schema(table_schema)
             .hold_row_writes(table_schema)
             .await
@@ -2107,10 +2099,7 @@ fn table_collection_id(table_schema: &CatalogTableSchema) -> Result<&str> {
 
 #[async_trait]
 impl TableRecordStore for VectorOpsTableRecordStore {
-    async fn hold_row_writes(
-        &self,
-        table_schema: &CatalogTableSchema,
-    ) -> Result<Option<RowWritesHeld>> {
+    async fn hold_row_writes(&self, table_schema: &CatalogTableSchema) -> Result<RowWritesHeld> {
         // No collection, so no writer of the record API reaches the table.
         let Ok(recorded) = table_collection_id(table_schema) else {
             return Ok(None);
@@ -2123,9 +2112,8 @@ impl TableRecordStore for VectorOpsTableRecordStore {
                     "table '{}' records an invalid collection id {recorded:?}",
                     table_schema.name
                 )
-            })?
-            .to_string();
-        Ok(Some(self.vector_ops.rewriting_rows(&collection_id).await))
+            })?;
+        Ok(Some(self.vector_ops.rewriting_rows(collection_id).await))
     }
 
     /// TD-DML-3: the full envelope from the vector store (dead copies
@@ -2456,6 +2444,11 @@ impl TableRecordStore for RecordStorageTableRecordStore {
 
         truncate_and_project_scan(&mut records, &request);
         Ok(records)
+    }
+
+    // Not wired into a server; its rows are written only through `write_mutations`.
+    async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
+        Ok(None)
     }
 }
 
@@ -4493,6 +4486,13 @@ impl TableRecordStore for DirectWalTableRecordStore {
         Ok(table_index
             .probe(column, values)
             .map(|oids| oids.into_iter().collect()))
+    }
+
+    // No writer of the record API reaches these rows: that API writes a collection's own
+    // log through the vector operations service, and these rows are written only through
+    // `write_mutations`, by statements.
+    async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
+        Ok(None)
     }
 }
 
@@ -8311,6 +8311,11 @@ impl TableRecordStore for ObjectStoreIcebergRecordStore {
         truncate_and_project_scan(&mut records, &request);
         Ok(records)
     }
+
+    // Not wired into a server; its rows are written only through `write_mutations`.
+    async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
+        Ok(None)
+    }
 }
 
 /// Specialized Vector/ANN Target: PAX block formats.
@@ -8891,5 +8896,10 @@ impl TableRecordStore for ObjectStoreVectorRecordStore {
             }
         }
         Ok(out)
+    }
+
+    // Not wired into a server; its rows are written only through `write_mutations`.
+    async fn hold_row_writes(&self, _: &CatalogTableSchema) -> Result<RowWritesHeld> {
+        Ok(None)
     }
 }

@@ -188,7 +188,7 @@ impl BulkLoader {
             // with the record write it delegates to.
             let _writing = self
                 .vector_operations_service
-                .writing_rows(resolved_id)
+                .writing_rows(resolved_id.parse()?)
                 .await;
             let base_path = self.default_storage_root.clone();
             // Cloning records here so we still have them for the

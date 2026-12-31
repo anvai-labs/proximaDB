@@ -40,6 +40,14 @@ before, a read preferred the row the statement had written meanwhile (seen by a 
 * **An upsert by the background embedding writer** of a row the log still holds is not seen by a
   read by key, and an SQL `UPDATE` of the row then loses it, with or without an `ALTER TABLE`
   (TD-EMBEDREAD-1).
+* **A record write checked before the statement and appended after it** was checked against the
+  table's old columns. It leaves an added column `NULL`. By reading, it can also carry a dropped
+  column's property again after the purge: the column is gone, the record holds the property, and a
+  read over the record API returns it. A later `ADD COLUMN` of that name removes it from every row
+  before it applies the DEFAULT, so it does not come back as the column's value. Not run.
+* **No bound in either direction.** The statement waits for the record writes and segment writes
+  under way while it holds the table's lock, so one slow write holds up SQL writes of the table, and
+  every later record write of it, until it ends.
 * **One server process.** Another process that writes the same collection is not held off.
 * **Writes wait, with no bound of their own**, for as long as the rewrite takes, which grows
   with the table. The request's own timeout applies.

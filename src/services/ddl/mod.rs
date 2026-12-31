@@ -1646,7 +1646,7 @@ impl DdlService {
         &self,
         schema: &proximadb_catalog::CatalogTableSchema,
         rewrites: bool,
-    ) -> Result<Option<crate::services::record_store::RowWritesHeld>> {
+    ) -> Result<crate::services::record_store::RowWritesHeld> {
         match &self.record_store {
             Some(store) if rewrites => store.hold_row_writes(schema).await,
             _ => Ok(None),

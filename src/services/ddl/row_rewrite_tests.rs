@@ -39,7 +39,7 @@ impl TableRecordStore for Door {
     async fn hold_row_writes(
         &self,
         table_schema: &proximadb_catalog::CatalogTableSchema,
-    ) -> anyhow::Result<Option<RowWritesHeld>> {
+    ) -> anyhow::Result<RowWritesHeld> {
         self.inner.hold_row_writes(table_schema).await
     }
 
@@ -202,7 +202,7 @@ async fn an_embedded_row_that_waited_for_the_fill_is_read_after_it() -> anyhow::
 async fn an_alter_waits_for_the_writes_under_way_and_later_writes_wait_behind_it()
 -> anyhow::Result<()> {
     let table = Arc::new(Table::with_a_row().await?);
-    let under_way = table.service.writing_rows(&table.collection).await;
+    let under_way = table.service.writing_rows(table.collection.parse()?).await;
     let alter = table.alter("ALTER TABLE t ADD COLUMN d INT DEFAULT 5");
     let early = tokio::time::timeout(SETTLE, table.door.arrived.notified()).await;
     assert!(early.is_err(), "the ALTER did not wait");
@@ -256,7 +256,7 @@ async fn every_record_api_write_waits_for_a_rewrite_and_the_sql_door_does_not() 
     let service = table.service.clone();
     let id = table.collection.clone();
     let tenant = TenantContext::for_tenant_id("default");
-    let rewrite = service.rewriting_rows(&id).await;
+    let rewrite = service.rewriting_rows(id.parse()?).await;
 
     macro_rules! route {
         ($name:literal, $service:ident, $id:ident, $tenant:ident, $call:expr) => {{
@@ -340,5 +340,39 @@ async fn every_record_api_write_waits_for_a_rewrite_and_the_sql_door_does_not() 
             .await??
             .map_err(|error| error.context(name))?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_spellings_of_one_collection_id_are_one_lock() -> anyhow::Result<()> {
+    let table = Table::with_a_row().await?;
+    let _rewrite = table
+        .service
+        .rewriting_rows(table.collection.parse()?)
+        .await;
+    let spelled = format!("00{}", table.collection);
+    let write = tokio::time::timeout(SETTLE, table.service.writing_rows(spelled.parse()?)).await;
+    assert!(
+        write.is_err(),
+        "another spelling of the id took another lock"
+    );
+    Ok(())
+}
+
+/// Why the store of a plain table has no writer to hold off: the record API writes
+/// collections, and a plain table is none.
+#[tokio::test]
+async fn a_record_write_cannot_name_a_table_without_a_collection() -> anyhow::Result<()> {
+    let table = Table::with_a_row().await?;
+    let create = table.alter("CREATE TABLE p (id INT PRIMARY KEY, c TEXT)");
+    tokio::time::timeout(LIMIT, create).await???;
+    let tenant = TenantContext::for_tenant_id("default");
+    let written = table
+        .service
+        .insert_records_with_tenant_context("p", vec![record("1", "x")], Some(&tenant))
+        .await;
+    let answer = format!("{written:?}");
+    assert!(written.is_err(), "{answer}");
+    assert!(answer.contains("not found"), "{answer}");
     Ok(())
 }
