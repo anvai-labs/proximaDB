@@ -717,10 +717,37 @@ async fn value_in(engine: &crate::graph::OrionGraphEngine) -> Result<PropertyVal
         .ok_or_else(|| anyhow::anyhow!("node n has no property v"))
 }
 
+/// Set `v` of node `n` to `value`, from a task of its own.
+fn update(engine: &Arc<crate::graph::OrionGraphEngine>, value: i64) -> JoinHandle<Result<()>> {
+    let engine = Arc::clone(engine);
+    tokio::spawn(async move {
+        engine
+            .update_node(node_with(value))
+            .await
+            .map_err(engine_error)?;
+        Ok(())
+    })
+}
+
+/// [`update`], and a read of the node as soon as it is answered.
+fn update_then_read(
+    engine: &Arc<crate::graph::OrionGraphEngine>,
+    value: i64,
+) -> JoinHandle<Result<PropertyValue>> {
+    let engine = Arc::clone(engine);
+    let updated = update(&engine, value);
+    tokio::spawn(async move {
+        updated.await??;
+        value_in(&engine).await
+    })
+}
+
 /// A store changes its memory in the order of the log, and a writer is answered only after its
 /// own change and those of the writers before it are made. Two updates of one node that one
-/// flush carries: the writer that is first in the log is answered first, a read holds what the
-/// last write of the log says, and the same read after a restart holds the same.
+/// flush carries: a read made as the last writer of the log is answered holds its change, and
+/// the same read after a restart holds the same. Which of the two answers reaches its caller
+/// first is not part of the rule: each write gives its turn back before its caller runs again.
+/// No read is made as the first is answered: the other may then be changing the node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_store_changes_its_memory_in_the_order_of_the_log() -> Result<()> {
     const ROUNDS: usize = 200;
@@ -735,27 +762,13 @@ async fn a_store_changes_its_memory_in_the_order_of_the_log() -> Result<()> {
             .map_err(engine_error)?;
 
         // One update's flush waits at the door; two more queue behind it, and one flush
-        // carries those two. Each of the two notes when it is answered.
+        // carries those two. The last of them reads the node as soon as it is answered.
         graph.door.shut();
-        let opener = tokio::spawn({
-            let engine = Arc::clone(&graph.engine);
-            async move { engine.update_node(node_with(9)).await.map_err(engine_error) }
-        });
+        let opener = update(&graph.engine, 9);
         tokio::time::timeout(WAIT, graph.door.held())
             .await
             .expect("no flush came to the door");
-        let answered = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let first = tokio::spawn({
-            let (engine, answered) = (graph.engine.clone(), answered.clone());
-            async move {
-                engine
-                    .update_node(node_with(1))
-                    .await
-                    .map_err(engine_error)?;
-                answered.lock().expect("answered").push("first");
-                Ok::<(), anyhow::Error>(())
-            }
-        });
+        let first = update(&graph.engine, 1);
         tokio::time::timeout(WAIT, async {
             while graph.writer.calls_in_flight() < 2 {
                 tokio::task::yield_now().await;
@@ -763,17 +776,7 @@ async fn a_store_changes_its_memory_in_the_order_of_the_log() -> Result<()> {
         })
         .await
         .expect("the first of the two writers did not queue");
-        let second = tokio::spawn({
-            let (engine, answered) = (graph.engine.clone(), answered.clone());
-            async move {
-                engine
-                    .update_node(node_with(2))
-                    .await
-                    .map_err(engine_error)?;
-                answered.lock().expect("answered").push("second");
-                Ok::<(), anyhow::Error>(())
-            }
-        });
+        let second = update_then_read(&graph.engine, 2);
         tokio::time::timeout(WAIT, async {
             while graph.writer.calls_in_flight() < 3 {
                 tokio::task::yield_now().await;
@@ -786,22 +789,24 @@ async fn a_store_changes_its_memory_in_the_order_of_the_log() -> Result<()> {
             .await
             .expect("the writer whose flush was held did not answer")
             .expect("its task stopped")?;
-        for writer in [first, second] {
-            tokio::time::timeout(WAIT, writer)
-                .await
-                .expect("a writer did not answer")
-                .expect("a writer's task stopped")?;
-        }
+        tokio::time::timeout(WAIT, first)
+            .await
+            .expect("the first writer did not answer")
+            .expect("its task stopped")?;
+        let read_when_answered = tokio::time::timeout(WAIT, second)
+            .await
+            .expect("the last writer did not answer")
+            .expect("its task stopped")?;
         anyhow::ensure!(
             graph.door.flushes() == 3,
             "round {round}: the two updates were not written by one flush: {} flushes began",
             graph.door.flushes()
         );
 
-        // The writer that is first in the log is answered first.
+        // The last writer is answered after its change and those before it are made.
         anyhow::ensure!(
-            *answered.lock().expect("answered") == ["first", "second"],
-            "round {round}: the writer that is last in the log was answered before the first"
+            read_when_answered == second_value,
+            "round {round}: the last writer of the log was answered while the node held {read_when_answered:?}"
         );
 
         // A read holds what the last write of the log says.

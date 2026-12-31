@@ -1,0 +1,33 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-GRAPHREAD-1: a read of a graph node during an update of it can find no node
+:status: Open
+:filed: 2026-12-31
+:priority: P2 — a read answers "not found" for a node that exists
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open.**
+| Component | `update_node_to_end` in `crates/modalities/proximadb-orion-engine/src/lib.rs`; `remove_node` and `insert_node` in its `memory_pool.rs`
+| Relates to | TD-WAL-9
+|===
+
+== Finding
+
+The ORION engine updates a node in memory by removing it and then inserting the new one. A reader
+takes no lock over the two steps, so a read between them finds no node.
+
+Seen on 31 December 2026 by a test on the engine itself, on develop `e8cb18948`: a task that read
+node `n` as soon as its update was answered, while a second update of `n` was running, got no node.
+It was a probe that is not in this change: it failed in 300 of 300 runs of up to 200 rounds; the
+message was read from one further run, and it said the node was not in the engine. REST, gRPC and pgwire were not run. Nothing is lost: the
+node is there when the update ends.
+
+By reading only: release 0.7.0 updates a node the same way, and `update_edge` was not looked at.
+
+== Acceptance
+
+A read of a node that exists, made during an update of it, answers the old node or the new one: a
+test that reads in a loop beside updates finds the node every time, and the label and property
+lookups are stated to do the same or recorded here as not doing it.
