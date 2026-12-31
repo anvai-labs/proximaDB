@@ -98,28 +98,16 @@ impl GraphMemoryPool {
         self.edges.get(id).map(|entry| Arc::clone(&entry))
     }
 
-    /// Insert a node (stored as Arc for sharing)
+    /// Insert a node (stored as Arc for sharing). A node of the same id is replaced, and its
+    /// index entries with it.
     pub fn insert_node(&self, node: Node) -> Arc<Node> {
-        let node_id = node.id.clone();
-        let node_arc = Arc::new(node);
-        self.nodes.insert(node_id, Arc::clone(&node_arc));
-
-        // Update indexes
-        let _ = self.update_node_indexes(&node_arc);
-
-        node_arc
+        self.replace_node(node).0
     }
 
-    /// Insert an edge (stored as Arc for sharing)
+    /// Insert an edge (stored as Arc for sharing). An edge of the same id is replaced, and its
+    /// index entries with it.
     pub fn insert_edge(&self, edge: Edge) -> Arc<Edge> {
-        let edge_id = edge.id.clone();
-        let edge_arc = Arc::new(edge);
-        self.edges.insert(edge_id, Arc::clone(&edge_arc));
-
-        // Update indexes
-        let _ = self.update_edge_indexes(&edge_arc);
-
-        edge_arc
+        self.replace_edge(edge).0
     }
 
     /// Put `node` in the place of the node of its id, in one step: a reader finds the node as

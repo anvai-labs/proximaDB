@@ -1504,22 +1504,30 @@ mod tests {
         read: impl Fn(&OrionGraphEngine) -> bool + Send + 'static,
         updates: impl std::future::Future<Output = ()>,
     ) -> (u64, u64) {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        let reading = Arc::new(AtomicBool::new(false));
         let reader = std::thread::spawn({
             let (engine, stop) = (Arc::clone(&engine), Arc::clone(&stop));
+            let reading = Arc::clone(&reading);
             move || {
                 let (mut reads, mut nothing) = (0u64, 0u64);
-                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                while !stop.load(Ordering::Acquire) {
                     reads += 1;
                     if !read(&engine) {
                         nothing += 1;
                     }
+                    reading.store(true, Ordering::Release);
                 }
                 (reads, nothing)
             }
         });
+        // The updates start only when the reader has read once, so every update runs beside it.
+        while !reading.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
         updates.await;
-        stop.store(true, std::sync::atomic::Ordering::Release);
+        stop.store(true, Ordering::Release);
         reader.join().expect("the reader does not panic")
     }
 
@@ -1650,6 +1658,64 @@ mod tests {
             .expect("the edge is read")
             .expect("the edge is there");
         assert_eq!((edge.to_node_id.as_str(), edge.weight), ("c", Some(2.0)));
+        let sources = |id: &str| {
+            let id = id.to_string();
+            let engine = &engine;
+            async move { engine.get_incoming_sources(&id).await.expect("the sources") }
+        };
+        assert_eq!(sources("c").await, ["a"]);
+        assert!(sources("b").await.is_empty(), "b lost its incoming edge");
+
+        // An update of an edge that is not there puts it there, adjacency included.
+        engine
+            .update_edge(edge_of("f", "b", "c", 3.0))
+            .await
+            .expect("the absent edge is written");
+        assert!(matches!(engine.get_edge(&"f".to_string()), Ok(Some(_))));
+        assert_eq!(
+            engine
+                .get_outgoing_targets(&"b".to_string())
+                .await
+                .expect("b's targets"),
+            ["c"]
+        );
+
+        // Three edge updates were counted as updates, and two edges as created.
+        let stats = engine.get_stats().await;
+        assert_eq!(stats.edges_updated, 3);
+
+        // The property indexes hold the node under its new value only, once.
+        let pool = &engine.memory_pool;
+        let under = |value: &str| -> Vec<String> {
+            pool.node_property_indexes
+                .get("v")
+                .and_then(|by_value| by_value.get(value).map(|ids| ids.clone()))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|id| id == "a")
+                .collect()
+        };
+        assert!(under("0").is_empty(), "a left the entry of its old value");
+        assert_eq!(under("7"), ["a"]);
+        let numeric = |value: i64| -> usize {
+            pool.node_property_num_indexes
+                .get("v")
+                .map(|map| {
+                    map.read()
+                        .get(&value)
+                        .map_or(0, |ids| ids.iter().filter(|id| *id == "a").count())
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!((numeric(0), numeric(7)), (0, 1));
+
+        // An insert of an id that is there replaces it too: one entry under the label.
+        engine
+            .insert_node(node_of("a", &["Person"], 8))
+            .await
+            .expect("the node is inserted again");
+        assert_eq!(ids("Person"), ["a", "b", "c"]);
+        assert_eq!((numeric(7), numeric(8)), (0, 1));
     }
 
     #[tokio::test]
