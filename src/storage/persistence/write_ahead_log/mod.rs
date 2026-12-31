@@ -5088,6 +5088,23 @@ mod freshest_unflushed_tests {
         )
     }
 
+    /// The batch bloom holds what each row carries. The tenant of a row is the collection's
+    /// owner, which no row need carry, so a batch must not be skipped for it.
+    #[test]
+    fn a_batch_of_rows_without_a_tenant_is_not_skipped_for_its_owner() {
+        let records = (0..1000)
+            .map(|i| rec(&format!("r{i:04}"), 100, 1, 3, 1.0))
+            .map(|mut record| {
+                record.props.clear();
+                record
+            })
+            .collect();
+        let mut batch = batch(records, 1);
+        batch.create_bloom_filter().expect("a bloom filter");
+        let by_tenant = FilterExpression::equals("tenant_id", serde_json::json!("t1"));
+        assert_eq!(score(&[batch], Some(&by_tenant), 10).len(), 10);
+    }
+
     /// A hit shows a nested object too.
     #[test]
     fn a_hit_keeps_its_nested_objects() {
