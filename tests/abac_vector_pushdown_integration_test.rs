@@ -649,3 +649,114 @@ async fn dot_path_nested_abac_predicate_enforced_on_get_record_and_search() {
     ids.sort();
     assert_eq!(ids, vec!["nested-json-eng", "nested-map-eng"]);
 }
+
+/// A policy reads properties. A filter's `tenant_id` answers the collection's owner
+/// (TD-FILT-ID-3); a policy that names it must not, on any engine and in any place.
+#[tokio::test]
+async fn a_policy_on_tenant_id_reads_the_property_and_not_the_owner() {
+    use proximadb::api_handlers::record_ops_service::RecordOpsService;
+    use proximadb::proto::proximadb_v1::{CollectionConfig, StorageEngine};
+    use proximadb::services::bulk_load::{BulkLoadOptions, BulkLoader};
+
+    let env = UnifiedTestEnvironment::new().await.expect("test env");
+    let enforcer = enforcer_with_namespace_predicate(FilterExpression::Comparison {
+        field: "tenant_id".to_string(),
+        operator: ComparisonOperator::Equals,
+        value: json!("default"),
+    });
+    let (svc, collections) = env
+        .vector_operations_service_with_abac(enforcer)
+        .await
+        .expect("vector service with abac");
+    let mut wrong = Vec::new();
+    for engine in [
+        StorageEngine::Sst,
+        StorageEngine::Nova,
+        StorageEngine::Helix,
+    ] {
+        let mut named = record("named", "eng", vec![0.0, 1.0, 0.0, 0.0]);
+        named.props.insert(
+            "tenant_id".to_string(),
+            ProximaTreeNode::Value(ProximaValue::String("default".to_string())),
+        );
+        let unnamed = record("unnamed", "eng", vec![1.0, 0.0, 0.0, 0.0]);
+        let rows = vec![named, unnamed];
+
+        let subject = SubjectId("alice".into());
+        for place in ["unflushed", "segment"] {
+            let name = format!("abac_tenant_{}_{place}", engine as i32);
+            collections
+                .create_collection(&CollectionConfig {
+                    name: name.clone(),
+                    dimension: DIM,
+                    storage_engine: Some(engine as i32),
+                    ..Default::default()
+                })
+                .await
+                .expect("create collection");
+            if place == "unflushed" {
+                svc.insert_vectors_direct(&name, Arc::new(rows.clone()))
+                    .await
+                    .expect("insert");
+            } else if engine == StorageEngine::Helix {
+                // HELIX writes no segment past the log.
+                continue;
+            } else {
+                let loader = BulkLoader::new(
+                    Arc::new(RecordOpsService::new(collections.clone(), svc.clone())),
+                    svc.clone(),
+                    format!("file://{}", env.persistent_dir.join("data").display()),
+                );
+                loader
+                    .ingest_sorted_segment(
+                        name.clone(),
+                        Some("default"),
+                        rows.clone(),
+                        BulkLoadOptions::default(),
+                    )
+                    .await
+                    .expect("segment");
+            }
+            // Control: with no policy in force both rows are there.
+            let all = svc
+                .unified_search_native_with_tenant_context(
+                    &name,
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    10,
+                    None,
+                    None,
+                    None,
+                    &ReadContext::system(SystemReadReason::Statistics, "tenant_policy"),
+                )
+                .await
+                .expect("system search");
+            assert_eq!(all.len(), 2, "{engine:?} {place}: the rows are not there");
+            let context = svc
+                .resolve_vector_read_context(&subject, TENANT, &name)
+                .await
+                .expect("enforcer wired")
+                .expect("alice admitted");
+            let mut ids: Vec<String> = svc
+                .unified_search_native_with_tenant_context(
+                    &name,
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    // The nearest row is one the policy refuses: it may not take the place.
+                    1,
+                    None,
+                    None,
+                    None,
+                    &ReadContext::Client(context),
+                )
+                .await
+                .expect("search")
+                .into_iter()
+                .map(|hit| hit.id)
+                .collect();
+            ids.sort();
+            if ids != ["named"] {
+                wrong.push(format!("{engine:?} {place}: {ids:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

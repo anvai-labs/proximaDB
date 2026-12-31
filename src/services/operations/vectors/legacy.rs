@@ -630,11 +630,14 @@ pub struct VectorOperationsService {
 /// `Or` and `Not` cannot flatten into an AXIS query and must skip AXIS Stage 2
 /// so SST Stage F / exact scan + WAL evaluate the full filter pre-candidate
 /// (TD-SHAPE-1 S5 / ADR-105 D7).
-pub(crate) fn filter_is_axis_conjunctive(expr: &crate::core::search::FilterExpression) -> bool {
+///
+/// Nor can the index answer `tenant_id`: it holds the rows, not the collection's owner,
+/// which the name reads where no property has it (TD-FILT-ID-3).
+pub(crate) fn filter_the_index_can_answer(expr: &crate::core::search::FilterExpression) -> bool {
     use crate::core::search::FilterExpression;
     match expr {
-        FilterExpression::Comparison { .. } => true,
-        FilterExpression::And(parts) => parts.iter().all(filter_is_axis_conjunctive),
+        FilterExpression::Comparison { field, .. } => field != "tenant_id",
+        FilterExpression::And(parts) => parts.iter().all(filter_the_index_can_answer),
         FilterExpression::Or(_) | FilterExpression::Not(_) => false,
     }
 }
@@ -4768,7 +4771,7 @@ impl VectorOperationsService {
                     if strict_security.is_some()
                         || filter
                             .as_ref()
-                            .is_some_and(|f| !filter_is_axis_conjunctive(f))
+                            .is_some_and(|f| !filter_the_index_can_answer(f))
                     {
                         debug!(
                             "Skipping IndexLookup ({:?}) under strict ABAC or non-conjunctive filter",
@@ -5070,7 +5073,7 @@ impl VectorOperationsService {
         let collection_has_axis_indexes =
             query_allows_axis(&search_mode, distance_metric, collection_distance_metric)
                 && collection_uses_axis_indexes(self.axis_runtime_enabled, &collection)
-                && filter.as_ref().is_none_or(filter_is_axis_conjunctive)
+                && filter.as_ref().is_none_or(filter_the_index_can_answer)
                 && strict_security.is_none();
         #[cfg(not(feature = "axis"))]
         let collection_has_axis_indexes = false;
@@ -8781,7 +8784,7 @@ mod axis_insert_gate_tests {
 
 #[cfg(all(test, feature = "abac-policy"))]
 mod abac_vector_pushdown_tests {
-    use super::filter_is_axis_conjunctive;
+    use super::filter_the_index_can_answer;
     use crate::core::search::{ComparisonOperator, FilterExpression};
 
     fn eq(field: &str, val: &str) -> FilterExpression {
@@ -8795,22 +8798,28 @@ mod abac_vector_pushdown_tests {
     #[test]
     fn axis_conjunctive_classifies_comparison_and_and_but_not_or_not() {
         // Comparison + And-of-comparisons are AXIS push-down-compatible.
-        assert!(filter_is_axis_conjunctive(&eq("dept", "eng")));
-        assert!(filter_is_axis_conjunctive(&FilterExpression::And(vec![
+        assert!(filter_the_index_can_answer(&eq("dept", "eng")));
+        // The index holds rows, not the collection's owner (TD-FILT-ID-3).
+        assert!(!filter_the_index_can_answer(&eq("tenant_id", "t1")));
+        assert!(!filter_the_index_can_answer(&FilterExpression::And(vec![
+            eq("dept", "eng"),
+            eq("tenant_id", "t1"),
+        ])));
+        assert!(filter_the_index_can_answer(&FilterExpression::And(vec![
             eq("dept", "eng"),
             eq("level", "5"),
         ])));
         // Or/Not are NOT — Stage 2 AXIS skips them so SST Stage F + WAL
         // evaluate the full filter pre-candidate without shortlist starvation.
-        assert!(!filter_is_axis_conjunctive(&FilterExpression::Or(vec![
+        assert!(!filter_the_index_can_answer(&FilterExpression::Or(vec![
             eq("dept", "eng"),
             eq("dept", "sales"),
         ])));
-        assert!(!filter_is_axis_conjunctive(&FilterExpression::Not(
+        assert!(!filter_the_index_can_answer(&FilterExpression::Not(
             Box::new(eq("dept", "eng"))
         )));
         // An And containing an Or is non-conjunctive.
-        assert!(!filter_is_axis_conjunctive(&FilterExpression::And(vec![
+        assert!(!filter_the_index_can_answer(&FilterExpression::And(vec![
             eq("dept", "eng"),
             FilterExpression::Or(vec![eq("a", "1"), eq("b", "2")]),
         ])));

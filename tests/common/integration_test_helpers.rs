@@ -182,8 +182,16 @@ impl UnifiedTestEnvironment {
         catalog_manager
             .create_native_catalog("default", &metadata_url)
             .await?;
+        // Collections are placed under this environment's directory, as a segment written
+        // past the log must be.
         let storage_config = StorageConfig {
             metadata_url,
+            storage_locations: vec![proximadb::core::config::StorageLocation {
+                url: format!("file://{}", self.persistent_dir.join("data").display()),
+                weight: 1,
+                tags: vec![],
+                io_budget: None,
+            }],
             ..Default::default()
         };
         let collection_service = Arc::new(

@@ -3268,8 +3268,10 @@ impl WriteAheadLogManager {
                 // The WAL metadata bloom indexes top-level scalar `field=value`
                 // entries only — dotted paths into nested `Object` / `Json` /
                 // `Jsonb` values are not stored verbatim in the bloom, so they
-                // must fail open and let per-record evaluation decide.
-                if field.contains('.') {
+                // must fail open and let per-record evaluation decide. So must
+                // `tenant_id`: it answers from the collection's owner, which the
+                // bloom of a batch does not hold.
+                if field.contains('.') || field == "tenant_id" {
                     Vec::new()
                 } else {
                     value

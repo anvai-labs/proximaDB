@@ -82,7 +82,7 @@ pub use legacy::{
     RichRecordGetRequest, RichRecordGetResponse, RichSearchRequest, RichSearchResponse,
     RichSearchResult, VectorOperationsService, VectorOpsCollectionCompactor,
 };
-pub(crate) use legacy::{filter_is_axis_conjunctive, rich_filters_to_filter_expression};
+pub(crate) use legacy::{filter_the_index_can_answer, rich_filters_to_filter_expression};
 pub use search::{
     executor::{VectorSearchExecutorResult, proto_results_to_vector_records},
     pipeline::{ProgressiveSearchPipeline, StageResult, default_progressive_stages},

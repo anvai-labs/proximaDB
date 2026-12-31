@@ -2784,7 +2784,7 @@ impl SstEngine {
                 .search_params
                 .filter_expression
                 .as_ref()
-                .is_none_or(crate::services::operations::vectors::filter_is_axis_conjunctive)
+                .is_none_or(crate::services::operations::vectors::filter_the_index_can_answer)
     }
 
     /// TD-SEARCH-2 S2: per-file scan with the full format dispatch (PAX

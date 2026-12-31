@@ -41,6 +41,7 @@ The tenant of a row is the tenant that owns its collection, as SQL and the acces
 * A comparison on `tenant_id` answers the owner of the collection for every row that has no property of the name, whatever the row's own `tenant_id` holds. Nothing stored changes, so rows already on disk answer too. Row policies keep reading properties only, unchanged.
 * The owner is a value, `FilterContext`, that every filter evaluation takes. It has no default: a caller takes it from the record of the collection that its request already resolved, or passes it on from its own caller. An SST search with a filter and no collection record is refused, not answered.
 * A collection whose record names no one owner (its field and its tags disagree) has no tenant: an equality matches no row.
+* Before the filter is evaluated, nothing may drop rows by their own `tenant_id`. The bloom filter of an unflushed batch no longer holds it and is not asked for it. The in-memory index holds rows and not the owner, so a filter that names `tenant_id` is answered by a scan.
 * Write-side stamping was not chosen: a NOVA or a HELIX file carries no tenant column (from reading the writers), so a stamped tenant would have been lost at the flush.
 
 The known-fault rows of `filters::tenant_id_in_a_filter` are deleted from `tests/conformance/known.rs`.

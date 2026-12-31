@@ -76,7 +76,23 @@ pub fn collection_filter_context(collection: &Collection) -> FilterContext {
 
 impl StorageQueryContext {
     /// The [`FilterContext`] of the collection this query reads.
+    ///
+    /// A row policy reads properties only. Where one names `tenant_id`, the scan answers it
+    /// the same way, so that a row the policy refuses takes no place among the results.
     pub fn filter_context(&self) -> FilterContext {
+        let policy_names_the_tenant = self
+            .search_params
+            .strict_security_filter
+            .as_ref()
+            .is_some_and(|policy| {
+                proximadb_search_types::sql_value_filter::filter_fields(policy)
+                    .contains(&"tenant_id")
+            });
+        if policy_names_the_tenant {
+            return FilterContext {
+                collection_tenant: None,
+            };
+        }
         collection_filter_context(&self.collection)
     }
 }
