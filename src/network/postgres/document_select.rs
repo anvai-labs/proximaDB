@@ -448,6 +448,12 @@ fn table_alias(relation: &TableFactor) -> Result<String, Refused> {
     if sample.is_some() || args.is_some() {
         return Err(refused("TABLESAMPLE or a table function"));
     }
+    if alias
+        .as_ref()
+        .is_some_and(|alias| !alias.columns.is_empty())
+    {
+        return Err(refused("column names in a table alias"));
+    }
     Ok(match alias {
         Some(alias) => alias.name.value.clone(),
         None => match name.0.last() {

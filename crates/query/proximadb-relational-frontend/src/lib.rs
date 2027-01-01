@@ -39,8 +39,8 @@ use sqlparser::ast::{
     BinaryOperator, DataType as SqlDataType, Distinct, Expr as SqlExpr, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, JoinConstraint, JoinOperator, LimitClause,
     ObjectName, OrderByKind, Query as SqlQuery, Select as SqlSelect, SelectItem, SetExpr,
-    SetOperator, SetQuantifier, Statement, TableFactor, UnaryOperator, Value as SqlValue,
-    ValueWithSpan,
+    SetOperator, SetQuantifier, Statement, TableAlias, TableFactor, UnaryOperator,
+    Value as SqlValue, ValueWithSpan,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -1325,7 +1325,7 @@ fn lower_table_factor(
         TableFactor::Table { args: Some(_), .. } => {
             Err(FrontendError::Unsupported("table-valued function".into()))
         }
-        TableFactor::Table { name, .. } => {
+        TableFactor::Table { name, alias, .. } => {
             let table_name = table_text(name)?;
             let schema = catalog
                 .lookup_table(&table_name)
@@ -1334,7 +1334,6 @@ fn lower_table_factor(
             // compare against the bare identifier value.
             let (exposed_schema, scope_name) = exposed_name(tf)
                 .ok_or_else(|| FrontendError::Unsupported(format!("table name {name}")))?;
-            let scope = Scope::from_table(&scope_name, &schema).of_table(exposed_schema);
             let plan = LogicalNode::Scan {
                 table: TableId::new(table_name),
                 // The plan IR owns its schema; one clone at plan-build time
@@ -1343,25 +1342,76 @@ fn lower_table_factor(
                 projected_columns: None,
                 predicate: None,
             };
-            Ok((plan, scope))
+            let (plan, scope) = exposed_as(plan, &scope_name, alias.as_ref())?;
+            Ok((plan, scope.of_table(exposed_schema)))
         }
         TableFactor::Derived {
             subquery, alias, ..
         } => {
             let inner = lower_query(subquery, catalog)?;
-            let schema = inner.output_schema();
             let scope_name = alias
                 .as_ref()
                 .map(|a| a.name.value.clone())
                 .unwrap_or_else(|| "subquery".into());
-            let scope = Scope::from_table(&scope_name, &schema);
-            Ok((inner, scope))
+            exposed_as(inner, &scope_name, alias.as_ref())
         }
         other => Err(FrontendError::Unsupported(format!(
             "table factor {:?}",
             std::mem::discriminant(other)
         ))),
     }
+}
+
+/// A FROM entry under its name, with the column names that its alias gives, by
+/// position: `AS x(n, id)` names the first two columns and leaves the others.
+fn exposed_as(
+    input: LogicalNode,
+    name: &str,
+    alias: Option<&TableAlias>,
+) -> Result<(LogicalNode, Scope), FrontendError> {
+    let schema = input.output_schema();
+    let given = alias.map_or(&[][..], |alias| alias.columns.as_slice());
+    if alias.is_some_and(|alias| alias.at.is_some())
+        || given.iter().any(|column| column.data_type.is_some())
+    {
+        return Err(FrontendError::Unsupported(format!("alias of {name}")));
+    }
+    if given.is_empty() {
+        let scope = Scope::from_table(name, &schema);
+        return Ok((input, scope));
+    }
+    if given.len() > schema.columns.len() {
+        return Err(refused(
+            "42P10",
+            format!(
+                "table \"{name}\" has {} columns available but {} columns specified",
+                schema.columns.len(),
+                given.len()
+            ),
+        ));
+    }
+    let outputs = schema
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(ordinal, column)| NamedExpr {
+            name: given
+                .get(ordinal)
+                .map_or_else(|| column.name.clone(), |given| given.name.value.clone()),
+            expr: Expr::column(ColumnRef {
+                name: column.name.clone(),
+                ordinal,
+                ty: column.ty.clone(),
+                nullable: column.nullable,
+            }),
+        })
+        .collect();
+    let plan = LogicalNode::Project {
+        input: Box::new(input),
+        outputs,
+    };
+    let scope = Scope::from_table(name, &plan.output_schema());
+    Ok((plan, scope))
 }
 
 // =========================================================================

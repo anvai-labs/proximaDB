@@ -74,3 +74,59 @@ fn a_fetch_that_is_no_limit_is_refused_everywhere() {
         assert_eq!(refusal(sql), Some(sqlstate), "{sql}");
     }
 }
+
+/// The names and, through a projection, the input ordinals of the statement's output.
+fn outputs(sql: &str) -> Vec<(String, usize)> {
+    match lowered(sql) {
+        Ok(LogicalNode::Project { outputs, .. }) => outputs
+            .into_iter()
+            .map(|output| match output.expr {
+                Expr::Column(column) => (output.name, column.ordinal),
+                other => panic!("{sql}: {other:?}"),
+            })
+            .collect(),
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+fn named(expected: &[(&str, usize)]) -> Vec<(String, usize)> {
+    let owned = |(name, ordinal): &(&str, usize)| (name.to_string(), *ordinal);
+    expected.iter().map(owned).collect()
+}
+
+#[test]
+fn a_table_alias_names_the_columns_by_position() {
+    for from in [
+        "a AS x(n, id, k)",
+        "(SELECT id, k, n FROM a) AS x(n, id, k)",
+    ] {
+        for (list, expected) in [
+            ("id", &[("id", 1)][..]),
+            ("x.n, x.k", &[("n", 0), ("k", 2)]),
+            ("*", &[("n", 0), ("id", 1), ("k", 2)]),
+        ] {
+            let sql = format!("SELECT {list} FROM {from}");
+            assert_eq!(outputs(&sql), named(expected), "{sql}");
+        }
+    }
+    // The columns without a given name keep theirs.
+    assert_eq!(
+        outputs("SELECT * FROM a AS x(u)"),
+        named(&[("u", 0), ("k", 1), ("n", 2)])
+    );
+    assert!(matches!(
+        lowered("SELECT id FROM a AS x(u)"),
+        Err(FrontendError::ColumnNotFound(_))
+    ));
+}
+
+#[test]
+fn more_names_than_columns_are_refused_everywhere() {
+    for sql in [
+        "SELECT id FROM a AS x(s, t, u, v)",
+        "SELECT s FROM (SELECT id FROM a) AS x(s, t)",
+        "SELECT id FROM b WHERE id IN (SELECT s FROM a AS x(s, t, u, v))",
+    ] {
+        assert_eq!(refusal(sql), Some("42P10"), "{sql}");
+    }
+}
