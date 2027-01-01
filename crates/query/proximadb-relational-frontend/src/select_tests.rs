@@ -145,3 +145,45 @@ fn a_star_lists_the_tables_as_written() {
     ];
     assert_eq!(outputs(&format!("SELECT * {FROM}")), named(&written));
 }
+
+#[test]
+fn an_inner_entry_hides_the_outer_one_of_its_name() {
+    for sql in [
+        "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b AS a WHERE a.n = 5)",
+        "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b AS a WHERE a.k = 1 AND a.n = 5)",
+        "SELECT id, (SELECT max(a.id) FROM b AS a WHERE a.n = a.id) FROM a",
+        // The inner `name` has no group here, and the outer `k` is not what it says.
+        "SELECT a.id, (SELECT max(b.name) + id FROM b WHERE b.k = a.k) FROM a",
+    ] {
+        assert!(lowered(sql).is_err(), "{sql}");
+    }
+}
+
+/// The correlation of the statement's one subquery, over the row `a ++ inner`.
+fn correlation(sql: &str) -> Expr {
+    fn find(plan: LogicalNode) -> Option<Expr> {
+        match plan {
+            LogicalNode::Project { input, .. } => find(*input),
+            LogicalNode::Join { on, .. } => on,
+            _ => None,
+        }
+    }
+    find(lowered(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"))).expect("a correlation")
+}
+
+#[test]
+fn a_name_that_both_queries_have_is_the_inner_one() {
+    for (qualified, bare) in [
+        ("b.k = a.n", "k = n"),
+        ("b.id = a.n", "id = n"),
+        ("b.id < a.n", "id < n"),
+    ] {
+        let sql = "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE {})";
+        let of = |condition| correlation(&sql.replace("{}", condition));
+        assert_eq!(of(bare), of(qualified), "{bare}");
+    }
+    let scalar = "SELECT a.id, (SELECT max(b.id) FROM b WHERE {}) FROM a";
+    let of = |condition| lowered(&scalar.replace("{}", condition));
+    assert!(of("b.k = a.n").is_ok());
+    assert_eq!(of("k = n"), of("b.k = a.n"));
+}

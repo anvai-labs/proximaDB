@@ -1010,7 +1010,7 @@ fn decorrelate_subquery(
         return Ok(None);
     };
     let (inner_plan, inner_scope) = lower_table_factor(&select.from[0].relation, catalog)?;
-    let combined = outer_scope.concat(&inner_scope);
+    let combined = inner_scope.within(outer_scope);
 
     // Split the WHERE conjuncts: those that resolve against the inner table alone
     // stay as the inner Filter; those that need the outer scope are correlation
@@ -1249,7 +1249,13 @@ fn lower_from(
         .collect();
     entries.sort_by_key(|(idx, _)| *idx);
     let columns = entries.into_iter().flat_map(|(_, entry)| entry).collect();
-    Ok((plan, Scope { columns }))
+    Ok((
+        plan,
+        Scope {
+            columns,
+            outer: None,
+        },
+    ))
 }
 
 fn lower_table_with_joins(
@@ -1801,7 +1807,7 @@ fn lower_correlated_scalar_aggregate(
     // post-join value column. Non-aggregate leaves (literals, outer columns)
     // resolve against the outer scope — valid because the LEFT JOIN places the
     // outer columns first, so their ordinals are unchanged in the combined row.
-    build_scalar_over_agg(proj_sql, &agg_col, outer_scope)
+    build_scalar_over_agg(proj_sql, &agg_col, &inner_scope, outer_scope)
 }
 
 /// The single aggregate call inside a scalar-subquery projection, which may be
@@ -1829,23 +1835,26 @@ fn single_aggregate_call(sql: &SqlExpr) -> Option<&sqlparser::ast::Function> {
 /// Rebuild the scalar arithmetic that wrapped a correlated scalar aggregate,
 /// substituting the (single) aggregate call with `agg_col` — the decorrelated
 /// aggregate's post-join value column. Arithmetic-spine nodes recurse; any other
-/// leaf (a literal or an outer column) lowers against `outer_scope`. There is
+/// leaf (a literal or an outer column) lowers against `outer_scope`; a column of the
+/// subquery beside its aggregate is declined. There is
 /// exactly one aggregate (guaranteed by [`single_aggregate_call`]), so matching
 /// any aggregate function here yields `agg_col`.
 fn build_scalar_over_agg(
     sql: &SqlExpr,
     agg_col: &Expr,
+    inner_scope: &Scope,
     outer_scope: &Scope,
 ) -> Result<Expr, FrontendError> {
+    let build = |sql: &SqlExpr| build_scalar_over_agg(sql, agg_col, inner_scope, outer_scope);
     match sql {
         SqlExpr::Function(f) if is_aggregate_function_name(&f.name) => Ok(agg_col.clone()),
         SqlExpr::BinaryOp { left, op, right } => binary(
             lower_binary_op(op)?,
-            Operand::new(left, build_scalar_over_agg(left, agg_col, outer_scope)?),
-            Operand::new(right, build_scalar_over_agg(right, agg_col, outer_scope)?),
+            Operand::new(left, build(left)?),
+            Operand::new(right, build(right)?),
         ),
         SqlExpr::UnaryOp { op, expr } => {
-            let inner = build_scalar_over_agg(expr, agg_col, outer_scope)?;
+            let inner = build(expr)?;
             match lower_unary_op(op)? {
                 Some(u) => Ok(Expr::UnaryOp {
                     op: u,
@@ -1854,8 +1863,16 @@ fn build_scalar_over_agg(
                 None => Ok(inner),
             }
         }
-        SqlExpr::Nested(e) => build_scalar_over_agg(e, agg_col, outer_scope),
-        other => lower_expr_sealed(other, outer_scope),
+        SqlExpr::Nested(e) => build(e),
+        other => {
+            let bound = lower_expr_sealed(other, &inner_scope.within(outer_scope))?;
+            if bound != lower_expr_sealed(other, outer_scope)? {
+                return Err(FrontendError::Unsupported(
+                    "a column of the subquery beside its aggregate".into(),
+                ));
+            }
+            Ok(bound)
+        }
     }
 }
 
@@ -1870,21 +1887,20 @@ fn resolve_correlation_pair(
     outer_scope: &Scope,
 ) -> Result<(ColumnRef, ColumnRef), FrontendError> {
     let unsupported = || FrontendError::Unsupported("correlated scalar subquery key".into());
-    let as_col = |e: &SqlExpr, scope: &Scope| -> Option<ColumnRef> {
-        match lower_expr_sealed(e, scope) {
-            Ok(Expr::Column(c)) => Some(c),
-            _ => None,
-        }
+    let scope = inner_scope.within(outer_scope);
+    let width = outer_scope.columns.len();
+    let column = |e: &SqlExpr| match lower_expr_sealed(e, &scope) {
+        Ok(Expr::Column(column)) => Ok(column),
+        _ => Err(unsupported()),
     };
-    // a ∈ inner, b ∈ outer
-    if let (Some(inner), Some(outer)) = (as_col(a, inner_scope), as_col(b, outer_scope)) {
-        return Ok((inner, outer));
-    }
-    // a ∈ outer, b ∈ inner
-    if let (Some(outer), Some(inner)) = (as_col(a, outer_scope), as_col(b, inner_scope)) {
-        return Ok((inner, outer));
-    }
-    Err(unsupported())
+    // The outer columns come first in the row of both.
+    let (outer, mut inner) = match (column(a)?, column(b)?) {
+        (a, b) if a.ordinal < width && b.ordinal >= width => (a, b),
+        (a, b) if b.ordinal < width && a.ordinal >= width => (b, a),
+        _ => return Err(unsupported()),
+    };
+    inner.ordinal -= width;
+    Ok((inner, outer))
 }
 
 /// Strip parenthesised `Nested` wrappers from an expression.
@@ -3083,7 +3099,10 @@ fn post_aggregate_scope(group_by: &[NamedExpr], aggregates: &[NamedAggregate]) -
         });
         ordinal += 1;
     }
-    Scope { columns }
+    Scope {
+        columns,
+        outer: None,
+    }
 }
 
 /// Lower a non-aggregate SQL function call `f(args)` to [`Expr::FuncCall`].
@@ -3639,6 +3658,9 @@ fn parse_literal_u64(e: &SqlExpr) -> Result<u64, FrontendError> {
 #[derive(Debug, Clone)]
 struct Scope {
     columns: Vec<ScopeColumn>,
+    /// The scope of the query around a subquery: asked only for a name that no entry
+    /// of this one has.
+    outer: Option<Box<Scope>>,
 }
 
 #[derive(Debug, Clone)]
@@ -3702,6 +3724,7 @@ impl Scope {
     fn empty() -> Self {
         Self {
             columns: Vec::new(),
+            outer: None,
         }
     }
 
@@ -3719,6 +3742,7 @@ impl Scope {
                     schema: None,
                 })
                 .collect(),
+            outer: None,
         }
     }
 
@@ -3745,7 +3769,18 @@ impl Scope {
                     schema: None,
                 })
                 .collect(),
+            outer: None,
         }
+    }
+
+    /// The scope inside a subquery of `outer`, over the row `outer ++ self`.
+    fn within(&self, outer: &Scope) -> Scope {
+        let mut inner = self.clone();
+        for column in &mut inner.columns {
+            column.ordinal += outer.columns.len();
+        }
+        inner.outer = Some(Box::new(outer.clone()));
+        inner
     }
 
     fn concat(&self, other: &Scope) -> Scope {
@@ -3779,11 +3814,17 @@ impl Scope {
     /// wins; when the reference was UNQUOTED and nothing matched exactly, a
     /// unique case-insensitive match resolves (TD-OLAP-18 ANSI folding).
     fn resolve_unqualified(&self, name: &str, quoted: bool) -> Result<ColumnRef, FrontendError> {
-        match self.resolve_unqualified_exact(name) {
+        let here = match self.resolve_unqualified_exact(name) {
             Err(FrontendError::ColumnNotFound(_)) if !quoted && ident_case_fold_enabled() => {
                 self.resolve_unqualified_folded(name)
             }
             other => other,
+        };
+        match (here, &self.outer) {
+            (Err(FrontendError::ColumnNotFound(_)), Some(outer)) => {
+                outer.resolve_unqualified(name, quoted)
+            }
+            (here, _) => here,
         }
     }
 
@@ -3830,7 +3871,27 @@ impl Scope {
     /// wins; when the COLUMN part was unquoted and nothing matched exactly, the
     /// pair resolves case-insensitively (TD-OLAP-18 ANSI folding — the
     /// table/alias part always folds). A reference two entries answer is refused.
+    ///
+    /// An entry of this scope hides the outer one of its name, with all its columns.
     fn resolve_qualified(
+        &self,
+        schema: Option<(&str, bool)>,
+        table: &str,
+        column: &str,
+        column_quoted: bool,
+    ) -> Result<ColumnRef, FrontendError> {
+        match (
+            self.resolve_qualified_here(schema, table, column, column_quoted),
+            &self.outer,
+        ) {
+            (Err(FrontendError::MissingFromEntry(_)), Some(outer)) => {
+                outer.resolve_qualified(schema, table, column, column_quoted)
+            }
+            (here, _) => here,
+        }
+    }
+
+    fn resolve_qualified_here(
         &self,
         schema: Option<(&str, bool)>,
         table: &str,
