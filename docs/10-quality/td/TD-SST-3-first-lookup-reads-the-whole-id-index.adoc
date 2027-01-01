@@ -30,3 +30,13 @@ server's path that is six sequential waves in place of three; the next search ta
 Store the filter, about 2.4 MB for a million rows, with the segment or in the collection's segment
 directory, and read it instead of the index. When deletion vectors are the default (TD-DELVEC-2), the
 lookup is removed and this entry closes with it.
+
+== Lookup by id (2027-01-01)
+
+A lookup by id asks each segment's id map before decoding it. A cold segment above 1 MiB costs two requests, one for the
+end of the file (the footer) and one for the map, because the map lies between the vector regions and the row blocks.
+Measured on local disk with segments of 1.6 MB, 100 segments, first lookup: 200 requests and 6.9 MB, where the full read
+took 100 requests and 162 MB; later lookups: none for an id that no segment holds, one for an id that one holds. Past the
+cache's budget the map of a segment that holds the id is read again, two requests, each time it has made room.
+
+*Debt:* write the map beside the footer, so that one read gets both (a format change, ADR-108).
