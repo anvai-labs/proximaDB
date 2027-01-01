@@ -8652,6 +8652,13 @@ impl DmlService {
                         )
                         .into()
                     }
+                    proximadb_relational_frontend::FrontendError::MissingFromEntry(_) => {
+                        RelationalConstraintViolation::new(
+                            RelationalConstraintKind::MissingFromClauseEntry,
+                            message,
+                        )
+                        .into()
+                    }
                     proximadb_relational_frontend::FrontendError::InvalidUuid(_) => {
                         RelationalConstraintViolation::new(
                             RelationalConstraintKind::InvalidTextRepresentation,

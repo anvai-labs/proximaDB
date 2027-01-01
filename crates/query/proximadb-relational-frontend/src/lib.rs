@@ -64,6 +64,14 @@ pub enum FrontendError {
     #[error("ambiguous column reference: {0}")]
     AmbiguousColumn(String),
 
+    /// A qualifier that names no entry of the FROM clause (42P01).
+    #[error("missing FROM-clause entry for table \"{0}\"")]
+    MissingFromEntry(String),
+
+    /// A qualifier that names two entries of the FROM clause (42P09).
+    #[error("table reference \"{0}\" is ambiguous")]
+    AmbiguousTable(String),
+
     #[error("unsupported SQL feature: {0}")]
     Unsupported(String),
 
@@ -115,6 +123,7 @@ impl FrontendError {
             FrontendError::Parse(_) => "parse",
             FrontendError::TableNotFound(_) => "table",
             FrontendError::ColumnNotFound(_) | FrontendError::AmbiguousColumn(_) => "column",
+            FrontendError::MissingFromEntry(_) | FrontendError::AmbiguousTable(_) => "table",
             FrontendError::Unsupported(msg) => classify_unsupported(msg),
             FrontendError::InvalidLiteral(_) | FrontendError::InvalidUuid(_) => "literal",
             FrontendError::StatementCount(_) => "statement",
@@ -278,7 +287,7 @@ fn lower_query(
     let mut body = lower_set_expr(&query.body, catalog)?;
     // ORDER BY (only at top of the query)
     if let Some(order_by) = &query.order_by {
-        body = apply_order_by(body, order_by, catalog)?;
+        body = apply_order_by(body, order_by, &FromNames::of(&query.body))?;
     }
     // LIMIT / OFFSET
     if let Some(limit_clause) = &query.limit_clause {
@@ -1228,7 +1237,7 @@ fn lower_table_with_joins(
 }
 
 /// A table's name as [`CatalogLookup::lookup_table`] reads it, and without its quotes.
-fn table_text(name: &ObjectName) -> Result<(String, String), FrontendError> {
+fn table_text(name: &ObjectName) -> Result<String, FrontendError> {
     let idents: Option<Vec<_>> = name.0.iter().map(|part| part.as_ident()).collect();
     let idents = idents.ok_or_else(|| FrontendError::Unsupported(format!("table name {name}")))?;
     let quoted = |ident: &&sqlparser::ast::Ident| match ident.quote_style {
@@ -1236,8 +1245,7 @@ fn table_text(name: &ObjectName) -> Result<(String, String), FrontendError> {
         None => ident.value.clone(),
     };
     let text: Vec<_> = idents.iter().map(quoted).collect();
-    let spelled: Vec<_> = idents.iter().map(|ident| ident.value.as_str()).collect();
-    Ok((text.join("."), spelled.join(".")))
+    Ok(text.join("."))
 }
 
 fn lower_table_factor(
@@ -1254,17 +1262,15 @@ fn lower_table_factor(
             Err(FrontendError::Unsupported("table-valued function".into()))
         }
         TableFactor::Table { name, alias, .. } => {
-            let (table_name, spelled) = table_text(name)?;
+            let table_name = table_text(name)?;
             let schema = catalog
                 .lookup_table(&table_name)
                 .ok_or_else(|| FrontendError::TableNotFound(table_name.clone()))?;
             // Scope names carry no quote characters: qualified column references
             // compare against the bare identifier value.
-            let scope_name = alias
-                .as_ref()
-                .map(|a| a.name.value.clone())
-                .unwrap_or(spelled);
-            let scope = Scope::from_table(&scope_name, &schema);
+            let (exposed_schema, scope_name) = exposed_name(tf)
+                .ok_or_else(|| FrontendError::Unsupported(format!("table name {name}")))?;
+            let scope = Scope::from_table(&scope_name, &schema).of_table(exposed_schema);
             let plan = LogicalNode::Scan {
                 table: TableId::new(table_name),
                 // The plan IR owns its schema; one clone at plan-build time
@@ -1755,19 +1761,22 @@ fn lower_expr(expr: &SqlExpr, scope: &Scope, ctx: &mut LoweringCtx) -> Result<Ex
             .resolve_unqualified(&id.value, id.quote_style.is_some())
             .map(Expr::column),
         SqlExpr::CompoundIdentifier(parts) => {
-            if parts.len() < 2 {
-                return Err(FrontendError::ColumnNotFound(
-                    parts
-                        .iter()
-                        .map(|i| i.value.clone())
-                        .collect::<Vec<_>>()
-                        .join("."),
-                ));
-            }
-            let table = &parts[0].value;
-            let column = &parts[1].value;
+            let (schema, table, column) = match parts.as_slice() {
+                [table, column] => (None, table, column),
+                [schema, table, column] => (Some(schema), table, column),
+                _ => {
+                    return Err(FrontendError::Unsupported(format!(
+                        "column reference {expr}"
+                    )));
+                }
+            };
             scope
-                .resolve_qualified(table, column, parts[1].quote_style.is_some())
+                .resolve_qualified(
+                    schema.map(|s| (s.value.as_str(), s.quote_style.is_some())),
+                    &table.value,
+                    &column.value,
+                    column.quote_style.is_some(),
+                )
                 .map(Expr::column)
         }
         SqlExpr::Value(v) => Ok(Expr::literal(lower_value(&v.value)?)),
@@ -2915,6 +2924,7 @@ fn post_aggregate_scope(group_by: &[NamedExpr], aggregates: &[NamedAggregate]) -
             },
             ordinal,
             qualified_only: false,
+            schema: None,
         });
         ordinal += 1;
     }
@@ -2928,6 +2938,7 @@ fn post_aggregate_scope(group_by: &[NamedExpr], aggregates: &[NamedAggregate]) -
             },
             ordinal,
             qualified_only: false,
+            schema: None,
         });
         ordinal += 1;
     }
@@ -3256,7 +3267,7 @@ fn lower_aggregate_call(
 fn apply_order_by(
     plan: LogicalNode,
     order_by: &sqlparser::ast::OrderBy,
-    _catalog: &dyn CatalogLookup,
+    from: &FromNames,
 ) -> Result<LogicalNode, FrontendError> {
     let exprs = match &order_by.kind {
         OrderByKind::Expressions(e) => e,
@@ -3297,13 +3308,19 @@ fn apply_order_by(
             }
             _ => match (lower_expr_sealed(&o.expr, &scope), &o.expr) {
                 (Ok(e), _) => e,
-                (Err(FrontendError::ColumnNotFound(_)), SqlExpr::CompoundIdentifier(parts))
-                    if !parts.is_empty() =>
-                {
-                    Expr::column(scope.resolve_unqualified(
-                        &parts[parts.len() - 1].value,
-                        parts[parts.len() - 1].quote_style.is_some(),
-                    )?)
+                (
+                    Err(FrontendError::ColumnNotFound(_) | FrontendError::MissingFromEntry(_)),
+                    SqlExpr::CompoundIdentifier(parts),
+                ) if matches!(parts.len(), 2 | 3) => {
+                    let [.., qualifier, column] = parts.as_slice() else {
+                        return Err(FrontendError::Unsupported(format!("sort key {}", o.expr)));
+                    };
+                    if !from.exposes(parts) {
+                        return Err(FrontendError::MissingFromEntry(qualifier.value.clone()));
+                    }
+                    Expr::column(
+                        scope.resolve_unqualified(&column.value, column.quote_style.is_some())?,
+                    )
                 }
                 (Err(e), _) => return Err(e),
             },
@@ -3421,6 +3438,75 @@ struct ScopeColumn {
     /// Reachable only as `table.column`, never unqualified (TD-DML-3: the
     /// `EXCLUDED` pseudo-row of `INSERT … ON CONFLICT DO UPDATE`).
     qualified_only: bool,
+    /// The schema `table` may be written with: none for an alias, a derived table
+    /// or an output column.
+    schema: Option<String>,
+}
+
+/// The schema of a table named without one.
+const DEFAULT_SCHEMA: &str = "public";
+
+/// Whether a written schema or table part names `name`.
+fn part_names(written: &str, quoted: bool, name: &str) -> bool {
+    written == name || (!quoted && ident_case_fold_enabled() && written.eq_ignore_ascii_case(name))
+}
+
+/// The names the FROM clause of a query exposes, for a sort key that is resolved
+/// above the projection, where the entries themselves are gone.
+struct FromNames(Vec<(Option<String>, String)>);
+
+impl FromNames {
+    fn of(body: &SetExpr) -> Self {
+        let mut names = Vec::new();
+        if let SetExpr::Select(select) = body {
+            for twj in &select.from {
+                let factors = std::iter::once(&twj.relation)
+                    .chain(twj.joins.iter().map(|join| &join.relation));
+                names.extend(factors.filter_map(exposed_name));
+            }
+        }
+        Self(names)
+    }
+
+    /// Whether the qualifier of `table.column` or `schema.table.column` is one of them.
+    fn exposes(&self, parts: &[sqlparser::ast::Ident]) -> bool {
+        let (schema, table) = match parts {
+            [table, _] => (None, table),
+            [schema, table, _] => (Some(schema), table),
+            _ => return false,
+        };
+        self.0.iter().any(|(of_entry, name)| {
+            part_names(&table.value, table.quote_style.is_some(), name)
+                && schema.is_none_or(|schema| {
+                    of_entry.as_deref().is_some_and(|of_entry| {
+                        part_names(&schema.value, schema.quote_style.is_some(), of_entry)
+                    })
+                })
+        })
+    }
+}
+
+/// The name a FROM entry exposes: its alias, else the last part of the table name,
+/// with the schema it may then be written with.
+fn exposed_name(factor: &TableFactor) -> Option<(Option<String>, String)> {
+    match factor {
+        TableFactor::Table {
+            alias: Some(alias), ..
+        }
+        | TableFactor::Derived {
+            alias: Some(alias), ..
+        } => Some((None, alias.name.value.clone())),
+        TableFactor::Table { name, .. } => {
+            let mut parts = name.0.iter().rev().map(|part| part.as_ident());
+            let table = parts.next().flatten()?.value.clone();
+            let schema = match parts.next() {
+                Some(schema) => schema?.value.clone(),
+                None => DEFAULT_SCHEMA.to_string(),
+            };
+            Some((Some(schema), table))
+        }
+        _ => None,
+    }
 }
 
 impl Scope {
@@ -3441,9 +3527,19 @@ impl Scope {
                     column: c.clone(),
                     ordinal: i,
                     qualified_only: false,
+                    schema: None,
                 })
                 .collect(),
         }
+    }
+
+    /// The scope of a table named without an alias, which may also be written
+    /// with its schema.
+    fn of_table(mut self, schema: Option<String>) -> Self {
+        for column in &mut self.columns {
+            column.schema = schema.clone();
+        }
+        self
     }
 
     fn from_schema(schema: &RelationalSchema) -> Self {
@@ -3472,6 +3568,7 @@ impl Scope {
                     column: c.clone(),
                     ordinal: i,
                     qualified_only: false,
+                    schema: None,
                 })
                 .collect(),
         }
@@ -3486,6 +3583,7 @@ impl Scope {
                 column: sc.column.clone(),
                 ordinal: sc.ordinal + offset,
                 qualified_only: sc.qualified_only,
+                schema: sc.schema.clone(),
             });
         }
         combined
@@ -3554,8 +3652,8 @@ impl Scope {
                 // Multiple hits — ambiguous only if the names AND
                 // tables differ; if they all come from the same
                 // table, return the first (post-projection scope).
-                hits.sort_by_key(|c| &c.table);
-                hits.dedup_by_key(|c| c.table.clone());
+                hits.sort_by_key(|c| (&c.schema, &c.table));
+                hits.dedup_by_key(|c| (c.schema.clone(), c.table.clone()));
                 if hits.len() == 1 {
                     Ok(ColumnRef {
                         name: hits[0].column.name.clone(),
@@ -3570,53 +3668,72 @@ impl Scope {
         }
     }
 
-    /// Resolve a qualified `table.column` reference. Exact match wins; when the
-    /// COLUMN part was unquoted and nothing matched exactly, the pair resolves
-    /// case-insensitively if unique (TD-OLAP-18 ANSI folding — the table/alias
-    /// part always folds).
+    /// Resolve a `table.column` or `schema.table.column` reference. Exact match
+    /// wins; when the COLUMN part was unquoted and nothing matched exactly, the
+    /// pair resolves case-insensitively (TD-OLAP-18 ANSI folding — the
+    /// table/alias part always folds). A reference two entries answer is refused.
     fn resolve_qualified(
         &self,
+        schema: Option<(&str, bool)>,
         table: &str,
         column: &str,
         column_quoted: bool,
     ) -> Result<ColumnRef, FrontendError> {
-        if let Some(c) = self
+        let named: Vec<&ScopeColumn> = self
             .columns
             .iter()
-            .find(|c| c.table == table && c.column.name == column)
-        {
-            return Ok(ColumnRef {
-                name: c.column.name.clone(),
-                ordinal: c.ordinal,
-                ty: c.column.ty.clone(),
-                nullable: c.column.nullable,
-            });
+            .filter(|c| {
+                schema.is_none_or(|(written, quoted)| {
+                    c.schema
+                        .as_deref()
+                        .is_some_and(|of_entry| part_names(written, quoted, of_entry))
+                })
+            })
+            .collect();
+        let mut hits: Vec<&ScopeColumn> = named
+            .iter()
+            .copied()
+            .filter(|c| c.table == table && c.column.name == column)
+            .collect();
+        if hits.is_empty() && !column_quoted && ident_case_fold_enabled() {
+            hits = named
+                .iter()
+                .copied()
+                .filter(|c| {
+                    c.table.eq_ignore_ascii_case(table)
+                        && c.column.name.eq_ignore_ascii_case(column)
+                })
+                .collect();
         }
-        if !column_quoted && ident_case_fold_enabled() {
-            let mut hit: Option<&ScopeColumn> = None;
-            for c in &self.columns {
-                if c.table.eq_ignore_ascii_case(table) && c.column.name.eq_ignore_ascii_case(column)
-                {
-                    match hit {
-                        Some(h) if h.column.name != c.column.name => {
-                            return Err(FrontendError::AmbiguousColumn(format!(
-                                "{table}.{column}"
-                            )));
-                        }
-                        _ => hit = Some(c),
-                    }
-                }
-            }
-            if let Some(c) = hit {
-                return Ok(ColumnRef {
-                    name: c.column.name.clone(),
-                    ordinal: c.ordinal,
-                    ty: c.column.ty.clone(),
-                    nullable: c.column.nullable,
-                });
+        match hits.as_slice() {
+            [hit] => Ok(ColumnRef {
+                name: hit.column.name.clone(),
+                ordinal: hit.ordinal,
+                ty: hit.column.ty.clone(),
+                nullable: hit.column.nullable,
+            }),
+            [first, rest @ ..] => Err(if rest.iter().any(|c| c.schema != first.schema) {
+                FrontendError::AmbiguousTable(table.to_string())
+            } else {
+                FrontendError::AmbiguousColumn(format!("{table}.{column}"))
+            }),
+            [] => {
+                // Above a projection no entry has a name; there the column is what is missing.
+                let mut entries = self
+                    .columns
+                    .iter()
+                    .filter(|c| !c.table.is_empty() && !c.table.starts_with('\u{1}'))
+                    .peekable();
+                let unknown = entries.peek().is_some()
+                    && !entries.any(|c| c.table.eq_ignore_ascii_case(table))
+                    || schema.is_some() && named.is_empty();
+                Err(if unknown {
+                    FrontendError::MissingFromEntry(table.to_string())
+                } else {
+                    FrontendError::ColumnNotFound(format!("{table}.{column}"))
+                })
             }
         }
-        Err(FrontendError::ColumnNotFound(format!("{table}.{column}")))
     }
 }
 
