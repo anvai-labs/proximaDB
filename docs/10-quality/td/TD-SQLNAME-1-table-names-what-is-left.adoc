@@ -40,10 +40,14 @@
   (`src/network/rest/canonical/catalog.rs`).
 . **Open: `RETURNING` over REST SQL and gRPC answers no rows,** a requested result missing behind a success. Seen
   in a run of `tests/pgwire_schema_names_e2e.rs`: the statement writes and REST answers an empty list; the count in
-  that answer was not checked. pgwire answers the rows. A wrong list is refused on every surface. About half a day:
+  that answer was not checked. pgwire answers the rows. A wrong qualifier or an expression in the list is refused on
+  every surface; a column the table does not have is refused only by pgwire, and REST SQL, gRPC and the embedded
+  library write the row and answer success. Over REST a refused list is reported with the read path's message. About half a day:
   `try_sql_write_dispatch` returns the rows as `execute_scoped_returning`, `returning_shape` and `project_returning`
   give them. To check: the gRPC mapping, the count over REST, and that the refusals pgwire makes before `RETURNING`
   apply on every surface.
-. **A sort by a column that is not selected is refused** where another table or output has its name, e.g.
+. **A qualified sort key whose column is not selected is refused (`0A000`),** e.g.
   `SELECT a.id FROM a JOIN b ON … ORDER BY b.id`. It needs a hidden sort column.
+. **A table's qualifier is matched as written first** (TD-OLAP-18): `SELECT "A".id FROM a` answers, where
+  PostgreSQL refuses; `RETURNING` refuses it.
 . **`ALTER TABLE … RENAME TO` asks no write lease;** the pod assignment and the statistics stay under the old name.

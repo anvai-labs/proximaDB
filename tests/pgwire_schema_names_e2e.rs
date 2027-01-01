@@ -305,6 +305,18 @@ async fn a_search_path_names_public_or_nothing() {
     }
 }
 
+/// `POST /api/v2/sql` for the tenant of the pgwire session: the status and the body.
+async fn over_rest(server: &TestPgServer, sql: &str) -> (u16, serde_json::Value) {
+    let (http, rest) = server.rest_client().expect("REST client");
+    let request = http
+        .post(format!("{rest}/api/v2/sql"))
+        .header("x-tenant-id", "proximadb")
+        .json(&serde_json::json!({ "query": sql }));
+    let answer = request.send().await.expect("REST");
+    let status = answer.status().as_u16();
+    (status, answer.json().await.unwrap_or_default())
+}
+
 /// A column reference binds by all of its parts on both SQL surfaces: a table is
 /// exposed by its last part, and a part that names nothing is never dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -317,17 +329,11 @@ async fn a_column_reference_binds_by_all_of_its_parts() {
     ] {
         client.simple_query(sql).await.expect(sql);
     }
-    let (http, rest) = server.rest_client().expect("REST client");
     // The status, and the rows of a success.
-    let over_rest = |sql: &'static str| {
-        let request = http
-            .post(format!("{rest}/api/v2/sql"))
-            .header("x-tenant-id", "proximadb")
-            .json(&serde_json::json!({ "query": sql }));
+    let rows_over_rest = |sql: &'static str| {
+        let server = &server;
         async move {
-            let answer = request.send().await.expect("REST");
-            let status = answer.status().as_u16();
-            let body: serde_json::Value = answer.json().await.unwrap_or_default();
+            let (status, body) = over_rest(server, sql).await;
             (status, body["rows"].clone())
         }
     };
@@ -343,7 +349,7 @@ async fn a_column_reference_binds_by_all_of_its_parts() {
         if pg != Ok(Some(vec![vec![Some("1".to_string())]])) {
             wrong.push(format!("pgwire {sql}: {pg:?}"));
         }
-        let rest = over_rest(sql).await;
+        let rest = rows_over_rest(sql).await;
         if rest != (200, serde_json::json!([{ "id": 1 }])) {
             wrong.push(format!("REST {sql}: {rest:?}"));
         }
@@ -362,7 +368,7 @@ async fn a_column_reference_binds_by_all_of_its_parts() {
         ("SELECT id FROM parts ORDER BY parts.id.id", "42P01"),
     ] {
         let pg = answer(&client, sql).await.map(|_| ()).err();
-        let (status, _) = over_rest(sql).await;
+        let (status, _) = rows_over_rest(sql).await;
         refused.push((sql, pg, status));
     }
     let observed = |sql| (sql, Some("ERROR 0A000".to_string()), 500);
@@ -385,7 +391,7 @@ async fn a_column_reference_binds_by_all_of_its_parts() {
     ] {
         let pg = answer(&client, sql).await;
         assert_eq!(pg, Ok(Some(vec![vec![Some("1".to_string())]])), "{sql}");
-        let rest = over_rest(sql).await;
+        let rest = rows_over_rest(sql).await;
         assert_eq!(rest, (200, serde_json::json!([{ "id": 1 }])), "{sql}");
     }
 }
@@ -459,19 +465,14 @@ async fn a_reference_never_answers_another_column() {
     ] {
         client.simple_query(sql).await.expect(sql);
     }
-    let (http, rest) = server.rest_client().expect("REST client");
     // The rows of a success, in their order, each as its values joined with `|`.
-    let over_rest = |sql: &'static str| {
-        let request = http
-            .post(format!("{rest}/api/v2/sql"))
-            .header("x-tenant-id", "proximadb")
-            .json(&serde_json::json!({ "query": sql }));
+    let rows_over_rest = |sql: &'static str| {
+        let server = &server;
         async move {
-            let answer = request.send().await.expect("REST");
-            if !answer.status().is_success() {
+            let (status, body) = over_rest(server, sql).await;
+            if status != 200 {
                 return None;
             }
-            let body: serde_json::Value = answer.json().await.unwrap_or_default();
             let rows = body["rows"].as_array().cloned().unwrap_or_default();
             let text = |value: &serde_json::Value| match value {
                 serde_json::Value::String(text) => text.clone(),
@@ -589,9 +590,15 @@ async fn a_reference_never_answers_another_column() {
         ),
     ];
     let mut wrong = Vec::new();
+    // What pgwire says where nothing is answered, beside PostgreSQL's 42702 or 42P01.
+    let mut refused = Vec::new();
     for (sql, postgres, declines) in cases {
         let expected = postgres.map(|rows| rows.iter().map(|r| r.to_string()).collect::<Vec<_>>());
-        let pgwire = client.simple_query(sql).await.ok().map(|messages| {
+        let pgwire = client.simple_query(sql).await;
+        if let Err(error) = &pgwire {
+            refused.push(error.code().map_or("none", |code| code.code()).to_string());
+        }
+        let pgwire = pgwire.ok().map(|messages| {
             messages
                 .iter()
                 .filter_map(|message| match message {
@@ -615,7 +622,7 @@ async fn a_reference_never_answers_another_column() {
         };
         for (surface, got, expected) in [
             ("pgwire", pgwire, &expected),
-            ("REST", over_rest(sql).await, &of_rest),
+            ("REST", rows_over_rest(sql).await, &of_rest),
         ] {
             if got != *expected && !(got.is_none() && declines) {
                 wrong.push(format!("{surface} {sql}: {got:?}"));
@@ -629,6 +636,100 @@ async fn a_reference_never_answers_another_column() {
                 .simple_query("INSERT INTO a VALUES (1,1,30)")
                 .await
                 .expect("the row back");
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    // Six declines (a sort by a column that is not selected, and a name two columns of a
+    // subquery share), then the five wrong `RETURNING` lists.
+    let declines = ["0A000"; 6].into_iter();
+    assert_eq!(refused, declines.chain(["42P01"; 5]).collect::<Vec<_>>());
+}
+
+/// A sort key over a grouped query means the group key, whatever `HAVING` puts between
+/// the projection and the aggregate. The counts run against the keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sort_key_over_groups_is_the_group_key() {
+    let server = TestPgServer::start().await.expect("server");
+    let client = server.connect().await.expect("connect");
+    for sql in [
+        "CREATE TABLE h (id INT PRIMARY KEY, k INT)",
+        "CREATE TABLE j (k INT PRIMARY KEY, name TEXT)",
+        "INSERT INTO h VALUES (1,1),(2,1),(3,1),(4,2)",
+        "INSERT INTO j VALUES (1,'z'),(2,'a')",
+    ] {
+        client.simple_query(sql).await.expect(sql);
+    }
+    let mut wrong = Vec::new();
+    for (sql, expected) in [
+        (
+            "SELECT k, count(*) FROM h GROUP BY k HAVING count(*) > 0 ORDER BY h.k",
+            vec!["1|3", "2|1"],
+        ),
+        (
+            "SELECT j.name, count(*) FROM h JOIN j ON h.k = j.k GROUP BY j.name \
+             HAVING count(*) > 0 ORDER BY j.name",
+            vec!["a|1", "z|3"],
+        ),
+        (
+            "SELECT k, count(*) FROM h GROUP BY k HAVING count(*) > 0 ORDER BY k + 1",
+            vec!["1|3", "2|1"],
+        ),
+        (
+            "SELECT k, count(*) FROM h GROUP BY k \
+             HAVING count(*) < (SELECT count(*) FROM h) ORDER BY h.k",
+            vec!["1|3", "2|1"],
+        ),
+        ("SELECT DISTINCT k FROM h ORDER BY h.k DESC", vec!["2", "1"]),
+        (
+            "SELECT j.name, count(*) FROM h JOIN j ON h.k = j.k GROUP BY j.name ORDER BY j.name",
+            vec!["a|1", "z|3"],
+        ),
+        ("SELECT k FROM j ORDER BY (k) DESC", vec!["2", "1"]),
+    ] {
+        let pgwire = client.simple_query(sql).await.map(|messages| {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    SimpleQueryMessage::Row(row) => Some(
+                        (0..row.len())
+                            .map(|cell| row.get(cell).unwrap_or("null"))
+                            .collect::<Vec<_>>()
+                            .join("|"),
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        let pgwire = pgwire.map_err(|error| format!("{:?}", error.code()));
+        // pgwire reads one table by a reader of its own, which has no `DISTINCT` and
+        // takes no sort key in parentheses.
+        let declined = sql.starts_with("SELECT DISTINCT") || sql.contains("BY (k)");
+        let as_today = match &pgwire {
+            Ok(rows) => !declined && *rows == expected,
+            Err(code) => declined && code.contains("E0A000"),
+        };
+        if !as_today {
+            wrong.push(format!("pgwire {sql}: {pgwire:?}"));
+        }
+        let (status, body) = over_rest(&server, sql).await;
+        // A row is an object keyed by column name; the key columns sort before the count.
+        let rows: Vec<String> = body["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row.as_object())
+            .map(|row| {
+                let mut cells: Vec<_> = row.iter().collect();
+                cells.sort_by_key(|(name, _)| name.starts_with("count"));
+                cells
+                    .iter()
+                    .map(|(_, value)| value.as_str().map_or(value.to_string(), str::to_string))
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect();
+        if status != 200 || rows != expected {
+            wrong.push(format!("REST {sql}: {status} {body}"));
         }
     }
     assert_eq!(wrong, Vec::<String>::new());

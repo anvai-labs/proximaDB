@@ -134,7 +134,9 @@ answers `42P01` when that tenant has no such namespace. A table of such a name i
 table. `SELECT t.id.nosuch FROM t` answered `id` under the name `nosuch` over REST. A qualified sort
 key sorted by the output column of that name, whatever it was; it is refused when the column it
 names is not selected. A name that two columns of a subquery share answered the first; it is
-ambiguous. `RETURNING` with a wrong qualifier wrote the row; it is refused before. A table written with its
+ambiguous. `RETURNING` with a wrong qualifier wrote the row; it is refused before. A `RETURNING`
+expression (`id + 1`) is refused on every surface; over REST SQL and gRPC it wrote the row and
+answered no rows. A table written with its
 schema is exposed by its last part, so `SELECT t.id FROM public.t` answers. Over a table made with
 `USING DOCUMENT`, an unknown qualifier answers `42P01`, as PostgreSQL 19 does; it answered `42703`.
 

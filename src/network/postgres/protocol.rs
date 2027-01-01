@@ -7436,7 +7436,10 @@ impl PostgresProtocol {
                         }
                         other => other.message(),
                     };
-                    let message = format!("TRUNCATE of table \"{table}\" failed: {cause}");
+                    let message = format!(
+                        "TRUNCATE of table \"{}\" failed: {cause}",
+                        shown_relation(table)
+                    );
                     return self.send_error("ERROR", code, &message).await;
                 }
             }
@@ -7477,7 +7480,7 @@ impl PostgresProtocol {
                 "57P03",
                 &format!(
                     "misdirected_write: {verb_phrase} table '{}' must go to pod '{target_pod}' (reconnect to that pod and retry)",
-                    table
+                    shown_relation(table)
                 ),
             )
             .await?;

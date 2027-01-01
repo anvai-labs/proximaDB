@@ -185,8 +185,8 @@ mod tests {
         ),
         (
             "src/services/ddl/mod.rs",
-            8,
-            "a drop compares its catalog with the default one and reads nothing from it; \
+            10,
+            "two drops compare their catalog with the default one and read nothing from it; \
              unit tests",
         ),
         (

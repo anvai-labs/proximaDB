@@ -285,16 +285,16 @@ fn lower_query(
         return Err(FrontendError::Unsupported("WITH (CTE)".into()));
     }
     // A sort key may name a column of the FROM clause, which only a plain SELECT has.
-    let (mut body, from) = match query.body.as_ref() {
+    let (mut body, sources) = match query.body.as_ref() {
         SetExpr::Select(select) => {
-            let (body, from) = lower_select(select, catalog)?;
-            (body, Some(from))
+            let (body, sources) = lower_select(select, catalog)?;
+            (body, Some(sources))
         }
         other => (lower_set_expr(other, catalog)?, None),
     };
     // ORDER BY (only at top of the query)
     if let Some(order_by) = &query.order_by {
-        body = apply_order_by(body, order_by, from.as_ref())?;
+        body = apply_order_by(body, order_by, sources.as_ref())?;
     }
     // LIMIT / OFFSET
     if let Some(limit_clause) = &query.limit_clause {
@@ -452,7 +452,7 @@ fn lower_values(values: &sqlparser::ast::Values) -> Result<LogicalNode, Frontend
 fn lower_select(
     select: &SqlSelect,
     catalog: &dyn CatalogLookup,
-) -> Result<(LogicalNode, Scope), FrontendError> {
+) -> Result<(LogicalNode, SortSources), FrontendError> {
     // 1) FROM (single, with explicit joins, or comma-separated). Empty FROM is
     //    unsupported.
     if select.from.is_empty() {
@@ -529,6 +529,7 @@ fn lower_select(
     let has_having = select.having.is_some();
     let needs_aggregate = has_group_by || has_aggregate_in_projection || has_having;
 
+    let sources: Vec<Option<usize>>;
     if needs_aggregate {
         // 4a) Group-by expressions become NamedExprs (their
         //     pre-aggregate ordinals are their position in the
@@ -548,6 +549,17 @@ fn lower_select(
         // 4b) Project + aggregate extraction.
         let (post_agg_outputs, mut aggregates) =
             lower_projection_with_aggregates(&select.projection, &scope, &group_by)?;
+        // A slot of the aggregate past the group keys is no column of the FROM clause.
+        sources = post_agg_outputs
+            .iter()
+            .map(|output| match &output.expr {
+                Expr::Column(slot) => match group_by.get(slot.ordinal).map(|key| &key.expr) {
+                    Some(Expr::Column(column)) => Some(column.ordinal),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
         // 4c) HAVING.
         //   - Plain HAVING over group keys keeps the cheap `Aggregate.having` path.
         //   - A HAVING that references an AGGREGATE and/or a scalar SUBQUERY
@@ -638,6 +650,13 @@ fn lower_select(
                 strategy: JoinStrategy::Auto,
             };
         }
+        sources = projection_items
+            .iter()
+            .map(|output| match &output.expr {
+                Expr::Column(column) => Some(column.ordinal),
+                _ => None,
+            })
+            .collect();
         plan = LogicalNode::Project {
             input: Box::new(plan),
             outputs: projection_items,
@@ -664,7 +683,11 @@ fn lower_select(
         }
     }
 
-    Ok((plan, scope))
+    let from = SortSources {
+        from: scope,
+        outputs: sources,
+    };
+    Ok((plan, from))
 }
 
 /// Flatten a WHERE expression into its top-level `AND` conjuncts (descending through
@@ -3265,26 +3288,11 @@ fn lower_aggregate_call(
 // ORDER BY + LIMIT
 // =========================================================================
 
-/// For each output column of a SELECT, the column of its FROM clause that the output
-/// is, if it is one.
-fn output_sources(plan: &LogicalNode) -> Vec<Option<usize>> {
-    match plan {
-        LogicalNode::Distinct { input } => output_sources(input),
-        LogicalNode::Project { input, outputs } => outputs
-            .iter()
-            .map(|output| match (&output.expr, input.as_ref()) {
-                (Expr::Column(column), LogicalNode::Aggregate { group_by, .. }) => {
-                    match group_by.get(column.ordinal).map(|key| &key.expr) {
-                        Some(Expr::Column(grouped)) => Some(grouped.ordinal),
-                        _ => None,
-                    }
-                }
-                (Expr::Column(column), _) => Some(column.ordinal),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
+/// What a sort key needs of a SELECT beside its plan: the columns its FROM clause has,
+/// and for each output the one of them that it is, if it is one.
+struct SortSources {
+    from: Scope,
+    outputs: Vec<Option<usize>>,
 }
 
 /// Refuses a sort expression in which a bare name would be read from an output that is
@@ -3320,7 +3328,7 @@ fn names_are_their_outputs(
 fn apply_order_by(
     plan: LogicalNode,
     order_by: &sqlparser::ast::OrderBy,
-    from: Option<&Scope>,
+    sources: Option<&SortSources>,
 ) -> Result<LogicalNode, FrontendError> {
     let exprs = match &order_by.kind {
         OrderByKind::Expressions(e) => e,
@@ -3329,13 +3337,19 @@ fn apply_order_by(
         }
     };
     let scope = Scope::from_schema(&plan.output_schema());
-    let sources = output_sources(&plan);
+    let from = sources.map(|sources| &sources.from);
+    let sources = sources.map_or(&[][..], |sources| &sources.outputs);
     let mut keys = Vec::with_capacity(exprs.len());
     for o in exprs {
         // A bare name means an output column, and else nothing. Anything else means
         // columns of the FROM clause, and an output stands for one only if its
         // expression is that column.
-        let expr = match &o.expr {
+        // Parentheses do not change what a key means.
+        let mut written = &o.expr;
+        while let SqlExpr::Nested(inner) = written {
+            written = inner;
+        }
+        let expr = match written {
             SqlExpr::Value(ValueWithSpan {
                 value: SqlValue::Number(position, _),
                 ..
@@ -3357,7 +3371,7 @@ fn apply_order_by(
                     nullable: column.column.nullable,
                 })
             }
-            SqlExpr::Identifier(ident) => match lower_expr_sealed(&o.expr, &scope) {
+            SqlExpr::Identifier(ident) => match lower_expr_sealed(written, &scope) {
                 // `SELECT id, id ... ORDER BY id` is one column twice.
                 Err(FrontendError::AmbiguousColumn(name)) => {
                     let mut named = scope.columns.iter().filter(|c| {
@@ -3384,7 +3398,7 @@ fn apply_order_by(
                         qualifier.map_or_else(String::new, |part| part.value.clone()),
                     ));
                 };
-                let source = match lower_expr_sealed(&o.expr, from)? {
+                let source = match lower_expr_sealed(written, from)? {
                     Expr::Column(column) => Some(column.ordinal),
                     _ => None,
                 };
@@ -3402,9 +3416,9 @@ fn apply_order_by(
             }
             _ => {
                 if let Some(from) = from {
-                    names_are_their_outputs(&o.expr, from, &scope, &sources)?;
+                    names_are_their_outputs(written, from, &scope, sources)?;
                 }
-                lower_expr_sealed(&o.expr, &scope)?
+                lower_expr_sealed(written, &scope)?
             }
         };
         let descending = match &o.options.sort {
