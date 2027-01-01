@@ -273,9 +273,7 @@ fn lower_statement(
 ) -> Result<LogicalNode, FrontendError> {
     match stmt {
         Statement::Query(q) => {
-            if let ControlFlow::Break(refusal) = q.visit(&mut UnreadClauses) {
-                return Err(refusal);
-            }
+            refuse_unread(q)?;
             lower_query(q, catalog)
         }
         Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_) => Err(
@@ -341,6 +339,123 @@ const fn no_syntax(name: &'static str) -> UnreadClause {
 
 const TABLESAMPLE: UnreadClause = unsupported_clause("TABLESAMPLE");
 
+fn refuse_unread(query: &SqlQuery) -> Result<(), FrontendError> {
+    match query.visit(&mut UnreadClauses) {
+        ControlFlow::Break(refusal) => Err(refusal),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// Refuses a statement that an engine's own SQL planner would answer as another one. Called
+/// before a text goes to that planner: this lowering declined it, or was not asked.
+pub fn refuse_for_engine_planner(sql: &str) -> Result<(), FrontendError> {
+    // What this parser does not read, the engine's planner reports.
+    let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) else {
+        return Ok(());
+    };
+    for statement in &statements {
+        if let Statement::Query(query) = statement {
+            refuse_unread(query)?;
+        }
+        if let ControlFlow::Break(refusal) = statement.visit(&mut OuterJoinRowCounts::default()) {
+            return Err(refusal);
+        }
+    }
+    Ok(())
+}
+
+/// Refuses `count(t.*)` beside an outer join: that planner counts every row, and so the
+/// rows too that have none of `t`. It does not ask which side `t` is on.
+#[derive(Default)]
+struct OuterJoinRowCounts {
+    /// Whether each query and SELECT around the visited node has an outer join of its own.
+    outer_joins: Vec<bool>,
+}
+
+impl Visitor for OuterJoinRowCounts {
+    type Break = FrontendError;
+
+    // The query's ORDER BY may have the call as well.
+    fn pre_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<FrontendError> {
+        self.outer_joins
+            .push(matches!(query.body.as_ref(), SetExpr::Select(select)
+                if select.from.iter().any(has_outer_join)));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &SqlQuery) -> ControlFlow<FrontendError> {
+        self.outer_joins.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &SqlSelect) -> ControlFlow<FrontendError> {
+        self.outer_joins
+            .push(select.from.iter().any(has_outer_join));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _: &SqlSelect) -> ControlFlow<FrontendError> {
+        self.outer_joins.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &SqlExpr) -> ControlFlow<FrontendError> {
+        match counted_entry(expr) {
+            Some((entry, _)) if self.outer_joins.last() == Some(&true) => {
+                ControlFlow::Break(count_beside_outer_join(entry))
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+fn has_outer_join(table: &sqlparser::ast::TableWithJoins) -> bool {
+    let nested = |factor: &TableFactor| {
+        matches!(factor, TableFactor::NestedJoin { table_with_joins, .. }
+            if has_outer_join(table_with_joins))
+    };
+    nested(&table.relation)
+        || table.joins.iter().any(|join| {
+            matches!(
+                join.join_operator,
+                JoinOperator::Left(_)
+                    | JoinOperator::LeftOuter(_)
+                    | JoinOperator::Right(_)
+                    | JoinOperator::RightOuter(_)
+                    | JoinOperator::FullOuter(_)
+            ) || nested(&join.relation)
+        })
+}
+
+/// The entry of `count(t.*)`, and whether the call says DISTINCT.
+fn counted_entry(expr: &SqlExpr) -> Option<(&ObjectName, bool)> {
+    let SqlExpr::Function(call) = expr else {
+        return None;
+    };
+    let FunctionArguments::List(list) = &call.args else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(entry))] = list.args.as_slice()
+    else {
+        return None;
+    };
+    let distinct = matches!(
+        list.duplicate_treatment,
+        Some(sqlparser::ast::DuplicateTreatment::Distinct)
+    );
+    call.name
+        .to_string()
+        .eq_ignore_ascii_case("count")
+        .then_some((entry, distinct))
+}
+
+fn count_beside_outer_join(entry: &ObjectName) -> FrontendError {
+    refused(
+        "0A000",
+        format!("{entry}.* of an outer join is not supported in an aggregate"),
+    )
+}
+
 /// Refuses a statement for a clause that no engine here reads, wherever in the statement
 /// it is. Dropped, the clause would leave the answer to another statement, and an engine
 /// behind this lowering drops it as well. The patterns name every field that the parser
@@ -378,6 +493,17 @@ impl Visitor for UnreadClauses {
     fn pre_visit_select(&mut self, select: &SqlSelect) -> ControlFlow<FrontendError> {
         none_present(&unread_in_select(select))?;
         select.from.iter().try_for_each(joins_are_read)
+    }
+
+    fn pre_visit_expr(&mut self, expr: &SqlExpr) -> ControlFlow<FrontendError> {
+        match counted_entry(expr) {
+            // Every engine here counts the rows, and not the different ones.
+            Some((entry, true)) => ControlFlow::Break(refused(
+                "0A000",
+                format!("count(DISTINCT {entry}.*) is not supported"),
+            )),
+            _ => ControlFlow::Continue(()),
+        }
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<FrontendError> {
@@ -1051,7 +1177,7 @@ fn entry_of_column(ident: &ColIdent, scopes: &[&Scope]) -> Option<usize> {
         Some(t) => scopes.iter().position(|s| {
             s.columns
                 .iter()
-                .any(|c| &c.table == t && &c.column.name == col)
+                .any(|c| c.entry.as_ref().is_some_and(|e| e.text() == t) && &c.column.name == col)
         }),
         None => {
             let mut found = None;
@@ -1159,7 +1285,9 @@ fn lower_subquery_join_parts(
             // join ON (evaluated over the combined outer++inner row), keep inner-local
             // predicates as the inner Filter. Unsupported shape → decline to legacy.
             match decorrelate_subquery(subquery, scope, catalog)? {
-                Some(d) if exists_list_binds(subquery, &d.inner_scope.within(scope)) => {
+                Some(d)
+                    if exists_list_is_scalar(subquery, &d.inner_scope.within(scope), catalog) =>
+                {
                     Ok(Some((kind, Some(d.correlation), d.inner)))
                 }
                 _ => Ok(None),
@@ -1324,34 +1452,43 @@ fn decorrelate_subquery(
     }))
 }
 
-/// Whether the select list of a correlated EXISTS, which the join leaves out, names only
-/// what `scope` has. Not so for a list with an aggregate: that subquery has one row
-/// whatever it matches, which is no join.
-fn exists_list_binds(subquery: &SqlQuery, scope: &Scope) -> bool {
+/// Whether the select list of a correlated EXISTS, which the join leaves out, can be lowered
+/// over `scope` with one value for each row. An aggregate gives the subquery one row whatever
+/// it matches, which is no join; the lowering takes a function it does not know for a scalar
+/// one, and an engine behind it may have an aggregate of that name.
+fn exists_list_is_scalar(subquery: &SqlQuery, scope: &Scope, catalog: &dyn CatalogLookup) -> bool {
     let SetExpr::Select(select) = subquery.body.as_ref() else {
         return false;
     };
-    let names_an_entry = |name: &Ident| scope.columns.iter().any(|c| c.is_of(name));
     select.projection.iter().all(|item| match item {
+        // `SELECT b FROM b` names the row.
+        SelectItem::UnnamedExpr(SqlExpr::Identifier(name))
+            if scope.columns.iter().any(|c| c.is_of(name)) =>
+        {
+            true
+        }
         SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
-            let own = OwnNames::of(expr);
-            !own.aggregate
-                && own.references.iter().all(|reference| {
-                    lower_expr_sealed(reference, scope).is_ok()
-                        // `SELECT b FROM b` names the row.
-                        || matches!(reference, SqlExpr::Identifier(name) if names_an_entry(name))
-                })
+            let mut ctx = LoweringCtx::new(catalog, scope.columns.len());
+            lower_expr(expr, scope, &mut ctx).is_ok_and(|lowered| knows_every_function(&lowered))
         }
         SelectItem::Wildcard(_) => true,
         _ => false,
     })
 }
 
+fn knows_every_function(expr: &Expr) -> bool {
+    let mut known = !matches!(expr, Expr::FuncCall { name, .. } if !is_scalar_function(name));
+    let _ = map_expr_children(expr.clone(), &mut |child| {
+        known &= knows_every_function(&child);
+        child
+    });
+    known
+}
+
 /// What an expression names itself, a subquery in it aside.
 #[derive(Default)]
 struct OwnNames {
     references: Vec<SqlExpr>,
-    aggregate: bool,
     /// How many subqueries the visit is inside of.
     depth: usize,
 }
@@ -1382,9 +1519,6 @@ impl Visitor for OwnNames {
             _ if self.depth > 0 => {}
             SqlExpr::Identifier(_) | SqlExpr::CompoundIdentifier(_) => {
                 self.references.push(expr.clone());
-            }
-            SqlExpr::Function(call) => {
-                self.aggregate |= may_aggregate(call);
             }
             _ => {}
         }
@@ -1484,12 +1618,6 @@ fn expr_contains_aggregate(e: &SqlExpr) -> bool {
         | SqlExpr::IsNotFalse(e) => expr_contains_aggregate(e),
         _ => false,
     }
-}
-
-/// Whether the call may give one value for a group: an engine behind this lowering has
-/// aggregates that it does not know.
-fn may_aggregate(call: &sqlparser::ast::Function) -> bool {
-    call.over.is_none() && !is_scalar_function(&call.name.to_string())
 }
 
 fn is_scalar_function(name: &str) -> bool {
@@ -1770,8 +1898,8 @@ fn exposed_as(
         return Err(FrontendError::Unsupported(format!("alias of {name}")));
     }
     if given.is_empty() {
-        let scope = Scope::from_table(name, &schema);
-        return Ok((input, scope.quoted_as(exposed)));
+        let scope = Scope::from_table(EntryName::Written(exposed.clone()), &schema);
+        return Ok((input, scope));
     }
     if given.len() > schema.columns.len() {
         return Err(refused(
@@ -1803,8 +1931,8 @@ fn exposed_as(
         input: Box::new(input),
         outputs,
     };
-    let scope = Scope::from_table(name, &plan.output_schema());
-    Ok((plan, scope.quoted_as(exposed)))
+    let scope = Scope::from_table(EntryName::Written(exposed.clone()), &plan.output_schema());
+    Ok((plan, scope))
 }
 
 // =========================================================================
@@ -1974,7 +2102,8 @@ pub fn lower_table_expression(
     table_alias: &str,
     schema: &RelationalSchema,
 ) -> Result<Expr, FrontendError> {
-    lower_expr_sealed(expr, &Scope::from_table(table_alias, schema))
+    let entry = EntryName::Resolved(table_alias.to_string());
+    lower_expr_sealed(expr, &Scope::from_table(entry, schema))
 }
 
 /// Lower an expression in a position where subqueries are not allowed. Builds a
@@ -3541,8 +3670,7 @@ fn post_aggregate_scope(
     let mut ordinal = 0;
     for g in group_by {
         columns.push(ScopeColumn {
-            table: String::new(),
-            table_quoted: false,
+            entry: None,
             optional: false,
             column: ColumnInfo {
                 name: g.name.clone(),
@@ -3557,8 +3685,7 @@ fn post_aggregate_scope(
     }
     for a in aggregates {
         columns.push(ScopeColumn {
-            table: String::new(),
-            table_quoted: false,
+            entry: None,
             optional: false,
             column: ColumnInfo {
                 name: a.name.clone(),
@@ -4139,9 +4266,8 @@ struct Scope {
 
 #[derive(Debug, Clone)]
 struct ScopeColumn {
-    table: String,
-    /// Whether `table` was written in quotes, which keep its case.
-    table_quoted: bool,
+    /// The entry of the FROM clause it is a column of; none for an output column.
+    entry: Option<EntryName>,
     /// Whether the entry is on a side of an outer join that may have no row.
     optional: bool,
     column: ColumnInfo,
@@ -4156,11 +4282,49 @@ struct ScopeColumn {
     schema: Option<String>,
 }
 
+/// The name of a FROM entry, by where it comes from.
+#[derive(Debug, Clone)]
+enum EntryName {
+    /// As the statement writes it: without quotes it means its lower case.
+    Written(Ident),
+    /// From the catalog, or from a caller that has lost the quotes: a reference names it
+    /// in any case, since which case was meant is not known.
+    Resolved(String),
+}
+
+impl EntryName {
+    fn text(&self) -> &str {
+        match self {
+            Self::Written(name) => &name.value,
+            Self::Resolved(name) => name,
+        }
+    }
+
+    /// Whether a reference that names this entry also leaves no doubt of its case.
+    fn is_spelled(&self, written: &Ident) -> bool {
+        match self {
+            Self::Written(_) => self.is_named_by(written),
+            Self::Resolved(name) => *name == written.value,
+        }
+    }
+
+    fn is_named_by(&self, written: &Ident) -> bool {
+        let quoted = written.quote_style.is_some();
+        match self {
+            Self::Written(name) => {
+                meant(&written.value, quoted) == meant(&name.value, name.quote_style.is_some())
+            }
+            Self::Resolved(name) => part_names(&written.value, false, name),
+        }
+    }
+}
+
 impl ScopeColumn {
     /// Whether a written qualifier names this column's entry.
     fn is_of(&self, written: &Ident) -> bool {
-        meant(&written.value, written.quote_style.is_some())
-            == meant(&self.table, self.table_quoted)
+        self.entry
+            .as_ref()
+            .is_some_and(|entry| entry.is_named_by(written))
     }
 
     fn column_ref(&self) -> ColumnRef {
@@ -4221,15 +4385,14 @@ impl Scope {
         }
     }
 
-    fn from_table(table_alias: &str, schema: &RelationalSchema) -> Self {
+    fn from_table(entry: EntryName, schema: &RelationalSchema) -> Self {
         Self {
             columns: schema
                 .columns
                 .iter()
                 .enumerate()
                 .map(|(i, c)| ScopeColumn {
-                    table: table_alias.to_string(),
-                    table_quoted: false,
+                    entry: Some(entry.clone()),
                     optional: false,
                     column: c.clone(),
                     ordinal: i,
@@ -4248,19 +4411,9 @@ impl Scope {
         let column = name.and_then(|name| self.columns.iter().find(|c| c.is_of(name)));
         match column {
             None => Err(FrontendError::MissingFromEntry(entry.to_string())),
-            Some(column) if column.optional => Err(refused(
-                "0A000",
-                format!("{entry}.* of an outer join is not supported in an aggregate"),
-            )),
+            Some(column) if column.optional => Err(count_beside_outer_join(entry)),
             Some(_) => Ok(()),
         }
-    }
-
-    fn quoted_as(mut self, exposed: &Ident) -> Self {
-        for column in &mut self.columns {
-            column.table_quoted = exposed.quote_style.is_some();
-        }
-        self
     }
 
     /// The scope of a table named without an alias, which may also be written
@@ -4279,8 +4432,7 @@ impl Scope {
                 .iter()
                 .enumerate()
                 .map(|(i, c)| ScopeColumn {
-                    table: String::new(),
-                    table_quoted: false,
+                    entry: None,
                     optional: false,
                     column: c.clone(),
                     ordinal: i,
@@ -4307,8 +4459,7 @@ impl Scope {
         let offset = combined.columns.len();
         for sc in &other.columns {
             combined.columns.push(ScopeColumn {
-                table: sc.table.clone(),
-                table_quoted: sc.table_quoted,
+                entry: sc.entry.clone(),
                 optional: sc.optional,
                 column: sc.column.clone(),
                 ordinal: sc.ordinal + offset,
@@ -4428,7 +4579,19 @@ impl Scope {
                 })
             })
             .collect();
-        let of_entry = || named.iter().copied().filter(|c| c.is_of(table));
+        // `EXCLUDED` beside a target named "Excluded": the exact spelling wins.
+        let is_spelled = |c: &ScopeColumn| c.entry.as_ref().is_some_and(|e| e.is_spelled(table));
+        let spelled = named.iter().any(|c| is_spelled(c));
+        let of_entry = || {
+            let named = named.iter().copied();
+            named.filter(move |c| {
+                if spelled {
+                    is_spelled(c)
+                } else {
+                    c.is_of(table)
+                }
+            })
+        };
         let mut hits: Vec<&ScopeColumn> = of_entry()
             .filter(|c| c.column.name == column.value)
             .collect();
@@ -4452,7 +4615,7 @@ impl Scope {
             }),
             [] => {
                 // Above a projection no entry has a name; there the column is what is missing.
-                let mut entries = named.iter().filter(|c| !c.table.is_empty()).peekable();
+                let mut entries = named.iter().filter(|c| c.entry.is_some()).peekable();
                 // A written schema leaves no such doubt: only its entries can be meant.
                 let unknown = (entries.peek().is_some() || schema.is_some())
                     && !entries.any(|c| c.is_of(table));
@@ -4492,8 +4655,9 @@ pub fn lower_on_conflict_expr(
     target_qualifier: &str,
     schema: &RelationalSchema,
 ) -> Result<Expr, FrontendError> {
-    let existing = Scope::from_table(target_qualifier, schema);
-    let mut excluded = Scope::from_table(ON_CONFLICT_EXCLUDED, schema);
+    let entry = |name: &str| EntryName::Resolved(name.to_string());
+    let existing = Scope::from_table(entry(target_qualifier), schema);
+    let mut excluded = Scope::from_table(entry(ON_CONFLICT_EXCLUDED), schema);
     for column in &mut excluded.columns {
         column.qualified_only = true;
     }
@@ -4906,9 +5070,18 @@ mod tests {
                     .collect(),
             )
         };
-        let a = Scope::from_table("a", &schema(&["a_id", "a_href"]));
-        let b = Scope::from_table("b", &schema(&["b_id", "b_href"]));
-        let hub = Scope::from_table("hub", &schema(&["h_id", "h_val"]));
+        let a = Scope::from_table(
+            EntryName::Resolved("a".into()),
+            &schema(&["a_id", "a_href"]),
+        );
+        let b = Scope::from_table(
+            EntryName::Resolved("b".into()),
+            &schema(&["b_id", "b_href"]),
+        );
+        let hub = Scope::from_table(
+            EntryName::Resolved("hub".into()),
+            &schema(&["h_id", "h_val"]),
+        );
 
         let scopes = [&a, &b, &hub];
         let w = parse_where(

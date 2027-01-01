@@ -17,7 +17,7 @@ use futures::{StreamExt, stream};
 #[cfg(feature = "datafusion-integration")]
 use proximadb_catalog::sql_name::{Part, SqlName};
 #[cfg(feature = "datafusion-integration")]
-use proximadb_relational_frontend::{FrontendError, lower_sql};
+use proximadb_relational_frontend::{FrontendError, lower_sql, refuse_for_engine_planner};
 #[cfg(feature = "datafusion-integration")]
 use proximadb_relational_types::{ColumnInfo, RelationalRow, RelationalSchema};
 #[cfg(feature = "datafusion-integration")]
@@ -516,7 +516,10 @@ impl DataFusionLocalEngine {
         // The shared frontend folds table keys. Use DataFusion SQL for exact
         // pinned identifiers and to keep one planner before and after Bind
         // substitutes parameters.
-        let lowered_plan = match (!pinned_uses_engine_sql).then(|| lower_sql(sql, &catalog)) {
+        let lowered = (!pinned_uses_engine_sql).then(|| lower_sql(sql, &catalog));
+        // Lowered, the statement was read whole, whichever planner then builds its plan.
+        let read_whole = matches!(lowered, Some(Ok(_)));
+        let lowered_plan = match lowered {
             None => None,
             Some(Ok(node)) => {
                 match crate::datafusion::logical_lowering::lower_logical_node(&ctx, &node).await {
@@ -541,8 +544,8 @@ impl DataFusionLocalEngine {
                 }
             }
             // The statement's answer, which the fallback must not replace.
-            Some(Err(FrontendError::Refused { sqlstate, message })) => {
-                return Err(ExecutionError::Planning(format!("{sqlstate}: {message}")).into());
+            Some(Err(refusal @ FrontendError::Refused { .. })) => {
+                return Err(planning_refusal(refusal).into());
             }
             Some(Err(e)) if context.allow_engine_sql_fallback => {
                 tracing::debug!(
@@ -559,6 +562,10 @@ impl DataFusionLocalEngine {
                 .into());
             }
         };
+
+        if lowered_plan.is_none() && !read_whole {
+            refuse_for_engine_planner(sql).map_err(planning_refusal)?;
+        }
 
         let df = match lowered_plan {
             None if context.names_differ_only_in_case => {
@@ -2418,6 +2425,15 @@ fn cap_rows(
         }
         None => Ok(df),
     }
+}
+
+/// The frontend's refusal with its SQLSTATE in front, as the surfaces read it.
+#[cfg(feature = "datafusion-integration")]
+fn planning_refusal(refusal: FrontendError) -> ExecutionError {
+    ExecutionError::Planning(match refusal {
+        FrontendError::Refused { sqlstate, message } => format!("{sqlstate}: {message}"),
+        other => other.to_string(),
+    })
 }
 
 /// The engine's own failure at `phase`, typed.

@@ -217,9 +217,8 @@ fn the_select_list_of_an_exists_is_read() {
         "b.name, a.n",
         "b",
         "n",
-        "(SELECT 1)",
+        "(SELECT max(p1) FROM p)",
         "abs(b.id)",
-        "max(b.id) OVER ()",
     ] {
         assert!(of(list).is_ok(), "{list}: {:?}", of(list));
     }
@@ -228,6 +227,9 @@ fn the_select_list_of_an_exists_is_read() {
         "b.n",
         "abs(nosuch)",
         "CASE WHEN nosuch = 1 THEN 1 END",
+        // One value for each row, which this lowering has no expression for.
+        "(SELECT 1)",
+        "max(b.id) OVER ()",
         // One row for every outer row, matched or not.
         "count(*)",
         "coalesce(max(b.id), 0)",
@@ -574,15 +576,16 @@ fn a_count_of_an_optional_row_is_refused() {
 
 /// A caller that has lost the quotes of a name hands over the name itself.
 #[test]
-fn a_resolved_name_is_named_by_its_text_or_without_quotes_in_any_case() {
+fn a_name_without_its_quotes_is_named_in_any_case() {
     let schema = RelationalSchema::new(vec![ColumnInfo::new("age", ProximaType::Int64, true)]);
     for (entry, written, named) in [
         ("Users", "\"Users\"", true),
         ("Users", "Users", true),
         ("Users", "users", true),
-        ("Users", "\"users\"", false),
+        ("Users", "\"users\"", true),
         ("users", "USERS", true),
-        ("users", "\"Users\"", false),
+        ("users", "\"Users\"", true),
+        ("Users", "other", false),
     ] {
         let written = Parser::new(&GenericDialect {})
             .try_with_sql(&format!("{written}.age"))
@@ -609,7 +612,7 @@ fn the_list_of_an_exists_is_left_out_when_it_has_one_value_for_each_row() {
         ("greatest(b.id, 1)", true),
         ("abs(b.id) + 1", true),
         ("b.id = a.id", true),
-        ("(SELECT 1)", true),
+        ("(SELECT 1)", false),
         ("b", true),
         ("array_agg(b.id)", false),
         ("coalesce(array_agg(b.id), NULL)", false),
@@ -633,4 +636,94 @@ fn a_count_of_different_rows_is_refused() {
         assert_eq!(refusal(sql), Some("0A000"), "{sql}: {:?}", lowered(sql));
     }
     assert!(lowered("SELECT count(DISTINCT k) FROM b").is_ok());
+}
+
+/// What goes to an engine's own planner: a text that the lowering declines or never sees.
+#[test]
+fn a_text_for_an_engines_own_planner_is_checked_too() {
+    let state = |sql: &str| match refuse_for_engine_planner(sql) {
+        Err(FrontendError::Refused { sqlstate, .. }) => Some(sqlstate),
+        _ => None,
+    };
+    let with = "WITH c AS (SELECT 1) ";
+    for (sql, refused) in [
+        ("SELECT count(b.*) FROM a LEFT JOIN b USING (id)", true),
+        ("SELECT count(a.*) FROM a LEFT JOIN b USING (id)", true),
+        (
+            "SELECT count(b.*) FROM a LEFT JOIN (b JOIN p ON true) ON true",
+            true,
+        ),
+        (
+            "SELECT count(b.*) FROM p JOIN (a FULL JOIN b ON true) ON true",
+            true,
+        ),
+        (
+            "SELECT a.k FROM a LEFT JOIN b USING (id) GROUP BY a.k ORDER BY count(b.*)",
+            true,
+        ),
+        (
+            "SELECT 1 UNION ALL SELECT count(b.*) FROM a RIGHT JOIN b USING (id)",
+            true,
+        ),
+        (
+            "SELECT id FROM (SELECT count(b.*) AS id FROM a LEFT JOIN b USING (id)) AS t",
+            true,
+        ),
+        ("SELECT count(b.*) FROM a JOIN b USING (id)", false),
+        (
+            "SELECT count(b.id), count(*) FROM a LEFT JOIN b USING (id)",
+            false,
+        ),
+        (
+            "SELECT count(t.*) FROM (SELECT b.id FROM a LEFT JOIN b USING (id)) AS t",
+            false,
+        ),
+        (
+            "SELECT (SELECT count(p.*) FROM p) FROM a LEFT JOIN b USING (id)",
+            false,
+        ),
+        ("SELECT count(DISTINCT b.*) FROM b", true),
+        ("SELECT id FROM a TABLESAMPLE SYSTEM (0)", true),
+        ("SELECT id FROM a FOR UPDATE", true),
+    ] {
+        for sql in [sql.to_string(), format!("{with}{sql}")] {
+            assert_eq!(state(&sql), refused.then_some("0A000"), "{sql}");
+        }
+    }
+}
+
+/// Two entries whose names differ in case: the exact spelling wins, and no reference reads
+/// the other entry. An upsert has such a pair when its target is named "Excluded".
+#[test]
+fn names_that_differ_in_case_stay_apart() {
+    let plan = |name: &str| {
+        lowered(&format!(
+            "SELECT {name}.id FROM a AS \"Solo\" JOIN b AS solo ON \"Solo\".k = solo.k"
+        ))
+    };
+    let (first, second) = (plan("\"Solo\""), plan("\"solo\""));
+    assert!(first.is_ok() && second.is_ok(), "{first:?} {second:?}");
+    assert_ne!(first, second);
+    assert_eq!(plan("SOLO"), second);
+    assert!(matches!(
+        plan("\"SOLO\""),
+        Err(FrontendError::MissingFromEntry(_))
+    ));
+
+    let schema = RelationalSchema::new(vec![ColumnInfo::new("age", ProximaType::Int64, true)]);
+    for (written, ordinal) in [
+        ("\"Excluded\".age", 0),
+        ("excluded.age", 1),
+        ("EXCLUDED.age", 1),
+    ] {
+        let expr = Parser::new(&GenericDialect {})
+            .try_with_sql(written)
+            .and_then(|mut parser| parser.parse_expr())
+            .expect("an expression");
+        let lowered = lower_on_conflict_expr(&expr, "Excluded", &schema);
+        assert!(
+            matches!(&lowered, Ok(Expr::Column(column)) if column.ordinal == ordinal),
+            "{written}: {lowered:?}"
+        );
+    }
 }
