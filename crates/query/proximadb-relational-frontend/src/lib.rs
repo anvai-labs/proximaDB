@@ -881,7 +881,7 @@ fn lower_subquery_join_parts(
             };
             // Lower the subquery in isolation; correlated/unsupported → fall through
             // to the correlated path below.
-            let Some(sub) = lowered_alone(subquery, catalog)? else {
+            let Some(sub) = lowered_alone(subquery, scope, catalog)? else {
                 return lower_correlated_in(expr, subquery, kind, scope, catalog);
             };
             let sub_schema = sub.output_schema();
@@ -930,7 +930,7 @@ fn lower_subquery_join_parts(
             };
             // Uncorrelated: the subquery lowers in isolation; keyless Semi/Anti
             // (any matching inner row qualifies the outer row).
-            if let Some(sub) = lowered_alone(subquery, catalog)? {
+            if let Some(sub) = lowered_alone(subquery, scope, catalog)? {
                 return Ok(Some((kind, None, sub)));
             }
             // Correlated: decorrelate — lift the correlation/outer predicate to the
@@ -949,16 +949,55 @@ fn lower_subquery_join_parts(
 }
 
 /// A subquery lowered from its own FROM alone; `None` where that fails, as it does for
-/// a correlated one. A refusal is the whole statement's.
+/// a correlated one. A refusal is the whole statement's, and so is a name that two
+/// entries of the subquery have: the outer query is not asked for it.
 fn lowered_alone(
     subquery: &SqlQuery,
+    outer: &Scope,
     catalog: &dyn CatalogLookup,
 ) -> Result<Option<LogicalNode>, FrontendError> {
     match lower_query(subquery, catalog) {
         Ok(plan) => Ok(Some(plan)),
         Err(refusal @ FrontendError::Refused { .. }) => Err(refusal),
-        Err(_) => Ok(None),
+        Err(_) => match ambiguity(subquery, outer, catalog) {
+            Some(ambiguous) => Err(ambiguous),
+            None => Ok(None),
+        },
     }
+}
+
+/// The refusal of a reference in the subquery's select list or WHERE that two entries
+/// have. Nothing is said of a name that is missing: a query further out may have it.
+fn ambiguity(
+    subquery: &SqlQuery,
+    outer: &Scope,
+    catalog: &dyn CatalogLookup,
+) -> Option<FrontendError> {
+    let SetExpr::Select(select) = subquery.body.as_ref() else {
+        return None;
+    };
+    if subquery.with.is_some() {
+        return None;
+    }
+    let (_, inner) = lower_from(&select.from, None, catalog).ok()?;
+    let scope = inner.within(outer);
+    let listed = select.projection.iter().filter_map(|item| match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    });
+    listed
+        .chain(&select.selection)
+        .flat_map(|expr| OwnNames::of(expr).references)
+        .find_map(|reference| match lower_expr_sealed(&reference, &scope) {
+            Err(FrontendError::AmbiguousColumn(name)) => Some(refused(
+                "42702",
+                format!("column reference \"{name}\" is ambiguous"),
+            )),
+            Err(table @ FrontendError::AmbiguousTable(_)) => {
+                Some(refused("42P09", table.to_string()))
+            }
+            _ => None,
+        })
 }
 
 /// A correlated subquery rewritten for a Semi/Anti join: the inner relation
@@ -1701,7 +1740,7 @@ fn lower_scalar_subquery(
         ));
     };
     // Uncorrelated: lowers from its own FROM only.
-    if let Some(sub_plan) = lowered_alone(q, catalog)? {
+    if let Some(sub_plan) = lowered_alone(q, outer_scope, catalog)? {
         let sub_schema = sub_plan.output_schema();
         if sub_schema.columns.len() != 1 {
             return Err(FrontendError::Unsupported(

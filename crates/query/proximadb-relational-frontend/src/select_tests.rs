@@ -218,3 +218,21 @@ fn the_select_list_of_an_exists_is_read() {
         assert!(of(list).is_err(), "{list}");
     }
 }
+
+#[test]
+fn a_name_that_two_inner_entries_have_is_refused_everywhere() {
+    const INNER: &str = "FROM a x JOIN b y ON x.k = y.k WHERE";
+    for sql in [
+        format!("SELECT a.id, (SELECT max(x.n) {INNER} id = x.id) FROM a"),
+        format!("SELECT a.id FROM a WHERE EXISTS (SELECT 1 {INNER} id = x.id)"),
+        format!("SELECT a.id FROM a WHERE a.n IN (SELECT x.n {INNER} id = x.id)"),
+        // Behind another reference that only the outer query has.
+        format!("SELECT a.id FROM a WHERE EXISTS (SELECT 1 {INNER} x.n = a.n AND id = x.id)"),
+        format!("SELECT a.id FROM a WHERE EXISTS (SELECT id {INNER} x.n = a.n)"),
+    ] {
+        assert_eq!(refusal(&sql), Some("42702"), "{sql}");
+    }
+    // `n` is in one of the two, and in the outer query as well.
+    let sql = format!("SELECT a.id, (SELECT max(x.id) {INNER} n = 1 AND x.id = a.id) FROM a");
+    assert!(lowered(&sql).is_ok(), "{:?}", lowered(&sql));
+}
