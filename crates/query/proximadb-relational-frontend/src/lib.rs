@@ -499,15 +499,7 @@ fn lower_select(
                     lower_expr(conj, &scope, &mut ctx)?,
                 );
             }
-            for hoisted in ctx.hoisted.drain(..) {
-                plan = LogicalNode::Join {
-                    left: Box::new(plan),
-                    right: Box::new(hoisted.plan),
-                    kind: JoinKind::Left,
-                    on: hoisted.on,
-                    strategy: JoinStrategy::Auto,
-                };
-            }
+            plan = ctx.join_hoisted(plan);
             plan = LogicalNode::Filter {
                 input: Box::new(plan),
                 predicate,
@@ -591,15 +583,7 @@ fn lower_select(
                     aggregates,
                     having: None,
                 };
-                for hoisted in ctx.hoisted.drain(..) {
-                    plan = LogicalNode::Join {
-                        left: Box::new(plan),
-                        right: Box::new(hoisted.plan),
-                        kind: JoinKind::Left,
-                        on: hoisted.on,
-                        strategy: JoinStrategy::Auto,
-                    };
-                }
+                plan = ctx.join_hoisted(plan);
                 plan = LogicalNode::Filter {
                     input: Box::new(plan),
                     predicate: having_expr,
@@ -641,15 +625,7 @@ fn lower_select(
         // Append each hoisted subquery as a LEFT JOIN onto the base plan, in
         // allocation order, BEFORE the Project — the projection's column refs
         // point at the post-join ordinals.
-        for hoisted in ctx.hoisted.drain(..) {
-            plan = LogicalNode::Join {
-                left: Box::new(plan),
-                right: Box::new(hoisted.plan),
-                kind: JoinKind::Left,
-                on: hoisted.on,
-                strategy: JoinStrategy::Auto,
-            };
-        }
+        plan = ctx.join_hoisted(plan);
         sources = projection_items
             .iter()
             .map(|output| match &output.expr {
@@ -1408,6 +1384,22 @@ struct LoweringCtx<'a> {
     /// Subquery relations to `LEFT JOIN` onto the base relation, in allocation
     /// order. Each is an `AssertMaxOneRow`-guarded plan (uncorrelated scalar).
     hoisted: Vec<HoistedSub>,
+}
+
+impl LoweringCtx<'_> {
+    /// `plan` with each hoisted subquery `LEFT JOIN`ed onto it, in allocation order.
+    fn join_hoisted(&mut self, mut plan: LogicalNode) -> LogicalNode {
+        for hoisted in self.hoisted.drain(..) {
+            plan = LogicalNode::Join {
+                left: Box::new(plan),
+                right: Box::new(hoisted.plan),
+                kind: JoinKind::Left,
+                on: hoisted.on,
+                strategy: JoinStrategy::Auto,
+            };
+        }
+        plan
+    }
 }
 
 /// A scalar subquery hoisted out of an expression, to be `LEFT JOIN`ed onto the

@@ -305,6 +305,22 @@ async fn a_search_path_names_public_or_nothing() {
     }
 }
 
+/// The rows, in their order, each as its values joined with `|`.
+fn joined_rows(messages: &[SimpleQueryMessage]) -> Vec<String> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::Row(row) => Some(
+                (0..row.len())
+                    .map(|cell| row.get(cell).unwrap_or("null"))
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `POST /api/v2/sql` for the tenant of the pgwire session: the status and the body.
 async fn over_rest(server: &TestPgServer, sql: &str) -> (u16, serde_json::Value) {
     let (http, rest) = server.rest_client().expect("REST client");
@@ -598,20 +614,7 @@ async fn a_reference_never_answers_another_column() {
         if let Err(error) = &pgwire {
             refused.push(error.code().map_or("none", |code| code.code()).to_string());
         }
-        let pgwire = pgwire.ok().map(|messages| {
-            messages
-                .iter()
-                .filter_map(|message| match message {
-                    SimpleQueryMessage::Row(row) => Some(
-                        (0..row.len())
-                            .map(|cell| row.get(cell).unwrap_or("null"))
-                            .collect::<Vec<_>>()
-                            .join("|"),
-                    ),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        });
+        let pgwire = pgwire.ok().map(|messages| joined_rows(&messages));
         // REST SQL runs a statement with `RETURNING` and answers no rows (TD-SQLNAME-1);
         // a wrong list is refused there as on pgwire.
         let no_rows = sql.contains("RETURNING") && expected.is_some();
@@ -686,20 +689,10 @@ async fn a_sort_key_over_groups_is_the_group_key() {
         ),
         ("SELECT k FROM j ORDER BY (k) DESC", vec!["2", "1"]),
     ] {
-        let pgwire = client.simple_query(sql).await.map(|messages| {
-            messages
-                .iter()
-                .filter_map(|message| match message {
-                    SimpleQueryMessage::Row(row) => Some(
-                        (0..row.len())
-                            .map(|cell| row.get(cell).unwrap_or("null"))
-                            .collect::<Vec<_>>()
-                            .join("|"),
-                    ),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        });
+        let pgwire = client
+            .simple_query(sql)
+            .await
+            .map(|messages| joined_rows(&messages));
         let pgwire = pgwire.map_err(|error| format!("{:?}", error.code()));
         // pgwire reads one table by a reader of its own, which has no `DISTINCT` and
         // takes no sort key in parentheses.
