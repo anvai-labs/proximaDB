@@ -218,18 +218,24 @@ fn the_select_list_of_an_exists_is_read() {
         "b",
         "n",
         "(SELECT 1)",
-        "some_function(b.id)",
+        "abs(b.id)",
+        "max(b.id) OVER ()",
     ] {
         assert!(of(list).is_ok(), "{list}: {:?}", of(list));
     }
     for list in [
         "nosuch",
         "b.n",
-        "some_function(nosuch)",
+        "abs(nosuch)",
         "CASE WHEN nosuch = 1 THEN 1 END",
         // One row for every outer row, matched or not.
         "count(*)",
         "coalesce(max(b.id), 0)",
+        // Aggregates of an engine behind this one, which this one does not know.
+        "array_agg(b.id)",
+        "bool_or(b.id > 1)",
+        "string_agg(b.name, ',')",
+        "abs(bit_or(b.id))",
     ] {
         assert!(of(list).is_err(), "{list}");
     }
@@ -453,4 +459,115 @@ fn a_column_beside_what_only_looks_like_an_aggregate_is_legal() {
     ] {
         assert!(lowered(sql).is_ok(), "{sql}: {:?}", lowered(sql));
     }
+}
+
+#[test]
+fn a_clause_that_nothing_reads_is_refused_wherever_it_is() {
+    for (clause, state) in [
+        ("SELECT id FROM a TABLESAMPLE SYSTEM (0)", "0A000"),
+        ("SELECT id FROM a FOR UPDATE", "0A000"),
+        ("SELECT id FROM a QUALIFY id = 1", "42601"),
+        ("SELECT TOP 1 id FROM a", "42601"),
+        ("SELECT a.id FROM a JOIN b", "42601"),
+        ("SELECT a.id FROM a LEFT JOIN b", "42601"),
+        ("SELECT id FROM a UNION BY NAME SELECT id FROM b", "42601"),
+    ] {
+        for sql in [
+            clause.to_string(),
+            format!("WITH c AS ({clause}) SELECT id FROM c"),
+            format!("SELECT id, sum(id) OVER (ORDER BY id) FROM ({clause}) AS x"),
+            format!("SELECT id FROM b UNION ALL ({clause})"),
+            format!("SELECT id FROM b WHERE id IN ({clause})"),
+            format!("SELECT id FROM b WHERE id + 1 = (SELECT max(id) FROM ({clause}) AS x)"),
+        ] {
+            assert_eq!(refusal(&sql), Some(state), "{sql}: {:?}", lowered(&sql));
+        }
+    }
+    let side = "SELECT id FROM a TABLESAMPLE SYSTEM (0) UNION SELECT id FROM b";
+    assert_eq!(refusal(side), Some("0A000"));
+    for sql in [
+        "WITH c AS (SELECT id FROM a) SELECT id FROM c",
+        "SELECT a.id FROM a CROSS JOIN b",
+        "SELECT a.id FROM a, b",
+        "SELECT id FROM a JOIN b USING (id)",
+        "SELECT id FROM a NATURAL JOIN b",
+        "SELECT a.id FROM a JOIN b JOIN b AS c ON b.id = c.id ON a.id = b.id",
+        "SELECT n, sum(n) OVER w FROM a WINDOW w AS (ORDER BY id)",
+    ] {
+        assert_eq!(refusal(sql), None, "{sql}");
+    }
+}
+
+#[test]
+fn a_quoted_qualifier_keeps_its_case() {
+    let inner = |from: &str, on: &str| {
+        lowered(&format!(
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b AS {from} WHERE {on})"
+        ))
+    };
+    let correlated = format!("{:?}", inner("x", "x.k = a.k"));
+    assert!(correlated.contains("Semi"), "{correlated}");
+    // `"A"` is the inner entry, and `a` the outer one.
+    assert_eq!(format!("{:?}", inner("\"A\"", "\"A\".k = a.k")), correlated);
+    assert_eq!(format!("{:?}", inner("\"A\"", "\"A\".k = A.k")), correlated);
+    for sql in [
+        "SELECT \"x\".id FROM a AS X",
+        "SELECT X.id FROM a AS x",
+        "SELECT X.id FROM a AS \"x\"",
+        "SELECT \"X\".id FROM a AS \"X\"",
+    ] {
+        assert!(lowered(sql).is_ok(), "{sql}: {:?}", lowered(sql));
+    }
+    for sql in ["SELECT X.id FROM a AS \"X\"", "SELECT \"X\".id FROM a AS x"] {
+        assert!(
+            matches!(lowered(sql), Err(FrontendError::MissingFromEntry(_))),
+            "{sql}: {:?}",
+            lowered(sql)
+        );
+    }
+}
+
+#[test]
+fn a_grouping_reads_a_position_in_parentheses_and_no_name_of_its_own() {
+    let plan = |sql| format!("{:?}", lowered(sql));
+    assert_eq!(
+        plan("SELECT k, count(*) FROM a GROUP BY (1)"),
+        plan("SELECT k, count(*) FROM a GROUP BY 1")
+    );
+    for sql in [
+        "SELECT k, count(*) FROM a GROUP BY k HAVING count > 1",
+        "SELECT k, max(n) FROM a GROUP BY k HAVING max > 1",
+    ] {
+        assert!(
+            matches!(lowered(sql), Err(FrontendError::ColumnNotFound(_))),
+            "{sql}: {:?}",
+            lowered(sql)
+        );
+    }
+    assert!(lowered("SELECT k, count(*) AS c FROM a GROUP BY k HAVING c > 1").is_ok());
+}
+
+#[test]
+fn a_count_of_an_optional_row_is_refused() {
+    for (from, state) in [
+        ("a JOIN b ON a.id = b.id", None),
+        ("a CROSS JOIN b", None),
+        ("b LEFT JOIN a ON a.id = b.id", None),
+        ("a LEFT JOIN b ON a.id = b.id", Some("0A000")),
+        ("b RIGHT JOIN a ON a.id = b.id", Some("0A000")),
+        ("a FULL JOIN b ON a.id = b.id", Some("0A000")),
+        ("a LEFT JOIN b ON a.id = b.id JOIN p ON true", Some("0A000")),
+    ] {
+        let sql = format!("SELECT count(b.*) FROM {from}");
+        assert_eq!(refusal(&sql), state, "{sql}: {:?}", lowered(&sql));
+        assert!(
+            state.is_some() || lowered(&sql).is_ok(),
+            "{sql}: {:?}",
+            lowered(&sql)
+        );
+    }
+    assert!(matches!(
+        lowered("SELECT count(nosuch.*) FROM a"),
+        Err(FrontendError::MissingFromEntry(_))
+    ));
 }

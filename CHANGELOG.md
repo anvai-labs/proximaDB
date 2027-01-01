@@ -187,6 +187,26 @@ answered no rows. A table written with its
 schema is exposed by its last part, so `SELECT t.id FROM public.t` answers. Over a table made with
 `USING DOCUMENT`, an unknown qualifier answers `42P01`, as PostgreSQL 19 does; it answered `42703`.
 
+**Fixed (SQL `SELECT`):** statements that answered wrong rows now answer as PostgreSQL does or are refused. `FETCH
+FIRST n ROWS ONLY` was ignored; it is read as `LIMIT` is. The column names of an alias, as in `FROM t AS x(a, b)`, were
+ignored. `SELECT *` over a comma-separated `FROM` could list the tables in another order than written. In a subquery, an
+alias that hides the outer table's name could read the outer table. `EXISTS` with an aggregate and no `GROUP BY` in its
+list left rows out, and a column that does not exist was accepted there. An alias in quotes, as in `FROM t AS "A"`, could be
+read as the table `a`. `HAVING` over a correlated subquery could
+compare with the wrong column. `HAVING n`, where `n` is a column of the table and an alias of the select list as well,
+read the alias.
+
+**Breaking (SQL `SELECT`, clauses that were ignored):** these statements answered as if the clause were absent, at least
+on some surfaces, and are now refused, in a `WITH` query, a subquery and a side of a `UNION` too. With `0A000`: `FOR UPDATE` and `FOR
+SHARE` (ORMs write them, for example Django's `select_for_update()`; no row was ever locked), `TABLESAMPLE`, `FETCH FIRST
+… WITH TIES` and `PERCENT`, `SELECT INTO`, a table version, and `count(t.*)` of the optional side of an outer join, which
+counted rows that `t` has no part in. With `42601`, as PostgreSQL has no such syntax: `SELECT
+TOP n`, `QUALIFY`, `GROUP BY … WITH ROLLUP` (`GROUP BY ROLLUP (…)` is read), `UNION … BY NAME`, and a `JOIN` without `ON`
+or `USING`. A selected column that is neither grouped nor in an aggregate is refused with `42803`.
+
+**Known limit (`GROUP BY` a primary key):** PostgreSQL then accepts the table's other columns in the select list and in
+`HAVING`; ProximaDB refuses them with `42803`. Name them in `GROUP BY` (TD-SQLGROUP-1).
+
 **Fixed (pgwire, tables made with `USING DOCUMENT`):** a `SELECT` of such a table reached the
 document reader only when its text had a JSON path. `SELECT * FROM notes` and
 `SELECT * FROM notes WHERE id = 'a'` answered `42P01`, "Table 'notes' does not exist". They are
