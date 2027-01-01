@@ -130,7 +130,7 @@
     "crates/storage/proximadb-storage-operations/src/requantization.rs": 2,
     "crates/storage/proximadb-storage-tenant/src/domain.rs": 1,
     "crates/storage/proximadb-storage-tenant/src/knowledge_graph.rs": 1,
-    "crates/storage/proximadb-storage-traits/src/lib.rs": 2,
+    "crates/storage/proximadb-storage-traits/src/lib.rs": 1,
     "crates/storage/proximadb-storage-transaction/src/manager.rs": 5,
     "src/ai/analytics.rs": 2,
     "src/ai/llm_integration/providers/anthropic.rs": 1,
