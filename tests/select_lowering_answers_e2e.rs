@@ -79,6 +79,30 @@ const CASES: &[Case] = &[
         postgres: Err("42703"),
     },
     Case {
+        fault: "having-subquery",
+        before: &[],
+        sql: "SELECT k, count(*) AS c FROM a GROUP BY k HAVING count(*) > (SELECT max(b.id) FROM b WHERE b.k = a.k)",
+        postgres: Ok(&[]),
+    },
+    Case {
+        fault: "having-subquery",
+        before: &[],
+        sql: "SELECT k, sum(n) AS c FROM a GROUP BY k HAVING sum(n) > (SELECT max(b.id) FROM b WHERE b.k = a.k)",
+        postgres: Ok(&["1|50", "2|10"]),
+    },
+    Case {
+        fault: "having-subquery",
+        before: &[],
+        sql: "SELECT n, count(*) AS c FROM a GROUP BY n HAVING count(*) > (SELECT max(b.id) FROM b WHERE b.k = a.k)",
+        postgres: Err("42803"),
+    },
+    Case {
+        fault: "having-subquery",
+        before: &[],
+        sql: "SELECT k, count(*) AS c FROM a GROUP BY k HAVING count(*) > (SELECT min(b.id) FROM b)",
+        postgres: Ok(&["1|2"]),
+    },
+    Case {
         fault: "alias-columns",
         before: &[],
         sql: "SELECT id FROM (SELECT id, n FROM a) AS x(n, id)",
