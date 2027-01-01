@@ -402,24 +402,6 @@ async fn retry_of_identical_manifest_segment_keeps_the_original_bytes() -> Resul
     Ok(())
 }
 
-#[tokio::test]
-async fn retry_of_different_manifest_segment_names_conflicting_key() -> Result<()> {
-    let fixture = Fixture::new().await?;
-    let manifest = fixture.open().await?;
-    let key = manifest_segment_url(WAL, 1, 1);
-
-    // Both payloads claim this segment range. Only one is a replay of it.
-    let original = fixture.seed(&key, &active_entry(1))?;
-    let error = manifest
-        .append_sync(active_entry(1))
-        .await
-        .expect_err("an existing range with different payload must be rejected");
-
-    assert!(format!("{error:#}").contains(&key), "{error:#}");
-    assert_eq!(fixture.store.inner.object(&key), Some(original));
-    Ok(())
-}
-
 async fn failed_restart(fault: Fault, key: &str) -> Result<()> {
     let fixture = Fixture::new().await?;
     fixture.seed(&manifest_segment_url(WAL, 1, 1), &active_entry(1))?;

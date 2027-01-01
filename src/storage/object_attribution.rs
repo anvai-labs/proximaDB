@@ -2676,7 +2676,7 @@ mod tests {
         // object of the rows that have two. A dropped row fails here.
         assert_eq!(
             cases.len(),
-            if cfg!(feature = "axis") { 49 } else { 44 },
+            if cfg!(feature = "axis") { 51 } else { 46 },
             "the rule-table test lost or gained rows"
         );
         for (name, key, expected) in &cases {

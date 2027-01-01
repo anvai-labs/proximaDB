@@ -184,8 +184,8 @@ enum AppendRequest {
 struct PendingSegment {
     url: String,
     content: Vec<u8>,
-    /// The entries in it, by LSN and batch.
-    holds: Vec<(u64, String)>,
+    /// The lowest and highest LSN of the entries in it.
+    lsns: (u64, u64),
     waiting: Vec<tokio::sync::oneshot::Sender<Result<()>>>,
 }
 
@@ -359,15 +359,6 @@ impl GlobalManifestService {
         entries.insert(at, entry.clone());
     }
 
-    /// Take out of memory the entries that no segment will hold.
-    async fn forget(&self, refused: &[(u64, String)]) {
-        self.entries.write().await.retain(|held| {
-            !refused
-                .iter()
-                .any(|(lsn, batch)| *lsn == held.global_lsn && *batch == held.batch_id)
-        });
-    }
-
     /// Write the batch as one segment, after those that could not be written
     /// before. What fails is kept and written again; only a caller that waits
     /// for its entry learns of the failure at once.
@@ -387,10 +378,7 @@ impl GlobalManifestService {
                 Ok(content) => backlog.segments.push_back(PendingSegment {
                     url: manifest_segment_url(&self.wal_base_url, min_lsn, max_lsn),
                     content,
-                    holds: entries
-                        .iter()
-                        .map(|entry| (entry.global_lsn, entry.batch_id.clone()))
-                        .collect(),
+                    lsns: (min_lsn, max_lsn),
                     waiting,
                 }),
                 Err(error) => {
@@ -402,18 +390,22 @@ impl GlobalManifestService {
             }
         }
         while let Some(segment) = backlog.segments.front_mut() {
-            let written = manifest_io(self.write_segment(&segment.url, &segment.content)).await;
+            let mut written = manifest_io(self.write_segment(&segment.url, &segment.content)).await;
+            // A log file that was acknowledged is named by an entry until its flush removes
+            // it, so the entries take a name of their own, which loading merges by batch.
+            if let Err(error) = &written
+                && error.is::<SegmentTaken>()
+            {
+                error!("{error}");
+                let (min_lsn, max_lsn) = segment.lsns;
+                segment.url = status_update_url(&self.wal_base_url, min_lsn, max_lsn);
+                written = manifest_io(self.write_segment(&segment.url, &segment.content)).await;
+            }
             answer(&mut segment.waiting, written.as_ref().err());
             match written {
                 Ok(()) => {
                     backlog.failures = 0;
                     backlog.retry_at = None;
-                }
-                // No later try can end otherwise. What is in no segment is not shown:
-                // a later status update would write it into the other writer's manifest.
-                Err(error) if error.is::<SegmentTaken>() => {
-                    error!("{error}");
-                    self.forget(&segment.holds).await;
                 }
                 Err(error) => {
                     error!(
@@ -1042,25 +1034,37 @@ impl GlobalManifestService {
 
     /// Delete the segments whose entries are all below `safe_to_delete_before_lsn`, and
     /// the status updates that no remaining segment needs: without its update, an entry
-    /// of a segment that stays would be active again.
+    /// of a segment that stays would be active again. A file whose range holds an entry that
+    /// is still active stays too: loading reads these files alone, and a log file that was
+    /// acknowledged is named by an entry until its flush removes it.
     async fn cleanup_old_manifest_segments(&self, safe_to_delete_before_lsn: u64) -> Result<()> {
         let fs = self.filesystem_factory.get_filesystem(&self.wal_base_url)?;
+        let active: std::collections::BTreeSet<u64> = self
+            .entries
+            .read()
+            .await
+            .iter()
+            .filter(|entry| entry.status == WalEntryStatus::Active)
+            .map(|entry| entry.global_lsn)
+            .collect();
         let mut updates = Vec::new();
         let mut needed_from = safe_to_delete_before_lsn;
         let mut deleted_count = 0;
         for url in self.list_segments().await? {
-            match manifest_key(&url) {
-                Some(GlobalManifestKey::StatusUpdate { max_lsn, .. }) => {
-                    updates.push((url, max_lsn));
-                }
-                Some(GlobalManifestKey::Segment { min_lsn, max_lsn }) => {
-                    if max_lsn < safe_to_delete_before_lsn && delete_segment(&*fs, &url).await {
-                        deleted_count += 1;
-                    } else {
-                        needed_from = needed_from.min(min_lsn);
-                    }
-                }
-                _ => {}
+            let Some(key) = manifest_key(&url) else {
+                continue;
+            };
+            let Some((min_lsn, max_lsn)) = key.lsns() else {
+                continue;
+            };
+            if active.range(min_lsn..=max_lsn).next().is_some() {
+                needed_from = needed_from.min(min_lsn);
+            } else if matches!(key, GlobalManifestKey::StatusUpdate { .. }) {
+                updates.push((url, max_lsn));
+            } else if max_lsn < safe_to_delete_before_lsn && delete_segment(&*fs, &url).await {
+                deleted_count += 1;
+            } else {
+                needed_from = needed_from.min(min_lsn);
             }
         }
         for (url, max_lsn) in updates {
