@@ -1,5 +1,5 @@
 schema_version = 1
-as_of_date = "2026-11-01"
+as_of_date = "2026-12-31"
 product_name = "ProximaDB"
 positioning = "Object-storage-native context serving for SQL, JSON, and vectors"
 deployment = "single-node"
@@ -58,7 +58,7 @@ id = "record_get"
 tier = "supported"
 method = "GET"
 path = "/api/v2/collections/{collection_id}/records/{record_id}"
-evidence = ["tests/release_smoke_v2.rs"]
+evidence = ["tests/v2_metadata_filter_enforcement_test.rs", "scripts/mvp_smoke.py"]
 
 [[surface]]
 id = "record_delete"
