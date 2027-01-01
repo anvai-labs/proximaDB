@@ -263,7 +263,7 @@ pub struct QueryExecutionContext {
     pub native_tables: Option<super::native_table_provider::NativeTableConfig>,
     /// Two names of the statement are two tables for the catalog and one for an engine
     /// that reads a name without quotes in lower case. Such an engine's own SQL
-    /// planner is not asked then.
+    /// planner gets the statement with names it cannot confuse, or is not asked.
     pub names_differ_only_in_case: bool,
     /// Escape hatch for SQL dialect gaps while the shared relational lowering
     /// catches up. Keep false for production routes that require one logical

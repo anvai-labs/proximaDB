@@ -44,7 +44,8 @@ impl Part {
         self.text == name || (!self.quoted && self.text.eq_ignore_ascii_case(name))
     }
 
-    fn is_default_schema(&self) -> bool {
+    /// Whether this part, as a schema, is the one a name without a schema is in.
+    pub fn is_default_schema(&self) -> bool {
         self.matches(PUBLIC_SCHEMA) || self.matches(DEFAULT_SCHEMA)
     }
 }
