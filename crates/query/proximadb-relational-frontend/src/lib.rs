@@ -1285,8 +1285,8 @@ impl Visitor for OwnNames {
             SqlExpr::Identifier(_) | SqlExpr::CompoundIdentifier(_) => {
                 self.references.push(expr.clone());
             }
-            SqlExpr::Function(call) if call.over.is_none() => {
-                self.aggregate |= is_aggregate_function_name(&call.name);
+            SqlExpr::Function(call) => {
+                self.aggregate |= is_aggregate_call(call);
             }
             _ => {}
         }
@@ -1372,7 +1372,7 @@ fn projection_contains_aggregate(item: &SelectItem) -> bool {
 
 fn expr_contains_aggregate(e: &SqlExpr) -> bool {
     match e {
-        SqlExpr::Function(f) => is_aggregate_function_name(&f.name),
+        SqlExpr::Function(f) => is_aggregate_call(f),
         SqlExpr::BinaryOp { left, right, .. } => {
             expr_contains_aggregate(left) || expr_contains_aggregate(right)
         }
@@ -1386,6 +1386,11 @@ fn expr_contains_aggregate(e: &SqlExpr) -> bool {
         | SqlExpr::IsNotFalse(e) => expr_contains_aggregate(e),
         _ => false,
     }
+}
+
+/// Whether the call gives one value for a group. `sum(x) OVER (…)` gives one for a row.
+fn is_aggregate_call(call: &sqlparser::ast::Function) -> bool {
+    call.over.is_none() && is_aggregate_function_name(&call.name)
 }
 
 fn is_aggregate_function_name(name: &ObjectName) -> bool {
@@ -2101,7 +2106,7 @@ fn lower_correlated_scalar_aggregate(
 fn single_aggregate_call(sql: &SqlExpr) -> Option<&sqlparser::ast::Function> {
     fn collect<'a>(sql: &'a SqlExpr, out: &mut Vec<&'a sqlparser::ast::Function>) {
         match sql {
-            SqlExpr::Function(f) if is_aggregate_function_name(&f.name) => out.push(f),
+            SqlExpr::Function(f) if is_aggregate_call(f) => out.push(f),
             SqlExpr::BinaryOp { left, right, .. } => {
                 collect(left, out);
                 collect(right, out);
@@ -2132,7 +2137,7 @@ fn build_scalar_over_agg(
 ) -> Result<Expr, FrontendError> {
     let build = |sql: &SqlExpr| build_scalar_over_agg(sql, agg_col, inner_scope, outer_scope, ctx);
     match sql {
-        SqlExpr::Function(f) if is_aggregate_function_name(&f.name) => Ok(agg_col.clone()),
+        SqlExpr::Function(f) if is_aggregate_call(f) => Ok(agg_col.clone()),
         SqlExpr::BinaryOp { left, op, right } => binary(
             lower_binary_op(op)?,
             Operand::new(left, build(left)?),
@@ -2989,7 +2994,7 @@ fn lower_projection_with_aggregates(
             }
         };
         match &sql_expr {
-            SqlExpr::Function(f) if is_aggregate_function_name(&f.name) => {
+            SqlExpr::Function(f) if is_aggregate_call(f) => {
                 let agg = lower_aggregate_call(f, scope)?;
                 let slot = group_count + aggregates.len();
                 let name = alias.unwrap_or_else(|| f.name.to_string().to_lowercase());
@@ -3093,7 +3098,7 @@ fn lower_agg_projection_expr(
         SqlExpr::Nested(inner) => {
             lower_agg_projection_expr(inner, scope, group_by, group_count, aggregates)
         }
-        SqlExpr::Function(f) if is_aggregate_function_name(&f.name) => {
+        SqlExpr::Function(f) if is_aggregate_call(f) => {
             let agg = lower_aggregate_call(f, scope)?;
             let slot = group_count + aggregates.len();
             let ty = agg.result_type();
@@ -3140,7 +3145,7 @@ fn lower_agg_projection_expr(
 /// subquery hoisted before a later-extracted aggregate never collides with it.
 fn count_aggregates(sql: &SqlExpr) -> usize {
     match sql {
-        SqlExpr::Function(f) if is_aggregate_function_name(&f.name) => 1,
+        SqlExpr::Function(f) if is_aggregate_call(f) => 1,
         SqlExpr::Nested(inner) | SqlExpr::UnaryOp { expr: inner, .. } => count_aggregates(inner),
         SqlExpr::BinaryOp { left, right, .. } => count_aggregates(left) + count_aggregates(right),
         _ => 0,
@@ -3191,7 +3196,7 @@ fn lower_having(
         // Uncorrelated → hoisted `LEFT JOIN ON TRUE` over `AssertMaxOneRow`;
         // correlated → decorrelated. Reuses the shared scalar-subquery helper.
         SqlExpr::Subquery(q) => lower_scalar_subquery(q, scope, ctx),
-        SqlExpr::Function(f) if is_aggregate_function_name(&f.name) => {
+        SqlExpr::Function(f) if is_aggregate_call(f) => {
             let agg = lower_aggregate_call(f, scope)?;
             let slot = group_by.len() + aggregates.len();
             let ty = agg.result_type();
@@ -3306,6 +3311,17 @@ fn over_groups(expr: Expr, slots: usize, group_by: &[NamedExpr]) -> Result<Expr,
                 column.name
             ),
         ));
+    }
+    // An engine behind this one may know the function as an aggregate, whose argument is
+    // no column beside the grouping.
+    if let Expr::FuncCall { name, .. } = &expr
+        && proximadb_functions::builtins()
+            .lookup_scalar(name)
+            .is_none()
+    {
+        return Err(FrontendError::Unsupported(format!(
+            "function {name} beside a grouping"
+        )));
     }
     let mut refusal = None;
     let mapped = map_expr_children(expr, &mut |child| {

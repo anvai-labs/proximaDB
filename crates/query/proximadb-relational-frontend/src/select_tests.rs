@@ -401,3 +401,24 @@ fn a_clause_that_is_not_read_is_never_dropped() {
     }
     assert!(lowered("SELECT ALL id FROM a ORDER BY id LIMIT 1").is_ok());
 }
+
+#[test]
+fn only_a_known_scalar_call_is_judged_beside_a_grouping() {
+    for sql in [
+        // A window function makes no group.
+        "SELECT n, sum(n) OVER (ORDER BY id) FROM a",
+        "SELECT k, sum(sum(n)) OVER (ORDER BY k) FROM a GROUP BY k",
+        // Aggregates of another engine.
+        "SELECT k, bit_or(n) FROM a GROUP BY k",
+        "SELECT k, count(*) FROM a GROUP BY k HAVING bit_or(n) > 20",
+        "SELECT k, string_agg(name, ',') FROM b GROUP BY k",
+    ] {
+        let declined = lowered(sql);
+        assert!(
+            matches!(&declined, Err(e) if !matches!(e, FrontendError::Refused { .. })),
+            "{sql}: {declined:?}"
+        );
+    }
+    assert!(lowered("SELECT k, abs(k) FROM a GROUP BY k").is_ok());
+    assert_eq!(refusal("SELECT k, abs(n) FROM a GROUP BY k"), Some("42803"));
+}

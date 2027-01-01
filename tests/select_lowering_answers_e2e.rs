@@ -543,6 +543,48 @@ const CASES: &[Case] = &[
         postgres: Ok(&["1|2"]),
     },
     Case {
+        fault: "grouped-call",
+        before: &[],
+        sql: "SELECT n, sum(n) OVER (ORDER BY id) FROM a",
+        postgres: Ok(&["10|60", "20|50", "30|30", "5|65"]),
+    },
+    Case {
+        fault: "grouped-call",
+        before: &[],
+        sql: "SELECT k, sum(sum(n)) OVER (ORDER BY k) FROM a GROUP BY k",
+        postgres: Ok(&["1|50", "2|60", "9|65"]),
+    },
+    Case {
+        fault: "grouped-call",
+        before: &[],
+        sql: "SELECT k, bit_or(n) FROM a GROUP BY k",
+        postgres: Ok(&["1|30", "2|10", "9|5"]),
+    },
+    Case {
+        fault: "grouped-call",
+        before: &[],
+        sql: "SELECT k, string_agg(name, ',' ORDER BY id) FROM b GROUP BY k",
+        postgres: Ok(&["1|b2,b3", "2|b1"]),
+    },
+    Case {
+        fault: "grouped-call",
+        before: &[],
+        sql: "SELECT k, count(*) FROM a GROUP BY k HAVING bit_or(n) > 20",
+        postgres: Ok(&["1|2"]),
+    },
+    Case {
+        fault: "grouped-call",
+        before: &[],
+        sql: "SELECT k, abs(k) FROM a GROUP BY k",
+        postgres: Ok(&["1|1", "2|2", "9|9"]),
+    },
+    Case {
+        fault: "grouped-call",
+        before: &[],
+        sql: "SELECT k, abs(n) FROM a GROUP BY k",
+        postgres: Err("42803"),
+    },
+    Case {
         fault: "unread-clause",
         before: &[],
         sql: "SELECT id FROM a TABLESAMPLE SYSTEM (0)",
