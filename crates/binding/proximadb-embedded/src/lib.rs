@@ -5272,11 +5272,19 @@ impl EmbeddedProximaDB {
     fn embedded_trace_to_proto(
         trace: EmbeddedTraceSpan,
     ) -> proximadb::proto::proximadb_v1::TraceData {
-        let attributes = trace
+        let mut attributes: std::collections::HashMap<_, _> = trace
             .attributes
             .into_iter()
             .map(|(key, value)| (key, Self::json_to_sql_value(&value)))
             .collect();
+        // A span has no field for its service on the wire: it is the attribute `service.name`, and
+        // `proto_trace_to_embedded` and the search by service read it there.
+        if let Some(service) = trace.service.filter(|name| !name.is_empty()) {
+            attributes.insert(
+                "service.name".to_string(),
+                Self::json_to_sql_value(&serde_json::Value::String(service)),
+            );
+        }
         let status = Some(proximadb::proto::proximadb_v1::SpanStatus {
             code: Self::span_status_code_from_string(&trace.status_code),
             message: trace.status_message.filter(|msg| !msg.is_empty()),
