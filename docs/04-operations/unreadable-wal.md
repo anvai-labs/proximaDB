@@ -49,7 +49,8 @@ A checksum that does not match, a truncated file and records that cannot be deco
 damage.
 
 A file that a killed server left cut off, from a version before 0.8.1, is one of these files: it
-is not removed for you. Its write was not answered. From 0.8.1 a batch file appears under its
+is not removed for you. Its write was not answered, but nothing in the file tells it from an
+answered write that was damaged later: treat it as acknowledged. From 0.8.1 a batch file appears under its
 name whole or not at all.
 
 ## What you may do

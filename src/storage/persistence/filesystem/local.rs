@@ -314,7 +314,14 @@ async fn link_as_new(
     link: impl AsyncFnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     match link(staged, path).await {
-        Ok(()) => fs::remove_file(staged).await,
+        Ok(()) => {
+            // The file is whole under its name: failing now would refuse a write that the
+            // next start replays. A start removes what is left staged.
+            if let Err(error) = fs::remove_file(staged).await {
+                warn!(path = %staged.display(), %error, "Failed to remove staged file");
+            }
+            Ok(())
+        }
         Err(error) if links_are_refused(&error) => {
             if fs::try_exists(path).await? {
                 return Err(std::io::ErrorKind::AlreadyExists.into());
@@ -432,10 +439,12 @@ impl LocalFileSystem {
                 .and_then(|name| name.strip_suffix(".tmp"))
                 .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
             if own {
-                fs::remove_file(entry.path())
-                    .await
-                    .map_err(FilesystemError::Io)?;
-                removed += 1;
+                match fs::remove_file(entry.path()).await {
+                    Ok(()) => removed += 1,
+                    Err(error) => {
+                        warn!(path = %entry.path().display(), %error, "Failed to remove staged file");
+                    }
+                }
             }
         }
         Ok(removed)
