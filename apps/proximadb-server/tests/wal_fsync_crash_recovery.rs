@@ -83,7 +83,7 @@ enable_mmap = false
 write_buffer_directory = "{root}/wal"
 enable_wal = true
 sync_mode = "PerBatch"
-{manifest}
+
 [storage.sst_config]
 data_directory = "{root}/collections"
 mmap_enabled = false
@@ -99,17 +99,9 @@ unified_mode = false
 metrics_enabled = false
 log_level = "info"
 "#,
-        data_dir.display(),
-        manifest = setting_beside(path, "manifest")
-            .map(|url| format!("global_manifest_url = \"{url}\"\n"))
-            .unwrap_or_default(),
+        data_dir.display()
     );
     std::fs::write(path, config).expect("write process config");
-}
-
-/// A setting one test gives its server, in a file beside the configuration.
-fn setting_beside(config_path: &Path, name: &str) -> Option<String> {
-    std::fs::read_to_string(config_path.with_extension(name)).ok()
 }
 
 struct ServerProcess {
@@ -124,6 +116,13 @@ fn server_command(config_path: &Path) -> Command {
         .arg("--config")
         .arg(config_path)
         .env("RUST_LOG", "info");
+    // One test names a manifest location, in the log's table of the configuration.
+    if let Some(url) = setting_beside(config_path, "manifest") {
+        let line = format!("global_manifest_url = \"{url}\"\n[storage.sst_config]");
+        let config = std::fs::read_to_string(config_path).expect("read process config");
+        let config = config.replace("[storage.sst_config]", &line);
+        std::fs::write(config_path, config).expect("write process config");
+    }
     if let Some(folder) = setting_beside(config_path, "waldir") {
         command.env("PROXIMADB_WAL_LOCAL_DIR", folder);
     }
@@ -780,6 +779,11 @@ async fn a_damaged_shared_log_stops_the_start() -> anyhow::Result<()> {
             .graceful()?;
     }
     Ok(())
+}
+
+/// A setting one test gives its server, in a file beside the configuration.
+fn setting_beside(config_path: &Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(config_path.with_extension(name)).ok()
 }
 
 /// The ids of `ids` that the server answers for.
