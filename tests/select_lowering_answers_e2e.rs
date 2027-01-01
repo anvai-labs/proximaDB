@@ -435,6 +435,42 @@ const CASES: &[Case] = &[
         sql: "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM a AS x WHERE x.k = a.k AND x.id <> a.id)",
         postgres: Ok(&["1", "2"]),
     },
+    Case {
+        fault: "unread-clause",
+        before: &[],
+        sql: "SELECT id FROM a TABLESAMPLE SYSTEM (0)",
+        postgres: Ok(&[]),
+    },
+    Case {
+        fault: "unread-clause",
+        before: &[],
+        sql: "SELECT count(*) FROM a TABLESAMPLE SYSTEM (0)",
+        postgres: Ok(&["0"]),
+    },
+    Case {
+        fault: "unread-clause",
+        before: &[],
+        sql: "SELECT TOP 1 id FROM a",
+        postgres: Err("42601"),
+    },
+    Case {
+        fault: "unread-clause",
+        before: &[],
+        sql: "SELECT TOP 1 k, count(*) FROM a GROUP BY k",
+        postgres: Err("42601"),
+    },
+    Case {
+        fault: "unread-clause",
+        before: &[],
+        sql: "SELECT id FROM a QUALIFY row_number() OVER (ORDER BY id) = 1",
+        postgres: Err("42601"),
+    },
+    Case {
+        fault: "unread-clause",
+        before: &[],
+        sql: "SELECT k, count(*) FROM a GROUP BY k QUALIFY count(*) > 1",
+        postgres: Err("42601"),
+    },
 ];
 
 /// Statements that PostgreSQL refuses and this server answers on purpose.
