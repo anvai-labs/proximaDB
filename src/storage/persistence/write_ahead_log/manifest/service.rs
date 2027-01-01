@@ -1568,7 +1568,7 @@ mod barrier_tests {
             // land with distinct LSN ranges and the watermark can strand the
             // oldest one (append_async may coalesce all three into a single
             // segment, which then legitimately cannot be reclaimed).
-            for id in ["b1", "b2", "b3"] {
+            for id in ["b0", "b1", "b2", "b3"] {
                 service.append_sync(mk_entry(id)).await.expect("append");
             }
             // Flush b1 and b2 (their .bcwal files don't exist; deletion of
@@ -1610,16 +1610,20 @@ mod barrier_tests {
         // still-active entry — never a duplicate or a resurrected flushed one.
         let reopened = service_for(&fs_factory, &wal_url).await;
         let entries = reopened.get_collection_entries("c1").await;
+        assert!(
+            entries.iter().any(|e| e.batch_id == "b0"),
+            "the active entry below the watermark is gone after restart: {entries:?}"
+        );
         let active: Vec<_> = entries
             .iter()
             .filter(|e| e.status == WalEntryStatus::Active)
             .collect();
         assert_eq!(
             active.len(),
-            1,
-            "exactly b3 must survive as active: {entries:?}"
+            2,
+            "b0 and b3 must survive as active: {entries:?}"
         );
-        assert_eq!(active[0].batch_id, "b3");
+        assert_eq!(active[1].batch_id, "b3");
         assert!(
             !entries.iter().any(|e| e.batch_id == "b1"),
             "b1 (below the watermark) must stay reaped after restart: {entries:?}"
@@ -1630,6 +1634,27 @@ mod barrier_tests {
                 "no duplicate {id} after reap+restart: {entries:?}"
             );
         }
+
+        // The kept segment goes once its last active entry is flushed.
+        let before = count_segments(temp_dir.path());
+        reopened
+            .mark_flushed_and_delete_files(&["b0".to_string()])
+            .await
+            .expect("flush b0");
+        reopened.create_checkpoint().await.expect("checkpoint");
+        reopened
+            .cleanup_checkpointed_entries()
+            .await
+            .expect("cleanup");
+        assert!(count_segments(temp_dir.path()) < before);
+        let last = service_for(&fs_factory, &wal_url).await;
+        let entries = last.get_collection_entries("c1").await;
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.status == WalEntryStatus::Active && e.batch_id == "b0"),
+            "{entries:?}"
+        );
     }
 }
 

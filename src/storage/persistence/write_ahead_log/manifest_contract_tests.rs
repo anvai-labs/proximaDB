@@ -576,22 +576,41 @@ async fn an_entry_whose_segment_was_not_synced_is_not_answered_as_written() -> R
     Ok(())
 }
 
-/// Entries whose segment name another writer holds are not in the manifest, so the
-/// service does not go on showing them.
+/// A log file that was acknowledged is named by an entry until its flush removes it, also
+/// when another writer holds the name of the segment that was to hold the entry.
 #[tokio::test]
-async fn entries_refused_for_a_taken_name_are_not_kept_in_memory() -> Result<()> {
+async fn an_entry_refused_for_a_taken_name_is_written_under_another() -> Result<()> {
     let fixture = Fixture::new().await?;
     let manifest = fixture.open().await?;
     let key = manifest_segment_url(WAL, 1, 1);
-    fixture.seed(&key, &active_entry(1))?;
+    let others = fixture.seed(&key, &active_entry(1))?;
+    let entry = active_entry(1);
+    let batch = entry.batch_id.clone();
+    let log_file = format!("{WAL}/{}", entry.file_path);
+    fixture
+        .store
+        .inner
+        .put_unrecorded(&log_file, b"rows".to_vec());
 
+    let answer = manifest.append_sync(entry).await;
     manifest
-        .append_sync(active_entry(1))
-        .await
-        .expect_err("the name holds other entries");
+        .mark_flushed_and_delete_files(std::slice::from_ref(&batch))
+        .await?;
 
-    let held = manifest.get_all_entries().await;
-    assert!(held.is_empty(), "entries that are in no segment: {held:?}");
+    assert_eq!(
+        fixture.store.inner.object(&log_file),
+        None,
+        "the flushed batch's file stays, with nothing that says it was flushed"
+    );
+    answer?;
+    let entries = fixture.open().await?.get_all_entries().await;
+    assert!(
+        entries
+            .iter()
+            .any(|held| held.batch_id == batch && held.status == WalEntryStatus::Flushed),
+        "{entries:?}"
+    );
+    assert_eq!(fixture.store.inner.object(&key), Some(others));
     Ok(())
 }
 
