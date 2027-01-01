@@ -1,7 +1,7 @@
 use crate::core::{StorageConfig, String, VectorId};
 #[cfg(feature = "axis")]
 use crate::index::{AxisConfig, AxisManager};
-use crate::storage::persistence::write_ahead_log::{WALConfig, WriteAheadLogManager};
+use crate::storage::persistence::write_ahead_log::{WALConfig, WalContext, WriteAheadLogManager};
 use crate::storage::{
     engines::sst::{Compaction, SstEngine},
     persistence::disk_manager::DiskManager,
@@ -26,6 +26,9 @@ pub struct StorageEngine {
     #[allow(dead_code)]
     disk_manager: Arc<DiskManager>,
     write_ahead_log_manager: Arc<WriteAheadLogManager>,
+    /// The log state of this engine (TD-EMB-4): what its managers, its recovery and its
+    /// flushes share. No other engine has it.
+    wal_context: Arc<WalContext>,
     #[cfg(feature = "axis")]
     axis_index_manager: Arc<AxisManager>,
     #[cfg(feature = "axis")]
@@ -68,11 +71,23 @@ impl StorageEngine {
     pub async fn new_without_collection_service(
         config: StorageConfig,
     ) -> crate::storage::Result<Self> {
-        Self::new_internal(config).await
+        Self::new_internal(config, Arc::new(WalContext::new())).await
+    }
+
+    /// Create the engine around the log state `wal_context`: for an open that made the
+    /// context first and handed it to the engine's other parts (TD-EMB-4).
+    pub async fn new_with_wal_context(
+        config: StorageConfig,
+        wal_context: Arc<WalContext>,
+    ) -> crate::storage::Result<Self> {
+        Self::new_internal(config, wal_context).await
     }
 
     /// Internal constructor used by both public constructors
-    async fn new_internal(config: StorageConfig) -> crate::storage::Result<Self> {
+    async fn new_internal(
+        config: StorageConfig,
+        wal_context: Arc<WalContext>,
+    ) -> crate::storage::Result<Self> {
         // Extract data directories from storage locations
         let data_dirs: Vec<PathBuf> = config
             .storage_locations
@@ -131,6 +146,7 @@ impl StorageEngine {
         let write_ahead_log_manager = Arc::new(
             WriteAheadLogManager::create_with_batch_factory(
                 wal_config.strategy_type,
+                Arc::clone(&wal_context),
                 wal_config,
                 filesystem.clone(),
             )
@@ -188,12 +204,19 @@ impl StorageEngine {
                     "canonical SST storage did not initialize compaction".to_string(),
                 )
             })?;
+        // The SST engine's compaction and staging read a collection's owner and its schema
+        // fingerprint through the log state of THIS engine (TD-EMB-4).
+        compaction_manager.set_wal_context(Arc::clone(&wal_context));
+        canonical_sst_storage
+            .atomic_coordinator()
+            .set_wal_context(Arc::clone(&wal_context));
 
         Ok(Self {
             config,
             canonical_sst_storage,
             disk_manager,
             write_ahead_log_manager,
+            wal_context,
             #[cfg(feature = "axis")]
             axis_index_manager,
             #[cfg(feature = "axis")]
@@ -268,11 +291,13 @@ impl StorageEngine {
             flush_policy,
             self.axis_runtime_enabled
                 .then(|| self.axis_index_manager.clone()),
+            Arc::clone(&self.wal_context),
             self.storage_write_fence.clone(),
         );
         #[cfg(not(feature = "axis"))]
         crate::storage::auto_flush_driver::AutoFlushDriver::spawn(
             flush_policy,
+            Arc::clone(&self.wal_context),
             self.storage_write_fence.clone(),
         );
 
@@ -308,10 +333,13 @@ impl StorageEngine {
             }
         }
 
-        // STEP 1b: Reap the global WAL manifest after the final flush — the
+        // STEP 1b: Reap the WAL manifest of this engine after the final flush — the
         // driver may never tick again, so this is what actually reclaims the
         // manifest files of an embedded run's last flush.
-        crate::storage::auto_flush_driver::AutoFlushDriver::reap_manifest_segments().await;
+        crate::storage::auto_flush_driver::AutoFlushDriver::reap_manifest_segments(
+            self.wal_context(),
+        )
+        .await;
 
         // STEP 2: Stop compaction manager (stop() is &self; no Arc::get_mut
         // needed — the workers hold clones but stop signals via shutdown_signal).
@@ -336,13 +364,8 @@ impl StorageEngine {
     ) -> crate::storage::Result<
         crate::storage::persistence::write_ahead_log::flush_coordinator::FlushAllResult,
     > {
-        use crate::storage::flush_materializer::{
-            flush_plan_from_collection_meta, materialize_collection,
-        };
+        use crate::storage::flush_materializer::materialize_collection;
         use crate::storage::persistence::write_ahead_log::flush_coordinator::FlushAllResult;
-        use crate::storage::persistence::write_ahead_log::{
-            get_global_write_buffer_behavior, list_collections_from_catalog,
-        };
 
         let empty_result = FlushAllResult {
             collections_flushed: 0,
@@ -353,7 +376,7 @@ impl StorageEngine {
 
         // The global write buffer is the source of unflushed batches (the SAME
         // singleton the embedded path drains). Absent ⇒ nothing to flush.
-        let write_buffer = match get_global_write_buffer_behavior() {
+        let write_buffer = match self.wal_context.write_buffer() {
             Some(wb) => wb,
             None => {
                 tracing::info!(
@@ -379,7 +402,7 @@ impl StorageEngine {
         // dimension / on-disk path / owning tenant. This is what the old throwaway
         // coordinator lacked (TD-163) — without it the engine could not be resolved
         // and the shutdown flush silently materialized nothing.
-        let catalog = list_collections_from_catalog().await;
+        let catalog = self.wal_context.list_collections_from_catalog().await;
 
         let mut collections_flushed = 0usize;
         let mut total_vectors_flushed = 0u64;
@@ -397,11 +420,8 @@ impl StorageEngine {
                 continue;
             };
 
-            let plan = match flush_plan_from_collection_meta(
-                &meta.collection,
-                Some(meta.properties.clone()),
-            ) {
-                Ok(plan) => plan.with_schema_fingerprint(meta.schema_fingerprint),
+            let plan = match meta.flush_plan() {
+                Ok(plan) => plan,
                 Err(error) => {
                     tracing::warn!(
                         collection_id,
@@ -429,6 +449,7 @@ impl StorageEngine {
             #[cfg(not(feature = "axis"))]
             let axis_arg: Option<&()> = None;
             match materialize_collection(
+                self.wal_context(),
                 &write_buffer,
                 &plan,
                 self.storage_write_fence.as_ref(),
@@ -489,6 +510,12 @@ impl StorageEngine {
     /// Get WAL manager for sharing between services
     pub fn write_ahead_log_manager(&self) -> Arc<WriteAheadLogManager> {
         self.write_ahead_log_manager.clone()
+    }
+
+    /// The log state of this engine (TD-EMB-4): what its managers, its recovery and its
+    /// flushes share. No other engine has it.
+    pub fn wal_context(&self) -> &Arc<WalContext> {
+        &self.wal_context
     }
 
     /// Write a vector to storage through WAL → memtable → flush pipeline
@@ -740,12 +767,13 @@ impl StorageEngine {
         tracing::info!("🔍 STORAGE_ENGINE: Loading collections from catalog");
 
         // Get collections from the catalog (sole authority for metadata).
-        let collections =
-            crate::storage::persistence::write_ahead_log::list_collections_from_catalog()
-                .await
-                .into_iter()
-                .map(|meta| meta.collection)
-                .collect::<Vec<_>>();
+        let collections = self
+            .wal_context
+            .list_collections_from_catalog()
+            .await
+            .into_iter()
+            .map(|meta| meta.collection)
+            .collect::<Vec<_>>();
         tracing::info!("📋 Found {} collections in catalog", collections.len());
 
         if collections.is_empty() {

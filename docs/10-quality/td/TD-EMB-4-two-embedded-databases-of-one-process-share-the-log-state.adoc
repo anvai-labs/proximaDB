@@ -5,10 +5,10 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open (2026-12-28).** The fix is decided and comes first in the release after 0.8.1; until then the limit below holds.
-| Priority | **HIGH**: rows that `insert` acknowledged are in another database's folder at the next start.
-| Component | `src/storage/persistence/write_ahead_log/mod.rs` (`GLOBAL_CATALOG`, `WAL_MANAGER_REGISTRY`, `GLOBAL_WRITE_BUFFER_BEHAVIOR`), `crates/binding/proximadb-embedded/src/lib.rs`
-| Relates to | TD-WAL-2 (one log for every kind of data), TD-WAL-7
+| Status | **Resolved (2026-12-28).** The catalog slot, the log managers and the write buffer belong to each engine since the change that closes this entry; its tests are the three named below. The manifest of the log folder is the same fault by one more step and belongs to the engine since the same change: TD-EMB-5.
+| Priority | HIGH: rows that `insert` acknowledged were in another database's folder at the next start.
+| Component | `WalContext` in `src/storage/persistence/write_ahead_log/mod.rs`; `crates/binding/proximadb-embedded/src/lib.rs`
+| Relates to | TD-WAL-2 (one log for every kind of data), TD-WAL-7, TD-EMB-5
 |===
 
 == Observed
@@ -16,30 +16,60 @@
 One process, two databases `v` and `w` of the embedded library on folders of their own, both open.
 Two vectors inserted into each, all four acknowledged. While both are open, `v` reads the four.
 After the process is killed, `v` has none and `w` has all four, under the ids of `v` (sst, helix and
-nova). Test: `two_databases_of_one_process_keep_their_own_vectors`, ignored until the fix.
+nova). Test: `two_databases_of_one_process_keep_their_own_vectors`, in
+`crates/binding/proximadb-embedded/tests/embedded_unflushed_rows_e2e.rs`, red before the fix.
 
 == Cause
 
-The engine keeps three things for the whole process, not for each database: the catalog slot, the log
-managers and the write-buffer settings. Every open of the embedded library resets them and sets them to
-the database being opened (`crates/binding/proximadb-embedded/src/lib.rs`, the block whose comment calls
-itself "an unsafe workaround for a design limitation"). The database opened first goes on writing through
-them, into the second one's log.
+The engine kept three things for the whole process, not for each database: the catalog slot, the log
+managers and the write-buffer settings. Every open of the embedded library reset them and set them to
+the database being opened (a block in `crates/binding/proximadb-embedded/src/lib.rs` whose comment
+called itself "an unsafe workaround for a design limitation"). The database opened first went on
+writing through them, into the second one's log.
 
 == Fix
 
-One typed path. The three, and the counter of flushes in flight, become part of each engine instance: a
-`WalContext` made when the `StorageEngine` is made and handed to the log module, held by every log
-manager, the recovery manager, the flush driver and the embedded database. The module's free functions
-that read a static become its methods. The block that resets the statics is deleted, and
-`reset_global_wal_state_for_tests` with it. About 20 places inside the module and about 55 outside it, in
-17 files. The server sets the three once at boot, so its restart suites run with the change.
+One typed path. `WalContext`, in `write_ahead_log/mod.rs`, holds the catalog slot, the write buffer,
+the managers and the counter of flushes in flight of ONE engine:
 
-Tests, red before the fix: the test above; the same after a clean stop of both; a database keeps its rows
-while another is opened, written to and closed.
+* The server makes it once, at boot (`ProximaDB::new`), and hands it to its shared services and to
+  the storage engine (`StorageEngine::new_with_wal_context`). It sets the catalog on it once.
+* The embedded library makes it once, at each open (`init_services`), and keeps it on the database
+  (`EmbeddedProximaDB::wal_context`).
+* Every log manager holds the context of its engine and offers it (`WriteAheadLogManager::wal_context`).
+  A manager made outside the module is given one explicitly: by the code that owns the engine, or a
+  fresh one in a test. A manager without one cannot be made.
+* The recovery manager, the flush driver and the catalog path resolver are handed it. The SST engine's
+  compaction and the staging coordinator read through it once the engine that made them says which one
+  is theirs (`set_wal_context`).
+* The module's free functions that read a static became its methods.
 
-== The limit until then
+The block that reset the statics is deleted, and `reset_global_wal_state_for_tests` with it. No
+`static` of `write_ahead_log/mod.rs` holds the state of a database any more.
 
-In the Rust library and in the native Python wheel `proximadb_embedded`, keep one database open in a
-process at a time. The package `proximadb_sdk` starts a server process for each object, so two of its
-objects cannot meet this.
+== Tests
+
+Each on sst, helix and nova, red before the fix, in
+`crates/binding/proximadb-embedded/tests/embedded_unflushed_rows_e2e.rs`:
+
+* `two_databases_of_one_process_keep_their_own_vectors`: the test above, after the process was killed;
+* `two_databases_of_one_process_keep_their_own_vectors_after_a_clean_stop`: the same after both were
+  closed;
+* `a_database_keeps_its_rows_while_another_opens_and_closes`: a database stays open while another is
+  opened, written to and closed; its next write lands in its own folder;
+* `each_database_s_manifest_speaks_of_its_own_batches`: two databases open, one of them flushing; the
+  manifest of each names its own batches only, and each keeps its rows and its files (TD-EMB-5).
+
+The server sets the three once at boot, so its restart suites run with the change.
+
+== Not covered here
+
+* By reading: the AXIS index manager is kept for the whole process as well (`set_global_axis_manager`,
+  `set_sst_axis_manager`), with the feature `axis`.
+* The engines that flush are kept for the whole process too, and the embedded library's are given
+  no log state: TD-EMB-8.
+* By reading: `WalContext` and the pool of managers it holds refer to each other strongly
+  (`get_manager_for_collection`, which no production code calls); the first caller would keep the
+  context alive after `close`.
+* By reading: `MetadataWriteAheadLog` makes a private log state with no catalog and no manifest;
+  nothing calls it.

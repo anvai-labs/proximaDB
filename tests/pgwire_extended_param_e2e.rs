@@ -12,7 +12,8 @@
 //! execute without a protocol error. (The simple-query path is covered by
 //! `mem0_pgwire_filter_e2e`.)
 //!
-//! One ProximaDB boot per process (global WAL manifest is a set-once singleton).
+//! One ProximaDB boot per process (each boot makes its own WAL manifest since
+//! TD-EMB-5; one boot keeps the file simple).
 
 use std::time::Duration;
 

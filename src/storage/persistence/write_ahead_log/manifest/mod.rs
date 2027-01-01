@@ -1,34 +1,33 @@
-//! Global WAL Manifest System
+//! WAL Manifest
 //!
 //! Unified manifest module providing centralized tracking of WAL files across all collections.
 //!
 //! ## Architecture
 //!
-//! - **Global Manifest**: Single source of truth for all WAL files
+//! - **Manifest**: Single source of truth for the WAL files of one engine
 //! - **Global LSN**: Monotonic sequence number across all collections
-//! - **Singleton Service**: High-performance write-behind queue
+//! - **Service**: One per engine, made at its open (TD-EMB-5), with a write-behind queue
 //! - **Crash Safety**: Write-ahead staging and atomic updates
 //!
 //! ## Usage
 //!
 //! ```rust,ignore
-//! use proximadb::storage::persistence::write_ahead_log::manifest;
+//! use proximadb::storage::persistence::write_ahead_log::WalContext;
 //!
-//! // Initialize during server startup
-//! manifest::init(&wal_config).await?;
+//! // Initialize during the open of an engine
+//! let service = wal_context.init_manifest(&wal_config).await?;
 //!
 //! // Append entry asynchronously
-//! manifest::append_async(entry).await?;
+//! service.append_async(entry).await?;
 //!
 //! // Get entries for recovery
-//! let entries = manifest::get_active_entries().await;
+//! let entries = service.get_active_entries().await;
 //! ```
 
 /// Bridge from `GlobalManifestEntry` to the catalog-crate
 /// `ManifestEntryRef` consumed by the DR restore-readiness checker.
 pub mod dr_bridge;
 mod service;
-mod singleton;
 mod types;
 
 // Re-export all public types and functions
@@ -37,24 +36,47 @@ pub use service::{
     WalCursorLsnSource, global_checkpoint_url, global_manifest_log_url, manifest_segment_url,
     parse_global_manifest_key,
 };
-pub use singleton::{
-    // Convenience functions
-    append_async,
-    append_sync,
-    cleanup_checkpointed,
-    create_checkpoint,
-    get_active_entries,
-    get_all_entries,
-    get_collection_entries,
-    get_or_init,
-    get_service,
-    init,
-    mark_flushed,
-    mark_flushed_and_delete_files,
-    reset,
-    shutdown,
-};
 pub use types::{
     CheckpointCollectionState, GlobalCheckpoint, GlobalLsnAllocator, GlobalManifestEntry,
     WalEntryStatus,
 };
+
+use anyhow::{Context as _, Result};
+use std::sync::Arc;
+
+use super::config::WALConfig;
+
+/// Make the manifest of the log folder that `config` names. The manifest holds no rows: it
+/// says which batch files were written to the collections' storage, or rolled back, and must
+/// not be written again. One engine has one (`WalContext::init_manifest` makes it there); it
+/// reads what earlier runs of that engine wrote in the folder.
+pub async fn open(config: &WALConfig) -> Result<Arc<GlobalManifestService>> {
+    let wal_base_url = if let Some(explicit_url) = &config.global_manifest_url {
+        tracing::debug!("Using explicit global manifest location: {}", explicit_url);
+        explicit_url.clone()
+    } else {
+        // Fallback: first data directory + /wal
+        let primary_disk = config
+            .multi_disk
+            .data_directories
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "file://./data".to_string());
+        let url = format!("{}/wal", primary_disk.trim_end_matches('/'));
+        tracing::debug!("Using default manifest location (primary disk): {}", url);
+        url
+    };
+
+    let filesystem_factory = Arc::new(
+        crate::storage::persistence::filesystem::FilesystemFactory::create_default()
+            .await
+            .context("Failed to create filesystem factory")?,
+    );
+
+    GlobalManifestService::new(
+        GlobalManifestServiceConfig::default(),
+        filesystem_factory,
+        wal_base_url,
+    )
+    .await
+}

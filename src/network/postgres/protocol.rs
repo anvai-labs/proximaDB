@@ -5153,6 +5153,8 @@ impl PostgresProtocol {
             true,
             Some(namespace.as_str()),
             olap_cache.as_deref(),
+            // The manifest of the engine whose vector service this protocol holds.
+            Some(self.vector_ops.write_ahead_log_manager().wal_context()),
             &mut projection,
         )
         .await

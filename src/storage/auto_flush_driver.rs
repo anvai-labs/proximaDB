@@ -45,14 +45,16 @@ use tokio::sync::RwLock;
 use crate::index::AxisManager;
 use crate::metrics::wal_flush_metrics;
 use crate::storage::flush_materializer::materialize_collection;
+use crate::storage::persistence::write_ahead_log::WalContext;
 use crate::storage::persistence::write_ahead_log::flush_policy::FlushPolicy;
-use crate::storage::persistence::write_ahead_log::get_global_write_buffer_behavior;
 use crate::storage::write_fence::StorageWriteFence;
 
 /// Background driver that materializes unflushed memtable data to SST on the
 /// ADR-069 flush policy.
 pub struct AutoFlushDriver {
     policy: FlushPolicy,
+    /// The log state of the engine this driver flushes for (TD-EMB-4).
+    wal_context: Arc<WalContext>,
     #[cfg(feature = "axis")]
     axis_index_manager: Option<Arc<AxisManager>>,
     /// A6 storage-write fence (default-OFF). Captured at spawn time; on the live
@@ -76,6 +78,7 @@ impl AutoFlushDriver {
     pub fn spawn(
         policy: FlushPolicy,
         #[cfg(feature = "axis")] axis_index_manager: Option<Arc<AxisManager>>,
+        wal_context: Arc<WalContext>,
         storage_write_fence: Option<Arc<dyn StorageWriteFence>>,
     ) {
         if !policy.needs_scheduler() {
@@ -86,6 +89,7 @@ impl AutoFlushDriver {
             policy,
             #[cfg(feature = "axis")]
             axis_index_manager,
+            wal_context,
             storage_write_fence,
             flush_clock: Arc::new(RwLock::new(HashMap::new())),
             reported_unresolved: Arc::new(RwLock::new(HashSet::new())),
@@ -128,7 +132,7 @@ impl AutoFlushDriver {
 
     /// One evaluation+flush pass over all collections with unflushed data.
     async fn tick(&self) {
-        let Some(write_buffer) = get_global_write_buffer_behavior() else {
+        let Some(write_buffer) = self.wal_context.write_buffer() else {
             return;
         };
         let collections = write_buffer.list_collections_with_unflushed_data().await;
@@ -176,17 +180,16 @@ impl AutoFlushDriver {
             // error) instead of spinning silently at WARN: a permanently
             // unflushable collection is a durability incident (its unflushed
             // window grows without bound).
-            let resolved_fallback = match crate::storage::persistence::write_ahead_log::resolve_collection_meta_by_id_from_catalog(
-                collection_id,
-            )
-            .await
+            let resolved_fallback = match self
+                .wal_context
+                .resolve_collection_meta_by_id_from_catalog(collection_id)
+                .await
             {
                 Some(meta) => Some(meta),
                 None => {
-                    crate::storage::persistence::write_ahead_log::resolve_collection_meta_from_catalog(
-                        collection_id,
-                    )
-                    .await
+                    self.wal_context
+                        .resolve_collection_meta_from_catalog(collection_id)
+                        .await
                 }
             };
             let Some(meta) = resolved_fallback.as_ref() else {
@@ -230,6 +233,7 @@ impl AutoFlushDriver {
             // its per-collection gate collapses overlap with inline/shutdown
             // triggers.
             let task_write_buffer = write_buffer.clone();
+            let task_wal_context = Arc::clone(&self.wal_context);
             #[cfg(feature = "axis")]
             let task_axis = self.axis_index_manager.clone();
             let task_fence = self.storage_write_fence.clone();
@@ -241,6 +245,7 @@ impl AutoFlushDriver {
                 #[cfg(not(feature = "axis"))]
                 let axis_arg: Option<&()> = None;
                 let result = materialize_collection(
+                    &task_wal_context,
                     &task_write_buffer,
                     &plan,
                     task_fence.as_ref(),
@@ -313,11 +318,11 @@ impl AutoFlushDriver {
         }
 
         if any_flush_succeeded {
-            Self::reap_manifest_segments().await;
+            Self::reap_manifest_segments(&self.wal_context).await;
         }
     }
 
-    /// Checkpoint the global WAL manifest and reap fully-flushed segments.
+    /// Checkpoint this engine's WAL manifest and reap fully-flushed segments.
     ///
     /// The manifest writes one `manifest_*.jsonl` file per append AND per
     /// status update, and its reaper previously had NO production caller —
@@ -326,10 +331,12 @@ impl AutoFlushDriver {
     /// ingest). Running checkpoint+cleanup once per tick that completed at
     /// least one flush bounds the directory to roughly one flush-interval
     /// of files. Best-effort: reaping must never fail the flush tick.
-    pub(crate) async fn reap_manifest_segments() {
-        use crate::storage::persistence::write_ahead_log::manifest as manifest_singleton;
-        match manifest_singleton::create_checkpoint().await {
-            Ok(_) => match manifest_singleton::cleanup_checkpointed().await {
+    pub(crate) async fn reap_manifest_segments(wal_context: &WalContext) {
+        let Some(service) = wal_context.manifest_service() else {
+            return;
+        };
+        match service.create_checkpoint().await {
+            Ok(_) => match service.cleanup_checkpointed_entries().await {
                 Ok(removed) if removed > 0 => {
                     tracing::info!(
                         "🧹 manifest reaper: removed {} checkpointed entries",

@@ -72,7 +72,6 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::cell::UnsafeCell;
 use std::sync::Arc;
 use tracing::{debug, info, trace, warn};
 
@@ -208,7 +207,7 @@ pub use crate::storage::trait_components::path_resolver::{
 // Re-export serialization module
 pub use serialization::{SerializationFormat, SerializerFactory, VectorBatchSerializer};
 
-// Re-export manifest module (unified global manifest)
+// Re-export manifest module (one manifest per engine)
 pub use manifest::{
     CheckpointCollectionState,
     GlobalCheckpoint,
@@ -219,10 +218,6 @@ pub use manifest::{
     GlobalManifestService,
     GlobalManifestServiceConfig,
     WalEntryStatus,
-    get_service as get_global_manifest,
-    // Singleton functions (convenience)
-    init as init_global_manifest,
-    shutdown as shutdown_global_manifest,
 };
 
 /// Modern WAL operation - binary payload for batch operations (Proto-first architecture)
@@ -380,7 +375,7 @@ pub struct FlushCompletionResult {
 ///
 /// This implements the optimal architecture where:
 /// - **WriteAheadLogManager per collection** - Each collection gets its own WriteAheadLogManager for isolation
-/// - **Shared global WALBehaviorWrapper** - Single singleton shared across all WalManagers
+/// - **Shared WALBehaviorWrapper** - One write buffer per engine (`WalContext`), shared by its WalManagers
 /// - **GlobalPartitionedMemtable** - Partitioned by collection, efficient shared access
 /// - **WriteAheadLogManagerRegistry** - Tracks which WriteAheadLogManager handles which collection (1:1 or 1:N mapping)
 /// - **Horizontal scaling constraint** - One collection handled by exactly one WriteAheadLogManager (never split)
@@ -417,8 +412,9 @@ pub struct WriteAheadLogManager {
     /// **Collections assigned to this WriteAheadLogManager with their storage locations**
     assigned_collections:
         Arc<tokio::sync::RwLock<std::collections::HashMap<String, CollectionAssignment>>>,
-    /// **SHARED REFERENCE**: Global WALBehaviorWrapper singleton shared across ALL WriteAheadLogManager instances
-    shared_wal_behavior: &'static GlobalWriteBufferBehaviorSingleton,
+    /// What this manager shares with the other managers, the recovery and the flushes of ITS
+    /// engine: the write buffer, the managers and the catalog (TD-EMB-4).
+    context: Arc<WalContext>,
     /// Strategy type for routing and serialization decisions
     strategy_type: config::WriteBufferStrategyType,
     /// Cached RecoveryManager instance - shared across registration and recovery
@@ -662,6 +658,7 @@ impl WriteAheadLogManagerRegistry {
     /// Get or assign WriteAheadLogManager for a collection using adaptive pool scaling
     pub async fn get_manager_for_collection(
         &self,
+        context: &Arc<WalContext>,
         collection_id: &str,
         strategy_type: crate::storage::persistence::write_ahead_log::config::WriteBufferStrategyType,
         config: &WALConfig,
@@ -685,11 +682,13 @@ impl WriteAheadLogManagerRegistry {
         }
 
         // Ensure initial pool exists
-        self.ensure_initial_pool(strategy_type, config, filesystem.clone())
+        self.ensure_initial_pool(context, strategy_type, config, filesystem.clone())
             .await?;
 
         // Find best manager for this collection using adaptive assignment
-        let target_manager_id = self.find_best_manager_for_collection(collection_id).await?;
+        let target_manager_id = self
+            .find_best_manager_for_collection(context, collection_id)
+            .await?;
 
         // Assign collection to the selected manager
         self.assign_collection_to_manager(collection_id, &target_manager_id)
@@ -714,6 +713,7 @@ impl WriteAheadLogManagerRegistry {
     /// Ensure initial pool of WalManagers exists
     async fn ensure_initial_pool(
         &self,
+        context: &Arc<WalContext>,
         _strategy_type: crate::storage::persistence::write_ahead_log::config::WriteBufferStrategyType,
         config: &WALConfig,
         _filesystem: Arc<crate::storage::persistence::filesystem::FilesystemFactory>,
@@ -738,7 +738,7 @@ impl WriteAheadLogManagerRegistry {
         for i in 0..self.pool_config.initial_pool_size {
             let manager_id = format!("write_buffer_manager_pool_{}", i + 1);
 
-            let entry = self.new_pool_entry(config, &manager_id).await?;
+            let entry = self.new_pool_entry(context, config, &manager_id).await?;
 
             pool.insert(manager_id.clone(), entry);
             tracing::debug!("➕ Created pool WriteAheadLogManager: {}", manager_id);
@@ -753,7 +753,11 @@ impl WriteAheadLogManagerRegistry {
 
     /// Find the best WriteAheadLogManager for a new collection based on workload
     /// Implements adaptive scaling: use existing managers first, then create new ones if needed
-    async fn find_best_manager_for_collection(&self, collection_id: &str) -> Result<String> {
+    async fn find_best_manager_for_collection(
+        &self,
+        context: &Arc<WalContext>,
+        collection_id: &str,
+    ) -> Result<String> {
         let pool = self.manager_pool.read().await;
 
         if pool.is_empty() {
@@ -763,7 +767,7 @@ impl WriteAheadLogManagerRegistry {
         // Check if we should create a new manager for better load distribution
         if self.should_create_new_manager(&pool).await? {
             drop(pool); // Release read lock before write lock
-            return self.create_additional_manager().await;
+            return self.create_additional_manager(context).await;
         }
 
         // Find manager with lowest load score from existing pool
@@ -848,11 +852,17 @@ impl WriteAheadLogManagerRegistry {
     /// by the initial-pool bootstrap and dynamic scaling below.
     async fn new_pool_entry(
         &self,
+        context: &Arc<WalContext>,
         config: &WALConfig,
         manager_id: &str,
     ) -> Result<WriteAheadLogManagerPoolEntry> {
         let manager = Arc::new(
-            WriteAheadLogManager::new_pool_manager(config.clone(), manager_id.to_string()).await?,
+            WriteAheadLogManager::new_pool_manager(
+                Arc::clone(context),
+                config.clone(),
+                manager_id.to_string(),
+            )
+            .await?,
         );
 
         Ok(WriteAheadLogManagerPoolEntry {
@@ -863,7 +873,7 @@ impl WriteAheadLogManagerRegistry {
     }
 
     /// Create an additional manager for dynamic scaling
-    async fn create_additional_manager(&self) -> Result<String> {
+    async fn create_additional_manager(&self, context: &Arc<WalContext>) -> Result<String> {
         let mut next_id = self.next_manager_id.lock().await;
         let manager_id = format!("write_buffer_manager_dynamic_{}", *next_id);
         *next_id += 1;
@@ -875,7 +885,9 @@ impl WriteAheadLogManagerRegistry {
         );
 
         // Use registry-level config for dynamic managers
-        let entry = self.new_pool_entry(&self.wal_config, &manager_id).await?;
+        let entry = self
+            .new_pool_entry(context, &self.wal_config, &manager_id)
+            .await?;
 
         // Add to pool
         {
@@ -966,125 +978,459 @@ impl Default for WriteAheadLogManagerRegistry {
     }
 }
 
-/// Minimal resettable wrapper around OnceLock to support tests that create multiple embedded instances.
-struct ResettableOnceLock<T> {
-    inner: UnsafeCell<std::sync::OnceLock<T>>,
-}
-
-impl<T> ResettableOnceLock<T> {
-    const fn new() -> Self {
-        Self {
-            inner: UnsafeCell::new(std::sync::OnceLock::new()),
-        }
-    }
-
-    fn get(&self) -> &std::sync::OnceLock<T> {
-        // Safety: OnceLock provides interior mutability; reset is gated by test-only API.
-        unsafe { &*self.inner.get() }
-    }
-
-    unsafe fn reset(&self) {
-        unsafe {
-            *self.inner.get() = std::sync::OnceLock::new();
-        }
-    }
-}
-
-unsafe impl<T: Send + Sync> Sync for ResettableOnceLock<T> {}
-
-/// Global WALBehaviorWrapper singleton for shared memtable access across all WriteAheadLogManager instances
-/// This is the key to efficient shared access - one memtable, many managers
-pub struct GlobalWriteBufferBehaviorSingleton {
-    /// The singleton WALBehaviorWrapper with GlobalPartitionedMemtable
-    wal_behavior: ResettableOnceLock<
+/// What the log of ONE engine needs from elsewhere (TD-EMB-4): the catalog it resolves
+/// collections from, the write buffer its managers write into, its managers, the flushes its
+/// size trigger started, and the manifest of its log folder (TD-EMB-5). It is made when the
+/// `StorageEngine` is made and handed to every manager and to the recovery of that engine.
+/// Nothing in it is shared between two engines, so two databases of one process keep their
+/// rows apart.
+pub struct WalContext {
+    /// The catalog WAL/recovery resolve collections from: the system of record. Set once at
+    /// the open of the engine (boot for the server, `new` for the embedded library), before
+    /// any WAL write or recovery.
+    catalog: tokio::sync::RwLock<Option<Arc<crate::catalog::CatalogManager>>>,
+    /// One write buffer for every manager of the engine: one memtable, many managers.
+    write_buffer: std::sync::OnceLock<
         Arc<crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper>,
     >,
+    /// Which manager of the engine handles which collection.
+    registry: std::sync::OnceLock<WriteAheadLogManagerRegistry>,
+    /// Materializations the size trigger started and nobody has waited for yet (TD-FLUSH-4).
+    /// One entry, the collection's id, for each of them.
+    inline_flushes_in_flight: std::sync::Mutex<Vec<String>>,
+    /// The manifest of this engine's log folder (TD-EMB-5): it says which batch files were
+    /// written to the collections' storage, or rolled back, and must not be written again.
+    /// It holds no rows. The open of the engine makes it, once.
+    manifest: std::sync::RwLock<Option<Arc<manifest::GlobalManifestService>>>,
+    /// Held while the manifest is being made, so that two opens of one engine make one.
+    manifest_opening: tokio::sync::Mutex<()>,
 }
 
-impl GlobalWriteBufferBehaviorSingleton {
-    /// Get or create the singleton WALBehaviorWrapper instance
-    pub fn get_or_init(
+impl std::fmt::Debug for WalContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalContext")
+            .field(
+                "catalog",
+                &self
+                    .catalog
+                    .try_read()
+                    .ok()
+                    .is_some_and(|slot| slot.is_some()),
+            )
+            .field("write_buffer", &self.write_buffer.get().is_some())
+            .field("registry", &self.registry.get().is_some())
+            .field(
+                "manifest",
+                &self
+                    .manifest
+                    .read()
+                    .map(|slot| slot.is_some())
+                    .unwrap_or(false),
+            )
+            .field("inline_flushes_in_flight", &self.inline_flushes_running())
+            .finish()
+    }
+}
+
+impl Default for WalContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The guard of one inline flush in flight (TD-FLUSH-4).
+pub struct InlineFlush<'a> {
+    context: &'a WalContext,
+    collection_id: String,
+}
+
+impl Drop for InlineFlush<'_> {
+    fn drop(&mut self) {
+        let mut running = self.context.inline_flush_list();
+        if let Some(mine) = running.iter().position(|id| *id == self.collection_id) {
+            running.swap_remove(mine);
+        }
+    }
+}
+
+impl WalContext {
+    /// An empty context: no catalog yet, no write buffer, no manager, no manifest.
+    pub fn new() -> Self {
+        Self {
+            catalog: tokio::sync::RwLock::new(None),
+            write_buffer: std::sync::OnceLock::new(),
+            registry: std::sync::OnceLock::new(),
+            inline_flushes_in_flight: std::sync::Mutex::default(),
+            manifest: std::sync::RwLock::new(None),
+            manifest_opening: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Set the catalog used for WAL/recovery collection resolution. Called once at the open
+    /// of the engine, before any WAL write or recovery.
+    pub async fn set_catalog(&self, catalog: Arc<crate::catalog::CatalogManager>) {
+        self.replace_catalog(Some(catalog)).await;
+        tracing::info!("✅ Catalog set for the WAL/recovery collection resolution of this engine");
+    }
+
+    /// Put `catalog` in the slot and give back the one it replaces: what the open does, and
+    /// what a test does that swaps the catalog of the code it drives.
+    pub(crate) async fn replace_catalog(
+        &self,
+        catalog: Option<Arc<crate::catalog::CatalogManager>>,
+    ) -> Option<Arc<crate::catalog::CatalogManager>> {
+        std::mem::replace(&mut *self.catalog.write().await, catalog)
+    }
+
+    /// The catalog of this engine, once its open has set it.
+    pub(crate) async fn catalog(&self) -> Option<Arc<crate::catalog::CatalogManager>> {
+        self.catalog.read().await.clone()
+    }
+
+    /// The write buffer of this engine once a manager of it was made; `None` before.
+    ///
+    /// This is used during graceful shutdown to access unflushed data and flush
+    /// all collections to their respective storage engines.
+    pub fn write_buffer(
+        &self,
+    ) -> Option<Arc<crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper>> {
+        self.write_buffer.get().cloned()
+    }
+
+    /// The write buffer of this engine, made from `config` by the first manager of it.
+    fn write_buffer_or_init(
         &self,
         config: &crate::storage::memtable::core::MemtableConfig,
     ) -> Arc<crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper> {
-        self.wal_behavior.get().get_or_init(|| {
-            tracing::info!("🎯 Creating SINGLETON WALBehaviorWrapper with GlobalPartitionedMemtable for all WriteAheadLogManager instances");
-            Arc::new(crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper::new(config.clone()))
-        }).clone()
+        self.write_buffer
+            .get_or_init(|| {
+                tracing::info!(
+                    "🎯 Creating the engine's WALBehaviorWrapper with GlobalPartitionedMemtable for all WriteAheadLogManager instances"
+                );
+                Arc::new(
+                    crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper::new(
+                        config.clone(),
+                    ),
+                )
+            })
+            .clone()
     }
-}
 
-/// Global singleton instance - shared across all WriteAheadLogManager instances
-static GLOBAL_WRITE_BUFFER_BEHAVIOR: GlobalWriteBufferBehaviorSingleton =
-    GlobalWriteBufferBehaviorSingleton {
-        wal_behavior: ResettableOnceLock::new(),
-    };
-
-/// Global registry instance for WriteAheadLogManager per collection architecture
-static WAL_MANAGER_REGISTRY: ResettableOnceLock<WriteAheadLogManagerRegistry> =
-    ResettableOnceLock::new();
-
-/// Internal helper to reset global singletons (tests/embedded only)
-pub unsafe fn reset_global_wal_state_for_tests() {
-    unsafe {
-        GLOBAL_CATALOG.reset();
-        GLOBAL_WRITE_BUFFER_BEHAVIOR.wal_behavior.reset();
-        WAL_MANAGER_REGISTRY.reset();
+    /// The managers of this engine and the collection each of them handles.
+    fn registry(&self) -> &WriteAheadLogManagerRegistry {
+        self.registry.get_or_init(|| {
+            tracing::info!(
+                "🎯 Initializing WriteAheadLogManager Registry for per-collection scaling"
+            );
+            WriteAheadLogManagerRegistry::new()
+        })
     }
-}
 
-/// Global catalog singleton — the sole read-authoritative source for collection
-/// metadata during WAL path resolution and recovery. When set, WAL/recovery
-/// resolve a collection's config + storage assignment straight from the catalog
-/// (the system-of-record).
-type GlobalCatalogValue = Arc<tokio::sync::RwLock<Option<Arc<crate::catalog::CatalogManager>>>>;
+    /// Make the manifest of this engine for the log folder that `config` names, or give the
+    /// one its open made already. The open of an engine calls it once, before any write and
+    /// before any recovery (TD-EMB-5).
+    pub async fn init_manifest(
+        &self,
+        config: &WALConfig,
+    ) -> Result<Arc<manifest::GlobalManifestService>> {
+        // Two opens of one engine make one manifest between them.
+        let _opening = self.manifest_opening.lock().await;
+        if let Some(service) = self.manifest_service() {
+            tracing::debug!("the manifest of this engine is made already");
+            return Ok(service);
+        }
+        let service = manifest::open(config).await?;
+        let mut slot = self
+            .manifest
+            .write()
+            .map_err(|_| anyhow::anyhow!("the manifest slot of this engine cannot be locked"))?;
+        // Read again under the lock, for an open that made it meanwhile.
+        Ok(match slot.as_ref() {
+            Some(first) => Arc::clone(first),
+            None => {
+                *slot = Some(Arc::clone(&service));
+                service
+            }
+        })
+    }
 
-static GLOBAL_CATALOG: ResettableOnceLock<GlobalCatalogValue> = ResettableOnceLock::new();
+    /// The manifest of this engine once its open made it; `None` before that.
+    pub fn manifest_service(&self) -> Option<Arc<manifest::GlobalManifestService>> {
+        self.manifest
+            .read()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned())
+    }
 
-/// The process-wide catalog slot WAL/recovery (and the ADR-100 background owner
-/// lookup) resolve collections from. `pub(crate)` so a test anywhere in the
-/// crate can save and restore it around a lookup it drives.
-pub(crate) fn get_global_catalog() -> GlobalCatalogValue {
-    GLOBAL_CATALOG
-        .get()
-        .get_or_init(|| Arc::new(tokio::sync::RwLock::new(None)))
-        .clone()
-}
+    /// TD-FLUSH-4: await in-flight inline flushes (bounded). Called from
+    /// `ProximaDB::shutdown` BEFORE the storage engine stops, so triggered
+    /// materializations complete and rename into place instead of dying mid-
+    /// staging. Returns the number still in flight at timeout (0 = clean).
+    pub async fn drain_inline_flushes(&self, timeout: std::time::Duration) -> usize {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let inflight = self.inline_flush_list().len();
+            if inflight == 0 {
+                return 0;
+            }
+            if std::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    inflight,
+                    "shutdown: inline flush(es) still in flight at drain timeout"
+                );
+                return inflight;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
 
-/// Set the global catalog used for WAL/recovery collection resolution. Call once
-/// at boot, before any WAL writes or recovery.
-pub async fn set_global_catalog(catalog: Arc<crate::catalog::CatalogManager>) {
-    let global = get_global_catalog();
-    let mut lock = global.write().await;
-    *lock = Some(catalog);
-    tracing::info!("✅ Global catalog set for WAL/recovery collection resolution");
-}
+    /// Returns when what this engine writes behind its writes is on disk, so that its
+    /// folder can be given up (TD-EMB-5): the materializations the size trigger started,
+    /// for at most `timeout`, and then the manifest's queued entries.
+    ///
+    /// Returns the collections whose materialization is still running at `timeout`; when
+    /// there are any, the folder must not be given up.
+    #[must_use]
+    pub async fn settle_background_writes(&self, timeout: std::time::Duration) -> Vec<String> {
+        self.drain_inline_flushes(timeout).await;
+        if let Some(manifest) = self.manifest_service() {
+            manifest.drain_pending().await;
+        }
+        self.inline_flushes_running()
+    }
 
-/// Resolve a collection by object id from the catalog. Callers with a
-/// name must resolve it in their request tenant first.
-pub(crate) async fn resolve_collection_from_catalog(
-    collection_id: &str,
-) -> Option<crate::proto::proximadb_v1::Collection> {
-    resolve_collection_meta_from_catalog(collection_id)
-        .await
-        .map(|meta| meta.collection)
-}
+    /// The collections with a materialization the size trigger started and that has not ended.
+    pub fn inline_flushes_running(&self) -> Vec<String> {
+        self.inline_flush_list().clone()
+    }
 
-/// [`resolve_collection_from_catalog`] carrying the collection's catalog
-/// properties alongside (TD-COMPACT-15).
-///
-/// TD-COLLNAME-1 (review F3): matches by the collection's object id ONLY.
-/// The former bare-key fast path (`resolve_table(name)` = `default.{name}`)
-/// resolved the DEFAULT tenant's same-named entry once every entry moved
-/// under its owning tenant's key, and the name match in the scan had the
-/// same cross-tenant shape. Every caller passes a collection id (the WAL,
-/// the flush materializer, the path resolver); a caller that only holds a
-/// name resolves it in its tenant first (see
-/// `CollectionService::resolve`).
-pub(crate) async fn resolve_collection_meta_from_catalog(
-    collection_id: &str,
-) -> Option<CatalogCollectionMeta> {
-    resolve_collection_meta_by_id_from_catalog(collection_id).await
+    fn inline_flush_list(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.inline_flushes_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Counts one materialization the size trigger started, until the guard is dropped.
+    pub fn inline_flush_started(&self, collection_id: &str) -> InlineFlush<'_> {
+        self.inline_flush_list().push(collection_id.to_string());
+        InlineFlush {
+            context: self,
+            collection_id: collection_id.to_string(),
+        }
+    }
+
+    /// ADR-069 D2 inline size-trigger: fire-and-forget a `materialize_collection` for the
+    /// collection. ADR-081's canonical materializer gate collapses a burst for this
+    /// collection. Reuses the exact `AutoFlushDriver` recipe (same context, same plan
+    /// shape via `flush_plan_from_collection_meta`) — ONE materialization path; the
+    /// inline trigger only adds *when* to fire (a size crossing on the live write path,
+    /// vs. the driver's periodic tick).
+    /// TD-FLUSH-4: counted in `inline_flushes_in_flight`. Shutdown MUST await these — a
+    /// large-memtable materialize takes tens of seconds (measured 43.9s for 884k entries)
+    /// and killing it at teardown leaves a `__flush/` staging straggler that startup cleanup
+    /// deletes, so the next boot comes up segment-less (WAL-safe but cold).
+    fn spawn_inline_flush(context: Arc<WalContext>, collection_id: String) {
+        use crate::storage::flush_materializer::materialize_collection_if_idle;
+
+        tokio::spawn(async move {
+            let _ticket = context.inline_flush_started(&collection_id);
+
+            let Some(write_buffer) = context.write_buffer() else {
+                return;
+            };
+            #[cfg(feature = "axis")]
+            let axis = crate::index::get_global_axis_manager();
+            let Some(meta) = context
+                .resolve_collection_meta_by_id_from_catalog(&collection_id)
+                .await
+            else {
+                tracing::warn!(
+                    "inline size-flush: no catalog metadata for '{}', skipping",
+                    collection_id
+                );
+                return;
+            };
+            let plan = match meta.flush_plan() {
+                Ok(plan) => plan,
+                Err(error) => {
+                    tracing::warn!(
+                        collection_id,
+                        "inline size-flush: catalog identity resolution failed: {error}"
+                    );
+                    return;
+                }
+            };
+
+            // TD-FLUSH-4: announce the start — a large-memtable materialize runs
+            // tens of seconds and segments only become visible on completion
+            // (staged under `__flush/` then renamed); without this line the flush
+            // is invisible until it lands and "no segments yet" is unreadable.
+            tracing::info!(
+                collection_id,
+                "🚿 inline size-flush starting (segments appear on completion)"
+            );
+            let start = std::time::Instant::now();
+            #[cfg(feature = "axis")]
+            let axis_arg = axis.as_deref();
+            #[cfg(not(feature = "axis"))]
+            let axis_arg: Option<&()> = None;
+            match materialize_collection_if_idle(
+                &context,
+                &write_buffer,
+                &plan,
+                None,
+                None,
+                true,
+                axis_arg,
+            )
+            .await
+            {
+                Ok(Some(outcome)) => tracing::info!(
+                    "✅ inline size-flush '{}': {} entries, {} bytes in {:.3}s",
+                    collection_id,
+                    outcome.entries_flushed,
+                    outcome.bytes,
+                    start.elapsed().as_secs_f64()
+                ),
+                Ok(None) => {
+                    // nothing unflushed — a concurrent driver tick already flushed it
+                }
+                Err(e) => tracing::warn!("⚠️ inline size-flush '{}' failed: {}", collection_id, e),
+            }
+        });
+    }
+
+    /// Resolve a collection by object id from the catalog. Callers with a
+    /// name must resolve it in their request tenant first.
+    pub(crate) async fn resolve_collection_from_catalog(
+        &self,
+        collection_id: &str,
+    ) -> Option<crate::proto::proximadb_v1::Collection> {
+        self.resolve_collection_meta_from_catalog(collection_id)
+            .await
+            .map(|meta| meta.collection)
+    }
+
+    /// [`Self::resolve_collection_from_catalog`] carrying the collection's catalog
+    /// properties alongside (TD-COMPACT-15).
+    ///
+    /// TD-COLLNAME-1 (review F3): matches by the collection's object id ONLY.
+    /// The former bare-key fast path (`resolve_table(name)` = `default.{name}`)
+    /// resolved the DEFAULT tenant's same-named entry once every entry moved
+    /// under its owning tenant's key, and the name match in the scan had the
+    /// same cross-tenant shape. Every caller passes a collection id (the WAL,
+    /// the flush materializer, the path resolver); a caller that only holds a
+    /// name resolves it in its tenant first (see
+    /// `CollectionService::resolve`).
+    pub(crate) async fn resolve_collection_meta_from_catalog(
+        &self,
+        collection_id: &str,
+    ) -> Option<CatalogCollectionMeta> {
+        self.resolve_collection_meta_by_id_from_catalog(collection_id)
+            .await
+    }
+
+    /// List every collection known to the catalog of this engine, each paired with its
+    /// catalog properties, or an empty vec if the open has not set a catalog. The catalog is
+    /// the sole authority, so this replaces the legacy `provider.list_collections()`
+    /// lookup used during WAL recovery.
+    pub(crate) async fn list_collections_from_catalog(&self) -> Vec<CatalogCollectionMeta> {
+        let Some(catalog_manager) = self.catalog().await else {
+            return Vec::new();
+        };
+        let Ok(catalog) = catalog_manager.default_catalog().await else {
+            return Vec::new();
+        };
+        collections_from_catalog_walk(catalog.as_ref()).await
+    }
+
+    /// ADR-100 D3: the tenant that owns a collection's BACKGROUND work, for the
+    /// provider-request meter. A background task that holds a collection id and no
+    /// owner in scope (a queued compaction task, a staged commit) reads the owner
+    /// here, instead of billing the operator line's `ownerless_collection`.
+    ///
+    /// This is TD-COLLNAME-1's system scope by id (`CollectionScope::System`: an id
+    /// resolves to its collection whoever owns it), through the by-id resolver
+    /// recovery and the flush driver already use. It never resolves a name. The
+    /// identity guard (`proximadb-runtime`) lists every call.
+    ///
+    /// The owner is `effective_owner`, not `tenant_id_of`: a collection that
+    /// records no owner belongs to the default tenant (the ownership rule), so its
+    /// work is the operator line's `default_tenant` and stays distinguishable from
+    /// a collection nobody owns. `None` only for a collection the catalog does not
+    /// know, or one whose recorded owners conflict; work on it is
+    /// `_operator/ownerless_collection`.
+    pub(crate) async fn collection_owner_by_id(&self, collection_id: &str) -> Option<String> {
+        let meta = self
+            .resolve_collection_meta_by_id_from_catalog(collection_id)
+            .await?;
+        proximadb_tenant::effective_owner(&meta.collection)
+    }
+
+    /// Resolve ONE collection, by its WAL collection id, for a flush trigger of its engine.
+    ///
+    /// Uses the catalog's by-id lookup (`Catalog::get_table_by_collection_id`, the
+    /// lookup the collection manager uses; an in-memory index on the system
+    /// catalog) and then reads that single table. Before this, every inline
+    /// size-flush and every auto-flush tick walked the whole catalog — list every
+    /// namespace, `get_table` every table — to `find` one id: O(collections)
+    /// catalog calls per flush.
+    ///
+    /// Same answer as the walk: the hit is accepted only when the table maps to a
+    /// collection with exactly this id. Anything else — an id that is not numeric,
+    /// a backend without an identity authority, an index miss or error — falls
+    /// back to the `["default"]`-guaranteed walk ([`collections_from_catalog_walk`])
+    /// and matches by id only, so a collection that resolved on INSERT still
+    /// resolves here (TD-FLUSH-8) and a miss costs what every flush used to.
+    pub(crate) async fn resolve_collection_meta_by_id_from_catalog(
+        &self,
+        collection_id: &str,
+    ) -> Option<CatalogCollectionMeta> {
+        let catalog_manager = self.catalog().await?;
+        let catalog = catalog_manager.default_catalog().await.ok()?;
+        collection_meta_by_id(catalog.as_ref(), collection_id).await
+    }
+
+    /// Current WriteAheadLogManager pool statistics for monitoring
+    ///
+    /// Returns information about the current pool state including number of managers,
+    /// collection distribution, and load metrics.
+    pub async fn write_ahead_log_manager_pool_stats(&self) -> Result<WriteAheadLogManagerStats> {
+        let registry = self.registry();
+        let _managers = registry.get_all_managers().await;
+
+        let pool = registry.manager_pool.read().await;
+        let total_collections: usize = pool
+            .values()
+            .map(|entry| entry.workload_metrics.collection_count)
+            .sum();
+        let avg_collections_per_manager = if pool.is_empty() {
+            0.0
+        } else {
+            total_collections as f64 / pool.len() as f64
+        };
+        let max_collections = pool
+            .values()
+            .map(|entry| entry.workload_metrics.collection_count)
+            .max();
+        let min_collections = pool
+            .values()
+            .map(|entry| entry.workload_metrics.collection_count)
+            .min();
+
+        Ok(WriteAheadLogManagerStats {
+            total_managers: pool.len(),
+            total_collections,
+            avg_collections_per_manager,
+            max_collections_per_manager: max_collections.unwrap_or(0),
+            min_collections_per_manager: min_collections.unwrap_or(0),
+            load_imbalance: if min_collections.unwrap_or(0) == 0 {
+                0.0
+            } else {
+                max_collections.unwrap_or(0) as f64 / min_collections.unwrap_or(1) as f64
+            },
+        })
+    }
 }
 
 /// A catalog-resolved collection PLUS its policy properties (TD-COMPACT-15):
@@ -1100,40 +1446,17 @@ pub(crate) struct CatalogCollectionMeta {
     pub schema_fingerprint: u64,
 }
 
-/// List every collection known to the global catalog, each paired with its
-/// catalog properties, or an empty vec if no catalog is wired. The catalog is
-/// the sole authority, so this replaces the legacy `provider.list_collections()`
-/// lookup used during WAL recovery.
-pub(crate) async fn list_collections_from_catalog() -> Vec<CatalogCollectionMeta> {
-    let global = get_global_catalog();
-    let Some(catalog_manager) = global.read().await.clone() else {
-        return Vec::new();
-    };
-    let Ok(catalog) = catalog_manager.default_catalog().await else {
-        return Vec::new();
-    };
-    collections_from_catalog_walk(catalog.as_ref()).await
-}
-
-/// ADR-100 D3: the tenant that owns a collection's BACKGROUND work, for the
-/// provider-request meter. A background task that holds a collection id and no
-/// owner in scope (a queued compaction task, a staged commit) reads the owner
-/// here, instead of billing the operator line's `ownerless_collection`.
-///
-/// This is TD-COLLNAME-1's system scope by id (`CollectionScope::System`: an id
-/// resolves to its collection whoever owns it), through the by-id resolver
-/// recovery and the flush driver already use. It never resolves a name. The
-/// identity guard (`proximadb-runtime`) lists every call.
-///
-/// The owner is `effective_owner`, not `tenant_id_of`: a collection that
-/// records no owner belongs to the default tenant (the ownership rule), so its
-/// work is the operator line's `default_tenant` and stays distinguishable from
-/// a collection nobody owns. `None` only for a collection the catalog does not
-/// know, or one whose recorded owners conflict; work on it is
-/// `_operator/ownerless_collection`.
-pub(crate) async fn collection_owner_by_id(collection_id: &str) -> Option<String> {
-    let meta = resolve_collection_meta_by_id_from_catalog(collection_id).await?;
-    proximadb_tenant::effective_owner(&meta.collection)
+impl CatalogCollectionMeta {
+    /// How a flush of the collection this entry records goes.
+    pub(crate) fn flush_plan(
+        &self,
+    ) -> Result<crate::storage::flush_materializer::CollectionFlushPlan> {
+        crate::storage::flush_materializer::flush_plan_from_collection_meta(
+            &self.collection,
+            Some(self.properties.clone()),
+        )
+        .map(|plan| plan.with_schema_fingerprint(self.schema_fingerprint))
+    }
 }
 
 /// Count a batch this WAL has accepted in `ingested_bytes_total`: the one
@@ -1142,7 +1465,11 @@ pub(crate) async fn collection_owner_by_id(collection_id: &str) -> Option<String
 /// count those writes twice. Tables whose rows go to the canonical record WAL
 /// are counted there (`DirectWalTableRecordStore`). The owner is looked up on
 /// a collection's first counted write, not per batch.
-async fn count_ingested_bytes(collection_id: &str, records: &[proximadb_records::ProximaRecord]) {
+async fn count_ingested_bytes(
+    context: &WalContext,
+    collection_id: &str,
+    records: &[proximadb_records::ProximaRecord],
+) {
     let Some(metrics) = crate::observability::precision_metrics::metrics() else {
         return;
     };
@@ -1150,7 +1477,8 @@ async fn count_ingested_bytes(collection_id: &str, records: &[proximadb_records:
         return;
     }
     let owner = if metrics.ingest_owner_needed(collection_id) {
-        resolve_collection_meta_by_id_from_catalog(collection_id)
+        context
+            .resolve_collection_meta_by_id_from_catalog(collection_id)
             .await
             .and_then(|meta| {
                 let tenant = proximadb_tenant::effective_owner(&meta.collection)?;
@@ -1168,32 +1496,8 @@ async fn count_ingested_bytes(collection_id: &str, records: &[proximadb_records:
     );
 }
 
-/// Resolve ONE collection, by its WAL collection id, for a flush trigger.
-///
-/// Uses the catalog's by-id lookup (`Catalog::get_table_by_collection_id`, the
-/// lookup the collection manager uses; an in-memory index on the system
-/// catalog) and then reads that single table. Before this, every inline
-/// size-flush and every auto-flush tick walked the whole catalog — list every
-/// namespace, `get_table` every table — to `find` one id: O(collections)
-/// catalog calls per flush.
-///
-/// Same answer as the walk: the hit is accepted only when the table maps to a
-/// collection with exactly this id. Anything else — an id that is not numeric,
-/// a backend without an identity authority, an index miss or error — falls
-/// back to the `["default"]`-guaranteed walk ([`collections_from_catalog_walk`])
-/// and matches by id only, so a collection that resolved on INSERT still
-/// resolves here (TD-FLUSH-8) and a miss costs what every flush used to.
-pub(crate) async fn resolve_collection_meta_by_id_from_catalog(
-    collection_id: &str,
-) -> Option<CatalogCollectionMeta> {
-    let global = get_global_catalog();
-    let catalog_manager = global.read().await.clone()?;
-    let catalog = catalog_manager.default_catalog().await.ok()?;
-    collection_meta_by_id(catalog.as_ref(), collection_id).await
-}
-
-/// [`resolve_collection_meta_by_id_from_catalog`] over `&dyn Catalog`, so the
-/// request count is testable without global state.
+/// [`WalContext::resolve_collection_meta_by_id_from_catalog`] over `&dyn Catalog`, so the
+/// request count is testable without a catalog.
 async fn collection_meta_by_id(
     catalog: &dyn proximadb_catalog::Catalog,
     collection_id: &str,
@@ -1356,156 +1660,7 @@ async fn catalog_default_namespaces(catalog: &dyn proximadb_catalog::Catalog) ->
     namespaces
 }
 
-/// Get the global write buffer behavior singleton if it has been initialized
-/// Returns None if the singleton has not been initialized yet
-///
-/// This is used during graceful shutdown to access unflushed data and flush
-/// all collections to their respective storage engines.
-pub fn get_global_write_buffer_behavior()
--> Option<Arc<crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper>> {
-    GLOBAL_WRITE_BUFFER_BEHAVIOR
-        .wal_behavior
-        .get()
-        .get()
-        .cloned()
-}
-
-/// ADR-069 D2 inline size-trigger: fire-and-forget a `materialize_collection` for the
-/// collection. ADR-081's canonical materializer gate collapses a burst for this
-/// collection. Reuses the exact `AutoFlushDriver` recipe (same globals, same plan
-/// shape via `flush_plan_from_collection_meta`) — ONE materialization path; the
-/// inline trigger only adds *when* to fire (a size crossing on the live write path,
-/// vs. the driver's periodic tick).
-/// TD-FLUSH-4: count of inline size-flush materializations currently in
-/// flight. Shutdown MUST await these — a large-memtable materialize takes
-/// tens of seconds (measured 43.9s for 884k entries) and killing it at
-/// teardown leaves a `__flush/` staging straggler that startup cleanup
-/// deletes, so the next boot comes up segment-less (WAL-safe but cold).
-static INLINE_FLUSHES_IN_FLIGHT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// TD-FLUSH-4: await in-flight inline flushes (bounded). Called from
-/// `ProximaDB::shutdown` BEFORE the storage engine stops, so triggered
-/// materializations complete and rename into place instead of dying mid-
-/// staging. Returns the number still in flight at timeout (0 = clean).
-pub async fn drain_inline_flushes(timeout: std::time::Duration) -> usize {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let inflight = INLINE_FLUSHES_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire);
-        if inflight == 0 {
-            return 0;
-        }
-        if std::time::Instant::now() >= deadline {
-            tracing::warn!(
-                inflight,
-                "shutdown: inline flush(es) still in flight at drain timeout"
-            );
-            return inflight;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-}
-
-struct InlineFlushTicket;
-
-impl InlineFlushTicket {
-    fn new() -> Self {
-        INLINE_FLUSHES_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        InlineFlushTicket
-    }
-}
-
-impl Drop for InlineFlushTicket {
-    fn drop(&mut self) {
-        INLINE_FLUSHES_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-fn spawn_inline_flush(collection_id: String) {
-    use crate::storage::flush_materializer::{
-        flush_plan_from_collection_meta, materialize_collection_if_idle,
-    };
-
-    tokio::spawn(async move {
-        let _ticket = InlineFlushTicket::new();
-
-        let Some(write_buffer) = get_global_write_buffer_behavior() else {
-            return;
-        };
-        #[cfg(feature = "axis")]
-        let axis = crate::index::get_global_axis_manager();
-        let Some(meta) = resolve_collection_meta_by_id_from_catalog(&collection_id).await else {
-            tracing::warn!(
-                "inline size-flush: no catalog metadata for '{}', skipping",
-                collection_id
-            );
-            return;
-        };
-        let plan = match flush_plan_from_collection_meta(
-            &meta.collection,
-            Some(meta.properties.clone()),
-        ) {
-            Ok(plan) => plan.with_schema_fingerprint(meta.schema_fingerprint),
-            Err(error) => {
-                tracing::warn!(
-                    collection_id,
-                    "inline size-flush: catalog identity resolution failed: {error}"
-                );
-                return;
-            }
-        };
-
-        // TD-FLUSH-4: announce the start — a large-memtable materialize runs
-        // tens of seconds and segments only become visible on completion
-        // (staged under `__flush/` then renamed); without this line the flush
-        // is invisible until it lands and "no segments yet" is unreadable.
-        tracing::info!(
-            collection_id,
-            "🚿 inline size-flush starting (segments appear on completion)"
-        );
-        let start = std::time::Instant::now();
-        #[cfg(feature = "axis")]
-        let axis_arg = axis.as_deref();
-        #[cfg(not(feature = "axis"))]
-        let axis_arg: Option<&()> = None;
-        match materialize_collection_if_idle(&write_buffer, &plan, None, None, true, axis_arg).await
-        {
-            Ok(Some(outcome)) => tracing::info!(
-                "✅ inline size-flush '{}': {} entries, {} bytes in {:.3}s",
-                collection_id,
-                outcome.entries_flushed,
-                outcome.bytes,
-                start.elapsed().as_secs_f64()
-            ),
-            Ok(None) => {
-                // nothing unflushed — a concurrent driver tick already flushed it
-            }
-            Err(e) => tracing::warn!("⚠️ inline size-flush '{}' failed: {}", collection_id, e),
-        }
-    });
-}
-
-/// Get the global WriteAheadLogManager registry
-pub fn get_write_ahead_log_manager_registry() -> &'static WriteAheadLogManagerRegistry {
-    WAL_MANAGER_REGISTRY.get().get_or_init(|| {
-        tracing::info!("🎯 Initializing WriteAheadLogManager Registry for per-collection scaling");
-        WriteAheadLogManagerRegistry::new()
-    })
-}
-
-/// Convenience function: Get or create WriteAheadLogManager for a collection using default pool config
-pub async fn get_write_ahead_log_manager_for_collection(
-    collection_id: &str,
-    strategy_type: crate::storage::persistence::write_ahead_log::config::WriteBufferStrategyType,
-    config: &WALConfig,
-    filesystem: Arc<crate::storage::persistence::filesystem::FilesystemFactory>,
-) -> Result<Arc<WriteAheadLogManager>> {
-    get_write_ahead_log_manager_registry()
-        .get_manager_for_collection(collection_id, strategy_type, config, filesystem)
-        .await
-}
-
-/// Configure the global WriteAheadLogManager pool with custom settings
+/// Configure the WriteAheadLogManager pool with custom settings
 ///
 /// This function allows users to customize the adaptive scaling behavior
 /// of the WriteAheadLogManager pool to match their specific workload requirements.
@@ -1544,50 +1699,9 @@ pub async fn configure_write_buffer_manager_pool(
     Ok(())
 }
 
-/// Get current WriteAheadLogManager pool statistics for monitoring
-///
-/// Returns information about the current pool state including number of managers,
-/// collection distribution, and load metrics.
-pub async fn get_write_ahead_log_manager_pool_stats() -> Result<WriteAheadLogManagerPoolStats> {
-    let registry = get_write_ahead_log_manager_registry();
-    let _managers = registry.get_all_managers().await;
-
-    let pool = registry.manager_pool.read().await;
-    let total_collections: usize = pool
-        .values()
-        .map(|entry| entry.workload_metrics.collection_count)
-        .sum();
-    let avg_collections_per_manager = if pool.is_empty() {
-        0.0
-    } else {
-        total_collections as f64 / pool.len() as f64
-    };
-    let max_collections = pool
-        .values()
-        .map(|entry| entry.workload_metrics.collection_count)
-        .max();
-    let min_collections = pool
-        .values()
-        .map(|entry| entry.workload_metrics.collection_count)
-        .min();
-
-    Ok(WriteAheadLogManagerPoolStats {
-        total_managers: pool.len(),
-        total_collections,
-        avg_collections_per_manager,
-        max_collections_per_manager: max_collections.unwrap_or(0),
-        min_collections_per_manager: min_collections.unwrap_or(0),
-        load_imbalance: if min_collections.unwrap_or(0) == 0 {
-            0.0
-        } else {
-            max_collections.unwrap_or(0) as f64 / min_collections.unwrap_or(1) as f64
-        },
-    })
-}
-
 /// Statistics about the current WriteAheadLogManager pool state
 #[derive(Debug, Clone)]
-pub struct WriteAheadLogManagerPoolStats {
+pub struct WriteAheadLogManagerStats {
     /// Total number of WriteAheadLogManager instances in the pool
     pub total_managers: usize,
     /// Total number of collections across all managers
@@ -1604,7 +1718,7 @@ pub struct WriteAheadLogManagerPoolStats {
 
 impl WriteAheadLogManager {
     /// Memtable tuning derived from the WAL config — the single source for
-    /// every `GLOBAL_WRITE_BUFFER_BEHAVIOR` initialization site (constructors
+    /// every initialization of the engine's write buffer (constructors
     /// and read seams alike).
     fn configured_memtable_config(
         config: &WALConfig,
@@ -1618,13 +1732,16 @@ impl WriteAheadLogManager {
         }
     }
 
-    /// Initialize the global write-buffer singleton from `config` and hand
+    /// Make the engine's write buffer from `config` if no manager has, and hand
     /// back a fresh zeroed stats handle — the shared first half of every
     /// constructor below.
-    fn init_shared_behavior_and_stats(config: &WALConfig) -> Arc<tokio::sync::RwLock<WALStats>> {
-        // Initialize singleton WALBehaviorWrapper (thread-safe, only happens once globally)
+    fn init_shared_behavior_and_stats(
+        context: &WalContext,
+        config: &WALConfig,
+    ) -> Arc<tokio::sync::RwLock<WALStats>> {
+        // The write buffer is made once per engine (thread-safe).
         let memtable_config = Self::configured_memtable_config(config);
-        let _shared_wal_behavior = GLOBAL_WRITE_BUFFER_BEHAVIOR.get_or_init(&memtable_config);
+        let _shared_wal_behavior = context.write_buffer_or_init(&memtable_config);
 
         Arc::new(tokio::sync::RwLock::new(WALStats {
             total_entries: 0,
@@ -1640,13 +1757,19 @@ impl WriteAheadLogManager {
         }))
     }
 
-    /// The global write-buffer behavior initialized with default memtable
-    /// tuning — the shared accessor behind the read/scan seams below.
+    /// The engine's write buffer, made with default memtable tuning if no manager has
+    /// made it — the shared accessor behind the read/scan seams below.
     fn default_wal_behavior(
         &self,
     ) -> Arc<crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper> {
         let memtable_config = crate::storage::memtable::core::MemtableConfig::default();
-        self.shared_wal_behavior.get_or_init(&memtable_config)
+        self.context.write_buffer_or_init(&memtable_config)
+    }
+
+    /// What this manager shares with the other managers, the recovery and the flushes of
+    /// its engine (TD-EMB-4).
+    pub fn wal_context(&self) -> &Arc<WalContext> {
+        &self.context
     }
 
     /// Assemble a manager around an empty collection map and a freshly created
@@ -1654,6 +1777,7 @@ impl WriteAheadLogManager {
     /// constructor below. `path_resolver` selects between an injected DIP
     /// resolver (`Some`) and the global-xCatalog fallback (`None`).
     async fn assemble_with_resolver(
+        context: Arc<WalContext>,
         config: WALConfig,
         stats: Arc<tokio::sync::RwLock<WALStats>>,
         path_resolver: Option<Arc<dyn CollectionPathResolver>>,
@@ -1675,7 +1799,7 @@ impl WriteAheadLogManager {
             stats,
             distance_compute: UnifiedDistanceCompute::default(),
             assigned_collections: Arc::new(tokio::sync::RwLock::new(assigned_collections)),
-            shared_wal_behavior: &GLOBAL_WRITE_BUFFER_BEHAVIOR,
+            context,
             strategy_type,
             recovery_manager_cache: Arc::new(tokio::sync::RwLock::new(None)),
             path_resolver,
@@ -1683,14 +1807,18 @@ impl WriteAheadLogManager {
         })
     }
 
-    /// Create new WriteAheadLogManager
-    pub async fn new(config: WALConfig) -> Result<Self> {
+    /// Create new WriteAheadLogManager for the engine whose log state `context` is
+    pub async fn new(context: Arc<WalContext>, config: WALConfig) -> Result<Self> {
         // Use new_pool_manager with a default manager ID for backwards compatibility
-        Self::new_pool_manager(config, "default_manager".to_string()).await
+        Self::new_pool_manager(context, config, "default_manager".to_string()).await
     }
 
     /// Create new WriteAheadLogManager for specific collections with shared global memtable
-    pub async fn new_for_collection(config: WALConfig, collection_id: String) -> Result<Self> {
+    pub async fn new_for_collection(
+        context: Arc<WalContext>,
+        config: WALConfig,
+        collection_id: String,
+    ) -> Result<Self> {
         tracing::info!(
             "🚀 Creating WriteAheadLogManager for collection {} with strategy type {:?} (shared global memtable)",
             collection_id,
@@ -1702,14 +1830,14 @@ impl WriteAheadLogManager {
             config.memtable.memtable_type
         );
 
-        let stats = Self::init_shared_behavior_and_stats(&config);
+        let stats = Self::init_shared_behavior_and_stats(&context, &config);
 
         tracing::info!(
             "✅ WriteAheadLogManager created for collection {} - per-collection scaling with shared memtable",
             collection_id
         );
 
-        Self::assemble_with_resolver(config, stats, None).await
+        Self::assemble_with_resolver(context, config, stats, None).await
     }
 
     /// Create new WriteAheadLogManager with an injected path resolver (DIP-compliant)
@@ -1719,6 +1847,7 @@ impl WriteAheadLogManager {
     /// recommended constructor for production use.
     ///
     /// # Arguments
+    /// * `context` - The log state of the engine this manager belongs to
     /// * `config` - WAL configuration
     /// * `collection_id` - Collection identifier (for logging)
     /// * `path_resolver` - Injected path resolver for collection path resolution
@@ -1729,12 +1858,14 @@ impl WriteAheadLogManager {
     ///
     /// let resolver = Arc::new(ConfigFallbackResolver::default());
     /// let wal_manager = WriteAheadLogManager::new_with_path_resolver(
+    ///     context,
     ///     config,
     ///     "my_collection".to_string(),
     ///     resolver,
     /// ).await?;
     /// ```
     pub async fn new_with_path_resolver(
+        context: Arc<WalContext>,
         config: WALConfig,
         collection_id: String,
         path_resolver: Arc<dyn CollectionPathResolver>,
@@ -1751,7 +1882,7 @@ impl WriteAheadLogManager {
             path_resolver.name()
         );
 
-        let stats = Self::init_shared_behavior_and_stats(&config);
+        let stats = Self::init_shared_behavior_and_stats(&context, &config);
 
         tracing::info!(
             "✅ WriteAheadLogManager created for collection {} with DIP resolver '{}' - zero-wait path resolution",
@@ -1759,29 +1890,34 @@ impl WriteAheadLogManager {
             path_resolver.name()
         );
 
-        Self::assemble_with_resolver(config, stats, Some(path_resolver)).await
+        Self::assemble_with_resolver(context, config, stats, Some(path_resolver)).await
     }
 
     /// Create new WriteAheadLogManager for pool with empty collection set
-    pub async fn new_pool_manager(config: WALConfig, manager_id: String) -> Result<Self> {
+    pub async fn new_pool_manager(
+        context: Arc<WalContext>,
+        config: WALConfig,
+        manager_id: String,
+    ) -> Result<Self> {
         tracing::debug!(
             "🏊 Creating pool WriteAheadLogManager {} (shared global memtable)",
             manager_id
         );
 
-        let stats = Self::init_shared_behavior_and_stats(&config);
+        let stats = Self::init_shared_behavior_and_stats(&context, &config);
 
         tracing::debug!(
             "✅ Pool WriteAheadLogManager {} created - ready for adaptive collection assignment",
             manager_id
         );
 
-        Self::assemble_with_resolver(config, stats, None).await
+        Self::assemble_with_resolver(context, config, stats, None).await
     }
 
     /// Create new WAL manager using the factory (recommended)
     pub async fn create_with_factory(
         _strategy_type: crate::storage::persistence::write_ahead_log::config::WriteBufferStrategyType,
+        context: Arc<WalContext>,
         config: WALConfig,
         _filesystem: Arc<crate::storage::persistence::filesystem::FilesystemFactory>,
     ) -> Result<Self> {
@@ -1791,16 +1927,17 @@ impl WriteAheadLogManager {
         // removed. `strategy_type`/`filesystem` are retained on the signature for
         // the live callers (engine.rs, metadata/write_ahead_log.rs) that pass an
         // enum, but are no longer needed to construct the manager.
-        Self::new(config).await
+        Self::new(context, config).await
     }
 
     /// Create new WAL manager using the batch factory (alias for modern naming)
     pub async fn create_with_batch_factory(
         strategy_type: crate::storage::persistence::write_ahead_log::config::WriteBufferStrategyType,
+        context: Arc<WalContext>,
         config: WALConfig,
         filesystem: Arc<crate::storage::persistence::filesystem::FilesystemFactory>,
     ) -> Result<Self> {
-        Self::create_with_factory(strategy_type, config, filesystem).await
+        Self::create_with_factory(strategy_type, context, config, filesystem).await
     }
 
     /// Set storage engine for delegated flush/compaction operations
@@ -1899,7 +2036,11 @@ impl WriteAheadLogManager {
         }
 
         // The catalog is the sole read authority: resolve from it.
-        if let Some(collection) = resolve_collection_from_catalog(collection_id).await {
+        if let Some(collection) = self
+            .context
+            .resolve_collection_from_catalog(collection_id)
+            .await
+        {
             if let Some(assignment) = collection.storage_assignment {
                 tracing::debug!(
                     "WAL path resolved via catalog: {} -> {}",
@@ -2082,7 +2223,7 @@ impl WriteAheadLogManager {
         // Use shared WAL behavior for batch operations
         let wal_behavior = self.default_wal_behavior();
         let sequences = wal_behavior.add_vector_batch(&collection_id, batch).await?;
-        count_ingested_bytes(&collection_id, &records).await;
+        count_ingested_bytes(&self.context, &collection_id, &records).await;
         let duration = start_time.elapsed();
 
         // Return the first (and only) sequence from the batch
@@ -2176,7 +2317,7 @@ impl WriteAheadLogManager {
     pub async fn flush(&self, _collection_id: Option<&String>) -> Result<FlushResult> {
         // Use shared WAL behavior for flush
         let memtable_config = crate::storage::memtable::core::MemtableConfig::default();
-        let _wal_behavior = self.shared_wal_behavior.get_or_init(&memtable_config);
+        let _wal_behavior = self.context.write_buffer_or_init(&memtable_config);
         // WALBehaviorWrapper doesn't handle flushing directly - that's done by the flush coordinator
         let result = FlushResult::default();
 
@@ -2204,7 +2345,7 @@ impl WriteAheadLogManager {
 
         // Get basic stats from the shared WAL behavior
         let memtable_config = crate::storage::memtable::core::MemtableConfig::default();
-        let _wal_behavior = self.shared_wal_behavior.get_or_init(&memtable_config);
+        let _wal_behavior = self.context.write_buffer_or_init(&memtable_config);
 
         // Create stats based on available information
         let stats = WALStats {
@@ -2248,8 +2389,10 @@ impl WriteAheadLogManager {
         };
 
         let memtable_config = crate::storage::memtable::core::MemtableConfig::default();
-        let write_buffer = self.shared_wal_behavior.get_or_init(&memtable_config);
-        let meta = resolve_collection_meta_from_catalog(collection_id)
+        let write_buffer = self.context.write_buffer_or_init(&memtable_config);
+        let meta = self
+            .context
+            .resolve_collection_meta_from_catalog(collection_id)
             .await
             .with_context(|| {
                 format!("cannot flush collection {collection_id:?}: catalog metadata was not found")
@@ -2263,8 +2406,16 @@ impl WriteAheadLogManager {
         #[cfg(not(feature = "axis"))]
         let axis_arg: Option<&()> = None;
         let started = std::time::Instant::now();
-        let outcome =
-            materialize_collection(&write_buffer, &plan, None, None, true, axis_arg).await?;
+        let outcome = materialize_collection(
+            self.wal_context(),
+            &write_buffer,
+            &plan,
+            None,
+            None,
+            true,
+            axis_arg,
+        )
+        .await?;
 
         let (entries_flushed, bytes_written) = outcome
             .map(|outcome| (outcome.entries_flushed, outcome.bytes))
@@ -2326,7 +2477,7 @@ impl WriteAheadLogManager {
     ) -> Arc<crate::storage::memtable::specialized::wal_behavior::WALBehaviorWrapper> {
         // Convert MemTableConfig to MemtableConfig
         let memtable_config = Self::configured_memtable_config(&self.config);
-        self.shared_wal_behavior.get_or_init(&memtable_config)
+        self.context.write_buffer_or_init(&memtable_config)
     }
 
     // 🎯 MODERN BATCH API (Recommended)
@@ -2410,7 +2561,7 @@ impl WriteAheadLogManager {
         // Skipped for insert-only (tombstone/delete) writes so deletes never trigger a
         // segment flush. ONE materialization path (spawn_inline_flush reuses the driver
         // recipe); per-collection guarded so a burst of writes collapses to one flush.
-        if !insert_only && let Some(write_buffer) = get_global_write_buffer_behavior() {
+        if !insert_only && let Some(write_buffer) = self.context.write_buffer() {
             use crate::storage::persistence::write_ahead_log::flush_policy::{
                 FlushPolicy, FlushReason,
             };
@@ -2436,7 +2587,10 @@ impl WriteAheadLogManager {
                     floor_bytes = policy.floor_predicted_bytes,
                     "inline flush trigger: reason=size (predicted >= floor)"
                 );
-                spawn_inline_flush(collection_id.to_string());
+                WalContext::spawn_inline_flush(
+                    Arc::clone(&self.context),
+                    collection_id.to_string(),
+                );
             }
         }
 
@@ -2551,6 +2705,8 @@ impl WriteAheadLogManager {
                 base_location
             );
             let disk_manager = WriteAheadLogDiskManager::new(filesystem_factory, &base_location);
+            // The batches this manager writes are registered in the manifest of its engine.
+            disk_manager.set_wal_context(Arc::clone(&self.context));
 
             info!(
                 "🔄 DEBUG: Calling write_batch_with_sync - collection_id={}, batch_id={}, data_len={}, format={:?}, sync={}",
@@ -2603,7 +2759,7 @@ impl WriteAheadLogManager {
             );
         }
 
-        count_ingested_bytes(collection_id, &native_batch.vector_records).await;
+        count_ingested_bytes(&self.context, collection_id, &native_batch.vector_records).await;
 
         // Return the durable per-batch `global_lsn` (broadcast one-per-record) when
         // the batch was synced + the manifest allocated one; otherwise the ephemeral
@@ -2688,34 +2844,39 @@ impl WriteAheadLogManager {
 
             // Get base location for this collection from the catalog (sole read
             // authority for storage_assignment), falling back to config defaults.
-            let base_location =
-                if let Some(collection) = resolve_collection_from_catalog(&collection_id).await {
-                    match collection.storage_assignment {
-                        Some(assignment) => assignment.base_location.clone(),
-                        None => self
-                            .config
-                            .multi_disk
-                            .data_directories
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| "/tmp/proximadb/d1".to_string()),
-                    }
-                } else {
-                    debug!(
-                        "Collection {} not found in catalog; using WAL fallback",
-                        collection_id
-                    );
-                    self.config
+            let base_location = if let Some(collection) = self
+                .context
+                .resolve_collection_from_catalog(&collection_id)
+                .await
+            {
+                match collection.storage_assignment {
+                    Some(assignment) => assignment.base_location.clone(),
+                    None => self
+                        .config
                         .multi_disk
                         .data_directories
                         .first()
                         .cloned()
-                        .unwrap_or_else(|| "/tmp/proximadb/d1".to_string())
-                };
+                        .unwrap_or_else(|| "/tmp/proximadb/d1".to_string()),
+                }
+            } else {
+                debug!(
+                    "Collection {} not found in catalog; using WAL fallback",
+                    collection_id
+                );
+                self.config
+                    .multi_disk
+                    .data_directories
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "/tmp/proximadb/d1".to_string())
+            };
 
             // Create disk manager and write batch
             let filesystem_factory = Arc::new(FilesystemFactory::create_default().await?);
             let disk_manager = WriteAheadLogDiskManager::new(filesystem_factory, &base_location);
+            // The batches this manager writes are registered in the manifest of its engine.
+            disk_manager.set_wal_context(Arc::clone(&self.context));
 
             disk_manager
                 .write_batch_with_sync(
@@ -2737,7 +2898,7 @@ impl WriteAheadLogManager {
             );
         }
 
-        count_ingested_bytes(&collection_id, &batch.vector_records).await;
+        count_ingested_bytes(&self.context, &collection_id, &batch.vector_records).await;
         Ok(sequences)
     }
 
@@ -3299,7 +3460,7 @@ impl WriteAheadLogManager {
         // Force sync is achieved by flushing all vectors which will trigger disk writes
         // Convert MemTableConfig to MemtableConfig for get_or_init
         let memtable_config = Self::configured_memtable_config(&self.config);
-        let wal_behavior = self.shared_wal_behavior.get_or_init(&memtable_config);
+        let wal_behavior = self.context.write_buffer_or_init(&memtable_config);
 
         // Get collection vectors and flush them
         let collection_vectors = wal_behavior.get_collection_vectors(collection_id).await?;
@@ -3447,10 +3608,10 @@ impl WriteAheadLogManager {
 
         // Create RecoveryManager instance (catalog-backed config resolution)
         let recovery_manager = RecoveryManager::new(
+            Arc::clone(&self.context),
             self.config.clone(),
-            self.shared_wal_behavior
-                .get_or_init(&crate::storage::memtable::core::MemtableConfig::default())
-                .clone(),
+            self.context
+                .write_buffer_or_init(&crate::storage::memtable::core::MemtableConfig::default()),
             filesystem,
         );
         trace!("RecoveryManager created successfully");
@@ -3650,9 +3811,12 @@ mod wal_manager_infra_tests {
     #[tokio::test]
     async fn test_wal_manager_creation() {
         let config = WALConfig::default();
-        let result =
-            WriteAheadLogManager::new_for_collection(config, "test_infra_collection".to_string())
-                .await;
+        let result = WriteAheadLogManager::new_for_collection(
+            Arc::new(WalContext::new()),
+            config,
+            "test_infra_collection".to_string(),
+        )
+        .await;
 
         assert!(
             result.is_ok(),
@@ -3663,10 +3827,13 @@ mod wal_manager_infra_tests {
     #[tokio::test]
     async fn test_wal_manager_stats() {
         let config = WALConfig::default();
-        let manager =
-            WriteAheadLogManager::new_for_collection(config, "test_stats_collection".to_string())
-                .await
-                .expect("manager creation should succeed");
+        let manager = WriteAheadLogManager::new_for_collection(
+            Arc::new(WalContext::new()),
+            config,
+            "test_stats_collection".to_string(),
+        )
+        .await
+        .expect("manager creation should succeed");
 
         let stats = manager.stats().await.expect("stats() should succeed");
 
@@ -3698,6 +3865,7 @@ mod wal_manager_infra_tests {
         config.enable_background_compaction = false;
 
         let manager = WriteAheadLogManager::new_for_collection(
+            Arc::new(WalContext::new()),
             config.clone(),
             "test_config_collection".to_string(),
         )
@@ -3716,10 +3884,13 @@ mod wal_manager_infra_tests {
     async fn test_get_collection_working_set_bytes_reflects_unflushed() {
         let mut config = WALConfig::default();
         config.performance.sync_mode = config::SyncMode::MemoryOnly;
-        let manager =
-            WriteAheadLogManager::new_for_collection(config, "wlp8_ws_collection".to_string())
-                .await
-                .expect("manager creation should succeed");
+        let manager = WriteAheadLogManager::new_for_collection(
+            Arc::new(WalContext::new()),
+            config,
+            "wlp8_ws_collection".to_string(),
+        )
+        .await
+        .expect("manager creation should succeed");
 
         // No inserts yet → zero working set (accessor never errors).
         let empty = manager
@@ -3765,9 +3936,13 @@ mod wal_manager_infra_tests {
         let mut config = WALConfig::default();
         config.performance.sync_mode = config::SyncMode::MemoryOnly;
         let name = "write_time_entry_points".to_string();
-        let manager = WriteAheadLogManager::new_for_collection(config, name.clone())
-            .await
-            .expect("manager");
+        let manager = WriteAheadLogManager::new_for_collection(
+            Arc::new(WalContext::new()),
+            config,
+            name.clone(),
+        )
+        .await
+        .expect("manager");
         // Each write carries an older time than the one before it.
         let row = |entry_point: &str, updated_at_ns: i64| ProximaRecord {
             oid: "a".to_string(),
@@ -3866,19 +4041,30 @@ mod inline_flush_drain_tests {
     /// killed mid-staging.
     #[tokio::test]
     async fn drain_awaits_inflight_tickets_and_times_out() {
+        let context = Arc::new(WalContext::new());
         assert_eq!(
-            drain_inline_flushes(std::time::Duration::from_millis(50)).await,
+            context
+                .drain_inline_flushes(std::time::Duration::from_millis(50))
+                .await,
             0,
             "idle drain is immediate"
         );
-        let ticket = InlineFlushTicket::new();
+        let ticket = context.inline_flush_started("c");
         assert_eq!(
-            drain_inline_flushes(std::time::Duration::from_millis(300)).await,
+            context
+                .drain_inline_flushes(std::time::Duration::from_millis(300))
+                .await,
             1,
             "held ticket reported as straggler at timeout"
         );
-        let waiter =
-            tokio::spawn(async { drain_inline_flushes(std::time::Duration::from_secs(5)).await });
+        let waiter = tokio::spawn({
+            let context = Arc::clone(&context);
+            async move {
+                context
+                    .drain_inline_flushes(std::time::Duration::from_secs(5))
+                    .await
+            }
+        });
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         drop(ticket);
         assert_eq!(
@@ -4655,15 +4841,19 @@ mod dropped_collection_log_tests {
         resolver: Option<Arc<dyn CollectionPathResolver>>,
         collection: &str,
     ) -> (WriteAheadLogManager, String) {
+        let context = Arc::new(WalContext::new());
         let manager = match resolver {
             Some(resolver) => WriteAheadLogManager::new_with_path_resolver(
+                context,
                 config,
                 collection.to_string(),
                 resolver,
             )
             .await
             .expect("a manager with the resolver"),
-            None => WriteAheadLogManager::new(config).await.expect("a manager"),
+            None => WriteAheadLogManager::new(context, config)
+                .await
+                .expect("a manager"),
         };
         manager
             .write_vector_batch_native_arc(collection, one_record("r1"))
@@ -5027,5 +5217,63 @@ mod freshest_unflushed_tests {
                 vec!["t".to_string()]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+    use manifest::{GlobalManifestService, GlobalManifestServiceConfig};
+
+    /// A folder is not given up while a materialization the size trigger started still
+    /// writes into it (TD-EMB-5).
+    #[tokio::test]
+    async fn settling_waits_for_a_materialization_in_flight() {
+        let context = WalContext::new();
+        let in_flight = context.inline_flush_started("c");
+        let bound = std::time::Duration::from_millis(300);
+        assert_eq!(context.settle_background_writes(bound).await, ["c"]);
+        drop(in_flight);
+        assert!(context.settle_background_writes(bound).await.is_empty());
+    }
+
+    /// The manifest's queued entries are written before the folder is given up (TD-EMB-5).
+    /// The worker's next tick is an hour away, so only settling can write them.
+    #[tokio::test]
+    async fn settling_writes_the_manifest_entries_still_queued() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let manifest = GlobalManifestService::new(
+            GlobalManifestServiceConfig {
+                batch_interval_ms: 3_600_000,
+                ..Default::default()
+            },
+            Arc::new(
+                crate::storage::persistence::filesystem::FilesystemFactory::create(
+                    Default::default(),
+                )
+                .await?,
+            ),
+            format!("file://{}/wal", home.path().display()),
+        )
+        .await?;
+        // The first tick of an interval is at once; let the worker take it.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        manifest
+            .append_async(manifest_contract_tests::active_entry(0))
+            .await?;
+        let context = WalContext::new();
+        *context.manifest.write().expect("slot") = Some(Arc::clone(&manifest));
+
+        let running = context
+            .settle_background_writes(std::time::Duration::from_secs(30))
+            .await;
+
+        assert!(running.is_empty());
+        let segments = std::fs::read_dir(home.path().join("wal"))
+            .into_iter()
+            .flatten()
+            .count();
+        assert!(segments >= 1, "the queued entry is not on disk");
+        Ok(())
     }
 }

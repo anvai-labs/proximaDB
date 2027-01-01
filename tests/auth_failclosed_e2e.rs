@@ -196,6 +196,7 @@ async fn auth_failclosed_flight_wrapper_preserves_injected_coordinator() {
         None,
         Some(&config),
         ServiceProfile::Embedded,
+        std::sync::Arc::new(proximadb::storage::persistence::write_ahead_log::WalContext::new()),
     )
     .await
     .expect("shared services");

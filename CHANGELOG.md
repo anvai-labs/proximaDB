@@ -32,10 +32,15 @@ the two apart. [What to do when a WAL file cannot be read](docs/04-operations/un
 says not to move or delete a snapshot. Checkpoints are on with `PROXIMADB_GRAPH_CANONICAL_REPLAY_SCOPE`, which the
 Python package sets for a server it starts (TD-WAL-7).
 
-**Known limit (embedded library):** two databases that one process has open at the same time do
-not keep their rows apart. What the first acknowledges after the second is opened is in the second's
-folder at the next start. Keep one database open in a process. The Python package `proximadb_sdk`
-starts a server process for each object and is not affected (TD-EMB-4).
+**Fixed (embedded library):** two databases that one process has open at the same time keep their
+rows apart. Before, what the first acknowledged after the second was opened was in the second's
+folder at the next start: the catalog, the log managers, the write buffer and the manifest of the
+log files were kept for the whole process, and every open replaced them. Each database has its own
+now (TD-EMB-4, TD-EMB-5).
+`close()` also waits for a flush that the size trigger started. If one is still running after 90 s, the
+database stays open and keeps its folder: `close()` returns the collections still flushing (the Python
+package raises them) and can be called again. By reading, the engines
+that flush are still shared by the process and are given no database's catalog (TD-EMB-8).
 
 **Known limit:** on an S3-compatible store that does not enforce conditional writes, such
 as Garage v1.1.0, let only one server write to a table. See the supported surface.

@@ -1049,23 +1049,21 @@ async fn hold_read(state: std::sync::Arc<ReadGateState>, gate: ReadGate) {
     state.waiting.fetch_sub(1, Ordering::SeqCst);
 }
 
-/// ADR-100: the process-global catalog slot the WAL, recovery and the
-/// background owner lookup read, holding ONE numeric collection `id` owned by
-/// `tenant` through its `tenant:<id>` tag. A test that drives a background
-/// owner lookup (compaction worker, staged commit) installs it and calls
-/// [`Self::restore`]. The slot is process-global: a test that swaps it runs
-/// under `serial_test::serial` on the default group, with every other test
-/// that swaps it.
+/// ADR-100: the catalog slot of ONE engine's log state, holding ONE numeric
+/// collection `id` owned by `tenant` through its `tenant:<id>` tag. A test that
+/// drives a background owner lookup (compaction worker, staged commit) installs
+/// it into the log state of the code it drives and calls [`Self::restore`].
+/// That state belongs to the test alone (TD-EMB-4), so no other test shares it.
 pub(crate) struct GlobalCatalogGuard {
-    slot:
-        std::sync::Arc<tokio::sync::RwLock<Option<std::sync::Arc<crate::catalog::CatalogManager>>>>,
+    context: std::sync::Arc<crate::storage::persistence::write_ahead_log::WalContext>,
     previous: Option<std::sync::Arc<crate::catalog::CatalogManager>>,
 }
 
 impl GlobalCatalogGuard {
     /// Install a catalog that knows collection `id` (named `name`, in the
-    /// `default` namespace) owned by `tenant`.
+    /// `default` namespace) owned by `tenant`, in the log state `context`.
     pub(crate) async fn install_owned_collection(
+        context: &std::sync::Arc<crate::storage::persistence::write_ahead_log::WalContext>,
         catalog: &str,
         id: u64,
         name: &str,
@@ -1097,15 +1095,17 @@ impl GlobalCatalogGuard {
             .await?;
         let manager = std::sync::Arc::new(crate::catalog::CatalogManager::new());
         manager.register(catalog).await?;
-        let slot = crate::storage::persistence::write_ahead_log::get_global_catalog();
-        let previous = slot.write().await.replace(manager);
-        Ok(Self { slot, previous })
+        let previous = context.replace_catalog(Some(manager)).await;
+        Ok(Self {
+            context: std::sync::Arc::clone(context),
+            previous,
+        })
     }
 
     /// Put the previous catalog back. Call before asserting, so a failure
-    /// leaks nothing into the next test's lookups.
+    /// leaks nothing into the next lookups of this state.
     pub(crate) async fn restore(self) {
-        *self.slot.write().await = self.previous;
+        self.context.replace_catalog(self.previous).await;
     }
 }
 
@@ -1181,4 +1181,58 @@ pub(crate) fn family_delta(
         }
     }
     delta
+}
+
+/// A log manager of an engine of its own, as a test that stands alone needs.
+pub(crate) async fn wal_manager_of_its_own() -> anyhow::Result<
+    std::sync::Arc<crate::storage::persistence::write_ahead_log::WriteAheadLogManager>,
+> {
+    use crate::storage::persistence::write_ahead_log::{
+        WALConfig, WalContext, WriteAheadLogManager,
+    };
+    Ok(std::sync::Arc::new(
+        WriteAheadLogManager::new(std::sync::Arc::new(WalContext::new()), WALConfig::default())
+            .await?,
+    ))
+}
+
+/// Vector operations on SST and the collection service behind them, with a log state of
+/// their own and a catalog under a temporary folder that is left in place.
+pub(crate) async fn vector_service_of_its_own() -> anyhow::Result<(
+    std::sync::Arc<crate::services::operations::vectors::VectorOperationsService>,
+    std::sync::Arc<crate::services::collection::manager::CollectionService>,
+)> {
+    use std::sync::Arc;
+
+    let temp_dir = tempfile::tempdir()?;
+    let storage_url = format!("file:///{}", temp_dir.path().display());
+    let storage_engine = Arc::new(crate::storage::engines::sst::SstEngine::new().await?);
+    let wal_manager = wal_manager_of_its_own().await?;
+    let axis_manager =
+        Arc::new(crate::index::AxisManager::new(crate::index::axis::AxisConfig::default()).await?);
+    // The system catalog is the sole store of the collections.
+    let catalog_manager = Arc::new(crate::catalog::CatalogManager::new());
+    catalog_manager
+        .create_native_catalog("default", &storage_url)
+        .await?;
+    let storage_config = crate::core::config::StorageConfig {
+        metadata_url: storage_url,
+        ..Default::default()
+    };
+    let collection_service = Arc::new(
+        crate::services::collection::manager::CollectionService::new(storage_config)
+            .await?
+            .with_catalog_manager(catalog_manager),
+    );
+    let vector_service = Arc::new(
+        crate::services::operations::vectors::VectorOperationsService::new(
+            storage_engine,
+            wal_manager,
+            axis_manager,
+            collection_service.clone() as Arc<dyn proximadb_runtime::CollectionPort>,
+        ),
+    );
+    // Kept for the life of the test process.
+    std::mem::forget(temp_dir);
+    Ok((vector_service, collection_service))
 }

@@ -551,7 +551,10 @@ enum SweepOwner {
 /// (`Unresolved`) — is the operator's, under [`RETIREMENT_SWEEP_OPERATOR_REASON`]:
 /// never `ownerless_collection`, which means only a collection that has no
 /// owner.
-async fn sweep_owner(dir_url: &str) -> SweepOwner {
+async fn sweep_owner(
+    wal_context: Option<&crate::storage::persistence::write_ahead_log::WalContext>,
+    dir_url: &str,
+) -> SweepOwner {
     use crate::storage::object_attribution::{
         Attribution, BaseRole, CatalogRead, CatalogView, ConfiguredBase, attribute,
     };
@@ -561,19 +564,15 @@ async fn sweep_owner(dir_url: &str) -> SweepOwner {
         // A path the object store does not open (a bare local path): no tenant to read.
         Ok(None) | Err(_) => return SweepOwner::Operator,
     };
-    let (rows, catalog_read) =
-        match crate::storage::persistence::write_ahead_log::get_global_catalog()
-            .read()
-            .await
-            .clone()
-        {
+    let (rows, catalog_read) = match wal_context {
+        Some(context) => match context.catalog().await {
             Some(_) => {
-                let rows: Vec<_> =
-                    crate::storage::persistence::write_ahead_log::list_collections_from_catalog()
-                        .await
-                        .into_iter()
-                        .map(|meta| meta.collection)
-                        .collect();
+                let rows: Vec<_> = context
+                    .list_collections_from_catalog()
+                    .await
+                    .into_iter()
+                    .map(|meta| meta.collection)
+                    .collect();
                 (rows, CatalogRead::Succeeded)
             }
             None => (
@@ -582,7 +581,14 @@ async fn sweep_owner(dir_url: &str) -> SweepOwner {
                     error: "no catalog is wired".to_string(),
                 },
             ),
-        };
+        },
+        None => (
+            Vec::new(),
+            CatalogRead::Failed {
+                error: "no catalog is wired".to_string(),
+            },
+        ),
+    };
     // The directory's container, at its root: the engine reads a key relative
     // to the base it lies under, and `data/{tenant}/…` names the tenant only
     // when the base is the container root.
@@ -599,6 +605,11 @@ async fn sweep_owner(dir_url: &str) -> SweepOwner {
 /// Manages background compaction of SST files
 pub struct Compaction {
     config: SstConfig,
+    /// The log state of the engine this compaction belongs to (TD-EMB-4), once the engine
+    /// set it: the catalog a collection's owner and schema fingerprint are read from.
+    wal_context: std::sync::OnceLock<
+        std::sync::Arc<crate::storage::persistence::write_ahead_log::WalContext>,
+    >,
     task_queue: Arc<Mutex<VecDeque<QueuedCompaction>>>,
     task_notify: Arc<Notify>,
     /// Background worker join handles. Interior-mutable so `start_workers` can
@@ -740,6 +751,22 @@ fn follow_up_input_cap(
 }
 
 impl Compaction {
+    /// Say which engine's log state this compaction reads the catalog through (TD-EMB-4).
+    /// `false` when one was set before; that one stays.
+    pub fn set_wal_context(
+        &self,
+        wal_context: std::sync::Arc<crate::storage::persistence::write_ahead_log::WalContext>,
+    ) -> bool {
+        self.wal_context.set(wal_context).is_ok()
+    }
+
+    /// The log state of the engine this compaction belongs to, once it was set.
+    fn wal_context(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::storage::persistence::write_ahead_log::WalContext>> {
+        self.wal_context.get()
+    }
+
     /// Filesystem factory as the extracted-port view (TD-DECOMP-82).
     fn filesystem_port(&self) -> std::sync::Arc<dyn proximadb_storage_ports::FilesystemPort> {
         self.filesystem_factory.clone()
@@ -874,6 +901,7 @@ impl Compaction {
 
         Ok(Self {
             config,
+            wal_context: std::sync::OnceLock::new(),
             task_queue: Arc::new(Mutex::new(VecDeque::new())),
             task_notify: Arc::new(Notify::new()),
             worker_handles: std::sync::Mutex::new(Vec::new()),
@@ -1031,12 +1059,14 @@ impl Compaction {
         use crate::observability::io_trace::normalize_owner;
         match captured {
             Some(tenant) if normalize_owner(Some(tenant.as_str()), None).is_some() => Some(tenant),
-            _ => {
-                crate::storage::persistence::write_ahead_log::collection_owner_by_id(
-                    &task.collection_object_id.to_string(),
-                )
-                .await
-            }
+            _ => match self.wal_context() {
+                Some(context) => {
+                    context
+                        .collection_owner_by_id(&task.collection_object_id.to_string())
+                        .await
+                }
+                None => None,
+            },
         }
     }
 
@@ -2739,6 +2769,7 @@ impl Compaction {
     ) {
         let (shred_spec, schema_fingerprint) =
             Self::extract_shred_spec_and_fingerprint_from_inputs(
+                self.wal_context().map(std::sync::Arc::as_ref),
                 &self.filesystem_port(),
                 &task.input_files,
                 collection_id,
@@ -2841,7 +2872,7 @@ impl Compaction {
     /// path (see [`sweep_owner`]).
     async fn sweep_collection_dir(&self, dir: String) {
         let drain = self.drain_pending_for_dir(Path::new(&dir));
-        match sweep_owner(&dir).await {
+        match sweep_owner(self.wal_context().map(std::sync::Arc::as_ref), &dir).await {
             SweepOwner::Tenant(tenant) => {
                 let _ = crate::observability::io_trace::with_collection_scope(
                     Some(tenant.as_str()),
@@ -3339,6 +3370,7 @@ impl Compaction {
             let port = self.filesystem_port();
             let schema_fingerprint =
                 crate::storage::engines::sst::segment_format::resolve_compaction_schema_fingerprint_bounded(
+                    self.wal_context().map(std::sync::Arc::as_ref),
                     &port,
                     &task.input_files,
                     &collection_id,
@@ -4611,6 +4643,7 @@ impl Compaction {
     }
 
     async fn extract_shred_spec_and_fingerprint_from_inputs(
+        wal_context: Option<&crate::storage::persistence::write_ahead_log::WalContext>,
         factory: &Arc<dyn proximadb_storage_ports::FilesystemPort>,
         input_files: &[PathBuf],
         collection_id: &str,
@@ -4631,14 +4664,14 @@ impl Compaction {
         // catalog or fall back to 0 (never stamp an older stale fingerprint).
         let schema_fingerprint = match merge_input_schema_fingerprints(fingerprints) {
             Some(fp) => fp,
-            None => {
-                crate::storage::persistence::write_ahead_log::resolve_collection_meta_by_id_from_catalog(
-                    collection_id,
-                )
-                .await
-                .map(|meta| meta.schema_fingerprint)
-                .unwrap_or(0)
-            }
+            None => match wal_context {
+                Some(context) => context
+                    .resolve_collection_meta_by_id_from_catalog(collection_id)
+                    .await
+                    .map(|meta| meta.schema_fingerprint)
+                    .unwrap_or(0),
+                None => 0,
+            },
         };
         (shred_spec, schema_fingerprint)
     }

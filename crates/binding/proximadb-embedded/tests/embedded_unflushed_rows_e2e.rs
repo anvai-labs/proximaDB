@@ -123,7 +123,7 @@ fn act(role: &str) {
             db.create_collection("docs", 4, Some(engine))
                 .expect("create");
             println!("SEEN {}", seen(&db));
-            db.close();
+            assert!(db.close().is_empty());
             std::process::exit(0);
         }
         "count" => {
@@ -131,7 +131,7 @@ fn act(role: &str) {
             let listed = db.list_collections().expect("list");
             let counts: Vec<_> = listed.iter().map(|one| one.vector_count).collect();
             println!("SEEN {counts:?}");
-            db.close();
+            assert!(db.close().is_empty());
             std::process::exit(0);
         }
         "try" => {
@@ -142,7 +142,7 @@ fn act(role: &str) {
         _ => {}
     }
     match end {
-        "side_by_side" => {
+        "side_by_side" | "side_by_side_closed" => {
             // Both number their first collection alike.
             let names = ["v", "w"];
             let dbs = names.map(|name| open(&format!("{dir}/{name}")));
@@ -156,6 +156,65 @@ fn act(role: &str) {
                 }
             }
             println!("SEEN {} {}", rows(&dbs[0]), rows(&dbs[1]));
+            if end == "side_by_side" {
+                std::process::abort();
+            }
+            for db in dbs {
+                assert!(db.close().is_empty());
+            }
+            std::process::exit(0);
+        }
+        "flush_beside" => {
+            // Both number their first collection alike. Each writes, the first flushes while
+            // the second is open, and each writes again.
+            let dbs = ["v", "w"].map(|name| open(&format!("{dir}/{name}")));
+            for db in &dbs {
+                db.create_collection("docs", 4, Some(engine))
+                    .expect("create");
+            }
+            insert(&dbs[0], "v0", 0.1);
+            insert(&dbs[1], "w0", 0.1);
+            dbs[0].flush().expect("the first database flushes");
+            insert(&dbs[0], "v2", 0.5);
+            insert(&dbs[1], "w2", 0.5);
+            // The manifest is written behind the writes, every 100 ms: let it reach the disk.
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            println!("SEEN {} {}", rows(&dbs[0]), rows(&dbs[1]));
+            std::process::abort();
+        }
+        "then_another" => {
+            // The first stays open while the second is opened, written to and closed; then
+            // the first writes again.
+            let first = open(&format!("{dir}/v"));
+            first
+                .create_collection("docs", 4, Some(engine))
+                .expect("create");
+            insert(&first, "v0", 0.1);
+            {
+                let second = open(&format!("{dir}/w"));
+                second
+                    .create_collection("docs", 4, Some(engine))
+                    .expect("create");
+                insert(&second, "w0", 0.1);
+                assert!(second.close().is_empty());
+            }
+            insert(&first, "v2", 0.5);
+            println!("SEEN {}", rows(&first));
+            assert!(first.close().is_empty());
+            std::process::exit(0);
+        }
+        "drop_beside" => {
+            // Both number their first collection alike; one drops its own.
+            let names = ["v", "w"];
+            let dbs = names.map(|name| open(&format!("{dir}/{name}")));
+            for (db, name) in dbs.iter().zip(names) {
+                db.create_collection("docs", 4, Some(engine))
+                    .expect("create");
+                insert(db, &format!("{name}0"), 0.1);
+            }
+            dbs[0].delete_collection("docs").expect("drop");
+            insert(&dbs[1], "w2", 0.5);
+            println!("SEEN {}", rows(&dbs[1]));
             std::process::abort();
         }
         "opened_again" => {
@@ -187,7 +246,7 @@ fn act(role: &str) {
             insert(&db, "v2", 0.5);
             db.flush().expect("flush");
             println!("SEEN {}", seen(&db));
-            db.close();
+            assert!(db.close().is_empty());
             std::process::exit(0);
         }
         _ => {}
@@ -209,9 +268,9 @@ fn act(role: &str) {
         "dropped" => {}
         "flushed" => {
             db.flush().expect("flush");
-            db.close();
+            assert!(db.close().is_empty());
         }
-        _ => db.close(),
+        _ => assert!(db.close().is_empty()),
     }
     drop(db);
     std::process::exit(0);
@@ -367,36 +426,200 @@ fn updates_and_deletes_survive_a_replay_that_was_cut_off_nova() {
     );
 }
 
-/// Two databases that one process has open keep their own rows, while it runs and after it
-/// died.
-#[ignore = "TD-EMB-4: the log's state is kept for the whole process; red until its fix"]
-#[test]
-fn two_databases_of_one_process_keep_their_own_vectors() {
-    let test = "two_databases_of_one_process_keep_their_own_vectors";
+/// Each of `v` and `w` holds exactly `own` when it is opened again, twice, by a process of its own.
+fn check_two(test: &str, engine: &str, path: &str, own: [&str; 2], wrong: &mut Vec<String>) {
+    for (name, own) in ["v", "w"].into_iter().zip(own) {
+        for start in 1..=2 {
+            let seen = run(test, format!("rows:{engine}:{path}/{name}"));
+            if seen != own {
+                wrong.push(format!("{engine}, {name}, start {start}: {seen}"));
+            }
+        }
+    }
+}
+
+/// What `v` and `w` hold after each wrote `0` and `2`.
+const BOTH_KEPT: [&str; 2] = [
+    r#"["v0=0.1", "v2=0.5"] ["v0", "v2"] false"#,
+    r#"["w0=0.1", "w2=0.5"] ["w0", "w2"] false"#,
+];
+
+/// Run `end` on two databases in a new data directory, and note what they held while open.
+fn run_two(
+    test: &str,
+    end: &str,
+    engine: &str,
+    wrong: &mut Vec<String>,
+) -> (tempfile::TempDir, String) {
+    let (dir, path) = data_dir();
+    let seen = run(test, format!("{end}:{engine}:{path}"));
+    if seen != BOTH_KEPT.join(" ") {
+        wrong.push(format!("{engine}, open: {seen}"));
+    }
+    (dir, path)
+}
+
+/// Two databases side by side, ended as `end` says, hold their own rows while open and
+/// when each is opened again.
+fn side_by_side_keeps_its_own(test: &str, end: &str) {
     if let Ok(role) = std::env::var(ROLE) {
         return act(&role);
     }
-    let kept = [
+    let mut wrong = Vec::new();
+    for engine in ENGINES {
+        let (_dir, path) = run_two(test, end, engine, &mut wrong);
+        check_two(test, engine, &path, BOTH_KEPT, &mut wrong);
+    }
+    assert!(wrong.is_empty(), "want {BOTH_KEPT:?}\n{}", wrong.join("\n"));
+}
+
+/// Two databases that one process has open keep their own rows, while it runs and after it
+/// died.
+#[test]
+fn two_databases_of_one_process_keep_their_own_vectors() {
+    let test = "two_databases_of_one_process_keep_their_own_vectors";
+    side_by_side_keeps_its_own(test, "side_by_side");
+}
+
+/// The same after both were closed as one closes a database.
+#[test]
+fn two_databases_of_one_process_keep_their_own_vectors_after_a_clean_stop() {
+    let test = "two_databases_of_one_process_keep_their_own_vectors_after_a_clean_stop";
+    side_by_side_keeps_its_own(test, "side_by_side_closed");
+}
+
+/// A database that stays open while another is opened, written to and closed writes its next
+/// row into its own folder, and the other's row is in the other's folder only.
+#[test]
+fn a_database_keeps_its_rows_while_another_opens_and_closes() {
+    let test = "a_database_keeps_its_rows_while_another_opens_and_closes";
+    if let Ok(role) = std::env::var(ROLE) {
+        return act(&role);
+    }
+    let (first, second) = (
         r#"["v0=0.1", "v2=0.5"] ["v0", "v2"] false"#,
-        r#"["w0=0.1", "w2=0.5"] ["w0", "w2"] false"#,
-    ];
+        r#"["w0=0.1"] ["w0"] false"#,
+    );
     let mut wrong = Vec::new();
     for engine in ENGINES {
         let (_dir, path) = data_dir();
-        let seen = run(test, format!("side_by_side:{engine}:{path}"));
-        if seen != kept.join(" ") {
-            wrong.push(format!("{engine}, open: {seen}"));
+        let seen = run(test, format!("then_another:{engine}:{path}"));
+        if seen != first {
+            wrong.push(format!("{engine}, while the first is open: {seen}"));
         }
-        for (name, kept) in ["v", "w"].into_iter().zip(kept) {
-            for start in 1..=2 {
-                let seen = run(test, format!("rows:{engine}:{path}/{name}"));
-                if seen != kept {
-                    wrong.push(format!("{engine}, {name}, start {start}: {seen}"));
+        check_two(test, engine, &path, [first, second], &mut wrong);
+    }
+    assert!(
+        wrong.is_empty(),
+        "want {first} and {second}\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// How many manifest entries under `folder` (its own sub-folders included) name the storage
+/// folder `url` of a batch. A line of a manifest is one entry in JSON.
+fn manifest_entries_for(folder: &std::path::Path, url: &str) -> usize {
+    let mut found = 0;
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                found += text
+                    .lines()
+                    .filter(|line| line.contains(&format!("\"storage_url\":\"{url}")))
+                    .count();
+            }
+        }
+    }
+    found
+}
+
+/// Two databases of one process, one of them flushing: the manifest of each speaks of the
+/// batches of its own folder only. When each is opened alone it has its own rows. An open of
+/// the other database leaves the log file that the first still holds alone; the open of the
+/// first applies it: the replay writes segments and removes what it applied.
+#[test]
+fn each_database_s_manifest_speaks_of_its_own_batches() {
+    let test = "each_database_s_manifest_speaks_of_its_own_batches";
+    if let Ok(role) = std::env::var(ROLE) {
+        return act(&role);
+    }
+    let kept = BOTH_KEPT;
+    let mut wrong = Vec::new();
+    for engine in ENGINES {
+        let (_dir, path) = run_two(test, "flush_beside", engine, &mut wrong);
+        for (name, other) in [("v", "w"), ("w", "v")] {
+            let own_path = format!("{path}/{name}");
+            let folder = std::path::Path::new(&own_path);
+            let own = manifest_entries_for(folder, &format!("file://{own_path}"));
+            let foreign = manifest_entries_for(folder, &format!("file://{path}/{other}"));
+            if own == 0 || foreign != 0 {
+                wrong.push(format!(
+                    "{engine}, {name}: its manifest names {own} of its own batches and \
+                     {foreign} of another database's"
+                ));
+            }
+        }
+        // The log file of the batch that the first database wrote after its flush.
+        let held = log_files(std::path::Path::new(&format!("{path}/v")));
+        if held.is_empty() {
+            wrong.push(format!(
+                "{engine}, v: no log file was written after its flush"
+            ));
+        }
+        for start in 1..=2 {
+            let seen = run(test, format!("rows:{engine}:{path}/w"));
+            if seen != kept[1] {
+                wrong.push(format!("{engine}, w, start {start}: {seen}"));
+            }
+            // An open of the other database leaves the log files of v to v.
+            if start == 1 {
+                let gone = held.iter().filter(|file| !file.exists()).count();
+                if gone != 0 {
+                    wrong.push(format!(
+                        "{engine}, start {start}: {gone} of the log files of v are gone after w was opened"
+                    ));
                 }
+            }
+            let seen = run(test, format!("rows:{engine}:{path}/v"));
+            if seen != kept[0] {
+                wrong.push(format!("{engine}, v, start {start}: {seen}"));
             }
         }
     }
     assert!(wrong.is_empty(), "want {kept:?}\n{}", wrong.join("\n"));
+}
+
+/// A drop in one database takes nothing from the collection of the same id in another that
+/// the process has open: neither its rows nor its log.
+#[test]
+fn a_drop_in_one_database_leaves_the_other_s_rows_and_log() {
+    let test = "a_drop_in_one_database_leaves_the_other_s_rows_and_log";
+    if let Ok(role) = std::env::var(ROLE) {
+        return act(&role);
+    }
+    let kept = r#"["w0=0.1", "w2=0.5"] ["w0", "w2"] false"#;
+    let mut wrong = Vec::new();
+    for engine in ENGINES {
+        let (_dir, path) = data_dir();
+        let seen = run(test, format!("drop_beside:{engine}:{path}"));
+        if seen != kept {
+            wrong.push(format!("{engine}, open: {seen}"));
+        }
+        let root = std::path::Path::new(&path);
+        let (dropped, other) = (log_files(&root.join("v")), log_files(&root.join("w")));
+        if !dropped.is_empty() || other.is_empty() {
+            wrong.push(format!("{engine}, log files: {dropped:?} and {other:?}"));
+        }
+        let seen = run(test, format!("rows:{engine}:{path}/w"));
+        if seen != kept {
+            wrong.push(format!("{engine}, the other opened again: {seen}"));
+        }
+    }
+    assert!(wrong.is_empty(), "want {kept}\n{}", wrong.join("\n"));
 }
 
 /// A process that opens a directory a second time and then dies loses the vectors of

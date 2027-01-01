@@ -1,0 +1,31 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-COMPACT-20: compaction reads the wrong collection id from the paths of its inputs
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | Open
+| Priority | MEDIUM: rows are read right; the schema fingerprint of the compacted file is wrong.
+| Component | `Compaction::extract_collection_id_from_paths` in `src/storage/engines/sst/compaction.rs`
+| Relates to | TD-EMB-8
+|===
+
+== Observed
+
+On the server, 2026-12-31, develop `d2725147a` with a probe line (local files, default engine, the
+in-memory compaction route): a SQL table with a vector column, rows inserted, updated and deleted,
+a column added with a default and a column dropped, each stage flushed, then
+`COMPACT TABLE ... FULL`. For a path `{root}/{id}/data/{file}.pax` the function returns the name of
+`{root}`, not `{id}`. The catalog lookup finds nothing, and the compacted file carries schema
+fingerprint 0 where the inputs differed. `SELECT`, point reads, vector order and a REST scan
+answered the same rows before, after, and after a restart.
+
+== By reading
+
+The same id is written as the collection hash of the new block header; no reader of it was found.
+
+== Acceptance
+
+A test in which compaction's inputs carry different fingerprints and the output carries the
+catalog's current one.

@@ -2217,127 +2217,19 @@ mod executor_tests {
     }
 
     async fn create_test_executor() -> MultiModalQueryExecutor {
-        use crate::index::AxisManager;
-        use crate::services::collection::manager::CollectionService;
-        use crate::services::operations::vectors::VectorOperationsService;
-        use crate::storage::engines::sst::SstEngine;
-        use crate::storage::persistence::write_ahead_log::WriteAheadLogManager;
-
-        // Create temporary directory for storage
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let storage_url = format!("file:///{}", temp_dir.path().display());
-
-        // Create SST storage engine
-        let storage_engine = Arc::new(SstEngine::new().await.expect("Failed to create SST engine"));
-
-        // Create WAL manager with default config
-        use crate::storage::persistence::write_ahead_log::WALConfig;
-        let wal_config = WALConfig::default();
-        let wal_manager = Arc::new(
-            WriteAheadLogManager::new(wal_config)
-                .await
-                .expect("Failed to create WAL manager"),
-        );
-
-        // Create Axis index manager with default config
-        use crate::index::axis::AxisConfig;
-        let axis_config = AxisConfig::default();
-        let axis_manager = Arc::new(
-            AxisManager::new(axis_config)
-                .await
-                .expect("Failed to create Axis manager"),
-        );
-
-        // Create collection service backed by the system catalog (sole store).
-        use crate::catalog::CatalogManager;
-        use crate::core::config::StorageConfig;
-
-        let catalog_manager = Arc::new(CatalogManager::new());
-        catalog_manager
-            .create_native_catalog("default", &storage_url)
+        let (vector_service, _) = crate::testing::vector_service_of_its_own()
             .await
-            .expect("Failed to create test xCatalog");
-        let storage_config = StorageConfig {
-            metadata_url: storage_url.clone(),
-            ..Default::default()
-        };
-        let collection_service = Arc::new(
-            CollectionService::new(storage_config)
-                .await
-                .expect("Failed to create collection service")
-                .with_catalog_manager(catalog_manager.clone()),
-        );
-
-        // Create vector operations service with all dependencies
-        let vector_service = Arc::new(VectorOperationsService::new(
-            storage_engine,
-            wal_manager,
-            axis_manager,
-            collection_service as Arc<dyn proximadb_runtime::CollectionPort>,
-        ));
-
-        // Create graph service
+            .expect("a vector service");
         let graph_service = Arc::new(crate::graph::service::GraphOperationsService::new());
-
-        // Keep temp_dir alive by leaking it (tests are short-lived)
-        std::mem::forget(temp_dir);
-
         MultiModalQueryExecutor::new(Some(vector_service), graph_service)
     }
 
     async fn create_test_executor_with_collection() -> MultiModalQueryExecutor {
-        use crate::index::AxisManager;
-        use crate::services::collection::manager::CollectionService;
-        use crate::services::operations::vectors::VectorOperationsService;
-        use crate::storage::engines::sst::SstEngine;
-        use crate::storage::persistence::write_ahead_log::WriteAheadLogManager;
-
-        // Create temporary directory for storage
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let storage_url = format!("file:///{}", temp_dir.path().display());
-
-        // Create SST storage engine
-        let storage_engine = Arc::new(SstEngine::new().await.expect("Failed to create SST engine"));
-
-        // Create WAL manager with default config
-        use crate::storage::persistence::write_ahead_log::WALConfig;
-        let wal_config = WALConfig::default();
-        let wal_manager = Arc::new(
-            WriteAheadLogManager::new(wal_config)
-                .await
-                .expect("Failed to create WAL manager"),
-        );
-
-        // Create Axis index manager with default config
-        use crate::index::axis::AxisConfig;
-        let axis_config = AxisConfig::default();
-        let axis_manager = Arc::new(
-            AxisManager::new(axis_config)
-                .await
-                .expect("Failed to create Axis manager"),
-        );
-
-        // Create collection service backed by the system catalog (sole store).
-        use crate::catalog::CatalogManager;
-        use crate::core::config::StorageConfig;
-
-        let catalog_manager = Arc::new(CatalogManager::new());
-        catalog_manager
-            .create_native_catalog("default", &storage_url)
+        let (vector_service, collection_service) = crate::testing::vector_service_of_its_own()
             .await
-            .expect("Failed to create test xCatalog");
-        let storage_config = StorageConfig {
-            metadata_url: storage_url.clone(),
-            ..Default::default()
-        };
-        let collection_service = Arc::new(
-            CollectionService::new(storage_config)
-                .await
-                .expect("Failed to create collection service")
-                .with_catalog_manager(catalog_manager.clone()),
-        );
+            .expect("a vector service");
 
-        // Create the test collection before creating the vector service
+        // The test collection
         use crate::proto::proximadb_v1::{CollectionConfig, DistanceMetric, StorageEngine};
         let config = CollectionConfig {
             storage_class: None,
@@ -2371,20 +2263,7 @@ mod executor_tests {
         };
         let _ = collection_service.create_collection(&config).await;
 
-        // Create vector operations service with all dependencies
-        let vector_service = Arc::new(VectorOperationsService::new(
-            storage_engine,
-            wal_manager,
-            axis_manager,
-            collection_service as Arc<dyn proximadb_runtime::CollectionPort>,
-        ));
-
-        // Create graph service
         let graph_service = Arc::new(crate::graph::service::GraphOperationsService::new());
-
-        // Keep temp_dir alive by leaking it (tests are short-lived)
-        std::mem::forget(temp_dir);
-
         MultiModalQueryExecutor::new(Some(vector_service), graph_service)
     }
 

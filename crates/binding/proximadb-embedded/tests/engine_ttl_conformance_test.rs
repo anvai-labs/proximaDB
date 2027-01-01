@@ -278,7 +278,7 @@ fn run_ttl_conformance(engine: &str, path: PathKind) {
             .map(|r| (r.score, r.valid_to_ns, r.expires_at))
     );
 
-    db.close();
+    assert!(db.close().is_empty());
 }
 
 macro_rules! ttl_case {

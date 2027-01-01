@@ -356,6 +356,11 @@ impl Drop for PaxStagingAttempt<'_> {
 pub struct UnifiedTransactionCoordinator {
     /// Filesystem factory for multi-cloud support
     filesystem: Arc<FilesystemFactory>,
+    /// The log state of the engine this coordinator stages for (TD-EMB-4), once the engine
+    /// set it: the catalog a collection's owner is read from.
+    wal_context: std::sync::OnceLock<
+        std::sync::Arc<crate::storage::persistence::write_ahead_log::WalContext>,
+    >,
 
     /// Atomic write executor for robust operations
     atomic_executor: Box<dyn AtomicWriteExecutor>,
@@ -413,6 +418,7 @@ impl UnifiedTransactionCoordinator {
 
         let coordinator = Self {
             filesystem,
+            wal_context: std::sync::OnceLock::new(),
             atomic_executor,
             write_strategy,
             active_operations: Arc::new(DashMap::new()),
@@ -426,6 +432,15 @@ impl UnifiedTransactionCoordinator {
         coordinator.start_cleanup_task();
 
         Ok(coordinator)
+    }
+
+    /// Say which engine's log state this coordinator reads a collection's owner through
+    /// (TD-EMB-4). `false` when one was set before; that one stays.
+    pub fn set_wal_context(
+        &self,
+        wal_context: std::sync::Arc<crate::storage::persistence::write_ahead_log::WalContext>,
+    ) -> bool {
+        self.wal_context.set(wal_context).is_ok()
     }
 
     /// Begin atomic operation - creates staging directory and returns operation metadata
@@ -661,10 +676,10 @@ impl UnifiedTransactionCoordinator {
             return work.await;
         }
         let owner = match collection_id {
-            Some(collection_id) => {
-                crate::storage::persistence::write_ahead_log::collection_owner_by_id(&collection_id)
-                    .await
-            }
+            Some(collection_id) => match self.wal_context.get() {
+                Some(context) => context.collection_owner_by_id(&collection_id).await,
+                None => None,
+            },
             None => None,
         };
         crate::observability::io_trace::with_collection_scope(owner.as_deref(), route, work).await

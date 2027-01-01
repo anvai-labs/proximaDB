@@ -2844,6 +2844,7 @@ mod tests {
             None,
             Some(&config),
             crate::network::multi_server::ServiceProfile::Embedded,
+            std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new()),
         )
         .await
         .expect("failed to initialize shared services for test app state");

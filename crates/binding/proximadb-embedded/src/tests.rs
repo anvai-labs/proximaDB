@@ -194,13 +194,13 @@ mod tests {
             "ownership conflict must fail immediately"
         );
 
-        db.close();
-        db.close();
+        assert!(db.close().is_empty());
+        assert!(db.close().is_empty());
         assert!(!db.can_write(), "closed handle must be write-fenced");
 
         let reopened = EmbeddedProximaDB::new(config)
             .expect("close must release ownership before the old handle is dropped");
-        reopened.close();
+        assert!(reopened.close().is_empty());
     }
 
     #[test]
@@ -232,7 +232,7 @@ mod tests {
                 .expect("read materialized vector")
                 .is_some()
         );
-        reopened.close();
+        assert!(reopened.close().is_empty());
     }
 
     #[test]
@@ -287,7 +287,7 @@ mod tests {
                 "retry must preserve both prior and failed-flush writes"
             );
         }
-        reopened.close();
+        assert!(reopened.close().is_empty());
     }
 
     #[test]
@@ -313,7 +313,7 @@ mod tests {
             conflict.is_err(),
             "different primary roots must still conflict on a shared secondary root"
         );
-        db.close();
+        assert!(db.close().is_empty());
     }
 
     #[test]
@@ -1335,7 +1335,7 @@ mod tests {
     fn a_manifest_that_cannot_be_read_fails_the_open() {
         use proximadb::storage::persistence::write_ahead_log::manifest::manifest_segment_url;
         let (db, folder) = build_test_db();
-        db.close();
+        assert!(db.close().is_empty());
         drop(db);
 
         // A segment that is a folder is listed and cannot be read.
@@ -1351,7 +1351,12 @@ mod tests {
         assert!(error.contains(name), "{error}");
 
         std::fs::remove_dir(&segment).expect("the folder");
-        EmbeddedProximaDB::new(config).expect("open").close();
+        assert!(
+            EmbeddedProximaDB::new(config)
+                .expect("open")
+                .close()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1383,7 +1388,7 @@ mod tests {
                 .current_content("default", &collection.id),
         );
         assert_eq!(after, before + 1);
-        db.close();
+        assert!(db.close().is_empty());
     }
 
     #[test]
@@ -1433,7 +1438,7 @@ mod tests {
             .runtime
             .block_on(registry.current_content("default", &collection.id));
         assert_eq!(after_batch, after_direct + 1);
-        db.close();
+        assert!(db.close().is_empty());
     }
 
     #[test]
@@ -1441,7 +1446,7 @@ mod tests {
         let (db, _temp_dir) = build_test_db();
         db.create_collection("closed_delete_col", 4, None)
             .expect("create collection");
-        db.close();
+        assert!(db.close().is_empty());
 
         let error = db
             .delete_vector("closed_delete_col", "record-a")
@@ -1586,7 +1591,7 @@ mod tests {
             error.to_string().contains("changed"),
             "revision error should tell callers to restart: {error}"
         );
-        db.close();
+        assert!(db.close().is_empty());
     }
 
     #[test]
@@ -1604,7 +1609,7 @@ mod tests {
         let (_, cursor) = db
             .scan_records("restart_scan_col", None, 2)
             .expect("first page");
-        db.close();
+        assert!(db.close().is_empty());
 
         let reopened = EmbeddedProximaDB::new(config).expect("reopen");
         let error = reopened
@@ -1614,7 +1619,42 @@ mod tests {
             error.to_string().contains("incarnation"),
             "restart fence should be explicit: {error}"
         );
-        reopened.close();
+        assert!(reopened.close().is_empty());
+    }
+
+    /// `close` does not give the folder up while a flush the size trigger started runs; at
+    /// its bound it says which collections are flushing and stays open (TD-EMB-5).
+    #[test]
+    fn close_waits_for_a_flush_in_flight_and_keeps_the_folder_past_its_bound() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let config = EmbeddedConfig::for_low_memory(temp_dir.path().to_string_lossy().as_ref());
+        let db = EmbeddedProximaDB::new(config.clone()).expect("open");
+        db.create_collection("flush_on_close_col", 4, None)
+            .expect("create");
+        let records = (0..3)
+            .map(|i| make_test_record(&format!("r{i:02}"), 100 + i as i64))
+            .collect();
+        db.insert_proxima_records("flush_on_close_col", records)
+            .expect("insert");
+        let flush = db.wal_context.inline_flush_started("flushing");
+
+        let running = db.close_within(std::time::Duration::from_millis(300));
+        assert_eq!(running, ["flushing"], "the folder was given up");
+
+        std::thread::scope(|scope| {
+            let closing = scope.spawn(|| db.close());
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            assert!(!closing.is_finished(), "close returned during a flush");
+            drop(flush);
+            assert!(closing.join().expect("close").is_empty());
+        });
+
+        let reopened = EmbeddedProximaDB::new(config).expect("reopen");
+        let rows = reopened
+            .scan_records("flush_on_close_col", None, 10)
+            .expect("scan");
+        assert_eq!(rows.0.len(), 3);
+        assert!(reopened.close().is_empty());
     }
 
     #[test]
@@ -1788,7 +1828,7 @@ mod tests {
             }
             std::fs::write(data_dir.join("legacy.sst"), b"pre-#1743 residue").unwrap();
 
-            db.close();
+            assert!(db.close().is_empty());
         }
 
         // Reopening must succeed — the migration-risk scan is best-effort
@@ -1856,7 +1896,7 @@ mod tests {
                 .contains("IDs count (2) must match vectors count (1)"),
             "unexpected error: {err}"
         );
-        db.close();
+        assert!(db.close().is_empty());
     }
 
     /// `DROP TABLE` deletes the segments of the table, and a table created with
@@ -1922,7 +1962,7 @@ mod tests {
             sql(create);
             assert_eq!(count(), empty, "{case}");
             assert!(left.is_empty(), "{case}: {left:?}");
-            db.close();
+            assert!(db.close().is_empty());
         }
     }
 
@@ -1990,7 +2030,7 @@ mod tests {
             Some(globex_x.as_str()),
             "globex's x survives acme's delete"
         );
-        db.close();
+        assert!(db.close().is_empty());
     }
 
     /// TD-COLLNAME-1 PR-2: the record operations a tenant-configured library
@@ -2092,7 +2132,7 @@ mod tests {
             db.delete_vector("only_default", "r1").is_err(),
             "acme cannot write tombstones into the default tenant's collection"
         );
-        db.close();
+        assert!(db.close().is_empty());
     }
 
     /// The library records the data format beside its catalog, and refuses a catalog
@@ -2108,7 +2148,7 @@ mod tests {
         };
         for _ in 0..2 {
             let mut db = EmbeddedProximaDB::new(config.clone()).expect("a new directory opens");
-            db.close();
+            assert!(db.close().is_empty());
         }
         std::fs::remove_file(temp.path().join("metadata/DATA_FORMAT")).expect("it was recorded");
         let error = EmbeddedProximaDB::new(config)

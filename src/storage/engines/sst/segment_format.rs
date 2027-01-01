@@ -1273,15 +1273,20 @@ pub(crate) fn merge_input_schema_fingerprints<I: IntoIterator<Item = u64>>(
 /// 3. `0` (`LEGACY_SCHEMA_FINGERPRINT_SENTINEL`) when inputs are legacy or carry
 ///    conflicting evolved fingerprints with no catalog override.
 pub(crate) async fn resolve_compaction_schema_fingerprint_bounded(
+    wal_context: Option<&crate::storage::persistence::write_ahead_log::WalContext>,
     port: &std::sync::Arc<dyn proximadb_storage_ports::FilesystemPort>,
     input_files: &[std::path::PathBuf],
     collection_id: &str,
 ) -> u64 {
-    if let Some(meta) =
-        crate::storage::persistence::write_ahead_log::resolve_collection_meta_by_id_from_catalog(
-            collection_id,
-        )
-        .await
+    let from_catalog = match wal_context {
+        Some(context) => {
+            context
+                .resolve_collection_meta_by_id_from_catalog(collection_id)
+                .await
+        }
+        None => None,
+    };
+    if let Some(meta) = from_catalog
         && meta.schema_fingerprint != 0
     {
         return meta.schema_fingerprint;

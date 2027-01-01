@@ -9665,6 +9665,7 @@ mod tests {
             // other system's location, which is never a place to remove from.
             svc.attach_write_log(Arc::new(
                 crate::storage::persistence::write_ahead_log::WriteAheadLogManager::new_with_path_resolver(
+                    Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new()),
                     config,
                     "resolved".to_string(),
                     Arc::new(UnderRoot("s3://bucket/lake/lake_events".to_string())),

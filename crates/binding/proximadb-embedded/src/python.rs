@@ -2371,16 +2371,23 @@ impl PyProximaDB {
         // Take the Arc out of the Option, dropping our reference.
         // If this was the last Arc clone (all allow_threads closures have returned),
         // EmbeddedProximaDB is dropped here → Tokio runtime shuts down → file handles closed.
-        let arc = self
+        let mut inner = self
             .inner
             .lock()
-            .map_err(|_| PyRuntimeError::new_err("Database mutex poisoned"))?
-            .take();
-        if let Some(arc) = arc {
+            .map_err(|_| PyRuntimeError::new_err("Database mutex poisoned"))?;
+        if let Some(arc) = inner.take() {
             let flush_result = arc
                 .flush()
                 .map_err(|e| PyRuntimeError::new_err(format!("Flush failed: {}", e)));
-            arc.close();
+            let running = arc.close();
+            if !running.is_empty() {
+                // Still open: the caller can close again.
+                *inner = Some(arc);
+                return Err(PyRuntimeError::new_err(format!(
+                    "not closed, still flushing: {}",
+                    running.join(", ")
+                )));
+            }
             drop(arc);
             flush_result
         } else {
@@ -2393,7 +2400,9 @@ impl PyProximaDB {
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(arc) = guard.take() {
                 let _ = arc.flush();
-                arc.close();
+                // Dropping the list is right here: the object is being collected, nothing can
+                // be raised, and `close` has logged the collections.
+                let _still_flushing = arc.close();
                 drop(arc);
             }
         }

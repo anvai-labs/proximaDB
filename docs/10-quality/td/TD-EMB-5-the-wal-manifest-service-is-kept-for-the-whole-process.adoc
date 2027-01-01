@@ -1,0 +1,70 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-EMB-5: the WAL manifest service is kept for the whole process
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Resolved (2026-12-28).** The manifest of an engine is part of the log state of that engine since the change that closes this entry; its gate is the test named below.
+| Priority | HIGH: it is the fault TD-EMB-4 names, for the file that says which batches were written.
+| Component | `WalContext::init_manifest` and `WalContext::manifest_service` in `src/storage/persistence/write_ahead_log/mod.rs`; `open` in `write_ahead_log/manifest/mod.rs`; `init_manifest` in `crates/binding/proximadb-embedded/src/lib.rs`
+| Relates to | TD-EMB-4, TD-WAL-7, TD-OBJSTORE-8
+|===
+
+== Found by reading
+
+This was found while TD-EMB-4 was fixed, and what it says about the code before the fix is by
+reading. The test below is the run that decides.
+
+`GLOBAL_MANIFEST` was one `static` for the whole process. `init` returned the service that was
+already there, and `reset` shut that service down and cleared the slot. The embedded library called
+`reset` and then `init` at every open. So with two databases of one process, the open of the second
+shut the manifest service of the first down and installed its own. From then on both databases
+entered the batches they wrote in the second's manifest, in the second's folder.
+
+A foreign entry does more than take room. Recovery lists the log folder of every storage folder an
+entry names, and two databases number their first collection alike (TD-EMB-4): so the second
+database's recovery listed the first's folder too, replayed the first's log files into the second,
+and retired them.
+
+== The test
+
+`each_database_s_manifest_speaks_of_its_own_batches`, in
+`crates/binding/proximadb-embedded/tests/embedded_unflushed_rows_e2e.rs`, on sst, helix and nova.
+One process opens `v` and `w`; each writes a vector; `v` flushes while `w` is open; each writes
+again; the process waits 800 ms, because the manifest is written behind the writes every 100 ms,
+and is killed. Then:
+
+. the manifest under `v` names batches of `v` and none of `w`; the manifest under `w` the other
+  way round;
+. each opened alone in a process of its own, twice, holds exactly its own rows;
+. the log file `v` wrote after its flush is still there after `w` was opened alone.
+
+== Fix
+
+The manifest of an engine is part of its log state (`WalContext`, TD-EMB-4):
+
+* `WalContext::init_manifest` makes it once, for the log folder of the engine's configuration;
+  `manifest_service` gives it. `manifest::open` makes the service; it reads what earlier runs of
+  that engine wrote in the folder.
+* The server makes it at boot, where it made the process-wide one. The embedded library makes it
+  at each open, on the context of the database being opened, and resets nothing.
+* Every reader takes it from there: the write path (the manager that makes a disk manager tells it
+  its engine's context), recovery, the flush materializer, the flush driver, the vector search, the
+  snapshot coordinator, the SQL pipeline and the SQL facade.
+* `manifest/singleton.rs` is deleted, with `init`, `reset`, `get_service` and its free functions.
+
+== Not covered here
+
+* The server never stops its manifest service, as before the change. A server that is restarted
+  inside one process leaves the previous service's writer idle until the process ends.
+* With the feature `axis`, the AXIS index manager is kept for the whole process (TD-EMB-4).
+* A flush the size trigger started is waited for at `close`, for up to 90 s. At the bound `close`
+  keeps the folder, stays open and returns the names of the collections still flushing. A database
+  that is dropped without `close` then goes away all the same, and its runtime with it.
+* By reading, not run: a manifest write that fails at `close` is retried after it. `close` waits for
+  one try (`drain_pending`); the segment that failed stays with the background worker, which tries it
+  again for as long as the handle lives, also after the folder was given up. A database that opens the
+  folder meanwhile numbers its own segments from what it listed, so the late write can take a name it
+  uses. `GlobalManifestService::shutdown` does not end the worker either: it drops a clone of the
+  sender, not the sender.

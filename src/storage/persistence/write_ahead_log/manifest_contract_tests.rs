@@ -366,7 +366,7 @@ impl Fixture {
     }
 }
 
-fn active_entry(lsn: u64) -> GlobalManifestEntry {
+pub(super) fn active_entry(lsn: u64) -> GlobalManifestEntry {
     let id = BatchId::new();
     GlobalManifestEntry::new(
         lsn,

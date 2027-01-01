@@ -3037,7 +3037,10 @@ async fn a_compaction_task_without_a_captured_owner_takes_its_collections_owner(
     let input_bytes = size(&input_a)? + size(&input_b)?;
 
     // The catalog knows the collection and its owner.
+    let wal_context =
+        std::sync::Arc::new(crate::storage::persistence::write_ahead_log::WalContext::new());
     let catalog = crate::testing::GlobalCatalogGuard::install_owned_collection(
+        &wal_context,
         "compaction-owner",
         COLLECTION,
         "owned-compaction",
@@ -3055,8 +3058,12 @@ async fn a_compaction_task_without_a_captured_owner_takes_its_collections_owner(
     let factory = Arc::new(factory);
     let coordinator = Arc::new(TransactionCoordinator::new(factory, None).await?);
     let compaction = Arc::new(
-        Compaction::with_atomic_coordinator(SstConfig::default(), Some(coordinator)).await?,
+        Compaction::with_atomic_coordinator(SstConfig::default(), Some(Arc::clone(&coordinator)))
+            .await?,
     );
+    // The worker reads the owner through the log state the catalog is in.
+    coordinator.set_wal_context(std::sync::Arc::clone(&wal_context));
+    compaction.set_wal_context(std::sync::Arc::clone(&wal_context));
     compaction.start_workers(1).await?;
     let task = CompactionTask {
         collection_object_id: COLLECTION,
