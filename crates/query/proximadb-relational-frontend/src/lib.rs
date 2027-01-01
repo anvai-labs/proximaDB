@@ -40,7 +40,7 @@ use sqlparser::ast::{
     FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
     LimitClause, ObjectName, OrderByKind, Query as SqlQuery, Select as SqlSelect, SelectItem,
     SetExpr, SetOperator, SetQuantifier, Statement, TableAlias, TableFactor, UnaryOperator,
-    Value as SqlValue, ValueWithSpan, Visit, Visitor,
+    Value as SqlValue, ValueWithSpan, Visit, Visitor, WildcardAdditionalOptions,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -291,6 +291,7 @@ fn lower_query(
     query: &SqlQuery,
     catalog: &dyn CatalogLookup,
 ) -> Result<LogicalNode, FrontendError> {
+    query_is_read(query)?;
     if query.with.is_some() {
         return Err(FrontendError::Unsupported("WITH (CTE)".into()));
     }
@@ -319,6 +320,128 @@ fn refused(sqlstate: &'static str, message: impl Into<String>) -> FrontendError 
         sqlstate,
         message: message.into(),
     }
+}
+
+/// A clause that nothing here reads, and what a statement with it is: see
+/// [`unsupported_clause`], [`no_syntax`] and [`elsewhere`].
+type UnreadClause = (&'static str, Option<&'static str>);
+
+/// PostgreSQL has the clause and no engine here has it.
+const fn unsupported_clause(name: &'static str) -> UnreadClause {
+    (name, Some("0A000"))
+}
+
+/// PostgreSQL has no such syntax; the parser knows it from another dialect.
+const fn no_syntax(name: &'static str) -> UnreadClause {
+    (name, Some("42601"))
+}
+
+/// This lowering declines, for an engine behind it that reads the clause.
+const fn elsewhere(name: &'static str) -> UnreadClause {
+    (name, None)
+}
+
+const TABLESAMPLE: UnreadClause = unsupported_clause("TABLESAMPLE");
+
+/// Dropped, a clause would leave the answer to another statement. The patterns of the
+/// callers name every field that the parser has, so that a clause it learns later does
+/// not compile until it is read or listed.
+fn none_present(unread: &[(UnreadClause, bool)]) -> Result<(), FrontendError> {
+    match unread.iter().find(|(_, present)| *present) {
+        None => Ok(()),
+        Some(((name, None), _)) => Err(FrontendError::Unsupported((*name).into())),
+        Some(((name, Some("42601")), _)) => Err(refused(
+            "42601",
+            format!("syntax error at or near \"{name}\""),
+        )),
+        Some(((name, Some(code)), _)) => Err(refused(code, format!("{name} is not supported"))),
+    }
+}
+
+fn query_is_read(query: &SqlQuery) -> Result<(), FrontendError> {
+    let SqlQuery {
+        with: _,
+        body: _,
+        order_by,
+        limit_clause: _,
+        fetch: _,
+        locks,
+        for_clause,
+        settings,
+        format_clause,
+        pipe_operators,
+    } = query;
+    let filled = order_by.as_ref().is_some_and(|order_by| {
+        order_by.interpolate.is_some()
+            || matches!(&order_by.kind, OrderByKind::Expressions(keys)
+                if keys.iter().any(|key| key.with_fill.is_some()))
+    });
+    none_present(&[
+        (
+            unsupported_clause("FOR UPDATE or FOR SHARE"),
+            !locks.is_empty(),
+        ),
+        (no_syntax("FOR"), for_clause.is_some()),
+        (no_syntax("SETTINGS"), settings.is_some()),
+        (no_syntax("FORMAT"), format_clause.is_some()),
+        (no_syntax("|>"), !pipe_operators.is_empty()),
+        (no_syntax("WITH FILL"), filled),
+    ])
+}
+
+fn select_is_read(select: &SqlSelect) -> Result<(), FrontendError> {
+    let SqlSelect {
+        select_token: _,
+        // A hint changes no answer.
+        optimizer_hints: _,
+        distinct: _,
+        select_modifiers,
+        top,
+        top_before_distinct: _,
+        projection: _,
+        exclude,
+        into,
+        from: _,
+        lateral_views,
+        prewhere,
+        selection: _,
+        connect_by,
+        group_by,
+        cluster_by,
+        distribute_by,
+        sort_by,
+        having: _,
+        named_window,
+        qualify,
+        window_before_qualify: _,
+        value_table_mode,
+        // The order in which SELECT and FROM are written.
+        flavor: _,
+    } = select;
+    let modified = matches!(group_by, GroupByExpr::Expressions(_, modifiers)
+        if !modifiers.is_empty());
+    none_present(&[
+        (unsupported_clause("SELECT INTO"), into.is_some()),
+        (no_syntax("TOP"), top.is_some()),
+        (no_syntax("QUALIFY"), qualify.is_some()),
+        (no_syntax("a SELECT modifier"), select_modifiers.is_some()),
+        (no_syntax("SELECT AS"), value_table_mode.is_some()),
+        (no_syntax("LATERAL VIEW"), !lateral_views.is_empty()),
+        (no_syntax("PREWHERE"), prewhere.is_some()),
+        (no_syntax("CONNECT BY"), !connect_by.is_empty()),
+        (no_syntax("CLUSTER BY"), !cluster_by.is_empty()),
+        (no_syntax("DISTRIBUTE BY"), !distribute_by.is_empty()),
+        (no_syntax("SORT BY"), !sort_by.is_empty()),
+        (no_syntax("a GROUP BY modifier"), modified),
+        (elsewhere("EXCLUDE"), exclude.is_some()),
+        (elsewhere("WINDOW"), !named_window.is_empty()),
+    ])
+}
+
+/// `* EXCEPT (…)` and its like change what the star lists.
+fn star_is_read(options: &WildcardAdditionalOptions) -> Result<(), FrontendError> {
+    let changed = *options != WildcardAdditionalOptions::default();
+    none_present(&[(elsewhere("an option of *"), changed)])
 }
 
 /// The query's LIMIT, in either spelling: `FETCH FIRST n ROWS ONLY` is `LIMIT n`.
@@ -505,6 +628,7 @@ fn lower_select(
     select: &SqlSelect,
     catalog: &dyn CatalogLookup,
 ) -> Result<(LogicalNode, SortSources), FrontendError> {
+    select_is_read(select)?;
     // 1) FROM (single, with explicit joins, or comma-separated). Empty FROM is
     //    unsupported.
     if select.from.is_empty() {
@@ -1459,7 +1583,27 @@ fn lower_table_factor(
         TableFactor::Table { args: Some(_), .. } => {
             Err(FrontendError::Unsupported("table-valued function".into()))
         }
-        TableFactor::Table { name, alias, .. } => {
+        TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
+            sample,
+            index_hints,
+        } => {
+            none_present(&[
+                (TABLESAMPLE, sample.is_some()),
+                (unsupported_clause("a table version"), version.is_some()),
+                (no_syntax("table hints"), !with_hints.is_empty()),
+                (no_syntax("WITH ORDINALITY"), *with_ordinality),
+                (no_syntax("PARTITION"), !partitions.is_empty()),
+                (no_syntax("a path into a table"), json_path.is_some()),
+                (no_syntax("index hints"), !index_hints.is_empty()),
+            ])?;
             let table_name = table_text(name)?;
             let schema = catalog
                 .lookup_table(&table_name)
@@ -1480,8 +1624,15 @@ fn lower_table_factor(
             Ok((plan, scope.of_table(exposed_schema)))
         }
         TableFactor::Derived {
-            subquery, alias, ..
+            lateral,
+            subquery,
+            alias,
+            sample,
         } => {
+            none_present(&[
+                (TABLESAMPLE, sample.is_some()),
+                (elsewhere("LATERAL"), *lateral),
+            ])?;
             let inner = lower_query(subquery, catalog)?;
             let scope_name = alias
                 .as_ref()
@@ -1583,7 +1734,8 @@ fn lower_projection_items(
                     "multi-alias select item (`expr AS (a, b)`)".into(),
                 ));
             }
-            SelectItem::Wildcard(_) => {
+            SelectItem::Wildcard(options) => {
+                star_is_read(options)?;
                 // SELECT * → expand to every column in the BASE scope only.
                 // `scope` reflects the base relation (hoisted scalar-subquery
                 // columns are appended AFTER projection lowering), so `*` never
@@ -2814,7 +2966,8 @@ fn lower_projection_with_aggregates(
         let (sql_expr, alias) = match item {
             SelectItem::UnnamedExpr(e) => (e.clone(), None),
             SelectItem::ExprWithAlias { expr, alias } => (expr.clone(), Some(alias.value.clone())),
-            SelectItem::Wildcard(_) => {
+            SelectItem::Wildcard(options) => {
+                star_is_read(options)?;
                 for col in scope.all_columns() {
                     outputs.push(NamedExpr {
                         name: col.name.clone(),

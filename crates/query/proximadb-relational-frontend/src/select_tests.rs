@@ -359,3 +359,45 @@ fn a_number_in_group_by_is_a_position_of_the_select_list() {
     }
     assert_eq!(refusal("SELECT *, k FROM a GROUP BY 1"), None);
 }
+
+#[test]
+fn a_clause_that_is_not_read_is_never_dropped() {
+    for (sql, code) in [
+        ("SELECT id FROM a TABLESAMPLE SYSTEM (0)", Some("0A000")),
+        (
+            "SELECT id FROM (SELECT id FROM a) x TABLESAMPLE SYSTEM (0)",
+            Some("0A000"),
+        ),
+        ("SELECT id FROM a FOR UPDATE", Some("0A000")),
+        ("SELECT id INTO c FROM a", Some("0A000")),
+        ("SELECT TOP 1 id FROM a", Some("42601")),
+        (
+            "SELECT k FROM a GROUP BY k QUALIFY count(*) > 1",
+            Some("42601"),
+        ),
+        (
+            "SELECT k, count(*) FROM a GROUP BY k WITH ROLLUP",
+            Some("42601"),
+        ),
+        // The refusal is the whole statement's.
+        (
+            "SELECT id FROM b WHERE id IN (SELECT TOP 1 id FROM a)",
+            Some("42601"),
+        ),
+        (
+            "SELECT id FROM b UNION ALL SELECT id FROM a TABLESAMPLE SYSTEM (0)",
+            Some("0A000"),
+        ),
+        (
+            "SELECT id FROM b WHERE EXISTS (SELECT 1 FROM a TABLESAMPLE SYSTEM (0) WHERE a.k = b.k)",
+            Some("0A000"),
+        ),
+        // Another engine has an answer.
+        ("SELECT * EXCEPT (n) FROM a", None),
+        ("SELECT id FROM a WINDOW w AS (ORDER BY id)", None),
+    ] {
+        assert_eq!(refusal(sql), code, "{sql}: {:?}", lowered(sql));
+        assert!(lowered(sql).is_err(), "{sql}");
+    }
+    assert!(lowered("SELECT ALL id FROM a ORDER BY id LIMIT 1").is_ok());
+}
