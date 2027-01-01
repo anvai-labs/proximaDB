@@ -508,6 +508,12 @@ const CASES: &[Case] = &[
         postgres: Ok(&["10|1", "2|2", "3|1"]),
     },
     Case {
+        fault: "grouped-list",
+        before: &[],
+        sql: "SELECT id, count(*) FROM a GROUP BY id HAVING n > 5",
+        postgres: Ok(&["1|1", "2|1", "3|1"]),
+    },
+    Case {
         fault: "unread-clause",
         before: &[],
         sql: "SELECT id FROM a TABLESAMPLE SYSTEM (0)",
@@ -542,6 +548,18 @@ const CASES: &[Case] = &[
         before: &[],
         sql: "SELECT k, count(*) FROM a GROUP BY k QUALIFY count(*) > 1",
         postgres: Err("42601"),
+    },
+    Case {
+        fault: "unread-clause",
+        before: &[],
+        sql: "SELECT id FROM a WHERE id = 1 FOR UPDATE",
+        postgres: Ok(&["1"]),
+    },
+    Case {
+        fault: "unread-clause",
+        before: &[],
+        sql: "SELECT a.id FROM a JOIN b ON a.id = b.id FOR SHARE",
+        postgres: Ok(&["1", "2", "3"]),
     },
 ];
 

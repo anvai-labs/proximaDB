@@ -3301,7 +3301,8 @@ fn over_groups(expr: Expr, slots: usize, group_by: &[NamedExpr]) -> Result<Expr,
             "42803",
             format!(
                 "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate \
-                 function",
+                 function (a grouping by a primary key does not cover the table's other columns \
+                 yet)",
                 column.name
             ),
         ));
