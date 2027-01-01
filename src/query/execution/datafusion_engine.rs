@@ -517,7 +517,8 @@ impl DataFusionLocalEngine {
         // pinned identifiers and to keep one planner before and after Bind
         // substitutes parameters.
         let lowered = (!pinned_uses_engine_sql).then(|| lower_sql(sql, &catalog));
-        // Lowered, the statement was read whole, whichever planner then builds its plan.
+        // Lowered, the statement was read whole and each `count(t.*)` checked against its own
+        // FROM entry, whichever planner then builds the plan.
         let read_whole = matches!(lowered, Some(Ok(_)));
         let lowered_plan = match lowered {
             None => None,
