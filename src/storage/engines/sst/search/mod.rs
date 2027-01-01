@@ -5761,8 +5761,9 @@ mod tests {
         use proximadb_records::ProximaRecord;
         let cid = "key_read_equal";
         let (engine, collection) = file_backed_test_engine(cid, 768, Some("pax")).await;
-        let records = legacy_rotation_records(800, 768, 7);
-        let (first, second) = records.split_at(400);
+        let records = legacy_rotation_records(1200, 768, 7);
+        let (first, rest) = records.split_at(400);
+        let (second, third) = rest.split_at(400);
         let mut second = second.to_vec();
         let mut upserted = first[3].clone();
         upserted.updated_at_ns += 1_000;
@@ -5772,10 +5773,35 @@ mod tests {
         deleted.valid_to_ns = Some(0);
         second.extend([upserted, deleted]);
         flush_into(&engine, cid, &collection, first.to_vec()).await;
+        let good = flushed_segments(&collection)[0].clone();
         flush_into(&engine, cid, &collection, second.clone()).await;
-        for segment in flushed_segments(&collection) {
+        // A third segment in a layout that has no id map, and then a damaged map in the
+        // second: both are read whole beside the segment whose map answers.
+        let mut raw = collection.clone();
+        raw.config.as_mut().expect("config").pax_vector_quant = Some("rawf32".to_string());
+        let before = flushed_segments(&collection);
+        flush_into(&engine, cid, &raw, third.to_vec()).await;
+        let segments = flushed_segments(&collection);
+        for segment in &segments {
             assert!(std::fs::metadata(segment).expect("segment").len() > 1 << 20);
         }
+        let footer_of = |segment: &std::path::Path| {
+            let bytes = std::fs::read(segment).expect("segment");
+            proximadb_storage_common::segment_layout::SegmentFooterIndex::locate_in_segment(&bytes)
+                .ok()
+                .flatten()
+        };
+        let without_map = segments
+            .iter()
+            .find(|s| !before.contains(s))
+            .expect("third");
+        assert!(footer_of(without_map).is_none_or(|footer| footer.opr_len == 0));
+        let damaged = before.iter().find(|s| **s != good).expect("second");
+        let opr_off = footer_of(damaged).expect("footer").opr_off as usize;
+        let mut bytes = std::fs::read(damaged).expect("segment");
+        bytes[opr_off + 8] ^= 0xff;
+        std::fs::write(damaged, bytes).expect("damage the map");
+        forget_flushed_copy(&engine, damaged);
 
         let assignment = collection.storage_assignment.as_ref();
         let identity =
@@ -5800,13 +5826,14 @@ mod tests {
             ids.iter().map(|record| record.oid.clone()).collect()
         };
         let mut mixed = of(&[&first[3], &first[7], &first[11], &second[5]]);
-        mixed.push("nowhere".to_string());
+        mixed.extend(["nowhere".to_string(), first[11].oid.clone()]);
+        mixed.push(third[9].oid.clone());
         let spread: Vec<String> = records.iter().step_by(37).map(|r| r.oid.clone()).collect();
         for (ids, copies) in [
             (of(&[&first[3]]), Some(2)),
             (of(&[&first[7]]), Some(2)),
             (of(&[&second[5]]), Some(1)),
-            (mixed, Some(6)),
+            (mixed, Some(7)),
             (spread, None),
         ] {
             let expected: Vec<ProximaRecord> = every
@@ -5827,6 +5854,35 @@ mod tests {
                 assert_eq!(by_copy(found), expected, "pass {pass}: {ids:?}");
             }
         }
+    }
+
+    /// A segment whose id map had to make room in the cache is still ruled out by the
+    /// filter that stays, without a read: here nothing of either segment can be read.
+    #[tokio::test]
+    async fn a_lookup_by_id_rules_a_segment_out_by_the_filter_that_stays() {
+        use crate::storage::engines::sst::oid_resolver_cache::OidResolverCache;
+        let cid = "key_read_filter";
+        let (mut engine, collection) = file_backed_test_engine(cid, 768, Some("pax")).await;
+        // Room for both filters and not for a map beside them: loading the second map
+        // drops the first, and its filter stays.
+        engine.oid_resolver_cache = Some(Arc::new(OidResolverCache::new(4096)));
+        for rows in legacy_rotation_records(800, 768, 7).chunks(400) {
+            flush_into(&engine, cid, &collection, rows.to_vec()).await;
+        }
+        let assignment = collection.storage_assignment.as_ref();
+        let identity =
+            crate::storage::trait_components::path_resolver::typed_identity_from_storage_assignment(
+                assignment,
+            );
+        let base = &assignment.expect("storage assignment").base_location;
+        let ids = ["nowhere".to_string()];
+        let lookup = || engine.point_lookup(cid, base, &ids, identity.clone());
+        assert!(lookup().await.expect("cold").is_empty());
+        for segment in flushed_segments(&collection) {
+            std::fs::write(&segment, b"no segment").expect("overwrite");
+            forget_flushed_copy(&engine, &segment);
+        }
+        assert!(lookup().await.expect("from the filters").is_empty());
     }
 
     /// A lookup by id whose segments are replaced between its listing and its

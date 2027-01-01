@@ -76,6 +76,10 @@ impl super::core::SstEngine {
             return true;
         }
         let cache = self.oid_resolver_cache.as_ref();
+        // The filter of a segment's ids stays in the cache after its map made room.
+        if cache.is_some_and(|cache| ids.iter().all(|id| cache.rules_out(path, id))) {
+            return false;
+        }
         let loaded = match cache.and_then(|cache| cache.get(path)) {
             Some(resolver) => Ok(Some(resolver)),
             None if size <= READ_WHOLE_BYTES => return true,
