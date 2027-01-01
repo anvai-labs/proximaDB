@@ -127,6 +127,15 @@ impl Consumer {
         result.map(|_| ())
     }
 
+    /// Fails once this consumer no longer owns what it subscribed to, or the queue is closed.
+    pub async fn check_ownership(&self) -> Result<()> {
+        self.check_usable()?;
+        for sub in self.subscriptions()? {
+            self.validate_owner(&sub).await?;
+        }
+        Ok(())
+    }
+
     pub async fn subscribe_all(&self, topic: &str) -> Result<()> {
         let _operation = self.inner.operation.lock().await;
         self.check_usable()?;

@@ -265,6 +265,8 @@ async fn replay_partition(
         if bytes.is_empty() {
             continue;
         }
+        // Passed even when it holds only a torn frame: nothing is appended after one.
+        max_recovered_segment = Some(segment_id);
 
         for (frame_offset, message) in frames(&bytes, &path)? {
             let next_offset = frame_offset.checked_add(1).ok_or_else(|| {
@@ -277,7 +279,6 @@ async fn replay_partition(
             // (including skipped ones) so the disk writer's next_offset
             // resumes past every previously-assigned offset.
             max_next_offset = Some(max_next_offset.map_or(next_offset, |m| m.max(next_offset)));
-            max_recovered_segment = Some(segment_id);
 
             // Skip if already acked by the consumer group, or held on disk only.
             if state.config.disk_only || committed.is_some_and(|c| frame_offset <= c) {

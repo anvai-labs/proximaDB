@@ -16,7 +16,7 @@
 == What stays open
 
 * One loop serves every partition, and it waits in place. A collection whose write is refused for now
-  holds back every tenant, with no bound; a customer endpoint that does not answer holds them for about
+  holds back every tenant, with no bound; an embedding provider that does not answer holds them for about
   ten minutes per batch. Before TD-EMBEDREAD-1 a refusal ended the server instead. The counter
   `proximadb_embed_ingest_waits_total` shows the waits.
 * A message in `dlq.embed-ingest` is kept, and nothing reads or replays it.
@@ -25,6 +25,10 @@
   `embed-ingest`. The dead-letter topic is `disk_only` and holds nothing in memory.
 * By reading: a topic that `QueueConfig` does not declare is not replayed after a restart, and its
   offsets start at 0 again. Both queue topics of the embedding writer are declared.
+* By reading: if tenant routes are wired into server start-up, a restart can meet a backlog of messages
+  admitted for routes that are not registered yet.
+* The embedding meter counts every retry.
+* Dead letters hold customers' text, and dropping a collection or a tenant does not remove them.
 
 == Wanted
 

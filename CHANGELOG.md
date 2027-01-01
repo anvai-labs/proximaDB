@@ -20,9 +20,11 @@ where it went into the log already, it was refused a row whose id was held; it n
 batches now pass the checks of a record write (ids, dimension, write-buffer limit), and are in the log before they are in
 a segment. What the write would refuse for an id is answered 400 where the batch is admitted.
 
-**Changed (background embedding failures):** no queued message stops the writer or the server any more. A write refused
-for the write buffer, the write lane, the collection's lease or a log error is tried again until it is taken. A customer
-endpoint that does not answer, or answers a 5xx, 408, 425 or 429, is tried for about ten minutes. A message that cannot
+**Changed (background embedding failures):** no queued message stops the writer or the server any more. A lost or
+unrenewable queue lease, and a failed poll or subscribe, still end it. A write refused
+for the write buffer, the write lane, the collection's lease or a log error is tried again until it is taken. An embedding
+provider that does not answer, or answers a 5xx, 408, 425 or 429, is tried for about ten minutes (no server
+configuration reaches a customer's own endpoint today: start-up selects BGE routes only). A message that cannot
 be written (the collection is gone, the endpoint refuses it, or five tries fail) goes to the queue topic
 `dlq.embed-ingest`, with the reason in its header, an error line and the counter
 `proximadb_embed_ingest_set_aside_total`. Limits:

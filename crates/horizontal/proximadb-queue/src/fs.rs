@@ -113,6 +113,10 @@ impl QueueFs for LocalFs {
         f.write_all(data)
             .await
             .map_err(|e| QueueError::Persistence(format!("write {path:?}: {e}")))?;
+        // tokio reports a failed write on the next operation of the file.
+        f.flush()
+            .await
+            .map_err(|e| QueueError::Persistence(format!("write {path:?}: {e}")))?;
         Ok(())
     }
 

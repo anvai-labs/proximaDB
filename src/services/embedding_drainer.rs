@@ -38,9 +38,8 @@
 //!
 //! ## What's still deferred
 //!
-//! - **DLQ on max_attempts**: a failed batch terminates the drainer and
-//!   releases its consumer lease so a supervisor-created replacement can
-//!   replay from durable progress; no explicit DLQ promotion yet.
+//! - **A dead-letter reader**: a message that cannot be written is kept in
+//!   `dlq.<topic>`; nothing reads or replays it (TD-EMBEDQ-1).
 //! - **Multi-replica partition assignment**: this drainer subscribes
 //!   to ALL partitions by default. Cross-process leases (Phase 2E)
 //!   prevent two replicas from competing; assignment via partition
@@ -195,7 +194,11 @@ impl Progress<'_> {
             () = tokio::time::sleep(*wait) => {}
         }
         *wait = (*wait * 2).min(LONGEST_RETRY_WAIT);
-        Ok(())
+        // A drainer that lost its lease would write an old row after its successor's.
+        self.consumer
+            .check_ownership()
+            .await
+            .map_err(anyhow::Error::new)
     }
 }
 
@@ -335,8 +338,8 @@ impl EmbeddingDrainer {
 
     /// Spawn the drainer onto the current tokio runtime. Returns the
     /// result-bearing JoinHandle plus a shutdown oneshot. Drop the sender (or
-    /// send `()`) to stop the loop after the current iteration. Subscription,
-    /// polling, batch-processing, and queue-publication failures are terminal
+    /// send `()`) to stop the loop after the current iteration. A lost queue
+    /// lease and a failed subscribe, poll or acknowledgement are terminal
     /// and surface through the handle; a supervisor decides whether and when
     /// to construct a new consumer.
     ///
@@ -501,14 +504,8 @@ impl EmbeddingDrainer {
         let route = self
             .embed_service
             .resolve_admitted_route(&payload.tenant_id, &payload.embedding_route_identity)
-            .ok_or_else(|| {
-                let current = self.embed_service.resolve_route(&payload.tenant_id);
-                anyhow::anyhow!(
-                    "tenant route identity changed after admission: expected {:?}, got {:?}",
-                    payload.embedding_route_identity,
-                    EmbedRouteIdentity::from(&current)
-                )
-            })?;
+            // The identities are left out: a customer's route holds its URL.
+            .ok_or_else(|| anyhow::anyhow!("tenant route identity changed after admission"))?;
         anyhow::ensure!(
             u32::try_from(route.dimension()).ok() == Some(payload.expected_dimension),
             "admitted dimension {} does not match route dimension {}",
@@ -1262,13 +1259,9 @@ mod tests {
             },
         );
         let (handle, shutdown) = drainer.start(vec![0, 1]);
-        // Run for ~300ms — enough for several poll cycles.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let _ = shutdown.send(());
-        handle
-            .await
-            .expect("drainer task join")
-            .expect("clean drainer shutdown");
+        let aside = set_aside(&queue, 1).await;
+        stop(handle, shutdown).await;
+        assert_eq!(aside[0].payload, b"not-json");
 
         assert!(
             sink.calls.lock().await.is_empty(),
@@ -1457,6 +1450,22 @@ mod tests {
 
         assert_eq!(queued.delivered_again().await, 1, "not acknowledged");
         queued.queue.shutdown().await.expect("queue shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drainer_without_its_lease_stops_trying() {
+        let queued = QueuedRecord::for_tenant("tenant-lease-lost").await;
+        let sink = BusySink::new(0, usize::MAX);
+        let (handle, _shutdown) = queued.drain_into(sink.clone());
+
+        called(&sink, 2).await;
+        queued.queue.shutdown().await.expect("queue shutdown");
+
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("the tries end")
+            .expect("drainer task join")
+            .expect_err("surfaced to the supervisor");
     }
 
     /// Fails every batch with the error it is given, and counts them.

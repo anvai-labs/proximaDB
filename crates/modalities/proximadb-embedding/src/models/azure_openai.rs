@@ -73,7 +73,9 @@ impl AzureOpenAiClient {
             .header("api-key", &self.key)
             .json(&body)
             .send()
-            .map_err(|e| EmbeddingError::ByoEndpoint(format!("azure openai: {e}")))?;
+            .map_err(|e| {
+                EmbeddingError::ByoEndpoint(format!("azure openai: {}", e.without_url()))
+            })?;
         if !resp.status().is_success() {
             return Err(EmbeddingError::of_status(
                 resp.status().as_u16(),

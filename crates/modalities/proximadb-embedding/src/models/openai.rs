@@ -48,17 +48,20 @@ impl OpenAiClient {
             .bearer_auth(&self.key)
             .json(&body)
             .send()
-            .map_err(|e| EmbeddingError::Other(anyhow::anyhow!(e)))?;
+            .map_err(|e| EmbeddingError::ByoEndpoint(format!("openai: {}", e.without_url())))?;
         if !resp.status().is_success() {
-            return Err(EmbeddingError::Inference(format!(
-                "openai embeddings {} status {}",
-                model.api_name(),
-                resp.status()
-            )));
+            return Err(EmbeddingError::of_status(
+                resp.status().as_u16(),
+                format!(
+                    "openai embeddings {} status {}",
+                    model.api_name(),
+                    resp.status()
+                ),
+            ));
         }
         let body: serde_json::Value = resp
             .json()
-            .map_err(|e| EmbeddingError::Other(anyhow::anyhow!(e)))?;
+            .map_err(|e| EmbeddingError::ByoEndpoint(format!("openai: {}", e.without_url())))?;
         Ok(parse_embed_response(&body))
     }
 }

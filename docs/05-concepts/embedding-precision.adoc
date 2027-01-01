@@ -106,7 +106,7 @@ SQL `INSERT` and `COPY` do not: they keep fp32, whatever the table declares.
 
 == What it saves at rest
 
-One run, 3,000 rows of 128 dimensions written over REST and flushed once,
+One run on 1 January 2027 (a debug build of this change), 3,000 rows of 128 dimensions written over REST and flushed once,
 segment size for an fp16 collection against an fp32 one:
 
 [cols="1,2,2", options="header"]
