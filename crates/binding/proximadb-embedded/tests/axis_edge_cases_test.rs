@@ -98,7 +98,7 @@ fn test_search_empty_collection_all_engines() {
         );
 
         println!("[{}] Empty collection search: PASSED", engine);
-        db.close();
+        assert!(db.close().is_empty());
     }
 }
 
@@ -143,7 +143,7 @@ fn test_search_k_greater_than_count_all_engines() {
             engine,
             results.len()
         );
-        db.close();
+        assert!(db.close().is_empty());
     }
 }
 
@@ -192,7 +192,7 @@ fn test_search_single_vector_all_engines() {
         );
 
         println!("[{}] Single vector search: PASSED", engine);
-        db.close();
+        assert!(db.close().is_empty());
     }
 }
 
@@ -243,7 +243,7 @@ fn test_high_dimensional_vectors_all_engines() {
             engine,
             results.len()
         );
-        db.close();
+        assert!(db.close().is_empty());
     }
 }
 
@@ -296,7 +296,7 @@ fn test_multiple_flush_cycles_all_engines() {
             results.len(),
             batches_found.len()
         );
-        db.close();
+        assert!(db.close().is_empty());
     }
 }
 
@@ -353,7 +353,7 @@ fn test_zero_vector_search_all_engines() {
         );
 
         println!("[{}] Zero vector search: PASSED", engine);
-        db.close();
+        assert!(db.close().is_empty());
     }
 }
 
@@ -413,7 +413,7 @@ fn test_duplicate_ids_all_engines() {
         );
 
         println!("[{}] Duplicate ID handling: PASSED", engine);
-        db.close();
+        assert!(db.close().is_empty());
     }
 }
 
@@ -461,7 +461,7 @@ fn test_top_k_one_all_engines() {
         );
 
         println!("[{}] Top-K=1 search: PASSED", engine);
-        db.close();
+        assert!(db.close().is_empty());
     }
 }
 
@@ -505,7 +505,7 @@ fn test_search_before_flush_all_engines() {
             engine,
             results.len()
         );
-        db.close();
+        assert!(db.close().is_empty());
     }
 }
 
@@ -556,7 +556,7 @@ fn test_concurrent_operations_all_engines() {
             engine,
             results.len()
         );
-        db.close();
+        assert!(db.close().is_empty());
     }
 }
 

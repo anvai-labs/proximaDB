@@ -661,7 +661,7 @@ fn embedded_graph_survives_close_and_reopen() {
             "sanity: the engine should report the edges it just accepted"
         );
 
-        db.close();
+        assert!(db.close().is_empty());
     }
 
     // Fresh instance over the same directory — the only honest durability test.

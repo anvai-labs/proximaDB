@@ -719,7 +719,9 @@ pub struct EmbeddedGraphStats {
 /// db.insert("embeddings", vec!["id1".into()], vec![vec![0.1; 768]], None)?;
 /// let results = db.search("embeddings", vec![0.1; 768], 10, None)?;
 /// // Call close() to persist RL policy before dropping
-/// db.close();
+/// let flushing = db.close();
+/// // Not empty: these collections are still flushing and the database is still open.
+/// assert!(flushing.is_empty(), "still flushing: {flushing:?}");
 /// ```
 /// TD-DSEFF-2: `true` when a non-SST-declared collection's data directory
 /// holds files and every one of them carries the legacy SST extension —
@@ -3192,6 +3194,7 @@ impl EmbeddedProximaDB {
     /// A flush that the size trigger started is waited for, for up to 90 s. If one is still
     /// running then, the folder is NOT given up and the database stays open: the names of
     /// those collections are returned, and `close` can be called again. Empty: closed.
+    #[must_use = "a non-empty list means the database is still open"]
     pub fn close(&self) -> Vec<String> {
         self.close_within(std::time::Duration::from_secs(90))
     }
@@ -6415,8 +6418,8 @@ impl Drop for EmbeddedProximaDB {
             self.release_coordination();
             return;
         }
-        // At the bound the database goes away all the same: its runtime, and the flush
-        // with it, is dropped next. `close` has logged the collections.
-        self.close();
+        // Dropping the list is right here: a drop cannot keep the database. Its runtime, and
+        // the flush with it, is dropped next, and `close` has logged the collections.
+        let _still_flushing = self.close();
     }
 }

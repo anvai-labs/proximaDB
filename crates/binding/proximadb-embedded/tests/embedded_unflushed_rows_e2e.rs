@@ -123,7 +123,7 @@ fn act(role: &str) {
             db.create_collection("docs", 4, Some(engine))
                 .expect("create");
             println!("SEEN {}", seen(&db));
-            db.close();
+            assert!(db.close().is_empty());
             std::process::exit(0);
         }
         "count" => {
@@ -131,7 +131,7 @@ fn act(role: &str) {
             let listed = db.list_collections().expect("list");
             let counts: Vec<_> = listed.iter().map(|one| one.vector_count).collect();
             println!("SEEN {counts:?}");
-            db.close();
+            assert!(db.close().is_empty());
             std::process::exit(0);
         }
         "try" => {
@@ -160,7 +160,7 @@ fn act(role: &str) {
                 std::process::abort();
             }
             for db in dbs {
-                db.close();
+                assert!(db.close().is_empty());
             }
             std::process::exit(0);
         }
@@ -196,11 +196,11 @@ fn act(role: &str) {
                     .create_collection("docs", 4, Some(engine))
                     .expect("create");
                 insert(&second, "w0", 0.1);
-                second.close();
+                assert!(second.close().is_empty());
             }
             insert(&first, "v2", 0.5);
             println!("SEEN {}", rows(&first));
-            first.close();
+            assert!(first.close().is_empty());
             std::process::exit(0);
         }
         "drop_beside" => {
@@ -246,7 +246,7 @@ fn act(role: &str) {
             insert(&db, "v2", 0.5);
             db.flush().expect("flush");
             println!("SEEN {}", seen(&db));
-            db.close();
+            assert!(db.close().is_empty());
             std::process::exit(0);
         }
         _ => {}
@@ -268,9 +268,9 @@ fn act(role: &str) {
         "dropped" => {}
         "flushed" => {
             db.flush().expect("flush");
-            db.close();
+            assert!(db.close().is_empty());
         }
-        _ => db.close(),
+        _ => assert!(db.close().is_empty()),
     }
     drop(db);
     std::process::exit(0);

@@ -2400,7 +2400,9 @@ impl PyProximaDB {
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(arc) = guard.take() {
                 let _ = arc.flush();
-                arc.close();
+                // Dropping the list is right here: the object is being collected, nothing can
+                // be raised, and `close` has logged the collections.
+                let _still_flushing = arc.close();
                 drop(arc);
             }
         }
