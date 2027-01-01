@@ -928,6 +928,28 @@ mod tests {
         assert!(matches!(result, Err(ApiError::InvalidArgument(_))));
     }
 
+    #[test]
+    fn async_native_admission_rejects_an_id_the_write_would_refuse() {
+        ensure_embedding_singleton();
+        let mut record = record_with_props(&[("text", ProximaValue::String("t".to_string()))]);
+        for oid in [String::new(), "x".repeat(257)] {
+            record.oid = oid.clone();
+
+            let result = admit_native_async(
+                std::slice::from_ref(&record),
+                "docs",
+                "tenant-admission",
+                384,
+            );
+
+            assert!(
+                matches!(result, Err(ApiError::InvalidArgument(_))),
+                "an id of {} bytes was admitted",
+                oid.len()
+            );
+        }
+    }
+
     // ── Binary ingest seam correctness tests ────────────────────────────────
 
     /// Round-trip corpus: verifies that documents of every shape survive the

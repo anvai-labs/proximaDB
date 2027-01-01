@@ -9,7 +9,7 @@ use proximadb_runtime::CollectionPort;
 
 use crate::api_handlers::record_ops_service::RecordOpsService;
 use crate::catalog::CatalogManager;
-use crate::proto::proximadb_v1::{CollectionConfig, StorageEngine};
+use crate::proto::proximadb_v1::{CollectionConfig, IndexConfig, StorageEngine};
 use crate::services::dml::DmlService;
 use crate::services::embedding_sink::RecordUpsertSink;
 use crate::services::operations::vectors::{
@@ -64,12 +64,31 @@ impl FedCollection {
 
     /// The same collection on `engine`.
     pub(crate) async fn of(engine: StorageEngine) -> anyhow::Result<Self> {
+        Self::configured(CollectionConfig {
+            storage_engine: Some(engine as i32),
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// The same collection with an index, so that a record write checks the ids of a batch.
+    pub(crate) async fn indexed() -> anyhow::Result<Self> {
+        Self::configured(CollectionConfig {
+            index_configs: vec![IndexConfig {
+                index_name: "default".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+    }
+
+    async fn configured(config: CollectionConfig) -> anyhow::Result<Self> {
         let (service, root, catalog, collections) = create_test_service_with_catalog().await?;
         let config = CollectionConfig {
             name: "t".to_string(),
             dimension: 3,
-            storage_engine: Some(engine as i32),
-            ..Default::default()
+            ..config
         };
         let collection = CollectionPort::create_collection(&*collections, config, Some("default"))
             .await?
@@ -110,16 +129,24 @@ impl FedCollection {
     }
 
     pub(crate) async fn embed(&self, id: &str, c: &str) -> anyhow::Result<()> {
-        let row = EmbeddedRecord {
-            oid: id.to_string(),
-            text: String::new(),
-            vector: vec![1.0, 0.0, 0.0],
-            vector_dim: 3,
-            metadata: [("c".to_string(), c.to_string())].into(),
-            target_precision: None,
-        };
+        self.embed_batch(&[(id, c)]).await
+    }
+
+    /// One batch of the background embedding writer.
+    pub(crate) async fn embed_batch(&self, rows: &[(&str, &str)]) -> anyhow::Result<()> {
+        let rows = rows
+            .iter()
+            .map(|(id, c)| EmbeddedRecord {
+                oid: id.to_string(),
+                text: String::new(),
+                vector: vec![1.0, 0.0, 0.0],
+                vector_dim: 3,
+                metadata: [("c".to_string(), c.to_string())].into(),
+                target_precision: None,
+            })
+            .collect();
         self.embedded
-            .insert(&self.collection, "default", vec![row])
+            .insert(&self.collection, "default", rows)
             .await
     }
 

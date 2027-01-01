@@ -82,3 +82,12 @@ async fn an_embedded_row_is_read_over_an_older_unflushed_copy() -> anyhow::Resul
     assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
+
+/// One request may name an id twice. The later row stands, as for any batch a flush takes.
+#[tokio::test]
+async fn an_embedded_batch_with_one_id_twice_keeps_the_later_row() -> anyhow::Result<()> {
+    let rows = FedCollection::indexed().await?;
+    rows.embed_batch(&[("a", "first"), ("a", "second")]).await?;
+    assert_eq!(prop(&rows.row("a").await?, "c").as_deref(), Some("second"));
+    Ok(())
+}
