@@ -830,6 +830,9 @@ async fn two_data_directories_given_one_manifest_location_keep_their_own_rows() 
     }
     one.crash()?;
     two.crash()?;
+    // The premise: both were given the location, and each made its folder in it.
+    let folders = std::fs::read_dir(shared.path())?.count();
+    assert_eq!(folders, 2, "the manifest folders at the shared location");
     let others = batch_files(second.path())?;
     assert!(!others.is_empty(), "the second server wrote no batch file");
 
