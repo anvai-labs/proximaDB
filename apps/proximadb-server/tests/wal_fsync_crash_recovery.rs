@@ -794,7 +794,9 @@ async fn held(http: &Client, base: &str, ids: &[&str]) -> anyhow::Result<Vec<Str
     Ok(held)
 }
 
-/// Give the manifest's worker time to write the entries it queued.
+/// Give the manifest's worker time to write the entries it queued. A server killed before
+/// that has log files no entry names: a start with another local WAL directory does not find
+/// them, which is why the operations page asks for a clean stop before the change.
 async fn manifest_written() {
     tokio::time::sleep(Duration::from_secs(1)).await;
 }
@@ -863,6 +865,36 @@ async fn a_start_with_a_changed_local_wal_directory_reads_the_old_log_files() ->
     wal_dir("wal_after")?;
     let server = ServerProcess::start(&sandbox.root, &sandbox.data, &sandbox.config).await?;
     assert_eq!(held(&http, &server.base_url, &["v1"]).await?, ["v1"]);
+    server.crash()?;
+    Ok(())
+}
+
+/// A start whose manifest folder is gone reads every log file in its own log folders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_without_its_manifest_folder_reads_every_log_file() -> anyhow::Result<()> {
+    let sandbox = Sandbox::new()?;
+    let http = client(None)?;
+    let server = ServerProcess::start(&sandbox.root, &sandbox.data, &sandbox.config).await?;
+    create_collection(&http, &server.base_url, "mine").await?;
+    for (batch, id) in ["v1", "v2"].iter().enumerate() {
+        let record = (id.to_string(), vec![0.5_f32; 8]);
+        insert_batch(&http, &server.base_url, "mine", batch, &[record]).await?;
+    }
+    manifest_written().await;
+    server.crash()?;
+    let id = std::fs::read_to_string(sandbox.path().join("storage/metadata/manifest-owner.id"))?;
+    let folder = sandbox
+        .path()
+        .join("storage/collections/wal")
+        .join(id.trim());
+    assert!(std::fs::read_dir(&folder)?.next().is_some(), "{folder:?}");
+    std::fs::remove_dir_all(&folder)?;
+
+    let server = ServerProcess::start(&sandbox.root, &sandbox.data, &sandbox.config).await?;
+    assert_eq!(
+        held(&http, &server.base_url, &["v1", "v2"]).await?,
+        ["v1", "v2"]
+    );
     server.crash()?;
     Ok(())
 }

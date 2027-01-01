@@ -24,3 +24,10 @@ The operations page says to move or restore a data directory and never to run tw
 
 A start does not remove a log file outside its own configured storage and log folders without
 being told to. A test runs an original and a copy.
+
+== Also: one local WAL directory for two servers
+
+Log files lie in `{WAL directory}/{collection id}/`, and collection ids start at 1 in every data
+directory. Two servers given one `PROXIMADB_WAL_LOCAL_DIR` (or `wal_local_dir`) share those
+folders, and recovery reads what the other wrote. TD-WAL-8 separates the manifest only. By
+reading; not run. Wanted: the log folder, too, is the directory's own.

@@ -71,8 +71,8 @@ fn parse(url: &str, held: &[u8]) -> Result<String> {
     let id = std::str::from_utf8(held).unwrap_or_default().trim();
     anyhow::ensure!(
         uuid::Uuid::parse_str(id).is_ok(),
-        "{url} does not hold an id. It names the folder of the WAL manifest; restore it from \
-         a copy of this data directory"
+        "{url} does not hold an id. The id is the name of this directory's folder at the WAL \
+         manifest's location; write it back from there"
     );
     Ok(id.to_string())
 }
