@@ -83,7 +83,7 @@ enable_mmap = false
 write_buffer_directory = "{root}/wal"
 enable_wal = true
 sync_mode = "PerBatch"
-
+{manifest}
 [storage.sst_config]
 data_directory = "{root}/collections"
 mmap_enabled = false
@@ -99,9 +99,17 @@ unified_mode = false
 metrics_enabled = false
 log_level = "info"
 "#,
-        data_dir.display()
+        data_dir.display(),
+        manifest = setting_beside(path, "manifest")
+            .map(|url| format!("global_manifest_url = \"{url}\"\n"))
+            .unwrap_or_default(),
     );
     std::fs::write(path, config).expect("write process config");
+}
+
+/// A setting one test gives its server, in a file beside the configuration.
+fn setting_beside(config_path: &Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(config_path.with_extension(name)).ok()
 }
 
 struct ServerProcess {
@@ -116,6 +124,9 @@ fn server_command(config_path: &Path) -> Command {
         .arg("--config")
         .arg(config_path)
         .env("RUST_LOG", "info");
+    if let Some(folder) = setting_beside(config_path, "waldir") {
+        command.env("PROXIMADB_WAL_LOCAL_DIR", folder);
+    }
     command
 }
 
@@ -768,5 +779,105 @@ async fn a_damaged_shared_log_stops_the_start() -> anyhow::Result<()> {
             .await?
             .graceful()?;
     }
+    Ok(())
+}
+
+/// The batch files of the vector log below `folder`.
+fn batch_files(folder: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(batch_files(&path));
+        } else if path.extension().is_some_and(|ext| ext == "bcwal") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The ids of `ids` that the server answers for.
+async fn held(http: &Client, base: &str, ids: &[&str]) -> anyhow::Result<Vec<String>> {
+    let mut held = Vec::new();
+    for id in ids {
+        let url = format!("{base}/api/v2/collections/mine/records/{id}");
+        if http.get(url).send().await?.status().is_success() {
+            held.push(id.to_string());
+        }
+    }
+    Ok(held)
+}
+
+/// Give the manifest's worker time to write the entries it queued.
+async fn manifest_written() {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+}
+
+/// Two data directories given one manifest location, whose collections have equal ids, each
+/// keep their own rows and their own log files (TD-WAL-8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_data_directories_given_one_manifest_location_keep_their_own_rows() -> anyhow::Result<()>
+{
+    let (first, second) = (Sandbox::new()?, Sandbox::new()?);
+    let shared = tempfile::tempdir()?;
+    let location = format!("file://{}", shared.path().display());
+    for sandbox in [&first, &second] {
+        std::fs::write(sandbox.config.with_extension("manifest"), &location)?;
+    }
+    let http = client(None)?;
+    // Both run before either writes.
+    let one = ServerProcess::start(&first.root, &first.data, &first.config).await?;
+    let two = ServerProcess::start(&second.root, &second.data, &second.config).await?;
+    for (server, ids) in [(&one, &["a1"][..]), (&two, &["b1", "b2"][..])] {
+        create_collection(&http, &server.base_url, "mine").await?;
+        for (batch, id) in ids.iter().enumerate() {
+            let record = (id.to_string(), vec![0.5_f32; 8]);
+            insert_batch(&http, &server.base_url, "mine", batch, &[record]).await?;
+            manifest_written().await;
+        }
+    }
+    one.crash()?;
+    two.crash()?;
+    let others = batch_files(second.path());
+    assert!(!others.is_empty(), "the second server wrote no batch file");
+
+    let all = ["a1", "b1", "b2"];
+    let one = ServerProcess::start(&first.root, &first.data, &first.config).await?;
+    assert_eq!(held(&http, &one.base_url, &all).await?, ["a1"]);
+    assert_eq!(batch_files(second.path()), others, "the other's log files");
+    let two = ServerProcess::start(&second.root, &second.data, &second.config).await?;
+    assert_eq!(held(&http, &two.base_url, &all).await?, ["b1", "b2"]);
+    one.crash()?;
+    two.crash()?;
+    Ok(())
+}
+
+/// A start with another local WAL directory reads the log files the one before left, through
+/// the entries of its manifest, which name the folder they were written to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_with_a_changed_local_wal_directory_reads_the_old_log_files() -> anyhow::Result<()>
+{
+    let sandbox = Sandbox::new()?;
+    let wal_dir = |name: &str| {
+        std::fs::write(
+            sandbox.config.with_extension("waldir"),
+            sandbox.path().join(name).display().to_string(),
+        )
+    };
+    let http = client(None)?;
+    wal_dir("wal_before")?;
+    let server = ServerProcess::start(&sandbox.root, &sandbox.data, &sandbox.config).await?;
+    create_collection(&http, &server.base_url, "mine").await?;
+    let record = ("v1".to_string(), vec![0.5_f32; 8]);
+    insert_batch(&http, &server.base_url, "mine", 0, &[record]).await?;
+    manifest_written().await;
+    server.crash()?;
+    assert!(!batch_files(&sandbox.path().join("wal_before")).is_empty());
+
+    wal_dir("wal_after")?;
+    let server = ServerProcess::start(&sandbox.root, &sandbox.data, &sandbox.config).await?;
+    assert_eq!(held(&http, &server.base_url, &["v1"]).await?, ["v1"]);
+    server.crash()?;
     Ok(())
 }
