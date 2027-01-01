@@ -3598,6 +3598,7 @@ jobs:
             pgwire_insert_select_e2e \
             pgwire_same_table_name_e2e \
             pgwire_schema_names_e2e \
+            select_lowering_answers_e2e \
             graph_select_pgwire_decline_e2e \
             pgwire_fk_referential_actions_e2e \
             pgwire_relational_engine_e2e \

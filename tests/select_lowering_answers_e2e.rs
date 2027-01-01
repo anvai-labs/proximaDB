@@ -10,8 +10,11 @@
 mod pg_server;
 
 use pg_server::TestPgServer;
+use proximadb::proto::proximadb_v2::V2QueryRequest;
+use proximadb::proto::proximadb_v2::proxima_record_service_client::ProximaRecordServiceClient;
 use serde_json::{Value, json};
-use tokio_postgres::SimpleQueryMessage;
+use tokio_postgres::types::{ToSql, Type};
+use tokio_postgres::{Row, SimpleQueryMessage};
 
 struct Case {
     fault: &'static str,
@@ -595,6 +598,36 @@ async fn over_pgwire(client: &tokio_postgres::Client, sql: &str) -> Answer {
     Ok(rows)
 }
 
+fn cell(row: &Row, index: usize) -> Result<String, tokio_postgres::Error> {
+    let text = match *row.columns()[index].type_() {
+        Type::INT4 => row.try_get::<_, Option<i32>>(index)?.map(|n| n.to_string()),
+        Type::INT8 => row.try_get::<_, Option<i64>>(index)?.map(|n| n.to_string()),
+        Type::FLOAT8 => row.try_get::<_, Option<f64>>(index)?.map(|n| n.to_string()),
+        _ => row.try_get::<_, Option<String>>(index)?,
+    };
+    Ok(text.unwrap_or_else(|| "null".into()))
+}
+
+/// The extended protocol: Parse, Describe, Bind and Execute.
+async fn over_extended(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> Answer {
+    let answer = async {
+        let statement = client.prepare(sql).await?;
+        let rows = client.query(&statement, params).await?;
+        let texts = rows.iter().map(|row| {
+            let cells = (0..row.len()).map(|index| cell(row, index));
+            Ok(cells.collect::<Result<Vec<_>, _>>()?.join("|"))
+        });
+        texts.collect::<Result<Vec<_>, tokio_postgres::Error>>()
+    };
+    let mut rows = answer.await.map_err(|e| pg_server::db_err(&e))?;
+    rows.sort();
+    Ok(rows)
+}
+
 /// The values of each row in the order of the answer's `columns`.
 async fn over_rest(http: &reqwest::Client, base: &str, sql: &str) -> Answer {
     let response = http
@@ -657,13 +690,14 @@ async fn a_select_answers_postgresqls_rows_or_refuses() {
             }
         }
         for case in CASES {
-            for surface in ["pgwire", "REST"] {
+            for surface in ["pgwire", "extended", "REST"] {
                 sinks += 1;
                 let sink = format!("sink_{sinks}");
                 let ask = async |sql: &str| {
                     let sql = sql.replace("sink", &sink);
                     match surface {
                         "pgwire" => over_pgwire(&client, &sql).await,
+                        "extended" => over_extended(&client, &sql, &[]).await,
                         _ => over_rest(&http, &base, &sql).await,
                     }
                 };
@@ -704,4 +738,86 @@ async fn a_select_answers_postgresqls_rows_or_refuses() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// The names that Describe gives, parameters in the changed clauses, and gRPC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_changed_clauses_over_prepared_statements_and_grpc() {
+    let server = TestPgServer::start().await.expect("server start");
+    let client = server.connect_to(TENANT).await.expect("pgwire");
+    for sql in SETUP {
+        client.simple_query(sql).await.expect(sql);
+    }
+    for (sql, names) in [
+        (
+            "SELECT * FROM p, r, q WHERE p.p1 = q.q1 AND q.q2 = r.r2",
+            &["p1", "p2", "r1", "r2", "q1", "q2"][..],
+        ),
+        ("SELECT max(id) AS m FROM a AS x(n, id, k)", &["m"]),
+        (
+            "SELECT * FROM a AS x(n, id, k) JOIN b ON b.id = x.n",
+            &["n", "id", "k", "id", "k", "name"],
+        ),
+        ("SELECT k, count(*) AS c FROM a GROUP BY 1", &["k", "c"]),
+    ] {
+        let described = client.prepare(sql).await.expect(sql);
+        let described: Vec<&str> = described.columns().iter().map(|c| c.name()).collect();
+        assert_eq!(described, names, "{sql}");
+    }
+    for (sql, param, rows) in [
+        (
+            "SELECT k, count(*) FROM a GROUP BY k HAVING count(*) > $1",
+            1_i64,
+            &["1|2"][..],
+        ),
+        (
+            "SELECT k, count(*) FROM a GROUP BY k ORDER BY k FETCH FIRST $1 ROWS ONLY",
+            2,
+            &["1|2", "2|1"],
+        ),
+        (
+            "SELECT max(id) FROM a AS x(n, id, k) WHERE n > $1",
+            2,
+            &["9"],
+        ),
+    ] {
+        let got = over_extended(&client, sql, &[&param]).await;
+        println!("PARAMETER|{sql}|{got:?}");
+        assert!(
+            got.as_ref().map_or(true, |got| got.iter().eq(rows.iter())),
+            "{sql}: {got:?}"
+        );
+    }
+    let mut grpc = ProximaRecordServiceClient::connect(server.grpc_endpoint())
+        .await
+        .expect("gRPC");
+    for (sql, rows) in [
+        (
+            "SELECT k FROM a ORDER BY k FETCH FIRST 2 ROWS ONLY",
+            Some(2),
+        ),
+        (
+            "SELECT k, count(*) AS n FROM a GROUP BY k HAVING n > 1",
+            None,
+        ),
+    ] {
+        let mut request = tonic::Request::new(V2QueryRequest {
+            query: sql.into(),
+            collection_id: String::new(),
+            limit: None,
+            offset: None,
+        });
+        let tenant = TENANT.parse().expect("metadata");
+        request.metadata_mut().insert("x-tenant-id", tenant);
+        let got = grpc.execute_query(request).await;
+        println!(
+            "GRPC|{sql}|{:?}",
+            got.as_ref().map(|got| got.get_ref().rows.len())
+        );
+        assert_eq!(
+            got.ok().map(|got| got.into_inner().rows.len()),
+            rows,
+            "{sql}"
+        );
+    }
 }
