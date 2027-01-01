@@ -194,20 +194,22 @@ alias that hides the outer table's name could read the outer table. `EXISTS` wit
 list left rows out, and a column that does not exist was accepted there. An alias in quotes, as in `FROM t AS "A"`, could be
 read as the table `a`. `HAVING` over a correlated subquery could
 compare with the wrong column. `HAVING n`, where `n` is a column of the table and an alias of the select list as well,
-read the alias.
+read the alias. Over native tables, a call of a function that the registry does not know, such as `bit_or(n)`, answered
+as if it were right when no row reached it; it now fails as it does over rows.
 
 **Breaking (SQL `SELECT`, clauses that were ignored):** these statements answered as if the clause were absent, at least
 on some surfaces, and are now refused, in a `WITH` query, a subquery and a side of a `UNION` too. With `0A000`: `FOR UPDATE` and `FOR
 SHARE` (ORMs write them, for example Django's `select_for_update()`; no row was ever locked), `TABLESAMPLE`, `FETCH FIRST
 … WITH TIES` and `PERCENT`, `SELECT INTO`, a table version, `count(t.*)` of the optional side of an outer join, which
 counted rows that `t` has no part in, and `count(DISTINCT t.*)`, which counted equal rows more than once. Over Parquet
-tables, `count(t.*)` beside an outer join is refused for either side when the statement also has `WITH`, `USING`, a join
-in parentheses or a window function; that takes away right answers for the side that always has a row. With `42601`, as PostgreSQL has no such syntax: `SELECT
+tables, `count(t.*)` beside an outer join is refused for either side whenever the statement goes to the engine's own
+planner, for example with `WITH`, `USING`, a join in parentheses or a window function; that takes away right answers for
+the side that always has a row. With `42601`, as PostgreSQL has no such syntax: `SELECT
 TOP n`, `QUALIFY`, `GROUP BY … WITH ROLLUP` (`GROUP BY ROLLUP (…)` is read), `UNION … BY NAME`, and a `JOIN` without `ON`
 or `USING`. A selected column that is neither grouped nor in an aggregate is refused with `42803`.
-A correlated `EXISTS` whose select list calls a function that the registry does not know (`now()`, for example) is refused
-over native tables: the call may be an aggregate, which changes the answer. So is one with a window function or a
-subquery without `FROM` in that list. `EXISTS (SELECT 1
+Over native tables, a correlated `EXISTS` is refused when its select list has an item that the lowering has no expression
+for, for example a call of a function that the registry does not know (`now()`, `md5(…)`), a window function or a
+subquery without `FROM`: the item may be an aggregate, which changes the answer. `EXISTS (SELECT 1
 …)` says the same. A prepared `SELECT` with an aggregate over a table whose alias renames its columns has no column types
 yet and fails in drivers that ask for them.
 

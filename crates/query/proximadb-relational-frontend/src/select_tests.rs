@@ -614,6 +614,9 @@ fn the_list_of_an_exists_is_left_out_when_it_has_one_value_for_each_row() {
         ("b.id = a.id", true),
         ("(SELECT 1)", false),
         ("b", true),
+        ("b.*", true),
+        ("a.*", true),
+        ("nosuch.*", false),
         ("array_agg(b.id)", false),
         ("coalesce(array_agg(b.id), NULL)", false),
         ("CASE WHEN bool_or(b.id > 1) THEN 1 END", false),
@@ -682,6 +685,11 @@ fn a_text_for_an_engines_own_planner_is_checked_too() {
             "SELECT (SELECT count(p.*) FROM p) FROM a LEFT JOIN b USING (id)",
             false,
         ),
+        ("SELECT \"count\"(b.*) FROM a LEFT JOIN b USING (id)", true),
+        (
+            "SELECT pg_catalog.count(b.*) FROM a LEFT JOIN b USING (id)",
+            true,
+        ),
         ("SELECT count(DISTINCT b.*) FROM b", true),
         ("SELECT id FROM a TABLESAMPLE SYSTEM (0)", true),
         ("SELECT id FROM a FOR UPDATE", true),
@@ -725,5 +733,30 @@ fn names_that_differ_in_case_stay_apart() {
             matches!(&lowered, Ok(Expr::Column(column)) if column.ordinal == ordinal),
             "{written}: {lowered:?}"
         );
+    }
+}
+
+/// `count(s.t.*)` reads the entry as a column's qualifier does, with its schema.
+#[test]
+fn a_counted_entry_is_found_by_its_schema() {
+    let mut catalog = InMemoryCatalog::new();
+    for table in ["x.t", "y.t"] {
+        let id = ColumnInfo::new("id", ProximaType::Int64, true);
+        catalog.register(table, RelationalSchema::new(vec![id]));
+    }
+    for (counted, join, state) in [
+        ("x.t", "LEFT JOIN", None),
+        ("y.t", "LEFT JOIN", Some("0A000")),
+        ("y.t", "JOIN", None),
+        ("t", "JOIN", Some("42P09")),
+    ] {
+        let sql = format!("SELECT count({counted}.*) FROM x.t {join} y.t ON x.t.id = y.t.id");
+        let lowered = lower_sql(&sql, &catalog);
+        let refused = match &lowered {
+            Ok(_) => None,
+            Err(FrontendError::Refused { sqlstate, .. }) => Some(*sqlstate),
+            Err(other) => panic!("{sql}: {other:?}"),
+        };
+        assert_eq!(refused, state, "{sql}: {lowered:?}");
     }
 }

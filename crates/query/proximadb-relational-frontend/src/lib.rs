@@ -39,8 +39,9 @@ use sqlparser::ast::{
     BinaryOperator, DataType as SqlDataType, Distinct, Expr as SqlExpr, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
     LimitClause, ObjectName, OrderByKind, Query as SqlQuery, Select as SqlSelect, SelectItem,
-    SetExpr, SetOperator, SetQuantifier, Statement, TableAlias, TableFactor, UnaryOperator,
-    Value as SqlValue, ValueWithSpan, Visit, Visitor, WildcardAdditionalOptions,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias,
+    TableFactor, UnaryOperator, Value as SqlValue, ValueWithSpan, Visit, Visitor,
+    WildcardAdditionalOptions,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -443,8 +444,8 @@ fn counted_entry(expr: &SqlExpr) -> Option<(&ObjectName, bool)> {
         list.duplicate_treatment,
         Some(sqlparser::ast::DuplicateTreatment::Distinct)
     );
-    call.name
-        .to_string()
+    let name = call.name.0.last().and_then(|part| part.as_ident())?;
+    name.value
         .eq_ignore_ascii_case("count")
         .then_some((entry, distinct))
 }
@@ -1469,20 +1470,15 @@ fn exists_list_is_scalar(subquery: &SqlQuery, scope: &Scope, catalog: &dyn Catal
         }
         SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
             let mut ctx = LoweringCtx::new(catalog, scope.columns.len());
-            lower_expr(expr, scope, &mut ctx).is_ok_and(|lowered| knows_every_function(&lowered))
+            lower_expr(expr, scope, &mut ctx)
+                .is_ok_and(|lowered| lowered.unknown_function(&is_scalar_function).is_none())
         }
         SelectItem::Wildcard(_) => true,
+        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(entry), _) => {
+            scope.starred(entry).is_ok()
+        }
         _ => false,
     })
-}
-
-fn knows_every_function(expr: &Expr) -> bool {
-    let mut known = !matches!(expr, Expr::FuncCall { name, .. } if !is_scalar_function(name));
-    let _ = map_expr_children(expr.clone(), &mut |child| {
-        known &= knows_every_function(&child);
-        child
-    });
-    known
 }
 
 /// What an expression names itself, a subquery in it aside.
@@ -4407,13 +4403,10 @@ impl Scope {
     /// `count(b.*)` is `count(*)` where each row has one of `b`. An outer join gives rows
     /// that have none, and nothing here tells them from a row of NULLs.
     fn every_row_has(&self, entry: &ObjectName) -> Result<(), FrontendError> {
-        let name = entry.0.last().and_then(|part| part.as_ident());
-        let column = name.and_then(|name| self.columns.iter().find(|c| c.is_of(name)));
-        match column {
-            None => Err(FrontendError::MissingFromEntry(entry.to_string())),
-            Some(column) if column.optional => Err(count_beside_outer_join(entry)),
-            Some(_) => Ok(()),
+        if self.starred(entry)?.iter().any(|column| column.optional) {
+            return Err(count_beside_outer_join(entry));
         }
+        Ok(())
     }
 
     /// The scope of a table named without an alias, which may also be written
@@ -4562,12 +4555,9 @@ impl Scope {
         }
     }
 
-    fn resolve_qualified_here(
-        &self,
-        schema: Option<(&str, bool)>,
-        table: &Ident,
-        column: &Ident,
-    ) -> Result<ColumnRef, FrontendError> {
+    /// The columns of the entry that `schema.table` names; of more than one entry where the
+    /// reference leaves the choice open.
+    fn entry_columns(&self, schema: Option<(&str, bool)>, table: &Ident) -> Vec<&ScopeColumn> {
         let named: Vec<&ScopeColumn> = self
             .columns
             .iter()
@@ -4582,22 +4572,57 @@ impl Scope {
         // `EXCLUDED` beside a target named "Excluded": the exact spelling wins.
         let is_spelled = |c: &ScopeColumn| c.entry.as_ref().is_some_and(|e| e.is_spelled(table));
         let spelled = named.iter().any(|c| is_spelled(c));
-        let of_entry = || {
-            let named = named.iter().copied();
-            named.filter(move |c| {
-                if spelled {
-                    is_spelled(c)
-                } else {
-                    c.is_of(table)
-                }
-            })
+        let of_entry = |c: &ScopeColumn| {
+            if spelled {
+                is_spelled(c)
+            } else {
+                c.is_of(table)
+            }
         };
-        let mut hits: Vec<&ScopeColumn> = of_entry()
+        named.into_iter().filter(|c| of_entry(c)).collect()
+    }
+
+    /// The columns that the `t` of a `t.*` names.
+    fn starred(&self, entry: &ObjectName) -> Result<Vec<&ScopeColumn>, FrontendError> {
+        let mut parts = entry.0.iter().rev().map(|part| part.as_ident());
+        let missing = || FrontendError::MissingFromEntry(entry.to_string());
+        let table = parts.next().flatten().ok_or_else(missing)?;
+        let schema = match parts.next() {
+            Some(schema) => Some(schema.ok_or_else(missing)?),
+            None => None,
+        };
+        let schema = schema.map(|s| (s.value.as_str(), s.quote_style.is_some()));
+        let columns = self.entry_columns(schema, table);
+        match columns.as_slice() {
+            [] => match &self.outer {
+                Some(outer) => outer.starred(entry),
+                None => Err(missing()),
+            },
+            [first, rest @ ..] if rest.iter().any(|c| c.schema != first.schema) => Err(refused(
+                "42P09",
+                FrontendError::AmbiguousTable(table.value.clone()).to_string(),
+            )),
+            _ => Ok(columns),
+        }
+    }
+
+    fn resolve_qualified_here(
+        &self,
+        schema: Option<(&str, bool)>,
+        table: &Ident,
+        column: &Ident,
+    ) -> Result<ColumnRef, FrontendError> {
+        let entry = self.entry_columns(schema, table);
+        let mut hits: Vec<&ScopeColumn> = entry
+            .iter()
+            .copied()
             .filter(|c| c.column.name == column.value)
             .collect();
         if hits.is_empty() {
             let quoted = column.quote_style.is_some();
-            hits = of_entry()
+            hits = entry
+                .iter()
+                .copied()
                 .filter(|c| part_names(&column.value, quoted, &c.column.name))
                 .collect();
         }
@@ -4615,10 +4640,9 @@ impl Scope {
             }),
             [] => {
                 // Above a projection no entry has a name; there the column is what is missing.
-                let mut entries = named.iter().filter(|c| c.entry.is_some()).peekable();
+                let has_entries = self.columns.iter().any(|c| c.entry.is_some());
                 // A written schema leaves no such doubt: only its entries can be meant.
-                let unknown = (entries.peek().is_some() || schema.is_some())
-                    && !entries.any(|c| c.is_of(table));
+                let unknown = (has_entries || schema.is_some()) && entry.is_empty();
                 Err(if unknown {
                     FrontendError::MissingFromEntry(table.value.clone())
                 } else {
