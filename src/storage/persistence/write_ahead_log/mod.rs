@@ -1186,6 +1186,16 @@ impl WalContext {
         }
     }
 
+    /// Returns when what this engine writes behind its writes is on disk, so that its
+    /// folder can be given up (TD-EMB-5): the materializations the size trigger started,
+    /// for at most `timeout`, and then the manifest's queued entries.
+    pub async fn settle_background_writes(&self, timeout: std::time::Duration) {
+        self.drain_inline_flushes(timeout).await;
+        if let Some(manifest) = self.manifest_service() {
+            manifest.drain_pending().await;
+        }
+    }
+
     /// Counts one materialization the size trigger started, until the guard is dropped.
     fn inline_flush_started(&self) -> InlineFlushCount<'_> {
         self.inline_flushes_in_flight
@@ -5191,5 +5201,25 @@ mod freshest_unflushed_tests {
                 vec!["t".to_string()]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+
+    /// A folder is not given up while a materialization the size trigger started still
+    /// writes into it (TD-EMB-5).
+    #[tokio::test]
+    async fn settling_waits_for_a_materialization_in_flight() {
+        let context = Arc::new(WalContext::new());
+        let in_flight = context.inline_flush_started();
+        let settling = context.settle_background_writes(std::time::Duration::from_secs(30));
+        tokio::pin!(settling);
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(500), &mut settling).await;
+        assert!(early.is_err(), "settled with a materialization in flight");
+        drop(in_flight);
+        settling.await;
     }
 }

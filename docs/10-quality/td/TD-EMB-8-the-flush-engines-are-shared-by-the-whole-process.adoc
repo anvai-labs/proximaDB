@@ -1,0 +1,30 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-EMB-8: the engines that flush are shared by every database of one process
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | Open
+| Priority | MEDIUM: embedded library only. No lost or wrong row has been observed.
+| Component | `FlushExecutionCoordinator` in `src/storage/flush_materializer.rs`; `crates/binding/proximadb-embedded/src/lib.rs`
+| Relates to | TD-EMB-4, TD-COMPACT-20
+|===
+
+== Limits
+
+The flush coordinator and its engines are kept for the whole process.
+
+* By reading: an engine the coordinator builds for the embedded library is given no log state, so
+  its compaction does not read the database's catalog: the local-spill route's schema fingerprint
+  and the owner of a retirement sweep are affected. The server registers its own engine, which has
+  the state (`StorageEngine::start`).
+* Observed in a draft of the tests on the branch `backup/i16-red-tests-f1` (commit `51c16f978`): the
+  engine's compaction workers run on the runtime of the database whose flush first built it. After
+  that database is closed, another database's queued compaction does not run.
+
+== Direction
+
+Each database's log state holds its own flush engines and per-collection gates; the factory takes
+the state, so an engine without one cannot be built. Admission stays process-wide. TD-COMPACT-20
+comes first: it hides the catalog lookup behind a wrong collection id.

@@ -66,3 +66,5 @@ The server sets the three once at boot, so its restart suites run with the chang
 
 * By reading: the AXIS index manager is kept for the whole process as well (`set_global_axis_manager`,
   `set_sst_axis_manager`), with the feature `axis`.
+* The engines that flush are kept for the whole process too, and the embedded library's are given
+  no log state: TD-EMB-8.
