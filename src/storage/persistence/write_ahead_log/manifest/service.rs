@@ -1039,6 +1039,9 @@ impl GlobalManifestService {
     /// acknowledged is named by an entry until its flush removes it.
     async fn cleanup_old_manifest_segments(&self, safe_to_delete_before_lsn: u64) -> Result<()> {
         let fs = self.filesystem_factory.get_filesystem(&self.wal_base_url)?;
+        // Listed before the active entries are read: the worker remembers an entry and then
+        // writes its file, so whatever the list shows is in the set.
+        let files = self.list_segments().await?;
         let active: std::collections::BTreeSet<u64> = self
             .entries
             .read()
@@ -1050,7 +1053,7 @@ impl GlobalManifestService {
         let mut updates = Vec::new();
         let mut needed_from = safe_to_delete_before_lsn;
         let mut deleted_count = 0;
-        for url in self.list_segments().await? {
+        for url in files {
             let Some(key) = manifest_key(&url) else {
                 continue;
             };
