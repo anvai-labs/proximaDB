@@ -1234,7 +1234,6 @@ mod tests {
         ensure_embedding_singleton();
         let tmp = TempDir::new().expect("tempdir");
         let queue = QueueClient::open(queue_cfg(tmp.path())).await.unwrap();
-        let embed_service = proximadb_embedding::EmbeddingService::global();
         let sink = Arc::new(RecordingSink::default());
 
         let producer = queue.producer();
@@ -1247,18 +1246,7 @@ mod tests {
             .await
             .expect("send malformed");
 
-        let sink_for_drainer: Arc<dyn DrainerInsertSink> = sink.clone();
-        let drainer = EmbeddingDrainer::new(
-            queue.clone(),
-            embed_service,
-            sink_for_drainer,
-            EmbeddingDrainerConfig {
-                batch_size: 8,
-                poll_wait: Duration::from_millis(50),
-                ..Default::default()
-            },
-        );
-        let (handle, shutdown) = drainer.start(vec![0, 1]);
+        let (handle, shutdown) = drainer(&queue, sink.clone()).start(vec![0, 1]);
         let aside = set_aside(&queue, 1).await;
         stop(handle, shutdown).await;
         assert_eq!(aside[0].payload, b"not-json");
