@@ -50,3 +50,8 @@ No reader for a manifest at the former place: this release refuses every older d
 A copied data directory is another matter: TD-WAL-10. Changing `global_manifest_url` and the
 local WAL directory in one restart leaves the former log files unread; the start warns, and the
 operations page says to stop cleanly first.
+
+One rest: a shared-read or follower open of the embedded library holds only a shared lock, so on
+a filesystem without hard links two first opens of a brand-new directory could each put an id in
+place. A reader that makes no id is not a small change: a follower promoted in the same process
+would then write without a manifest.
