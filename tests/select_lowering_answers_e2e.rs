@@ -808,10 +808,13 @@ async fn a_select_answers_postgresqls_rows_or_refuses() {
     );
 }
 
-/// The names that Describe gives, if it gives any, parameters in the changed clauses, and gRPC.
+/// The names that Describe gives, if it gives any, parameters in the changed clauses, gRPC and MCP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_changed_clauses_over_prepared_statements_and_grpc() {
-    let server = TestPgServer::start().await.expect("server start");
+async fn the_changed_clauses_over_prepared_statements_grpc_and_mcp() {
+    let mcp = pg_server::free_port();
+    let server = TestPgServer::start_with(|config| config.api.mcp_port = Some(mcp))
+        .await
+        .expect("server start");
     let client = server.connect_to(TENANT).await.expect("pgwire");
     for sql in SETUP {
         client.simple_query(sql).await.expect(sql);
@@ -892,5 +895,39 @@ async fn the_changed_clauses_over_prepared_statements_and_grpc() {
             rows,
             "{sql}"
         );
+    }
+    let (http, _) = server.rest_client().expect("rest client");
+    for (sql, wants) in [
+        ("SELECT k FROM a ORDER BY k FETCH FIRST 2 ROWS ONLY", None),
+        (
+            "SELECT k, count(*) AS n FROM a GROUP BY k HAVING n > 1",
+            Some("42803"),
+        ),
+    ] {
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "search", "arguments": { "collection_id": "a", "query": sql } }
+        });
+        let answer = http
+            .post(format!("http://127.0.0.1:{mcp}/mcp"))
+            .json(&call)
+            .send()
+            .await
+            .expect("MCP");
+        let answer: Value = answer.json().await.expect("JSON");
+        println!("MCP|{sql}|{answer}");
+        match wants {
+            Some(state) => assert!(
+                answer["error"]["message"].to_string().contains(state),
+                "{sql}: {answer}"
+            ),
+            None => {
+                let text = answer["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default();
+                let found: Value = serde_json::from_str(text).unwrap_or_default();
+                assert_eq!(found["total_count"], json!(2), "{sql}: {answer}");
+            }
+        }
     }
 }
