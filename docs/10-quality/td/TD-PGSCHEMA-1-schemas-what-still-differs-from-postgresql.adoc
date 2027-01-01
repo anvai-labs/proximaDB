@@ -32,8 +32,10 @@
   `CREATE TABLE` in a missing schema is 3F000.
 . **The listings answer one relation without a join.** A join, `GROUP BY` or an operator that they do not
   evaluate is 0A000. NULL is sent as an empty text, and `current_schemas()` is a text, not a `name[]`.
-. **Log, metric and trace namespaces are no relations.** They are read over REST. `CREATE TABLE … USING` one of
-  these stores answers success, and a `SELECT` of that name answers 42P01.
+. **Log, metric and trace namespaces are no tables.** Over pgwire, `log_<ns>` and `metric_<ns>` read the session
+  tenant's namespace `<ns>`: the last hour only, without the select list or most of `WHERE`. A trace namespace is
+  read over REST. `CREATE TABLE … USING` one of these stores answers success, and a `SELECT` of that name answers
+  42P01.
 . **`DROP TABLE a, b` is refused (`0A000`, "DROP TABLE takes one table"), where PostgreSQL drops
   both.** `DROP SCHEMA ... CASCADE` does not depend on it: it drops each table of the schema through
   the one table drop.

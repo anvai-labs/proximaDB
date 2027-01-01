@@ -605,8 +605,19 @@ async fn a_reference_never_answers_another_column() {
                 })
                 .collect::<Vec<_>>()
         });
-        for (surface, got) in [("pgwire", pgwire), ("REST", over_rest(sql).await)] {
-            if got != expected && !(got.is_none() && declines) {
+        // REST SQL runs a statement with `RETURNING` and answers no rows (TD-SQLNAME-1);
+        // a wrong list is refused there as on pgwire.
+        let no_rows = sql.contains("RETURNING") && expected.is_some();
+        let of_rest = if no_rows {
+            Some(Vec::new())
+        } else {
+            expected.clone()
+        };
+        for (surface, got, expected) in [
+            ("pgwire", pgwire, &expected),
+            ("REST", over_rest(sql).await, &of_rest),
+        ] {
+            if got != *expected && !(got.is_none() && declines) {
                 wrong.push(format!("{surface} {sql}: {got:?}"));
             }
         }

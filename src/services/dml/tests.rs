@@ -11608,3 +11608,26 @@ async fn a_delete_without_a_tenant_finds_no_child_of_another_tenant() {
     let names: Vec<_> = locked.iter().map(|id| id.name.as_str()).collect();
     assert_eq!(names, ["parent"]);
 }
+
+/// Only a table the caller cannot see is absent; a name or tenant the catalog cannot
+/// read is an error, for the statement's target and for the DDL lock alike.
+#[tokio::test]
+async fn a_catalog_that_cannot_be_read_does_not_say_a_table_is_absent() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let manager = Arc::new(CatalogManager::new());
+    manager
+        .create_native_catalog("native", temp.path().to_string_lossy().as_ref())
+        .await?;
+    let dml = wal_dml(&manager, &temp.path().join("wal")).await;
+    assert!(!dml.table_visible_for_tenant("nosuch", Some("acme")).await?);
+    // A table that is not there is no error: the statement itself reports it.
+    assert!(dml.lock_table_for_ddl("nosuch", None).await.is_ok());
+    let reserved = crate::storage::tenant::context::TenantContext::for_tenant_id("_operator");
+    assert!(
+        dml.table_visible_for_tenant("t", Some("_operator"))
+            .await
+            .is_err()
+    );
+    assert!(dml.lock_table_for_ddl("t", Some(&reserved)).await.is_err());
+    Ok(())
+}

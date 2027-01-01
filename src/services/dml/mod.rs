@@ -740,20 +740,25 @@ pub enum ReturningItem {
 }
 
 impl ReturningItem {
-    /// Parse a `RETURNING` list; `target` is the name the statement gives its
-    /// target table — the alias when it has one, else the table name — which
-    /// the qualifier of a `target.*` or `target.col` must match.
-    pub fn parse_list(items: &[sqlparser::ast::SelectItem], target: &str) -> Result<Vec<Self>> {
-        items.iter().map(|item| Self::parse(item, target)).collect()
+    /// Parse a `RETURNING` list; `qualifies` says whether the names before a
+    /// column or `*` name the statement's target table.
+    pub fn parse_list(
+        items: &[sqlparser::ast::SelectItem],
+        qualifies: &dyn Fn(&[sqlparser::ast::Ident]) -> bool,
+    ) -> Result<Vec<Self>> {
+        items
+            .iter()
+            .map(|item| Self::parse(item, qualifies))
+            .collect()
     }
 
-    fn parse(item: &sqlparser::ast::SelectItem, target: &str) -> Result<Self> {
+    fn parse(
+        item: &sqlparser::ast::SelectItem,
+        qualifies: &dyn Fn(&[sqlparser::ast::Ident]) -> bool,
+    ) -> Result<Self> {
         use sqlparser::ast::{
             Expr as SqlExpr, Ident, ObjectNamePart, SelectItem, SelectItemQualifiedWildcardKind,
         };
-        let parsed = proximadb_catalog::sql_name::SqlName::parse(target)?;
-        let target = parsed.table().text.as_str();
-        let names_target = |ident: &Ident| ident.value.eq_ignore_ascii_case(target);
         // PostgreSQL folds an unquoted identifier to lowercase; a quoted one
         // keeps its spelling.
         let folded = |ident: &Ident| {
@@ -766,11 +771,13 @@ impl ReturningItem {
         // `target.col` / `col`: the qualifier, when there is one, must name
         // the target table (PostgreSQL: 42P01, "missing FROM-clause entry").
         let column = |parts: &[Ident], output: &dyn Fn(&Ident) -> String| -> Result<Self> {
-            let Some(last) = parts.last() else {
+            let Some((last, qualifier)) = parts.split_last() else {
                 anyhow::bail!("invalid RETURNING list: {parts:?}");
             };
-            if parts.len() > 1 && !parts[..parts.len() - 1].iter().any(names_target) {
-                return Err(missing_from_clause_entry(&parts[parts.len() - 2].value));
+            if let Some(table) = qualifier.last()
+                && !qualifies(qualifier)
+            {
+                return Err(missing_from_clause_entry(&table.value));
             }
             Ok(Self::Column {
                 source: last.value.clone(),
@@ -779,19 +786,18 @@ impl ReturningItem {
         };
         match item {
             SelectItem::Wildcard(_) => Ok(Self::Wildcard),
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _)
-                if name.0.last().is_some_and(|part| match part {
-                    ObjectNamePart::Identifier(ident) => names_target(ident),
-                    _ => false,
-                }) =>
-            {
-                Ok(Self::Wildcard)
-            }
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
-                match name.0.last() {
-                    Some(ObjectNamePart::Identifier(ident)) => {
-                        Err(missing_from_clause_entry(&ident.value))
-                    }
+                let parts: Option<Vec<Ident>> = name
+                    .0
+                    .iter()
+                    .map(|part| match part {
+                        ObjectNamePart::Identifier(ident) => Some(ident.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                match parts.as_deref() {
+                    Some(parts) if qualifies(parts) => Ok(Self::Wildcard),
+                    Some([.., table]) => Err(missing_from_clause_entry(&table.value)),
                     _ => Err(anyhow!("invalid RETURNING list: {name}")),
                 }
             }
@@ -2396,8 +2402,11 @@ impl DmlService {
                 TxnLockScope::Target,
             )])
             .await;
-        let Ok(tables) = tables else {
-            return Ok(None);
+        // Only a table the caller cannot see has no lock to take.
+        let tables = match tables {
+            Ok(tables) => tables,
+            Err(error) if error.is::<proximadb_catalog::TableNotVisible>() => return Ok(None),
+            Err(error) => return Err(error),
         };
         let mut permits = self.wait_for_op_locks(tables.into_iter().collect()).await?;
         Ok(if permits.is_empty() {
@@ -2787,10 +2796,15 @@ impl DmlService {
         table_name: &str,
         tenant: Option<&str>,
     ) -> Result<bool> {
-        let (catalog, table_id) = self
+        let (catalog, table_id) = match self
             .catalog_manager
             .resolve_table_scoped(table_name, tenant)
-            .await?;
+            .await
+        {
+            Ok(found) => found,
+            Err(error) if error.is::<proximadb_catalog::TableNotVisible>() => return Ok(false),
+            Err(error) => return Err(error),
+        };
         catalog.table_exists(&table_id).await
     }
 

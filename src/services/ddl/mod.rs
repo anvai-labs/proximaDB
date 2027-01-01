@@ -2392,7 +2392,13 @@ impl DdlService {
         if !catalog.namespace_exists(&namespace).await? {
             return Ok(DdlResult::not_found("Namespace", &name));
         }
-        let tenant = catalog.get_namespace(&namespace).await?.tenant_id;
+        // Our own catalog keys a namespace under its tenant; the entry need not name it.
+        let own = self.catalog_manager.default_catalog().await?;
+        let tenant = if std::sync::Arc::ptr_eq(&own, &catalog) {
+            namespace.first().cloned()
+        } else {
+            catalog.get_namespace(&namespace).await?.tenant_id
+        };
         let found = Self::namespace_to_drop(catalog, namespace, name, true).await?;
         self.drop_found(&[found], tenant.as_deref()).await
     }
@@ -4385,6 +4391,40 @@ mod tests {
             .expect("a DDL statement");
         let names = ddl.tables_of_cascade(&drop, None).await.expect("names");
         assert_eq!(names, [r#""shop"."orders""#]);
+    }
+
+    /// The operator's drop of a tenant's namespace asks that tenant's write lease, though
+    /// the namespace's entry names no tenant.
+    #[tokio::test]
+    async fn a_namespace_drop_over_rest_is_the_drop_of_its_tenant() {
+        use crate::cluster::primary_pod_registry::{AssignmentReason, PrimaryPodRegistry};
+
+        let (_temp_dir, manager, ddl) = service_in_its_own_directory().await;
+        let namespace = vec!["acme".to_string(), "shop".to_string()];
+        let catalog = manager.default_catalog().await.expect("catalog");
+        catalog
+            .create_namespace(&namespace, Default::default())
+            .await
+            .expect("namespace");
+        let statement = crate::query::sql_frontend::SqlFrontendParser::new()
+            .parse_ddl("CREATE TABLE shop.x (id INT PRIMARY KEY)")
+            .expect("parse")
+            .expect("a DDL statement");
+        ddl.execute_scoped(statement, Some("acme"))
+            .await
+            .expect("create");
+        let registry = std::sync::Arc::new(PrimaryPodRegistry::new());
+        registry.assign("acme", "shop.x", "pod-other", AssignmentReason::Create);
+        let ddl = ddl
+            .with_primary_pod_registry(registry)
+            .with_self_pod_id("pod-self".to_string());
+        let error = ddl
+            .drop_catalog_namespace("native", namespace.clone())
+            .await
+            .expect_err("another pod holds the table");
+        assert!(error.to_string().contains("misrouted"), "{error:#}");
+        let left = catalog.list_tables(&namespace).await.expect("list");
+        assert_eq!(left.len(), 1, "{left:?}");
     }
 
     #[tokio::test]

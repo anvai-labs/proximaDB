@@ -284,10 +284,17 @@ fn lower_query(
     if query.with.is_some() {
         return Err(FrontendError::Unsupported("WITH (CTE)".into()));
     }
-    let mut body = lower_set_expr(&query.body, catalog)?;
+    // A sort key may name a column of the FROM clause, which only a plain SELECT has.
+    let (mut body, from) = match query.body.as_ref() {
+        SetExpr::Select(select) => {
+            let (body, from) = lower_select(select, catalog)?;
+            (body, Some(from))
+        }
+        other => (lower_set_expr(other, catalog)?, None),
+    };
     // ORDER BY (only at top of the query)
     if let Some(order_by) = &query.order_by {
-        body = apply_order_by(body, order_by, &FromNames::of(&query.body))?;
+        body = apply_order_by(body, order_by, from.as_ref())?;
     }
     // LIMIT / OFFSET
     if let Some(limit_clause) = &query.limit_clause {
@@ -301,7 +308,7 @@ fn lower_set_expr(
     catalog: &dyn CatalogLookup,
 ) -> Result<LogicalNode, FrontendError> {
     match set {
-        SetExpr::Select(s) => lower_select(s, catalog),
+        SetExpr::Select(s) => Ok(lower_select(s, catalog)?.0),
         SetExpr::Query(q) => lower_query(q, catalog),
         SetExpr::Values(v) => lower_values(v),
         SetExpr::SetOperation {
@@ -445,13 +452,13 @@ fn lower_values(values: &sqlparser::ast::Values) -> Result<LogicalNode, Frontend
 fn lower_select(
     select: &SqlSelect,
     catalog: &dyn CatalogLookup,
-) -> Result<LogicalNode, FrontendError> {
+) -> Result<(LogicalNode, Scope), FrontendError> {
     // 1) FROM (single, with explicit joins, or comma-separated). Empty FROM is
     //    unsupported.
     if select.from.is_empty() {
         return Err(FrontendError::Unsupported("SELECT without FROM".into()));
     }
-    let (mut plan, mut scope) = lower_from(&select.from, select.selection.as_ref(), catalog)?;
+    let (mut plan, scope) = lower_from(&select.from, select.selection.as_ref(), catalog)?;
 
     // 2) WHERE — lift uncorrelated IN / EXISTS / NOT EXISTS subqueries that appear
     //    as top-level AND-conjuncts into Semi/Anti joins; the remaining conjuncts
@@ -657,13 +664,7 @@ fn lower_select(
         }
     }
 
-    // 6) Update scope to post-projection schema (subsequent
-    //    ORDER BY references use the projected schema, mirroring
-    //    SQL semantics).
-    scope = Scope::from_schema(&plan.output_schema());
-    let _ = scope; // ORDER BY is applied at the Query layer.
-
-    Ok(plan)
+    Ok((plan, scope))
 }
 
 /// Flatten a WHERE expression into its top-level `AND` conjuncts (descending through
@@ -3264,10 +3265,62 @@ fn lower_aggregate_call(
 // ORDER BY + LIMIT
 // =========================================================================
 
+/// For each output column of a SELECT, the column of its FROM clause that the output
+/// is, if it is one.
+fn output_sources(plan: &LogicalNode) -> Vec<Option<usize>> {
+    match plan {
+        LogicalNode::Distinct { input } => output_sources(input),
+        LogicalNode::Project { input, outputs } => outputs
+            .iter()
+            .map(|output| match (&output.expr, input.as_ref()) {
+                (Expr::Column(column), LogicalNode::Aggregate { group_by, .. }) => {
+                    match group_by.get(column.ordinal).map(|key| &key.expr) {
+                        Some(Expr::Column(grouped)) => Some(grouped.ordinal),
+                        _ => None,
+                    }
+                }
+                (Expr::Column(column), _) => Some(column.ordinal),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Refuses a sort expression in which a bare name would be read from an output that is
+/// another column than the one the name means in the FROM clause.
+fn names_are_their_outputs(
+    expr: &SqlExpr,
+    from: &Scope,
+    outputs: &Scope,
+    sources: &[Option<usize>],
+) -> Result<(), FrontendError> {
+    let mut refused = None;
+    let _ = sqlparser::ast::visit_expressions(expr, |part: &SqlExpr| {
+        let SqlExpr::Identifier(_) = part else {
+            return std::ops::ControlFlow::Continue(());
+        };
+        let output = lower_expr_sealed(part, outputs);
+        match (lower_expr_sealed(part, from), output) {
+            (Err(error @ FrontendError::AmbiguousColumn(_)), _) => refused = Some(error),
+            (Ok(Expr::Column(meant)), Ok(Expr::Column(read)))
+                if sources.get(read.ordinal) != Some(&Some(meant.ordinal)) =>
+            {
+                refused = Some(FrontendError::Unsupported(format!(
+                    "ORDER BY {expr}, which is not over the select list"
+                )));
+            }
+            _ => return std::ops::ControlFlow::Continue(()),
+        }
+        std::ops::ControlFlow::Break(())
+    });
+    refused.map_or(Ok(()), Err)
+}
+
 fn apply_order_by(
     plan: LogicalNode,
     order_by: &sqlparser::ast::OrderBy,
-    from: &FromNames,
+    from: Option<&Scope>,
 ) -> Result<LogicalNode, FrontendError> {
     let exprs = match &order_by.kind {
         OrderByKind::Expressions(e) => e,
@@ -3276,14 +3329,12 @@ fn apply_order_by(
         }
     };
     let scope = Scope::from_schema(&plan.output_schema());
+    let sources = output_sources(&plan);
     let mut keys = Vec::with_capacity(exprs.len());
     for o in exprs {
-        // ORDER BY resolves against the post-projection scope, which carries no
-        // table qualifiers (`Scope::from_schema` — the Project erased them). A
-        // qualified sort key (`ORDER BY t.col` / `alias.col`) that names a
-        // projected output column therefore resolves by its bare column name
-        // (ANSI: sort keys designate output columns). Without this fallback the
-        // whole query declines to the legacy single-table path (TD-REL-LOWER-1).
+        // A bare name means an output column, and else nothing. Anything else means
+        // columns of the FROM clause, and an output stands for one only if its
+        // expression is that column.
         let expr = match &o.expr {
             SqlExpr::Value(ValueWithSpan {
                 value: SqlValue::Number(position, _),
@@ -3306,24 +3357,55 @@ fn apply_order_by(
                     nullable: column.column.nullable,
                 })
             }
-            _ => match (lower_expr_sealed(&o.expr, &scope), &o.expr) {
-                (Ok(e), _) => e,
-                (
-                    Err(FrontendError::ColumnNotFound(_) | FrontendError::MissingFromEntry(_)),
-                    SqlExpr::CompoundIdentifier(parts),
-                ) if matches!(parts.len(), 2 | 3) => {
-                    let [.., qualifier, column] = parts.as_slice() else {
-                        return Err(FrontendError::Unsupported(format!("sort key {}", o.expr)));
-                    };
-                    if !from.exposes(parts) {
-                        return Err(FrontendError::MissingFromEntry(qualifier.value.clone()));
+            SqlExpr::Identifier(ident) => match lower_expr_sealed(&o.expr, &scope) {
+                // `SELECT id, id ... ORDER BY id` is one column twice.
+                Err(FrontendError::AmbiguousColumn(name)) => {
+                    let mut named = scope.columns.iter().filter(|c| {
+                        part_names(&ident.value, ident.quote_style.is_some(), &c.column.name)
+                    });
+                    let first = named.next();
+                    let source = |c: &ScopeColumn| sources.get(c.ordinal).copied().flatten();
+                    match first {
+                        Some(first)
+                            if source(first).is_some()
+                                && named.all(|other| source(other) == source(first)) =>
+                        {
+                            Expr::column(first.column_ref())
+                        }
+                        _ => return Err(FrontendError::AmbiguousColumn(name)),
                     }
-                    Expr::column(
-                        scope.resolve_unqualified(&column.value, column.quote_style.is_some())?,
-                    )
                 }
-                (Err(e), _) => return Err(e),
+                other => other?,
             },
+            SqlExpr::CompoundIdentifier(parts) => {
+                let Some(from) = from else {
+                    let qualifier = parts.iter().rev().nth(1);
+                    return Err(FrontendError::MissingFromEntry(
+                        qualifier.map_or_else(String::new, |part| part.value.clone()),
+                    ));
+                };
+                let source = match lower_expr_sealed(&o.expr, from)? {
+                    Expr::Column(column) => Some(column.ordinal),
+                    _ => None,
+                };
+                let output = scope
+                    .columns
+                    .iter()
+                    .find(|c| source.is_some() && sources.get(c.ordinal) == Some(&source));
+                let Some(output) = output else {
+                    return Err(FrontendError::Unsupported(format!(
+                        "ORDER BY {}, which is not in the select list",
+                        o.expr
+                    )));
+                };
+                Expr::column(output.column_ref())
+            }
+            _ => {
+                if let Some(from) = from {
+                    names_are_their_outputs(&o.expr, from, &scope, &sources)?;
+                }
+                lower_expr_sealed(&o.expr, &scope)?
+            }
         };
         let descending = match &o.options.sort {
             None | Some(sqlparser::ast::OrderBySort::Asc) => false,
@@ -3443,47 +3525,23 @@ struct ScopeColumn {
     schema: Option<String>,
 }
 
+impl ScopeColumn {
+    fn column_ref(&self) -> ColumnRef {
+        ColumnRef {
+            name: self.column.name.clone(),
+            ordinal: self.ordinal,
+            ty: self.column.ty.clone(),
+            nullable: self.column.nullable,
+        }
+    }
+}
+
 /// The schema of a table named without one.
 const DEFAULT_SCHEMA: &str = "public";
 
 /// Whether a written schema or table part names `name`.
 fn part_names(written: &str, quoted: bool, name: &str) -> bool {
     written == name || (!quoted && ident_case_fold_enabled() && written.eq_ignore_ascii_case(name))
-}
-
-/// The names the FROM clause of a query exposes, for a sort key that is resolved
-/// above the projection, where the entries themselves are gone.
-struct FromNames(Vec<(Option<String>, String)>);
-
-impl FromNames {
-    fn of(body: &SetExpr) -> Self {
-        let mut names = Vec::new();
-        if let SetExpr::Select(select) = body {
-            for twj in &select.from {
-                let factors = std::iter::once(&twj.relation)
-                    .chain(twj.joins.iter().map(|join| &join.relation));
-                names.extend(factors.filter_map(exposed_name));
-            }
-        }
-        Self(names)
-    }
-
-    /// Whether the qualifier of `table.column` or `schema.table.column` is one of them.
-    fn exposes(&self, parts: &[sqlparser::ast::Ident]) -> bool {
-        let (schema, table) = match parts {
-            [table, _] => (None, table),
-            [schema, table, _] => (Some(schema), table),
-            _ => return false,
-        };
-        self.0.iter().any(|(of_entry, name)| {
-            part_names(&table.value, table.quote_style.is_some(), name)
-                && schema.is_none_or(|schema| {
-                    of_entry.as_deref().is_some_and(|of_entry| {
-                        part_names(&schema.value, schema.quote_style.is_some(), of_entry)
-                    })
-                })
-        })
-    }
 }
 
 /// The name a FROM entry exposes: its alias, else the last part of the table name,
@@ -3543,28 +3601,13 @@ impl Scope {
     }
 
     fn from_schema(schema: &RelationalSchema) -> Self {
-        // No table alias context (e.g. post-projection scope). Two outputs of one
-        // name (`SELECT a.id, b.id`, as PostgreSQL allows) name no column for a
-        // reference above them: each gets a qualifier of its own, so that a lookup
-        // by that name is ambiguous there.
-        let mut seen = std::collections::HashSet::new();
-        let twice: std::collections::HashSet<&str> = schema
-            .columns
-            .iter()
-            .filter(|c| !seen.insert(c.name.as_str()))
-            .map(|c| c.name.as_str())
-            .collect();
         Self {
             columns: schema
                 .columns
                 .iter()
                 .enumerate()
                 .map(|(i, c)| ScopeColumn {
-                    table: if twice.contains(c.name.as_str()) {
-                        format!("\u{1}{i}")
-                    } else {
-                        String::new()
-                    },
+                    table: String::new(),
                     column: c.clone(),
                     ordinal: i,
                     qualified_only: false,
@@ -3635,7 +3678,7 @@ impl Scope {
     }
 
     fn resolve_unqualified_exact(&self, name: &str) -> Result<ColumnRef, FrontendError> {
-        let mut hits: Vec<&ScopeColumn> = self
+        let hits: Vec<&ScopeColumn> = self
             .columns
             .iter()
             .filter(|c| !c.qualified_only && c.column.name == name)
@@ -3648,23 +3691,7 @@ impl Scope {
                 ty: hits[0].column.ty.clone(),
                 nullable: hits[0].column.nullable,
             }),
-            _ => {
-                // Multiple hits — ambiguous only if the names AND
-                // tables differ; if they all come from the same
-                // table, return the first (post-projection scope).
-                hits.sort_by_key(|c| (&c.schema, &c.table));
-                hits.dedup_by_key(|c| (c.schema.clone(), c.table.clone()));
-                if hits.len() == 1 {
-                    Ok(ColumnRef {
-                        name: hits[0].column.name.clone(),
-                        ordinal: hits[0].ordinal,
-                        ty: hits[0].column.ty.clone(),
-                        nullable: hits[0].column.nullable,
-                    })
-                } else {
-                    Err(FrontendError::AmbiguousColumn(name.into()))
-                }
-            }
+            _ => Err(FrontendError::AmbiguousColumn(name.into())),
         }
     }
 
@@ -3719,10 +3746,7 @@ impl Scope {
             }),
             [] => {
                 // Above a projection no entry has a name; there the column is what is missing.
-                let mut entries = named
-                    .iter()
-                    .filter(|c| !c.table.is_empty() && !c.table.starts_with('\u{1}'))
-                    .peekable();
+                let mut entries = named.iter().filter(|c| !c.table.is_empty()).peekable();
                 // A written schema leaves no such doubt: only its entries can be meant.
                 let unknown = (entries.peek().is_some() || schema.is_some())
                     && !entries.any(|c| c.table.eq_ignore_ascii_case(table));
@@ -6149,8 +6173,8 @@ mod td_rel_lower_order_by {
     }
 
     /// PostgreSQL answers rows for two outputs of one name (`SELECT a.id, b.id`), and
-    /// refuses a reference to that name above them (42702). The plan keeps both
-    /// outputs; a position names one; the name, with or without a qualifier, is ambiguous.
+    /// refuses that name above them (42702). The plan keeps both outputs; a position names
+    /// one; a qualified sort key means its column of the FROM clause.
     #[test]
     fn two_outputs_of_one_name_lower_and_that_name_is_ambiguous_above() {
         let sql = "SELECT a.id, b.name AS id FROM users a JOIN users b ON a.id = b.id";
@@ -6172,7 +6196,13 @@ mod td_rel_lower_order_by {
             panic!("a position names an output column");
         };
         assert_eq!((key.ordinal, key.name.as_str()), (0, "id"));
-        for reference in ["ORDER BY id", "ORDER BY a.id", "ORDER BY \"id\""] {
+        let LogicalNode::Sort { keys, .. } = lower_sql(&format!("{sql} ORDER BY a.id"), &catalog())
+            .expect("a qualified key names its column")
+        else {
+            panic!("expected a sort");
+        };
+        assert!(matches!(&keys[0].expr, Expr::Column(key) if key.ordinal == 0));
+        for reference in ["ORDER BY id", "ORDER BY \"id\""] {
             let lowered = lower_sql(&format!("{sql} {reference}"), &catalog());
             assert!(
                 matches!(lowered, Err(FrontendError::AmbiguousColumn(_))),

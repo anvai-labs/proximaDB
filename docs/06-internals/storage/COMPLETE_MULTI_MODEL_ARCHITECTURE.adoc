@@ -106,7 +106,7 @@ pub enum StoreType {
 
 A name that is neither in the catalog nor a document collection is an error (`42P01`),
 whatever it begins with. Graphs, logs, metrics and traces are read through their own REST and
-gRPC services, not by a `SELECT` over a table name.
+gRPC services; over pgwire, `log_<ns>` and `metric_<ns>` also read a log or metric namespace.
 
 == RelationalStorageEngine Trait (SEQUOIA)
 

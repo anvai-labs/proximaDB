@@ -38,3 +38,12 @@
 . **A cascade that fails halfway is not rolled back;** the error names what is gone.
 . **The REST drop of a catalog namespace takes no table locks and invalidates no result cache**
   (`src/network/rest/canonical/catalog.rs`).
+. **Open: `RETURNING` over REST SQL and gRPC answers no rows,** a requested result missing behind a success. Seen
+  in a run of `tests/pgwire_schema_names_e2e.rs`: the statement writes and REST answers an empty list; the count in
+  that answer was not checked. pgwire answers the rows. A wrong list is refused on every surface. About half a day:
+  `try_sql_write_dispatch` returns the rows as `execute_scoped_returning`, `returning_shape` and `project_returning`
+  give them. To check: the gRPC mapping, the count over REST, and that the refusals pgwire makes before `RETURNING`
+  apply on every surface.
+. **A sort by a column that is not selected is refused** where another table or output has its name, e.g.
+  `SELECT a.id FROM a JOIN b ON … ORDER BY b.id`. It needs a hidden sort column.
+. **`ALTER TABLE … RENAME TO` asks no write lease;** the pod assignment and the statistics stay under the old name.

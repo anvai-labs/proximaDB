@@ -1551,9 +1551,34 @@ impl SqlFrontendParser {
     // DML Statement Parsing
     // ========================
 
-    /// Parse SQL text and return a DML statement if it's INSERT/UPDATE/DELETE
+    /// Parse SQL text and return a DML statement if it's INSERT/UPDATE/DELETE. A
+    /// `RETURNING` list is read and dropped: a wrong one refuses the statement here,
+    /// before a row is touched, also for a caller that returns no rows.
     pub fn parse_dml(&self, sql: &str) -> Result<Option<DmlStatement>> {
-        self.try_convert_dml(&self.dml_statement(sql)?)
+        let statement = self.dml_statement(sql)?;
+        let converted = self.try_convert_dml(&statement)?;
+        if converted.is_some() {
+            self.dml_returning_target(&statement)?;
+        }
+        Ok(converted)
+    }
+
+    /// The tables of a `TRUNCATE` statement, each as written, quotes included.
+    pub fn parse_truncate(&self, sql: &str) -> Result<Vec<String>> {
+        match self.only_statement(sql)? {
+            Statement::Truncate(truncate)
+                if !truncate.if_exists
+                    && truncate.partitions.is_none()
+                    && truncate.on_cluster.is_none() =>
+            {
+                Ok(truncate
+                    .table_names
+                    .iter()
+                    .map(|target| target.name.to_string())
+                    .collect())
+            }
+            _ => Err(anyhow!("syntax error in TRUNCATE")),
+        }
     }
 
     /// The one statement of `sql`, its constants as the DML conversion reads
@@ -1615,22 +1640,35 @@ impl SqlFrontendParser {
         statement: &Statement,
     ) -> Result<Option<(String, Vec<ReturningItem>)>> {
         use sqlparser::ast::FromTable;
-        // The target table, and the name `RETURNING` qualifies its columns by.
+        // The target table, and the names `RETURNING` may qualify its columns by.
         let target = |factor: &TableFactor| match factor {
             TableFactor::Table { name, alias, .. } => {
-                let table = table_name(name).ok()?;
-                let qualifier = alias
-                    .as_ref()
-                    .map_or_else(|| spelled(&table), |alias| alias.name.value.clone());
-                Some((table, qualifier))
+                Some((table_name(name).ok()?, (name.clone(), alias.clone())))
             }
             _ => None,
         };
-        let ((table, qualifier), returning): ((String, String), &Option<Vec<SelectItem>>) =
+        type Names = (
+            sqlparser::ast::ObjectName,
+            Option<sqlparser::ast::TableAlias>,
+        );
+        let ((table, (name, alias)), returning): ((String, Names), &Option<Vec<SelectItem>>) =
             match statement {
                 Statement::Insert(insert) => {
                     let table = insert_target(insert)?;
-                    ((table.clone(), spelled(&table)), &insert.returning)
+                    let sqlparser::ast::TableObject::TableName(name) = &insert.table else {
+                        return Err(anyhow!("INSERT requires a table name"));
+                    };
+                    let alias =
+                        insert
+                            .table_alias
+                            .clone()
+                            .map(|alias| sqlparser::ast::TableAlias {
+                                explicit: true,
+                                name: alias.alias,
+                                columns: Vec::new(),
+                                at: None,
+                            });
+                    ((table, (name.clone(), alias)), &insert.returning)
                 }
                 Statement::Update(update) => (
                     target(&update.table.relation)
@@ -1651,7 +1689,9 @@ impl SqlFrontendParser {
                 _ => return Ok(None),
             };
         let returning = match returning {
-            Some(items) if !items.is_empty() => ReturningItem::parse_list(items, &qualifier)?,
+            Some(items) if !items.is_empty() => ReturningItem::parse_list(items, &|qualifier| {
+                qualifies_table(qualifier, &name, alias.as_ref())
+            })?,
             _ => Vec::new(),
         };
         Ok(Some((table, returning)))

@@ -612,41 +612,6 @@ fn match_sqlstate(
         .find_map(|(re, code)| re.is_match(message).then_some(*code))
 }
 
-/// Table names of a `TRUNCATE [TABLE] [ONLY] t[, ...] [RESTART IDENTITY |
-/// CONTINUE IDENTITY] [CASCADE | RESTRICT]` statement, or `None` when `query`
-/// is not a TRUNCATE.
-fn parse_truncate_tables(query: &str) -> Option<Vec<String>> {
-    let trimmed = query.trim().trim_end_matches(';').trim();
-    let mut words = trimmed.split_whitespace();
-    if !words.next()?.eq_ignore_ascii_case("TRUNCATE") {
-        return None;
-    }
-    let rest: Vec<&str> = words.collect();
-    let mut joined = rest.join(" ");
-    for prefix in ["TABLE ", "ONLY "] {
-        if joined.len() >= prefix.len() && joined[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            joined = joined[prefix.len()..].to_string();
-        }
-    }
-    let upper = joined.to_ascii_uppercase();
-    let cut = [
-        " RESTART IDENTITY",
-        " CONTINUE IDENTITY",
-        " CASCADE",
-        " RESTRICT",
-    ]
-    .iter()
-    .filter_map(|option| upper.find(option))
-    .min()
-    .unwrap_or(joined.len());
-    let tables: Vec<String> = joined[..cut]
-        .split(',')
-        .map(|table| table.trim().trim_matches('"').to_string())
-        .filter(|table| !table.is_empty())
-        .collect();
-    Some(tables).filter(|tables| !tables.is_empty())
-}
-
 /// The canonical pgwire write verbs. INSERT, DELETE and UPDATE share one
 /// execution body (`execute_dml_via_dml_service`); COPY has its own. Carries the
 /// per-verb wire differences: the misdirected-write phrase, the
@@ -4725,8 +4690,12 @@ impl PostgresProtocol {
             return self.execute_explain(query, controls, origin).await;
         }
 
-        if let Some(tables) = parse_truncate_tables(query) {
-            return self.execute_truncate(&tables).await;
+        if upper.split_whitespace().next() == Some("TRUNCATE") {
+            return match crate::query::sql_frontend::SqlFrontendParser::new().parse_truncate(query)
+            {
+                Ok(tables) => self.execute_truncate(&tables).await,
+                Err(error) => self.send_error("ERROR", "42601", &error.to_string()).await,
+            };
         }
 
         // A catalog query is a parsed read-only statement (no writes, no
@@ -7415,21 +7384,15 @@ impl PostgresProtocol {
         {
             return Ok(());
         }
-        let tenant = self.pgwire_resolve_write_tenant().await;
-        // Every table must resolve before any is emptied.
+        let mut tenant = self.pgwire_resolve_write_tenant().await;
+        // Every table must pass the pod gate and resolve before any is emptied.
         for table in tables {
-            if !dml_service
-                .table_visible_for_tenant(table, Some(tenant.as_str()))
-                .await
-                .unwrap_or(false)
+            match self
+                .gate_dml_target(&dml_service, table, Some("TRUNCATE of"))
+                .await?
             {
-                return self
-                    .send_error(
-                        "ERROR",
-                        "42P01",
-                        &format!("relation \"{}\" does not exist", shown_relation(table)),
-                    )
-                    .await;
+                Some(of_writes) => tenant = of_writes,
+                None => return Ok(()),
             }
         }
         let tenant_ctx = crate::storage::tenant::context::TenantContext::for_tenant_id(&tenant);
@@ -7548,19 +7511,28 @@ impl PostgresProtocol {
             },
             None => self.pgwire_resolve_write_tenant().await,
         };
-        if !write_tenant.is_empty()
-            && !dml_service
+        if !write_tenant.is_empty() {
+            match dml_service
                 .table_visible_for_tenant(table, Some(write_tenant.as_str()))
                 .await
-                .unwrap_or(false)
-        {
-            self.send_error(
-                "ERROR",
-                "42P01",
-                &format!("relation \"{}\" does not exist", shown_relation(table)),
-            )
-            .await?;
-            return Ok(None);
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.send_error(
+                        "ERROR",
+                        "42P01",
+                        &format!("relation \"{}\" does not exist", shown_relation(table)),
+                    )
+                    .await?;
+                    return Ok(None);
+                }
+                // A catalog that cannot be read does not say the table is absent.
+                Err(error) => {
+                    let code = dml_error_sqlstate(&error, "XX000");
+                    self.send_error("ERROR", code, &error.to_string()).await?;
+                    return Ok(None);
+                }
+            }
         }
         Ok(Some(write_tenant))
     }
