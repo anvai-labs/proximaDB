@@ -297,9 +297,9 @@ disk space until the segment rotates. Acceptable because consumers never
 re-deliver ack'd messages, and the offset.meta is the authoritative
 cursor — segment retention is just storage, not state.
 
-### Throughput economics — why the queue path is structurally cheaper
+### Inference batching
 
-The two paths write the same way; the cost difference lives in the
+The two paths write the same way; they differ in the
 embedding inference stage. The queue absorbs bursty
 customer traffic so the embedding worker runs at its optimal sustained
 throughput; the sync path has no such buffer.
