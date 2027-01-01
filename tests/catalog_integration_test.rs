@@ -204,7 +204,8 @@ mod catalog_manager_tests {
         // Test fully qualified name resolution
         let (catalog, id) = manager.resolve_table("mycat.mydb.users").await.unwrap();
         assert_eq!(catalog.name(), "mycat");
-        assert_eq!(id.namespace, vec!["mydb"]);
+        // No tenant means the default tenant, whose schemas lie below its own name.
+        assert_eq!(id.namespace, vec!["default", "mydb"]);
         assert_eq!(id.name, "users");
 
         // Test multi-level namespace
@@ -911,12 +912,12 @@ mod cross_catalog_tests {
         let (catalog, id) = manager.resolve_table("users").await.unwrap();
         assert_eq!(catalog.name(), "default_cat");
         assert_eq!(id.name, "users");
-        assert_eq!(id.namespace, vec!["default"]);
+        assert_eq!(id.namespace, vec!["default", "default"]);
 
         // namespace.table should also use default catalog
         let (catalog, id) = manager.resolve_table("mydb.users").await.unwrap();
         assert_eq!(catalog.name(), "default_cat");
-        assert_eq!(id.namespace, vec!["mydb"]);
+        assert_eq!(id.namespace, vec!["default", "mydb"]);
 
         cleanup_dir(&temp_dir).await;
     }
