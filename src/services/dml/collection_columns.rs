@@ -18,7 +18,7 @@ use proximadb_data_model::{ProximaType, ProximaValue, TimeUnit};
 use proximadb_records::conversions::json_to_proxima;
 use proximadb_records::{ProximaRecord, ProximaTree, ProximaTreeNode};
 use proximadb_search_types::sql_value_filter::proxima_tree_to_canonical_json;
-use proximadb_tenant::{CollectionOwner, DEFAULT_TENANT, collection_entry_owner};
+use proximadb_tenant::collection_entry_owner;
 
 const PROPS: &str = "props";
 /// Set by the server on every write.
@@ -69,11 +69,7 @@ pub(super) fn read(
 /// `tenant_id` does not say: it is empty in the rows REST wrote.
 fn owner(schema: &CatalogTableSchema) -> Option<String> {
     let property = |name: &str| schema.properties.get(name).map(String::as_str);
-    match collection_entry_owner(property("owner"), property("tags")) {
-        CollectionOwner::Tenant(tenant) => Some(tenant),
-        CollectionOwner::Unattributed => Some(DEFAULT_TENANT.to_string()),
-        CollectionOwner::Conflicting(_) => None,
-    }
+    collection_entry_owner(property("owner"), property("tags")).row_tenant()
 }
 
 /// A row SQL inserted carries its key and its vector among its props as well. They are

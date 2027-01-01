@@ -1089,6 +1089,7 @@ impl SstEngine {
         known_size: Option<u64>,
         deferred: Option<&deferred::DeferredRehydrate>,
         shortlist: ShortlistPolicy,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> anyhow::Result<Option<Vec<VersionedCandidate>>> {
         // PR-D L4: one top-k block stash per segment cascade, shared by its
         // Region-D OID resolve and its rehydration (one block wave, not two).
@@ -1151,16 +1152,18 @@ impl SstEngine {
                     // 2026-08-31, see `pax_filtered_cascade_enabled`); any stage-F
                     // failure or a non-coalesced segment falls back to the exact path
                     // (fail-safe, never an incorrect result).
-                    let effective_filter = filter_expression.or(strict_security_filter);
-                    let row_allow = match effective_filter {
-                        Some(filter) if pax_filtered_cascade_enabled() => {
+                    let restricted =
+                        filter_expression.is_some() || strict_security_filter.is_some();
+                    let row_allow = match restricted {
+                        true if pax_filtered_cascade_enabled() => {
                             match pax_filtered_row_allow_with_security(
                                 fs.as_ref(),
                                 sstable_path,
-                                filter,
+                                filter_expression,
                                 strict_security_filter,
                                 self.segment_invariants_cache.as_deref(),
                                 known_size,
+                                filter_context,
                             )
                             .await
                             {
@@ -1187,7 +1190,7 @@ impl SstEngine {
                     // header-prefix internally (cached) + returns Ok(None) for a non-
                     // coalesced segment, so no separate 4 B magic-detection GET is needed
                     // (collapses the redundant offset-0 prefix read the FS trace found).
-                    if effective_filter.is_none() || row_allow.is_some() {
+                    if !restricted || row_allow.is_some() {
                         // Boxed: the cascade future is large, and it is awaited
                         // under one of two scopes below.
                         let search = Box::pin(rabitq_search_segment_coalesced_allowed(
@@ -2314,8 +2317,7 @@ impl SstEngine {
                                             snapshot_lsn,
                                             known_size,
                                             deferred.as_deref(),
-                                            shortlist,
-                                        ),
+                                            shortlist, &ctx.filter_context()),
                                     ),
                                     sstable_path,
                                 )
@@ -2335,8 +2337,7 @@ impl SstEngine {
                                     filter_owned.clone(),
                                     strict_security_owned.clone(),
                                     fetch_k,
-                                    distance_metric,
-                                )
+                                    distance_metric, &ctx.filter_context())
                                 .await
                                 .map(SegmentScanOutput::from_plain)
                             } else if sstable_path.ends_with(".pax") {
@@ -2348,8 +2349,7 @@ impl SstEngine {
                                     fetch_k,
                                     distance_metric,
                                     snapshot_lsn,
-                                    prune_config.force_exact,
-                                )
+                                    prune_config.force_exact, &ctx.filter_context())
                                 .await
                             } else {
                                 self.sstable_reader()
@@ -2435,6 +2435,7 @@ impl SstEngine {
                                     known_size,
                                     deferred.as_deref(),
                                     shortlist,
+                                    &ctx.filter_context(),
                                 ),
                             ),
                             sstable_path,
@@ -2468,6 +2469,7 @@ impl SstEngine {
                         ctx.search_params.strict_security_filter.clone(),
                         fetch_k,
                         distance_metric,
+                        &ctx.filter_context(),
                     )
                     .await
                     .map(SegmentScanOutput::from_plain)
@@ -2487,6 +2489,7 @@ impl SstEngine {
                         distance_metric,
                         snapshot_lsn,
                         prune_config.force_exact,
+                        &ctx.filter_context(),
                     )
                     .await
                 } else {
@@ -2782,7 +2785,7 @@ impl SstEngine {
                 .search_params
                 .filter_expression
                 .as_ref()
-                .is_none_or(crate::services::operations::vectors::filter_is_axis_conjunctive)
+                .is_none_or(crate::services::operations::vectors::filter_the_index_can_answer)
     }
 
     /// TD-SEARCH-2 S2: per-file scan with the full format dispatch (PAX
@@ -2840,6 +2843,7 @@ impl SstEngine {
                         known_size,
                         deferred,
                         shortlist,
+                        &crate::storage::traits::collection_filter_context(collection),
                     ),
                     sstable_path,
                 )
@@ -2861,6 +2865,7 @@ impl SstEngine {
                 strict_security_filter.cloned(),
                 k,
                 distance_metric,
+                &crate::storage::traits::collection_filter_context(collection),
             )
             .await
         } else if sstable_path.ends_with(".pax") {
@@ -2873,6 +2878,7 @@ impl SstEngine {
                 distance_metric,
                 snapshot_lsn,
                 prune_config.force_exact,
+                &crate::storage::traits::collection_filter_context(collection),
             )
             .await
             .map(|out| out.candidates.into_iter().map(|(r, _)| r).collect())
@@ -4107,6 +4113,7 @@ impl SstEngine {
         strict_security_filter: Option<&FilterExpression>,
         distance_computer: &proximadb_distance_kernel::engine::UnifiedDistanceCompute,
         distance_metric: DistanceMetric,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Option<OptimizedSearchRecord> {
         use proximadb_distance_kernel::engine::SimilarityResult;
         use std::sync::Arc;
@@ -4115,6 +4122,7 @@ impl SstEngine {
             && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
                 filter_expr,
                 record,
+                filter_context,
             )
         {
             return None;
@@ -4158,6 +4166,7 @@ impl SstEngine {
         strict_security_filter: Option<FilterExpression>,
         limit: usize,
         distance_metric: DistanceMetric,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Result<Vec<OptimizedSearchRecord>> {
         use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
 
@@ -4197,6 +4206,7 @@ impl SstEngine {
                 strict_security_filter.as_ref(),
                 &distance_computer,
                 distance_metric,
+                filter_context,
             ) {
                 candidates.push(hit);
             }
@@ -4240,6 +4250,7 @@ impl SstEngine {
         distance_metric: DistanceMetric,
         snapshot_lsn: u64,
         require_exact_authority: bool,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Result<SegmentScanOutput> {
         use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
 
@@ -4331,6 +4342,7 @@ impl SstEngine {
                 strict_security_filter.as_ref(),
                 &distance_computer,
                 distance_metric,
+                filter_context,
             ) {
                 stamp_persisted_version(&mut hit, record);
                 scored.push((hit, version_key));
@@ -7099,40 +7111,10 @@ mod tests {
     /// `SST1` + LE u32 header_len + bincode(SstableHeader).
     fn sst1_bytes_with_centroid(centroid: &[f32]) -> Vec<u8> {
         use crate::storage::engines::sst::SstableHeader;
+        use crate::storage::engines::sst::readers::sst_query_engine::sstable_header_fixture::sstable_header;
         let header = SstableHeader {
-            version: 1,
-            level: 0,
-            entry_count: 1,
-            min_key: "a".to_string(),
-            max_key: "z".to_string(),
-            timestamp: 0,
-            algorithm: proximadb_compression::CompressionAlgorithm::None,
-            compression_level: 0,
-            has_bloom_filter: false,
-            has_global_bloom: false,
-            has_block_blooms: false,
-            metadata_column_count: 0,
-            block_size: 0,
-            batch_size: 0,
-            block_count: 0,
-            header_size: 0,
-            index_size: 0,
-            data_size: 0,
-            global_bloom_offset: 0,
-            global_bloom_size: 0,
-            block_index_offset: 0,
-            block_index_size: 0,
-            data_blocks_offset: 0,
-            vector_format: crate::storage::engines::sst::VectorFormat::Variable,
-            fixed_dimension: Some(centroid.len() as u32),
-            compression_ratio: 1.0,
-            centroid: Some(centroid.to_vec()),
-            centroid_distance_sum: None,
-            min_distance_to_centroid: None,
             max_distance_to_centroid: Some(1.0),
-            schema_id: None,
-            schema_version: None,
-            schema_fingerprint: None,
+            ..sstable_header(1, Some(centroid.to_vec()))
         };
         let body = bincode::serialize(&header).expect("SstableHeader must serialize for the test");
         let mut bytes = Vec::with_capacity(8 + body.len());
@@ -7362,5 +7344,95 @@ mod tests {
             "strict_security_filter alone must skip AXIS orchestration"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod record_field_filter_tests {
+    use super::*;
+    use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
+    use proximadb_records::test_support::two_records_with_a_vector as two_records;
+
+    /// A filtered field, the value asked, and how many of [`two_records`] it keeps for a
+    /// collection that `t1` owns.
+    const ID_AND_TENANT_CASES: [(&str, &str, usize); 3] = [
+        ("id", "b", 1),
+        ("tenant_id", "t1", 2),
+        ("tenant_id", "t9", 0),
+    ];
+
+    #[test]
+    fn a_scored_row_reads_the_record_s_own_id() {
+        let compute = proximadb_distance_kernel::engine::UnifiedDistanceCompute::default();
+        // `id` is the record's own; `tenant_id` is the owner the scorer was given.
+        for (field, value, expected) in ID_AND_TENANT_CASES {
+            let filter = proximadb_filter_expression::FilterExpression::equals(
+                field,
+                serde_json::json!(value),
+            );
+            let kept: Vec<String> = two_records()
+                .iter()
+                .filter_map(|record| {
+                    SstEngine::score_filtered_record(
+                        record,
+                        &[1.0, 0.0],
+                        Some(&filter),
+                        None,
+                        &compute,
+                        DistanceMetric::Cosine,
+                        &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+                    )
+                })
+                .map(|hit| hit.id)
+                .collect();
+            assert_eq!(kept.len(), expected, "{field}={value}: {kept:?}");
+            assert!(field != "id" || kept == [value], "{kept:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_block_search_reads_the_record_s_own_id() {
+        use crate::storage::engines::core::formats::proximablocks::sst_io_layer::{
+            SharedSstFormatReader, SstMmapStrategy,
+        };
+        use crate::storage::persistence::filesystem::{FilesystemConfig, FilesystemFactory};
+        let factory = std::sync::Arc::new(
+            FilesystemFactory::create(FilesystemConfig::default())
+                .await
+                .expect("filesystem factory"),
+        );
+        let reader = SharedSstFormatReader::new(
+            factory.clone(),
+            SstMmapStrategy {
+                always_mmap: Vec::new(),
+                conditional_mmap: Vec::new(),
+                never_mmap: Vec::new(),
+            },
+            factory.get_filesystem("file://").expect("local filesystem"),
+            "c".to_string(),
+        );
+        let blocks = [ProximaDataBlock::new(two_records(), Default::default())];
+        // `id` is the record's own; `tenant_id` is the owner the search was given.
+        for (field, value, expected) in ID_AND_TENANT_CASES {
+            let filter = proximadb_filter_expression::FilterExpression::equals(
+                field,
+                serde_json::json!(value),
+            );
+            let hits = reader
+                .search_blocks_with_predicate(
+                    &blocks,
+                    &[1.0, 0.0],
+                    Some(&filter),
+                    10,
+                    DistanceMetric::Cosine,
+                    &proximadb_distance_kernel::engine::UnifiedDistanceCompute::default(),
+                    &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+                )
+                .await
+                .expect("the search");
+            let ids: Vec<String> = hits.into_iter().map(|hit| hit.id).collect();
+            assert_eq!(ids.len(), expected, "{field}={value}: {ids:?}");
+            assert!(field != "id" || ids == [value], "{ids:?}");
+        }
     }
 }

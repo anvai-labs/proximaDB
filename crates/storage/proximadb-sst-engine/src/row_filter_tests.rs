@@ -4,10 +4,13 @@ mod tests {
     use proximadb_filter_expression::{ComparisonOperator, FilterExpression};
     use proximadb_proto::proximadb_v1::VectorRecord;
     use proximadb_records::ProximaRecord;
+    use proximadb_records::test_support::two_records_with_a_vector as two_records;
 
     #[tokio::test]
     async fn test_sst_row_filter_performance() {
-        let mut evaluator = SSTRowFilterEvaluator::new();
+        let mut evaluator = SSTRowFilterEvaluator::new(
+            proximadb_search_types::sql_value_filter::FilterContext::owned_by("t1"),
+        );
 
         // Create test records with metadata
         let records = create_test_vector_records(1000);
@@ -33,7 +36,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_parallel_and_or_evaluation() {
-        let mut evaluator = SSTBatchFilterEvaluator::new();
+        let mut evaluator = SSTBatchFilterEvaluator::new(
+            proximadb_search_types::sql_value_filter::FilterContext::owned_by("t1"),
+        );
         let records = create_test_vector_records(1000);
 
         // Complex AND/OR filter
@@ -145,5 +150,33 @@ mod tests {
         }
 
         records
+    }
+
+    #[test]
+    fn the_row_evaluators_read_the_record_s_own_id() {
+        let context = || proximadb_search_types::sql_value_filter::FilterContext::owned_by("t1");
+        let mut evaluator = SSTRowFilterEvaluator::new(context());
+        let records = two_records();
+        let kept = evaluator.filter_records_fast(
+            &records,
+            &proximadb_filter_expression::FilterExpression::equals("id", serde_json::json!("b")),
+        );
+        assert_eq!(kept.unwrap(), vec![1]);
+        let kept = evaluator.filter_vector_records_immutable(
+            &records,
+            &proximadb_filter_expression::FilterExpression::equals("id", serde_json::json!("b")),
+        );
+        assert_eq!(kept.unwrap(), vec![1]);
+        // `tenant_id` is the owner the evaluator was given, on every row.
+        for (tenant, expected) in [("t1", vec![0, 1]), ("t9", vec![])] {
+            let by_tenant = proximadb_filter_expression::FilterExpression::equals(
+                "tenant_id",
+                serde_json::json!(tenant),
+            );
+            let kept = evaluator.filter_records_fast(&records, &by_tenant);
+            assert_eq!(kept.unwrap(), expected, "{tenant}");
+            let kept = evaluator.filter_vector_records_immutable(&records, &by_tenant);
+            assert_eq!(kept.unwrap(), expected, "{tenant}");
+        }
     }
 }

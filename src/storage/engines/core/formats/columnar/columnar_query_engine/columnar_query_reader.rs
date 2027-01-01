@@ -416,6 +416,7 @@ impl UnifiedParquetReader {
         &self,
         search_plan: &SearchPlan,
         _collection_context: &ColumnarQueryCollectionContext,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Result<SearchResponse> {
         let start_time = std::time::Instant::now();
 
@@ -472,6 +473,7 @@ impl UnifiedParquetReader {
             let reader = self.clone();
             let fp = file_path.clone();
             let fe = filter_expression.clone();
+            let filter_context = filter_context.clone();
             let rg_counter = Arc::clone(&total_rg_skipped);
 
             io_handles.push(tokio::spawn(async move {
@@ -482,6 +484,7 @@ impl UnifiedParquetReader {
                         needs_metadata,
                         fe.as_ref(),
                         quantization_enabled,
+                        &filter_context,
                     )
                     .await;
 
@@ -699,6 +702,7 @@ impl UnifiedParquetReader {
         needs_metadata: bool,
         filter_expression: Option<&proximadb_filter_expression::FilterExpression>,
         quantization_enabled: bool,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Result<(Vec<ProximaRecord>, usize)> {
         use bytes::Bytes;
         use parquet::arrow::ProjectionMask;
@@ -1067,7 +1071,8 @@ impl UnifiedParquetReader {
                         let batch_records =
                             self.extract_records_from_batch(&batch, needs_vectors, needs_metadata)?;
                         for record in batch_records {
-                            if self.matches_filter_expression(&record, filter_expr) {
+                            if self.matches_filter_expression(&record, filter_expr, filter_context)
+                            {
                                 records.push(record);
                             }
                         }
@@ -1105,6 +1110,7 @@ impl UnifiedParquetReader {
         needs_metadata: bool,
         filter_expression: Option<&proximadb_filter_expression::FilterExpression>,
         quantization_enabled: bool,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Result<(Vec<arrow::record_batch::RecordBatch>, usize)> {
         use bytes::Bytes;
         use parquet::arrow::ProjectionMask;
@@ -1176,7 +1182,8 @@ impl UnifiedParquetReader {
                     None => {
                         // Some sub-expression has no vectorized kernel — fall back to
                         // correct row-at-a-time evaluation rather than passing everything.
-                        let filtered = self.filter_batch_row_at_a_time(&batch, filter_expr)?;
+                        let filtered =
+                            self.filter_batch_row_at_a_time(&batch, filter_expr, filter_context)?;
                         if filtered.num_rows() > 0 {
                             result_batches.push(filtered);
                         }
@@ -2014,6 +2021,7 @@ impl UnifiedParquetReader {
         file_path: &str,
         filter: &MetadataFilter,
         allow_slow_queries: bool,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Result<Vec<ProximaRecord>> {
         let fs = self.get_filesystem_for_path(file_path)?;
         let path = FilesystemFactory::resolve_path(file_path)?;
@@ -2065,11 +2073,12 @@ impl UnifiedParquetReader {
         } else if needs_extra_meta_scan && allow_slow_queries {
             // SLOW PATH: Need to scan extra_meta column for some filters
             debug!("  Slow path: Full scan with extra_meta filtering");
-            self.slow_path_query(file_path, filter).await
+            self.slow_path_query(file_path, filter, filter_context)
+                .await
         } else if !direct_columns.is_empty() {
             // MIXED PATH: Some columns direct, some need extra_meta - partial optimization
             debug!("  Mixed path: Partial direct filtering");
-            self.mixed_path_query(file_path, filter, &direct_columns)
+            self.mixed_path_query(file_path, filter, &direct_columns, filter_context)
                 .await
         } else if !allow_slow_queries {
             // No optimization possible and slow queries not allowed
@@ -2080,7 +2089,8 @@ impl UnifiedParquetReader {
         } else {
             // FALLBACK: Full scan without any optimization
             debug!("  Fallback: Full file scan");
-            self.slow_path_query(file_path, filter).await
+            self.slow_path_query(file_path, filter, filter_context)
+                .await
         }
     }
 
@@ -2148,6 +2158,7 @@ impl UnifiedParquetReader {
         &self,
         file_path: &str,
         filter: &MetadataFilter,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Result<Vec<ProximaRecord>> {
         // 1. Read entire file - no row group optimization possible
         let fs = self.get_filesystem_for_path(file_path)?;
@@ -2162,7 +2173,7 @@ impl UnifiedParquetReader {
         // 2. Apply filters by examining each record's metadata
         let filtered_records = all_records
             .into_iter()
-            .filter(|record| self.matches_extra_meta_filter(record, filter))
+            .filter(|record| self.matches_extra_meta_filter(record, filter, filter_context))
             .collect::<Vec<_>>();
 
         trace!(
@@ -2178,6 +2189,7 @@ impl UnifiedParquetReader {
         file_path: &str,
         filter: &MetadataFilter,
         direct_columns: &[String],
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Result<Vec<ProximaRecord>> {
         // 1. First apply direct column filters to reduce dataset
         let direct_filter = MetadataFilter {
@@ -2203,7 +2215,7 @@ impl UnifiedParquetReader {
         trace!("    After direct filtering: {} records", records.len());
 
         // 2. Apply extra_meta filters to remaining records
-        records.retain(|record| self.matches_extra_meta_filter(record, filter));
+        records.retain(|record| self.matches_extra_meta_filter(record, filter, filter_context));
 
         trace!(
             "    Final results: {} records after mixed filtering",
@@ -2271,10 +2283,15 @@ impl UnifiedParquetReader {
         &self,
         record: &ProximaRecord,
         filter_expr: &proximadb_filter_expression::FilterExpression,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> bool {
         // Use centralized type-safe SqlValue filtering from core::search::sql_value_filter
         // ProximaRecord.metadata is map<string, SqlValue> per proto definition
-        crate::core::search::sql_value_filter::evaluate_filter_on_record(filter_expr, record)
+        crate::core::search::sql_value_filter::evaluate_filter_on_record(
+            filter_expr,
+            record,
+            filter_context,
+        )
     }
 
     /// Row-at-a-time fallback for filtering a RecordBatch when the expression has no
@@ -2287,11 +2304,12 @@ impl UnifiedParquetReader {
         &self,
         batch: &arrow::record_batch::RecordBatch,
         filter_expr: &proximadb_filter_expression::FilterExpression,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Result<arrow::record_batch::RecordBatch> {
         let records = self.extract_records_from_batch(batch, false, true)?;
         let mask: arrow::array::BooleanArray = records
             .iter()
-            .map(|record| self.matches_filter_expression(record, filter_expr))
+            .map(|record| self.matches_filter_expression(record, filter_expr, filter_context))
             .collect();
         arrow::compute::filter_record_batch(batch, &mask)
             .map_err(|e| anyhow::anyhow!("Row-at-a-time batch filter failed: {}", e))
@@ -2299,12 +2317,21 @@ impl UnifiedParquetReader {
 
     /// Legacy method for backward compatibility with MetadataFilter
     /// Converts MetadataFilter to FilterExpression and uses centralized evaluation
-    fn matches_extra_meta_filter(&self, record: &ProximaRecord, filter: &MetadataFilter) -> bool {
+    fn matches_extra_meta_filter(
+        &self,
+        record: &ProximaRecord,
+        filter: &MetadataFilter,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
+    ) -> bool {
         // Convert legacy MetadataFilter to FilterExpression
         let filter_expr = self.convert_metadata_filter_to_expression(filter);
 
         // Use centralized filter evaluation
-        crate::core::search::sql_value_filter::evaluate_filter_on_record(&filter_expr, record)
+        crate::core::search::sql_value_filter::evaluate_filter_on_record(
+            &filter_expr,
+            record,
+            filter_context,
+        )
     }
 
     /// Convert legacy MetadataFilter to FilterExpression
@@ -2719,4 +2746,78 @@ pub enum BranchFilterType {
     Fast,  // Use bloom filters and statistics only
     Slow,  // Full scan with complex predicates
     Mixed, // Hybrid approach
+}
+
+#[cfg(test)]
+mod record_field_filter_tests {
+    use super::*;
+    use proximadb_records::test_support::two_records_with_a_vector as two_records;
+
+    #[tokio::test]
+    async fn the_columnar_reader_reads_the_record_s_own_id() {
+        let factory = Arc::new(
+            FilesystemFactory::create(Default::default())
+                .await
+                .expect("filesystem factory"),
+        );
+        let cached = Arc::new(
+            crate::storage::persistence::filesystem::caching_filesystem::UnifiedCachingFilesystem::new(
+                factory.get_filesystem("file://").expect("local filesystem"),
+                "c".to_string(),
+                "test".to_string(),
+            ),
+        );
+        let reader = UnifiedParquetReader::new(
+            Vec::new(),
+            2,
+            factory,
+            cached,
+            "c".to_string(),
+            "test".to_string(),
+        )
+        .expect("a reader");
+        let context = crate::core::search::sql_value_filter::FilterContext::owned_by("t1");
+        let filter =
+            proximadb_filter_expression::FilterExpression::equals("id", serde_json::json!("b"));
+        let kept: Vec<bool> = two_records()
+            .iter()
+            .map(|record| reader.matches_filter_expression(record, &filter, &context))
+            .collect();
+        assert_eq!(kept, vec![false, true]);
+
+        let legacy = MetadataFilter {
+            clauses: vec![crate::proto::proximadb_v1::FilterClause {
+                field: "id".to_string(),
+                value: Some(
+                    crate::proto::proximadb_v1::filter_clause::Value::StringValue("b".to_string()),
+                ),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let kept: Vec<bool> = two_records()
+            .iter()
+            .map(|record| reader.matches_extra_meta_filter(record, &legacy, &context))
+            .collect();
+        assert_eq!(kept, vec![false, true]);
+
+        // `tenant_id` is the owner the reader was given, on every row.
+        for (tenant, expected) in [("t1", true), ("t9", false)] {
+            let by_tenant = proximadb_filter_expression::FilterExpression::equals(
+                "tenant_id",
+                serde_json::json!(tenant),
+            );
+            let mut legacy = legacy.clone();
+            legacy.clauses[0].field = "tenant_id".to_string();
+            legacy.clauses[0].value = Some(
+                crate::proto::proximadb_v1::filter_clause::Value::StringValue(tenant.to_string()),
+            );
+            for record in two_records() {
+                let kept = reader.matches_filter_expression(&record, &by_tenant, &context);
+                assert_eq!(kept, expected, "{tenant}");
+                let kept = reader.matches_extra_meta_filter(&record, &legacy, &context);
+                assert_eq!(kept, expected, "{tenant}");
+            }
+        }
+    }
 }

@@ -10,17 +10,21 @@ use tracing::{debug, info};
 use proximadb_engine_core::proximablocks::block_structures::ProximaDataBlock;
 use proximadb_filter_expression::FilterExpression;
 use proximadb_records::ProximaRecord;
+use proximadb_search_types::sql_value_filter::FilterContext;
 
 /// Fast in-memory filter evaluator for row-oriented SST data
 pub struct SSTRowFilterEvaluator {
     /// Cache for converted metadata to avoid repeated conversions
     metadata_cache: HashMap<String, HashMap<String, serde_json::Value>>,
+    /// What the filter reads that the rows do not carry.
+    context: FilterContext,
 }
 
 impl SSTRowFilterEvaluator {
-    pub fn new() -> Self {
+    pub fn new(context: FilterContext) -> Self {
         Self {
             metadata_cache: HashMap::new(),
+            context,
         }
     }
 
@@ -137,7 +141,11 @@ impl SSTRowFilterEvaluator {
     /// The caller's filter on one record, by the shared rule: its properties, and its own
     /// fields where no property has the name.
     fn evaluate_filter_fast(&self, expr: &FilterExpression, record: &ProximaRecord) -> bool {
-        proximadb_search_types::sql_value_filter::evaluate_filter_on_record(expr, record)
+        proximadb_search_types::sql_value_filter::evaluate_filter_on_record(
+            expr,
+            record,
+            &self.context,
+        )
     }
 
     /// Clear metadata cache to prevent memory bloat
@@ -173,6 +181,7 @@ impl SSTRowFilterEvaluator {
             if proximadb_search_types::sql_value_filter::evaluate_filter_on_record(
                 filter_expr,
                 record,
+                &self.context,
             ) {
                 qualifying_indices.push(index);
             }
@@ -188,21 +197,15 @@ impl SSTRowFilterEvaluator {
     }
 }
 
-impl Default for SSTRowFilterEvaluator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Optimized batch filtering for multiple filter expressions (AND/OR support)
 pub struct SSTBatchFilterEvaluator {
     base_evaluator: SSTRowFilterEvaluator,
 }
 
 impl SSTBatchFilterEvaluator {
-    pub fn new() -> Self {
+    pub fn new(context: FilterContext) -> Self {
         Self {
-            base_evaluator: SSTRowFilterEvaluator::new(),
+            base_evaluator: SSTRowFilterEvaluator::new(context),
         }
     }
 
@@ -380,12 +383,6 @@ impl SSTBatchFilterEvaluator {
                     .filter_vector_records_immutable(records, filter_expr)
             }
         }
-    }
-}
-
-impl Default for SSTBatchFilterEvaluator {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

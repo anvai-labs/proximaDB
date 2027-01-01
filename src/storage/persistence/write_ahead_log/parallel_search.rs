@@ -12,6 +12,7 @@ use std::{collections::HashMap, sync::Arc};
 use tracing::debug;
 
 use crate::core::search::OptimizedSearchRecord;
+use crate::core::search::sql_value_filter::FilterContext;
 use crate::storage::memtable::specialized::wal_behavior::WALVectorBatch;
 use proximadb_distance_kernel::DistanceMetric;
 use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
@@ -34,16 +35,20 @@ pub struct ParallelWALSearch {
     /// Early termination threshold (stop when we have k * multiplier candidates)
     #[allow(dead_code)]
     early_termination_multiplier: f32,
+
+    /// What the caller's filter reads that the rows do not carry.
+    filter_context: FilterContext,
 }
 
 impl ParallelWALSearch {
     /// Create a new parallel WAL search coordinator
-    pub fn new(distance_metric: DistanceMetric) -> Self {
+    pub fn new(distance_metric: DistanceMetric, filter_context: FilterContext) -> Self {
         Self {
             hardware: proximadb_hardware_caps::get_hardware_capabilities(),
             distance_compute: Arc::new(UnifiedDistanceCompute::new(distance_metric)),
             parallel_batch_size: 4,            // Process 4 batches in parallel
             early_termination_multiplier: 3.0, // Stop when we have 3x candidates
+            filter_context,
         }
     }
 
@@ -414,7 +419,11 @@ impl ParallelWALSearch {
     /// Evaluate the caller's filter on a record via the canonical evaluator (the
     /// record's properties, and its own fields; no intermediate json-map detour).
     fn evaluate_filter(&self, record: &ProximaRecord, filter: &FilterExpression) -> bool {
-        crate::core::search::sql_value_filter::evaluate_filter_on_record(filter, record)
+        crate::core::search::sql_value_filter::evaluate_filter_on_record(
+            filter,
+            record,
+            &self.filter_context,
+        )
     }
 }
 
@@ -503,10 +512,11 @@ impl EarlyTerminationTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proximadb_records::test_support::two_records_with_a_vector as two_records;
 
     #[test]
     fn test_simd_cosine_similarity() {
-        let search = ParallelWALSearch::new(DistanceMetric::Cosine);
+        let search = ParallelWALSearch::new(DistanceMetric::Cosine, FilterContext::owned_by("t1"));
 
         let a = vec![1.0, 2.0, 3.0, 4.0];
         let b = vec![2.0, 3.0, 4.0, 5.0];
@@ -546,7 +556,7 @@ mod tests {
 
     #[test]
     fn test_parallel_sorting() {
-        let search = ParallelWALSearch::new(DistanceMetric::Cosine);
+        let search = ParallelWALSearch::new(DistanceMetric::Cosine, FilterContext::owned_by("t1"));
 
         let mut candidates = vec![];
         for i in 0..1000 {
@@ -564,6 +574,27 @@ mod tests {
         // Check that results are sorted in descending order
         for i in 1..sorted.len() {
             assert!(sorted[i - 1].score >= sorted[i].score);
+        }
+    }
+
+    #[test]
+    fn the_parallel_search_reads_the_record_s_own_id() {
+        let search = ParallelWALSearch::new(DistanceMetric::Cosine, FilterContext::owned_by("t1"));
+        // `id` is the record's own; `tenant_id` is the owner the search was given.
+        for (field, value, expected) in [
+            ("id", "b", [false, true]),
+            ("tenant_id", "t1", [true, true]),
+            ("tenant_id", "t9", [false, false]),
+        ] {
+            let filter = proximadb_filter_expression::FilterExpression::equals(
+                field,
+                serde_json::json!(value),
+            );
+            let kept: Vec<bool> = two_records()
+                .iter()
+                .map(|record| search.evaluate_filter(record, &filter))
+                .collect();
+            assert_eq!(kept, expected, "{field}={value}");
         }
     }
 }

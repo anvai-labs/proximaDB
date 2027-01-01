@@ -649,3 +649,258 @@ async fn dot_path_nested_abac_predicate_enforced_on_get_record_and_search() {
     ids.sort();
     assert_eq!(ids, vec!["nested-json-eng", "nested-map-eng"]);
 }
+
+/// A collection of `DIM` on `engine`, by name; the answer is its id.
+async fn collection_on(
+    collections: &proximadb::services::collection::manager::CollectionService,
+    name: &str,
+    engine: proximadb::proto::proximadb_v1::StorageEngine,
+) -> String {
+    use proximadb::proto::proximadb_v1::CollectionConfig;
+    use proximadb_runtime::CollectionPort;
+    CollectionPort::create_collection(
+        collections,
+        CollectionConfig {
+            name: name.to_string(),
+            dimension: DIM,
+            storage_engine: Some(engine as i32),
+            ..Default::default()
+        },
+        Some("default"),
+    )
+    .await
+    .expect("create collection")
+    .id
+}
+
+/// The ids, sorted, of the three rows `alice` gets for the first axis, with her policy in
+/// force and the caller's `filter`.
+async fn alice_top_three(
+    svc: &proximadb::services::vector_operations_service::VectorOperationsService,
+    name: &str,
+    filter: Option<FilterExpression>,
+) -> Vec<String> {
+    let context = svc
+        .resolve_vector_read_context(&SubjectId("alice".into()), TENANT, name)
+        .await
+        .expect("enforcer wired")
+        .expect("alice admitted");
+    let mut ids: Vec<String> = svc
+        .unified_search_native_with_tenant_context(
+            name,
+            vec![1.0, 0.0, 0.0, 0.0],
+            3,
+            filter,
+            None,
+            None,
+            &ReadContext::Client(context),
+        )
+        .await
+        .expect("search")
+        .into_iter()
+        .map(|hit| hit.id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// `alice_top_three` on a new collection that holds `rows`, before and after its flush.
+async fn alice_top_three_by_place(
+    svc: &proximadb::services::vector_operations_service::VectorOperationsService,
+    collections: &proximadb::services::collection::manager::CollectionService,
+    name: &str,
+    engine: proximadb::proto::proximadb_v1::StorageEngine,
+    rows: &[ProximaRecord],
+    filter: Option<FilterExpression>,
+) -> [(&'static str, Vec<String>); 2] {
+    let id = collection_on(collections, name, engine).await;
+    svc.insert_vectors_direct(name, Arc::new(rows.to_vec()))
+        .await
+        .expect("insert");
+    let unflushed = alice_top_three(svc, name, filter.clone()).await;
+    svc.force_flush_collection(&id).await.expect("flush");
+    let segment = alice_top_three(svc, name, filter).await;
+    [("unflushed", unflushed), ("segment", segment)]
+}
+
+/// A policy reads properties, `tenant_id` among them, on every engine and wherever the
+/// rows are.
+#[tokio::test]
+async fn a_policy_on_tenant_id_reads_the_property_and_not_the_owner() {
+    use proximadb::proto::proximadb_v1::StorageEngine;
+
+    let env = UnifiedTestEnvironment::new().await.expect("test env");
+    let enforcer = enforcer_with_namespace_predicate(FilterExpression::Comparison {
+        field: "tenant_id".to_string(),
+        operator: ComparisonOperator::Equals,
+        value: json!("default"),
+    });
+    let (svc, collections) = env
+        .vector_operations_service_with_abac(enforcer)
+        .await
+        .expect("vector service with abac");
+    let mut wrong = Vec::new();
+    for engine in [
+        StorageEngine::Sst,
+        StorageEngine::Nova,
+        StorageEngine::Helix,
+    ] {
+        // The rows that do not name the tenant are the nearest to the query.
+        let mut rows = Vec::new();
+        for n in 0..3 {
+            let mut named = record(&format!("named{n}"), "eng", vec![0.0, 1.0, 0.0, 0.0]);
+            named.props.insert(
+                "tenant_id".to_string(),
+                ProximaTreeNode::Value(ProximaValue::String("default".to_string())),
+            );
+            rows.push(named);
+            rows.push(record(
+                &format!("unnamed{n}"),
+                "eng",
+                vec![1.0, 0.0, 0.0, 0.0],
+            ));
+        }
+
+        for place in ["unflushed", "segment"] {
+            let name = format!("abac_tenant_{}_{place}", engine as i32);
+            let id = collection_on(&collections, &name, engine).await;
+            svc.insert_vectors_direct(&name, Arc::new(rows.clone()))
+                .await
+                .expect("insert");
+            if place == "segment" {
+                svc.force_flush_collection(&id).await.expect("flush");
+            }
+            // Control: with no policy in force both rows are there.
+            let all = svc
+                .unified_search_native_with_tenant_context(
+                    &name,
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    10,
+                    None,
+                    None,
+                    None,
+                    &ReadContext::system(SystemReadReason::Statistics, "tenant_policy"),
+                )
+                .await
+                .expect("system search");
+            assert_eq!(all.len(), 6, "{engine:?} {place}: the rows are not there");
+            let ids = alice_top_three(&svc, &name, None).await;
+            if ids != ["named0", "named1", "named2"] {
+                wrong.push(format!("{engine:?} {place}: {ids:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A caller's condition reads the owner where a row has no `tenant_id`, also beside a policy
+/// that names `tenant_id`, and answers the same before and after a flush.
+#[tokio::test]
+async fn a_caller_s_tenant_filter_beside_a_policy_that_names_it_reads_the_owner() {
+    use proximadb::proto::proximadb_v1::StorageEngine;
+
+    let env = UnifiedTestEnvironment::new().await.expect("test env");
+    let is = |field: &str, value: &str| FilterExpression::Comparison {
+        field: field.to_string(),
+        operator: ComparisonOperator::Equals,
+        value: json!(value),
+    };
+    let enforcer = enforcer_with_namespace_predicate(FilterExpression::Or(vec![
+        is("dept", "eng"),
+        is("tenant_id", "x"),
+    ]));
+    let (svc, collections) = env
+        .vector_operations_service_with_abac(enforcer)
+        .await
+        .expect("vector service with abac");
+    // Three `unnamed` rows are admitted and have no property. Nearer to the query are rows
+    // the caller's condition refuses (`other`, admitted, names another tenant) and rows the
+    // policy refuses (`hidden`).
+    let mut rows = Vec::new();
+    for n in 0..3 {
+        rows.push(record(
+            &format!("unnamed{n}"),
+            "eng",
+            vec![0.0, 1.0, 0.0, 0.0],
+        ));
+        let mut other = record(&format!("other{n}"), "hr", vec![1.0, 0.0, 0.0, 0.0]);
+        other.props.insert(
+            "tenant_id".to_string(),
+            ProximaTreeNode::Value(ProximaValue::String("x".to_string())),
+        );
+        rows.push(other);
+        rows.push(record(
+            &format!("hidden{n}"),
+            "hr",
+            vec![1.0, 0.0, 0.0, 0.0],
+        ));
+    }
+    let mut wrong = Vec::new();
+    for engine in [
+        StorageEngine::Sst,
+        StorageEngine::Nova,
+        StorageEngine::Helix,
+    ] {
+        let name = format!("abac_two_rules_{}", engine as i32);
+        let filter = Some(is("tenant_id", "default"));
+        for (place, ids) in
+            alice_top_three_by_place(&svc, &collections, &name, engine, &rows, filter).await
+        {
+            if ids != ["unnamed0", "unnamed1", "unnamed2"] {
+                wrong.push(format!("{engine:?} {place}: {ids:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A row policy on its own reads properties only, on a name the record itself has too: a null
+/// test admits the rows without the property, the same before and after a flush.
+#[tokio::test]
+async fn a_null_test_policy_reads_properties_before_and_after_a_flush() {
+    use proximadb::proto::proximadb_v1::StorageEngine;
+
+    let env = UnifiedTestEnvironment::new().await.expect("test env");
+    let mut wrong = Vec::new();
+    for field in ["tenant_id", "id"] {
+        let enforcer = enforcer_with_namespace_predicate(FilterExpression::Comparison {
+            field: field.to_string(),
+            operator: ComparisonOperator::IsNull,
+            value: json!(null),
+        });
+        let (svc, collections) = env
+            .vector_operations_service_with_abac(enforcer)
+            .await
+            .expect("vector service with abac");
+        // The rows that hold the property are the nearest to the query.
+        let mut rows = Vec::new();
+        for n in 0..3 {
+            let mut held = record(&format!("held{n}"), "eng", vec![1.0, 0.0, 0.0, 0.0]);
+            held.props.insert(
+                field.to_string(),
+                ProximaTreeNode::Value(ProximaValue::String("x".to_string())),
+            );
+            rows.push(held);
+            rows.push(record(
+                &format!("without{n}"),
+                "eng",
+                vec![0.0, 1.0, 0.0, 0.0],
+            ));
+        }
+        for engine in [
+            StorageEngine::Sst,
+            StorageEngine::Nova,
+            StorageEngine::Helix,
+        ] {
+            let name = format!("abac_null_{field}_{}", engine as i32);
+            for (place, ids) in
+                alice_top_three_by_place(&svc, &collections, &name, engine, &rows, None).await
+            {
+                if ids != ["without0", "without1", "without2"] {
+                    wrong.push(format!("{field} {engine:?} {place}: {ids:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

@@ -3042,10 +3042,17 @@ async fn stage_f_row_allow_set_is_exact() {
 
     let filter = partition_filter("p3");
     let ((allow, stats), snap) = crate::observability::io_trace::scope(async {
-        let built = pax_filtered_row_allow(&fs, p, &filter, None, None)
-            .await
-            .unwrap()
-            .expect("coalesced segment must produce a stage-F allow-set");
+        let built = pax_filtered_row_allow(
+            &fs,
+            p,
+            &filter,
+            None,
+            None,
+            &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+        )
+        .await
+        .unwrap()
+        .expect("coalesced segment must produce a stage-F allow-set");
         (built, crate::observability::io_trace::snapshot())
     })
     .await;
@@ -3099,10 +3106,17 @@ async fn stage_f_row_allow_set_is_exact() {
     assert_eq!(stats.blocks_total, footer.blocks.len());
 
     // A predicate matching nothing yields an empty (but Some) allow-set.
-    let (empty_allow, _) = pax_filtered_row_allow(&fs, p, &partition_filter("p999"), None, None)
-        .await
-        .unwrap()
-        .expect("coalesced segment");
+    let (empty_allow, _) = pax_filtered_row_allow(
+        &fs,
+        p,
+        &partition_filter("p999"),
+        None,
+        None,
+        &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+    )
+    .await
+    .unwrap()
+    .expect("coalesced segment");
     assert!(empty_allow.is_empty());
 }
 
@@ -3243,9 +3257,16 @@ async fn stage_f_waves_cache_and_known_size_keep_the_allow_set_exact() {
         Option<crate::observability::io_trace::IoTraceSnapshot>,
     ) {
         crate::observability::io_trace::scope(async {
-            let built = pax_filtered_row_allow(fs, p, filter, cache, size)
-                .await
-                .unwrap();
+            let built = pax_filtered_row_allow(
+                fs,
+                p,
+                filter,
+                cache,
+                size,
+                &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+            )
+            .await
+            .unwrap();
             (built, crate::observability::io_trace::snapshot())
         })
         .await
@@ -3345,7 +3366,9 @@ async fn stage_f_parallel_decode_matches_serial_at_every_degree() {
         .collect();
     let ctx = std::sync::Arc::new(StageFDecodeCtx {
         path: "seg.pax".to_string(),
-        filter: partition_filter("p3"),
+        prune: partition_filter("p3"),
+        condition: Some(partition_filter("p3")),
+        filter_context: crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
         strict_security: None,
         field_map,
     });
@@ -3563,10 +3586,17 @@ async fn region_e_allow_set_equals_full_row_stage_f() {
                 );
             }
             crate::observability::io_trace::scope(async {
-                let built = pax_filtered_row_allow(fs, p, &filter, None, None)
-                    .await
-                    .unwrap()
-                    .expect("coalesced segment");
+                let built = pax_filtered_row_allow(
+                    fs,
+                    p,
+                    &filter,
+                    None,
+                    None,
+                    &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+                )
+                .await
+                .unwrap()
+                .expect("coalesced segment");
                 (built, crate::observability::io_trace::snapshot().unwrap())
             })
             .await
@@ -3638,10 +3668,17 @@ async fn region_e_falls_back_for_fields_it_does_not_carry() {
             operator: Op::Equals,
             value,
         };
-        let (allow, stats) = pax_filtered_row_allow(&fs, p, &filter, None, None)
-            .await
-            .unwrap()
-            .expect("coalesced segment");
+        let (allow, stats) = pax_filtered_row_allow(
+            &fs,
+            p,
+            &filter,
+            None,
+            None,
+            &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+        )
+        .await
+        .unwrap()
+        .expect("coalesced segment");
         assert!(!stats.region_e, "Region E does not answer for {field}");
         assert_eq!(stats.rows_matched, expected, "{field}");
         assert_eq!((0..N).filter(|&r| allow.contains(r)).count(), expected);
@@ -3689,10 +3726,17 @@ async fn stage_f_never_prunes_a_user_prop_on_a_same_named_canonical_column() {
         operator: proximadb_filter_expression::ComparisonOperator::Equals,
         value: serde_json::json!(3),
     };
-    let (allow, _stats) = pax_filtered_row_allow(&fs, path.to_str().unwrap(), &filter, None, None)
-        .await
-        .unwrap()
-        .expect("coalesced segment must produce a stage-F allow-set");
+    let (allow, _stats) = pax_filtered_row_allow(
+        &fs,
+        path.to_str().unwrap(),
+        &filter,
+        None,
+        None,
+        &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+    )
+    .await
+    .unwrap()
+    .expect("coalesced segment must produce a stage-F allow-set");
     let expected = (0..N).filter(|i| i % 7 == 3).count();
     assert_eq!(
         allow.len(),
@@ -3764,10 +3808,17 @@ async fn stage_f_does_not_prune_on_canonical_column_stats() {
         operator: proximadb_filter_expression::ComparisonOperator::GreaterThanOrEqual,
         value: serde_json::json!(2000),
     };
-    let (allow, stats) = pax_filtered_row_allow(&fs, p, &filter, None, None)
-        .await
-        .unwrap()
-        .expect("coalesced segment must produce a stage-F allow-set");
+    let (allow, stats) = pax_filtered_row_allow(
+        &fs,
+        p,
+        &filter,
+        None,
+        None,
+        &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+    )
+    .await
+    .unwrap()
+    .expect("coalesced segment must produce a stage-F allow-set");
 
     // R5 contract (corrected): Stage F evaluates the predicate against PROPS,
     // and these records carry no `created_at_ns` prop, so the filter matches
@@ -3895,10 +3946,17 @@ async fn stage_f_user_tag_footer_prune_via_self_describing_segment() {
         footer.shred_field_map
     );
 
-    let (allow, stats) = pax_filtered_row_allow(&fs, p, &partition_filter("pA"), None, None)
-        .await
-        .unwrap()
-        .expect("coalesced segment must produce a stage-F allow-set");
+    let (allow, stats) = pax_filtered_row_allow(
+        &fs,
+        p,
+        &partition_filter("pA"),
+        None,
+        None,
+        &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+    )
+    .await
+    .unwrap()
+    .expect("coalesced segment must produce a stage-F allow-set");
 
     // Correctness (robust to clustering reorder): allow-set == exactly the
     // pA rows, verified by independent decode of each row's partition prop.
@@ -3978,10 +4036,17 @@ async fn filtered_cascade_matches_filtered_bruteforce() {
     let p = path.to_str().unwrap();
 
     let filter = partition_filter("p3");
-    let (allow, _) = pax_filtered_row_allow(&fs, p, &filter, None, None)
-        .await
-        .unwrap()
-        .expect("stage-F allow-set");
+    let (allow, _) = pax_filtered_row_allow(
+        &fs,
+        p,
+        &filter,
+        None,
+        None,
+        &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+    )
+    .await
+    .unwrap()
+    .expect("stage-F allow-set");
     let query = corpus[137].clone();
     let hits = rabitq_search_segment_coalesced_allowed(
         &fs,
@@ -4138,10 +4203,17 @@ async fn p1_evidence_filtered_exact_vs_cascade() {
     for q in 0..QUERIES {
         let query = &corpus[(q * 5119) % N];
         let t = Instant::now();
-        let (allow, _stats) = pax_filtered_row_allow(&fs, p, &filter, None, None)
-            .await
-            .unwrap()
-            .expect("stage-F allow-set");
+        let (allow, _stats) = pax_filtered_row_allow(
+            &fs,
+            p,
+            &filter,
+            None,
+            None,
+            &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+        )
+        .await
+        .unwrap()
+        .expect("stage-F allow-set");
         let hits = rabitq_search_segment_coalesced_allowed(
             &fs,
             p,
@@ -5517,10 +5589,17 @@ async fn filtered_coarse_probe_holds_recall_and_cuts_bytes() {
         p0.iter().take(K).map(|i| format!("r{i}")).collect();
 
     // Build the allow-set (partition==p0) from the segment's own footer.
-    let (allow, _stats) = pax_filtered_row_allow(&fs, p, &partition_filter("p0"), None, None)
-        .await
-        .unwrap()
-        .expect("shredded v3 segment yields a stage-F allow-set");
+    let (allow, _stats) = pax_filtered_row_allow(
+        &fs,
+        p,
+        &partition_filter("p0"),
+        None,
+        None,
+        &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+    )
+    .await
+    .unwrap()
+    .expect("shredded v3 segment yields a stage-F allow-set");
     assert!(!allow.is_empty(), "partition=p0 must match rows");
 
     // FILTERED probe ON, nprobe floor small — M3 expands adaptively to cover
@@ -5746,10 +5825,17 @@ async fn partition_layout_prunes_uncorrelated_tag() {
             std::env::remove_var("PROXIMADB_PAX_PARTITION_LAYOUT");
         }
         let p = path.to_str().unwrap();
-        let (allow, _s) = pax_filtered_row_allow(fs, p, &partition_filter("p0"), None, None)
-            .await
-            .unwrap()
-            .expect("shredded v3 segment yields an allow-set");
+        let (allow, _s) = pax_filtered_row_allow(
+            fs,
+            p,
+            &partition_filter("p0"),
+            None,
+            None,
+            &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+        )
+        .await
+        .unwrap()
+        .expect("shredded v3 segment yields an allow-set");
         unsafe {
             std::env::set_var("PROXIMADB_PAX_READ_COARSE_PROBE", "1");
             std::env::set_var("PROXIMADB_PAX_READ_COARSE_NPROBE", "2");
@@ -5976,7 +6062,15 @@ async fn filtered_stack_get_byte_breakdown() {
 
         // Stage-F allow-set build (Region-D only), under its own trace scope.
         let (allow_res, allow_snap) = io_trace::scope(async {
-            let r = pax_filtered_row_allow(fs, p, &partition_filter("p0"), None, None).await;
+            let r = pax_filtered_row_allow(
+                fs,
+                p,
+                &partition_filter("p0"),
+                None,
+                None,
+                &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+            )
+            .await;
             (r, io_trace::snapshot())
         })
         .await;

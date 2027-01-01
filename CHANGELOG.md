@@ -56,8 +56,13 @@ directory if you may need the older binary. There is no switch that turns it off
 200 with no row, on SST, NOVA and HELIX, before and after a flush. A filter now reads them as it
 reads a property. Where a property has the same name, the filter reads the property
 (TD-FILT-ID-1); with the in-memory index on, that is a change for a property named `id`, over
-which the index held the record's id. A filter on `tenant_id` is not answered over REST yet where the row does not carry
-it; SQL reads the owner of the collection for that column (TD-FILT-ID-3).
+which the index held the record's id. A filter on `tenant_id` has its own rule, below.
+
+**Fixed (a filter on `tenant_id`):** a REST search or scan with a filter on it answered 200 with
+no row where SQL gave the rows. Where no property has the name, the filter now reads the tenant
+that owns the collection, as SQL does, on rows already on disk too; nothing stored changes. The
+tenant a row itself carries is no longer read by a filter. A collection whose record names no one
+owner has no tenant to match. Row policies read a row's properties only, as before (TD-FILT-ID-3).
 
 **Fixed (SST):** columns declared `integer`, `date` or `timestamp` whose values the chosen encoding
 cannot hold are stored raw, so the flush succeeds. An encoding of integers is used only when

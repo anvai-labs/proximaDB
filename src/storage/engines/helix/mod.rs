@@ -1876,8 +1876,7 @@ impl UnifiedStorageFormat for HelixEngine {
                 pruning_ratio * 100.0
             );
 
-            // Get filter expression from context for type-safe SqlValue filtering
-            let filter_expression = ctx.search_params.filter_expression.as_ref();
+            let rule = ctx.row_rule();
 
             let mut effective_block_prune = ctx.search_params.block_prune.clone();
             // A search that scans everything must not skip blocks either.
@@ -1914,7 +1913,7 @@ impl UnifiedStorageFormat for HelixEngine {
                     k,
                     distance_metric,
                     self.distance_compute.clone(),
-                    filter_expression.cloned(),
+                    rule,
                     effective_block_prune.clone(), // Pass block prune config (force_exact for Exact mode)
                 )
                 .await?;
@@ -1940,8 +1939,8 @@ impl UnifiedStorageFormat for HelixEngine {
                         k * 2,         // Get more candidates for better quality
                         &distance_metric,
                         &self.distance_compute,
-                        filter_expression, // Pass FilterExpression for type-safe filtering
-                        None,              // No specific IDs to check
+                        &rule,
+                        None, // No specific IDs to check
                         &effective_block_prune,
                     )
                     .await?;

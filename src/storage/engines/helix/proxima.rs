@@ -815,7 +815,7 @@ pub async fn search_helix_sstable(
     k: usize,
     distance_metric: &proximadb_distance_kernel::DistanceMetric,
     distance_compute: &Arc<proximadb_distance_kernel::engine::UnifiedDistanceCompute>,
-    filter_expression: Option<&proximadb_filter_expression::FilterExpression>,
+    rule: &crate::storage::traits::RowRule,
     prune: &crate::core::search::BlockPruneConfig,
 ) -> Result<HelixSegmentScan> {
     // One clock reading per search.
@@ -890,9 +890,7 @@ pub async fn search_helix_sstable(
             if record.is_dead(now_ns) || !record.has_vector() {
                 continue;
             }
-            if filter_expression.is_some_and(|filter| {
-                !crate::core::search::sql_value_filter::evaluate_filter_on_record(filter, record)
-            }) {
+            if !rule.keeps(record) {
                 continue;
             }
 

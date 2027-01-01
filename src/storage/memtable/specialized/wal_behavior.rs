@@ -1766,12 +1766,11 @@ mod tests {
     /// record that no property has the name of.
     #[test]
     fn the_bloom_holds_the_record_fields_a_filter_reads() {
-        let mut record = test_vector_record("eng1", vec![]);
-        record.tenant_id = "t1".to_string();
+        let record = test_vector_record("eng1", vec![]);
         let mut batch = test_wal_batch(vec![record]);
         batch.create_bloom_filter().expect("bloom");
 
-        for (field, value) in [("id", "eng1"), ("oid", "eng1"), ("tenant_id", "t1")] {
+        for (field, value) in [("id", "eng1"), ("oid", "eng1")] {
             assert!(
                 batch.might_contain_metadata_value(field, value),
                 "{field}={value} is not in the bloom"

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use crate::core::bloom::SstableBloomFilter;
+use crate::core::search::sql_value_filter::FilterContext;
 use crate::storage::engines::core::formats::proximablocks::ProximaDataBlock;
 use crate::storage::engines::sst::IndexEntry;
 use crate::storage::engines::sst::readers::sst_query_engine::ReadStrategy;
@@ -35,19 +36,19 @@ pub struct ThreeStageFilterPipeline {
 }
 
 impl ThreeStageFilterPipeline {
-    pub fn new() -> Self {
+    pub fn new(context: FilterContext) -> Self {
         Self {
-            row_filter: Arc::new(SSTRowFilterEvaluator::new()),
-            batch_filter: Arc::new(SSTBatchFilterEvaluator::new()),
+            row_filter: Arc::new(SSTRowFilterEvaluator::new(context.clone())),
+            batch_filter: Arc::new(SSTBatchFilterEvaluator::new(context)),
             read_strategy: None,
         }
     }
 
     /// Create pipeline with specific read strategy for operation-aware filtering
-    pub fn with_strategy(strategy: ReadStrategy) -> Self {
+    pub fn with_strategy(strategy: ReadStrategy, context: FilterContext) -> Self {
         Self {
-            row_filter: Arc::new(SSTRowFilterEvaluator::new()),
-            batch_filter: Arc::new(SSTBatchFilterEvaluator::new()),
+            row_filter: Arc::new(SSTRowFilterEvaluator::new(context.clone())),
+            batch_filter: Arc::new(SSTBatchFilterEvaluator::new(context)),
             read_strategy: Some(strategy),
         }
     }
@@ -466,12 +467,6 @@ impl ThreeStageFilterPipeline {
     // Cache management should be handled at the service level if needed
 }
 
-impl Default for ThreeStageFilterPipeline {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Global row index that can reconstruct the original record
 #[derive(Debug, Clone)]
 pub struct GlobalRowIndex {
@@ -547,7 +542,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_three_stage_filtering_pipeline() {
-        let mut pipeline = ThreeStageFilterPipeline::new();
+        let mut pipeline = ThreeStageFilterPipeline::new(FilterContext::owned_by("t1"));
 
         // Create test data blocks
         let data_blocks = create_test_data_blocks();

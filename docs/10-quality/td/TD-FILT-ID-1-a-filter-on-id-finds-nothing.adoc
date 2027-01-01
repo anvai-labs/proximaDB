@@ -31,7 +31,7 @@ By reading:
 A caller's filter reads a field of a row as `row_filter_literal` reads it: a property by that name and, where no property has it, one of the record's own fields.
 
 * `id` and `oid` name the record's id, on every row.
-* `tenant_id` is read the same way where the row carries it. REST v1 stamps the tenant of its context on every row it writes, and so does REST v2 where its context has one; a row written over REST v2 without a tenant context carries none, and a filter on `tenant_id` finds nothing among such rows, where SQL gives them: TD-FILT-ID-3.
+* (Superseded on 2026-12-31 by TD-FILT-ID-3: a filter on `tenant_id` reads the owner of the collection.) `tenant_id` is read the same way where the row carries it. REST v1 stamps the tenant of its context on every row it writes, and so does REST v2 where its context has one; a row written over REST v2 without a tenant context carries none, and a filter on `tenant_id` finds nothing among such rows, where SQL gives them: TD-FILT-ID-3.
 * Each name is read on its own. A property `id` does not stand in for `oid`.
 * Where a property has the name, the property wins, whatever it holds. That is what every engine already did, so a row with a property of that name answers as before.
 * A row without the property is answered by the record's field. No summary built from the properties alone decides for such a comparison: the block statistics, the zone maps and Region E leave it to the row (`is_identity_field`, `names_identity_field`).

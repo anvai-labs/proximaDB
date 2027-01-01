@@ -62,7 +62,7 @@ pub async fn search_sstable(
     k: usize,
     distance_metric: &DistanceMetric,
     distance_compute: &Arc<proximadb_distance_kernel::engine::UnifiedDistanceCompute>,
-    filter_expression: Option<&proximadb_filter_expression::FilterExpression>,
+    rule: &crate::storage::traits::RowRule,
     candidate_ids: Option<&[String]>, // Optional IDs to check via bloom filter
     prune: &crate::core::search::BlockPruneConfig,
 ) -> Result<HelixSstableResults> {
@@ -92,7 +92,7 @@ pub async fn search_sstable(
         k,
         distance_metric,
         distance_compute,
-        filter_expression, // Pass FilterExpression for type-safe filtering
+        rule,
         prune,
     )
     .await?;
@@ -354,7 +354,7 @@ pub async fn parallel_search(
     k: usize,
     distance_metric: DistanceMetric,
     distance_compute: Arc<proximadb_distance_kernel::engine::UnifiedDistanceCompute>,
-    filter_expression: Option<proximadb_filter_expression::FilterExpression>,
+    rule: crate::storage::traits::RowRule,
     block_prune: crate::core::search::BlockPruneConfig,
 ) -> Result<Vec<OptimizedSearchRecord>> {
     if sstables.is_empty() {
@@ -373,7 +373,7 @@ pub async fn parallel_search(
         let query = query_vector.clone();
         let metric = distance_metric;
         let dist_compute = distance_compute.clone();
-        let filter_clone = filter_expression.clone();
+        let rule = rule.clone();
         let prune_config = block_prune.clone();
 
         tokio::spawn(async move {
@@ -390,7 +390,7 @@ pub async fn parallel_search(
                 k,
                 &metric,
                 &dist_compute,
-                filter_clone.as_ref(),
+                &rule,
                 None, // No candidate IDs for now
                 &prune_config,
             )
@@ -473,7 +473,11 @@ mod tests {
             1,
             DistanceMetric::Cosine,
             Arc::new(proximadb_distance_kernel::engine::UnifiedDistanceCompute::default()),
-            None,
+            crate::storage::traits::RowRule::new(
+                None,
+                None,
+                crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
+            ),
             crate::core::search::BlockPruneConfig::default(),
         )
         .await

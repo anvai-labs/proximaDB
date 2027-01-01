@@ -22,3 +22,7 @@ tracing.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Constructors that only tests use.
+test-support = []

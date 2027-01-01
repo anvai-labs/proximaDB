@@ -9,7 +9,7 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 
-use crate::{ProximaRecord, RecordKey, RecordStore, RecordStoreResult};
+use crate::{EmbeddingCell, ProximaRecord, RecordKey, RecordStore, RecordStoreResult};
 
 /// Isolated map-backed store with replacement by canonical object id.
 ///
@@ -247,4 +247,24 @@ pub fn every_property() -> crate::ProximaTree {
     props.insert("nested".into(), ProximaTreeNode::Object(nested));
     props.insert("empty".into(), ProximaTreeNode::Object(ProximaTree::new()));
     props
+}
+
+/// Records `a` and `b`, each with a vector and no property: a filter on `id` finds one only
+/// where the place that evaluates it reads the record's own fields.
+pub fn two_records_with_a_vector() -> Vec<ProximaRecord> {
+    ["a", "b"]
+        .into_iter()
+        .map(|id| ProximaRecord {
+            oid: id.to_string(),
+            local_id: Some(id.to_string()),
+            record_version: 1,
+            embeddings: vec![EmbeddingCell::new_fp32(
+                "test",
+                "dense_vector",
+                2,
+                vec![1.0, 0.0],
+            )],
+            ..ProximaRecord::default()
+        })
+        .collect()
 }

@@ -51,6 +51,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
+use crate::core::search::sql_value_filter::FilterContext;
 use crate::security::validation::{MetadataValidationConfig, MetadataValidator};
 use crate::storage::traits::UnifiedStorageFormat;
 
@@ -194,13 +195,15 @@ fn filter_fail_loud_for_value(value: Option<&str>) -> bool {
 fn evaluate_v2_filter_for_record(
     filter: &FilterExpression,
     record: &ProximaRecord,
+    context: &FilterContext,
 ) -> Result<bool> {
-    evaluate_v2_filter_for_record_with_mode(filter, record, filter_fail_loud_enabled())
+    evaluate_v2_filter_for_record_with_mode(filter, record, context, filter_fail_loud_enabled())
 }
 
 fn evaluate_v2_filter_for_record_with_mode(
     filter: &FilterExpression,
     record: &ProximaRecord,
+    context: &FilterContext,
     fail_loud: bool,
 ) -> Result<bool> {
     if fail_loud {
@@ -208,7 +211,7 @@ fn evaluate_v2_filter_for_record_with_mode(
             filter,
             &record.props,
             &record.oid,
-            &record.tenant_id,
+            context,
         )
         .map_err(|e| {
             anyhow::anyhow!(
@@ -221,7 +224,11 @@ fn evaluate_v2_filter_for_record_with_mode(
             )
         })
     } else {
-        Ok(crate::core::search::sql_value_filter::evaluate_filter_on_record(filter, record))
+        Ok(
+            crate::core::search::sql_value_filter::evaluate_filter_on_record(
+                filter, record, context,
+            ),
+        )
     }
 }
 
@@ -623,11 +630,14 @@ pub struct VectorOperationsService {
 /// `Or` and `Not` cannot flatten into an AXIS query and must skip AXIS Stage 2
 /// so SST Stage F / exact scan + WAL evaluate the full filter pre-candidate
 /// (TD-SHAPE-1 S5 / ADR-105 D7).
-pub(crate) fn filter_is_axis_conjunctive(expr: &crate::core::search::FilterExpression) -> bool {
+///
+/// Nor can the index answer `tenant_id`: it holds the rows, not the collection's owner,
+/// which the name reads where no property has it (TD-FILT-ID-3).
+pub(crate) fn filter_the_index_can_answer(expr: &crate::core::search::FilterExpression) -> bool {
     use crate::core::search::FilterExpression;
     match expr {
-        FilterExpression::Comparison { .. } => true,
-        FilterExpression::And(parts) => parts.iter().all(filter_is_axis_conjunctive),
+        FilterExpression::Comparison { field, .. } => field != "tenant_id",
+        FilterExpression::And(parts) => parts.iter().all(filter_the_index_can_answer),
         FilterExpression::Or(_) | FilterExpression::Not(_) => false,
     }
 }
@@ -1522,12 +1532,19 @@ impl VectorOperationsService {
         let mut records = self
             .list_all_records_with_tenant_context(&collection_id, tenant_context)
             .await?;
+        let filter_context = self
+            .filter_context_of(&collection_id, filter.is_some())
+            .await?;
         records.retain(|record| {
             if !record.is_visible_at(now_ns) {
                 return false;
             }
             if let Some(filter) = filter
-                && !crate::core::search::sql_value_filter::evaluate_filter_on_record(filter, record)
+                && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
+                    filter,
+                    record,
+                    &filter_context,
+                )
             {
                 return false;
             }
@@ -2469,6 +2486,7 @@ impl VectorOperationsService {
         distance_metric: crate::compute::distance_computation::DistanceMetric,
         optimized_results: Vec<crate::core::search::results::OptimizedSearchRecord>,
         stage1_wal_delta: Option<Stage1WalDeltaCapture>,
+        filter_context: &FilterContext,
     ) -> Result<(
         Vec<crate::core::search::results::OptimizedSearchRecord>,
         Option<crate::query::explain::VectorObjectEconomyExplain>,
@@ -2519,6 +2537,7 @@ impl VectorOperationsService {
                         filter,
                         strict_security_filter,
                         freshness_mode,
+                        filter_context,
                     )
                     .await?;
                 let scanned_records = delta_outcome.as_ref().map(|d| d.len() as u64);
@@ -2603,6 +2622,7 @@ impl VectorOperationsService {
         metadata_filters: Option<&crate::core::search::FilterExpression>,
         strict_security_filter: Option<&crate::core::search::FilterExpression>,
         freshness_mode: &crate::core::search::VectorFreshnessMode,
+        filter_context: &FilterContext,
     ) -> Result<(
         Option<u64>,
         Option<Vec<crate::core::search::results::OptimizedSearchRecord>>,
@@ -2647,6 +2667,7 @@ impl VectorOperationsService {
                 strict_security_filter,
                 /* include_vectors */ true,
                 /* include_metadata */ true,
+                filter_context,
             )
             .await?;
         Ok((Some(current_lsn), Some(records)))
@@ -3627,10 +3648,9 @@ impl VectorOperationsService {
         Option<crate::query::explain::VectorObjectEconomyExplain>,
     )> {
         // ABAC seam (cache-safe + pre-candidate — TD-SHAPE-1 S5 / ADR-105 D7):
-        // ALWAYS fold the subject's compiled security predicate into `filter`
-        // (for SST Stage F / exact scan / WAL pre-candidate generation) AND
-        // carry `strict_security` for strict 3-valued candidate admission and
-        // defense-in-depth refinement. Denied ⇒ fail-closed empty with 0 I/O.
+        // The subject's compiled security predicate goes down as `strict_security`,
+        // beside the caller's `filter`: it admits candidates by strict 3-valued
+        // logic and is applied again to the answer. Denied ⇒ fail-closed empty with 0 I/O.
         #[cfg(feature = "abac-policy")]
         let (filter, strict_security) = match self
             .records_read_context(subject, tenant_stable_id, auth_class, collection_id)
@@ -3808,6 +3828,9 @@ impl VectorOperationsService {
                 distance_metric,
                 optimized_results,
                 stage1_wal_delta,
+                &self
+                    .filter_context_of(collection_id, delta_filter.is_some())
+                    .await?,
             )
             .await?;
 
@@ -3911,35 +3934,22 @@ impl VectorOperationsService {
         .map_err(|e| super::input_validation::label_client_collection(e, collection_id))
     }
 
-    /// TD-SHAPE-1 S5 / ADR-105 D7: ALWAYS fold the subject's compiled ABAC
-    /// security predicate into `filter_for_search` (for pre-candidate
-    /// enforcement in SST Stage F, exact scan, and WAL — all of which evaluate
-    /// full `And`/`Or`/`Not`), and ALSO return `Some(security)` as the strict
-    /// 3-valued predicate for pre-candidate strict checks and defense-in-depth
-    /// refinement. Never defers an `Or`/`Not` security predicate to post-shortlist
-    /// truncation. `None` enforcer or a `System` context ⇒ passthrough.
+    /// TD-SHAPE-1 S5 / ADR-105 D7: the subject's compiled security predicate, returned
+    /// beside the caller's filter and never merged into it: each has its own rule for a row
+    /// (`RowRule`). WAL, SST, NOVA and HELIX apply both before a row is a candidate, and the
+    /// predicate is applied again to the answer. `None` enforcer or a `System` context ⇒
+    /// passthrough.
     #[cfg(feature = "abac-policy")]
     fn apply_abac_vector_filter(
         &self,
         user_filter: Option<FilterExpression>,
         read_context: &ReadContext,
     ) -> (Option<FilterExpression>, Option<FilterExpression>) {
-        use crate::services::operations::secure_operations::combine_filters;
-        let enforcer = match self.abac_enforcer.as_ref() {
-            Some(enforcer) => enforcer,
-            None => return (user_filter, None),
+        let security = match (self.abac_enforcer.as_ref(), read_context) {
+            (Some(enforcer), ReadContext::Client(ctx)) => enforcer.security_filter_for_context(ctx),
+            _ => None,
         };
-        let security = match read_context {
-            ReadContext::Client(ctx) => enforcer.security_filter_for_context(ctx),
-            ReadContext::System(_) => return (user_filter, None),
-        };
-        match security {
-            None => (user_filter, None),
-            Some(security) => (
-                combine_filters(user_filter, Some(security.clone())),
-                Some(security),
-            ),
-        }
+        (user_filter, security)
     }
 
     pub async fn unified_search_native(
@@ -3955,9 +3965,9 @@ impl VectorOperationsService {
         proximadb_search_types::top_k_limit::check_top_k(k as u64)?;
         use std::time::Instant;
         let total_start = Instant::now();
-        // TD-SHAPE-1 S5 / ADR-105 D7: ALWAYS push the subject's security
-        // predicate into pre-candidate search (`filter`) AND carry
-        // `strict_security` for pre-candidate strict 3VL + defense-in-depth.
+        // TD-SHAPE-1 S5 / ADR-105 D7: the subject's security predicate goes down as
+        // `strict_security`, beside the caller's `filter`, for pre-candidate strict
+        // 3VL and defense-in-depth.
         #[cfg(feature = "abac-policy")]
         let (filter, strict_security) = self.apply_abac_vector_filter(filter, _read_context);
         #[cfg(not(feature = "abac-policy"))]
@@ -4475,6 +4485,9 @@ impl VectorOperationsService {
                 distance_metric,
                 optimized_results,
                 stage1_wal_delta,
+                &self
+                    .filter_context_of(collection_id, delta_filter.is_some())
+                    .await?,
             )
             .await?;
 
@@ -4744,7 +4757,7 @@ impl VectorOperationsService {
                     if strict_security.is_some()
                         || filter
                             .as_ref()
-                            .is_some_and(|f| !filter_is_axis_conjunctive(f))
+                            .is_some_and(|f| !filter_the_index_can_answer(f))
                     {
                         debug!(
                             "Skipping IndexLookup ({:?}) under strict ABAC or non-conjunctive filter",
@@ -5012,6 +5025,9 @@ impl VectorOperationsService {
                 strict_security.as_ref(),
                 true,
                 true,
+                &self
+                    .filter_context_of(collection_id, filter.is_some())
+                    .await?,
             );
         let stage1_wal_capture = Stage1WalDeltaCapture {
             records_scanned: wal_optimized_results.len() as u64,
@@ -5043,7 +5059,7 @@ impl VectorOperationsService {
         let collection_has_axis_indexes =
             query_allows_axis(&search_mode, distance_metric, collection_distance_metric)
                 && collection_uses_axis_indexes(self.axis_runtime_enabled, &collection)
-                && filter.as_ref().is_none_or(filter_is_axis_conjunctive)
+                && filter.as_ref().is_none_or(filter_the_index_can_answer)
                 && strict_security.is_none();
         #[cfg(not(feature = "axis"))]
         let collection_has_axis_indexes = false;
@@ -5267,6 +5283,21 @@ impl VectorOperationsService {
             self.collection_port.clone(),
             self.wal_manager.clone(),
         )
+    }
+
+    /// The [`FilterContext`] of `collection_id`, from its record. Without a filter no
+    /// record is looked up.
+    async fn filter_context_of(
+        &self,
+        collection_id: &str,
+        has_filter: bool,
+    ) -> Result<FilterContext> {
+        if !has_filter {
+            return Ok(FilterContext::without_owner());
+        }
+        Ok(crate::storage::traits::collection_filter_context(
+            &*self.get_or_load_collection(collection_id).await?,
+        ))
     }
 
     async fn get_or_load_collection(&self, collection_id: &str) -> Result<Arc<Collection>> {
@@ -6216,8 +6247,13 @@ mod tenant_tests {
             };
             for fail_loud in [false, true] {
                 assert_eq!(
-                    evaluate_v2_filter_for_record_with_mode(&filter, &record, fail_loud)
-                        .expect("`id` resolves"),
+                    evaluate_v2_filter_for_record_with_mode(
+                        &filter,
+                        &record,
+                        &FilterContext::owned_by("t1"),
+                        fail_loud
+                    )
+                    .expect("`id` resolves"),
                     matches,
                     "id eq {asked}, fail loud {fail_loud}"
                 );
@@ -6240,11 +6276,22 @@ mod tenant_tests {
         };
 
         assert!(
-            !evaluate_v2_filter_for_record_with_mode(&filter, &record, false)
-                .expect("legacy evaluator returns bool")
+            !evaluate_v2_filter_for_record_with_mode(
+                &filter,
+                &record,
+                &FilterContext::owned_by("t1"),
+                false
+            )
+            .expect("legacy evaluator returns bool")
         );
 
-        let err = evaluate_v2_filter_for_record_with_mode(&filter, &record, true).unwrap_err();
+        let err = evaluate_v2_filter_for_record_with_mode(
+            &filter,
+            &record,
+            &FilterContext::owned_by("t1"),
+            true,
+        )
+        .unwrap_err();
 
         assert!(
             err.to_string()
@@ -8375,15 +8422,18 @@ impl proximadb_runtime::VectorOpsPort for VectorOperationsService {
             .list_all_records_with_tenant_context(&resolved, tenant_ctx.as_ref())
             .await?;
 
+        let filter_context = crate::storage::traits::collection_filter_context(
+            &*self.get_or_load_collection(&resolved).await?,
+        );
         let matching = records
             .into_iter()
-            .filter_map(
-                |record| match evaluate_v2_filter_for_record(&expr, &record) {
+            .filter_map(|record| {
+                match evaluate_v2_filter_for_record(&expr, &record, &filter_context) {
                     Ok(true) => Some(Ok(record)),
                     Ok(false) => None,
                     Err(e) => Some(Err(e)),
-                },
-            )
+                }
+            })
             .map(|record| {
                 let record = record?;
                 // Mirror the v2 scan serializer's id selection (oid, then the
@@ -8718,7 +8768,7 @@ mod axis_insert_gate_tests {
 
 #[cfg(all(test, feature = "abac-policy"))]
 mod abac_vector_pushdown_tests {
-    use super::filter_is_axis_conjunctive;
+    use super::filter_the_index_can_answer;
     use crate::core::search::{ComparisonOperator, FilterExpression};
 
     fn eq(field: &str, val: &str) -> FilterExpression {
@@ -8732,22 +8782,28 @@ mod abac_vector_pushdown_tests {
     #[test]
     fn axis_conjunctive_classifies_comparison_and_and_but_not_or_not() {
         // Comparison + And-of-comparisons are AXIS push-down-compatible.
-        assert!(filter_is_axis_conjunctive(&eq("dept", "eng")));
-        assert!(filter_is_axis_conjunctive(&FilterExpression::And(vec![
+        assert!(filter_the_index_can_answer(&eq("dept", "eng")));
+        // The index holds rows, not the collection's owner (TD-FILT-ID-3).
+        assert!(!filter_the_index_can_answer(&eq("tenant_id", "t1")));
+        assert!(!filter_the_index_can_answer(&FilterExpression::And(vec![
+            eq("dept", "eng"),
+            eq("tenant_id", "t1"),
+        ])));
+        assert!(filter_the_index_can_answer(&FilterExpression::And(vec![
             eq("dept", "eng"),
             eq("level", "5"),
         ])));
         // Or/Not are NOT — Stage 2 AXIS skips them so SST Stage F + WAL
         // evaluate the full filter pre-candidate without shortlist starvation.
-        assert!(!filter_is_axis_conjunctive(&FilterExpression::Or(vec![
+        assert!(!filter_the_index_can_answer(&FilterExpression::Or(vec![
             eq("dept", "eng"),
             eq("dept", "sales"),
         ])));
-        assert!(!filter_is_axis_conjunctive(&FilterExpression::Not(
+        assert!(!filter_the_index_can_answer(&FilterExpression::Not(
             Box::new(eq("dept", "eng"))
         )));
         // An And containing an Or is non-conjunctive.
-        assert!(!filter_is_axis_conjunctive(&FilterExpression::And(vec![
+        assert!(!filter_the_index_can_answer(&FilterExpression::And(vec![
             eq("dept", "eng"),
             FilterExpression::Or(vec![eq("a", "1"), eq("b", "2")]),
         ])));

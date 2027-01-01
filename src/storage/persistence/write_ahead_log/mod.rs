@@ -3053,6 +3053,7 @@ impl WriteAheadLogManager {
         strict_security_filter: Option<&proximadb_filter_expression::FilterExpression>,
         include_vectors: bool,
         include_metadata: bool,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Result<Vec<crate::core::search::results::OptimizedSearchRecord>> {
         let snapshot = self.unflushed_snapshot(collection_id).await?;
         let index = Self::freshest_unflushed_index(&snapshot);
@@ -3066,6 +3067,7 @@ impl WriteAheadLogManager {
             strict_security_filter,
             include_vectors,
             include_metadata,
+            filter_context,
         ))
     }
 
@@ -3095,6 +3097,7 @@ impl WriteAheadLogManager {
         strict_security_filter: Option<&proximadb_filter_expression::FilterExpression>,
         include_vectors: bool,
         include_metadata: bool,
+        filter_context: &crate::core::search::sql_value_filter::FilterContext,
     ) -> Vec<crate::core::search::results::OptimizedSearchRecord> {
         use proximadb_distance_kernel::engine::UnifiedDistanceCompute;
         if index.is_empty() {
@@ -3129,6 +3132,7 @@ impl WriteAheadLogManager {
                 && !crate::core::search::sql_value_filter::evaluate_filter_on_record(
                     filter_expr,
                     record,
+                    filter_context,
                 )
             {
                 continue;
@@ -3264,8 +3268,10 @@ impl WriteAheadLogManager {
                 // The WAL metadata bloom indexes top-level scalar `field=value`
                 // entries only — dotted paths into nested `Object` / `Json` /
                 // `Jsonb` values are not stored verbatim in the bloom, so they
-                // must fail open and let per-record evaluation decide.
-                if field.contains('.') {
+                // must fail open and let per-record evaluation decide. So must
+                // `tenant_id`: it answers from the collection's owner, which the
+                // bloom of a batch does not hold.
+                if field.contains('.') || field == "tenant_id" {
                     Vec::new()
                 } else {
                     value
@@ -5080,7 +5086,25 @@ mod freshest_unflushed_tests {
             None,
             false,
             true,
+            &crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
         )
+    }
+
+    /// The batch bloom holds what each row carries. The tenant of a row is the collection's
+    /// owner, which no row need carry, so a batch must not be skipped for it.
+    #[test]
+    fn a_batch_of_rows_without_a_tenant_is_not_skipped_for_its_owner() {
+        let records = (0..1000)
+            .map(|i| rec(&format!("r{i:04}"), 100, 1, 3, 1.0))
+            .map(|mut record| {
+                record.props.clear();
+                record
+            })
+            .collect();
+        let mut batch = batch(records, 1);
+        batch.create_bloom_filter().expect("a bloom filter");
+        let by_tenant = FilterExpression::equals("tenant_id", serde_json::json!("t1"));
+        assert_eq!(score(&[batch], Some(&by_tenant), 10).len(), 10);
     }
 
     /// A hit shows a nested object too.
