@@ -92,11 +92,21 @@ pub(crate) fn pipeline_projection(sql: &str) -> Option<PipelineProjection> {
     }
     // A table-valued function (`FROM vector_search(...)`) has its own shape.
     let TableFactor::Table {
-        name, args: None, ..
+        name,
+        alias,
+        args: None,
+        ..
     } = &from.relation
     else {
         return None;
     };
+    // `AS x(n, id)` renames the table's columns by position.
+    if alias
+        .as_ref()
+        .is_some_and(|alias| !alias.columns.is_empty())
+    {
+        return None;
+    }
     let table = name
         .0
         .iter()
