@@ -6093,3 +6093,91 @@ mod td_rel_lower_order_by {
         }
     }
 }
+
+/// A column reference binds by all of its parts, as PostgreSQL does: none is dropped.
+#[cfg(test)]
+mod column_reference_parts {
+    use super::*;
+
+    fn catalog() -> InMemoryCatalog {
+        let mut c = InMemoryCatalog::new();
+        for name in ["t", "public.t", "a.t", "b.t"] {
+            c.register(
+                name,
+                RelationalSchema::new(vec![ColumnInfo::new("id", ProximaType::Int64, false)]),
+            );
+        }
+        c
+    }
+
+    /// `Ok` or the variant's name, beside the statement that got it.
+    fn lowered(sql: &str) -> (&str, String) {
+        let outcome = match lower_sql(sql, &catalog()) {
+            Ok(_) => "Ok".to_string(),
+            Err(error) => {
+                let debug = format!("{error:?}");
+                debug.split('(').next().unwrap_or_default().to_string()
+            }
+        };
+        (sql, outcome)
+    }
+
+    fn check(expected: &str, statements: &[&str]) {
+        let got: Vec<_> = statements.iter().map(|sql| lowered(sql)).collect();
+        let want: Vec<_> = statements
+            .iter()
+            .map(|sql| (*sql, expected.to_string()))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn the_exposed_name_of_a_table_is_its_last_part() {
+        check(
+            "Ok",
+            &[
+                "SELECT t.id FROM public.t",
+                "SELECT public.t.id FROM public.t",
+                "SELECT public.t.id FROM t",
+                "SELECT PUBLIC.T.ID FROM Public.t",
+                "SELECT a.t.id FROM a.t",
+                "SELECT x.id FROM public.t AS x",
+                "SELECT t.id FROM a.t",
+                "SELECT a.t.id, b.t.id FROM a.t, b.t",
+                "SELECT public.t.id FROM public.t ORDER BY public.t.id",
+                "SELECT t.id FROM public.t ORDER BY t.id",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_reference_that_names_no_from_entry_is_refused() {
+        check(
+            "MissingFromEntry",
+            &[
+                // Two parts were read and the third dropped: `id` answered as `nosuch`.
+                "SELECT t.id.nosuch FROM t",
+                "SELECT nosuch.id FROM t",
+                "SELECT b.t.id FROM a.t",
+                "SELECT public.x.id FROM public.t AS x",
+                "SELECT t.id FROM public.t AS x",
+                "SELECT id FROM t ORDER BY nosuch.id",
+                "SELECT id FROM a.t ORDER BY b.t.id",
+                "SELECT id FROM t ORDER BY t.id.id",
+            ],
+        );
+    }
+
+    #[test]
+    fn two_entries_of_one_exposed_name_make_it_ambiguous() {
+        check("AmbiguousTable", &["SELECT t.id FROM a.t, b.t"]);
+        check("AmbiguousColumn", &["SELECT id FROM a.t, b.t"]);
+        check(
+            "ColumnNotFound",
+            &[
+                "SELECT t.nosuch FROM public.t",
+                "SELECT public.t.nosuch FROM public.t",
+            ],
+        );
+    }
+}
