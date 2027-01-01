@@ -751,8 +751,8 @@ type ColIdent = (Option<String>, String);
 /// already-placed entry — so a FROM order that is already fully connected is
 /// reproduced unchanged. Returns the identity order when there are fewer than
 /// three entries, no WHERE clause, or a disconnected component remains (a
-/// genuine cross product). Reordering only ever helps: inner joins commute and
-/// column refs resolve by name, so a correct result never changes.
+/// genuine cross product). Inner joins commute and column refs resolve by name;
+/// [`lower_from`] keeps the written order for what `*` lists.
 fn comma_join_order(scopes: &[&Scope], where_clause: Option<&SqlExpr>) -> Vec<usize> {
     let n = scopes.len();
     if n < 3 {
@@ -1224,12 +1224,16 @@ fn lower_from(
         .ok_or_else(|| {
             FrontendError::Unsupported("internal: duplicate or out-of-range FROM index".into())
         })?;
+    // What `*` lists is in the order the entries are written in; the ordinals say
+    // where the chain has each column.
+    let mut written = vec![(first, scope.columns.len())];
     for idx in order_iter {
         let (right, right_scope) =
             lowered.get_mut(idx).and_then(Option::take).ok_or_else(|| {
                 FrontendError::Unsupported("internal: duplicate or out-of-range FROM index".into())
             })?;
         scope = scope.concat(&right_scope);
+        written.push((idx, right_scope.columns.len()));
         plan = LogicalNode::Join {
             left: Box::new(plan),
             right: Box::new(right),
@@ -1238,7 +1242,14 @@ fn lower_from(
             strategy: JoinStrategy::Auto,
         };
     }
-    Ok((plan, scope))
+    let mut columns = scope.columns.into_iter();
+    let mut entries: Vec<(usize, Vec<ScopeColumn>)> = written
+        .into_iter()
+        .map(|(idx, width)| (idx, columns.by_ref().take(width).collect()))
+        .collect();
+    entries.sort_by_key(|(idx, _)| *idx);
+    let columns = entries.into_iter().flat_map(|(_, entry)| entry).collect();
+    Ok((plan, Scope { columns }))
 }
 
 fn lower_table_with_joins(

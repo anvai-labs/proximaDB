@@ -130,3 +130,18 @@ fn more_names_than_columns_are_refused_everywhere() {
         assert_eq!(refusal(sql), Some("42P10"), "{sql}");
     }
 }
+
+#[test]
+fn a_star_lists_the_tables_as_written() {
+    // The chain is p, q, r: the written neighbours p and r share no key.
+    const FROM: &str = "FROM p, r, q WHERE p.p1 = q.q1 AND q.q2 = r.r2";
+    let written = [
+        ("p1", 0),
+        ("p2", 1),
+        ("r1", 4),
+        ("r2", 5),
+        ("q1", 2),
+        ("q2", 3),
+    ];
+    assert_eq!(outputs(&format!("SELECT * {FROM}")), named(&written));
+}
