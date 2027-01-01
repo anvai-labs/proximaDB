@@ -3,21 +3,12 @@
 
 use crate::proto::proximadb_v1::StorageEngine;
 use crate::services::operations::vectors::fed_collection::{FedCollection, prop};
-use crate::storage::persistence::write_ahead_log::set_global_catalog;
 
 const ENGINES: [StorageEngine; 3] = [
     StorageEngine::Sst,
     StorageEngine::Nova,
     StorageEngine::Helix,
 ];
-
-/// A collection of one engine, which a flush can find.
-async fn rows_of(engine: StorageEngine) -> anyhow::Result<FedCollection> {
-    let rows = FedCollection::of(engine).await?;
-    // A flush reads the collection from the process's catalog, as the server sets it.
-    set_global_catalog(rows.catalog.clone()).await;
-    Ok(rows)
-}
 
 /// What a read by id and a scan answer for the row's `c`.
 async fn read(rows: &FedCollection) -> anyhow::Result<[Option<String>; 2]> {
@@ -36,7 +27,7 @@ fn new_twice() -> [Option<String>; 2] {
 #[tokio::test]
 async fn an_unflushed_copy_is_read_over_an_older_flushed_one() -> anyhow::Result<()> {
     for engine in ENGINES {
-        let rows = rows_of(engine).await?;
+        let rows = FedCollection::of(engine).await?;
         rows.upsert("a", "old").await?;
         rows.service
             .force_flush_collection(&rows.collection)
@@ -52,7 +43,7 @@ async fn an_unflushed_copy_is_read_over_an_older_flushed_one() -> anyhow::Result
 async fn the_embedding_writer_writes_over_a_row_it_finds() -> anyhow::Result<()> {
     let mut refused = Vec::new();
     for engine in ENGINES {
-        let rows = rows_of(engine).await?;
+        let rows = FedCollection::of(engine).await?;
         rows.upsert("a", "old").await?;
         if let Err(error) = rows.embed("a", "new").await {
             refused.push(format!("{engine:?}: {error:#}"));
@@ -66,7 +57,7 @@ async fn the_embedding_writer_writes_over_a_row_it_finds() -> anyhow::Result<()>
 async fn an_embedded_row_is_read_over_an_older_unflushed_copy() -> anyhow::Result<()> {
     let mut wrong = Vec::new();
     for engine in ENGINES {
-        let rows = rows_of(engine).await?;
+        let rows = FedCollection::of(engine).await?;
         rows.upsert("a", "old").await?;
         let answered = match rows.embed("a", "new").await {
             Ok(()) => read(&rows).await?,

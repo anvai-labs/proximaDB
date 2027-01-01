@@ -105,6 +105,15 @@ struct ReadyEmbedIngestPayload {
 #[error("{0}")]
 pub struct RetryableRefusal(pub String);
 
+/// A shutdown that came while a refused write waited to be tried again. The batch is not
+/// acknowledged, so the queue delivers it again.
+#[derive(Debug, thiserror::Error)]
+#[error("drainer shutdown requested while a write waited to be tried again")]
+struct ShutdownRequested;
+
+const FIRST_RETRY_WAIT: Duration = Duration::from_millis(200);
+const LONGEST_RETRY_WAIT: Duration = Duration::from_secs(30);
+
 /// Insert path the drainer calls once embedding has populated vectors.
 /// Production wraps `UnifiedHandlers`; tests provide an in-memory mock.
 #[async_trait]
@@ -265,8 +274,12 @@ impl EmbeddingDrainer {
                             match poll_result {
                                 Ok(messages) if messages.is_empty() => continue,
                                 Ok(messages) => {
-                                    if let Err(error) = self.process_batch(&consumer, messages).await {
-                                        break Err(anyhow::anyhow!("drainer batch failed: {error:#}"));
+                                    match self.process_batch(&consumer, messages, &mut rx).await {
+                                        Ok(()) => {}
+                                        Err(error) if error.is::<ShutdownRequested>() => break Ok(()),
+                                        Err(error) => {
+                                            break Err(anyhow::anyhow!("drainer batch failed: {error:#}"));
+                                        }
                                     }
                                 }
                                 Err(error) => {
@@ -305,6 +318,7 @@ impl EmbeddingDrainer {
         &self,
         consumer: &proximadb_queue::Consumer,
         deliveries: Vec<proximadb_queue::Delivery>,
+        shutdown: &mut oneshot::Receiver<()>,
     ) -> anyhow::Result<()> {
         let delivery_ids: Vec<proximadb_queue::MessageId> = deliveries
             .iter()
@@ -393,7 +407,7 @@ impl EmbeddingDrainer {
                     group.push(ready);
                 }
             }
-            self.process_route_group(route, group).await?;
+            self.process_route_group(route, group, shutdown).await?;
         }
 
         if !delivery_ids.is_empty() {
@@ -410,6 +424,7 @@ impl EmbeddingDrainer {
         &self,
         route: EmbedRoute,
         group: Vec<ReadyEmbedIngestPayload>,
+        shutdown: &mut oneshot::Receiver<()>,
     ) -> anyhow::Result<()> {
         let mut batch_records = Vec::new();
         let mut payload_ranges = Vec::with_capacity(group.len());
@@ -503,12 +518,52 @@ impl EmbeddingDrainer {
                     target_precision,
                 })
                 .collect();
-            self.sink
-                .insert(&payload.target_collection, &payload.tenant_id, embedded)
-                .await
-                .map_err(|e| anyhow::anyhow!("drainer sink insert failed: {e}"))?;
+            self.insert_until_taken(payload, &ready.message_id, embedded, shutdown)
+                .await?;
         }
         Ok(())
+    }
+
+    /// Write `embedded`, and try again for as long as the refusal is one for now. Any other
+    /// failure ends the drainer.
+    async fn insert_until_taken(
+        &self,
+        payload: &EmbedIngestPayload,
+        message_id: &str,
+        embedded: Vec<EmbeddedRecord>,
+        shutdown: &mut oneshot::Receiver<()>,
+    ) -> anyhow::Result<()> {
+        let mut wait = FIRST_RETRY_WAIT;
+        loop {
+            let written = self
+                .sink
+                .insert(
+                    &payload.target_collection,
+                    &payload.tenant_id,
+                    embedded.clone(),
+                )
+                .await;
+            let error = match written {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            if !error.is::<RetryableRefusal>() {
+                return Err(anyhow::anyhow!(
+                    "drainer sink insert failed for message {message_id}: {error:#}"
+                ));
+            }
+            warn!(
+                message_id,
+                collection = %payload.target_collection,
+                error = %error,
+                "drainer: write refused for now; trying again in {wait:?}"
+            );
+            tokio::select! {
+                _ = &mut *shutdown => return Err(ShutdownRequested.into()),
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = (wait * 2).min(LONGEST_RETRY_WAIT);
+        }
     }
 
     async fn resolve_target_precision(
@@ -1211,8 +1266,9 @@ mod tests {
             Arc::new(RecordingSink::default()),
             EmbeddingDrainerConfig::default(),
         );
+        let (_shutdown, mut shutting_down) = oneshot::channel();
         let error = drainer
-            .process_batch(&consumer, deliveries)
+            .process_batch(&consumer, deliveries, &mut shutting_down)
             .await
             .expect_err("ACK without ownership must fail");
         assert!(

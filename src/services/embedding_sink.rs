@@ -18,7 +18,7 @@ use proximadb_data_model::ProximaValue;
 use proximadb_records::{EmbeddingCell, ProximaRecord, ProximaTreeNode};
 use proximadb_runtime::RecordOpsPort;
 
-use crate::services::embedding_drainer::{DrainerInsertSink, EmbeddedRecord};
+use crate::services::embedding_drainer::{DrainerInsertSink, EmbeddedRecord, RetryableRefusal};
 
 /// The sink the drainer writes to in the server.
 pub struct RecordUpsertSink {
@@ -100,23 +100,52 @@ impl DrainerInsertSink for RecordUpsertSink {
             .into_iter()
             .map(|r| project_embedded_record(r, tenant_id, now_ns))
             .collect();
+        // One batch may carry an id twice; a record write takes one copy of it.
+        let records = proximadb_records::newest_copies(records);
         let result = self
             .record_ops
             .upsert_record_batch(target_collection, records, Some(tenant_id))
             .await?;
         // The drainer acknowledges its queue only on Ok.
-        anyhow::ensure!(
-            result.success,
+        if result.success {
+            return Ok(());
+        }
+        let message = format!(
             "embedded write into '{target_collection}' failed: {}",
             result.errors.join("; ")
         );
-        Ok(())
+        Err(write_failure(result.error_code.as_deref(), message))
+    }
+}
+
+/// A write refused for the state the server is in now is marked to be tried again.
+fn write_failure(code: Option<&str>, message: String) -> anyhow::Error {
+    match code {
+        Some("WAL_BACKPRESSURE" | "WAL_LANE_REJECTED" | "LEASE_NOT_HELD") => {
+            RetryableRefusal(message).into()
+        }
+        _ => anyhow::anyhow!(message),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_refusal_for_now_is_marked_to_be_tried_again() {
+        for (code, again) in [
+            (Some("WAL_BACKPRESSURE"), true),
+            (Some("WAL_LANE_REJECTED"), true),
+            (Some("LEASE_NOT_HELD"), true),
+            (Some("NOT_FOUND"), false),
+            (Some("RECORD_INSERT_FAILED"), false),
+            (None, false),
+        ] {
+            let error = write_failure(code, "refused".to_string());
+            assert_eq!(error.is::<RetryableRefusal>(), again, "{code:?}");
+        }
+    }
 
     fn make_embedded(
         target_precision: Option<proximadb_records::EmbeddingScalarType>,

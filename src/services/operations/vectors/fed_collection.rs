@@ -85,6 +85,12 @@ impl FedCollection {
 
     async fn configured(config: CollectionConfig) -> anyhow::Result<Self> {
         let (service, root, catalog, collections) = create_test_service_with_catalog().await?;
+        // A flush reads the collection from the log's catalog, as the server sets it.
+        service
+            .write_ahead_log_manager()
+            .wal_context()
+            .set_catalog(catalog.clone())
+            .await;
         let config = CollectionConfig {
             name: "t".to_string(),
             dimension: 3,

@@ -644,6 +644,18 @@ fn admit_native_async(
         )));
     }
 
+    // The write happens after the 202, where an id it refuses cannot be answered.
+    let max = crate::services::operations::vectors::MAX_RECORD_ID_BYTES;
+    if let Some(record) = records
+        .iter()
+        .find(|record| record.oid.is_empty() || record.oid.len() > max)
+    {
+        return Err(ApiError::InvalidArgument(format!(
+            "a record id has 1 to {max} bytes; got one of {} bytes",
+            record.oid.len()
+        )));
+    }
+
     let embed_service = proximadb_embedding::EmbeddingService::try_global().ok_or_else(|| {
         ApiError::Internal("native embedding service is not initialized".to_string())
     })?;

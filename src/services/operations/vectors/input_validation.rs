@@ -11,6 +11,9 @@ use proximadb_records::{EmbeddingValues, ProximaRecord};
 
 use crate::proto::proximadb_v1::{Collection, CollectionConfig};
 
+/// The longest id a record write takes.
+pub(crate) const MAX_RECORD_ID_BYTES: usize = 256;
+
 /// Find the first non-finite value in an embedding (across precisions), if any,
 /// as `(dimension_index, value_as_f32)`.
 pub(crate) fn first_non_finite_embedding_value(values: &EmbeddingValues) -> Option<(usize, f32)> {
@@ -110,9 +113,9 @@ pub(crate) fn validate_records_for_insert(
                 ));
             }
 
-            if record.oid.len() > 256 {
+            if record.oid.len() > MAX_RECORD_ID_BYTES {
                 return Err(anyhow::anyhow!(
-                    "Record ID '{}' exceeds maximum length of 256 characters",
+                    "Record ID '{}' exceeds maximum length of {MAX_RECORD_ID_BYTES} characters",
                     record.oid
                 ));
             }
