@@ -59,6 +59,9 @@ The manifest of an engine is part of its log state (`WalContext`, TD-EMB-4):
 * The server never stops its manifest service, as before the change. A server that is restarted
   inside one process leaves the previous service's writer idle until the process ends.
 * With the feature `axis`, the AXIS index manager is kept for the whole process (TD-EMB-4).
+* A flush the size trigger started is waited for at `close`, for up to 90 s. At the bound `close`
+  keeps the folder, stays open and returns the names of the collections still flushing. A database
+  that is dropped without `close` then goes away all the same, and its runtime with it.
 * By reading, not run: a manifest write that fails at `close` is retried after it. `close` waits for
   one try (`drain_pending`); the segment that failed stays with the background worker, which tries it
   again for as long as the handle lives, also after the folder was given up. A database that opens the

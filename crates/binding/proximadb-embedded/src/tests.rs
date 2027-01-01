@@ -1617,65 +1617,38 @@ mod tests {
         reopened.close();
     }
 
+    /// `close` does not give the folder up while a flush the size trigger started runs; at
+    /// its bound it says which collections are flushing and stays open (TD-EMB-5).
     #[test]
-    fn close_writes_the_manifest_before_the_folder_is_given_up() {
+    fn close_waits_for_a_flush_in_flight_and_keeps_the_folder_past_its_bound() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let config = EmbeddedConfig::for_low_memory(temp_dir.path().to_string_lossy().as_ref());
         let db = EmbeddedProximaDB::new(config.clone()).expect("open");
-        db.create_collection("manifest_on_close_col", 4, None)
+        db.create_collection("flush_on_close_col", 4, None)
             .expect("create");
         let records = (0..3)
             .map(|i| make_test_record(&format!("r{i:02}"), 100 + i as i64))
             .collect();
-        db.insert_proxima_records("manifest_on_close_col", records)
+        db.insert_proxima_records("flush_on_close_col", records)
             .expect("insert");
-        // The handle outlives its close, and the worker that writes the manifest with it.
-        db.close();
+        let flush = db.wal_context.inline_flush_started("flushing");
 
-        // The manifest is written behind the writes, every 100 ms. Without the drain at
-        // close, the entry of the insert is still in the worker's batch here: the next open
-        // of the folder would make its manifest from an empty listing, start at LSN 1, and
-        // the segment the worker writes meanwhile would take the name of the one the replay
-        // of that open enters (TD-EMB-5).
-        let folder = temp_dir.path().join("manifest");
-        let segments: Vec<std::path::PathBuf> = std::fs::read_dir(&folder)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                let name = path
-                    .file_name()
-                    .map_or(String::new(), |name| name.to_string_lossy().into_owned());
-                name.starts_with("manifest_") && name.ends_with(".jsonl")
-            })
-            .collect();
-        let entries: usize = segments
-            .iter()
-            .filter_map(|path| std::fs::read_to_string(path).ok())
-            .map(|text| text.lines().filter(|line| !line.is_empty()).count())
-            .sum();
-        assert!(
-            entries >= 1,
-            "the entry of the insert is not in a segment on disk at close: {segments:?}"
-        );
+        let running = db.close_within(std::time::Duration::from_millis(300));
+        assert_eq!(running, ["flushing"], "the folder was given up");
 
-        // The next open of the folder reads that segment back and numbers after it.
-        let reopened = EmbeddedProximaDB::new(config).expect("reopen");
-        let next_lsn = reopened.runtime.block_on(async {
-            reopened
-                .wal_context
-                .manifest_service()
-                .expect("the manifest of the reopened database")
-                .lsn_allocator()
-                .current()
-                .await
+        std::thread::scope(|scope| {
+            let closing = scope.spawn(|| db.close());
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            assert!(!closing.is_finished(), "close returned during a flush");
+            drop(flush);
+            assert!(closing.join().expect("close").is_empty());
         });
-        assert!(
-            next_lsn >= 2,
-            "the manifest of the reopened database numbers from {next_lsn}, not after the \
-             segment it found"
-        );
+
+        let reopened = EmbeddedProximaDB::new(config).expect("reopen");
+        let rows = reopened
+            .scan_records("flush_on_close_col", None, 10)
+            .expect("scan");
+        assert_eq!(rows.0.len(), 3);
         reopened.close();
     }
 

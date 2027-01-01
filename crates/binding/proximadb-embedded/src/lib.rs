@@ -3175,7 +3175,10 @@ impl EmbeddedProximaDB {
     /// flush and policy save performed by [`Self::close`] remain best-effort.
     pub fn flush_and_close(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.flush()?;
-        self.close();
+        let running = self.close();
+        if !running.is_empty() {
+            return Err(format!("not closed, still flushing: {}", running.join(", ")).into());
+        }
         Ok(())
     }
 
@@ -3185,9 +3188,17 @@ impl EmbeddedProximaDB {
     /// log, and the next open for writing applies them.
     /// Use [`Self::flush_and_close`] to observe a vector flush failure before
     /// ownership is released. Repeated calls to `close` are harmless.
-    pub fn close(&self) {
+    ///
+    /// A flush that the size trigger started is waited for, for up to 90 s. If one is still
+    /// running then, the folder is NOT given up and the database stays open: the names of
+    /// those collections are returned, and `close` can be called again. Empty: closed.
+    pub fn close(&self) -> Vec<String> {
+        self.close_within(std::time::Duration::from_secs(90))
+    }
+
+    fn close_within(&self, timeout: std::time::Duration) -> Vec<String> {
         if self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return;
+            return Vec::new();
         }
         // Persist RL planner policy if enabled
         if let Some(ref policy_path) = self.rl_policy_path
@@ -3217,20 +3228,28 @@ impl EmbeddedProximaDB {
         self.flush_graph_wals();
 
         // A flush the size trigger started writes on its own task, and the manifest is
-        // written behind the writes, every 100 ms. Both are waited for (the flush for up to
-        // 90 s, as at a server's shutdown) before the folder is given up: the next open makes
-        // the manifest of that folder from the segments it finds, and numbers after them
-        // (TD-EMB-5). A segment that landed after that listing would take the name of one
-        // the new manifest writes, and that open would fail. The handle may outlive this
-        // call, and the worker that writes the manifest with it.
-        self.runtime.block_on(
-            self.wal_context
-                .settle_background_writes(std::time::Duration::from_secs(90)),
-        );
+        // written behind the writes, every 100 ms. Both are waited for before the folder is
+        // given up: the next open makes the manifest of that folder from the segments it
+        // finds, and numbers after them (TD-EMB-5). A segment that landed after that listing
+        // would take the name of one the new manifest writes, and that open would fail.
+        // The handle may outlive this call, and the worker that writes the manifest with it.
+        let running = self
+            .runtime
+            .block_on(self.wal_context.settle_background_writes(timeout));
+        if !running.is_empty() {
+            tracing::error!(
+                collections = ?running,
+                "EMBEDDED: not closed, a flush of these collections is still running"
+            );
+            self.closed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            return running;
+        }
 
         self.release_coordination();
 
         tracing::info!("🛑 EMBEDDED: Database closed");
+        Vec::new()
     }
 
     fn release_coordination(&self) {
@@ -6396,6 +6415,8 @@ impl Drop for EmbeddedProximaDB {
             self.release_coordination();
             return;
         }
+        // At the bound the database goes away all the same: its runtime, and the flush
+        // with it, is dropped next. `close` has logged the collections.
         self.close();
     }
 }

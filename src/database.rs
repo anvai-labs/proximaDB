@@ -1322,11 +1322,10 @@ impl ProximaDB {
         // materialize takes tens of seconds (measured 43.9s at 884k entries)
         // and must complete + rename into place before teardown; killing it
         // strands a __flush/ staging file that startup cleanup deletes.
+        // The context is taken out of the lock: no guard is held across the wait.
         let stragglers = self
-            .storage
-            .read()
-            .await
             .wal_context()
+            .await
             .drain_inline_flushes(std::time::Duration::from_secs(90))
             .await;
         if stragglers > 0 {

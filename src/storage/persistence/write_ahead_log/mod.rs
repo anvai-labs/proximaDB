@@ -996,7 +996,8 @@ pub struct WalContext {
     /// Which manager of the engine handles which collection.
     registry: std::sync::OnceLock<WriteAheadLogManagerRegistry>,
     /// Materializations the size trigger started and nobody has waited for yet (TD-FLUSH-4).
-    inline_flushes_in_flight: std::sync::atomic::AtomicUsize,
+    /// One entry, the collection's id, for each of them.
+    inline_flushes_in_flight: std::sync::Mutex<Vec<String>>,
     /// The manifest of this engine's log folder (TD-EMB-5): it says which batch files were
     /// written to the collections' storage, or rolled back, and must not be written again.
     /// It holds no rows. The open of the engine makes it, once.
@@ -1026,12 +1027,7 @@ impl std::fmt::Debug for WalContext {
                     .map(|slot| slot.is_some())
                     .unwrap_or(false),
             )
-            .field(
-                "inline_flushes_in_flight",
-                &self
-                    .inline_flushes_in_flight
-                    .load(std::sync::atomic::Ordering::Acquire),
-            )
+            .field("inline_flushes_in_flight", &self.inline_flushes_running())
             .finish()
     }
 }
@@ -1043,13 +1039,17 @@ impl Default for WalContext {
 }
 
 /// The guard of one inline flush in flight (TD-FLUSH-4).
-struct InlineFlushCount<'a>(&'a WalContext);
+pub struct InlineFlush<'a> {
+    context: &'a WalContext,
+    collection_id: String,
+}
 
-impl Drop for InlineFlushCount<'_> {
+impl Drop for InlineFlush<'_> {
     fn drop(&mut self) {
-        self.0
-            .inline_flushes_in_flight
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        let mut running = self.context.inline_flush_list();
+        if let Some(mine) = running.iter().position(|id| *id == self.collection_id) {
+            running.swap_remove(mine);
+        }
     }
 }
 
@@ -1060,7 +1060,7 @@ impl WalContext {
             catalog: tokio::sync::RwLock::new(None),
             write_buffer: std::sync::OnceLock::new(),
             registry: std::sync::OnceLock::new(),
-            inline_flushes_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            inline_flushes_in_flight: std::sync::Mutex::default(),
             manifest: std::sync::RwLock::new(None),
             manifest_opening: tokio::sync::Mutex::new(()),
         }
@@ -1169,9 +1169,7 @@ impl WalContext {
     pub async fn drain_inline_flushes(&self, timeout: std::time::Duration) -> usize {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let inflight = self
-                .inline_flushes_in_flight
-                .load(std::sync::atomic::Ordering::Acquire);
+            let inflight = self.inline_flush_list().len();
             if inflight == 0 {
                 return 0;
             }
@@ -1189,18 +1187,36 @@ impl WalContext {
     /// Returns when what this engine writes behind its writes is on disk, so that its
     /// folder can be given up (TD-EMB-5): the materializations the size trigger started,
     /// for at most `timeout`, and then the manifest's queued entries.
-    pub async fn settle_background_writes(&self, timeout: std::time::Duration) {
+    ///
+    /// Returns the collections whose materialization is still running at `timeout`; when
+    /// there are any, the folder must not be given up.
+    #[must_use]
+    pub async fn settle_background_writes(&self, timeout: std::time::Duration) -> Vec<String> {
         self.drain_inline_flushes(timeout).await;
         if let Some(manifest) = self.manifest_service() {
             manifest.drain_pending().await;
         }
+        self.inline_flushes_running()
+    }
+
+    /// The collections with a materialization the size trigger started and that has not ended.
+    pub fn inline_flushes_running(&self) -> Vec<String> {
+        self.inline_flush_list().clone()
+    }
+
+    fn inline_flush_list(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.inline_flushes_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Counts one materialization the size trigger started, until the guard is dropped.
-    fn inline_flush_started(&self) -> InlineFlushCount<'_> {
-        self.inline_flushes_in_flight
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        InlineFlushCount(self)
+    pub fn inline_flush_started(&self, collection_id: &str) -> InlineFlush<'_> {
+        self.inline_flush_list().push(collection_id.to_string());
+        InlineFlush {
+            context: self,
+            collection_id: collection_id.to_string(),
+        }
     }
 
     /// ADR-069 D2 inline size-trigger: fire-and-forget a `materialize_collection` for the
@@ -1217,7 +1233,7 @@ impl WalContext {
         use crate::storage::flush_materializer::materialize_collection_if_idle;
 
         tokio::spawn(async move {
-            let _ticket = context.inline_flush_started();
+            let _ticket = context.inline_flush_started(&collection_id);
 
             let Some(write_buffer) = context.write_buffer() else {
                 return;
@@ -4033,7 +4049,7 @@ mod inline_flush_drain_tests {
             0,
             "idle drain is immediate"
         );
-        let ticket = context.inline_flush_started();
+        let ticket = context.inline_flush_started("c");
         assert_eq!(
             context
                 .drain_inline_flushes(std::time::Duration::from_millis(300))
@@ -5207,19 +5223,57 @@ mod freshest_unflushed_tests {
 #[cfg(test)]
 mod settle_tests {
     use super::*;
+    use manifest::{GlobalManifestService, GlobalManifestServiceConfig};
 
     /// A folder is not given up while a materialization the size trigger started still
     /// writes into it (TD-EMB-5).
     #[tokio::test]
     async fn settling_waits_for_a_materialization_in_flight() {
-        let context = Arc::new(WalContext::new());
-        let in_flight = context.inline_flush_started();
-        let settling = context.settle_background_writes(std::time::Duration::from_secs(30));
-        tokio::pin!(settling);
-        let early =
-            tokio::time::timeout(std::time::Duration::from_millis(500), &mut settling).await;
-        assert!(early.is_err(), "settled with a materialization in flight");
+        let context = WalContext::new();
+        let in_flight = context.inline_flush_started("c");
+        let bound = std::time::Duration::from_millis(300);
+        assert_eq!(context.settle_background_writes(bound).await, ["c"]);
         drop(in_flight);
-        settling.await;
+        assert!(context.settle_background_writes(bound).await.is_empty());
+    }
+
+    /// The manifest's queued entries are written before the folder is given up (TD-EMB-5).
+    /// The worker's next tick is an hour away, so only settling can write them.
+    #[tokio::test]
+    async fn settling_writes_the_manifest_entries_still_queued() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let manifest = GlobalManifestService::new(
+            GlobalManifestServiceConfig {
+                batch_interval_ms: 3_600_000,
+                ..Default::default()
+            },
+            Arc::new(
+                crate::storage::persistence::filesystem::FilesystemFactory::create(
+                    Default::default(),
+                )
+                .await?,
+            ),
+            format!("file://{}/wal", home.path().display()),
+        )
+        .await?;
+        // The first tick of an interval is at once; let the worker take it.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        manifest
+            .append_async(manifest_contract_tests::active_entry(0))
+            .await?;
+        let context = WalContext::new();
+        *context.manifest.write().expect("slot") = Some(Arc::clone(&manifest));
+
+        let running = context
+            .settle_background_writes(std::time::Duration::from_secs(30))
+            .await;
+
+        assert!(running.is_empty());
+        let segments = std::fs::read_dir(home.path().join("wal"))
+            .into_iter()
+            .flatten()
+            .count();
+        assert!(segments >= 1, "the queued entry is not on disk");
+        Ok(())
     }
 }

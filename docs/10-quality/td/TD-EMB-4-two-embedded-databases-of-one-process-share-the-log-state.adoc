@@ -68,3 +68,8 @@ The server sets the three once at boot, so its restart suites run with the chang
   `set_sst_axis_manager`), with the feature `axis`.
 * The engines that flush are kept for the whole process too, and the embedded library's are given
   no log state: TD-EMB-8.
+* By reading: `WalContext` and the pool of managers it holds refer to each other strongly
+  (`get_manager_for_collection`, which no production code calls); the first caller would keep the
+  context alive after `close`.
+* By reading: `MetadataWriteAheadLog` makes a private log state with no catalog and no manifest;
+  nothing calls it.

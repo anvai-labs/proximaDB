@@ -37,7 +37,9 @@ rows apart. Before, what the first acknowledged after the second was opened was 
 folder at the next start: the catalog, the log managers, the write buffer and the manifest of the
 log files were kept for the whole process, and every open replaced them. Each database has its own
 now (TD-EMB-4, TD-EMB-5).
-`close()` also waits for a flush that the size trigger started (up to 90 s). By reading, the engines
+`close()` also waits for a flush that the size trigger started. If one is still running after 90 s, the
+database stays open and keeps its folder: `close()` returns the collections still flushing (the Python
+package raises them) and can be called again. By reading, the engines
 that flush are still shared by the process and are given no database's catalog (TD-EMB-8).
 
 **Known limit:** on an S3-compatible store that does not enforce conditional writes, such
