@@ -1261,7 +1261,7 @@ fn lower_table_factor(
         TableFactor::Table { args: Some(_), .. } => {
             Err(FrontendError::Unsupported("table-valued function".into()))
         }
-        TableFactor::Table { name, alias, .. } => {
+        TableFactor::Table { name, .. } => {
             let table_name = table_text(name)?;
             let schema = catalog
                 .lookup_table(&table_name)
@@ -3719,14 +3719,13 @@ impl Scope {
             }),
             [] => {
                 // Above a projection no entry has a name; there the column is what is missing.
-                let mut entries = self
-                    .columns
+                let mut entries = named
                     .iter()
                     .filter(|c| !c.table.is_empty() && !c.table.starts_with('\u{1}'))
                     .peekable();
-                let unknown = entries.peek().is_some()
-                    && !entries.any(|c| c.table.eq_ignore_ascii_case(table))
-                    || schema.is_some() && named.is_empty();
+                // A written schema leaves no such doubt: only its entries can be meant.
+                let unknown = (entries.peek().is_some() || schema.is_some())
+                    && !entries.any(|c| c.table.eq_ignore_ascii_case(table));
                 Err(if unknown {
                     FrontendError::MissingFromEntry(table.to_string())
                 } else {
@@ -6218,7 +6217,7 @@ mod column_reference_parts {
 
     fn catalog() -> InMemoryCatalog {
         let mut c = InMemoryCatalog::new();
-        for name in ["t", "public.t", "a.t", "b.t"] {
+        for name in ["t", "public.t", "a.t", "b.t", "b.u"] {
             c.register(
                 name,
                 RelationalSchema::new(vec![ColumnInfo::new("id", ProximaType::Int64, false)]),
@@ -6276,6 +6275,8 @@ mod column_reference_parts {
                 "SELECT t.id.nosuch FROM t",
                 "SELECT nosuch.id FROM t",
                 "SELECT b.t.id FROM a.t",
+                // The schema has an entry and so has the table, but not the two together.
+                "SELECT a.u.id FROM a.t, b.u",
                 "SELECT public.x.id FROM public.t AS x",
                 "SELECT t.id FROM public.t AS x",
                 "SELECT id FROM t ORDER BY nosuch.id",

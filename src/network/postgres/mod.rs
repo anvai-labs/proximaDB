@@ -13,11 +13,12 @@ pub mod describe;
 /// A `SELECT` on a table made with `USING DOCUMENT`: its WHERE, ORDER BY, LIMIT and OFFSET
 /// as the executor reads them.
 mod document_select;
+/// PostgreSQL Protocol v3.0 message parsing and encoding
+mod observability_select;
 /// PostgreSQL's parameter-type inference for a Parse that leaves a `$N`
 /// parameter's type open (the ParameterDescription OIDs drivers encode by).
 mod param_inference;
 pub mod pgvector_params;
-/// PostgreSQL Protocol v3.0 message parsing and encoding
 pub mod protocol;
 /// Bridge to the new relational pipeline (algebra → planner →
 /// executor → engine). Opt-in via PROXIMADB_PGWIRE_RELATIONAL_PIPELINE.

@@ -18,6 +18,9 @@ use row_batch::RowBatch;
 
 use legacy_select::{LegacySelect, LegacySelectUnsupported};
 
+use super::observability_select::{
+    ObservabilityKind, ObservabilityRelation, observability_relation,
+};
 use super::relational_pipeline::WireProjection;
 
 use std::collections::HashMap;
@@ -1946,6 +1949,8 @@ enum SelectSource {
     Tables,
     /// A collection of the DocumentService, by its key there.
     Documents(Arc<crate::storage::document::DocumentService>, String),
+    /// A log or metric namespace of the session's tenant.
+    Observability(Arc<ObservabilityService>, ObservabilityRelation),
     /// What cannot be read: `<SQLSTATE>: <message>`.
     Refused(String),
 }
@@ -4766,6 +4771,18 @@ impl PostgresProtocol {
                         .execute_document_query(&service, &key, legacy_sql)
                         .await;
                 }
+                Ok(SelectSource::Observability(service, relation)) => {
+                    return match relation.kind {
+                        ObservabilityKind::Log => {
+                            self.execute_log_query(&service, &relation.key, legacy_sql)
+                                .await
+                        }
+                        ObservabilityKind::Metric => {
+                            self.execute_metric_query(&service, &relation.key, legacy_sql)
+                                .await
+                        }
+                    };
+                }
                 Ok(SelectSource::Refused(error)) => {
                     return self.send_relational_error(&error).await;
                 }
@@ -6257,6 +6274,275 @@ impl PostgresProtocol {
             || table.starts_with("document_")
     }
 
+    /// The lines of a log namespace, as the rows of `SELECT … FROM log_<ns>`.
+    async fn execute_log_query(
+        &mut self,
+        obs_service: &ObservabilityService,
+        namespace: &str,
+        query: &str,
+    ) -> Result<()> {
+        use crate::observability::LogQueryParams;
+
+        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let one_hour_ns = 3_600_000_000_000_i64;
+
+        // Extract time range from WHERE clause
+        let (start_time, end_time) = self.extract_time_range(query, now_ns, one_hour_ns);
+        let limit = self.extract_limit(query).unwrap_or(100) as u32;
+
+        // Extract severity filter
+        let severities = self.extract_severity_filter(query);
+
+        // Extract service filter
+        let services = self.extract_service_filter(query);
+
+        let params = LogQueryParams {
+            start_time_ns: start_time,
+            end_time_ns: end_time,
+            query: None,
+            severities,
+            services,
+            sources: Vec::new(),
+            limit,
+            cursor: None,
+        };
+
+        match obs_service.query_logs(namespace, params).await {
+            Ok(result) => {
+                let fields = vec![
+                    FieldDescription::new("timestamp", PgType::Timestamptz),
+                    FieldDescription::new("severity", PgType::Text),
+                    FieldDescription::new("message", PgType::Text),
+                    FieldDescription::new("service", PgType::Text),
+                    FieldDescription::new("source", PgType::Text),
+                ];
+                self.send_row_description(&fields).await?;
+
+                let mut count = 0;
+                for log in result.logs {
+                    let ts = chrono::DateTime::from_timestamp_nanos(log.timestamp_ns)
+                        .format("%Y-%m-%d %H:%M:%S%.6f")
+                        .to_string();
+                    let severity = self.severity_to_string(log.severity);
+                    let message = log.message;
+                    let service = log.service.unwrap_or_default();
+                    let source = log.source.unwrap_or_default();
+
+                    self.send_data_row(&[&ts, &severity, &message, &service, &source])
+                        .await?;
+                    count += 1;
+                }
+
+                self.send_command_complete(&format!("SELECT {}", count))
+                    .await
+            }
+            Err(e) => {
+                warn!("Log query error: {}", e);
+                self.send_empty_result().await
+            }
+        }
+    }
+
+    /// The points of a metric namespace, as the rows of `SELECT … FROM metric_<ns>`.
+    async fn execute_metric_query(
+        &mut self,
+        obs_service: &ObservabilityService,
+        namespace: &str,
+        query: &str,
+    ) -> Result<()> {
+        use crate::observability::MetricAggParams;
+
+        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let one_hour_ns = 3_600_000_000_000_i64;
+
+        let (start_time, end_time) = self.extract_time_range(query, now_ns, one_hour_ns);
+
+        // Extract metric name from WHERE clause
+        let metric_name = self
+            .extract_metric_name(query)
+            .unwrap_or_else(|| "*".to_string());
+
+        // Detect aggregation function
+        let aggregation = self.detect_aggregation(query);
+
+        let params = MetricAggParams {
+            metric_name,
+            start_time_ns: start_time,
+            end_time_ns: end_time,
+            aggregation,
+            step_seconds: 60,
+            label_filters: std::collections::HashMap::new(),
+            group_by: Vec::new(),
+        };
+
+        match obs_service.aggregate_metrics(namespace, params).await {
+            Ok(result) => {
+                let fields = vec![
+                    FieldDescription::new("timestamp", PgType::Timestamptz),
+                    FieldDescription::new("value", PgType::Float8),
+                    FieldDescription::new("labels", PgType::Jsonb),
+                ];
+                self.send_row_description(&fields).await?;
+
+                let mut count = 0;
+                for series in result.series {
+                    let labels =
+                        serde_json::to_string(&series.labels).unwrap_or_else(|_| "{}".to_string());
+                    for point in series.points {
+                        let ts = chrono::DateTime::from_timestamp_nanos(point.timestamp_ns)
+                            .format("%Y-%m-%d %H:%M:%S%.6f")
+                            .to_string();
+                        let value = format!("{:.6}", point.value);
+
+                        self.send_data_row(&[&ts, &value, &labels]).await?;
+                        count += 1;
+                    }
+                }
+
+                self.send_command_complete(&format!("SELECT {}", count))
+                    .await
+            }
+            Err(e) => {
+                warn!("Metric query error: {}", e);
+                self.send_empty_result().await
+            }
+        }
+    }
+
+    /// Extract time range from WHERE clause
+    fn extract_time_range(
+        &self,
+        query: &str,
+        default_start: i64,
+        default_range: i64,
+    ) -> (i64, i64) {
+        // Look for BETWEEN ... AND ...
+        if let Some(_between_pos) = find_ascii_ci(query, "BETWEEN") {
+            // Complex parsing - for now use defaults
+            return (default_start - default_range, default_start);
+        }
+
+        // Look for timestamp > 'value' or timestamp >= 'value'
+        // For now, use last hour as default
+        (default_start - default_range, default_start)
+    }
+
+    /// Extract LIMIT value from query
+    fn extract_limit(&self, query: &str) -> Option<usize> {
+        let limit_pos = find_ascii_ci(query, "LIMIT ")?;
+        let after_limit = &query[limit_pos + 6..];
+        let limit_end = after_limit
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after_limit.len());
+        after_limit[..limit_end].trim().parse().ok()
+    }
+
+    /// Extract severity filter from query
+    fn extract_severity_filter(&self, query: &str) -> Vec<crate::proto::proximadb_v1::Severity> {
+        use crate::proto::proximadb_v1::Severity;
+
+        let upper = query.to_uppercase();
+        let mut severities = Vec::new();
+
+        if upper.contains("SEVERITY") {
+            if upper.contains("'ERROR'") || upper.contains("ERROR") && upper.contains(">=") {
+                severities.push(Severity::Error);
+                severities.push(Severity::Fatal);
+            } else if upper.contains("'WARN'") || upper.contains("'WARNING'") {
+                severities.push(Severity::Warn);
+            } else if upper.contains("'INFO'") {
+                severities.push(Severity::Info);
+            } else if upper.contains("'DEBUG'") {
+                severities.push(Severity::Debug);
+            }
+        }
+
+        severities
+    }
+
+    /// Extract service filter from query
+    fn extract_service_filter(&self, query: &str) -> Vec<String> {
+        let mut services = Vec::new();
+
+        if let Some(service_pos) = find_ascii_ci(query, "SERVICE") {
+            let after = &query[service_pos..];
+            // Look for = 'value' pattern
+            if let Some(eq_pos) = after.find('=') {
+                let value_start = after[eq_pos + 1..].trim();
+                if value_start.starts_with('\'')
+                    && let Some(end) = value_start[1..].find('\'')
+                {
+                    services.push(value_start[1..end + 1].to_string());
+                }
+            }
+        }
+
+        services
+    }
+
+    /// Convert severity int to string
+    fn severity_to_string(&self, severity: i32) -> String {
+        use crate::proto::proximadb_v1::Severity;
+        match Severity::try_from(severity) {
+            Ok(Severity::Trace) => "TRACE".to_string(),
+            Ok(Severity::Debug) => "DEBUG".to_string(),
+            Ok(Severity::Info) => "INFO".to_string(),
+            Ok(Severity::Warn) => "WARN".to_string(),
+            Ok(Severity::Error) => "ERROR".to_string(),
+            Ok(Severity::Fatal) => "FATAL".to_string(),
+            _ => "INFO".to_string(),
+        }
+    }
+
+    /// Extract metric name from WHERE clause
+    fn extract_metric_name(&self, query: &str) -> Option<String> {
+        if let Some(name_pos) = find_ascii_ci(query, "METRIC_NAME") {
+            let after = &query[name_pos..];
+            if let Some(eq_pos) = after.find('=') {
+                let value_start = after[eq_pos + 1..].trim();
+                if value_start.starts_with('\'')
+                    && let Some(end) = value_start[1..].find('\'')
+                {
+                    return Some(value_start[1..end + 1].to_string());
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Detect aggregation function from query
+    fn detect_aggregation(&self, query: &str) -> crate::observability::MetricAggregation {
+        use crate::observability::MetricAggregation;
+
+        let upper = query.to_uppercase();
+
+        if upper.contains("AVG(") || upper.contains("AVERAGE(") {
+            MetricAggregation::Avg
+        } else if upper.contains("SUM(") {
+            MetricAggregation::Sum
+        } else if upper.contains("MIN(") {
+            MetricAggregation::Min
+        } else if upper.contains("MAX(") {
+            MetricAggregation::Max
+        } else if upper.contains("COUNT(") {
+            MetricAggregation::Count
+        } else if upper.contains("P99(") || upper.contains("PERCENTILE_99(") {
+            MetricAggregation::P99
+        } else if upper.contains("P95(") || upper.contains("PERCENTILE_95(") {
+            MetricAggregation::P95
+        } else if upper.contains("P90(") || upper.contains("PERCENTILE_90(") {
+            MetricAggregation::P90
+        } else if upper.contains("P50(")
+            || upper.contains("PERCENTILE_50(")
+            || upper.contains("MEDIAN(")
+        {
+            MetricAggregation::P50
+        } else {
+            MetricAggregation::Avg
+        }
+    }
+
     /// Where a SELECT that the relational pipeline declined has its relations: each is one
     /// the catalog knows, or the DocumentService holds the one collection it reads.
     async fn select_source(&self, sql: &str) -> Result<SelectSource> {
@@ -6279,7 +6565,16 @@ impl PostgresProtocol {
             if dml_service.table_exists(&name, tenant).await? {
                 continue;
             }
-            return Ok(match self.document_collection(&name, false).await? {
+            let documents = self.document_collection(&name, false).await?;
+            if documents.is_none()
+                && relations.len() == 1
+                && let Some(service) = &self.observability_service
+                && let Some(relation) =
+                    observability_relation(service, tenant.unwrap_or_default(), &name).await?
+            {
+                return Ok(SelectSource::Observability(service.clone(), relation));
+            }
+            return Ok(match documents {
                 None => SelectSource::Refused(format!(
                     "42P01: relation \"{}\" does not exist",
                     shown_relation(&name)
@@ -8272,7 +8567,9 @@ impl PostgresProtocol {
         match self.select_source(query).await {
             Ok(SelectSource::Tables) => {}
             Ok(SelectSource::Refused(error)) => return DescribedShape::Declined(error),
-            Ok(SelectSource::Documents(..)) | Err(_) => return DescribedShape::Unknown,
+            Ok(SelectSource::Documents(..) | SelectSource::Observability(..)) | Err(_) => {
+                return DescribedShape::Unknown;
+            }
         }
         let legacy = match LegacySelect::parse(query) {
             Ok(legacy) => legacy,

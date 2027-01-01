@@ -59,21 +59,52 @@ async fn the_beginning_of_a_name_means_nothing() {
     );
     assert_eq!(code(sql).await.as_deref(), Some("42P01"), "{sql}");
 
-    // Log lines written by REST are not the rows of a table `log_app`.
+    // `log_<ns>` and `metric_<ns>`: the catalog's table first, else the namespace of the
+    // session's own tenant. REST writes to the default tenant; the session's is `proximadb`.
     let (http, url) = server.rest_client().expect("REST client");
     let namespaces = format!("{url}/api/v2/observability/namespaces");
-    for (path, body) in [
-        (namespaces.clone(), serde_json::json!({ "name": "app" })),
-        (
-            format!("{namespaces}/app/logs"),
-            serde_json::json!({ "message": "a line", "severity": "info" }),
-        ),
+    let write_line = |tenant: Option<&'static str>, namespace: &'static str| {
+        let (http, namespaces) = (http.clone(), namespaces.clone());
+        async move {
+            for (path, body) in [
+                (namespaces.clone(), serde_json::json!({ "name": namespace })),
+                (
+                    format!("{namespaces}/{namespace}/logs"),
+                    serde_json::json!({ "message": "a line", "severity": "info" }),
+                ),
+            ] {
+                let mut request = http.post(&path).json(&body);
+                if let Some(tenant) = tenant {
+                    request = request.header("x-tenant-id", tenant);
+                }
+                let answer = request.send().await.expect("REST");
+                assert!(answer.status().is_success(), "{path}: {}", answer.status());
+            }
+        }
+    };
+    write_line(None, "theirs").await;
+    write_line(Some("proximadb"), "app").await;
+    for sql in [
+        "SELECT * FROM log_theirs",
+        "SELECT * FROM log_never_written",
+        "SELECT * FROM metric_never_written",
     ] {
-        let answer = http.post(&path).json(&body).send().await.expect("REST");
-        assert!(answer.status().is_success(), "{path}: {}", answer.status());
+        assert_eq!(code(sql).await.as_deref(), Some("42P01"), "{sql}");
+    }
+    for sql in ["SELECT * FROM log_app", "SELECT * FROM public.log_app"] {
+        let rows = pg_server::rows(&client, sql).await;
+        assert_eq!(rows.len(), 1, "{sql}: {rows:?}");
+        assert_eq!(rows[0][2], "a line", "{sql}");
+    }
+    // A table of that name wins over the namespace.
+    for sql in [
+        "CREATE TABLE log_app (id INT PRIMARY KEY)",
+        "INSERT INTO log_app VALUES (7)",
+    ] {
+        client.simple_query(sql).await.expect(sql);
     }
     let sql = "SELECT * FROM log_app";
-    assert_eq!(code(sql).await.as_deref(), Some("42P01"), "{sql}");
+    assert_eq!(pg_server::rows(&client, sql).await, [["7"]], "{sql}");
 
     // A document collection is read by its own name.
     client
