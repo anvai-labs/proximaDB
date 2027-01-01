@@ -782,21 +782,6 @@ async fn a_damaged_shared_log_stops_the_start() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The batch files of the vector log below `folder`.
-fn batch_files(folder: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            files.extend(batch_files(&path));
-        } else if path.extension().is_some_and(|ext| ext == "bcwal") {
-            files.push(path);
-        }
-    }
-    files.sort();
-    files
-}
-
 /// The ids of `ids` that the server answers for.
 async fn held(http: &Client, base: &str, ids: &[&str]) -> anyhow::Result<Vec<String>> {
     let mut held = Vec::new();
@@ -839,13 +824,13 @@ async fn two_data_directories_given_one_manifest_location_keep_their_own_rows() 
     }
     one.crash()?;
     two.crash()?;
-    let others = batch_files(second.path());
+    let others = batch_files(second.path())?;
     assert!(!others.is_empty(), "the second server wrote no batch file");
 
     let all = ["a1", "b1", "b2"];
     let one = ServerProcess::start(&first.root, &first.data, &first.config).await?;
     assert_eq!(held(&http, &one.base_url, &all).await?, ["a1"]);
-    assert_eq!(batch_files(second.path()), others, "the other's log files");
+    assert_eq!(batch_files(second.path())?, others, "the other's log files");
     let two = ServerProcess::start(&second.root, &second.data, &second.config).await?;
     assert_eq!(held(&http, &two.base_url, &all).await?, ["b1", "b2"]);
     one.crash()?;
@@ -873,7 +858,7 @@ async fn a_start_with_a_changed_local_wal_directory_reads_the_old_log_files() ->
     insert_batch(&http, &server.base_url, "mine", 0, &[record]).await?;
     manifest_written().await;
     server.crash()?;
-    assert!(!batch_files(&sandbox.path().join("wal_before")).is_empty());
+    assert!(!batch_files(&sandbox.path().join("wal_before"))?.is_empty());
 
     wal_dir("wal_after")?;
     let server = ServerProcess::start(&sandbox.root, &sandbox.data, &sandbox.config).await?;
