@@ -184,6 +184,8 @@ enum AppendRequest {
 struct PendingSegment {
     url: String,
     content: Vec<u8>,
+    /// The entries in it, by LSN and batch.
+    holds: Vec<(u64, String)>,
     waiting: Vec<tokio::sync::oneshot::Sender<Result<()>>>,
 }
 
@@ -357,6 +359,15 @@ impl GlobalManifestService {
         entries.insert(at, entry.clone());
     }
 
+    /// Take out of memory the entries that no segment will hold.
+    async fn forget(&self, refused: &[(u64, String)]) {
+        self.entries.write().await.retain(|held| {
+            !refused
+                .iter()
+                .any(|(lsn, batch)| *lsn == held.global_lsn && *batch == held.batch_id)
+        });
+    }
+
     /// Write the batch as one segment, after those that could not be written
     /// before. What fails is kept and written again; only a caller that waits
     /// for its entry learns of the failure at once.
@@ -376,6 +387,10 @@ impl GlobalManifestService {
                 Ok(content) => backlog.segments.push_back(PendingSegment {
                     url: manifest_segment_url(&self.wal_base_url, min_lsn, max_lsn),
                     content,
+                    holds: entries
+                        .iter()
+                        .map(|entry| (entry.global_lsn, entry.batch_id.clone()))
+                        .collect(),
                     waiting,
                 }),
                 Err(error) => {
@@ -394,8 +409,12 @@ impl GlobalManifestService {
                     backlog.failures = 0;
                     backlog.retry_at = None;
                 }
-                // No later try can end otherwise.
-                Err(error) if error.is::<SegmentTaken>() => error!("{error}"),
+                // No later try can end otherwise. What is in no segment is not shown:
+                // a later status update would write it into the other writer's manifest.
+                Err(error) if error.is::<SegmentTaken>() => {
+                    error!("{error}");
+                    self.forget(&segment.holds).await;
+                }
                 Err(error) => {
                     error!(
                         "{} WAL manifest segment(s) wait to be written: {error:#}",
@@ -458,8 +477,10 @@ impl GlobalManifestService {
                     .with_context(|| format!("cannot write the WAL manifest segment {url}"));
             }
         }
-        // Best-effort sync (no-op for cloud storage)
-        let _ = fs.sync_file(url).await;
+        // A no-op on object stores. A failure leaves the segment to be written again.
+        fs.sync_file(url)
+            .await
+            .with_context(|| format!("cannot sync the WAL manifest segment {url}"))?;
         Ok(())
     }
 
@@ -888,7 +909,9 @@ impl GlobalManifestService {
             .await
             .context("Failed to rewrite global manifest")?;
 
-        let _ = fs.sync_file(&url).await;
+        fs.sync_file(&url)
+            .await
+            .context("Failed to sync the rewritten global manifest")?;
 
         info!("✅ Rewrote global manifest with {} entries", entries.len());
 
@@ -974,7 +997,9 @@ impl GlobalManifestService {
             .await
             .context("Failed to write checkpoint")?;
 
-        let _ = fs.sync_file(&url).await;
+        fs.sync_file(&url)
+            .await
+            .context("Failed to sync the checkpoint")?;
 
         Ok(())
     }

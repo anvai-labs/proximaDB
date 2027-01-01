@@ -1956,6 +1956,124 @@ mod tests {
         assert!(entry.verify_checksum());
     }
 
+    /// A log is read only if each entry's checksum comes out as it was written, and a
+    /// mismatch stops the start. The values are literals, so a change of the hash (a new
+    /// toolchain) or of an operation's JSON form fails here before it meets a log.
+    #[test]
+    fn the_checksum_of_each_kind_of_operation_is_what_older_logs_hold() {
+        let node = || Node {
+            id: "node1".to_string(),
+            labels: vec!["Label".to_string()],
+            properties: Default::default(),
+            embedding: None,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        };
+        // A record's default stamps the time of its making; the literals need it fixed.
+        let record = |id: &str, vector: Vec<f32>| ProximaRecord {
+            updated_at_ns: 0,
+            ..test_record(id, vector)
+        };
+        let vector = || VectorOperation::AddVector {
+            collection_id: "coll".to_string(),
+            record: record("vec1", vec![0.5, 0.25]),
+        };
+        let graph = || GraphOperation::CreateNode {
+            graph_id: "graph".to_string(),
+            node: node(),
+        };
+        let mut document = record("document/coll/doc1", vec![]);
+        for name in ["zeta", "alpha"] {
+            document.props.insert(
+                name.to_string(),
+                proximadb_records::ProximaTreeNode::Value(
+                    proximadb_data_model::ProximaValue::String(name.to_string()),
+                ),
+            );
+        }
+        let kinds = [
+            ("vector", UnifiedWALOperation::VectorOp(vector())),
+            ("graph", UnifiedWALOperation::GraphOp(graph())),
+            (
+                "document",
+                UnifiedWALOperation::DocumentOp(DocumentOperation::UpsertCanonicalDocumentRecord {
+                    collection_id: "coll".to_string(),
+                    record: document,
+                }),
+            ),
+            (
+                "observability",
+                UnifiedWALOperation::ObservabilityOp(ObservabilityOperation::WriteSpan {
+                    namespace: "ns".to_string(),
+                    span_json: "{}".to_string(),
+                }),
+            ),
+            (
+                "hybrid",
+                UnifiedWALOperation::HybridOp {
+                    vector_ops: vec![vector()],
+                    graph_ops: vec![graph()],
+                    transaction_id: "tx".to_string(),
+                },
+            ),
+            (
+                "batch",
+                UnifiedWALOperation::BatchOp {
+                    operations: vec![UnifiedWALOperation::VectorOp(vector())],
+                    batch_id: Some("batch".to_string()),
+                },
+            ),
+            (
+                "time series",
+                UnifiedWALOperation::TimeSeriesOp(TimeSeriesOperation::InsertOHLC {
+                    collection_id: "coll".to_string(),
+                    symbol: "S".to_string(),
+                    timestamp_ms: 3,
+                    open: 1.5,
+                    high: 2.5,
+                    low: 0.5,
+                    close: 2.0,
+                    volume: 4,
+                }),
+            ),
+            (
+                "checkpoint",
+                UnifiedWALOperation::Checkpoint {
+                    sequence_number: 5,
+                    timestamp_ms: 6,
+                    collections: vec!["coll".to_string()],
+                    graphs: vec![],
+                    document_collections: vec![],
+                    observability_namespaces: vec![],
+                },
+            ),
+            (
+                "graph marker",
+                UnifiedWALOperation::GraphMarker(MarkerKind::CanonicalEmission(7)),
+            ),
+        ];
+
+        let found: Vec<(&str, u32)> = kinds
+            .into_iter()
+            .map(|(kind, op)| (kind, UnifiedWALEntry::new(0, op).checksum))
+            .collect();
+
+        assert_eq!(
+            found,
+            [
+                ("vector", 3_905_963_265),
+                ("graph", 3_261_157_707),
+                ("document", 847_114_659),
+                ("observability", 3_774_358_249),
+                ("hybrid", 2_878_478_016),
+                ("batch", 4_049_546_187),
+                ("time series", 4_277_692_134),
+                ("checkpoint", 3_420_651_200),
+                ("graph marker", 421_832_111),
+            ]
+        );
+    }
+
     #[test]
     fn test_document_checksum_survives_unordered_props_roundtrip() {
         let mut record = test_record("document/coll/doc1", vec![]);
