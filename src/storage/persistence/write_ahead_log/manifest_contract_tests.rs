@@ -32,6 +32,7 @@ pub(super) enum Fault {
     Read,
     BeforeWrite,
     AfterWrite,
+    Sync,
 }
 
 #[derive(Debug)]
@@ -75,9 +76,14 @@ forward_filesystem_impl! {
     impl FileSystem for ManifestTestStore => inner;
     forward [
         as_any, filesystem_type, metadata, append, delete, create_dir, create_dir_all,
-        sync, sync_file, sync_data, open_file,
+        sync, sync_data, open_file,
     ];
     {
+        async fn sync_file(&self, path: &str) -> FsResult<()> {
+            self.check(Fault::Sync, path)?;
+            self.inner.sync_file(path).await
+        }
+
         async fn exists(&self, path: &str) -> FsResult<bool> {
             self.check(Fault::Head, path)?;
             self.inner.exists(path).await
@@ -550,6 +556,42 @@ async fn an_entry_whose_write_failed_is_written_by_a_later_try() -> Result<()> {
     let entries = fixture.open().await?.get_all_entries().await;
     assert_eq!(entries.len(), 2, "{entries:?}");
     assert_eq!(entries[0].batch_id, batch);
+    Ok(())
+}
+
+/// A segment that was written and not synced may not survive a loss of power.
+#[tokio::test]
+async fn an_entry_whose_segment_was_not_synced_is_not_answered_as_written() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let manifest = fixture.open().await?;
+
+    fixture.store.interrupt_next_write(Fault::Sync);
+    let answer = manifest.append_sync(active_entry(1)).await;
+    fixture.store.assert_fault_delivered();
+    answer.expect_err("a failed sync must reach the caller that waits");
+
+    // The segment is kept and written again, this time with its sync.
+    manifest.append_sync(active_entry(2)).await?;
+    assert_eq!(fixture.open().await?.get_all_entries().await.len(), 2);
+    Ok(())
+}
+
+/// Entries whose segment name another writer holds are not in the manifest, so the
+/// service does not go on showing them.
+#[tokio::test]
+async fn entries_refused_for_a_taken_name_are_not_kept_in_memory() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let manifest = fixture.open().await?;
+    let key = manifest_segment_url(WAL, 1, 1);
+    fixture.seed(&key, &active_entry(1))?;
+
+    manifest
+        .append_sync(active_entry(1))
+        .await
+        .expect_err("the name holds other entries");
+
+    let held = manifest.get_all_entries().await;
+    assert!(held.is_empty(), "entries that are in no segment: {held:?}");
     Ok(())
 }
 
