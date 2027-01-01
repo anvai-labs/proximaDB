@@ -17,7 +17,7 @@ use futures::{StreamExt, stream};
 #[cfg(feature = "datafusion-integration")]
 use proximadb_catalog::sql_name::{Part, SqlName};
 #[cfg(feature = "datafusion-integration")]
-use proximadb_relational_frontend::lower_sql;
+use proximadb_relational_frontend::{FrontendError, lower_sql};
 #[cfg(feature = "datafusion-integration")]
 use proximadb_relational_types::{ColumnInfo, RelationalRow, RelationalSchema};
 #[cfg(feature = "datafusion-integration")]
@@ -539,6 +539,10 @@ impl DataFusionLocalEngine {
                         );
                     }
                 }
+            }
+            // The statement's answer, which the fallback must not replace.
+            Some(Err(FrontendError::Refused { sqlstate, message })) => {
+                return Err(ExecutionError::Planning(format!("{sqlstate}: {message}")).into());
             }
             Some(Err(e)) if context.allow_engine_sql_fallback => {
                 tracing::debug!(

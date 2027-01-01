@@ -44,6 +44,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
+use std::borrow::Cow;
 use thiserror::Error;
 
 // =========================================================================
@@ -91,6 +92,14 @@ pub enum FrontendError {
     /// The operands' types have no such operator.
     #[error("operator does not exist: {0}")]
     UndefinedOperator(String),
+
+    /// The statement's answer, whichever engine would read it: not a decline, after
+    /// which another reader answers by rules of its own.
+    #[error("{message}")]
+    Refused {
+        sqlstate: &'static str,
+        message: String,
+    },
 }
 
 /// Machine-readable reason a query shape could not be lowered to a native
@@ -126,7 +135,7 @@ impl FrontendError {
             FrontendError::MissingFromEntry(_) | FrontendError::AmbiguousTable(_) => "table",
             FrontendError::Unsupported(msg) => classify_unsupported(msg),
             FrontendError::InvalidLiteral(_) | FrontendError::InvalidUuid(_) => "literal",
-            FrontendError::StatementCount(_) => "statement",
+            FrontendError::StatementCount(_) | FrontendError::Refused { .. } => "statement",
             FrontendError::Type(_) | FrontendError::UndefinedOperator(_) => "type",
         };
         LoweringDecline {
@@ -296,11 +305,53 @@ fn lower_query(
     if let Some(order_by) = &query.order_by {
         body = apply_order_by(body, order_by, sources.as_ref())?;
     }
-    // LIMIT / OFFSET
-    if let Some(limit_clause) = &query.limit_clause {
-        body = apply_limit(body, limit_clause)?;
+    // LIMIT / OFFSET / FETCH FIRST
+    if let Some(limit_clause) = row_limit(query)? {
+        body = apply_limit(body, &limit_clause)?;
     }
     Ok(body)
+}
+
+/// An error that answers the statement on every engine.
+fn refused(sqlstate: &'static str, message: impl Into<String>) -> FrontendError {
+    FrontendError::Refused {
+        sqlstate,
+        message: message.into(),
+    }
+}
+
+/// The query's LIMIT, in either spelling: `FETCH FIRST n ROWS ONLY` is `LIMIT n`.
+fn row_limit(query: &SqlQuery) -> Result<Option<Cow<'_, LimitClause>>, FrontendError> {
+    let Some(fetch) = &query.fetch else {
+        return Ok(query.limit_clause.as_ref().map(Cow::Borrowed));
+    };
+    if fetch.with_ties || fetch.percent {
+        let what = if fetch.percent {
+            "PERCENT"
+        } else {
+            "WITH TIES"
+        };
+        return Err(refused(
+            "0A000",
+            format!("FETCH FIRST {what} is not supported"),
+        ));
+    }
+    let (offset, limit_by) = match &query.limit_clause {
+        None => (None, Vec::new()),
+        Some(LimitClause::LimitOffset {
+            limit: None,
+            offset,
+            limit_by,
+        }) => (offset.clone(), limit_by.clone()),
+        Some(_) => return Err(refused("42601", "multiple LIMIT clauses not allowed")),
+    };
+    // `FETCH FIRST ROW ONLY` is one row.
+    let one = || SqlExpr::value(SqlValue::Number("1".into(), false));
+    Ok(Some(Cow::Owned(LimitClause::LimitOffset {
+        limit: Some(fetch.quantity.clone().unwrap_or_else(one)),
+        offset,
+        limit_by,
+    })))
 }
 
 fn lower_set_expr(
@@ -829,7 +880,7 @@ fn lower_subquery_join_parts(
             };
             // Lower the subquery in isolation; correlated/unsupported → fall through
             // to the correlated path below.
-            let Ok(sub) = lower_query(subquery, catalog) else {
+            let Some(sub) = lowered_alone(subquery, catalog)? else {
                 return lower_correlated_in(expr, subquery, kind, scope, catalog);
             };
             let sub_schema = sub.output_schema();
@@ -878,7 +929,7 @@ fn lower_subquery_join_parts(
             };
             // Uncorrelated: the subquery lowers in isolation; keyless Semi/Anti
             // (any matching inner row qualifies the outer row).
-            if let Ok(sub) = lower_query(subquery, catalog) {
+            if let Some(sub) = lowered_alone(subquery, catalog)? {
                 return Ok(Some((kind, None, sub)));
             }
             // Correlated: decorrelate — lift the correlation/outer predicate to the
@@ -891,6 +942,19 @@ fn lower_subquery_join_parts(
         }
         // Everything else is a normal predicate handled by the Filter.
         _ => Ok(None),
+    }
+}
+
+/// A subquery lowered from its own FROM alone; `None` where that fails, as it does for
+/// a correlated one. A refusal is the whole statement's.
+fn lowered_alone(
+    subquery: &SqlQuery,
+    catalog: &dyn CatalogLookup,
+) -> Result<Option<LogicalNode>, FrontendError> {
+    match lower_query(subquery, catalog) {
+        Ok(plan) => Ok(Some(plan)),
+        Err(refusal @ FrontendError::Refused { .. }) => Err(refusal),
+        Err(_) => Ok(None),
     }
 }
 
@@ -925,7 +989,7 @@ fn decorrelate_subquery(
     catalog: &dyn CatalogLookup,
 ) -> Result<Option<DecorrelatedSubquery>, FrontendError> {
     // Reject query-level decoration we can't reason about under decorrelation.
-    if subquery.with.is_some() || subquery.order_by.is_some() || subquery.limit_clause.is_some() {
+    if subquery.with.is_some() || subquery.order_by.is_some() || row_limit(subquery)?.is_some() {
         return Ok(None);
     }
     let SetExpr::Select(select) = subquery.body.as_ref() else {
@@ -1496,7 +1560,7 @@ fn lower_scalar_subquery(
         ));
     };
     // Uncorrelated: lowers from its own FROM only.
-    if let Ok(sub_plan) = lower_query(q, catalog) {
+    if let Some(sub_plan) = lowered_alone(q, catalog)? {
         let sub_schema = sub_plan.output_schema();
         if sub_schema.columns.len() != 1 {
             return Err(FrontendError::Unsupported(
@@ -1538,7 +1602,7 @@ fn lower_correlated_scalar_aggregate(
     catalog: &dyn CatalogLookup,
 ) -> Result<Expr, FrontendError> {
     let unsupported = || FrontendError::Unsupported("correlated scalar subquery".into());
-    if q.with.is_some() || q.order_by.is_some() || q.limit_clause.is_some() {
+    if q.with.is_some() || q.order_by.is_some() || row_limit(q)?.is_some() {
         return Err(unsupported());
     }
     let SetExpr::Select(select) = q.body.as_ref() else {
@@ -3933,6 +3997,9 @@ mod kill_switch_liveness {
         assert!(ident_case_fold_enabled(), "removal restores the default");
     }
 }
+
+#[cfg(test)]
+mod select_tests;
 
 #[cfg(test)]
 mod tests {
