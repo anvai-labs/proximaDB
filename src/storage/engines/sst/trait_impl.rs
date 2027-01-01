@@ -651,16 +651,14 @@ impl UnifiedStorageFormat for SstEngine {
         collection_id: &str,
         storage_url: Option<&str>,
     ) -> Result<Vec<proximadb_records::ProximaRecord>> {
-        let Some(storage_url) = storage_url else {
-            return Ok(Vec::new());
-        };
-        let files: Vec<String> = self
-            .published_segments(storage_url)
-            .await?
-            .into_iter()
-            .map(|(url, _)| url)
-            .collect();
-        self.read_segments(collection_id, storage_url, &files).await
+        match storage_url {
+            None => Ok(Vec::new()),
+            Some(url) => {
+                let segments = self.published_segments(url).await?;
+                let files: Vec<String> = segments.into_iter().map(|(file, _)| file).collect();
+                self.read_segments(collection_id, url, &files).await
+            }
+        }
     }
 
     /// Collect engine metrics

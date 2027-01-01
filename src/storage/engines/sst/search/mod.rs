@@ -5753,6 +5753,82 @@ mod tests {
         assert!(lookup(first[5].oid.clone()).await.is_err());
     }
 
+    /// A lookup by id answers what a read of every segment, filtered by the ids, answers:
+    /// both copies of an upserted row, a row beside its tombstone, and nothing for an
+    /// id that no segment holds. The second pass is answered from the cached id maps.
+    #[tokio::test]
+    async fn a_lookup_by_id_answers_what_a_full_read_answers() {
+        use proximadb_records::ProximaRecord;
+        let cid = "key_read_equal";
+        let (engine, collection) = file_backed_test_engine(cid, 768, Some("pax")).await;
+        let records = legacy_rotation_records(800, 768, 7);
+        let (first, second) = records.split_at(400);
+        let mut second = second.to_vec();
+        let mut upserted = first[3].clone();
+        upserted.updated_at_ns += 1_000;
+        upserted.record_version += 1;
+        let mut deleted = first[7].clone();
+        deleted.updated_at_ns += 1_000;
+        deleted.valid_to_ns = Some(0);
+        second.extend([upserted, deleted]);
+        flush_into(&engine, cid, &collection, first.to_vec()).await;
+        flush_into(&engine, cid, &collection, second.clone()).await;
+        for segment in flushed_segments(&collection) {
+            assert!(std::fs::metadata(segment).expect("segment").len() > 1 << 20);
+        }
+
+        let assignment = collection.storage_assignment.as_ref();
+        let identity =
+            crate::storage::trait_components::path_resolver::typed_identity_from_storage_assignment(
+                assignment,
+            );
+        let base = &assignment.expect("storage assignment").base_location;
+        let directory = crate::storage::trait_components::path_resolver::collection_data_path_typed(
+            base,
+            cid,
+            crate::storage::trait_components::path_resolver::typed_path_identity(identity.clone()),
+        );
+        let every = engine
+            .read_all_records(cid, Some(&directory))
+            .await
+            .expect("full read");
+        let by_copy = |mut records: Vec<ProximaRecord>| {
+            records.sort_by_key(|record| (record.oid.clone(), record.updated_at_ns));
+            records
+        };
+        let of = |ids: &[&ProximaRecord]| -> Vec<String> {
+            ids.iter().map(|record| record.oid.clone()).collect()
+        };
+        let mut mixed = of(&[&first[3], &first[7], &first[11], &second[5]]);
+        mixed.push("nowhere".to_string());
+        let spread: Vec<String> = records.iter().step_by(37).map(|r| r.oid.clone()).collect();
+        for (ids, copies) in [
+            (of(&[&first[3]]), Some(2)),
+            (of(&[&first[7]]), Some(2)),
+            (of(&[&second[5]]), Some(1)),
+            (mixed, Some(6)),
+            (spread, None),
+        ] {
+            let expected: Vec<ProximaRecord> = every
+                .iter()
+                .filter(|record| ids.contains(&record.oid))
+                .cloned()
+                .collect();
+            assert!(
+                copies.is_none_or(|copies| copies == expected.len()),
+                "{ids:?}"
+            );
+            let expected = by_copy(expected);
+            for pass in 0..2 {
+                let found = engine
+                    .point_lookup(cid, base, &ids, identity.clone())
+                    .await
+                    .expect("lookup");
+                assert_eq!(by_copy(found), expected, "pass {pass}: {ids:?}");
+            }
+        }
+    }
+
     /// A lookup by id whose segments are replaced between its listing and its
     /// first read. Every request takes 100 ms, so 150 ms is between the two.
     #[tokio::test]

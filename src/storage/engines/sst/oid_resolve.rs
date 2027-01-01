@@ -54,6 +54,20 @@ pub(crate) fn normalize_segment_path(path: &str) -> String {
 const READ_WHOLE_BYTES: u64 = 1 << 20;
 
 impl super::core::SstEngine {
+    /// The resolver of the segment at `path`, of `size` bytes, kept in `cache`.
+    async fn load_resolver_of(
+        &self,
+        path: &str,
+        size: u64,
+        cache: Option<&Arc<OidResolverCache>>,
+    ) -> Result<Option<Arc<OidPositionResolver>>> {
+        let loaded = read_segment_resolver_of_size(self.filesystem(), path, size).await?;
+        if let (Some(cache), Some(resolver)) = (cache, &loaded) {
+            cache_resolver(cache, path, resolver).await?;
+        }
+        Ok(loaded)
+    }
+
     /// Whether the segment at `path`, of `size` bytes, may hold one of `ids`. `false`
     /// only when its id map says that it holds none. Without a usable map the answer is
     /// yes, and the read of the segment reports what is wrong with it.
@@ -62,12 +76,10 @@ impl super::core::SstEngine {
             return true;
         }
         let cache = self.oid_resolver_cache.as_ref();
-        let cached = cache.and_then(|cache| cache.get(path));
-        let loaded = match (cached, cache) {
-            (Some(resolver), _) => Ok(Some(resolver)),
-            (None, _) if size <= READ_WHOLE_BYTES => return true,
-            (None, Some(cache)) => self.get_or_load_resolver(path, cache).await,
-            (None, None) => self.read_resolver(path).await,
+        let loaded = match cache.and_then(|cache| cache.get(path)) {
+            Some(resolver) => Ok(Some(resolver)),
+            None if size <= READ_WHOLE_BYTES => return true,
+            None => self.load_resolver_of(path, size, cache).await,
         };
         match loaded {
             Ok(Some(resolver)) => ids.iter().any(|id| resolver.position_of(id).is_some()),
@@ -209,6 +221,9 @@ async fn cache_resolver(
     Ok(tokio::task::spawn_blocking(move || cache.put(path, resolver)).await?)
 }
 
+/// The end of a segment that one read takes: the footer and its tail lie in it.
+const TAIL_READ_BYTES: u64 = 64 << 10;
+
 /// Lazy-load a resolver from the segment's footer region — a free fn usable by
 /// callers that don't hold an `SstEngine` (e.g. compaction, TD-DELVEC-1 WI-6).
 /// Reads the tail `[footer_len u64 | SEGMENT_MAGIC 8B]` to locate the footer,
@@ -219,44 +234,61 @@ pub async fn read_segment_resolver(
     filesystem: &FilesystemFactory,
     path: &str,
 ) -> Result<Option<Arc<OidPositionResolver>>> {
-    let storage_url = path.to_string();
     let fs = filesystem
-        .get_filesystem(&storage_url)
-        .map_err(|e| anyhow!("resolver load: filesystem for {storage_url}: {e:?}"))?;
+        .get_filesystem(path)
+        .map_err(|e| anyhow!("resolver load: filesystem for {path}: {e:?}"))?;
 
     // File size (to read the tail). A resident segment answers from its
     // copy (TD-TIER-1 SC4-4: no HEAD on a READY collection).
     let file_size = fs
-        .object_size_resident(&storage_url)
+        .object_size_resident(path)
         .await
-        .map_err(|e| anyhow!("resolver load: metadata for {storage_url}: {e:?}"))?;
+        .map_err(|e| anyhow!("resolver load: metadata for {path}: {e:?}"))?;
+    read_segment_resolver_of_size(filesystem, path, file_size).await
+}
+
+/// [`read_segment_resolver`] of a segment whose size the caller knows: one read of its
+/// end, and one of the region.
+async fn read_segment_resolver_of_size(
+    filesystem: &FilesystemFactory,
+    path: &str,
+    file_size: u64,
+) -> Result<Option<Arc<OidPositionResolver>>> {
+    let storage_url = path.to_string();
+    let fs = filesystem
+        .get_filesystem(&storage_url)
+        .map_err(|e| anyhow!("resolver load: filesystem for {storage_url}: {e:?}"))?;
     if file_size < SEG_TAIL_LEN as u64 {
         return Ok(None); // too small
     }
 
-    // Read the tail [footer_len u64 | SEGMENT_MAGIC 8B] to locate the footer.
-    let tail_off = file_size - SEG_TAIL_LEN as u64;
-    let tail = fs
-        .read_range_resident(&storage_url, tail_off, SEG_TAIL_LEN as u64)
+    // The end of the file: [footer | footer_len u64 | SEGMENT_MAGIC 8B].
+    let end_len = file_size.min(TAIL_READ_BYTES);
+    let end = fs
+        .read_range_resident(&storage_url, file_size - end_len, end_len)
         .await
         .map_err(|e| anyhow!("resolver load: tail read for {storage_url}: {e:?}"))?;
-    if &tail[8..16] != SEGMENT_MAGIC {
+    let Some((body, tail)) = end.split_last_chunk::<{ SEG_TAIL_LEN }>() else {
+        return Ok(None);
+    };
+    if &tail[8..] != SEGMENT_MAGIC {
         return Ok(None); // not a coalesced PAX segment
     }
     let footer_len_bytes: [u8; 8] = tail[..8]
         .try_into()
         .map_err(|_| anyhow!("resolver load: bad tail for {storage_url}"))?;
-    let footer_len = u64::from_le_bytes(footer_len_bytes) as usize;
-    if footer_len == 0 || (tail_off as usize) < footer_len {
+    let footer_len = u64::from_le_bytes(footer_len_bytes);
+    let tail_off = file_size - SEG_TAIL_LEN as u64;
+    if footer_len == 0 || tail_off < footer_len {
         return Ok(None);
     }
-
-    // Read + parse the footer.
-    let footer_off = tail_off - footer_len as u64;
-    let footer_bytes = fs
-        .read_range_resident(&storage_url, footer_off, footer_len as u64)
-        .await
-        .map_err(|e| anyhow!("resolver load: footer read for {storage_url}: {e:?}"))?;
+    let footer_bytes = match body.len().checked_sub(footer_len as usize) {
+        Some(from) => body[from..].to_vec(),
+        None => fs
+            .read_range_resident(&storage_url, tail_off - footer_len, footer_len)
+            .await
+            .map_err(|e| anyhow!("resolver load: footer read for {storage_url}: {e:?}"))?,
+    };
     let footer = SegmentFooterIndex::parse(&footer_bytes)
         .map_err(|e| anyhow!("resolver load: footer parse for {storage_url}: {e}"))?;
 
