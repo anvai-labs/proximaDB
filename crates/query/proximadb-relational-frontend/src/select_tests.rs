@@ -152,10 +152,26 @@ fn an_inner_entry_hides_the_outer_one_of_its_name() {
         "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b AS a WHERE a.n = 5)",
         "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b AS a WHERE a.k = 1 AND a.n = 5)",
         "SELECT id, (SELECT max(a.id) FROM b AS a WHERE a.n = a.id) FROM a",
-        // The inner `name` has no group here, and the outer `k` is not what it says.
-        "SELECT a.id, (SELECT max(b.name) + id FROM b WHERE b.k = a.k) FROM a",
+        "SELECT id FROM a WHERE n IN (SELECT a.n FROM b AS a)",
     ] {
-        assert!(lowered(sql).is_err(), "{sql}");
+        assert_eq!(refusal(sql), Some("42703"), "{sql}");
+    }
+    // The inner `id` has no group here; the outer one is not what the statement says.
+    let beside = "SELECT a.id, (SELECT max(b.name) + id FROM b WHERE b.k = a.k) FROM a";
+    assert!(lowered(beside).is_err(), "{beside}");
+    // A name that this frontend does not find is no refusal where a query further out,
+    // or an engine behind this one, may have it.
+    for sql in [
+        "SELECT k FROM a GROUP BY k HAVING EXISTS (SELECT 1 FROM b WHERE b.k = a.k)",
+        "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE EXISTS \
+         (SELECT 1 FROM r WHERE r.r1 = a.id AND r.r2 = b.k))",
+        "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE payload.name = 'x')",
+    ] {
+        assert!(
+            !matches!(lowered(sql), Err(FrontendError::Refused { .. })),
+            "{sql}: {:?}",
+            lowered(sql)
+        );
     }
 }
 

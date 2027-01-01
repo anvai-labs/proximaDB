@@ -959,16 +959,18 @@ fn lowered_alone(
     match lower_query(subquery, catalog) {
         Ok(plan) => Ok(Some(plan)),
         Err(refusal @ FrontendError::Refused { .. }) => Err(refusal),
-        Err(_) => match ambiguity(subquery, outer, catalog) {
-            Some(ambiguous) => Err(ambiguous),
+        Err(_) => match wrong_inner_name(subquery, outer, catalog) {
+            Some(refusal) => Err(refusal),
             None => Ok(None),
         },
     }
 }
 
 /// The refusal of a reference in the subquery's select list or WHERE that two entries
-/// have. Nothing is said of a name that is missing: a query further out may have it.
-fn ambiguity(
+/// have, or whose qualifier is an entry here without that column: this entry hides the
+/// outer ones of its name. Nothing is said of another name that is missing: a query
+/// further out may have it.
+fn wrong_inner_name(
     subquery: &SqlQuery,
     outer: &Scope,
     catalog: &dyn CatalogLookup,
@@ -995,6 +997,11 @@ fn ambiguity(
             )),
             Err(table @ FrontendError::AmbiguousTable(_)) => {
                 Some(refused("42P09", table.to_string()))
+            }
+            Err(FrontendError::ColumnNotFound(name))
+                if matches!(reference, SqlExpr::CompoundIdentifier(_)) =>
+            {
+                Some(refused("42703", format!("column {name} does not exist")))
             }
             _ => None,
         })
