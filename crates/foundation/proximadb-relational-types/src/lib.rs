@@ -597,6 +597,43 @@ impl Expr {
         }
     }
 
+    /// The expressions directly under this one.
+    fn children(&self) -> Vec<&Expr> {
+        match self {
+            Expr::Column(_) | Expr::Literal { .. } => Vec::new(),
+            Expr::Cast { expr, .. } | Expr::UnaryOp { expr, .. } | Expr::IsNull { expr, .. } => {
+                vec![expr]
+            }
+            Expr::BinaryOp { left, right, .. } | Expr::NullIf { left, right } => vec![left, right],
+            Expr::Between {
+                expr, low, high, ..
+            } => vec![expr, low, high],
+            Expr::In { expr, list, .. } => std::iter::once(&**expr).chain(list).collect(),
+            Expr::Like { expr, pattern, .. } => vec![expr, pattern],
+            Expr::Case {
+                branches,
+                otherwise,
+            } => branches
+                .iter()
+                .flat_map(|(when, then)| [when, then])
+                .chain(otherwise.as_deref())
+                .collect(),
+            Expr::Coalesce(args) | Expr::FuncCall { args, .. } => args.iter().collect(),
+        }
+    }
+
+    /// The first function called here that `known` does not have. Evaluated, such a call
+    /// fails; over no rows it is never evaluated, and nothing would fail.
+    pub fn unknown_function(&self, known: &dyn Fn(&str) -> bool) -> Option<&str> {
+        match self {
+            Expr::FuncCall { name, .. } if !known(name) => Some(name),
+            _ => self
+                .children()
+                .into_iter()
+                .find_map(|child| child.unknown_function(known)),
+        }
+    }
+
     /// Walk the expression and validate against the schema. Returns
     /// the first error found.
     pub fn type_check(&self, schema: &RelationalSchema) -> Result<(), ExprError> {
