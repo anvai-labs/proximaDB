@@ -6,6 +6,7 @@
 //! execution layer can lower the read side into a compute backend and the write
 //! side into `TableRecordStore` or an open-table commit protocol.
 
+use proximadb_catalog::sql_name::SqlName;
 use proximadb_catalog::{
     CatalogAuthorityMode, CatalogPhysicalFormat, CatalogStorageSpecialization, CatalogTableSchema,
     CatalogTableStatistics, CatalogWorkloadProfile, ColumnConstraint, ProjectionFreshnessState,
@@ -20,32 +21,6 @@ use crate::services::{
     ProjectionFreshnessRequirement, RejectedWriteLane, WriteDurabilityRequirement, WriteGuard,
     WriteIntent, WriteIsolationRequirement, WriteLaneDecision, WriteLaneRouter, WriteOperationKind,
 };
-
-/// Logical table identifier used by write plans before catalog resolution.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct LogicalTableRef {
-    /// Optional namespace/schema path.
-    pub namespace: Vec<String>,
-    /// Table name.
-    pub name: String,
-}
-
-impl LogicalTableRef {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            namespace: Vec::new(),
-            name: name.into(),
-        }
-    }
-
-    pub fn qualified_name(&self) -> String {
-        if self.namespace.is_empty() {
-            self.name.clone()
-        } else {
-            format!("{}.{}", self.namespace.join("."), self.name)
-        }
-    }
-}
 
 /// Snapshot, branch, or freshness reference pinned for a read.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -68,7 +43,7 @@ pub struct ExternalFormatRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadSource {
     CatalogTable {
-        table: LogicalTableRef,
+        table: SqlName,
         snapshot: SnapshotRef,
     },
     ExternalLocation {
@@ -114,14 +89,14 @@ pub enum DistributionMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyIntoPlan {
     pub source: ReadSource,
-    pub target: LogicalTableRef,
+    pub target: SqlName,
     pub write_mode: WriteMode,
     pub conflict_policy: ConflictPolicy,
     pub distribution: DistributionMode,
 }
 
 impl CopyIntoPlan {
-    pub fn insert_select(target: LogicalTableRef, source_sql: impl Into<String>) -> Self {
+    pub fn insert_select(target: SqlName, source_sql: impl Into<String>) -> Self {
         Self {
             source: ReadSource::QuerySql(source_sql.into()),
             target,
@@ -131,7 +106,7 @@ impl CopyIntoPlan {
         }
     }
 
-    pub fn insert_overwrite(target: LogicalTableRef, source_sql: impl Into<String>) -> Self {
+    pub fn insert_overwrite(target: SqlName, source_sql: impl Into<String>) -> Self {
         Self {
             source: ReadSource::QuerySql(source_sql.into()),
             target,
@@ -458,7 +433,7 @@ impl RoutedExecutionPlan {
     /// Convert the internal router result into a stable EXPLAIN/debug payload.
     pub fn route_explanation(&self) -> TableWriteRouteExplanation {
         TableWriteRouteExplanation {
-            target_table: self.plan.target.qualified_name(),
+            target_table: self.plan.target.to_string(),
             source: read_source_name(&self.plan.source),
             write_mode: format!("{:?}", self.plan.write_mode),
             distribution: format!("{:?}", self.plan.distribution),
@@ -860,7 +835,7 @@ impl TableWriteRouter {
 
     fn write_intent(&self, context: &RoutingContext<'_>, parent_has_deletes: bool) -> WriteIntent {
         let mut intent = WriteIntent::new(
-            context.plan.target.qualified_name(),
+            context.plan.target.to_string(),
             write_operation_kind(&context.plan.write_mode),
         )
         .with_durability(write_durability_for_context(context))
@@ -897,7 +872,7 @@ impl TableWriteRouter {
 fn read_source_name(source: &ReadSource) -> String {
     match source {
         ReadSource::CatalogTable { table, snapshot } => {
-            format!("catalog:{}@{:?}", table.qualified_name(), snapshot)
+            format!("catalog:{}@{:?}", table, snapshot)
         }
         ReadSource::ExternalLocation {
             format,
@@ -1732,10 +1707,10 @@ fn external_rejection_reason(schema: &CatalogTableSchema) -> String {
 }
 
 fn validate_target_table(schema: &CatalogTableSchema, plan: &CopyIntoPlan) -> Result<()> {
-    if plan.target.name != schema.name {
+    if !plan.target.table().matches(&schema.name) {
         return Err(anyhow!(
             "DML target '{}' does not match resolved catalog table '{}'",
-            plan.target.qualified_name(),
+            plan.target,
             schema.name
         ));
     }
@@ -1775,12 +1750,15 @@ mod tests {
     };
     use proximadb_data_model::ProximaType;
 
+    fn named(name: &str) -> SqlName {
+        SqlName::parse(name).expect("a name")
+    }
+
     #[test]
     fn routes_oltp_pax_append_to_native() {
         let schema = CatalogTableSchema::new("orders")
             .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("orders"), "SELECT * FROM staging");
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
             target_stats: None,
@@ -1804,8 +1782,7 @@ mod tests {
         let schema = CatalogTableSchema::new("facts")
             .with_workload_profile(CatalogWorkloadProfile::Olap)
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
-        let mut plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM source");
+        let mut plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM source");
         plan.distribution = DistributionMode::Distributed;
 
         let routed = TableWriteRouter.route(RoutingContext {
@@ -1835,10 +1812,7 @@ mod tests {
                 "s3://warehouse/facts",
             ))
             .with_storage_specialization(CatalogStorageSpecialization::ExternalOpenTable);
-        let plan = CopyIntoPlan::insert_overwrite(
-            LogicalTableRef::new("iceberg_facts"),
-            "SELECT * FROM source",
-        );
+        let plan = CopyIntoPlan::insert_overwrite(named("iceberg_facts"), "SELECT * FROM source");
 
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
@@ -1885,8 +1859,7 @@ mod tests {
     fn dml_write_planner_rejects_unknown_target_column() {
         let schema = CatalogTableSchema::new("orders")
             .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false));
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT id FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("orders"), "SELECT id FROM staging");
 
         let err = DmlWritePlanner::default()
             .plan(DmlWritePlanRequest {
@@ -1909,8 +1882,7 @@ mod tests {
         let schema = CatalogTableSchema::new("facts")
             .with_workload_profile(CatalogWorkloadProfile::Olap)
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
-        let plan =
-            CopyIntoPlan::insert_overwrite(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_overwrite(named("facts"), "SELECT * FROM staging");
 
         let routed = DmlWritePlanner::default()
             .plan(DmlWritePlanRequest {
@@ -1965,8 +1937,7 @@ mod tests {
         schema
             .properties
             .insert("policy_boundary".to_string(), "engine-enforced".to_string());
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM staging");
 
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
@@ -2059,6 +2030,7 @@ mod tests {
                     ColumnConstraint::ForeignKey {
                         columns: vec!["customer_id".to_string()],
                         references_table: "customers".to_string(),
+                        references_object_id: None,
                         references_columns: vec!["id".to_string()],
                         on_delete: None,
                         // ON UPDATE actions are still unenforced → still a gap.
@@ -2067,8 +2039,7 @@ mod tests {
                 ],
                 ..Default::default()
             });
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("orders"), "SELECT * FROM staging");
 
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
@@ -2124,8 +2095,7 @@ mod tests {
         let schema = CatalogTableSchema::new("orders")
             .with_workload_profile(CatalogWorkloadProfile::Oltp)
             .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("orders"), "SELECT * FROM staging");
 
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
@@ -2174,8 +2144,7 @@ mod tests {
         schema
             .properties
             .insert("compute_route".to_string(), "datafusion-local".to_string());
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM staging");
 
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
@@ -2238,8 +2207,7 @@ mod tests {
                 .with_bounded_lag(7_500)
                 .with_freshness_state(ProjectionFreshnessState::Stale),
             );
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM staging");
 
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
@@ -2282,8 +2250,7 @@ mod tests {
         let schema = CatalogTableSchema::new("facts")
             .with_workload_profile(CatalogWorkloadProfile::Olap)
             .with_storage_specialization(CatalogStorageSpecialization::ColumnarAnalytics);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("facts"), "SELECT * FROM staging");
         let overrides = WriteIntentOverrides {
             tenant_id: Some("tenant-a".to_string()),
             actor: Some("loader".to_string()),
@@ -2354,8 +2321,7 @@ mod tests {
             last_analyzed_ms: Some(now_ms.saturating_sub(10_000)),
             ..Default::default()
         };
-        let plan =
-            CopyIntoPlan::insert_overwrite(LogicalTableRef::new("facts"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_overwrite(named("facts"), "SELECT * FROM staging");
 
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
@@ -2417,8 +2383,7 @@ mod tests {
         let schema = CatalogTableSchema::new("orders")
             .with_workload_profile(CatalogWorkloadProfile::Oltp)
             .with_storage_specialization(CatalogStorageSpecialization::PaxOltp);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("orders"), "SELECT * FROM staging");
 
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
@@ -2451,8 +2416,7 @@ mod tests {
         schema
             .properties
             .insert("compute_route".to_string(), "datafusion-local".to_string());
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("orders"), "SELECT * FROM staging");
+        let plan = CopyIntoPlan::insert_select(named("orders"), "SELECT * FROM staging");
 
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
@@ -2485,7 +2449,7 @@ mod tests {
             .insert("compute_route".to_string(), "datafusion-local".to_string());
         let plan = CopyIntoPlan {
             source: ReadSource::QuerySql("VALUES".to_string()),
-            target: LogicalTableRef::new("metrics"),
+            target: named("metrics"),
             write_mode: WriteMode::InsertOnly,
             conflict_policy: ConflictPolicy::Error,
             distribution: DistributionMode::Auto,
@@ -2529,10 +2493,7 @@ mod tests {
         let schema = CatalogTableSchema::new("iceberg_facts")
             .with_storage_layout(layout)
             .with_storage_specialization(CatalogStorageSpecialization::ExternalOpenTable);
-        let plan = CopyIntoPlan::insert_overwrite(
-            LogicalTableRef::new("iceberg_facts"),
-            "SELECT * FROM source",
-        );
+        let plan = CopyIntoPlan::insert_overwrite(named("iceberg_facts"), "SELECT * FROM source");
 
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
@@ -2557,8 +2518,7 @@ mod tests {
     fn routes_vector_ann_to_native_vector_ann_access_method() {
         let schema = CatalogTableSchema::new("embeddings")
             .with_storage_specialization(CatalogStorageSpecialization::VectorAnn);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("embeddings"), "SELECT * FROM src");
+        let plan = CopyIntoPlan::insert_select(named("embeddings"), "SELECT * FROM src");
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
             target_stats: None,
@@ -2585,8 +2545,7 @@ mod tests {
     fn routes_lsm_write_optimized_to_native_lsm_access_method() {
         let schema = CatalogTableSchema::new("timeseries")
             .with_storage_specialization(CatalogStorageSpecialization::LsmWriteOptimized);
-        let plan =
-            CopyIntoPlan::insert_select(LogicalTableRef::new("timeseries"), "SELECT * FROM src");
+        let plan = CopyIntoPlan::insert_select(named("timeseries"), "SELECT * FROM src");
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
             target_stats: None,
@@ -2615,10 +2574,7 @@ mod tests {
                 "s3://warehouse/delta-facts",
             ))
             .with_storage_specialization(CatalogStorageSpecialization::ExternalOpenTable);
-        let plan = CopyIntoPlan::insert_overwrite(
-            LogicalTableRef::new("delta_facts"),
-            "SELECT * FROM source",
-        );
+        let plan = CopyIntoPlan::insert_overwrite(named("delta_facts"), "SELECT * FROM source");
         let routed = TableWriteRouter.route(RoutingContext {
             target_schema: &schema,
             target_stats: None,

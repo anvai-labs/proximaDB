@@ -92,7 +92,7 @@ async fn pgwire_create_table_with_canonical_embedding_precision_fp16() {
     // even though it spans two protocols on the read side.
     //
     // The pgwire DDL path materialises the catalog row in the "default"
-    // namespace (services/collection/manager.rs::collection_table_identifier).
+    // namespace (proximadb_catalog::collection_keys).
     // REST GET /api/v1/collections/<name> resolves the same identifier.
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))

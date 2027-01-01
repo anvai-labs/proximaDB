@@ -160,6 +160,11 @@ impl QueryFacadeAdapter {
         self
     }
 
+    /// The DDL service that SQL over the port path runs with.
+    pub fn ddl_service(&self) -> Option<&Arc<crate::services::DdlService>> {
+        self.ddl_service.as_ref()
+    }
+
     /// Enable plan validation
     pub fn enable_validation(&mut self) {
         self.validation_enabled = true;

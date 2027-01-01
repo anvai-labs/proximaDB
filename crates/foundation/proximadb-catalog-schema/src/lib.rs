@@ -2432,6 +2432,10 @@ impl Default for ObservabilityCompressionHint {
     }
 }
 
+/// Stands for a table's reference to itself until the catalog that creates the
+/// table has minted its object id. No table has this id, and it is never stored.
+pub const SELF_REFERENCE: u64 = 0;
+
 /// Optional relational semantics for a table/profile.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RelationalCapabilities {
@@ -2452,6 +2456,21 @@ pub struct RelationalCapabilities {
 }
 
 impl RelationalCapabilities {
+    /// Write `object_id`, minted for the table that declares these constraints,
+    /// where a FOREIGN KEY refers to that table ([`SELF_REFERENCE`]).
+    pub fn bind_self_reference(&mut self, object_id: u64) {
+        for constraint in &mut self.constraints {
+            if let ColumnConstraint::ForeignKey {
+                references_object_id,
+                ..
+            } = constraint
+                && *references_object_id == Some(SELF_REFERENCE)
+            {
+                *references_object_id = Some(object_id);
+            }
+        }
+    }
+
     /// Returns true when this table opts into any relational integrity semantics.
     pub fn has_enforced_semantics(&self) -> bool {
         !self.primary_key.is_empty()
@@ -2481,8 +2500,13 @@ pub enum ColumnConstraint {
     ForeignKey {
         /// Local column names that form the foreign key
         columns: Vec<String>,
-        /// Name of the referenced table
+        /// Name of the referenced table, as declared
         references_table: String,
+        /// The object id of the table the name denoted when the constraint was
+        /// declared; the constraint refers to that table and no other. `None`
+        /// only when the name denoted no table then: it resolves by the name.
+        #[serde(default)]
+        references_object_id: Option<u64>,
         /// Column names in the referenced table
         references_columns: Vec<String>,
         /// Action to take when the referenced row is deleted

@@ -54,6 +54,11 @@ pub async fn rekey_collection_catalog_with_pgwire(
             root.display()
         )
     })?;
+    // A directory the server refuses is not moved first: the refusal comes with the
+    // way out of it, and the entries stay as that way expects them.
+    crate::services::storage_format::check_data_format(
+        &crate::services::storage_format::record_dir(&config.server.data_dir),
+    )?;
     let catalog_manager = SharedServices::new_catalog_manager().await;
     SharedServices::register_default_catalog(&catalog_manager, &config.storage, Some(config))
         .await?;
@@ -225,4 +230,28 @@ pub(crate) fn reconcile_pgwire_rows(
         .properties
         .insert("collection.adopted_table".into(), "true".into());
     Ok(table)
+}
+
+#[cfg(test)]
+mod format_tests {
+    /// A directory in an older format is refused before the catalog is opened.
+    #[tokio::test]
+    async fn an_older_directory_is_not_rekeyed() -> anyhow::Result<()> {
+        let data = tempfile::tempdir()?;
+        let records = crate::services::storage_format::record_dir(data.path());
+        std::fs::create_dir(&records)?;
+        std::fs::write(
+            records.join(crate::services::storage_format::FORMAT_MARKER),
+            r#"{"format":5,"written_by":"0.7.0"}"#,
+        )?;
+        let mut config = crate::core::config::Config::default();
+        config.server.data_dir = data.path().to_path_buf();
+        config.storage.metadata_url = format!("file://{}", data.path().display());
+
+        let refused = super::rekey_collection_catalog(&config, false).await;
+        let said = format!("{:#}", refused.expect_err("an older directory"));
+        assert!(said.contains("0.7.0"), "{said}");
+        assert_eq!(std::fs::read_dir(data.path())?.count(), 2, "{said}");
+        Ok(())
+    }
 }

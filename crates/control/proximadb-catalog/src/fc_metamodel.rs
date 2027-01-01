@@ -768,6 +768,7 @@ pub fn relationships_from_table_schema(
             columns,
             references_table,
             references_columns,
+            references_object_id: _,
             on_delete,
             on_update,
         } = constraint
@@ -1700,6 +1701,7 @@ mod tests {
             ColumnConstraint::ForeignKey {
                 columns: vec!["tenant".to_string()],
                 references_table: "tenants".to_string(),
+                references_object_id: None,
                 references_columns: vec!["id".to_string()],
                 on_delete: None,
                 on_update: None,
@@ -1923,6 +1925,7 @@ mod tests {
                 constraints: vec![ColumnConstraint::ForeignKey {
                     columns: vec!["o_custkey".to_string()],
                     references_table: "customer".to_string(),
+                    references_object_id: None,
                     references_columns: vec!["c_custkey".to_string()],
                     on_delete: fk_on_delete,
                     on_update: None,
@@ -2098,6 +2101,7 @@ mod tests {
                     ColumnConstraint::ForeignKey {
                         columns: vec!["a".to_string(), "b".to_string()],
                         references_table: "u".to_string(),
+                        references_object_id: None,
                         references_columns: vec!["x".to_string()], // arity mismatch
                         on_delete: None,
                         on_update: None,
@@ -2105,6 +2109,7 @@ mod tests {
                     ColumnConstraint::ForeignKey {
                         columns: vec![], // no columns on the referencing side
                         references_table: "u".to_string(),
+                        references_object_id: None,
                         references_columns: vec!["x".to_string()],
                         on_delete: None,
                         on_update: None,

@@ -1488,7 +1488,7 @@ impl FramedTableWalAppender {
 
     async fn seal_active(&self, summary: SegmentSummary, sealed_path: PathBuf) -> Result<()> {
         // TD-WALBOOT-1: the summary section rides inside the segment (one
-        // object, one suffix read at boot). The format marker rises to 7
+        // object, one suffix read at boot). The format marker rises to 10
         // (WAL_SECTION_FORMAT) before the FIRST section a directory sees.
         self.fence.ensure_owner()?;
         // A torn trailer has no frame header. Lease-enforced writers seal

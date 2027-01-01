@@ -6,7 +6,11 @@
 #[path = "common/pg_server.rs"]
 mod pg_server;
 
+use futures::SinkExt;
 use pg_server::TestPgServer;
+use proximadb::cluster::primary_pod_registry::{AssignmentReason, PrimaryPodRegistry};
+use proximadb_catalog::{Catalog, CatalogTableSchema, TableIdentifier};
+use std::sync::Arc;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 /// The rows a statement answers, or `ERROR <SQLSTATE>`.
@@ -54,7 +58,7 @@ async fn check(client: &Client, steps: &[(&str, Option<&str>)]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plain_tables_of_one_name_keep_their_own_rows() {
-    let (server, client) = connected().await;
+    let (_server, client) = connected().await;
     check(
         &client,
         &[
@@ -88,7 +92,7 @@ async fn plain_tables_of_one_name_keep_their_own_rows() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vector_tables_of_one_name_keep_their_own_rows() {
-    let (server, client) = connected().await;
+    let (_server, client) = connected().await;
     let nearest = "ORDER BY embedding <-> '[1,0]'::vector LIMIT 5";
     check(
         &client,
@@ -123,6 +127,50 @@ async fn vector_tables_of_one_name_keep_their_own_rows() {
         ],
     )
     .await;
+}
+
+/// `DROP SCHEMA … CASCADE` drops each table as `DROP TABLE` does, so a vector
+/// table's collection goes with its folder. The log keeps its segment, as after
+/// any drop of a collection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cascade_removes_the_files_of_a_vector_table() {
+    let (server, client) = connected().await;
+    check(
+        &client,
+        &[
+            ("CREATE SCHEMA shop", None),
+            (
+                "CREATE TABLE shop.vec (id VARCHAR PRIMARY KEY, embedding VECTOR(2))",
+                None,
+            ),
+            (
+                "INSERT INTO shop.vec (id, embedding) VALUES ('s','[1,0]'::vector)",
+                None,
+            ),
+            ("SELECT id FROM shop.vec", Some("s")),
+        ],
+    )
+    .await;
+    let catalogs = server.db().catalog_manager().expect("a catalog");
+    let resolved = catalogs
+        .resolve_table_scoped("shop.vec", Some("proximadb"))
+        .await;
+    let (catalog, table) = resolved.expect("a name");
+    let schema = catalog.get_table(&table).await.expect("the table");
+    let collection = schema
+        .properties
+        .get("collection.id")
+        .expect("the table's collection")
+        .clone();
+    let folder = server.data_dir().join(&collection);
+    assert!(folder.exists(), "no folder {}", folder.display());
+
+    check(&client, &[("DROP SCHEMA shop CASCADE", None)]).await;
+    assert!(
+        !folder.exists(),
+        "{} stays after the drop",
+        folder.display()
+    );
 }
 
 /// The tables of the lifecycle test, and the rows each keeps.
@@ -268,7 +316,8 @@ async fn a_published_table_of_a_namespace_answers_aggregates() {
 }
 
 /// One statement over two tables of one name reads each of them, whether its rows are
-/// in the row store, published, or one of each (every answer is PostgreSQL 19's).
+/// in the row store, published, or one of each (every answer is PostgreSQL 19's, the
+/// one refusal apart).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_statement_reads_two_tables_of_one_name() {
     let (server, client) = connected().await;
@@ -339,7 +388,521 @@ async fn one_statement_reads_two_tables_of_one_name() {
             let statement = format!("ALTER TABLE {table} MATERIALIZE");
             check(&client, &[(statement.as_str(), None)]).await;
         }
-        check(&client, &queries.map(|(sql, rows)| (sql, Some(rows)))).await;
+        let expected = queries.map(|(sql, rows)| {
+            // TD-OLAP-18: once `"Shop".solo` is published these two need the engine's own
+            // SQL planner, which cannot tell it from `shop.solo`: refused, never the other's
+            // rows.
+            let refused = publish == Some("\"Shop\".solo")
+                && sql.contains("\"Shop\".solo")
+                && !sql.contains("UNION");
+            (sql, Some(if refused { "ERROR 0A000" } else { rows }))
+        });
+        check(&client, &expected).await;
     }
     server.shutdown().await;
+}
+
+/// Two databases are two tenants: a schema and a table of one name in both have their own
+/// rows, and each lists its own only, under the names that SQL gives them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_database_has_its_own_schemas_and_lists_no_other() {
+    let server = TestPgServer::start().await.expect("server start");
+    for (database, id) in [("one", "1"), ("two", "2")] {
+        let client = server.connect_to(database).await.expect("connect");
+        check(
+            &client,
+            &[
+                ("CREATE SCHEMA shop", None),
+                (&format!("CREATE SCHEMA only_{database}"), None),
+                ("CREATE TABLE shop.orders (id INT PRIMARY KEY)", None),
+                (&format!("INSERT INTO shop.orders VALUES ({id})"), None),
+                ("CREATE TABLE orders (id INT PRIMARY KEY)", None),
+                (&format!("INSERT INTO orders VALUES ({id}0)"), None),
+            ],
+        )
+        .await;
+    }
+    for (database, id) in [("one", "1"), ("two", "2")] {
+        let client = server.connect_to(database).await.expect("connect");
+        let schemas = format!("information_schema only_{database} pg_catalog public shop");
+        check(
+            &client,
+            &[
+                ("SELECT id FROM shop.orders", Some(id)),
+                ("SELECT id FROM public.orders", Some(&format!("{id}0"))),
+                (
+                    "SELECT schema_name FROM information_schema.schemata ORDER BY 1",
+                    Some(&schemas),
+                ),
+                (
+                    "SELECT nspname FROM pg_namespace ORDER BY nspname",
+                    Some(&schemas),
+                ),
+                (
+                    "SELECT table_schema, table_name FROM information_schema.tables ORDER BY 1",
+                    Some("public,orders shop,orders"),
+                ),
+                (
+                    "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()",
+                    Some("orders"),
+                ),
+                (
+                    "SELECT tablename FROM pg_tables WHERE tablename ~ 'o'",
+                    Some("ERROR 0A000"),
+                ),
+            ],
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reference_stays_with_the_table_it_was_declared_against() {
+    let (_server, client) = connected().await;
+    check(
+        &client,
+        &[
+            (r#"CREATE TABLE "Parent" (id INT PRIMARY KEY)"#, None),
+            (r#"INSERT INTO "Parent" VALUES (1)"#, None),
+            // Declared against "Parent", the one table `parent` folds to.
+            (
+                "CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES parent(id))",
+                None,
+            ),
+            (r#"CREATE TABLE "parent" (id INT PRIMARY KEY)"#, None),
+            (r#"INSERT INTO "parent" VALUES (2)"#, None),
+            ("INSERT INTO c VALUES (1,1)", None),
+            ("INSERT INTO c VALUES (2,2)", Some("ERROR 23503")),
+            (r#"DELETE FROM "Parent" WHERE id = 1"#, Some("ERROR 23503")),
+            (r#"DELETE FROM "parent" WHERE id = 2"#, None),
+            // A table dropped and created again is another table.
+            (r#"DROP TABLE "Parent""#, None),
+            ("INSERT INTO c VALUES (3,1)", Some("ERROR 42P01")),
+            (r#"CREATE TABLE "Parent" (id INT PRIMARY KEY)"#, None),
+            (r#"INSERT INTO "Parent" VALUES (3)"#, None),
+            ("INSERT INTO c VALUES (4,3)", Some("ERROR 42P01")),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quoted_table_is_named_alike_in_every_clause() {
+    let (_server, client) = connected().await;
+    check(
+        &client,
+        &[
+            (r#"CREATE TABLE "Qt" (id INT PRIMARY KEY, n INT)"#, None),
+            (
+                r#"INSERT INTO "Qt" VALUES (1,1) RETURNING "Qt".*"#,
+                Some("1,1"),
+            ),
+            (
+                r#"INSERT INTO "Qt" VALUES (1,2) ON CONFLICT (id) DO UPDATE SET n = "Qt".n + excluded.n RETURNING n"#,
+                Some("3"),
+            ),
+            (
+                r#"INSERT INTO public."Qt" VALUES (1,2) ON CONFLICT (id) DO UPDATE SET n = "Qt".n + excluded.n RETURNING "Qt".n"#,
+                Some("5"),
+            ),
+        ],
+    )
+    .await;
+}
+
+/// Every statement names a missing table the same way, without the statement's quotes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_quoted_table_is_named_without_its_quotes() {
+    let (_server, client) = connected().await;
+    for sql in [
+        r#"SELECT * FROM "Gone""#,
+        r#"INSERT INTO "Gone" (id) VALUES (1)"#,
+        r#"UPDATE "Gone" SET id = 2 WHERE id = 1"#,
+        r#"DELETE FROM "Gone" WHERE id = 1"#,
+        r#"TRUNCATE TABLE "Gone""#,
+    ] {
+        let error = client.simple_query(sql).await.expect_err(sql);
+        let said = error.as_db_error().expect(sql).message();
+        assert_eq!(said, r#"relation "Gone" does not exist"#, "{sql}");
+    }
+}
+
+/// A child whose record cannot be read stops the parent's DELETE: it is never passed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_does_not_pass_a_child_it_cannot_check() {
+    let (server, client) = connected().await;
+    check(
+        &client,
+        &[
+            ("CREATE TABLE par (id INT PRIMARY KEY)", None),
+            (
+                "CREATE TABLE kid (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES par (id))",
+                None,
+            ),
+            ("INSERT INTO par VALUES (1)", None),
+            ("INSERT INTO kid VALUES (1, 1)", None),
+        ],
+    )
+    .await;
+    let healthy = client.simple_query("DELETE FROM par WHERE id = 1").await;
+    healthy.expect_err("a referenced row is kept");
+    damage_reference(&server, "kid").await;
+    assert_eq!(stored_reference(&server, "kid").await.0, None);
+    let answer = client.simple_query("DELETE FROM par WHERE id = 1").await;
+    let refused = answer.expect_err("the child cannot be checked");
+    let said = refused.as_db_error().expect("an error").message();
+    assert!(said.contains("improper name"), "{said}");
+}
+
+/// The catalog entry of `table`, as the server's tenant calls it.
+async fn entry_of(
+    server: &TestPgServer,
+    table: &str,
+) -> (Arc<dyn Catalog>, TableIdentifier, CatalogTableSchema) {
+    let catalogs = server.db().catalog_manager().expect("a catalog");
+    let resolved = catalogs
+        .resolve_table_scoped(table, Some("proximadb"))
+        .await;
+    let (catalog, id) = resolved.expect("a name");
+    let schema = catalog.get_table(&id).await.expect("the table");
+    (catalog, id, schema)
+}
+
+/// Leave `table`'s FOREIGN KEY naming a parent that cannot be read, as a damaged
+/// record would.
+async fn damage_reference(server: &TestPgServer, table: &str) {
+    use proximadb_catalog::ColumnConstraint::ForeignKey;
+    let (catalog, id, mut schema) = entry_of(server, table).await;
+    for constraint in &mut schema.relational_capabilities.constraints {
+        if let ForeignKey {
+            references_table,
+            references_object_id,
+            ..
+        } = constraint
+        {
+            *references_table = "\"".to_string();
+            *references_object_id = None;
+        }
+    }
+    catalog.replace_table(&id, schema).await.expect("replaced");
+}
+
+/// The name the catalog records for the collection of `table`.
+async fn collection_name_of(server: &TestPgServer, table: &str) -> String {
+    let (_, _, schema) = entry_of(server, table).await;
+    schema.properties["collection.name"].clone()
+}
+
+/// The collection behind a table is called as the resolver calls the table, not as
+/// the statement wrote it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_collection_of_a_table_does_not_carry_the_statements_quotes() {
+    let (server, client) = connected().await;
+    let columns = "(id VARCHAR PRIMARY KEY, embedding VECTOR(2))";
+    for name in [r#""vt""#, "public.pv", r#""Mixed""#] {
+        check(
+            &client,
+            &[(&format!("CREATE TABLE {name} {columns}"), None)],
+        )
+        .await;
+    }
+    for (table, called) in [("vt", "vt"), ("pv", "pv"), (r#""Mixed""#, r#""Mixed""#)] {
+        assert_eq!(collection_name_of(&server, table).await, called, "{table}");
+    }
+}
+
+/// The object id that `table`'s first FOREIGN KEY stored, and `table`'s own.
+async fn stored_reference(server: &TestPgServer, table: &str) -> (Option<u64>, Option<u64>) {
+    use proximadb_catalog::ColumnConstraint::ForeignKey;
+    let (_, _, schema) = entry_of(server, table).await;
+    let constraints = schema.relational_capabilities.constraints.iter();
+    let referred = constraints
+        .filter_map(|constraint| match constraint {
+            ForeignKey {
+                references_object_id,
+                ..
+            } => Some(*references_object_id),
+            _ => None,
+        })
+        .next()
+        .expect("a foreign key");
+    (referred, schema.object_id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_that_refers_to_itself_stores_its_own_id() {
+    let (server, client) = connected().await;
+    check(
+        &client,
+        &[
+            (
+                "CREATE TABLE tree (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES tree(id))",
+                None,
+            ),
+            ("INSERT INTO tree VALUES (1,NULL)", None),
+            ("INSERT INTO tree VALUES (2,1)", None),
+            ("INSERT INTO tree VALUES (3,9)", Some("ERROR 23503")),
+        ],
+    )
+    .await;
+    let (referred, own) = stored_reference(&server, "tree").await;
+    assert!(own.is_some_and(|id| id > 0), "{own:?}");
+    assert_eq!(referred, own);
+}
+
+/// The one reference that resolves by name: the parent did not exist when it was
+/// declared. PostgreSQL refuses the declaration with 42P01 (TD-FK debt).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reference_declared_before_its_parent_follows_the_name() {
+    let (server, client) = connected().await;
+    check(
+        &client,
+        &[
+            (
+                "CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES later(id))",
+                None,
+            ),
+            ("INSERT INTO c VALUES (1,1)", Some("ERROR 42P01")),
+            ("CREATE TABLE later (id INT PRIMARY KEY)", None),
+            ("INSERT INTO later VALUES (1)", None),
+            ("INSERT INTO c VALUES (2,1)", None),
+            ("INSERT INTO c VALUES (3,9)", Some("ERROR 23503")),
+            ("DROP TABLE later", None),
+            ("CREATE TABLE later (id INT PRIMARY KEY)", None),
+            ("INSERT INTO later VALUES (9)", None),
+            ("INSERT INTO c VALUES (4,9)", None),
+        ],
+    )
+    .await;
+    assert_eq!(stored_reference(&server, "c").await.0, None);
+}
+
+/// `c` and `u` refer to the key and to a UNIQUE column of `shop."Parent"`, the one
+/// table `shop.parent` named when they were declared. Both namesakes made afterwards
+/// share the rows the children hold, `(1,10)`, with it and no other: `shop."parent"`
+/// has (2,20) and `public.parent` (5,50). So the set-up succeeds whichever table a
+/// statement checks, and each later answer tells which one it was.
+async fn referring_among_namesakes() -> (TestPgServer, Client) {
+    let (server, client) = connected().await;
+    let columns = "(id INT PRIMARY KEY, code INT UNIQUE)";
+    check(
+        &client,
+        &[
+            ("CREATE SCHEMA shop", None),
+            (&format!(r#"CREATE TABLE shop."Parent" {columns}"#), None),
+            (r#"INSERT INTO shop."Parent" VALUES (1,10),(3,30)"#, None),
+            (
+                "CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES shop.parent(id))",
+                None,
+            ),
+            (
+                "CREATE TABLE u (id INT PRIMARY KEY, code INT, FOREIGN KEY (code) REFERENCES shop.parent(code))",
+                None,
+            ),
+            (&format!(r#"CREATE TABLE shop."parent" {columns}"#), None),
+            (r#"INSERT INTO shop."parent" VALUES (1,10),(2,20)"#, None),
+            (&format!("CREATE TABLE parent {columns}"), None),
+            ("INSERT INTO parent VALUES (5,50)", None),
+            ("INSERT INTO c VALUES (1,1)", None),
+            ("INSERT INTO u VALUES (1,10)", None),
+        ],
+    )
+    .await;
+    (server, client)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_follows_the_referenced_table_not_its_name() {
+    let (_server, client) = referring_among_namesakes().await;
+    check(
+        &client,
+        &[
+            // The child's side.
+            ("UPDATE c SET p = 2 WHERE id = 1", Some("ERROR 23503")),
+            ("UPDATE c SET p = 5 WHERE id = 1", Some("ERROR 23503")),
+            ("UPDATE c SET p = 3 WHERE id = 1", None),
+            ("UPDATE u SET code = 20 WHERE id = 1", Some("ERROR 23503")),
+            // The parent's side: only the referenced table's value is held.
+            (r#"UPDATE shop."parent" SET code = 11 WHERE id = 1"#, None),
+            ("UPDATE parent SET code = 51 WHERE id = 5", None),
+            (
+                r#"UPDATE shop."Parent" SET code = 11 WHERE id = 1"#,
+                Some("ERROR 23503"),
+            ),
+            (r#"UPDATE shop."Parent" SET code = 31 WHERE id = 3"#, None),
+            ("SELECT * FROM c", Some("1,3")),
+            ("SELECT * FROM u", Some("1,10")),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upsert_follows_the_referenced_table_not_its_name() {
+    let (_server, client) = referring_among_namesakes().await;
+    let child = "ON CONFLICT (id) DO UPDATE SET p = excluded.p";
+    let parent = "ON CONFLICT (id) DO UPDATE SET code = excluded.code";
+    check(
+        &client,
+        &[
+            (
+                &format!("INSERT INTO c VALUES (2,2) {child}"),
+                Some("ERROR 23503"),
+            ),
+            (
+                &format!("INSERT INTO c VALUES (1,2) {child}"),
+                Some("ERROR 23503"),
+            ),
+            (&format!("INSERT INTO c VALUES (1,3) {child}"), None),
+            (&format!("INSERT INTO c VALUES (2,1) {child}"), None),
+            (
+                &format!(r#"INSERT INTO shop."parent" VALUES (1,11) {parent}"#),
+                None,
+            ),
+            (
+                &format!(r#"INSERT INTO shop."Parent" VALUES (1,11) {parent}"#),
+                Some("ERROR 23503"),
+            ),
+            ("SELECT * FROM c ORDER BY id", Some("1,3 2,1")),
+            (r#"SELECT code FROM shop."Parent" WHERE id = 1"#, Some("10")),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_insert_select_follows_the_referenced_table_not_its_name() {
+    let (_server, client) = referring_among_namesakes().await;
+    check(
+        &client,
+        &[
+            ("CREATE TABLE src (id INT PRIMARY KEY, p INT)", None),
+            ("INSERT INTO src VALUES (2,2)", None),
+            ("INSERT INTO c SELECT * FROM src", Some("ERROR 23503")),
+            ("UPDATE src SET p = 3 WHERE id = 2", None),
+            ("INSERT INTO c SELECT * FROM src", None),
+            ("SELECT * FROM c ORDER BY id", Some("1,1 2,3")),
+        ],
+    )
+    .await;
+}
+
+/// `COPY … FROM STDIN` of `rows`: the rows copied, or `ERROR <SQLSTATE>`.
+async fn copied(client: &Client, statement: &str, rows: &'static str) -> String {
+    let outcome = async {
+        let mut sink = std::pin::pin!(client.copy_in(statement).await?);
+        sink.send(bytes::Bytes::from_static(rows.as_bytes()))
+            .await?;
+        sink.as_mut().finish().await
+    };
+    match outcome.await {
+        Ok(rows) => rows.to_string(),
+        Err(error) => format!("ERROR {}", error.code().map_or("none", |code| code.code())),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_follows_the_referenced_table_not_its_name() {
+    let (_server, client) = referring_among_namesakes().await;
+    let into_c = "COPY c FROM STDIN";
+    assert_eq!(copied(&client, into_c, "2\t2\n").await, "ERROR 23503");
+    assert_eq!(copied(&client, into_c, "2\t3\n").await, "1");
+    let into_u = "COPY u FROM STDIN";
+    assert_eq!(copied(&client, into_u, "2\t20\n").await, "ERROR 23503");
+    assert_eq!(copied(&client, into_u, "2\t30\n").await, "1");
+    check(
+        &client,
+        &[
+            ("SELECT * FROM c ORDER BY id", Some("1,1 2,3")),
+            ("SELECT * FROM u ORDER BY id", Some("1,10 2,30")),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_follows_the_referenced_table_not_its_name() {
+    let (_server, client) = referring_among_namesakes().await;
+    for (statement, expected) in [
+        ("INSERT INTO c VALUES (2,2)", "ERROR 23503"),
+        ("UPDATE c SET p = 2 WHERE id = 1", "ERROR 23503"),
+        (r#"DELETE FROM shop."Parent" WHERE id = 1"#, "ERROR 23503"),
+        (
+            r#"UPDATE shop."Parent" SET code = 11 WHERE id = 1"#,
+            "ERROR 23503",
+        ),
+    ] {
+        check(&client, &[("BEGIN", None)]).await;
+        let mut got = answer(&client, statement).await;
+        // The refusal may be the statement's own or COMMIT's.
+        if !got.starts_with("ERROR") {
+            got = answer(&client, "COMMIT").await;
+        }
+        assert_eq!(got, expected, "{statement}");
+        check(&client, &[("ROLLBACK", None)]).await;
+    }
+    check(
+        &client,
+        &[
+            ("BEGIN", None),
+            ("INSERT INTO c VALUES (2,3)", None),
+            (r#"DELETE FROM shop."parent" WHERE id = 1"#, None),
+            ("COMMIT", None),
+            ("SELECT * FROM c ORDER BY id", Some("1,1 2,3")),
+            (r#"SELECT id FROM shop."parent""#, Some("2")),
+            (
+                r#"SELECT * FROM shop."Parent" ORDER BY id"#,
+                Some("1,10 3,30"),
+            ),
+        ],
+    )
+    .await;
+}
+
+/// The same server again, with `tables` bound to another pod than this one.
+async fn bound_elsewhere(server: TestPgServer, tables: &[&str]) -> (TestPgServer, Client) {
+    let server = server
+        .restart_with(std::time::Duration::ZERO, |config| {
+            let path = config.server.data_dir.join("primary_pods/registry.json");
+            let registry = PrimaryPodRegistry::load_or_create_at(path);
+            for table in tables {
+                registry.assign("proximadb", *table, "pod-other", AssignmentReason::Create);
+            }
+        })
+        .await
+        .expect("restart");
+    let client = server.connect().await.expect("connect");
+    (server, client)
+}
+
+/// A pod is bound to a table, so every spelling of its name is refused on another pod.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_binding_holds_for_every_spelling_of_its_table() {
+    let (server, client) = connected().await;
+    check(
+        &client,
+        &[
+            ("CREATE TABLE orders (id INT PRIMARY KEY, v INT)", None),
+            ("INSERT INTO orders VALUES (1, 1)", None),
+        ],
+    )
+    .await;
+    let (_server, client) = bound_elsewhere(server, &["orders"]).await;
+    let refused = Some("ERROR 57P03");
+    check(
+        &client,
+        &[
+            ("INSERT INTO orders VALUES (2, 2)", refused),
+            ("INSERT INTO Orders VALUES (3, 3)", refused),
+            ("INSERT INTO PUBLIC.ORDERS VALUES (4, 4)", refused),
+            ("UPDATE Orders SET v = 9 WHERE id = 1", refused),
+            ("DELETE FROM public.Orders WHERE id = 1", refused),
+            ("TRUNCATE Orders", refused),
+        ],
+    )
+    .await;
+    check(&client, &[("SELECT id, v FROM orders", Some("1,1"))]).await;
+    // Last: what a connection does after a refused COPY is not this test's subject.
+    let copy = "COPY Orders FROM STDIN";
+    assert_eq!(copied(&client, copy, "5\t5\n").await, "ERROR 57P03");
 }

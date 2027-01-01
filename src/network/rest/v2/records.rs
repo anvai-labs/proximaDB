@@ -1140,13 +1140,13 @@ async fn insert_records_inner(
         &state.primary_pod_registry,
         &state.self_pod_id,
         &tenant.tenant_id,
-        &collection,
+        &proximadb_catalog::sql_name::CollectionName::of_request(&collection),
     ) {
         crate::cluster::primary_pod_registry::WriteRoutingDecision::Allow => {
-            if state
-                .primary_pod_registry
-                .is_assigned(&tenant.tenant_id, &collection)
-            {
+            if state.primary_pod_registry.is_assigned(
+                &tenant.tenant_id,
+                &proximadb_catalog::sql_name::CollectionName::of_request(&collection),
+            ) {
                 crate::metrics::primary_pod_metrics::record_allowed_bound(&tenant.tenant_id);
             } else {
                 crate::metrics::primary_pod_metrics::record_allowed_unbounded(&tenant.tenant_id);
@@ -2269,13 +2269,13 @@ pub async fn delete_record_v2(
         &state.primary_pod_registry,
         &state.self_pod_id,
         &tenant.tenant_id,
-        &collection_id,
+        &proximadb_catalog::sql_name::CollectionName::of_request(&collection_id),
     ) {
         crate::cluster::primary_pod_registry::WriteRoutingDecision::Allow => {
-            if state
-                .primary_pod_registry
-                .is_assigned(&tenant.tenant_id, &collection_id)
-            {
+            if state.primary_pod_registry.is_assigned(
+                &tenant.tenant_id,
+                &proximadb_catalog::sql_name::CollectionName::of_request(&collection_id),
+            ) {
                 crate::metrics::primary_pod_metrics::record_allowed_bound(&tenant.tenant_id);
             } else {
                 crate::metrics::primary_pod_metrics::record_allowed_unbounded(&tenant.tenant_id);

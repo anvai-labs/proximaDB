@@ -1,0 +1,209 @@
+CREATE SCHEMA public	ERROR 42P06
+SHOW search_path	[["\"$user\", public"]]
+SELECT current_schema()	[["public"]]
+SELECT current_schemas(false)	[["{public}"]]
+SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT LIKE 'pg_%' AND schema_name <> 'information_schema'	[["public"]]
+CREATE TABLE t (id INT PRIMARY KEY, n INT)	OK
+INSERT INTO t VALUES (1,1)	OK
+SELECT * FROM public.t	[["1", "1"]]
+CREATE TABLE public.t (id INT PRIMARY KEY)	ERROR 42P07
+INSERT INTO public.t VALUES (2,2)	OK
+SELECT * FROM t	[["1", "1"], ["2", "2"]]
+SELECT count(*) FROM public.t	[["2"]]
+SELECT a.id, b.id FROM t a JOIN public.t b ON a.id = b.id	[["1", "1"], ["2", "2"]]
+SELECT id FROM t UNION ALL SELECT id FROM public.t	[["1"], ["1"], ["2"], ["2"]]
+CREATE TABLE public.p (id INT PRIMARY KEY)	OK
+INSERT INTO p VALUES (1)	OK
+SELECT * FROM p	[["1"]]
+SELECT table_schema, table_name FROM information_schema.tables WHERE table_name IN ('t','p')	[["public", "p"], ["public", "t"]]
+SELECT schemaname, tablename FROM pg_catalog.pg_tables WHERE tablename IN ('t','p')	[["public", "p"], ["public", "t"]]
+CREATE SCHEMA shop	OK
+CREATE SCHEMA shop	ERROR 42P06
+CREATE SCHEMA IF NOT EXISTS shop	OK
+CREATE SCHEMA blog	OK
+CREATE SCHEMA public	ERROR 42P06
+SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT LIKE 'pg_%' AND schema_name <> 'information_schema'	[["blog"], ["public"], ["shop"]]
+CREATE TABLE nosuch.t (id INT PRIMARY KEY)	ERROR 3F000
+SELECT * FROM nosuch.t	ERROR 42P01
+SELECT count(*) FROM nosuch	ERROR 42P01
+SELECT count(*) FROM nosuch.t	ERROR 42P01
+SELECT * FROM t JOIN nosuch ON true	ERROR 42P01
+INSERT INTO nosuch VALUES (1)	ERROR 42P01
+INSERT INTO nosuch.t VALUES (1)	ERROR 42P01
+UPDATE nosuch SET id = 1	ERROR 42P01
+DELETE FROM nosuch WHERE id = 1	ERROR 42P01
+CREATE TABLE shop.t (id INT PRIMARY KEY, n INT)	OK
+INSERT INTO shop.t VALUES (7,7)	OK
+SELECT * FROM t	[["1", "1"], ["2", "2"]]
+SELECT * FROM shop.t	[["7", "7"]]
+SELECT * FROM blog.t	ERROR 42P01
+SELECT a.id, s.id FROM t a JOIN shop.t s ON true	[["1", "7"], ["2", "7"]]
+SELECT shop.t.id FROM shop.t	[["7"]]
+SELECT table_schema, table_name FROM information_schema.tables WHERE table_name = 't'	[["public", "t"], ["shop", "t"]]
+SELECT schemaname, tablename FROM pg_tables WHERE tablename = 't'	[["public", "t"], ["shop", "t"]]
+SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = 't'	[["public", "t"], ["shop", "t"]]
+DROP SCHEMA shop	ERROR 2BP01
+DROP SCHEMA shop RESTRICT	ERROR 2BP01
+CREATE INDEX t_n ON shop.t (n)	OK
+ALTER TABLE shop.t RENAME TO u	OK
+SELECT * FROM shop.u	[["7", "7"]]
+SELECT * FROM shop.t	ERROR 42P01
+DELETE FROM shop.u WHERE id = 7	OK
+SELECT count(*) FROM shop.u	[["0"]]
+SELECT * FROM t	[["1", "1"], ["2", "2"]]
+DROP TABLE shop.nosuch	ERROR 42P01
+DROP TABLE IF EXISTS shop.nosuch	OK
+DROP TABLE IF EXISTS nosuch.t	OK
+DROP SCHEMA shop CASCADE	OK
+SELECT * FROM shop.u	ERROR 42P01
+DROP SCHEMA shop CASCADE	ERROR 3F000
+DROP SCHEMA IF EXISTS shop CASCADE	OK
+SELECT * FROM t	[["1", "1"], ["2", "2"]]
+DROP SCHEMA blog, nosuch	ERROR 3F000
+CREATE SCHEMA pg_mine	ERROR 42939
+CREATE SCHEMA pg_catalog	ERROR 42939
+CREATE SCHEMA IF NOT EXISTS pg_catalog	ERROR 42939
+CREATE SCHEMA information_schema	ERROR 42P06
+CREATE SCHEMA IF NOT EXISTS information_schema	OK
+DROP SCHEMA information_schema	ERROR 2BP01
+DROP SCHEMA pg_catalog CASCADE	ERROR 2BP01
+DROP SCHEMA blog	OK
+SELECT * FROM otherdb.public.t	ERROR 0A000
+CREATE TABLE a.b.c.d (id INT)	ERROR 42601
+CREATE SCHEMA "Shop"	OK
+CREATE SCHEMA shop	OK
+CREATE TABLE "Shop".solo (id INT PRIMARY KEY)	OK
+INSERT INTO "Shop".solo VALUES (1)	OK
+SELECT * FROM shop.solo	ERROR 42P01
+SELECT * FROM Shop.Solo	ERROR 42P01
+SELECT * FROM "Shop".solo	[["1"]]
+CREATE TABLE solo (id INT PRIMARY KEY)	OK
+CREATE TABLE "Solo" (id INT PRIMARY KEY)	OK
+INSERT INTO "Solo" VALUES (2)	OK
+SELECT * FROM solo	[]
+SELECT * FROM SOLO	[]
+SELECT * FROM "Solo"	[["2"]]
+CREATE TABLE "Shop.solo" (id INT PRIMARY KEY)	OK
+INSERT INTO "Shop.solo" VALUES (3)	OK
+SELECT * FROM "Shop.solo"	[["3"]]
+SELECT * FROM "Shop".solo	[["1"]]
+SELECT count(*) FROM "Shop.solo"	[["1"]]
+DROP TABLE "Solo"	OK
+SELECT * FROM solo	[]
+SELECT * FROM "Solo"	ERROR 42P01
+CREATE TABLE log_app (id INT PRIMARY KEY, message TEXT)	OK
+INSERT INTO log_app VALUES (1,'a'),(2,'b')	OK
+SELECT * FROM log_app	[["1", "a"], ["2", "b"]]
+SELECT message FROM log_app WHERE id = 2	[["b"]]
+SELECT id FROM log_app ORDER BY id DESC LIMIT 1	[["2"]]
+SELECT count(*) FROM log_app	[["2"]]
+CREATE TABLE metric_cpu (id INT PRIMARY KEY)	OK
+INSERT INTO metric_cpu VALUES (1)	OK
+SELECT * FROM metric_cpu	[["1"]]
+CREATE TABLE trace_web (id INT PRIMARY KEY)	OK
+INSERT INTO trace_web VALUES (1)	OK
+SELECT * FROM trace_web	[["1"]]
+CREATE TABLE doc_users (id INT PRIMARY KEY)	OK
+INSERT INTO doc_users VALUES (1)	OK
+SELECT * FROM doc_users WHERE id = 1	[["1"]]
+CREATE TABLE document_orders (id INT PRIMARY KEY)	OK
+INSERT INTO document_orders VALUES (1)	OK
+SELECT * FROM document_orders	[["1"]]
+CREATE TABLE graph_social (id INT PRIMARY KEY)	OK
+INSERT INTO graph_social VALUES (1)	OK
+SELECT * FROM graph_social	[["1"]]
+CREATE TABLE node_list (id INT PRIMARY KEY)	OK
+INSERT INTO node_list VALUES (1)	OK
+SELECT * FROM node_list	[["1"]]
+CREATE TABLE edge_list (id INT PRIMARY KEY)	OK
+INSERT INTO edge_list VALUES (1)	OK
+SELECT * FROM edge_list	[["1"]]
+SELECT * FROM log_nosuch	ERROR 42P01
+SELECT * FROM metric_nosuch	ERROR 42P01
+SELECT * FROM trace_nosuch	ERROR 42P01
+SELECT * FROM doc_nosuch	ERROR 42P01
+SELECT * FROM document_nosuch	ERROR 42P01
+SELECT * FROM graph_nosuch	ERROR 42P01
+SELECT * FROM node_nosuch	ERROR 42P01
+SELECT * FROM edge_nosuch	ERROR 42P01
+CREATE TABLE public.pg_type (mine INT)	OK
+INSERT INTO public.pg_type VALUES (1)	OK
+SELECT mine FROM public.pg_type	[["1"]]
+SELECT typname FROM pg_type WHERE oid = 23	[["int4"]]
+SELECT typname FROM pg_catalog.pg_type WHERE oid = 23	[["int4"]]
+CREATE TABLE CaseTbl (id INT PRIMARY KEY)	OK
+INSERT INTO CASETBL VALUES (1)	OK
+SELECT * FROM casetbl	[["1"]]
+SELECT * FROM CaseTbl	[["1"]]
+SELECT * FROM "casetbl"	[["1"]]
+SELECT * FROM "CaseTbl"	ERROR 42P01
+SELECT table_name FROM information_schema.tables WHERE lower(table_name) = 'casetbl'	[["casetbl"]]
+CREATE TABLE "MyDocs" (id INT PRIMARY KEY)	OK
+SELECT * FROM MyDocs	ERROR 42P01
+SELECT * FROM mydocs	ERROR 42P01
+SELECT * FROM "MyDocs"	[]
+INSERT INTO MyDocs VALUES (1)	ERROR 42P01
+INSERT INTO "MyDocs" VALUES (1)	OK
+SELECT count(*) FROM "MyDocs"	[["1"]]
+ALTER TABLE MyDocs RENAME TO other	ERROR 42P01
+DROP TABLE MyDocs	ERROR 42P01
+DROP TABLE IF EXISTS MyDocs	OK
+SELECT * FROM "MyDocs"	[["1"]]
+ALTER TABLE "MyDocs" RENAME TO OtherDocs	OK
+SELECT * FROM otherdocs	[["1"]]
+DROP TABLE OtherDocs	OK
+CREATE SCHEMA CaseSchema	OK
+CREATE TABLE caseschema.a (id INT PRIMARY KEY)	OK
+SELECT * FROM CASESCHEMA.A	[]
+SELECT * FROM "CaseSchema".a	ERROR 42P01
+DROP SCHEMA CaseSchema CASCADE	OK
+CREATE TABLE "Three" (id INT PRIMARY KEY)	OK
+CREATE TABLE "THREE" (id INT PRIMARY KEY)	OK
+DROP TABLE three	ERROR 42P01
+SELECT * FROM "Three"	[]
+SELECT * FROM "THREE"	[]
+
+SET search_path TO "$user", public	OK
+SHOW search_path	[["\"$user\", public"]]
+SELECT * FROM t	[["1", "1"], ["2", "2"]]
+SET search_path TO public	OK
+SHOW search_path	[["public"]]
+SELECT * FROM t	[["1", "1"], ["2", "2"]]
+SET search_path = public, pg_catalog	OK
+SELECT * FROM t	[["1", "1"], ["2", "2"]]
+SET search_path TO pg_catalog, public	OK
+SELECT * FROM t	[["1", "1"], ["2", "2"]]
+RESET search_path	OK
+SHOW search_path	[["\"$user\", public"]]
+SET search_path TO DEFAULT	OK
+SHOW search_path	[["\"$user\", public"]]
+SELECT set_config('search_path','',false)	[[""]]
+SHOW search_path	[[""]]
+SELECT current_schema()	[[null]]
+SELECT * FROM t	ERROR 42P01
+SELECT * FROM public.t	[["1", "1"], ["2", "2"]]
+SELECT typname FROM pg_type WHERE oid = 23	[["int4"]]
+SELECT pg_advisory_unlock_all()	[[""]]
+CLOSE ALL	OK
+UNLISTEN *	OK
+RESET ALL	OK
+SHOW search_path	[["\"$user\", public"]]
+SELECT * FROM t	[["1", "1"], ["2", "2"]]
+SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL;	OK
+SELECT * FROM t	[["1", "1"], ["2", "2"]]
+
+CREATE SCHEMA twin	OK
+CREATE SCHEMA Twin	ERROR 42P06
+CREATE SCHEMA IF NOT EXISTS TWIN	OK
+SELECT count(*) FROM information_schema.schemata WHERE lower(schema_name) = 'twin'	[["1"]]
+DROP SCHEMA public	ERROR 2BP01
+DROP SCHEMA public CASCADE; CREATE SCHEMA public;	OK
+CREATE TABLE t (id INT PRIMARY KEY)	OK
+SELECT * FROM t	[]
+DROP SCHEMA public CASCADE	OK
+CREATE SCHEMA public	OK
+INSERT INTO t VALUES (1)	ERROR 42P01
+DROP SCHEMA public CASCADE	OK
+DROP SCHEMA public CASCADE	ERROR 3F000
+SELECT * FROM t	ERROR 42P01
+CREATE TABLE t (id INT PRIMARY KEY)	ERROR 3F000

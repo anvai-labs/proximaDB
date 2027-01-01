@@ -19,7 +19,7 @@ async fn catalog_with_default_namespace(
         .expect("native catalog");
     let ddl = DdlService::new(manager.clone());
     ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
+        namespace: vec!["default".into()],
         if_not_exists: true,
         properties: HashMap::new(),
     })
@@ -4565,7 +4565,7 @@ async fn an_update_outside_the_default_namespace_rewrites() {
     .await;
     let ddl = DdlService::new(manager.clone());
     ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["analytics".to_string()],
+        namespace: vec!["analytics".into()],
         if_not_exists: true,
         properties: HashMap::new(),
     })
@@ -6053,7 +6053,7 @@ async fn delete_enforces_cross_namespace_fk() {
     let ddl = DdlService::new(manager.clone());
     for ns in ["xns_a", "xns_b"] {
         ddl.execute(DdlStatement::CreateNamespace {
-            namespace: vec![ns.to_string()],
+            namespace: vec![ns.into()],
             if_not_exists: true,
             properties: HashMap::new(),
         })
@@ -6933,7 +6933,7 @@ impl StatementCostFixture {
 
         DdlService::new(manager.clone())
             .execute(DdlStatement::CreateNamespace {
-                namespace: vec!["default".to_string()],
+                namespace: vec!["default".into()],
                 if_not_exists: true,
                 properties: HashMap::new(),
             })
@@ -8698,7 +8698,7 @@ async fn native_table_fixture(
         .expect("native catalog");
     let ddl = DdlService::new(manager.clone());
     ddl.execute(DdlStatement::CreateNamespace {
-        namespace: vec!["default".to_string()],
+        namespace: vec!["default".into()],
         if_not_exists: true,
         properties: HashMap::new(),
     })
@@ -11581,4 +11581,53 @@ fn null_is_stored_or_refused_alike_for_every_column_type() {
             }
         }
     }
+}
+
+/// A DELETE of a caller without a tenant is the default tenant's: its cascade looks for
+/// children among that tenant's tables alone.
+#[tokio::test]
+async fn a_delete_without_a_tenant_finds_no_child_of_another_tenant() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let (manager, ddl) = catalog_with_default_namespace(temp_dir.path()).await;
+    let parser = crate::query::sql_frontend::SqlFrontendParser::new();
+    let parsed = |sql: &str| parser.parse_ddl(sql).expect("parse").expect("ddl");
+    // Declared before acme has a `parent`, so the reference is kept by name.
+    let child = "CREATE TABLE child (id INT PRIMARY KEY, p INT, \
+                 FOREIGN KEY (p) REFERENCES parent(id) ON DELETE CASCADE)";
+    ddl.execute_scoped(parsed(child), Some("acme"))
+        .await
+        .expect("child");
+    ddl.execute(parsed("CREATE TABLE parent (id INT PRIMARY KEY)"))
+        .await
+        .expect("parent");
+    let dml = dml_over(&manager, Arc::new(ExplainOnlyRecordStore));
+    let locked = dml
+        .transaction_op_lock_set(&[("parent".to_string(), None, TxnLockScope::DeleteCascade)])
+        .await
+        .expect("lock set");
+    let names: Vec<_> = locked.iter().map(|id| id.name.as_str()).collect();
+    assert_eq!(names, ["parent"]);
+}
+
+/// Only a table the caller cannot see is absent; a name or tenant the catalog cannot
+/// read is an error, for the statement's target and for the DDL lock alike.
+#[tokio::test]
+async fn a_catalog_that_cannot_be_read_does_not_say_a_table_is_absent() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let manager = Arc::new(CatalogManager::new());
+    manager
+        .create_native_catalog("native", temp.path().to_string_lossy().as_ref())
+        .await?;
+    let dml = wal_dml(&manager, &temp.path().join("wal")).await;
+    assert!(!dml.table_visible_for_tenant("nosuch", Some("acme")).await?);
+    // A table that is not there is no error: the statement itself reports it.
+    assert!(dml.lock_table_for_ddl("nosuch", None).await.is_ok());
+    let reserved = crate::storage::tenant::context::TenantContext::for_tenant_id("_operator");
+    assert!(dml.lock_table_for_ddl("t", Some(&reserved)).await.is_err());
+    assert!(
+        dml.table_visible_for_tenant("t", Some("_operator"))
+            .await
+            .is_err()
+    );
+    Ok(())
 }

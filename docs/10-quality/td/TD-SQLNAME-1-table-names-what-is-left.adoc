@@ -1,0 +1,53 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SQLNAME-1: table names and references, what is left
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2026-12-31)
+| Priority | **MEDIUM**
+| Component | `crates/control/proximadb-catalog` (`sql_name`, `manager`), the DDL and DML services
+| Relates to | TD-ROWKEY-1, TD-PGSCHEMA-1
+|===
+
+== What is left
+
+. **A reference declared before its parent exists follows the name.** 0.8.1 accepts it, as before, and stores no
+  object id. PostgreSQL refuses it with `42P01`. 0.8.1 also refuses `ALTER TABLE ... ADD CONSTRAINT`, so a forward
+  reference is today the only way to declare two tables that refer to each other. The refusal lands together with
+  `ADD CONSTRAINT`.
+. **`DROP TABLE` of a referenced parent is accepted.** PostgreSQL refuses it with `2BP01`. An insert into the child
+  then names the missing parent; it is never checked against a new table of the same name.
+. **`proximadb-migrate rekey-collections` is a removal candidate.** It moves entries written by earlier data formats,
+  and a directory of those formats is now refused at the start. Removing it needs the owner's approval.
+. **SQL does not reach a graph's catalog entry.** Observed on 2026-12-31 over pgwire with one graph: `SELECT`,
+  `INSERT`, `UPDATE` and `DELETE` against `__graph_collections.<graph>`, quoted and unquoted, all answer `42P01`; the
+  entry is unchanged and the graph opens after a restart. No reserved-name check covers these statements; why they do
+  not resolve has not been read.
+. **Statistics keys keep the case a statement wrote.** `Inv` and `inv` naming one table give two keys, so the other
+  case gets no distinct-count estimate; the registry feeds only that planner estimate, and no result changes. The key
+  should come from the resolved table. Whether an estimate survives `DROP` then `CREATE` of the same name has not
+  been tested.
+. **The data-format mark is on local directories only.** A catalog on an object store, started with a fresh local data
+  directory, is not refused, and an entry without `collection.id` under an old key is not reported; it is not found by
+  name. By reading, not run.
+. **The name-resolution guard does not see a `TableIdentifier { .. }` literal.**
+. **`DROP SCHEMA ... CASCADE` reads the schema's tables twice:** once to lock them and drop their cached results, and
+  again when it drops them. A table created between the two is dropped without its lock or its cache invalidation.
+. **A cascade that fails halfway is not rolled back;** the error names what is gone.
+. **The REST drop of a catalog namespace takes no table locks and invalidates no result cache**
+  (`src/network/rest/canonical/catalog.rs`).
+. **Open: `RETURNING` over REST SQL and gRPC answers no rows,** a requested result missing behind a success. Seen
+  in a run of `tests/pgwire_schema_names_e2e.rs`: the statement writes and REST answers an empty list; the count in
+  that answer was not checked. pgwire answers the rows. A wrong qualifier or an expression in the list is refused on
+  every surface; a column the table does not have is refused only by pgwire, and REST SQL, gRPC and the embedded
+  library write the row and answer success. Over REST a refused list is reported with the read path's message. About half a day:
+  `try_sql_write_dispatch` returns the rows as `execute_scoped_returning`, `returning_shape` and `project_returning`
+  give them. To check: the gRPC mapping, the count over REST, and that the refusals pgwire makes before `RETURNING`
+  apply on every surface.
+. **A qualified sort key whose column is not selected is refused (`0A000`),** e.g.
+  `SELECT a.id FROM a JOIN b ON … ORDER BY b.id`. It needs a hidden sort column.
+. **A table's qualifier is matched as written first** (TD-OLAP-18): `SELECT "A".id FROM a` answers, where
+  PostgreSQL refuses; `RETURNING` refuses it.
+. **`ALTER TABLE … RENAME TO` asks no write lease;** the pod assignment and the statistics stay under the old name.

@@ -422,6 +422,7 @@ mod tests {
             ("shop.orders", "orders"),
             (r#""Shop".orders"#, "Orders"),
             (r#""a.b""#, r#""a.b""#),
+            ("solo", r#""Solo""#),
         ] {
             let cache = Arc::new(QueryResultCache::<DummyCacheable>::with_defaults());
             let key = StructuralKey::new("t", "public", QueryKey::from_sql("SELECT 1"));

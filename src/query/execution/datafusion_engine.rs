@@ -11,11 +11,11 @@ use crate::query::execution::engine::{
     ExecutionEngine, ExecutionError, ExecutionPipelineResult, ExecutionStreamResult,
     QueryExecutionContext,
 };
-#[cfg(feature = "datafusion-integration")]
-use crate::query::execution::engine::{normalize_table_key, table_reference};
 use async_trait::async_trait;
 #[cfg(feature = "datafusion-integration")]
 use futures::{StreamExt, stream};
+#[cfg(feature = "datafusion-integration")]
+use proximadb_catalog::sql_name::{Part, SqlName};
 #[cfg(feature = "datafusion-integration")]
 use proximadb_relational_frontend::lower_sql;
 #[cfg(feature = "datafusion-integration")]
@@ -32,8 +32,46 @@ pub struct DataFusionLocalEngine;
 
 #[cfg(feature = "datafusion-integration")]
 fn pinned_table_uses_exact_identifier(name: &str) -> bool {
-    name != normalize_table_key(name)
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    !name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The reference for `name`, each part spelled by `spell`.
+#[cfg(feature = "datafusion-integration")]
+fn reference_of(name: &str, spell: fn(&Part) -> String) -> datafusion::common::TableReference {
+    use datafusion::common::TableReference;
+    let parsed = SqlName::parse(name).unwrap_or_else(|_| SqlName::bare(name));
+    let parsed = parsed.without_default_schema();
+    let parts: Vec<String> = parsed.parts().iter().map(spell).collect();
+    match parts.as_slice() {
+        [table] => TableReference::bare(table.as_str()),
+        [schema, table] => TableReference::partial(schema.as_str(), table.as_str()),
+        [catalog, schema, table] => {
+            TableReference::full(catalog.as_str(), schema.as_str(), table.as_str())
+        }
+        _ => TableReference::bare(name),
+    }
+}
+
+/// Where DataFusion holds the table that a statement calls `name`: under that name as
+/// written, so that two tables of a statement are two.
+#[cfg(feature = "datafusion-integration")]
+pub(crate) fn table_reference(name: &str) -> datafusion::common::TableReference {
+    reference_of(name, |part| part.text.clone())
+}
+
+/// Where DataFusion's own SQL planner looks for `name`: it reads a part without quotes
+/// in lower case.
+#[cfg(feature = "datafusion-integration")]
+pub(crate) fn planner_reference(name: &str) -> datafusion::common::TableReference {
+    reference_of(name, |part| {
+        if part.quoted {
+            part.text.clone()
+        } else {
+            part.text.to_lowercase()
+        }
+    })
 }
 
 #[cfg(feature = "datafusion-integration")]
@@ -242,7 +280,7 @@ impl DataFusionLocalEngine {
             })?;
         }
         for (name, location) in &context.parquet_tables {
-            let table_key = normalize_table_key(name);
+            let table_key = SqlName::statement_key(name);
             let abac_policy = context.parquet_table_abac.get(&table_key);
             if context.parquet_abac_required && abac_policy.is_none() {
                 return Err(ExecutionError::Context(format!(
@@ -258,7 +296,12 @@ impl DataFusionLocalEngine {
                 crate::query::execution::engine::ParquetTableAbacPolicy::DeniedWithSchema(schema),
             ) = abac_policy
             {
-                register_denied_parquet_table(&ctx, name, schema.clone())?;
+                register_denied_parquet_table(
+                    &ctx,
+                    name,
+                    context.names_differ_only_in_case,
+                    schema.clone(),
+                )?;
                 continue;
             }
             // ADR-025 (relational cold path): a materialized table reads its cold
@@ -278,7 +321,7 @@ impl DataFusionLocalEngine {
                     location,
                     tbl,
                     cfg.source.as_ref(),
-                    context.identity.tenant_id.as_deref(),
+                    context,
                     abac_policy,
                 )
                 .await?;
@@ -320,9 +363,13 @@ impl DataFusionLocalEngine {
                     Some(policy) => wrap_parquet_provider_with_abac(name, table, policy)?,
                     None => table,
                 };
-            register_in_schema(&ctx, name, provider).map_err(|e| {
-                ExecutionError::Context(format!("register object-store parquet table {name}: {e}"))
-            })?;
+            register_in_schema(&ctx, name, context.names_differ_only_in_case, provider).map_err(
+                |e| {
+                    ExecutionError::Context(format!(
+                        "register object-store parquet table {name}: {e}"
+                    ))
+                },
+            )?;
         }
 
         // TD-USUB-2: register native (non-Parquet) relational tables so the full ANSI
@@ -355,10 +402,15 @@ impl DataFusionLocalEngine {
                 {
                     let provider =
                         crate::query::execution::layer_a::LayerATableProvider::new(snapshot);
-                    register_in_schema(&ctx, name.as_str(), std::sync::Arc::new(provider))
-                        .map_err(|e| {
-                            ExecutionError::Context(format!("register native table {name}: {e}"))
-                        })?;
+                    register_in_schema(
+                        &ctx,
+                        name.as_str(),
+                        context.names_differ_only_in_case,
+                        std::sync::Arc::new(provider),
+                    )
+                    .map_err(|e| {
+                        ExecutionError::Context(format!("register native table {name}: {e}"))
+                    })?;
                     tracing::debug!(
                         target: "proximadb::compute_route",
                         table = %name,
@@ -402,7 +454,13 @@ impl DataFusionLocalEngine {
                         .map_err(|e| {
                             ExecutionError::Context(format!("native table memtable {name}: {e}"))
                         })?;
-                register_in_schema(&ctx, name.as_str(), std::sync::Arc::new(mem)).map_err(|e| {
+                register_in_schema(
+                    &ctx,
+                    name.as_str(),
+                    context.names_differ_only_in_case,
+                    std::sync::Arc::new(mem),
+                )
+                .map_err(|e| {
                     ExecutionError::Context(format!("register native table {name}: {e}"))
                 })?;
                 tracing::debug!(
@@ -459,7 +517,7 @@ impl DataFusionLocalEngine {
                 })
                 .collect();
             schemas.insert(
-                normalize_table_key(name),
+                SqlName::statement_key(name),
                 std::sync::Arc::new(RelationalSchema::new(cols)),
             );
         }
@@ -511,6 +569,14 @@ impl DataFusionLocalEngine {
         };
 
         let df = match lowered_plan {
+            None if context.names_differ_only_in_case => {
+                return Err(ExecutionError::Planning(
+                    "0A000: this query names two tables that differ only in case, which its \
+                     engine cannot tell apart"
+                        .into(),
+                )
+                .into());
+            }
             None if pinned_uses_engine_sql => engine_sql(&ctx, &uuid_constants_as_text(sql))
                 .await
                 .map_err(|e| typed("sql", e))?,
@@ -542,7 +608,7 @@ impl DataFusionLocalEngine {
                     for name in native.tables.values() {
                         if let Ok(provider) = ctx.table_provider(table_reference(name)).await {
                             spellings.insert(
-                                normalize_table_key(name),
+                                SqlName::statement_key(name),
                                 std::sync::Arc::new(RelationalSchema::new(
                                     provider
                                         .schema()
@@ -703,8 +769,10 @@ struct ParquetSchemaCatalog {
 #[cfg(feature = "datafusion-integration")]
 impl proximadb_relational_frontend::CatalogLookup for ParquetSchemaCatalog {
     fn lookup_table(&self, name: &str) -> Option<std::sync::Arc<RelationalSchema>> {
+        // A pinned table is registered as this planner reads its name.
         self.schemas
-            .get(&normalize_table_key(name))
+            .get(&SqlName::statement_key(name))
+            .or_else(|| self.schemas.get(&SqlName::folded_statement_key(name)))
             .map(std::sync::Arc::clone)
     }
 }
@@ -1644,11 +1712,12 @@ fn ordered_dv_base_enabled() -> bool {
 fn register_denied_parquet_table(
     ctx: &datafusion::prelude::SessionContext,
     name: &str,
+    names_differ_only_in_case: bool,
     schema: arrow_schema::SchemaRef,
 ) -> Result<(), ExecutionError> {
     let provider =
         crate::datafusion::engine_adapters::AbacTableProvider::denied_with_schema(schema);
-    register_in_schema(ctx, name, provider).map_err(|e| {
+    register_in_schema(ctx, name, names_differ_only_in_case, provider).map_err(|e| {
         ExecutionError::Context(format!("register denied parquet table {name}: {e}"))
     })?;
     Ok(())
@@ -1670,26 +1739,35 @@ fn wrap_parquet_provider_with_abac(
     })
 }
 
-/// Register a table under the name a statement writes. `shop.orders` needs the
-/// schema `shop` in this query's own catalog, which starts with the default one only.
+/// Register a table under the name a statement writes, and where the engine's own SQL
+/// planner looks for it. `shop.orders` needs the schema `shop` in this query's own
+/// catalog, which starts with the default one only. A reference that is taken already
+/// holds the same table: [`QueryExecutionContext::names_differ_only_in_case`] says when
+/// the planner's reference would not, and then it is left out.
 #[cfg(feature = "datafusion-integration")]
 fn register_in_schema(
     ctx: &datafusion::prelude::SessionContext,
     name: &str,
+    names_differ_only_in_case: bool,
     provider: std::sync::Arc<dyn datafusion::datasource::TableProvider>,
 ) -> datafusion::error::Result<()> {
-    let reference = table_reference(name);
-    if let (Some(schema), Some(catalog)) = (
-        reference.schema(),
-        ctx.catalog(&ctx.state().config().options().catalog.default_catalog),
-    ) && catalog.schema(schema).is_none()
-    {
-        catalog.register_schema(
-            schema,
-            std::sync::Arc::new(datafusion::catalog::MemorySchemaProvider::new()),
-        )?;
+    let planner = (!names_differ_only_in_case).then(|| planner_reference(name));
+    for reference in std::iter::once(table_reference(name)).chain(planner) {
+        if let (Some(schema), Some(catalog)) = (
+            reference.schema(),
+            ctx.catalog(&ctx.state().config().options().catalog.default_catalog),
+        ) && catalog.schema(schema).is_none()
+        {
+            catalog.register_schema(
+                schema,
+                std::sync::Arc::new(datafusion::catalog::MemorySchemaProvider::new()),
+            )?;
+        }
+        if !ctx.table_exist(reference.clone())? {
+            ctx.register_table(reference, provider.clone())?;
+        }
     }
-    ctx.register_table(reference, provider).map(|_| ())
+    Ok(())
 }
 
 #[cfg(feature = "datafusion-integration")]
@@ -1699,9 +1777,12 @@ async fn register_merged_olap_table(
     location: &str,
     table: &crate::query::execution::olap_delta_merge::OlapDeltaTable,
     source: &dyn crate::query::execution::olap_delta_merge::OlapDeltaSource,
-    tenant: Option<&str>,
+    context: &QueryExecutionContext,
     abac_policy: Option<&crate::query::execution::engine::ParquetTableAbacPolicy>,
 ) -> Result<(), ExecutionError> {
+    let tenant = context.identity.tenant_id.as_deref();
+    let register =
+        |provider| register_in_schema(ctx, name, context.names_differ_only_in_case, provider);
     use crate::query::execution::engine::ParquetTableAbacPolicy;
     use datafusion::arrow::record_batch::RecordBatch;
     use proximadb_storage_common::proxima_arrow::proxima_records_to_record_batch;
@@ -1711,7 +1792,12 @@ async fn register_merged_olap_table(
     // 0. Denied subject: never read WAL delta or row groups; expose only schema
     //    wrapped in a zero-row EmptyExec provider.
     if let Some(ParquetTableAbacPolicy::DeniedWithSchema(schema)) = abac_policy {
-        return register_denied_parquet_table(ctx, name, schema.clone());
+        return register_denied_parquet_table(
+            ctx,
+            name,
+            context.names_differ_only_in_case,
+            schema.clone(),
+        );
     }
     if let Some(policy @ ParquetTableAbacPolicy::Denied) = abac_policy {
         let base = crate::datafusion::open_object_store_parquet_location(
@@ -1723,7 +1809,7 @@ async fn register_merged_olap_table(
         .await
         .map_err(|e| ExecutionError::Context(format!("olap-merge denied base open {name}: {e}")))?;
         let provider = wrap_parquet_provider_with_abac(name, base, policy)?;
-        register_in_schema(ctx, name, provider).map_err(|e| {
+        register(provider).map_err(|e| {
             ExecutionError::Context(format!("olap-merge denied register {name}: {e}"))
         })?;
         return Ok(());
@@ -1751,7 +1837,7 @@ async fn register_merged_olap_table(
             Some(policy) => wrap_parquet_provider_with_abac(name, base, policy)?,
             None => base,
         };
-        register_in_schema(ctx, name, provider).map_err(|e| {
+        register(provider).map_err(|e| {
             ExecutionError::Context(format!("olap-merge bare register {name}: {e}"))
         })?;
         return Ok(());
@@ -1825,7 +1911,7 @@ async fn register_merged_olap_table(
         Some(policy) => wrap_parquet_provider_with_abac(name, Arc::new(merged), policy)?,
         None => Arc::new(merged),
     };
-    register_in_schema(ctx, name, provider)
+    register(provider)
         .map_err(|e| ExecutionError::Context(format!("olap-merge register {name}: {e}")))?;
     Ok(())
 }
@@ -3299,8 +3385,13 @@ mod geometry_tests {
             arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
             arrow_schema::Field::new("dept", arrow_schema::DataType::Utf8, true),
         ]));
-        super::register_denied_parquet_table(&ctx, "shop.orders", std::sync::Arc::clone(&schema))
-            .expect("schema-qualified denied parquet table must register cleanly");
+        super::register_denied_parquet_table(
+            &ctx,
+            "shop.orders",
+            false,
+            std::sync::Arc::clone(&schema),
+        )
+        .expect("schema-qualified denied parquet table must register cleanly");
         let df = ctx
             .sql("SELECT id, dept FROM shop.orders")
             .await
@@ -3312,5 +3403,34 @@ mod geometry_tests {
             total_rows, 0,
             "denied schema-qualified table returns 0 rows"
         );
+    }
+}
+
+#[cfg(all(test, feature = "datafusion-integration"))]
+mod lookup_tests {
+    use super::*;
+    use proximadb_relational_frontend::CatalogLookup;
+
+    /// A dot inside quotes is part of a name: `"shop.orders"` and `shop.orders` are
+    /// two tables, and neither stands for the other.
+    #[test]
+    fn a_dotted_name_is_not_a_schema_and_a_table() {
+        let holding = |name: &str| ParquetSchemaCatalog {
+            schemas: HashMap::from([(
+                SqlName::statement_key(name),
+                std::sync::Arc::new(RelationalSchema::new(Vec::new())),
+            )]),
+        };
+        for (held, asked) in [
+            ("shop.orders", r#""shop.orders""#),
+            (r#""shop.orders""#, "shop.orders"),
+        ] {
+            assert!(
+                holding(held).lookup_table(asked).is_none(),
+                "{held} {asked}"
+            );
+        }
+        // Without quotes another case is meant as the same name.
+        assert!(holding("shop.orders").lookup_table("Shop.Orders").is_some());
     }
 }

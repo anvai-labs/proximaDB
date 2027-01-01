@@ -35,3 +35,15 @@ native `CREATE TABLE CaseTbl (ColMine INT)` round-trip, kill-switch).
 Re-run the ClickBench ledger (default config): ProximaDB **≥35/43** (DuckDB parity), with the 37 case-fold failures
 gone; TPC-H (22) / TPC-DS pgwire ratchets unchanged. The one real passing scan query before the fix (q01) ran
 706 ms (DF) vs 99 ms (DuckDB) — a separate, smaller perf item once conformance is confirmed.
+
+== To decide before the first stable release
+
+PostgreSQL folds an unquoted name to lower case when it is created; this server stores it as written and finds
+it in another case. So `CREATE SCHEMA Shop` beside `shop` makes a second schema, `CREATE SCHEMA IF NOT EXISTS Shop`
+does so without a word, and a listing shows `CaseTbl` where PostgreSQL shows `casetbl`. The cases are the
+rows of `KNOWN_DIFFERENCES` in `tests/pgwire_schema_names_e2e.rs` that name this entry.
+
+A statement also shows the difference when it needs the engine's own SQL planner (a join or a subquery the
+shared lowering declines) over a published table and a table whose name differs from it only in case: that
+planner folds the two names together, so the statement answers `0A000`. It never reads the other table.
+`one_statement_reads_two_tables_of_one_name` in `tests/pgwire_same_table_name_e2e.rs` holds the case.

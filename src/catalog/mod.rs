@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_table_scoped_does_not_double_prefix_explicit_tenant_namespace() {
+    async fn a_schema_with_the_tenants_own_name_lies_below_the_tenant() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let manager = CatalogManager::new();
         manager
@@ -323,7 +323,7 @@ mod tests {
 
         assert_eq!(
             table_id.namespace,
-            vec!["acmecorp".to_string(), "analytics".to_string()]
+            ["acmecorp", "acmecorp", "analytics"].map(String::from)
         );
         assert_eq!(table_id.name, "events");
     }
@@ -742,7 +742,7 @@ mod tests {
             .expect("Expected resolve_table to succeed");
         assert_eq!(catalog.name(), "default");
         assert_eq!(id.name, "users");
-        assert_eq!(id.namespace, vec!["default"]);
+        assert_eq!(id.namespace, vec!["default", "default"]);
 
         // Clean up
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
@@ -766,7 +766,7 @@ mod tests {
             .expect("Expected resolve_table to succeed");
         assert_eq!(catalog.name(), "default");
         assert_eq!(id.name, "users");
-        assert_eq!(id.namespace, vec!["mydb"]);
+        assert_eq!(id.namespace, vec!["default", "mydb"]);
 
         // Clean up
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
@@ -790,7 +790,7 @@ mod tests {
             .expect("Expected resolve_table to succeed");
         assert_eq!(catalog.name(), "mycat");
         assert_eq!(id.name, "users");
-        assert_eq!(id.namespace, vec!["mydb"]);
+        assert_eq!(id.namespace, vec!["default", "mydb"]);
 
         // Clean up
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
@@ -814,7 +814,7 @@ mod tests {
             .expect("Expected resolve_table to succeed");
         assert_eq!(catalog.name(), "catalog");
         assert_eq!(id.name, "users");
-        assert_eq!(id.namespace, vec!["db", "schema"]);
+        assert_eq!(id.namespace, vec!["default", "db", "schema"]);
 
         // Clean up
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;

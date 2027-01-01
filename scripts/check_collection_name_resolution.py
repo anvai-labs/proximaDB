@@ -29,6 +29,11 @@ Guarded primitives (a lightweight line scan, not a Rust parser):
 - ``CollectionScope::System`` — the system scope itself; list every use.
 - ``resolve_table_scoped(.., None)`` — a tenantless table resolution reads the
   default tenant's key.
+- ``TableIdentifier::new(`` / ``TableIdentifier::parse(`` — a catalog key put
+  together by hand. A name a request carried is resolved
+  (``resolve_table_scoped``) or keyed by ``collection_keys::collection_key``; a
+  listed call builds a key from levels that are already the catalog's own, or
+  from a route that names the levels one by one.
 - the vector-operations funnel, called from outside its own module
   (``src/services/operations/vectors/``): ``.get_or_load_collection(``,
   ``.resolve_collection_object_id(``, ``.get_engine_for_collection(``,
@@ -69,6 +74,7 @@ from check_ownerless_create_guard import TEST_ATTR_RE, brace_depths, is_test_fil
 
 ROOT = Path(__file__).resolve().parents[1]
 FUNNEL = "vector-ops funnel"
+KEY = "catalog key built by hand"
 SCAN_ROOTS = ("src", "crates", "apps")
 
 #: ``(label, pattern)`` — a hit is a production line matching the pattern.
@@ -94,6 +100,10 @@ PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "resolve_table_scoped(.., None)",
         re.compile(r"\bresolve_table_scoped(_exact)?\s*\([^;]*,\s*None\s*\)"),
+    ),
+    (
+        KEY,
+        re.compile(r"\bTableIdentifier::(?:new|parse)\s*\("),
     ),
     (
         FUNNEL,
@@ -127,6 +137,79 @@ class Site:
 #: directions: one more call is unlisted, one fewer leaves room for exactly
 #: that (lower it), and a listed site that disappeared is stale.
 ALLOWED: list[tuple[str, str, int, str]] = [
+    # ── catalog keys built from the catalog's own levels ──
+    (
+        "crates/control/proximadb-catalog/src/glue.rs",
+        KEY,
+        1,
+        "keys of the tables the external catalog lists in the levels asked for",
+    ),
+    (
+        "crates/control/proximadb-catalog/src/iceberg_rest_service.rs",
+        KEY,
+        6,
+        "the Iceberg REST routes name levels and table apart; scoped_namespace puts the tenant first",
+    ),
+    (
+        "crates/control/proximadb-catalog/src/lib.rs",
+        KEY,
+        1,
+        "the catalog's own listing helper over its levels",
+    ),
+    (
+        "crates/control/proximadb-catalog/src/model_registry_service.rs",
+        KEY,
+        1,
+        "the model registry's own system namespace",
+    ),
+    (
+        "crates/control/proximadb-catalog/src/native.rs",
+        KEY,
+        5,
+        "the native catalog's own entries",
+    ),
+    (
+        "crates/control/proximadb-catalog/src/oltp.rs",
+        KEY,
+        1,
+        "the OLTP catalog's own rows",
+    ),
+    (
+        "crates/control/proximadb-catalog/src/polaris.rs",
+        KEY,
+        1,
+        "keys of the tables the external catalog lists",
+    ),
+    (
+        "crates/control/proximadb-catalog/src/sql_name.rs",
+        KEY,
+        1,
+        "the one builder of a key from a parsed name",
+    ),
+    (
+        "crates/control/proximadb-catalog/src/unity.rs",
+        KEY,
+        1,
+        "keys of the tables the external catalog lists",
+    ),
+    (
+        "src/network/rest/canonical/catalog.rs",
+        KEY,
+        3,
+        "the catalog routes name levels and table apart",
+    ),
+    (
+        "src/services/graph_collection.rs",
+        KEY,
+        2,
+        "the graph collections' reserved namespace, from a validated tenant",
+    ),
+    (
+        "src/services/system_catalog_state.rs",
+        KEY,
+        3,
+        "the catalog state's own entries",
+    ),
     # ── the internal lookup: background work and explicit internal branches ──
     (
         "crates/binding/proximadb-embedded/src/lib.rs",
@@ -398,10 +481,13 @@ def self_test() -> int:
         "async fn get_collection_internal(&self, id: &str) -> Result<Option<Collection>> {",
         "let c = catalog.resolve_table_scoped(name, Some(tenant)).await?;",
         "let c = self.resolve(Tenant(\"acme\"), name).await?;",
+        "let k = collection_key(name, tenant);",
         "let r = reader.vector(file_path, id).await?;",
         "let r = self.inner_reader.vector(&sst_file, id).await;",
     ]
     unscoped = [
+        "let k = TableIdentifier::parse(name);",
+        "let k = proximadb_catalog::TableIdentifier::new(levels, name);",
         "let c = port.get_collection_internal(name).await?;",
         "let c = self.collection_internal(name).await?;",
         "let c = state.collection_service.collection(name).await?;",

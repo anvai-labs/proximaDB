@@ -5607,7 +5607,7 @@ mod tests {
         // a collection under the default key, even on a single-tenant server.
         let (single, single_catalog_manager, _temp_dir) = catalog_service(None).await?;
         let catalog = single_catalog_manager.default_catalog().await?;
-        let unscoped = TableIdentifier::new(vec!["default".to_string()], "plain_me");
+        let unscoped = proximadb_catalog::collection_keys::collection_key("plain_me", "default");
         let mut owned_row = proximadb_catalog::CatalogTableSchema::new("plain_me".to_string())
             .with_column(proximadb_catalog::CatalogColumn::new(
                 1,
@@ -5621,13 +5621,15 @@ mod tests {
         owned_row
             .properties
             .insert("tags".to_string(), "tenant:acme".to_string());
-        catalog
-            .create_namespace_for_tenant(
-                &["default".to_string()],
-                std::collections::HashMap::new(),
-                None,
-            )
-            .await?;
+        for depth in 1..=unscoped.namespace.len() {
+            // The catalog may hold the outer level already.
+            let level = &unscoped.namespace[..depth];
+            if !catalog.namespace_exists(level).await? {
+                catalog
+                    .create_namespace_for_tenant(level, std::collections::HashMap::new(), None)
+                    .await?;
+            }
+        }
         catalog.create_table(&unscoped, owned_row).await?;
         let refused = single
             .create_collection(&collection_config("plain_me"))
@@ -5718,9 +5720,7 @@ mod tests {
     /// The catalog row of collection `name`, as `upsert_collection_catalog_asset`
     /// derives its identifier (tenant-prefixed namespaces off).
     fn row_identifier(name: &str) -> TableIdentifier {
-        crate::storage::metadata::collection_mapping::collection_table_identifier(
-            &collection_config(name),
-        )
+        proximadb_catalog::collection_keys::collection_key(name, proximadb_tenant::DEFAULT_TENANT)
     }
 
     async fn catalog_of(env: &crate::testing::CatalogBackedService) -> Result<Arc<dyn Catalog>> {
@@ -6908,8 +6908,9 @@ mod tests {
         // identity guard ratchets direct default-catalog uses in this file, and
         // a test-side lookup must not spend one.
         let catalog = mgr.get_catalog("default").await?;
-        let identifier = crate::storage::metadata::collection_mapping::collection_table_identifier(
-            after.config.as_ref().unwrap(),
+        let identifier = proximadb_catalog::collection_keys::collection_key(
+            &after.config.as_ref().unwrap().name,
+            proximadb_tenant::DEFAULT_TENANT,
         );
         let table = catalog.get_table(&identifier).await?;
         // The reserved filterable band is ids [100, 200): assert by RANGE, not by a
@@ -7215,8 +7216,10 @@ mod tests {
             "collection id {collection_id} must follow the live catalog floor {relational_id}"
         );
 
-        let collection_identifier =
-            crate::storage::metadata::collection_mapping::collection_table_identifier(&config);
+        let collection_identifier = proximadb_catalog::collection_keys::collection_key(
+            &config.name,
+            proximadb_tenant::DEFAULT_TENANT,
+        );
         let collection_schema = catalog.get_table(&collection_identifier).await?;
         assert_eq!(collection_schema.object_id, Some(collection_id));
         assert_eq!(
@@ -8385,9 +8388,9 @@ mod tests {
         );
 
         let catalog = catalog_manager.default_catalog().await?;
-        let table_id = TableIdentifier::new(
-            vec!["default".to_string()],
-            "catalog_vector_assets".to_string(),
+        let table_id = proximadb_catalog::collection_keys::collection_key(
+            "catalog_vector_assets",
+            proximadb_tenant::DEFAULT_TENANT,
         );
         let schema = catalog.get_table(&table_id).await?;
         assert_eq!(schema.properties.get("collection.id"), Some(&collection.id));
@@ -8540,8 +8543,9 @@ mod tests {
             &collection,
         )
         .expect("schema from collection");
-        let identifier = crate::storage::metadata::collection_mapping::collection_table_identifier(
-            collection.config.as_ref().expect("config"),
+        let identifier = proximadb_catalog::collection_keys::collection_key(
+            &collection.config.as_ref().expect("config").name,
+            proximadb_tenant::DEFAULT_TENANT,
         );
         let restored =
             crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
@@ -8747,8 +8751,10 @@ mod tests {
 
         // Peek at the catalog table directly.
         let catalog = mgr.default_catalog().await?;
-        let identifier =
-            crate::storage::metadata::collection_mapping::collection_table_identifier(&config);
+        let identifier = proximadb_catalog::collection_keys::collection_key(
+            &config.name,
+            proximadb_tenant::DEFAULT_TENANT,
+        );
         let schema = catalog.get_table(&identifier).await?;
 
         // Canonical columns are typed, in the 200+ band.
@@ -8818,8 +8824,10 @@ mod tests {
         // property directly (no typed 200+ columns).
         let columns = vec![canonical_col("u", ProximaType::UInt64)];
         let catalog = mgr.default_catalog().await?;
-        let identifier =
-            crate::storage::metadata::collection_mapping::collection_table_identifier(&config);
+        let identifier = proximadb_catalog::collection_keys::collection_key(
+            &config.name,
+            proximadb_tenant::DEFAULT_TENANT,
+        );
         let mut schema = catalog.get_table(&identifier).await?;
         schema.properties.insert(
             crate::storage::metadata::collection_mapping::CANONICAL_SCHEMA_PROPERTY.to_string(),

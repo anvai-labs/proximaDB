@@ -14,6 +14,8 @@ use anyhow::Result;
 use tokio::sync::RwLock;
 use tracing::{debug, info};
 
+use super::search_path::{DEFAULT_SEARCH_PATH, SearchPath};
+
 /// Session manager for PostgreSQL connections
 pub struct SessionManager {
     /// Active sessions
@@ -121,9 +123,16 @@ impl Default for SessionManager {
 /// CHARACTERISTICS AS TRANSACTION READ ONLY` is another spelling of setting it.
 pub const DEFAULT_TRANSACTION_READ_ONLY: &str = "default_transaction_read_only";
 
+/// The schemas an unqualified name is looked up in.
+pub const SEARCH_PATH: &str = "search_path";
+
 /// The parameters a client can change whose new value the server reports with a
 /// ParameterStatus.
-pub const REPORTED_PARAMETERS: [&str; 2] = ["application_name", DEFAULT_TRANSACTION_READ_ONLY];
+pub const REPORTED_PARAMETERS: [&str; 3] = [
+    "application_name",
+    DEFAULT_TRANSACTION_READ_ONLY,
+    SEARCH_PATH,
+];
 
 /// PostgreSQL session
 #[derive(Debug, Clone)]
@@ -245,6 +254,23 @@ impl Session {
         }
     }
 
+    /// `SET LOCAL name TO DEFAULT`: the startup value until the open transaction or
+    /// implicit unit ends.
+    pub fn reset_local_parameter(&mut self, name: &str) {
+        let session_value = match self.local_parameters.remove(name) {
+            Some(earlier) => earlier,
+            None => self.parameters.get(name).cloned(),
+        };
+        let startup_value = self.startup_parameters.get(name).cloned();
+        let parameters = self.changing_parameters();
+        match startup_value {
+            Some(value) => parameters.insert(name.to_string(), value),
+            None => parameters.remove(name),
+        };
+        self.local_parameters
+            .insert(name.to_string(), session_value);
+    }
+
     /// `RESET ALL` (and the parameters' part of `DISCARD ALL`).
     pub fn reset_all_parameters(&mut self) {
         self.local_parameters.clear();
@@ -279,10 +305,10 @@ impl Session {
 
     /// The value the client is told for one of [`REPORTED_PARAMETERS`].
     pub fn reported(&self, name: &str) -> &str {
-        let unset = if name == DEFAULT_TRANSACTION_READ_ONLY {
-            "off"
-        } else {
-            ""
+        let unset = match name {
+            DEFAULT_TRANSACTION_READ_ONLY => "off",
+            SEARCH_PATH => DEFAULT_SEARCH_PATH,
+            _ => "",
         };
         self.parameters.get(name).map_or(unset, String::as_str)
     }
@@ -292,18 +318,13 @@ impl Session {
         self.parameters.get(name)
     }
 
-    /// TD-064 S1: the connection's effective schema == ProximaDB namespace.
-    ///
-    /// `SET search_path TO <schema>[, ...]` is captured into `parameters`; we
-    /// take the first (primary) entry, stripping quotes/whitespace, and default
-    /// to `public` exactly like PostgreSQL when the client never set one.
-    pub fn current_schema(&self) -> String {
+    /// The schemas that this connection's unqualified names are looked up in.
+    pub(super) fn search_path(&self) -> SearchPath {
+        // Only a path that parses is ever stored.
         self.parameters
-            .get("search_path")
-            .and_then(|raw| raw.split(',').next())
-            .map(|s| s.trim().trim_matches('"').to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "public".to_string())
+            .get(SEARCH_PATH)
+            .and_then(|text| SearchPath::parse(text).ok())
+            .unwrap_or_default()
     }
 
     /// TD-064 S1: the connection's catalog == account == tenant.
@@ -477,18 +498,30 @@ mod tests {
     }
 
     #[test]
-    fn current_schema_defaults_to_public_and_honors_search_path() {
+    fn the_search_path_of_a_transaction_ends_with_it() {
         let mut session = blank_session();
-        // No search_path set → PostgreSQL default.
-        assert_eq!(session.current_schema(), "public");
+        assert_eq!(session.reported(SEARCH_PATH), "\"$user\", public");
+        assert_eq!(session.search_path().current_schema(), Some("public"));
 
-        // First entry of a comma list, quote/space-stripped, wins.
-        session.set_parameter("search_path", "\"sales\" , public");
-        assert_eq!(session.current_schema(), "sales");
+        session.start_with_parameter(SEARCH_PATH, "public");
+        session.set_local_parameter(SEARCH_PATH, "");
+        assert_eq!(session.reported(SEARCH_PATH), "");
+        assert_eq!(session.search_path().current_schema(), None);
+        session.reset_local_parameter(SEARCH_PATH);
+        assert_eq!(session.reported(SEARCH_PATH), "public");
+        session.set_local_parameter(SEARCH_PATH, "");
+        session.keep_parameters();
+        assert_eq!(session.reported(SEARCH_PATH), "public");
 
-        // Empty value falls back to the default.
-        session.set_parameter("search_path", "");
-        assert_eq!(session.current_schema(), "public");
+        session.set_parameter(SEARCH_PATH, "");
+        session.keep_parameters();
+        session.set_local_parameter(SEARCH_PATH, "public, pg_catalog");
+        session.reset_local_parameter(SEARCH_PATH);
+        assert_eq!(session.reported(SEARCH_PATH), "public");
+        session.keep_parameters();
+        assert_eq!(session.reported(SEARCH_PATH), "");
+        session.reset_all_parameters();
+        assert_eq!(session.reported(SEARCH_PATH), "public");
     }
 
     #[test]

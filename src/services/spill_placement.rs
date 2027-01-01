@@ -997,7 +997,7 @@ impl Step<'_> {
                     // Our own claim, cut off before it was recorded here:
                     // record it, then claim afresh under a new nonce (a copy
                     // taken meanwhile carries the old one).
-                    // A non-local placement is never recorded below format 6.
+                    // A non-local placement is never recorded below OBJECT_SPILL_FORMAT.
                     crate::services::storage_format::raise_data_format(
                         self.dir,
                         crate::services::storage_format::OBJECT_SPILL_FORMAT,

@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use proximadb_catalog::sql_name::CollectionName;
 
 /// An owned snapshot of the lease triple: the manager and registry are
 /// `Arc`s, the pod id a `String`, so cloning is cheap and the value can be
@@ -68,7 +69,7 @@ impl WriteLeaseAuthority {
         &self,
         caller: &str,
         tenant: Option<&str>,
-        collection_id: &str,
+        collection: &CollectionName,
     ) -> Result<()> {
         use crate::cluster::primary_pod_registry::{
             WriteRoutingDecision, consult_for_write_leased,
@@ -87,7 +88,7 @@ impl WriteLeaseAuthority {
             self.partition_lease_manager.as_deref(),
             pod_id,
             tenant.unwrap_or("default"),
-            collection_id,
+            collection,
             now_ms,
         )
         .await
@@ -95,7 +96,7 @@ impl WriteLeaseAuthority {
         match decision {
             WriteRoutingDecision::Allow => Ok(()),
             WriteRoutingDecision::Misrouted { target_pod } => Err(anyhow!(
-                "{caller} misrouted: write for collection '{collection_id}' must go to pod \
+                "{caller} misrouted: write for collection '{collection}' must go to pod \
                  '{target_pod}'"
             )),
         }
@@ -113,7 +114,11 @@ mod tests {
         let authority = WriteLeaseAuthority::inert();
         assert!(authority.is_inert());
         authority
-            .check("live delete", Some("tenant-a"), "t")
+            .check(
+                "live delete",
+                Some("tenant-a"),
+                &CollectionName::of_request("t"),
+            )
             .await
             .expect("inert wiring allows every write");
     }
@@ -128,7 +133,11 @@ mod tests {
             WriteLeaseAuthority::new(None, Some(registry), Some("this-pod".to_string()));
         assert!(!authority.is_inert());
         let err = authority
-            .check("live delete", Some("tenant-a"), "t")
+            .check(
+                "live delete",
+                Some("tenant-a"),
+                &CollectionName::of_request("t"),
+            )
             .await
             .expect_err("misrouted write must refuse");
         let msg = format!("{err:#}");

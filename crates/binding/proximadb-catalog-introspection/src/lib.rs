@@ -6,6 +6,12 @@ use sqlparser::ast::{SelectItem, SetExpr, Statement};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 
+mod listing;
+
+use listing::ListingQuery;
+pub use listing::{is_system_relation, qualify_system_relations, system_relation};
+
+use proximadb_catalog::sql_name::{PUBLIC_SCHEMA, shown_schema};
 use proximadb_catalog::{CatalogIndexType, CatalogManager, CatalogTableSchema, TableIdentifier};
 
 use proximadb_data_model::ProximaType;
@@ -91,6 +97,8 @@ pub struct CatalogIntrospectionService {
     /// The tenant the request acts as; listings show only what it may see.
     /// `None` = internal (embedded) use, unfiltered.
     tenant: Option<String>,
+    /// What `current_schema()` answers in a condition.
+    current_schema: Option<String>,
 }
 
 impl CatalogIntrospectionService {
@@ -98,6 +106,7 @@ impl CatalogIntrospectionService {
         Self {
             catalog_manager,
             tenant: None,
+            current_schema: Some(PUBLIC_SCHEMA.to_string()),
         }
     }
 
@@ -106,6 +115,59 @@ impl CatalogIntrospectionService {
     pub fn for_tenant(mut self, tenant: impl Into<String>) -> Self {
         self.tenant = Some(tenant.into());
         self
+    }
+
+    /// Introspection on a connection whose path names `schema` first, or no schema.
+    pub fn in_schema(mut self, schema: Option<String>) -> Self {
+        self.current_schema = schema;
+        self
+    }
+
+    /// The schema of a namespace as SQL calls it: without the tenant, which is the
+    /// database and not part of a name, and with the stored `default` as `public`.
+    fn schema_of(&self, levels: &[String]) -> String {
+        let below = match (levels, self.tenant.as_deref()) {
+            ([first, below @ ..], Some(tenant))
+                if *first == proximadb_tenant::resolve_request_tenant(Some(tenant)) =>
+            {
+                below
+            }
+            _ => levels,
+        };
+        match below {
+            [] => PUBLIC_SCHEMA.to_string(),
+            [one] => shown_schema(one).to_string(),
+            levels => levels.join("."),
+        }
+    }
+
+    /// The schemas the request may see, each with its catalog. `public` is always one of
+    /// them: a table can be made in it before it has an entry.
+    async fn schemas(&self) -> Result<Vec<(String, String)>> {
+        let default_catalog = self.catalog_manager.default_catalog().await?;
+        let mut schemas = std::collections::BTreeSet::from([(
+            default_catalog.name().to_string(),
+            PUBLIC_SCHEMA.to_string(),
+        )]);
+        let tenant = self
+            .tenant
+            .as_deref()
+            .map(|tenant| proximadb_tenant::resolve_request_tenant(Some(tenant)));
+        for catalog_name in self.catalog_manager.list_catalogs().await {
+            let catalog = self.catalog_manager.get_catalog(&catalog_name).await?;
+            for namespace in catalog.list_namespaces(None).await? {
+                let levels = &namespace.levels;
+                let below = usize::from(tenant.is_some());
+                if proximadb_catalog::is_internal_graph_namespace(levels)
+                    || levels.len() <= below
+                    || (tenant.is_some() && levels.first() != tenant.as_ref())
+                {
+                    continue;
+                }
+                schemas.insert((catalog_name.clone(), self.schema_of(levels)));
+            }
+        }
+        Ok(schemas.into_iter().collect())
     }
 
     /// Whether the request tenant may see a cataloged table.
@@ -128,7 +190,22 @@ impl CatalogIntrospectionService {
     }
 
     pub fn is_catalog_query(sql: &str) -> bool {
-        let normalized = normalize_sql(sql);
+        // Most statements name no system relation, and are not parsed.
+        let mut normalized = normalize_sql(sql);
+        if ![
+            "pg_",
+            "information_schema.",
+            "xcatalog.",
+            "proximadb_catalog.",
+        ]
+        .iter()
+        .any(|name| normalized.contains(name))
+        {
+            return false;
+        }
+        if let Some(qualified) = qualify_system_relations(sql) {
+            normalized = normalize_sql(&qualified);
+        }
         normalized.contains(" from xcatalog.tables")
             || normalized.contains(" from xcatalog.columns")
             || normalized.contains(" from xcatalog.indexes")
@@ -144,12 +221,10 @@ impl CatalogIntrospectionService {
             || (normalized.contains("pg_catalog.pg_attribute")
                 && normalized.contains("pg_catalog.pg_class"))
             || normalized.contains("pg_catalog.pg_index")
-            // Bare `FROM pg_class` (no qualifier) — common shape from
-            // psql `\dt` and lightweight ORM connection probes.
-            || normalized.contains(" from pg_class")
             // Canonical pg_catalog views (TD-120). These are caught only
             // when the more specific ORM-shaped joins above do not match,
             // so existing JDBC/SQLAlchemy routes are unaffected.
+            || normalized.contains(" from pg_catalog.pg_tables")
             || normalized.contains(" from pg_catalog.pg_type")
             || normalized.contains(" from pg_catalog.pg_namespace")
             || normalized.contains(" from pg_catalog.pg_class")
@@ -158,6 +233,33 @@ impl CatalogIntrospectionService {
     }
 
     pub async fn execute_select(&self, sql: &str) -> Result<Option<CatalogIntrospectionResult>> {
+        let qualified = qualify_system_relations(sql);
+        let sql = qualified.as_deref().unwrap_or(sql);
+        if let Some(query) = ListingQuery::parse(sql) {
+            // The views whose every column is served answer a query or refuse it. The
+            // others have columns that are not served: a query of those goes on to the
+            // answers below, which are shaped for the clients that ask them.
+            let (listing, complete) = match query.relation.as_str() {
+                "information_schema.schemata" => (Some(self.schemata().await?), true),
+                "information_schema.tables" => {
+                    (Some(self.information_schema_tables(None).await?), true)
+                }
+                "pg_catalog.pg_tables" => (Some(self.pg_tables().await?), true),
+                "information_schema.columns" => (Some(self.columns(None).await?), false),
+                "pg_catalog.pg_type" => (Some(Self::pg_type()), false),
+                "pg_catalog.pg_namespace" => (Some(self.pg_namespace().await?), false),
+                "pg_catalog.pg_class" => (Some(self.pg_class(None).await?), false),
+                _ => (None, false),
+            };
+            if let Some(listing) = listing {
+                match query.over(listing, self.current_schema.as_deref()) {
+                    Ok(answer) => return Ok(Some(answer)),
+                    Err(refusal) if complete => return Err(anyhow::anyhow!(refusal)),
+                    Err(_) => {}
+                }
+            }
+        }
+
         let normalized = normalize_sql(sql);
         let table_filter = extract_string_filter(sql, "table_name");
 
@@ -176,35 +278,8 @@ impl CatalogIntrospectionService {
         if normalized.contains(" from xcatalog.tables") {
             return Ok(Some(self.tables(table_filter.as_deref()).await?));
         }
-        if normalized.contains(" from xcatalog.namespaces")
-            || normalized.contains(" from information_schema.schemata")
-        {
+        if normalized.contains(" from xcatalog.namespaces") {
             return Ok(Some(self.namespaces().await?));
-        }
-        // Bare `FROM pg_class` (without joins) — return the
-        // SQLAlchemy/psql-compatible shape used elsewhere for
-        // pg_class + pg_namespace queries. The shape covers `relname`,
-        // `relkind`, and the columns most lightweight probes ask
-        // for; extending it is Phase 2's `pg_catalog` work.
-        if normalized.contains(" from pg_class")
-            && !normalized.contains("pg_attribute")
-            && !normalized.contains("pg_namespace")
-        {
-            // A rich psql-style probe (`SELECT ... AS "Name" ... FROM pg_class`)
-            // selects many columns; the narrow `sqlalchemy_table_names` builder
-            // returns one and would trip libpq's "column number out of range".
-            // Route multi-column queries to the shape-aware builder; keep the
-            // 1-column builder for genuine ORM probes that select `relname` only.
-            if let Some(aliases) = parse_select_aliases(sql).filter(|a| a.len() > 1) {
-                let relname = extract_string_filter(sql, "relname")
-                    .or_else(|| extract_string_filter(sql, "c.relname"))
-                    .or(table_filter.clone());
-                return Ok(Some(
-                    self.psql_shaped_table_list(&aliases, relname.as_deref())
-                        .await?,
-                ));
-            }
-            return Ok(Some(self.sqlalchemy_table_names(None).await?));
         }
         if normalized.contains(" from xcatalog.columns")
             || normalized.contains(" from information_schema.columns")
@@ -299,6 +374,13 @@ impl CatalogIntrospectionService {
         }
         if normalized.contains(" from pg_catalog.pg_class") {
             let relname = extract_string_filter(sql, "relname").or(table_filter);
+            // A probe of columns that `pg_class` here does not have gets the ones it names.
+            if let Some(aliases) = parse_select_aliases(sql) {
+                return Ok(Some(
+                    self.psql_shaped_table_list(&aliases, relname.as_deref())
+                        .await?,
+                ));
+            }
             return Ok(Some(self.pg_class(relname.as_deref()).await?));
         }
         if normalized.contains(" from pg_catalog.pg_attribute") {
@@ -328,7 +410,7 @@ impl CatalogIntrospectionService {
             }
             rows.push(vec![
                 catalog_name,
-                namespace_name(&table_id),
+                self.schema_of(&table_id.namespace),
                 table_id.name,
                 // Per ANSI: BASE TABLE | VIEW | LOCAL TEMPORARY |
                 // GLOBAL TEMPORARY. We always return BASE TABLE
@@ -354,8 +436,71 @@ impl CatalogIntrospectionService {
         })
     }
 
-    /// `xcatalog.namespaces` (and `information_schema.schemata`) —
-    /// the set of registered namespaces. Carries the engine
+    /// `information_schema.schemata`, with PostgreSQL's columns.
+    async fn schemata(&self) -> Result<CatalogIntrospectionResult> {
+        let default_catalog = self.catalog_manager.default_catalog().await?;
+        let mut schemas = self.schemas().await?;
+        for system in ["information_schema", "pg_catalog"] {
+            schemas.push((default_catalog.name().to_string(), system.to_string()));
+        }
+        schemas.sort();
+        let mut rows = Vec::with_capacity(schemas.len());
+        for (catalog, schema) in schemas {
+            let owner = "postgres".to_string();
+            let mut row = vec![catalog, schema, owner];
+            row.extend(std::iter::repeat_n(String::new(), 4));
+            rows.push(row);
+        }
+        Ok(CatalogIntrospectionResult {
+            columns: str_cols(&[
+                "catalog_name",
+                "schema_name",
+                "schema_owner",
+                "default_character_set_catalog",
+                "default_character_set_schema",
+                "default_character_set_name",
+                "sql_path",
+            ]),
+            column_types: str_cols(&["text"; 7]),
+            rows,
+        })
+    }
+
+    /// `pg_catalog.pg_tables`, the user's tables in it.
+    async fn pg_tables(&self) -> Result<CatalogIntrospectionResult> {
+        let mut rows = Vec::new();
+        for (_catalog, table_id, schema) in self.cataloged_tables().await? {
+            rows.push(vec![
+                self.schema_of(&table_id.namespace),
+                table_id.name,
+                "postgres".to_string(),
+                String::new(),
+                bool_str(!schema.indexes.is_empty()).to_string(),
+                bool_str(false).to_string(),
+                bool_str(false).to_string(),
+                bool_str(false).to_string(),
+            ]);
+        }
+        rows.sort();
+        Ok(CatalogIntrospectionResult {
+            columns: str_cols(&[
+                "schemaname",
+                "tablename",
+                "tableowner",
+                "tablespace",
+                "hasindexes",
+                "hasrules",
+                "hastriggers",
+                "rowsecurity",
+            ]),
+            column_types: str_cols(&[
+                "text", "text", "text", "text", "bool", "bool", "bool", "bool",
+            ]),
+            rows,
+        })
+    }
+
+    /// `xcatalog.namespaces` — the set of registered namespaces. Carries the engine
     /// authority fields added in P0.5 (namespace_id, tenant_id,
     /// region_home, storage_pool_class) so operator tools can
     /// inspect them via SQL.
@@ -432,7 +577,7 @@ impl CatalogIntrospectionService {
             }
             rows.push(vec![
                 catalog_name,
-                namespace_name(&table_id),
+                self.schema_of(&table_id.namespace),
                 table_id.name,
                 schema
                     .properties
@@ -517,7 +662,7 @@ impl CatalogIntrospectionService {
             for column in &schema.columns {
                 rows.push(vec![
                     catalog_name.clone(),
-                    namespace_name(&table_id),
+                    self.schema_of(&table_id.namespace),
                     table_id.name.clone(),
                     column.name.clone(),
                     column.id.to_string(),
@@ -592,7 +737,7 @@ impl CatalogIntrospectionService {
             for index in indexes {
                 rows.push(vec![
                     catalog_name.clone(),
-                    namespace_name(&table_id),
+                    self.schema_of(&table_id.namespace),
                     table_id.name.clone(),
                     index.name,
                     catalog_index_type_name(index.index_type).to_string(),
@@ -639,7 +784,7 @@ impl CatalogIntrospectionService {
             let primary_layout = primary_layout(&schema);
             rows.push(vec![
                 catalog_name,
-                namespace_name(&table_id),
+                self.schema_of(&table_id.namespace),
                 table_id.name,
                 primary_layout
                     .map(|layout| layout.authority.ownership_mode_name().to_string())
@@ -719,7 +864,7 @@ impl CatalogIntrospectionService {
             }
             rows.push(vec![
                 String::new(),
-                namespace_name(&table_id),
+                self.schema_of(&table_id.namespace),
                 table_id.name,
                 "TABLE".to_string(),
             ]);
@@ -754,7 +899,7 @@ impl CatalogIntrospectionService {
                 let (data_type, column_size) = jdbc_type_and_size(&column.data_type);
                 rows.push(vec![
                     String::new(),
-                    namespace_name(&table_id),
+                    self.schema_of(&table_id.namespace),
                     table_id.name.clone(),
                     column.name.clone(),
                     data_type.to_string(),
@@ -869,7 +1014,7 @@ impl CatalogIntrospectionService {
             for (idx, column_name) in schema.primary_key.iter().enumerate() {
                 rows.push(vec![
                     String::new(),
-                    namespace_name(&table_id),
+                    self.schema_of(&table_id.namespace),
                     table_id.name.clone(),
                     "false".to_string(),
                     String::new(),
@@ -1038,23 +1183,14 @@ impl CatalogIntrospectionService {
     /// `pg_catalog.pg_namespace` — schemas. Includes the fixed system
     /// namespaces plus every distinct namespace present in the catalog.
     async fn pg_namespace(&self) -> Result<CatalogIntrospectionResult> {
-        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let mut rows: Vec<Vec<String>> = vec![
-            vec!["11".to_string(), "pg_catalog".to_string(), "10".to_string()],
-            vec!["2200".to_string(), "public".to_string(), "10".to_string()],
-            vec![
-                INFORMATION_SCHEMA_NAMESPACE_OID.to_string(),
-                "information_schema".to_string(),
-                "10".to_string(),
-            ],
-        ];
-        for (_catalog, table_id, _schema) in self.cataloged_tables().await? {
-            let ns = namespace_name(&table_id);
-            if ns == "public" || !seen.insert(ns.clone()) {
-                continue;
-            }
-            rows.push(vec![namespace_oid(&ns).to_string(), ns, "10".to_string()]);
-        }
+        let mut names: std::collections::BTreeSet<String> = ["pg_catalog", "information_schema"]
+            .map(String::from)
+            .into();
+        names.extend(self.schemas().await?.into_iter().map(|(_, schema)| schema));
+        let rows = names
+            .into_iter()
+            .map(|name| vec![namespace_oid(&name).to_string(), name, "10".to_string()])
+            .collect();
         Ok(CatalogIntrospectionResult {
             columns: str_cols(&["oid", "nspname", "nspowner"]),
             column_types: str_cols(&["int4", "text", "int4"]),
@@ -1069,7 +1205,7 @@ impl CatalogIntrospectionService {
             if !matches_filter(&table_id.name, relname_filter) {
                 continue;
             }
-            let ns = namespace_name(&table_id);
+            let ns = self.schema_of(&table_id.namespace);
             rows.push(vec![
                 table_oid(&catalog_name, &table_id).to_string(),
                 table_id.name.clone(),
@@ -1213,14 +1349,16 @@ impl CatalogIntrospectionService {
                     let stripped = label.trim_matches('"');
                     match stripped.to_ascii_lowercase().as_str() {
                         "schema" | "nspname" | "table_schema" | "namespace" => {
-                            namespace_name(&table_id)
+                            self.schema_of(&table_id.namespace)
                         }
                         "name" | "relname" | "table_name" | "relation" => table_id.name.clone(),
                         "owner" => "postgres".to_string(),
                         "type" => "ordinary table".to_string(),
                         "relkind" => "r".to_string(),
                         "relowner" => "10".to_string(),
-                        "relnamespace" => namespace_oid(&namespace_name(&table_id)).to_string(),
+                        "relnamespace" => {
+                            namespace_oid(&self.schema_of(&table_id.namespace)).to_string()
+                        }
                         "relnatts" | "natts" => schema.columns.len().to_string(),
                         "oid" | "relid" => table_oid(&catalog_name, &table_id).to_string(),
                         "relhasindex" => bool_str(!schema.indexes.is_empty()).to_string(),
@@ -1421,15 +1559,6 @@ fn policy_boundary(schema: &CatalogTableSchema) -> String {
         }
         Some(_) => "unsupported".to_string(),
         None => "engine-enforced".to_string(),
-    }
-}
-
-fn namespace_name(table_id: &TableIdentifier) -> String {
-    let namespace = table_id.namespace.join(".");
-    if namespace.is_empty() || namespace == "default" {
-        "public".to_string()
-    } else {
-        namespace
     }
 }
 
@@ -1734,7 +1863,7 @@ mod tests {
 
         let ddl = DdlService::new(manager.clone());
         ddl.execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
+            namespace: vec!["default".into()],
             if_not_exists: true,
             properties: HashMap::new(),
         })
@@ -1861,7 +1990,7 @@ mod tests {
 
         let ddl = DdlService::new(manager.clone());
         ddl.execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
+            namespace: vec!["default".into()],
             if_not_exists: true,
             properties: HashMap::new(),
         })
@@ -1933,7 +2062,7 @@ mod tests {
 
         let ddl = DdlService::new(manager.clone());
         ddl.execute(DdlStatement::CreateNamespace {
-            namespace: vec!["default".to_string()],
+            namespace: vec!["default".into()],
             if_not_exists: true,
             properties: HashMap::new(),
         })

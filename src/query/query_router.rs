@@ -621,11 +621,12 @@ mod tests {
                 .await
                 .expect("native catalog should be created");
             catalog
-                .create_namespace(&["default".to_string()], HashMap::new())
+                .create_namespace(&["default".into(), "default".into()], HashMap::new())
                 .await
                 .expect("namespace should be created");
 
-            let table_id = TableIdentifier::new(vec!["default".to_string()], "vectors".to_string());
+            let namespace = vec!["default".to_string(), "default".to_string()];
+            let table_id = TableIdentifier::new(namespace, "vectors".to_string());
             let mut schema = CatalogTableSchema::new("vectors")
                 .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false))
                 .with_projection(CatalogProjection::rebuildable(

@@ -24,3 +24,8 @@ block it does not prune. The error names the segment, the block and the reason. 
 A repair read that the operator asks for. It returns the rows of the readable blocks with their own
 vectors and reports each block it skipped and how many rows that block held. It is never a default, and
 no search, scan or compaction uses it.
+
+== Not tested of the refusal
+
+The test of a damaged input checks that a merge keeps its inputs and writes no output. No test checks that the
+scheduler stops retrying the same merge.

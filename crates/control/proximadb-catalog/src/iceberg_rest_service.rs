@@ -27,6 +27,7 @@
 //! Table properties carry index metadata so external planners can route vector searches:
 //! `proximadb.index.{col}.type=hnsw`, `proximadb.index.{col}.dim=768`
 
+use crate::sql_name::{Part, stored_schema};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -630,12 +631,17 @@ impl IcebergRestService {
 
     /// The catalog namespace a client namespace names for `tenant`.
     fn scoped_namespace(tenant: &str, namespace: &[String]) -> Vec<String> {
-        if namespace.first().is_some_and(|first| first == tenant) {
-            return namespace.to_vec();
+        let mut scoped = vec![tenant.to_string()];
+        if !namespace.is_empty() {
+            let levels: Vec<Part> = namespace
+                .iter()
+                .map(|level| Part {
+                    text: level.clone(),
+                    quoted: true,
+                })
+                .collect();
+            scoped.extend(stored_schema(&levels));
         }
-        let mut scoped = Vec::with_capacity(namespace.len() + 1);
-        scoped.push(tenant.to_string());
-        scoped.extend(namespace.iter().cloned());
         scoped
     }
 
@@ -2155,6 +2161,50 @@ mod tests {
         let (snaps2, _) =
             build_snapshot_chain("uuid-x", 0, 2, 9999, "http://h/manifests", HashMap::new());
         assert_eq!(snaps[1].snapshot_id, snaps2[1].snapshot_id);
+    }
+
+    /// A manager whose default catalog is a native one in `dir`.
+    async fn native_manager(dir: &std::path::Path) -> Arc<CatalogManager> {
+        let manager = Arc::new(CatalogManager::new());
+        let path = dir.to_str().unwrap();
+        manager
+            .create_native_catalog("default", path)
+            .await
+            .unwrap();
+        manager.set_default_catalog("default").await.unwrap();
+        manager
+    }
+
+    /// The REST catalog finds a table where SQL keeps it: for the default tenant's
+    /// `default`, and for a schema that is named like its tenant.
+    #[tokio::test]
+    async fn a_table_loads_from_the_key_that_sql_gave_it() {
+        use crate::CatalogColumn;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = native_manager(dir.path()).await;
+        let svc = IcebergRestService::new(manager.clone(), "wh", "grpc://h", "http://h/v1");
+        for (tenant, name, schema) in [("default", "t", "default"), ("acme", "acme.t", "acme")] {
+            let (catalog, key) = manager
+                .resolve_table_scoped(name, Some(tenant))
+                .await
+                .unwrap();
+            for depth in 1..=key.namespace.len() {
+                let level = &key.namespace[..depth];
+                if !catalog.namespace_exists(level).await.unwrap() {
+                    catalog
+                        .create_namespace_for_tenant(level, HashMap::new(), Some(tenant))
+                        .await
+                        .unwrap();
+                }
+            }
+            let table = CatalogTableSchema::new("t")
+                .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false));
+            catalog.create_table(&key, table).await.unwrap();
+            let loaded = svc
+                .load_table(tenant, vec![schema.to_string()], "t".to_string())
+                .await;
+            assert!(loaded.is_ok(), "{tenant} {schema}: {:?}", loaded.err());
+        }
     }
 
     #[tokio::test]

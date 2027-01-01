@@ -13,11 +13,12 @@ pub mod describe;
 /// A `SELECT` on a table made with `USING DOCUMENT`: its WHERE, ORDER BY, LIMIT and OFFSET
 /// as the executor reads them.
 mod document_select;
+/// PostgreSQL Protocol v3.0 message parsing and encoding
+mod observability_select;
 /// PostgreSQL's parameter-type inference for a Parse that leaves a `$N`
 /// parameter's type open (the ParameterDescription OIDs drivers encode by).
 mod param_inference;
 pub mod pgvector_params;
-/// PostgreSQL Protocol v3.0 message parsing and encoding
 pub mod protocol;
 /// Bridge to the new relational pipeline (algebra → planner →
 /// executor → engine). Opt-in via PROXIMADB_PGWIRE_RELATIONAL_PIPELINE.
@@ -25,6 +26,8 @@ pub mod relational_pipeline;
 /// Server-side SCRAM-SHA-256 (RFC 7677) — pure SASL state machine backing the
 /// pgwire `SCRAM-SHA-256` authentication mode (TD-PGWIRE-AUTH-1).
 pub mod scram;
+/// The schemas an unqualified name is looked up in.
+mod search_path;
 /// Session management for PostgreSQL client connections
 pub mod session;
 /// SQL-to-ProximaDB query translator (pgvector compatibility)

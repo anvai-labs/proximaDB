@@ -63,6 +63,9 @@ number in the marker `DATA_FORMAT` to 5, and a server refuses to start on a dire
 does not look into the directory, says which version wrote it, and changes none of its data. There is no conversion:
 ProximaDB is before its first stable release.
 
+The number is 8 since a schema lies below its tenant (TD-PGSCHEMA-1): formats 5 to 7, which only development
+builds wrote, are refused too.
+
 The same rule covers collections. Observed on a 0.7.0 directory after `proximadb-migrate rekey-collections`: HELIX collections
 answered; an SST search and everything of NOVA asked for the data to be loaded again; `SELECT count(*)` answered 0 for all three.
 

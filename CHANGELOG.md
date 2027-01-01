@@ -106,6 +106,40 @@ and the compaction keeps every input. A wrong byte in the stored vectors, a head
 footer is still not noticed (TD-SEGSUM-1), and there is no command yet that reads the rest of
 a damaged segment (TD-SEGREPAIR-1).
 
+**Breaking (schemas and table names):** a schema now lies below its tenant, the default tenant's
+`public` included, so no name of one tenant is the key of another's table. The data format is 8: a
+data directory written by an earlier development build is refused at the start, and nothing in it is
+changed. Export the data with the build that wrote it, then start with an empty directory and load it
+again.
+
+**Fixed (pgwire, schemas and table names):** tables of one name in several schemas are several
+tables, in every statement. `CREATE SCHEMA` and `DROP SCHEMA` answer as PostgreSQL 19 does,
+`CASCADE` drops each table as `DROP TABLE` does, `ALTER TABLE ... RENAME TO` renames, and a name
+in quotes is exact. A relation is found in the catalog or the document store, never by what its
+name begins with: a `SELECT` of a `graph_` or `doc_` name that neither knows answers `42P01`
+(for `log_` and `metric_` names, see below). `DROP TABLE a, b` is still refused (`0A000`). What still differs from PostgreSQL,
+including that a name keeps the case it was created with, is listed in TD-PGSCHEMA-1. Once a
+table is published, a join or a subquery over it and a table whose name differs only in case can
+answer `0A000` (TD-OLAP-18).
+
+**Fixed (pgwire, `TRUNCATE`):** a table name in quotes lost them before it was read, so
+`TRUNCATE "a,b"` emptied the tables `a` and `b`, and `TRUNCATE "Shop.solo"` the table `solo` of
+the schema `Shop`. `TRUNCATE` is now refused on a pod that does not hold the table's writes.
+
+**Changed (pgwire, `log_<ns>` and `metric_<ns>`):** when no table or document collection has the
+name, a `SELECT` of it reads the log or metric namespace `<ns>` of the session's own tenant; it
+answers `42P01` when that tenant has no such namespace. A table of such a name is that table.
+
+**Fixed (SQL over pgwire and REST, column references):** a reference means one column of one
+table. `SELECT t.id.nosuch FROM t` answered `id` under the name `nosuch` over REST. A qualified sort
+key sorted by the output column of that name, whatever it was; it is refused when the column it
+names is not selected. A name that two columns of a subquery share answered the first; it is
+ambiguous. `RETURNING` with a wrong qualifier wrote the row; it is refused before. A `RETURNING`
+expression (`id + 1`) is refused on every surface; over REST SQL and gRPC it wrote the row and
+answered no rows. A table written with its
+schema is exposed by its last part, so `SELECT t.id FROM public.t` answers. Over a table made with
+`USING DOCUMENT`, an unknown qualifier answers `42P01`, as PostgreSQL 19 does; it answered `42703`.
+
 **Fixed (pgwire, tables made with `USING DOCUMENT`):** a `SELECT` of such a table reached the
 document reader only when its text had a JSON path. `SELECT * FROM notes` and
 `SELECT * FROM notes WHERE id = 'a'` answered `42P01`, "Table 'notes' does not exist". They are

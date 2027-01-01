@@ -1098,7 +1098,7 @@ async fn a_show_translation_is_answered_by_its_setting_and_no_other_select_is() 
     let version = "PostgreSQL 16.0 (ProximaDB 0.2.0 pgwire compatible)";
     for (sql, column, value) in [
         ("SHOW timezone", "timezone", "UTC"),
-        ("SHOW search_path", "search_path", "public"),
+        ("SHOW search_path", "search_path", "\"$user\", public"),
         ("SHOW server_encoding", "server_encoding", "UTF8"),
         ("SHOW client_encoding", "client_encoding", "UTF8"),
         ("SHOW server_version", "server_version", version),

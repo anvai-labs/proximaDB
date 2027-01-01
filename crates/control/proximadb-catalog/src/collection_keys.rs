@@ -8,9 +8,8 @@
 //! default one, so two tenants' collections called `x` are two entries and a
 //! lookup within one tenant reads exactly one key. The tenant is level 0 of
 //! the namespace, the same convention the DDL/DML path resolves SQL tables
-//! with ([`crate::CatalogManager::resolve_table_scoped`]); both call
-//! [`scope_to_tenant`], so a SQL table and the collection backing it share one
-//! key.
+//! with ([`crate::CatalogManager::resolve_table_scoped`]); both take it from
+//! [`SqlName::key`], so a SQL table and the collection backing it share one key.
 //!
 //! An entry written before this rule (under a key whose level 0 is not its
 //! owner, e.g. `default.x` for tenant `acme`) is *misplaced*. The server
@@ -20,7 +19,9 @@
 //! There is no read fallback to the old key: that fallback would be the
 //! cross-tenant name lookup this rule removes.
 
-use crate::{Catalog, TableIdentifier, table_properties::COLLECTION_ID_PROPERTY};
+use crate::{
+    Catalog, TableIdentifier, sql_name::SqlName, table_properties::COLLECTION_ID_PROPERTY,
+};
 use proximadb_tenant::{CollectionOwner, DEFAULT_TENANT, collection_entry_owner};
 
 /// Built-in SQL schema kinds for which pgwire can provision a backing.
@@ -43,41 +44,23 @@ pub const COLLECTION_NAME_PROPERTY: &str = "collection.name";
 /// What a server says of data that an earlier pre-release version wrote, after naming
 /// that version.
 pub const OLDER_DATA_NOT_READ: &str = "in a format that this version does not read. None of its data \
-     was changed. Start with an empty data directory and load the data again, or run the version that \
-     wrote it.";
+     was changed. Export it with the version that wrote it, then start with an empty data directory \
+     and load the data again.";
 
-/// Scope `identifier` to `tenant`: prepend the tenant as namespace level 0,
-/// unless level 0 already names it (an explicitly tenant-qualified name is not
-/// prefixed twice). The result's level 0 is always `tenant`, so keys of
-/// different tenants never coincide.
-pub fn scope_to_tenant(identifier: TableIdentifier, tenant: &str) -> TableIdentifier {
-    if identifier
-        .namespace
-        .first()
-        .is_some_and(|segment| segment == tenant)
-    {
-        return identifier;
-    }
-    let mut namespace = Vec::with_capacity(identifier.namespace.len() + 1);
-    namespace.push(tenant.to_string());
-    namespace.extend(identifier.namespace);
-    TableIdentifier::new(namespace, identifier.name)
+/// The name of a collection. A text that is no SQL name is the bare name it spells.
+fn collection_sql_name(name: &str) -> SqlName {
+    SqlName::parse(name).unwrap_or_else(|_| SqlName::bare(name))
 }
 
-/// The tenant-relative identifier a collection name denotes: `ns.name` as
-/// written, a bare `name` in the `default` namespace.
+/// The identifier a collection name denotes, without its tenant: `ns.name` as written, a
+/// bare `name` in the default schema.
 pub fn collection_name_identifier(name: &str) -> TableIdentifier {
-    let parsed = TableIdentifier::parse(name);
-    if parsed.namespace.is_empty() {
-        TableIdentifier::new(vec!["default".to_string()], parsed.name)
-    } else {
-        parsed
-    }
+    collection_sql_name(name).key(None)
 }
 
 /// The catalog key of the collection `name` owned by `tenant`.
 pub fn collection_key(name: &str, tenant: &str) -> TableIdentifier {
-    scope_to_tenant(collection_name_identifier(name), tenant)
+    collection_sql_name(name).key(Some(tenant))
 }
 
 /// A tenant id must fit in one level of the dot-separated catalog key.
@@ -384,9 +367,13 @@ mod tests {
     #[test]
     fn every_key_starts_with_its_tenant() {
         assert_eq!(collection_key("x", "acme"), id(&["acme", "default"], "x"));
-        assert_eq!(collection_key("x", "default"), id(&["default"], "x"));
+        assert_eq!(
+            collection_key("x", "default"),
+            id(&["default", "default"], "x")
+        );
         assert_eq!(collection_key("s.x", "default"), id(&["default", "s"], "x"));
-        assert_eq!(collection_key("acme.x", "acme"), id(&["acme"], "x"));
+        // A schema with the tenant's own name is an ordinary schema.
+        assert_eq!(collection_key("acme.x", "acme"), id(&["acme", "acme"], "x"));
         // Another tenant's name is never another tenant's key.
         assert_eq!(
             collection_key("acme.default.x", "globex"),
@@ -454,16 +441,17 @@ mod tests {
 
     /// The boot check refuses an entry keyed under another tenant's key and
     /// names the re-key command; the re-key moves it (keeping its object id)
-    /// and the check then passes. A default-tenant entry under `default.x`, a
-    /// SQL table without a collection, and an entry already keyed by its
-    /// tenant are left alone.
+    /// and the check then passes. A SQL table without a collection and an entry already
+    /// keyed by its tenant are left alone. A schema is always below the tenant, so an
+    /// entry of the default tenant under `default.y` is misplaced as well.
     #[tokio::test]
     async fn boot_check_refuses_an_unkeyed_entry_until_rekeyed() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let catalog = native_catalog(&tmp).await;
         let bare = id(&["default"], "x");
+        let bare_y = id(&["default"], "y");
         write_entry(&catalog, &bare, "x", "11", Some("tenant:acme")).await;
-        write_entry(&catalog, &id(&["default"], "y"), "y", "12", None).await;
+        write_entry(&catalog, &bare_y, "y", "12", None).await;
         write_entry(
             &catalog,
             &id(&["globex", "default"], "x"),
@@ -488,12 +476,20 @@ mod tests {
         let misplaced = misplaced_collection_entries(&catalog).await.expect("scan");
         assert_eq!(
             misplaced,
-            vec![MisplacedCollectionEntry {
-                at: bare.clone(),
-                belongs_at: Some(id(&["acme", "default"], "x")),
-                collection_id: "11".to_string(),
-                reason: MisplacedReason::KeyMismatch,
-            }]
+            vec![
+                MisplacedCollectionEntry {
+                    at: bare.clone(),
+                    belongs_at: Some(id(&["acme", "default"], "x")),
+                    collection_id: "11".to_string(),
+                    reason: MisplacedReason::KeyMismatch,
+                },
+                MisplacedCollectionEntry {
+                    at: bare_y.clone(),
+                    belongs_at: Some(id(&["default", "default"], "y")),
+                    collection_id: "12".to_string(),
+                    reason: MisplacedReason::KeyMismatch,
+                }
+            ]
         );
         let refused = ensure_collection_entries_keyed(&catalog)
             .await
@@ -502,7 +498,9 @@ mod tests {
             refused.to_string().contains(OLDER_DATA_NOT_READ),
             "{refused}"
         );
-        assert!(refused.to_string().contains("default.x"), "{refused}");
+        for at in ["default.x", "default.y"] {
+            assert!(refused.to_string().contains(at), "{refused}");
+        }
 
         let moved = rekey_collection_entries(&catalog).await.expect("rekey");
         assert_eq!(moved, misplaced);
@@ -510,6 +508,19 @@ mod tests {
             .await
             .expect("boots after the re-key");
         assert!(!catalog.table_exists(&bare).await.expect("exists"));
+        assert!(!catalog.table_exists(&bare_y).await.expect("exists"));
+        let after = catalog
+            .get_table(&id(&["default", "default"], "y"))
+            .await
+            .expect("moved entry of the default tenant");
+        assert_eq!(
+            after
+                .properties
+                .get(COLLECTION_ID_PROPERTY)
+                .map(String::as_str),
+            Some("12"),
+            "the move keeps the collection id"
+        );
         let after = catalog
             .get_table(&id(&["acme", "default"], "x"))
             .await

@@ -69,11 +69,14 @@ async fn test_catalog_arrow_schema_for_descriptor_uses_xcatalog_schema() {
         .create_native_catalog("default", &format!("file://{}", temp_dir.path().display()))
         .await
         .unwrap();
-    let _ = catalog
-        .create_namespace(&["default".to_string()], Default::default())
-        .await;
+    for levels in 1..=2 {
+        let _ = catalog
+            .create_namespace(&vec!["default".to_string(); levels], Default::default())
+            .await;
+    }
 
-    let table_id = TableIdentifier::new(vec!["default".to_string()], "events".to_string());
+    // A schema is below its tenant: the default tenant's `public` is `default.default`.
+    let table_id = TableIdentifier::new(vec!["default".to_string(); 2], "events".to_string());
     let mut embedding = CatalogColumn::new(
         3,
         "embedding",
@@ -122,11 +125,14 @@ async fn test_records_for_write_batches_uses_catalog_bulk_validation_for_tables(
         .create_native_catalog("default", &format!("file://{}", temp_dir.path().display()))
         .await
         .unwrap();
-    let _ = catalog
-        .create_namespace(&["default".to_string()], Default::default())
-        .await;
+    for levels in 1..=2 {
+        let _ = catalog
+            .create_namespace(&vec!["default".to_string(); levels], Default::default())
+            .await;
+    }
 
-    let table_id = TableIdentifier::new(vec!["default".to_string()], "events".to_string());
+    // A schema is below its tenant: the default tenant's `public` is `default.default`.
+    let table_id = TableIdentifier::new(vec!["default".to_string(); 2], "events".to_string());
     let table_schema = CatalogTableSchema::new("events")
         .with_column(CatalogColumn::new(1, "id", ProximaType::String).nullable(false))
         .with_column(CatalogColumn::new(2, "payload", ProximaType::String));

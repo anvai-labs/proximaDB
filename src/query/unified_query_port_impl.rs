@@ -2240,10 +2240,13 @@ mod tests {
         );
         assert!(targets.iter().any(|t| t == "orders"), "got {targets:?}");
         assert!(
-            targets.iter().any(|t| t == "events(2026)"),
+            targets.iter().any(|t| t == "\"events(2026)\""),
             "got {targets:?}"
         );
-        assert!(targets.iter().any(|t| t == "archive"), "got {targets:?}");
+        assert!(
+            targets.iter().any(|t| t == "\"archive\""),
+            "got {targets:?}"
+        );
     }
 
     #[test]
@@ -2517,28 +2520,31 @@ mod tests {
         let quoted = explain_catalog_targets(
             r#"SELECT * FROM "team""logs"; SELECT * FROM "tenant,west"; SELECT * FROM "archive data"; SELECT * FROM "events(2026)"; SELECT * FROM "schema"."table""#,
         );
-        assert!(quoted.contains(&"team\"logs".to_string()), "got {quoted:?}");
         assert!(
-            quoted.contains(&"tenant,west".to_string()),
+            quoted.contains(&"\"team\"\"logs\"".to_string()),
             "got {quoted:?}"
         );
         assert!(
-            quoted.contains(&"archive data".to_string()),
+            quoted.contains(&"\"tenant,west\"".to_string()),
             "got {quoted:?}"
         );
         assert!(
-            quoted.contains(&"events(2026)".to_string()),
+            quoted.contains(&"\"archive data\"".to_string()),
             "got {quoted:?}"
         );
         assert!(
-            quoted.contains(&"schema.table".to_string()),
+            quoted.contains(&"\"events(2026)\"".to_string()),
+            "got {quoted:?}"
+        );
+        assert!(
+            quoted.contains(&"\"schema\".\"table\"".to_string()),
             "got {quoted:?}"
         );
 
         let quoted_keyword =
             explain_catalog_targets(r#"SELECT 1 AS "FROM" FROM actual; SELECT * FROM "SELECT""#);
         assert!(quoted_keyword.contains(&"actual".to_string()));
-        assert!(quoted_keyword.contains(&"SELECT".to_string()));
+        assert!(quoted_keyword.contains(&"\"SELECT\"".to_string()));
 
         let quoted_function_arg = explain_catalog_targets("SELECT * FROM TRACES('SELECT')");
         assert_eq!(quoted_function_arg, ["SELECT"]);
@@ -2546,9 +2552,12 @@ mod tests {
         let adjacent = explain_catalog_targets(
             r#"SELECT*FROM "orders"; INSERT INTO"events(2026)"(id) VALUES (1)"#,
         );
-        assert!(adjacent.contains(&"orders".to_string()), "got {adjacent:?}");
         assert!(
-            adjacent.contains(&"events(2026)".to_string()),
+            adjacent.contains(&"\"orders\"".to_string()),
+            "got {adjacent:?}"
+        );
+        assert!(
+            adjacent.contains(&"\"events(2026)\"".to_string()),
             "got {adjacent:?}"
         );
     }

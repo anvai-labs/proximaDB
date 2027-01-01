@@ -93,7 +93,10 @@ fn from_frontend(error: &FrontendError) -> Refused {
         FrontendError::AmbiguousColumn(name) => {
             fault("42703", format!("column reference \"{name}\" is ambiguous"))
         }
-        FrontendError::TableNotFound(_) => fault("42P01", error),
+        FrontendError::TableNotFound(_) | FrontendError::MissingFromEntry(_) => {
+            fault("42P01", error)
+        }
+        FrontendError::AmbiguousTable(_) => fault("42P09", error),
         FrontendError::UndefinedOperator(_) | FrontendError::Type(_) => fault("42883", error),
         FrontendError::InvalidUuid(_) => fault("22P02", error),
         FrontendError::Unsupported(what) => {

@@ -63,6 +63,7 @@ use crate::cluster::primary_pod_registry::{
     AssignmentReason, PrimaryPodRegistry, WriteRoutingDecision, consult_for_write,
 };
 use crate::storage::trait_components::path_resolver::{DrPathBuilder, take_segments};
+use proximadb_catalog::sql_name::CollectionName;
 
 ////////////////////////////////////////////////////////////////////////////////
 // Unified Resource Key (Type-Agnostic Core)
@@ -2683,7 +2684,7 @@ impl PartitionLeaseManager {
         // which takes the takeover-bump branch).
         let registry_binds_self = self
             .registry
-            .lookup(tenant_id, collection_id)
+            .lookup(tenant_id, &CollectionName::of_request(collection_id))
             .map(|binding| binding.pod == self.self_pod_id)
             .unwrap_or(false);
         let incarnation_live = self
@@ -3245,9 +3246,9 @@ pub fn consult_for_write_leased(
     registry: &PrimaryPodRegistry,
     self_pod_id: &str,
     tenant_id: &str,
-    collection_id: &str,
+    collection: &CollectionName,
 ) -> WriteRoutingDecision {
-    consult_for_write(registry, self_pod_id, tenant_id, collection_id)
+    consult_for_write(registry, self_pod_id, tenant_id, collection)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -4725,12 +4726,22 @@ mod tests {
         // A acquires → A is the owner; A's gate Allows, B's gate Misroutes to A.
         assert!(mgr_a.acquire("t", "c", 0).await?);
         assert_eq!(
-            consult_for_write(&reg_a, "A", "t", "c"),
+            consult_for_write(
+                &reg_a,
+                "A",
+                "t",
+                &proximadb_catalog::sql_name::CollectionName::of_request("c")
+            ),
             WriteRoutingDecision::Allow
         );
         assert!(!mgr_b.acquire("t", "c", 1_000).await?);
         assert_eq!(
-            consult_for_write(&reg_b, "B", "t", "c"),
+            consult_for_write(
+                &reg_b,
+                "B",
+                "t",
+                &proximadb_catalog::sql_name::CollectionName::of_request("c")
+            ),
             WriteRoutingDecision::Misrouted {
                 target_pod: "A".to_string()
             }
@@ -4740,7 +4751,12 @@ mod tests {
         let after = LEASE_MS + 1;
         assert!(mgr_b.acquire("t", "c", after).await?);
         assert_eq!(
-            consult_for_write(&reg_b, "B", "t", "c"),
+            consult_for_write(
+                &reg_b,
+                "B",
+                "t",
+                &proximadb_catalog::sql_name::CollectionName::of_request("c")
+            ),
             WriteRoutingDecision::Allow
         );
 
@@ -4752,7 +4768,12 @@ mod tests {
             "A owns nothing after step-down"
         );
         assert_eq!(
-            consult_for_write(&reg_a, "A", "t", "c"),
+            consult_for_write(
+                &reg_a,
+                "A",
+                "t",
+                &proximadb_catalog::sql_name::CollectionName::of_request("c")
+            ),
             WriteRoutingDecision::Misrouted {
                 target_pod: "B".to_string()
             }
@@ -4777,7 +4798,12 @@ mod tests {
         // A's first write: ensure_owned acquires (registry miss) → A owns → Allow.
         assert!(mgr_a.ensure_owned("t", "c", 0).await?);
         assert_eq!(
-            consult_for_write(&reg_a, "A", "t", "c"),
+            consult_for_write(
+                &reg_a,
+                "A",
+                "t",
+                &proximadb_catalog::sql_name::CollectionName::of_request("c")
+            ),
             WriteRoutingDecision::Allow
         );
         // A's subsequent write: fast-path (already bound to self) → still owns.
@@ -4788,7 +4814,12 @@ mod tests {
         // to A so its gate Misroutes (no split brain).
         assert!(!mgr_b.ensure_owned("t", "c", 2_000).await?);
         assert_eq!(
-            consult_for_write(&reg_b, "B", "t", "c"),
+            consult_for_write(
+                &reg_b,
+                "B",
+                "t",
+                &proximadb_catalog::sql_name::CollectionName::of_request("c")
+            ),
             WriteRoutingDecision::Misrouted {
                 target_pod: "A".to_string()
             }
@@ -4891,7 +4922,11 @@ mod tests {
         assert!(mgr.begin_writer_incarnation("t", "c", 0).await?);
         // Registry still binds self far beyond the TTL…
         assert_eq!(
-            reg.lookup("t", "c").map(|binding| binding.pod.clone()),
+            reg.lookup(
+                "t",
+                &proximadb_catalog::sql_name::CollectionName::of_request("c")
+            )
+            .map(|binding| binding.pod.clone()),
             Some("A".to_string())
         );
         // …but the fast path must decline: the outcome must come from the
@@ -5039,7 +5074,12 @@ mod tests {
             assert_eq!(mgr.renew_held(tick * 1_000).await?, 1);
         }
         assert_eq!(
-            consult_for_write(&reg, "solo", "t", "c"),
+            consult_for_write(
+                &reg,
+                "solo",
+                "t",
+                &proximadb_catalog::sql_name::CollectionName::of_request("c")
+            ),
             WriteRoutingDecision::Allow
         );
         Ok(())

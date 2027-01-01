@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use crate::query::cache::invalidation_coordinator::CacheInvalidationCoordinator;
 use crate::query::cache::query_result_cache::QueryResultCache;
-use crate::query::execution::{ExecutionPipelineResult, normalize_table_key};
+use crate::query::execution::ExecutionPipelineResult;
+use proximadb_catalog::sql_name::SqlName;
 
 /// Master switch for the pgwire OLAP result cache. **Default-OFF.** Set
 /// `PROXIMADB_QUERY_RESULT_CACHE` to a truthy token (`1`/`true`/`on`/`yes`,
@@ -85,14 +86,11 @@ pub async fn invalidate_olap_result_cache_for(tenant: &str, table: &str) {
 }
 
 /// The name a cached result depends on: the table without its namespace, because a
-/// commit knows only that. A write to one of two tables of one name drops the results
-/// over both, never too few.
+/// commit knows only that, and in lower case, because a read may name it in another. A
+/// write to one of two tables of one name drops the results over both, never too few.
 pub(crate) fn olap_dependency_key(table: &str) -> String {
-    let key = normalize_table_key(table);
-    match key.strip_suffix('"').and_then(|k| k.rfind('"')) {
-        Some(quote) => key[quote..].to_owned(),
-        None => key.rsplit('.').next().unwrap_or(&key).to_owned(),
-    }
+    let name = SqlName::parse(table).unwrap_or_else(|_| SqlName::bare(table));
+    name.table().text.to_ascii_lowercase()
 }
 
 pub(crate) async fn invalidate_olap_dependency(
