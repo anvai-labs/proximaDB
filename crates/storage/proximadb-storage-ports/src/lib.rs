@@ -269,9 +269,10 @@ pub trait CacheAccessPatternPort: Send + Sync {
 
 /// A writer's turn to change what its write to a log is about.
 ///
-/// The writer of a log hands a turn to a writer together with its answer: a writer gets its
-/// answer from the log only when every writer before it in the log has given its turn back. The
-/// order in which the callers of the stores then see their answers is not promised. So a store
+/// The writer of a log hands a turn to a writer together with its answer: a writer whose write
+/// reached the log gets its answer only when every writer before it in the log has given its
+/// turn back, or has failed or gone away; a writer whose write failed gets its error at once.
+/// The order in which the callers of the stores then see their answers is not promised. So a store
 /// changes its memory in the order of the log, and a writer is answered only after its own
 /// change and those of the writers before it are made.
 ///
