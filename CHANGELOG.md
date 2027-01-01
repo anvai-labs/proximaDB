@@ -17,7 +17,13 @@ one. The writer now writes through the unified log, as an upsert, as every other
 where it went into the log already, it was refused a row whose id was held; it now replaces it.
 
 **Breaking:** the writer's direct segment path is removed, with `ingest_sorted_segment` of the storage engine trait. Its
-batches now pass the checks of a record write (validation, quotas), and are in the log before they are in a segment.
+batches now pass the checks of a record write (ids, dimension, write-buffer limit), and are in the log before they are in
+a segment. A batch refused for the write buffer, the write lane or the collection's lease is tried again; any other
+refusal stops the writer. An empty id, or one over 256 bytes, is answered 400 where the batch is admitted.
+
+**Fixed (fp16 and other non-fp32 embeddings):** a write of an fp16 embedding was refused unless
+`PROXIMADB_EMBED_PRECISION_SCHEMA_V2` was set, and with it set a server with unflushed writes, fp32 ones too, did not
+start again. The flag is gone: the log takes the v2 record form for a batch that holds another precision than fp32.
 
 **Fixed (writes beside `ALTER TABLE`):** a record written over REST, gRPC or Arrow Flight while an `ALTER TABLE` added a
 column, or purged a dropped one, could be acknowledged and then overwritten with the older row. Such a write now waits for

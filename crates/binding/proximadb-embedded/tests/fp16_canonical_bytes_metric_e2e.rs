@@ -77,39 +77,11 @@ fn make_fp32_record(oid: &str, dim: usize) -> ProximaRecord {
 /// `proximadb_embedding_ingested_bytes_total{precision="fp16"}` by
 /// exactly its on-disk byte cost (2 B/elem × dim × record count).
 ///
-/// Routes:
-/// - `PROXIMADB_EMBED_PRECISION_SCHEMA_V2=true` flips the WAL bincode
-///   strategy to `serialize_batch_with_v2_segment_header`, which now
-///   uses the v2 wire shape (`ProximaRecordV2` with natural enum-aware
-///   embeddings serde) instead of the legacy fp32-refusing v1 impl.
-/// - The per-precision canonical_bytes counter at
-///   the WAL's accepted-batch boundary
-///   walks each cell's `.precision` field and accumulates
-///   `cell.values_byte_size()` keyed by `precision_label(cell.precision)`.
-///
-/// Earlier this test stood `#[ignore]`'d to surface the WAL v2 record
-/// encoding gap. The gap is now filled by the
-/// `proximadb_records::wire_v2` module and the
-/// `VectorBatchSerializer::serialize_batch_v2` trait method.
+/// The log keeps the batch in the v2 record form, and counts each cell's bytes under its
+/// precision at the accepted-batch boundary (`cell.values_byte_size()`, keyed by
+/// `precision_label`).
 #[test]
 fn fp16_records_increment_canonical_bytes_metric_at_flush() {
-    // Enable WAL schema v2 BEFORE anything touches the cached config —
-    // the v1 bincode serializer for EmbeddingCell deliberately refuses
-    // non-Fp32 variants (INT-2.5b step 2 Q1) so an fp16 record on the
-    // v1 path errors with "Failed to serialize batch for WAL". Schema
-    // v2 emits the v2 segment header and (once the per-record v2
-    // encoding lands) will accept typed records.
-    //
-    // `EmbeddingPrecisionConfig::cached()` reads the env var via
-    // OnceLock; each `tests/*.rs` file compiles as its own binary so
-    // the lock here is isolated to this test process.
-    // SAFETY: setting an env var before any threads are spawned by
-    // the embedded DB; the OnceLock read happens inside the WAL
-    // codepath we'll trigger below.
-    unsafe {
-        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-    }
-
     // Init the precision metrics registry — production does this at
     // server boot. The metric is process-global so tests sharing this
     // crate may see counts from other tests; that's OK since we

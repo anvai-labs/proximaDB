@@ -25,14 +25,6 @@ mod pg_server;
 
 use pg_server::TestPgServer;
 
-/// The shared in-process server with this file's env gate set before it boots.
-async fn start_server() -> anyhow::Result<TestPgServer> {
-    unsafe {
-        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-    }
-    TestPgServer::start().await
-}
-
 /// POST `records` to `collection`'s v2 batch route; anything but a 2xx fails.
 async fn insert_records(
     http: &reqwest::Client,
@@ -89,7 +81,7 @@ async fn insert_records(
 /// production. Reconciliation: TD-080 in `docs/10-quality/TECHNICAL_DEBT.adoc`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_v2_insert_into_fp16_collection_accumulates_canonical_bytes_metric() {
-    let server = start_server().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
@@ -174,7 +166,7 @@ async fn rest_v2_insert_into_fp16_collection_accumulates_canonical_bytes_metric(
 /// Each fix is annotated inline; this test is the regression gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_v2_insert_and_search_fp16_collection_round_trips() {
-    let server = start_server().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()

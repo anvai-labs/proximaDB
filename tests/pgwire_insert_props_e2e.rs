@@ -32,20 +32,12 @@ mod pg_server;
 
 use pg_server::TestPgServer;
 
-/// The shared in-process server with this file's env gate set before it boots.
-async fn start_server() -> anyhow::Result<TestPgServer> {
-    unsafe {
-        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-    }
-    TestPgServer::start().await
-}
-
 /// TD-084 acceptance test: `INSERT INTO` over pgwire with typed columns
 /// (string, integer, float, bool) lands the values into `ProximaRecord.props`
 /// such that a follow-up REST v2 record fetch sees the same typed values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pgwire_insert_typed_columns_persist_to_v2_record_props() {
-    let server = start_server().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
 
     let (client, connection) = tokio_postgres::connect(&server.conn_str(), tokio_postgres::NoTls)
         .await

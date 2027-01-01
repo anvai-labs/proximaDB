@@ -11,145 +11,17 @@ use proximadb_records::ProximaRecord;
 /// Implementations should ONLY handle data format conversion,
 /// not I/O, memtable operations, or any other concerns.
 pub trait VectorBatchSerializer: Send + Sync {
-    /// Convert a batch of canonical records to serialized bytes.
-    ///
-    /// PR 2 of the embedding-precision rollout: writers ignore
-    /// `schema_version` (the field is `serde(skip)` on ProximaRecord). PR 3
-    /// adds a feature-flag-gated v2 writer that prepends a schema byte.
+    /// The bytes the log keeps for `records`. A batch of fp32 embeddings only is the bare
+    /// bincode of the records; a batch that holds another precision is a `PWAL` segment
+    /// header and the records in their v2 form, which keeps each embedding as it is typed.
     fn serialize_batch(&self, records: &[ProximaRecord]) -> Result<Vec<u8>>;
 
-    /// Convert serialized bytes back to canonical records.
-    ///
-    /// Default behavior stamps every record with `schema_version::V1` because
-    /// PR 2 WAL frames are bytewise-identical to PR 0. Use
-    /// [`Self::deserialize_batch_with_schema_version`] when dispatching from
-    /// a v2 segment header (PR 4) or an explicit version-aware reader.
+    /// The records of either form, told apart by the `PWAL` magic, each stamped with the
+    /// schema version it was read under.
     fn deserialize_batch(&self, data: &[u8]) -> Result<Vec<ProximaRecord>>;
 
     /// Get the serialization format identifier.
     fn format(&self) -> SerializationFormat;
-
-    /// v2 wire path serialize. Default delegates to v1; the canonical
-    /// [`BincodeSerializer`] overrides this with a natural enum-aware encoding
-    /// via `proximadb_records::wire_v2::ProximaRecordV2` so fp16 / bf16 / int8
-    /// embeddings round-trip losslessly.
-    fn serialize_batch_v2(&self, records: &[ProximaRecord]) -> Result<Vec<u8>> {
-        self.serialize_batch(records)
-    }
-
-    /// v2 wire path deserialize. Default delegates to v1.
-    fn deserialize_batch_v2(&self, data: &[u8]) -> Result<Vec<ProximaRecord>> {
-        self.deserialize_batch(data)
-    }
-
-    /// PR 2 §schema-version-dispatch: deserialize a batch and stamp every
-    /// returned record with `schema_version`.
-    ///
-    /// * `schema_version::V1` — legacy fp32 records. Behavior identical to
-    ///   [`Self::deserialize_batch`] because PR 2 storage is still
-    ///   `Vec<f32>`.
-    /// * `schema_version::V2` — precision-aware records. PR 2 returns
-    ///   structurally-identical records (no on-disk format change); PR 4+
-    ///   will wire this branch to the `EmbeddingValues` decoder once the
-    ///   v2 segment header lands.
-    fn deserialize_batch_with_schema_version(
-        &self,
-        data: &[u8],
-        schema_version: u8,
-    ) -> Result<Vec<ProximaRecord>> {
-        let mut records = self.deserialize_batch(data)?;
-        for r in &mut records {
-            r.schema_version = schema_version;
-        }
-        Ok(records)
-    }
-
-    /// INT-2a (mini-phase EMBEDDING_PRECISION_INTEGRATION_PLAN): prepend
-    /// the PR 4 v2 segment header to a serialized batch.
-    ///
-    /// Returns `header_bytes || serialize_batch(records)`. The caller
-    /// (a disk-manager write path gated on `schema_v2_enabled`) writes
-    /// the resulting blob to disk as one file. Readers use
-    /// [`Self::deserialize_batch_auto`] to magic-peek + dispatch.
-    ///
-    /// Default impl is generic across serializers — it doesn't depend on
-    /// the bincode shape. The header bytes only live in front of the
-    /// payload; no inline framing changes.
-    fn serialize_batch_with_v2_segment_header(
-        &self,
-        records: &[ProximaRecord],
-        header: &crate::storage::persistence::write_ahead_log::v2_segment_header::V2SegmentHeader,
-    ) -> Result<Vec<u8>> {
-        let mut out = header.encode();
-        // v2 segment header gates the v2 wire encoding — the per-record
-        // shape (`ProximaRecordV2` with natural enum-aware embeddings
-        // serde) is what makes fp16 / bf16 / int8 records durable; the
-        // header alone just declares the schema bytes ahead.
-        out.extend(self.serialize_batch_v2(records)?);
-        Ok(out)
-    }
-
-    /// INT-2a: deserialize a batch with automatic v1/v2 dispatch.
-    ///
-    /// * If the bytes start with the PR 4 `PWAL` magic and declare
-    ///   `version = 2`, the header is parsed, records are decoded from
-    ///   the bytes after the header, and every record is stamped
-    ///   `schema_version = V2`.
-    /// * Otherwise the bytes are treated as legacy v1 (no header, raw
-    ///   bincode batch) and records are stamped `schema_version = V1`.
-    ///
-    /// Returns `(records, parsed_header)` so the caller can use the
-    /// header's `canonical_default_precision`, `policy_id`, and
-    /// `precision_epoch` for downstream routing (INT-3+ PAX dispatch,
-    /// recall-report tagging, etc.).
-    fn deserialize_batch_auto(
-        &self,
-        data: &[u8],
-    ) -> Result<(
-        Vec<ProximaRecord>,
-        Option<crate::storage::persistence::write_ahead_log::v2_segment_header::V2SegmentHeader>,
-    )> {
-        use crate::storage::persistence::write_ahead_log::v2_segment_header::{
-            PWAL_MAGIC, PWAL_PEEK_LEN, PeekedSegmentVersion, V2SegmentHeader, peek_segment_version,
-        };
-        // Magic check is bounded: any blob shorter than 4 bytes or that
-        // doesn't start with PWAL is treated as legacy v1 and handed to
-        // the existing path. This keeps the dispatch safe for all
-        // pre-INT-2a writers.
-        if data.len() < PWAL_PEEK_LEN || &data[..4] != PWAL_MAGIC {
-            let records = self.deserialize_batch_with_schema_version(
-                data,
-                proximadb_records::schema_version::V1,
-            )?;
-            return Ok((records, None));
-        }
-        match peek_segment_version(data)? {
-            PeekedSegmentVersion::V1 => {
-                // PWAL magic + version=1 is a future-reserved layout
-                // (today's v1 writer never prepends magic). Treat as
-                // legacy: pass the full blob through. Once that layout
-                // ships we'll either route it here or evolve the magic.
-                let records = self.deserialize_batch_with_schema_version(
-                    data,
-                    proximadb_records::schema_version::V1,
-                )?;
-                Ok((records, None))
-            }
-            PeekedSegmentVersion::V2 => {
-                let (header, consumed) = V2SegmentHeader::decode(data)?;
-                let payload = &data[consumed..];
-                // v2 payload uses the v2 wire shape (natural enum-aware
-                // embeddings). Decode through the typed path, then
-                // stamp the schema_version field (serde-skip on
-                // ProximaRecord, so the decoder always defaults it).
-                let mut records = self.deserialize_batch_v2(payload)?;
-                for r in &mut records {
-                    r.schema_version = proximadb_records::schema_version::V2;
-                }
-                Ok((records, Some(header)))
-            }
-        }
-    }
 }
 
 /// Supported serialization formats.
@@ -236,6 +108,7 @@ impl SerializerFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::persistence::write_ahead_log::v2_segment_header;
     use proximadb_data_model::ProximaValue;
     use proximadb_records::{EmbeddingCell, EmbeddingValues, ProximaTree, ProximaTreeNode};
 
@@ -258,6 +131,122 @@ mod tests {
             record_version: 1,
             ..Default::default()
         }
+    }
+
+    /// A record with every field set, and one embedding of each stored precision. Written
+    /// without `..`, so that a new field has to be named here.
+    fn every_field_set() -> ProximaRecord {
+        use proximadb_records::{
+            EdgeDirection, EdgeShape, EmbeddingScalarType, LabelSet, TokenSequence, TypedRef,
+        };
+        let some = |text: &str| Some(text.to_string());
+        let cell = |model: &str, values: EmbeddingValues, precision| EmbeddingCell {
+            model_id: model.to_string(),
+            modality: "dense_vector".to_string(),
+            dim: 2,
+            values,
+            precision,
+            precision_epoch: Some(3),
+        };
+        let fp = |precision| EmbeddingValues::from_fp32_lossy(&[0.5, -1.25], precision);
+        let mut labels = LabelSet::new();
+        labels.insert("label");
+        ProximaRecord {
+            schema_version: proximadb_records::schema_version::V1,
+            oid: "every".to_string(),
+            local_id: some("local"),
+            tid: Some(7),
+            variation_id: some("variation"),
+            record_version: 9,
+            spec_version: 2,
+            tenant_id: "tenant".to_string(),
+            permitted_principals: vec!["principal".to_string()],
+            rls_policy_id: some("policy"),
+            created_at_ns: 11,
+            updated_at_ns: 12,
+            valid_from_ns: Some(13),
+            valid_to_ns: Some(14),
+            origin: some("origin"),
+            actor: some("actor"),
+            method: some("method"),
+            memory_type: Some(proximadb_data_model::MemoryType::Decision),
+            props: create_test_vector().props,
+            refs: vec![
+                TypedRef::ForeignKey {
+                    table: "table".to_string(),
+                    id: "row".to_string(),
+                },
+                TypedRef::GraphEdge {
+                    edge_id: "edge".to_string(),
+                    direction: EdgeDirection::Incoming,
+                },
+            ],
+            edge: Some(EdgeShape {
+                source_id: "source".to_string(),
+                target_id: "target".to_string(),
+                edge_type: "kind".to_string(),
+                weight: Some(0.25),
+            }),
+            embeddings: vec![
+                cell(
+                    "fp32",
+                    fp(EmbeddingScalarType::Fp32),
+                    EmbeddingScalarType::Fp32,
+                ),
+                cell(
+                    "fp16",
+                    fp(EmbeddingScalarType::Fp16),
+                    EmbeddingScalarType::Fp16,
+                ),
+                cell(
+                    "bf16",
+                    fp(EmbeddingScalarType::Bf16),
+                    EmbeddingScalarType::Bf16,
+                ),
+                cell(
+                    "int8",
+                    EmbeddingValues::Int8Scalar {
+                        values: vec![-3, 4],
+                        scale: 0.5,
+                        zero_point: 1,
+                    },
+                    EmbeddingScalarType::Int8Scalar,
+                ),
+            ],
+            sequence: Some(TokenSequence {
+                tokens: vec![1, 2],
+                model_id: "tokens".to_string(),
+                offset: 5,
+            }),
+            labels,
+            branch_id: some("branch"),
+        }
+    }
+
+    #[test]
+    fn a_batch_with_other_than_fp32_is_read_back_with_every_field() {
+        let serializer = BincodeSerializer::new();
+        let written = vec![every_field_set(), create_test_vector()];
+
+        let bytes = serializer.serialize_batch(&written).expect("serialize");
+        let mut read = serializer.deserialize_batch(&bytes).expect("deserialize");
+
+        for record in &mut read {
+            record.schema_version = proximadb_records::schema_version::V1;
+        }
+        assert_eq!(read, written);
+    }
+
+    /// A batch of fp32 only keeps the bytes the log has always written.
+    #[test]
+    fn a_batch_of_fp32_only_is_the_bare_bincode_of_the_records() {
+        let records = vec![create_test_vector()];
+
+        let bytes = BincodeSerializer::new()
+            .serialize_batch(&records)
+            .expect("serialize");
+
+        assert_eq!(bytes, ::bincode::serialize(&records).expect("bincode"));
     }
 
     #[test]
@@ -336,7 +325,7 @@ mod tests {
         )];
         let v2_records = vec![int8_record];
         let canonical_v2 = canonical
-            .serialize_batch_v2(&v2_records)
+            .serialize_batch(&v2_records)
             .expect("canonical v2");
 
         for format in [
@@ -357,12 +346,19 @@ mod tests {
             assert_eq!(decoded_v1[0].props, v1_records[0].props);
 
             // v2 precision-aware wire path works cleanly on legacy aliases too.
-            let v2 = serializer.serialize_batch_v2(&v2_records).expect("v2");
+            let v2 = serializer.serialize_batch(&v2_records).expect("v2");
+            // The header carries the time of the write; the records behind it are the same.
+            let payload = |bytes: &[u8]| {
+                let (_, consumed) =
+                    v2_segment_header::V2SegmentHeader::decode(bytes).expect("v2 header");
+                bytes[consumed..].to_vec()
+            };
             assert_eq!(
-                v2, canonical_v2,
+                payload(&v2),
+                payload(&canonical_v2),
                 "{format:?} v2 must match BincodeSerializer"
             );
-            let decoded_v2 = serializer.deserialize_batch_v2(&v2).expect("v2 decode");
+            let decoded_v2 = serializer.deserialize_batch(&v2).expect("v2 decode");
             assert_eq!(decoded_v2.len(), 1);
             assert_eq!(decoded_v2[0].oid, v2_records[0].oid);
             assert_eq!(decoded_v2[0].embeddings, v2_records[0].embeddings);

@@ -21,11 +21,9 @@
 //! serialize/deserialize bit-faithfully via bincode without going
 //! through the v1 custom impl.
 //!
-//! The WAL bincode strategy switches between v1 and v2 wire shapes
-//! at the `serialize_batch_with_v2_segment_header` boundary, gated on
-//! `EmbeddingPrecisionConfig::cached().schema_v2_enabled`. v2 readers
-//! peek the `PWAL` magic and parse the segment header before decoding
-//! payloads as `Vec<ProximaRecordV2>`.
+//! The log's bincode serializer takes the v2 shapes for a batch that holds a non-`Fp32`
+//! embedding, behind a `PWAL` segment header, and its reader tells the two forms apart by
+//! that magic.
 
 use serde::{Deserialize, Serialize};
 

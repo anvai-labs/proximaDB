@@ -16,19 +16,11 @@ mod pg_server;
 
 use pg_server::TestPgServer;
 
-/// The shared in-process server with this file's env gate set before it boots.
-async fn start_server() -> anyhow::Result<TestPgServer> {
-    unsafe {
-        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-    }
-    TestPgServer::start().await
-}
-
 /// Drive `ProximaClient::create_collection().precision(Fp16).execute()`
 /// against a live server and cross-verify the catalog row reports Fp16.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rust_sdk_create_collection_with_fp16_precision_round_trips() {
-    let server = start_server().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
 
     let client = ProximaClient::connect(server.rest_url()).expect("ProximaClient");
 

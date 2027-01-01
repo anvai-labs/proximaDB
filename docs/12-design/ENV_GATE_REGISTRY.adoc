@@ -125,7 +125,6 @@ review refuses that. Filling the rows is TD-ENVGATE-1 S4.
 | `PROXIMADB_EMBED_DRAINER_PARTITIONS` | Partition range this pod's embedding drainer owns (e.g. "0..16", "8,3..6"). | 0..16 (all) | config-mirror; — | src/database.rs
 | `PROXIMADB_EMBED_INTRA_OP_THREADS` | ONNX intra-op thread count for BGE inference. | auto (ORT/suggested when unset) | opt-in; — | crates/modalities/proximadb-embedding/src/models/bge.rs
 | `PROXIMADB_EMBED_MODEL_DIR` | Root directory for BGE ONNX model + tokenizer files. | "/var/lib/proximadb/models" | config-mirror; — | crates/modalities/proximadb-embedding/src/models/bge.rs
-| `PROXIMADB_EMBED_PRECISION_SCHEMA_V2` | Allow WAL writer to emit precision-aware schema-v2 embedding records (fp16 etc.). | OFF (schema-v1 only) | config-mirror; — | crates/foundation/proximadb-config/src/lib.rs
 | `PROXIMADB_EMBED_PROVIDER` | Select the ONNX execution provider (cpu/coreml/cuda/tensorrt/…). | cpu (None/unknown ⇒ Cpu) | config-mirror; — | crates/modalities/proximadb-embedding/src/models/bge.rs
 | `PROXIMADB_EMBED_SESSIONS` | ONNX session-pool size for embedding. | 1 (clamped 1..32) | config-mirror; — | crates/modalities/proximadb-embedding/src/models/bge.rs
 | `PROXIMADB_EMBED_SYNC_QUEUE_CAP` | Sync embedding pool queue capacity. | 8 | config-mirror; — | crates/modalities/proximadb-embedding/src/scheduler.rs
@@ -490,6 +489,7 @@ visible at boot, which is the prerequisite for ever measuring parity.
 Pre-GA clean renames (TD-ENVGATE-1: no external operators yet, so no alias
 layer; at GA, renames become alias-forever):
 
+* `PROXIMADB_EMBED_PRECISION_SCHEMA_V2` — REMOVED, not renamed (2027-01-01): the log takes the v2 record form for a batch that holds a non-fp32 embedding, with no flag. Never repurpose.
 * `PROXIMADB_WAL_OBJECT_ID_KEY`, `PROXIMADB_MATERIALIZE_OBJECT_ID_PATHS` — REMOVED, not renamed (2026-12-27): a table's rows and its published files are always stored under the table's object id. Never repurpose.
 * `PROXIMADB_IVF2` → `PROXIMADB_PAX_WRITE_A0_TRAIN` (2026-07-25)
 * `PROXIMADB_IVF2_PROBE` → `PROXIMADB_PAX_READ_COARSE_PROBE` (2026-07-25)

@@ -20,21 +20,13 @@ mod pg_server;
 
 use pg_server::TestPgServer;
 
-/// The shared in-process server with this file's env gate set before it boots.
-async fn start_server() -> anyhow::Result<TestPgServer> {
-    unsafe {
-        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-    }
-    TestPgServer::start().await
-}
-
 /// Connect via a real Arrow Flight client and verify that a
 /// `create_collection` DoAction with `canonical_embedding_precision = "fp16"`
 /// lands on the catalog. Cross-protocol verifies via REST GET, which reads
 /// from the same catalog row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flight_create_collection_with_canonical_embedding_precision_fp16() {
-    let server = start_server().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
 
     let channel = tonic::transport::Endpoint::from_shared(server.flight_url())
         .expect("flight endpoint")

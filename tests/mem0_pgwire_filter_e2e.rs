@@ -22,17 +22,9 @@ mod pg_server;
 
 use pg_server::TestPgServer;
 
-/// The shared in-process server with this file's env gate set before it boots.
-async fn start_server() -> anyhow::Result<TestPgServer> {
-    unsafe {
-        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-    }
-    TestPgServer::start().await
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pgwire_vector_search_honours_where_metadata_filter() {
-    let server = start_server().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
 
     let (client, connection) = tokio_postgres::connect(&server.conn_str(), tokio_postgres::NoTls)
         .await
