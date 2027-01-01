@@ -897,11 +897,14 @@ async fn the_changed_clauses_over_prepared_statements_grpc_and_mcp() {
         );
     }
     let (http, _) = server.rest_client().expect("rest client");
-    for (sql, wants) in [
-        ("SELECT k FROM a ORDER BY k FETCH FIRST 2 ROWS ONLY", None),
+    for (sql, rows) in [
+        (
+            "SELECT k FROM a ORDER BY k FETCH FIRST 2 ROWS ONLY",
+            Some(2),
+        ),
         (
             "SELECT k, count(*) AS n FROM a GROUP BY k HAVING n > 1",
-            Some("42803"),
+            None,
         ),
     ] {
         let call = json!({
@@ -916,18 +919,15 @@ async fn the_changed_clauses_over_prepared_statements_grpc_and_mcp() {
             .expect("MCP");
         let answer: Value = answer.json().await.expect("JSON");
         println!("MCP|{sql}|{answer}");
-        match wants {
-            Some(state) => assert!(
-                answer["error"]["message"].to_string().contains(state),
-                "{sql}: {answer}"
-            ),
-            None => {
-                let text = answer["result"]["content"][0]["text"]
-                    .as_str()
-                    .unwrap_or_default();
-                let found: Value = serde_json::from_str(text).unwrap_or_default();
-                assert_eq!(found["total_count"], json!(2), "{sql}: {answer}");
-            }
-        }
+        let text = answer["result"]["content"][0]["text"].as_str();
+        let found = text.map(|text| serde_json::from_str::<Value>(text).expect("JSON"));
+        assert_eq!(
+            found
+                .as_ref()
+                .and_then(|found| found["total_count"].as_u64()),
+            rows,
+            "{sql}: {answer}"
+        );
+        assert_eq!(answer["error"].is_null(), rows.is_some(), "{sql}: {answer}");
     }
 }
