@@ -185,6 +185,12 @@ const CASES: &[Case] = &[
     },
     Case {
         fault: "star-order",
+        before: &["CREATE TABLE sink AS SELECT * FROM p, r, q WHERE p.p1 = q.q1 AND q.q2 = r.r2"],
+        sql: "SELECT * FROM sink",
+        postgres: Ok(&["1|11|31|21|1|21", "2|12|32|22|2|22"]),
+    },
+    Case {
+        fault: "star-order",
         before: &[],
         sql: "SELECT r.*, p.* FROM p, r, q WHERE p.p1 = q.q1 AND q.q2 = r.r2",
         postgres: Ok(&["31|21|1|11", "32|22|2|12"]),
@@ -407,6 +413,15 @@ const CASES: &[Case] = &[
     },
 ];
 
+/// Statements that PostgreSQL refuses and this server answers on purpose.
+const KEPT: &[&str] = &[
+    // HAVING may name an output that no input column hides.
+    "SELECT k, count(*) AS c FROM a GROUP BY k HAVING c > 1",
+];
+
+/// The tenant of both surfaces.
+const TENANT: &str = "default";
+
 type Answer = Result<Vec<String>, String>;
 
 async fn over_pgwire(client: &tokio_postgres::Client, sql: &str) -> Answer {
@@ -434,6 +449,7 @@ async fn over_pgwire(client: &tokio_postgres::Client, sql: &str) -> Answer {
 async fn over_rest(http: &reqwest::Client, base: &str, sql: &str) -> Answer {
     let response = http
         .post(format!("{base}/api/v2/sql"))
+        .header("X-Tenant-ID", TENANT)
         .json(&json!({ "query": sql }))
         .send()
         .await
@@ -467,10 +483,16 @@ async fn over_rest(http: &reqwest::Client, base: &str, sql: &str) -> Answer {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_select_answers_postgresqls_rows_or_refuses() {
     let server = TestPgServer::start().await.expect("server start");
-    let client = server.connect().await.expect("pgwire");
+    let client = server.connect_to(TENANT).await.expect("pgwire");
     let (http, base) = server.rest_client().expect("rest client");
     for sql in SETUP {
         client.simple_query(sql).await.expect(sql);
+    }
+    for answer in [
+        over_pgwire(&client, "SELECT id FROM a").await,
+        over_rest(&http, &base, "SELECT id FROM a").await,
+    ] {
+        assert_eq!(answer.expect("a plain SELECT").len(), 4);
     }
     let mut wrong = Vec::new();
     let mut sinks = 0;
@@ -503,6 +525,7 @@ async fn a_select_answers_postgresqls_rows_or_refuses() {
                     (Ok(wants), Ok(rows)) if rows.iter().eq(wants.iter()) => "same",
                     (Err(_), Err(_)) => "both refuse",
                     (Ok(_), Err(_)) => "REFUSED",
+                    _ if KEPT.contains(&case.sql) => "kept",
                     _ => "WRONG",
                 };
                 let Case {
