@@ -422,3 +422,35 @@ fn only_a_known_scalar_call_is_judged_beside_a_grouping() {
     assert!(lowered("SELECT k, abs(k) FROM a GROUP BY k").is_ok());
     assert_eq!(refusal("SELECT k, abs(n) FROM a GROUP BY k"), Some("42803"));
 }
+
+#[test]
+fn a_column_beside_what_only_looks_like_an_aggregate_is_legal() {
+    for sql in [
+        "SELECT n, sum(n) OVER w FROM a WINDOW w AS (ORDER BY id)",
+        "SELECT n, count(*) FILTER (WHERE n > 10) OVER (ORDER BY id) FROM a",
+        "SELECT n, sum(n) OVER (PARTITION BY k) + 1 FROM a",
+        "SELECT n, -sum(n) OVER () FROM a",
+        "SELECT n, rank() OVER (ORDER BY n) FROM a",
+        "SELECT k, rank() OVER (ORDER BY sum(n)) FROM a GROUP BY k",
+        "SELECT n, (SELECT max(id) FROM b) FROM a",
+        "SELECT n, (SELECT max(b.id) FROM b WHERE b.k = a.k) FROM a",
+        "SELECT n FROM a WHERE n > (SELECT avg(n) FROM a)",
+        "SELECT n FROM a WHERE EXISTS (SELECT count(*) FROM b WHERE b.k = a.k)",
+        "SELECT 1, count(*) FROM a",
+        "SELECT 'x' AS label, sum(n) + 1 FROM a",
+        "SELECT k, 2, count(*) FROM a GROUP BY k HAVING 1 = 1",
+        "SELECT x.n, c FROM a x JOIN (SELECT k, count(*) AS c FROM a GROUP BY k) y ON x.k = y.k",
+        "SELECT DISTINCT n FROM a ORDER BY n",
+        "SELECT k, CASE WHEN sum(n) > 1 THEN 1 END FROM a GROUP BY k",
+        "SELECT k, coalesce(sum(n), 0) FROM a GROUP BY k",
+    ] {
+        assert_eq!(refusal(sql), None, "{sql}: {:?}", lowered(sql));
+    }
+    for sql in [
+        "SELECT 1, count(*) FROM a",
+        "SELECT n, (SELECT max(id) FROM b) FROM a",
+        "SELECT k, 2, count(*) FROM a GROUP BY k HAVING 1 = 1",
+    ] {
+        assert!(lowered(sql).is_ok(), "{sql}: {:?}", lowered(sql));
+    }
+}
