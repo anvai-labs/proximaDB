@@ -214,7 +214,7 @@ mod catalog_manager_tests {
             .await
             .unwrap();
         assert_eq!(catalog.name(), "mycat");
-        assert_eq!(id.namespace, vec!["db", "schema"]);
+        assert_eq!(id.namespace, vec!["default", "db", "schema"]);
         assert_eq!(id.name, "table");
 
         cleanup_dir(&temp_dir).await;
