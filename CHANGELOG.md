@@ -72,6 +72,9 @@ directly; it was not run over REST or gRPC, and no write was lost. An update of 
 keeps both its ends no longer rebuilds the adjacency, and is counted as an update, not as a
 created edge.
 
+**Changed (embedded library):** `restore_checkpoint` is refused with an error. It answered success, kept every later row and
+marked log entries as rolled back. A checkpoint holds no copy of the rows (TD-EMB-9).
+
 **Known limit (graphs with checkpoints on):** a checkpoint of a graph writes a snapshot and then
 deletes the log before it. If that snapshot is missing at the next start, the server starts with what is
 left of the log: the graph has its writes since the last checkpoint, not the ones before, and nothing tells

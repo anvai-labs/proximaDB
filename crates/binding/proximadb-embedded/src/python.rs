@@ -2494,8 +2494,9 @@ impl PyProximaDB {
 
     /// Create a named checkpoint of the current database state
     ///
-    /// This captures the current state of all collections and allows restoration
-    /// to this point later. Checkpoints are persisted to disk and survive restarts.
+    /// This records the position in the log and the collections, as the start of the next
+    /// save_delta(). It survives a restart. It holds no copy of the rows, so the database
+    /// cannot go back to it.
     ///
     /// Args:
     ///     name: Name for the checkpoint (must be unique)
@@ -2507,12 +2508,6 @@ impl PyProximaDB {
     ///     ```python
     ///     info = db.checkpoint("before_experiment")
     ///     print(f"Checkpoint created at LSN {info.checkpoint_lsn}")
-    ///
-    ///     # Make changes...
-    ///     db.insert("vectors", ids, vectors)
-    ///
-    ///     # Restore to checkpoint
-    ///     db.restore_checkpoint("before_experiment")
     ///     ```
     fn checkpoint(&self, name: &str) -> PyResult<PyCheckpointInfo> {
         self.db()?
@@ -2521,23 +2516,16 @@ impl PyProximaDB {
             .map_err(|e| PyRuntimeError::new_err(format!("Failed to create checkpoint: {}", e)))
     }
 
-    /// Restore the database to a named checkpoint
+    /// Restoring a checkpoint is not supported: this always raises and changes nothing.
     ///
-    /// This restores all collections to the state they were in when the checkpoint
-    /// was created. Any changes made after the checkpoint are discarded.
-    ///
-    /// WARNING: This is a destructive operation. All data added after the checkpoint
-    /// will be lost.
+    /// A checkpoint holds no copy of the rows, so there is nothing to go back to. To keep a state,
+    /// export the rows you need.
     ///
     /// Args:
-    ///     name: Name of the checkpoint to restore
+    ///     name: Name of the checkpoint
     ///
-    /// Example:
-    ///     ```python
-    ///     db.checkpoint("backup")
-    ///     db.insert("vectors", ids, vectors)  # Add data
-    ///     db.restore_checkpoint("backup")  # Restore - new data is discarded
-    ///     ```
+    /// Raises:
+    ///     RuntimeError: Always
     fn restore_checkpoint(&self, name: &str) -> PyResult<()> {
         self.db()?
             .restore_checkpoint(name)
@@ -2575,15 +2563,14 @@ impl PyProximaDB {
     /// Load changes from a delta file
     ///
     /// Applies the changes from a delta file to the current database state.
-    /// This is typically used to replay changes after restoring from a checkpoint.
+    /// The database should hold what it held at the checkpoint the delta starts from, such as a copy
+    /// of the folder from that time.
     ///
     /// Args:
     ///     path: Path to the delta file to load
     ///
     /// Example:
     ///     ```python
-    ///     # Restore to checkpoint, then apply delta
-    ///     db.restore_checkpoint("baseline")
     ///     db.load_delta("/backup/delta_001.delta")
     ///     ```
     fn load_delta(&self, path: &str) -> PyResult<()> {

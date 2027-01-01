@@ -5,9 +5,9 @@
 //!
 //! # Features
 //!
-//! - **Named Checkpoints**: Create named snapshots of database state
+//! - **Named Checkpoints**: Name a position in the log, the start of a delta
 //! - **Delta Saves**: Persist only changes since the last checkpoint
-//! - **Efficient Recovery**: Restore to any named checkpoint quickly
+//! - **Not supported yet**: Going back to a checkpoint; it holds no copy of the rows (TD-EMB-9)
 //! - **Thread-Safe**: Safe for concurrent access from multiple agents
 //!
 //! # Usage
@@ -24,9 +24,6 @@
 //!
 //! // Save only the delta (changes since checkpoint)
 //! let delta = db.save_delta("/tmp/delta_001.delta")?;
-//!
-//! // Or restore to the checkpoint
-//! db.restore_checkpoint("before_experiment")?;
 //! ```
 
 use anyhow::{Context, Result};

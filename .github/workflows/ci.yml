@@ -4143,6 +4143,7 @@ jobs:
               --test client_argument_label_e2e \
               --test documents_convergence_bake \
               --test drop_removes_the_log_e2e \
+              --test embedded_checkpoint_restore \
               --test embedded_flush_recovery \
               --test embedded_port_free \
               --test embedded_unflushed_rows_e2e \
