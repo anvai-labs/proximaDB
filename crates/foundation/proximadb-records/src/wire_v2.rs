@@ -164,7 +164,7 @@ impl From<ProximaRecordV2> for ProximaRecord {
         Self {
             // schema_version is `serde(skip)` on ProximaRecord — the
             // v2 reader stamps it post-decode via
-            // `WalSerializerStrategy::deserialize_batch_with_schema_version`.
+            // the v2 reader of the log (`VectorBatchSerializer::deserialize_batch`).
             schema_version: crate::schema_version::default_schema_version(),
             oid: r.oid,
             local_id: r.local_id,

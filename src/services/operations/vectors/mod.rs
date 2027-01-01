@@ -59,7 +59,7 @@ mod read_freshness_tests;
 
 // Pure input validators for inserts/queries (Phase 2.1 decomposition)
 mod input_validation;
-pub(crate) use input_validation::MAX_RECORD_ID_BYTES;
+pub(crate) use input_validation::validate_records_for_insert;
 
 // WAL write-primitive coordinator (Phase 2.1 decomposition)
 mod write;

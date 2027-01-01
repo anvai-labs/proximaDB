@@ -1,0 +1,32 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-EMBEDQ-1: one waiting message holds back every tenant's embedding, and a message set aside stays there
+:status: Open
+:filed: 2027-01-01
+:priority: P2
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open**.
+| Component | `src/services/embedding_drainer.rs`, `crates/horizontal/proximadb-queue`
+| Relates to | TD-EMBEDREAD-1
+|===
+
+== What stays open
+
+* One loop serves every partition, and it waits in place. A collection whose write is refused for now
+  holds back every tenant, with no bound; a customer endpoint that does not answer holds them for about
+  ten minutes per batch. Before TD-EMBEDREAD-1 a refusal ended the server instead. The counter
+  `proximadb_embed_ingest_waits_total` shows the waits.
+* A message in `dlq.embed-ingest` is kept, and nothing reads or replays it.
+* By reading: `PartitionMemory::trim_below` has no production caller, so a queue partition takes about
+  `memory_capacity` (4,096) messages in one process and then answers `Backpressure`. This holds for
+  `embed-ingest`. The dead-letter topic is `disk_only` and holds nothing in memory.
+* By reading: a topic that `QueueConfig` does not declare is not replayed after a restart, and its
+  offsets start at 0 again. Both queue topics of the embedding writer are declared.
+
+== Wanted
+
+Other partitions proceed while one waits; a way to read and replay the dead-letter topic; the memory
+tier trimmed below what every group has acknowledged.

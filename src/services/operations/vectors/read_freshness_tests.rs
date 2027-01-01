@@ -101,6 +101,58 @@ async fn an_embedded_fp16_row_is_written_and_read() -> anyhow::Result<()> {
             .force_flush_collection(&rows.collection)
             .await?;
         assert_eq!(read(&rows).await?, new_twice(), "{engine:?} [by id, scan]");
+        let flushed = rows
+            .service
+            .vector(&rows.collection, "a", true, true)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no row a"))?;
+        assert_eq!(
+            flushed.embeddings[0].values.to_fp32_owned(),
+            [1.0, 0.0, 0.0],
+            "{engine:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A collection may hold fp32 rows, as an SQL write hands them over, beside fp16 rows.
+#[tokio::test]
+async fn rows_of_two_precisions_in_one_collection_are_read() -> anyhow::Result<()> {
+    use proximadb_records::EmbeddingScalarType::{Fp16, Fp32};
+
+    for engine in ENGINES {
+        let rows = FedCollection::of(engine).await?;
+        rows.embed_batch_as(&[("a", "sixteen")], Some(Fp16)).await?;
+        rows.upsert("b", "thirty-two").await?;
+        for when in ["unflushed", "flushed"] {
+            if when == "flushed" {
+                rows.service
+                    .force_flush_collection(&rows.collection)
+                    .await?;
+            }
+            for (id, precision) in [("a", Fp16), ("b", Fp32)] {
+                let row = rows
+                    .service
+                    .vector(&rows.collection, id, true, true)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("no row {id}"))?;
+                let cell = &row.embeddings[0];
+                let values = cell.values.to_fp32_owned();
+                assert_eq!(values.len(), 3, "{engine:?} {when} {id}");
+                if when == "unflushed" {
+                    assert_eq!(cell.precision, precision, "{engine:?} {id}");
+                }
+            }
+            let mut found: Vec<String> = rows
+                .service
+                .unified_search(&rows.collection, vec![1.0, 0.0, 0.0], 10, None, None)
+                .await?
+                .into_iter()
+                .map(|row| row.oid)
+                .collect();
+            found.sort();
+            assert_eq!(found, ["a", "b"], "{engine:?} {when}");
+        }
     }
     Ok(())
 }

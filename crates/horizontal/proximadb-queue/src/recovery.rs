@@ -95,6 +95,59 @@ pub async fn recover(client: &QueueClient) -> crate::Result<usize> {
     Ok(total_replayed)
 }
 
+/// The complete frames of a segment, each with its offset. A truncated final frame ends the
+/// list; a complete frame that does not decode is an error.
+pub(crate) fn frames(bytes: &[u8], path: &Path) -> crate::Result<Vec<(u64, Message)>> {
+    let mut frames = Vec::new();
+    let mut cursor = Cursor::new(bytes);
+    loop {
+        // Frame: [4 BE len][8 BE offset][len bytes bincode payload].
+        let mut len_buf = [0u8; 4];
+        if cursor.read_exact(&mut len_buf).is_err() {
+            break; // EOF
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut offset_buf = [0u8; 8];
+        if cursor.read_exact(&mut offset_buf).is_err() {
+            debug!(
+                ?path,
+                "recovery: truncated offset header, stopping segment scan"
+            );
+            break;
+        }
+        let frame_offset = u64::from_be_bytes(offset_buf);
+        // Defensive: bail if the declared length would overflow the
+        // remaining segment bytes (truncated final frame from a
+        // crashed producer).
+        let remaining = bytes.len().saturating_sub(cursor.position() as usize);
+        if len > remaining {
+            debug!(
+                ?path,
+                declared = len,
+                available = remaining,
+                "recovery: truncated trailing frame, stopping segment scan"
+            );
+            break;
+        }
+        let mut payload = vec![0u8; len];
+        if cursor.read_exact(&mut payload).is_err() {
+            break;
+        }
+        // Match the writer's fixed-width bincode encoding, while rejecting
+        // trailing payload bytes and allocation claims beyond the frame.
+        let message: Message = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .with_limit(len as u64)
+                .reject_trailing_bytes()
+                .deserialize(&payload)
+                .map_err(|error| QueueError::Persistence(format!(
+                    "recovery: malformed complete frame in {path:?} at offset {frame_offset}: {error}"
+                )))?;
+        frames.push((frame_offset, message));
+    }
+    Ok(frames)
+}
+
 async fn replay_partition(
     fs: &Arc<dyn QueueFs>,
     archive_fs: &Arc<dyn QueueFs>,
@@ -213,50 +266,7 @@ async fn replay_partition(
             continue;
         }
 
-        let mut cursor = Cursor::new(&bytes[..]);
-        loop {
-            // Frame: [4 BE len][8 BE offset][len bytes bincode payload].
-            let mut len_buf = [0u8; 4];
-            if cursor.read_exact(&mut len_buf).is_err() {
-                break; // EOF
-            }
-            let len = u32::from_be_bytes(len_buf) as usize;
-            let mut offset_buf = [0u8; 8];
-            if cursor.read_exact(&mut offset_buf).is_err() {
-                debug!(
-                    ?path,
-                    "recovery: truncated offset header, stopping segment scan"
-                );
-                break;
-            }
-            let frame_offset = u64::from_be_bytes(offset_buf);
-            // Defensive: bail if the declared length would overflow the
-            // remaining segment bytes (truncated final frame from a
-            // crashed producer).
-            let remaining = bytes.len().saturating_sub(cursor.position() as usize);
-            if len > remaining {
-                debug!(
-                    ?path,
-                    declared = len,
-                    available = remaining,
-                    "recovery: truncated trailing frame, stopping segment scan"
-                );
-                break;
-            }
-            let mut payload = vec![0u8; len];
-            if cursor.read_exact(&mut payload).is_err() {
-                break;
-            }
-            // Match the writer's fixed-width bincode encoding, while rejecting
-            // trailing payload bytes and allocation claims beyond the frame.
-            let message: Message = bincode::DefaultOptions::new()
-                .with_fixint_encoding()
-                .with_limit(len as u64)
-                .reject_trailing_bytes()
-                .deserialize(&payload)
-                .map_err(|error| QueueError::Persistence(format!(
-                    "recovery: malformed complete frame in {path:?} at offset {frame_offset}: {error}"
-                )))?;
+        for (frame_offset, message) in frames(&bytes, &path)? {
             let next_offset = frame_offset.checked_add(1).ok_or_else(|| {
                 QueueError::Persistence(format!(
                     "recovery: offset overflow in {path:?} at offset {frame_offset}"
@@ -269,10 +279,8 @@ async fn replay_partition(
             max_next_offset = Some(max_next_offset.map_or(next_offset, |m| m.max(next_offset)));
             max_recovered_segment = Some(segment_id);
 
-            // Skip if already acked by the consumer group.
-            if let Some(c) = committed
-                && frame_offset <= c
-            {
+            // Skip if already acked by the consumer group, or held on disk only.
+            if state.config.disk_only || committed.is_some_and(|c| frame_offset <= c) {
                 skipped += 1;
                 continue;
             }

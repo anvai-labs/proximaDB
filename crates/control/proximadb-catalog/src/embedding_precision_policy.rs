@@ -80,8 +80,7 @@ pub enum PolicyMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IngestMismatchPolicy {
-    /// Reject the write with `unsupported_precision_*` (PR 3 behaviour for
-    /// non-Fp32 records while schema_v2 is off).
+    /// Reject the write with `unsupported_precision_*`.
     Reject,
     /// Convert once at the API boundary to the canonical default. Lossy
     /// when the conversion narrows precision.

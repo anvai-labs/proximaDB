@@ -77,6 +77,10 @@ pub struct TopicConfig {
     /// within ~30 s, long enough to absorb GC pauses + transient
     /// filesystem latency without churning ownership.
     pub lease_duration: Duration,
+    /// For a topic no consumer reads: messages are written to disk and not held in memory,
+    /// so the topic has no bound of `memory_capacity` and a restart loads nothing of it.
+    #[serde(default)]
+    pub disk_only: bool,
 }
 
 impl Default for TopicConfig {
@@ -88,6 +92,7 @@ impl Default for TopicConfig {
             archive_after: None,
             max_attempts: 5,
             sync_mode_override: None,
+            disk_only: false,
             group_commit_max_wait: Duration::from_millis(5),
             group_commit_max_batch: 64,
             lease_duration: Duration::from_secs(30),
@@ -177,6 +182,7 @@ mod tests {
                 group_commit_max_wait: Duration::from_millis(10),
                 group_commit_max_batch: 32,
                 lease_duration: Duration::from_secs(20),
+                disk_only: false,
             },
         );
         let cfg = QueueConfig {

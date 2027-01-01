@@ -6799,8 +6799,7 @@ pub(crate) mod index_first_search_tests {
 
     /// TD-COLLNAME-1 PR-2: a v1 batch addressed by NAME is resolved in the
     /// request tenant before anything acts on it. The default tenant holds a
-    /// same-named collection of another precision (bf16, which the direct WAL
-    /// writer cannot serialize): the batch is written under the request
+    /// same-named collection of another precision (bf16): the batch is written under the request
     /// tenant's collection id with that collection's precision (fp32 here),
     /// never coerced to the default tenant's; the default tenant's id is
     /// refused like a missing collection.

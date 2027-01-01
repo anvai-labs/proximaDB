@@ -442,25 +442,17 @@ impl Serialize for EmbeddingCell {
         use serde::ser::SerializeStruct;
 
         // INT-2.5b Q1 (accepted recommendation): hard-error on non-Fp32
-        // variants for the v1 bincode/JSON wire shape. The PR 3b ingest
-        // validator makes this unreachable in production; converting the
-        // bug into a loud error here means recovery / compaction /
-        // cross-region replication paths that bypass the validator can't
-        // silently downconvert + write fp32 bytes for a record the
-        // catalog claims is fp16.
-        //
-        // The future v2 wire path (PWAL-prefixed segments from INT-2b)
-        // will use a separate serializer that emits the natural enum
-        // shape — that path's code lives in a different method on the
-        // WAL serializer trait and bypasses this impl.
+        // variants for the v1 bincode/JSON wire shape, so that no path can
+        // silently downconvert and write fp32 bytes for a record the
+        // catalog claims is fp16. The log writes a batch that holds another
+        // precision in the v2 record form, which bypasses this impl.
         let values_fp32: &[f32] = match &self.values {
             EmbeddingValues::Fp32(v) => v.as_slice(),
             other => {
                 return Err(serde::ser::Error::custom(format!(
                     "v1 EmbeddingCell serializer refuses non-Fp32 variant {:?}: \
-                     PR 3b ingest validator should have rejected this record. \
-                     If this fires from a recovery/compaction/replication path, \
-                     wire that path through the v2 serializer instead.",
+                     write such a record through the log's serializer, which picks \
+                     the v2 form.",
                     other.scalar_type()
                 )));
             }

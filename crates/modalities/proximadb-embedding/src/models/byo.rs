@@ -48,10 +48,10 @@ impl ByoClient {
                 .send()
                 .map_err(|e| EmbeddingError::ByoEndpoint(e.to_string()))?;
             if !resp.status().is_success() {
-                return Err(EmbeddingError::ByoEndpoint(format!(
-                    "BYO endpoint returned {}",
-                    resp.status()
-                )));
+                return Err(EmbeddingError::of_status(
+                    resp.status().as_u16(),
+                    format!("BYO endpoint returned {}", resp.status()),
+                ));
             }
             let body: ByoResponse = resp
                 .json()

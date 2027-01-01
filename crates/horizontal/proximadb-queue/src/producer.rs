@@ -2,6 +2,7 @@
 //! enqueues into the memory tier, and (when the disk tier lands) blocks on
 //! the group-commit fsync before returning.
 
+use crate::message::MessageId;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
@@ -65,7 +66,9 @@ impl Producer {
 
         // Hard backpressure check before any I/O. Memory-full rejection
         // would later leak phantom disk writes — fail fast instead.
-        if let Some(crate::memory_tier::PressureLevel::Hard(pct)) = part.pressure().await {
+        if !state.config.disk_only
+            && let Some(crate::memory_tier::PressureLevel::Hard(pct)) = part.pressure().await
+        {
             QUEUE_BACKPRESSURE
                 .with_label_values(&[&topic_name, "hard"])
                 .inc();
@@ -81,27 +84,33 @@ impl Producer {
         let outcome = disk_writer.append(&message).await?;
 
         let to_send = message;
-        let (entry, backpressure_hint) = match part
-            .enqueue_with_offset(to_send.clone(), outcome.offset)
-            .await
-        {
-            Ok(pair) => pair,
-            Err(_m) => {
-                QUEUE_BACKPRESSURE
-                    .with_label_values(&[&topic_name, "soft"])
-                    .inc();
-                return Err(QueueError::Backpressure {
-                    pct: part.depth_pct().await * 100.0,
-                    retry_after_ms: 100,
-                });
-            }
-        };
+        let (message_id, backpressure_hint) = if state.config.disk_only {
+            let id = MessageId::new(partition_id, /* segment_id */ 0, outcome.offset);
+            (id, None)
+        } else {
+            let (entry, backpressure_hint) = match part
+                .enqueue_with_offset(to_send.clone(), outcome.offset)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(_m) => {
+                    QUEUE_BACKPRESSURE
+                        .with_label_values(&[&topic_name, "soft"])
+                        .inc();
+                    return Err(QueueError::Backpressure {
+                        pct: part.depth_pct().await * 100.0,
+                        retry_after_ms: 100,
+                    });
+                }
+            };
 
-        // Memory tier depth gauge — reflects the post-enqueue state.
-        // Consumer drains will set it back down via the same gauge.
-        QUEUE_DEPTH
-            .with_label_values(&[&topic_name, &partition_label])
-            .set(part.depth().await as i64);
+            // Memory tier depth gauge — reflects the post-enqueue state.
+            // Consumer drains will set it back down via the same gauge.
+            QUEUE_DEPTH
+                .with_label_values(&[&topic_name, &partition_label])
+                .set(part.depth().await as i64);
+            (entry.message_id, backpressure_hint)
+        };
 
         // Strict mode: block on the group-commit fsync barrier so the
         // returned receipt's `fsynced_at` is a real guarantee.
@@ -135,15 +144,15 @@ impl Producer {
         trace!(
             topic = %to_send.topic,
             partition = partition_id,
-            offset = entry.offset,
+            offset = outcome.offset,
             sync_mode = ?sync_mode,
             "queue::send"
         );
 
         Ok(MessageReceipt {
-            message_id: entry.message_id,
+            message_id,
             partition: partition_id,
-            offset: entry.offset,
+            offset: outcome.offset,
             fsynced_at,
             backpressure_hint,
         })

@@ -1893,11 +1893,7 @@ async fn open_queue_client_from_resolved(
         "Opening queue subsystem for async ingest"
     );
 
-    let mut topics = std::collections::HashMap::new();
-    topics.insert(
-        crate::services::EMBED_INGEST_TOPIC.to_string(),
-        proximadb_queue::TopicConfig::default(),
-    );
+    let topics = crate::services::embed_ingest_topics();
     let sync_mode = if rq.sync_mode == "lazy" {
         proximadb_queue::SyncMode::Lazy
     } else {
@@ -2017,11 +2013,7 @@ async fn open_queue_client_if_configured()
     };
     tracing::info!(queue_root = %root, "Opening queue subsystem for async ingest");
 
-    let mut topics = std::collections::HashMap::new();
-    topics.insert(
-        crate::services::EMBED_INGEST_TOPIC.to_string(),
-        proximadb_queue::TopicConfig::default(),
-    );
+    let topics = crate::services::embed_ingest_topics();
     let mut queue_cfg = proximadb_queue::QueueConfig::from_env();
     queue_cfg.root = root;
     queue_cfg.topics = topics;

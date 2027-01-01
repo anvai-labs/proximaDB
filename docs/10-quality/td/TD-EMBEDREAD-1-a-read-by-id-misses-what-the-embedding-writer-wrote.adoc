@@ -56,10 +56,10 @@ write), `the_embedding_writer_writes_over_a_row_it_finds` on HELIX only (write r
 `an_update_after_an_embedded_upsert_keeps_it` on SST. `an_unflushed_copy_is_read_over_an_older_flushed_one`
 was green before: it is a guard. pgwire itself and a server with the queue on were not run.
 
-The writer's batch now passes the checks of a record write. A refusal for the write buffer, the write
-lane or the collection's lease is tried again, and the message is not acknowledged meanwhile; any other
-refusal stops the writer. Of two rows with one id in a batch the later is written, and an id of no bytes
-or over 256 is answered 400 where the batch is admitted.
+The writer's batch now passes the checks of a record write, and no queued message stops the writer: a
+refusal for now is tried again, and a message that cannot be written is kept in `dlq.embed-ingest`
+(TD-EMBEDQ-1). What is written is acknowledged before a wait. Of two rows with one id in a batch the
+later is written, and what the write would refuse for an id is answered 400 where the batch is admitted.
 
 == Limits
 

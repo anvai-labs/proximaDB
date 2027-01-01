@@ -241,7 +241,7 @@ pub use dml::{
 };
 pub use embedding_drainer::{
     DrainerInsertSink, EMBED_INGEST_TOPIC, EmbedIngestPayload, EmbedIngestRecord, EmbeddedRecord,
-    EmbeddingDrainer, EmbeddingDrainerConfig,
+    EmbeddingDrainer, EmbeddingDrainerConfig, embed_ingest_topics,
 };
 pub use events::EventLog;
 pub use function_store::{

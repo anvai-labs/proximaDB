@@ -18,7 +18,9 @@ use proximadb_data_model::ProximaValue;
 use proximadb_records::{EmbeddingCell, ProximaRecord, ProximaTreeNode};
 use proximadb_runtime::RecordOpsPort;
 
-use crate::services::embedding_drainer::{DrainerInsertSink, EmbeddedRecord, RetryableRefusal};
+use crate::services::embedding_drainer::{
+    DrainerInsertSink, EmbeddedRecord, FinalRefusal, RetryableRefusal,
+};
 
 /// The sink the drainer writes to in the server.
 pub struct RecordUpsertSink {
@@ -118,12 +120,14 @@ impl DrainerInsertSink for RecordUpsertSink {
     }
 }
 
-/// A write refused for the state the server is in now is marked to be tried again.
+/// A write refused for the state the server is in now is marked to be tried again, and one
+/// that can never pass as final.
 fn write_failure(code: Option<&str>, message: String) -> anyhow::Error {
     match code {
-        Some("WAL_BACKPRESSURE" | "WAL_LANE_REJECTED" | "LEASE_NOT_HELD") => {
+        Some("WAL_BACKPRESSURE" | "WAL_LANE_REJECTED" | "LEASE_NOT_HELD" | "WAL_WRITE_ERROR") => {
             RetryableRefusal(message).into()
         }
+        Some("NOT_FOUND") => FinalRefusal(message).into(),
         _ => anyhow::anyhow!(message),
     }
 }
@@ -138,12 +142,18 @@ mod tests {
             (Some("WAL_BACKPRESSURE"), true),
             (Some("WAL_LANE_REJECTED"), true),
             (Some("LEASE_NOT_HELD"), true),
+            (Some("WAL_WRITE_ERROR"), true),
             (Some("NOT_FOUND"), false),
             (Some("RECORD_INSERT_FAILED"), false),
             (None, false),
         ] {
             let error = write_failure(code, "refused".to_string());
             assert_eq!(error.is::<RetryableRefusal>(), again, "{code:?}");
+            assert_eq!(
+                error.is::<FinalRefusal>(),
+                code == Some("NOT_FOUND"),
+                "{code:?}"
+            );
         }
     }
 

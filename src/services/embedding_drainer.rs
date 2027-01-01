@@ -50,6 +50,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use proximadb_embedding::EmbeddingError;
 use proximadb_embedding::EmbeddingService;
 use proximadb_embedding::config::{EmbedRoute, EmbedRouteIdentity};
 use proximadb_embedding::scheduler::IngestMode;
@@ -63,6 +64,23 @@ use tracing::{debug, error, info, warn};
 /// Default topic name for text-only ingest events the drainer
 /// processes. Aligned with the README's topic naming convention.
 pub const EMBED_INGEST_TOPIC: &str = "embed-ingest";
+
+/// Where the drainer keeps a message it cannot write.
+pub const EMBED_INGEST_DEAD_LETTERS: &str = "dlq.embed-ingest";
+
+/// The queue topics of background embedding. Both are declared when the queue is opened,
+/// so that a restart finds what they hold.
+pub fn embed_ingest_topics() -> std::collections::HashMap<String, proximadb_queue::TopicConfig> {
+    let dead_letters = proximadb_queue::TopicConfig {
+        disk_only: true,
+        ..Default::default()
+    };
+    [
+        (EMBED_INGEST_TOPIC.to_string(), Default::default()),
+        (EMBED_INGEST_DEAD_LETTERS.to_string(), dead_letters),
+    ]
+    .into()
+}
 
 /// One pending record's worth of payload as the producer serializes it
 /// into the queue message body.
@@ -92,6 +110,8 @@ pub struct EmbedIngestPayload {
 struct ReadyEmbedIngestPayload {
     payload: EmbedIngestPayload,
     route: EmbedRoute,
+    /// The message as delivered: what is set aside if the write refuses it.
+    delivery: proximadb_queue::Delivery,
     /// Stable queue-message identity (TD-SANDHI-3): the drainer acks only after every route
     /// group succeeds, and a failed batch is redelivered on restart/lease takeover (in-process
     /// redelivery never happens — the read cursor advances on delivery) and re-embeds — this id
@@ -105,6 +125,11 @@ struct ReadyEmbedIngestPayload {
 #[error("{0}")]
 pub struct RetryableRefusal(pub String);
 
+/// A refusal of the record write that no later try can pass.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct FinalRefusal(pub String);
+
 /// A shutdown that came while a refused write waited to be tried again. The batch is not
 /// acknowledged, so the queue delivers it again.
 #[derive(Debug, thiserror::Error)]
@@ -113,6 +138,77 @@ struct ShutdownRequested;
 
 const FIRST_RETRY_WAIT: Duration = Duration::from_millis(200);
 const LONGEST_RETRY_WAIT: Duration = Duration::from_secs(30);
+/// How long one message waits for an embedding endpoint that does not answer, before it is
+/// set aside. Every tenant's embedding waits with it.
+const ENDPOINT_RETRY_FOR: Duration = Duration::from_secs(600);
+/// Tries of a failure that is neither for now nor known to be for good.
+const MAX_ATTEMPTS: u32 = 5;
+/// A message set aside goes to the topic of this prefix and the topic it came from.
+const DEAD_LETTER_PREFIX: &str = "dlq.";
+
+lazy_static::lazy_static! {
+    static ref SET_ASIDE: prometheus::IntCounter = prometheus::register_int_counter!(
+        "proximadb_embed_ingest_set_aside_total",
+        "Queued embedding messages set aside in the dead-letter topic"
+    )
+    .unwrap_or_else(|_| unregistered("set_aside"));
+    static ref WAITS: prometheus::IntCounter = prometheus::register_int_counter!(
+        "proximadb_embed_ingest_waits_total",
+        "Times the embedding writer waited before trying again; every tenant waits with it"
+    )
+    .unwrap_or_else(|_| unregistered("waits"));
+}
+
+#[allow(clippy::expect_used)] // a literal name and help are always valid
+fn unregistered(name: &str) -> prometheus::IntCounter {
+    prometheus::IntCounter::new(format!("proximadb_embed_ingest_{name}_unregistered"), name)
+        .expect("literal counter options")
+}
+
+/// What one polled batch has dealt with, and the waits between its tries.
+struct Progress<'a> {
+    consumer: &'a proximadb_queue::Consumer,
+    shutdown: &'a mut oneshot::Receiver<()>,
+    /// Written or set aside, and not yet acknowledged.
+    done: Vec<proximadb_queue::MessageId>,
+}
+
+impl Progress<'_> {
+    /// Acknowledge what is done. The queue advances each partition's done prefix only.
+    async fn acknowledge(&mut self) -> anyhow::Result<()> {
+        if self.done.is_empty() {
+            return Ok(());
+        }
+        self.consumer
+            .ack(&self.done)
+            .await
+            .map_err(anyhow::Error::new)?;
+        debug!(count = self.done.len(), "drainer batch ack'd");
+        self.done.clear();
+        Ok(())
+    }
+
+    /// Wait before a next try. What is done is acknowledged first, so that a long wait does
+    /// not leave an old message to be delivered again over a later write.
+    async fn wait(&mut self, wait: &mut Duration) -> anyhow::Result<()> {
+        self.acknowledge().await?;
+        WAITS.inc();
+        tokio::select! {
+            _ = &mut *self.shutdown => return Err(ShutdownRequested.into()),
+            () = tokio::time::sleep(*wait) => {}
+        }
+        *wait = (*wait * 2).min(LONGEST_RETRY_WAIT);
+        Ok(())
+    }
+}
+
+/// Whether the embedding failed for the state the server or its provider is in now.
+fn embedding_may_pass_later(error: &EmbeddingError) -> bool {
+    matches!(
+        error,
+        EmbeddingError::ModelUnavailable(_) | EmbeddingError::QueueFull { .. }
+    )
+}
 
 /// Insert path the drainer calls once embedding has populated vectors.
 /// Production wraps `UnifiedHandlers`; tests provide an in-memory mock.
@@ -188,6 +284,8 @@ pub struct EmbeddingDrainer {
     /// construction.
     precision_resolver:
         Option<Arc<proximadb_catalog::canonical_precision::CanonicalPrecisionResolver>>,
+    /// `ENDPOINT_RETRY_FOR`, shorter in tests.
+    endpoint_retry_for: Duration,
 }
 
 impl EmbeddingDrainer {
@@ -203,6 +301,7 @@ impl EmbeddingDrainer {
             sink,
             config,
             precision_resolver: None,
+            endpoint_retry_for: ENDPOINT_RETRY_FOR,
         }
     }
 
@@ -312,82 +411,49 @@ impl EmbeddingDrainer {
         (handle, tx)
     }
 
-    /// Process one polled batch: parse → embed → insert → ack.
+    /// Process one polled batch: parse → embed → insert → ack. A message that cannot be
+    /// written is set aside; none ends the drainer.
     async fn process_batch(
         &self,
         consumer: &proximadb_queue::Consumer,
         deliveries: Vec<proximadb_queue::Delivery>,
         shutdown: &mut oneshot::Receiver<()>,
     ) -> anyhow::Result<()> {
-        let delivery_ids: Vec<proximadb_queue::MessageId> = deliveries
-            .iter()
-            .map(|delivery| delivery.message_id.clone())
-            .collect();
+        let mut progress = Progress {
+            consumer,
+            shutdown,
+            done: Vec::new(),
+        };
         let mut partition_queues: std::collections::BTreeMap<
             proximadb_queue::PartitionId,
             std::collections::VecDeque<ReadyEmbedIngestPayload>,
         > = std::collections::BTreeMap::new();
 
-        for delivery in &deliveries {
-            let payload: EmbedIngestPayload = match serde_json::from_slice(&delivery.payload) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(error = %e, "drainer: malformed payload; acking to avoid hot-looping");
-                    continue;
-                }
-            };
-            if payload.tenant_id != delivery.tenant_id {
-                anyhow::bail!(
-                    "drainer: envelope tenant '{}' does not match payload tenant '{}'",
-                    delivery.tenant_id,
-                    payload.tenant_id
-                );
-            }
-            if payload.records.is_empty() {
-                anyhow::bail!("drainer: payload contains no records");
-            }
-            if let Some(record) = payload
-                .records
-                .iter()
-                .find(|record| record.text.trim().is_empty())
-            {
-                anyhow::bail!("drainer: record '{}' contains no text", record.oid);
-            }
-            let route = self
-                .embed_service
-                .resolve_admitted_route(&payload.tenant_id, &payload.embedding_route_identity)
-                .ok_or_else(|| {
-                    let current = self.embed_service.resolve_route(&payload.tenant_id);
-                    anyhow::anyhow!(
-                        "drainer: tenant route identity changed after admission: expected {:?}, got {:?}",
-                        payload.embedding_route_identity,
-                        EmbedRouteIdentity::from(&current)
-                    )
-                })?;
-            let route_dimension = u32::try_from(route.dimension())
-                .map_err(|_| anyhow::anyhow!("drainer: route dimension exceeds u32"))?;
-            if route_dimension != payload.expected_dimension {
-                anyhow::bail!(
-                    "drainer: admitted dimension {} does not match route dimension {}",
-                    payload.expected_dimension,
-                    route_dimension
-                );
-            }
+        for delivery in deliveries {
             let partition = delivery
                 .message_id
                 .partition()
                 .ok_or_else(|| anyhow::anyhow!("drainer: malformed delivery id"))?;
-            // MessageId renders as "{partition}:{segment}:{offset}" — the stable identity of
-            // this logical ingest across redeliveries (TD-SANDHI-3 idempotency key).
-            let message_id = delivery.message_id.0.clone();
-            partition_queues
-                .entry(partition)
-                .or_default()
-                .push_back(ReadyEmbedIngestPayload {
-                    payload,
-                    route,
-                    message_id,
-                });
+            match self.admitted(&delivery) {
+                Ok((payload, route)) => {
+                    // MessageId renders as "{partition}:{segment}:{offset}" — the stable
+                    // identity of this logical ingest across redeliveries (TD-SANDHI-3
+                    // idempotency key).
+                    let message_id = delivery.message_id.0.clone();
+                    partition_queues.entry(partition).or_default().push_back(
+                        ReadyEmbedIngestPayload {
+                            payload,
+                            route,
+                            delivery,
+                            message_id,
+                        },
+                    );
+                }
+                Err(reason) => {
+                    self.set_aside(&delivery, &format!("{reason:#}"), &mut progress)
+                        .await?
+                }
+            }
         }
 
         // Preserve FIFO within each queue partition. At each step, batch all
@@ -406,28 +472,160 @@ impl EmbeddingDrainer {
                     group.push(ready);
                 }
             }
-            self.process_route_group(route, group, shutdown).await?;
+            self.process_route_group(route, group, &mut progress)
+                .await?;
         }
 
-        if !delivery_ids.is_empty() {
-            consumer
-                .ack(&delivery_ids)
-                .await
-                .map_err(anyhow::Error::new)?;
-            debug!(count = delivery_ids.len(), "drainer batch ack'd");
+        progress.acknowledge().await
+    }
+
+    /// The payload of `delivery` and the route it was admitted for, or why it cannot be
+    /// written.
+    fn admitted(
+        &self,
+        delivery: &proximadb_queue::Delivery,
+    ) -> anyhow::Result<(EmbedIngestPayload, EmbedRoute)> {
+        let payload: EmbedIngestPayload = serde_json::from_slice(&delivery.payload)
+            .map_err(|error| anyhow::anyhow!("malformed payload: {error}"))?;
+        anyhow::ensure!(
+            payload.tenant_id == delivery.tenant_id,
+            "envelope tenant '{}' does not match payload tenant '{}'",
+            delivery.tenant_id,
+            payload.tenant_id
+        );
+        anyhow::ensure!(!payload.records.is_empty(), "payload contains no records");
+        if let Some(record) = payload
+            .records
+            .iter()
+            .find(|record| record.text.trim().is_empty())
+        {
+            anyhow::bail!("record '{}' contains no text", record.oid);
         }
+        let route = self
+            .embed_service
+            .resolve_admitted_route(&payload.tenant_id, &payload.embedding_route_identity)
+            .ok_or_else(|| {
+                let current = self.embed_service.resolve_route(&payload.tenant_id);
+                anyhow::anyhow!(
+                    "tenant route identity changed after admission: expected {:?}, got {:?}",
+                    payload.embedding_route_identity,
+                    EmbedRouteIdentity::from(&current)
+                )
+            })?;
+        anyhow::ensure!(
+            u32::try_from(route.dimension()).ok() == Some(payload.expected_dimension),
+            "admitted dimension {} does not match route dimension {}",
+            payload.expected_dimension,
+            route.dimension()
+        );
+        Ok((payload, route))
+    }
+
+    /// Keep a message that cannot be written in the dead-letter topic, and count it as done.
+    /// While it cannot be kept there, wait and try again: it is not acknowledged before.
+    /// Dying between the two gives the entry twice.
+    async fn set_aside(
+        &self,
+        delivery: &proximadb_queue::Delivery,
+        reason: &str,
+        progress: &mut Progress<'_>,
+    ) -> anyhow::Result<()> {
+        let topic = format!("{DEAD_LETTER_PREFIX}{}", self.config.topic);
+        let message = proximadb_queue::Message::new(
+            &topic,
+            delivery.tenant_id.clone(),
+            delivery.payload.clone(),
+        )
+        .with_header("reason", reason)
+        .with_header("source_message_id", delivery.message_id.0.clone());
+        let mut wait = FIRST_RETRY_WAIT;
+        while let Err(error) = self.queue.producer().send(message.clone()).await {
+            warn!(
+                message_id = %delivery.message_id.0,
+                error = %error,
+                "drainer: message not yet set aside; trying again in {wait:?}"
+            );
+            progress.wait(&mut wait).await?;
+        }
+        SET_ASIDE.inc();
+        error!(
+            message_id = %delivery.message_id.0,
+            tenant = %delivery.tenant_id,
+            collection = serde_json::from_slice::<EmbedIngestPayload>(&delivery.payload)
+                .map(|payload| payload.target_collection)
+                .unwrap_or_default(),
+            reason,
+            topic,
+            "drainer: message set aside, not written"
+        );
+        progress.done.push(delivery.message_id.clone());
         Ok(())
     }
 
+    /// Embed `group` as one batch and write each message of it.
     async fn process_route_group(
         &self,
         route: EmbedRoute,
         group: Vec<ReadyEmbedIngestPayload>,
-        shutdown: &mut oneshot::Receiver<()>,
+        progress: &mut Progress<'_>,
     ) -> anyhow::Result<()> {
+        // A batch that fails is tried one message at a time, so that one message cannot
+        // take the others with it.
+        let mut work = std::collections::VecDeque::from([group]);
+        let mut wait = FIRST_RETRY_WAIT;
+        let mut attempts = 0;
+        // When the endpoint first failed to answer, since it last did.
+        let mut unanswered = None;
+        while let Some(group) = work.pop_front() {
+            let error = match self.embed_group(&route, &group).await {
+                Ok(vectors) => {
+                    for (ready, vectors) in group.iter().zip(vectors) {
+                        self.write_message(ready, vectors, progress).await?;
+                    }
+                    (wait, attempts, unanswered) = (FIRST_RETRY_WAIT, 0, None);
+                    continue;
+                }
+                Err(error) => error,
+            };
+            let cause = error.downcast_ref::<EmbeddingError>();
+            let refused = matches!(cause, Some(EmbeddingError::EndpointRefused(_)));
+            let no_answer = matches!(cause, Some(EmbeddingError::ByoEndpoint(_)));
+            let in_time = no_answer
+                && unanswered
+                    .get_or_insert_with(tokio::time::Instant::now)
+                    .elapsed()
+                    < self.endpoint_retry_for;
+            if in_time || cause.is_some_and(embedding_may_pass_later) {
+                warn!(error = %error, "drainer: embedding failed for now; trying again in {wait:?}");
+                progress.wait(&mut wait).await?;
+                work.push_front(group);
+            } else if group.len() > 1 {
+                work.extend(group.into_iter().map(|ready| vec![ready]));
+            } else if !refused && !no_answer && attempts + 1 < MAX_ATTEMPTS {
+                attempts += 1;
+                warn!(error = %error, "drainer: embedding failed; trying again in {wait:?}");
+                progress.wait(&mut wait).await?;
+                work.push_front(group);
+            } else {
+                for ready in &group {
+                    self.set_aside(&ready.delivery, &format!("{error:#}"), progress)
+                        .await?;
+                }
+                (wait, attempts) = (FIRST_RETRY_WAIT, 0);
+            }
+        }
+        Ok(())
+    }
+
+    /// The vectors of each message of `group`, embedded as one batch and metered.
+    async fn embed_group(
+        &self,
+        route: &EmbedRoute,
+        group: &[ReadyEmbedIngestPayload],
+    ) -> anyhow::Result<Vec<Vec<Vec<f32>>>> {
         let mut batch_records = Vec::new();
         let mut payload_ranges = Vec::with_capacity(group.len());
-        for ready in &group {
+        for ready in group {
             let payload = &ready.payload;
             let start = batch_records.len();
             batch_records.extend(payload.records.iter().map(|record| EmbedRecord {
@@ -448,13 +646,11 @@ impl EmbeddingDrainer {
                 route.clone(),
             )
             .await
-            .map_err(|e| anyhow::anyhow!("drainer embed failed: {e}"))?;
+            .map_err(anyhow::Error::new)?;
         // TD-SANDHI-3: the adapter-measured wall clock (queue wait excluded, measured inside
         // the scheduler worker — the usage-event `duration_ms` contract).
         let provider_duration_ms = result.provider_duration_ms;
         let batch_records_total = batch_record_count(&payload_ranges);
-        let dimension = u32::try_from(route.dimension())
-            .map_err(|_| anyhow::anyhow!("drainer: route dimension exceeds u32"))?;
         // TD-SANDHI-1: the provider's real token usage is batch-level (all payloads in this
         // route group). Split it across payloads proportionally by record count so each tenant
         // is metered its share of the measured tokens.
@@ -472,7 +668,7 @@ impl EmbeddingDrainer {
                 .map(|usage| measured_share(usage.input_tokens, payload_records, total_records));
             record_embedding_consumption(
                 payload,
-                &route,
+                route,
                 real_input_tokens,
                 carrier_duration(i, provider_duration_ms),
                 &ready.message_id,
@@ -487,52 +683,52 @@ impl EmbeddingDrainer {
             );
         }
 
+        let mut vectors = Vec::with_capacity(group.len());
         for (ready, range) in group.iter().zip(payload_ranges) {
-            let payload = &ready.payload;
-            let vectors = result
+            let of_message = result
                 .vectors
                 .get(range)
                 .ok_or_else(|| anyhow::anyhow!("drainer: embed result shape mismatch"))?;
-            if let Some(vector) = vectors
+            if let Some(vector) = of_message
                 .iter()
-                .find(|vector| vector.len() != payload.expected_dimension as usize)
+                .find(|vector| vector.len() != ready.payload.expected_dimension as usize)
             {
                 anyhow::bail!(
                     "drainer: provider returned dimension {} for admitted dimension {}",
                     vector.len(),
-                    payload.expected_dimension
+                    ready.payload.expected_dimension
                 );
             }
-            let target_precision = self.resolve_target_precision(payload).await;
-            let embedded = payload
-                .records
-                .iter()
-                .zip(vectors.iter())
-                .map(|(record, vector)| EmbeddedRecord {
-                    oid: record.oid.clone(),
-                    text: record.text.clone(),
-                    vector: vector.clone(),
-                    vector_dim: dimension,
-                    metadata: record.metadata.clone(),
-                    target_precision,
-                })
-                .collect();
-            self.insert_until_taken(payload, &ready.message_id, embedded, shutdown)
-                .await?;
+            vectors.push(of_message.to_vec());
         }
-        Ok(())
+        Ok(vectors)
     }
 
-    /// Write `embedded`, and try again for as long as the refusal is one for now. Any other
-    /// failure ends the drainer.
-    async fn insert_until_taken(
+    /// Write one message's rows. A refusal for now is waited out, a final one sets the
+    /// message aside, and any other is tried a few times first.
+    async fn write_message(
         &self,
-        payload: &EmbedIngestPayload,
-        message_id: &str,
-        embedded: Vec<EmbeddedRecord>,
-        shutdown: &mut oneshot::Receiver<()>,
+        ready: &ReadyEmbedIngestPayload,
+        vectors: Vec<Vec<f32>>,
+        progress: &mut Progress<'_>,
     ) -> anyhow::Result<()> {
+        let payload = &ready.payload;
+        let target_precision = self.resolve_target_precision(payload).await;
+        let embedded: Vec<EmbeddedRecord> = payload
+            .records
+            .iter()
+            .zip(vectors)
+            .map(|(record, vector)| EmbeddedRecord {
+                oid: record.oid.clone(),
+                text: record.text.clone(),
+                vector,
+                vector_dim: payload.expected_dimension,
+                metadata: record.metadata.clone(),
+                target_precision,
+            })
+            .collect();
         let mut wait = FIRST_RETRY_WAIT;
+        let mut attempts = 0;
         loop {
             let written = self
                 .sink
@@ -543,25 +739,27 @@ impl EmbeddingDrainer {
                 )
                 .await;
             let error = match written {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    progress.done.push(ready.delivery.message_id.clone());
+                    return Ok(());
+                }
                 Err(error) => error,
             };
             if !error.is::<RetryableRefusal>() {
-                return Err(anyhow::anyhow!(
-                    "drainer sink insert failed for message {message_id}: {error:#}"
-                ));
+                attempts += 1;
+                if error.is::<FinalRefusal>() || attempts >= MAX_ATTEMPTS {
+                    return self
+                        .set_aside(&ready.delivery, &format!("{error:#}"), progress)
+                        .await;
+                }
             }
             warn!(
-                message_id,
+                message_id = %ready.message_id,
                 collection = %payload.target_collection,
                 error = %error,
-                "drainer: write refused for now; trying again in {wait:?}"
+                "drainer: write failed; trying again in {wait:?}"
             );
-            tokio::select! {
-                _ = &mut *shutdown => return Err(ShutdownRequested.into()),
-                () = tokio::time::sleep(wait) => {}
-            }
-            wait = (wait * 2).min(LONGEST_RETRY_WAIT);
+            progress.wait(&mut wait).await?;
         }
     }
 
@@ -753,20 +951,6 @@ mod tests {
         }
     }
 
-    struct FailingSink;
-
-    #[async_trait]
-    impl DrainerInsertSink for FailingSink {
-        async fn insert(
-            &self,
-            _target_collection: &str,
-            _tenant_id: &str,
-            _records: Vec<EmbeddedRecord>,
-        ) -> anyhow::Result<()> {
-            anyhow::bail!("injected sink failure")
-        }
-    }
-
     fn ensure_embedding_singleton() {
         if proximadb_embedding::EmbeddingService::try_global().is_some() {
             return;
@@ -780,7 +964,7 @@ mod tests {
     }
 
     fn queue_cfg(tmp: &std::path::Path) -> QueueConfig {
-        let mut topics = HashMap::new();
+        let mut topics = embed_ingest_topics();
         topics.insert(
             EMBED_INGEST_TOPIC.to_string(),
             TopicConfig {
@@ -794,6 +978,95 @@ mod tests {
             topics,
             ..QueueConfig::default()
         }
+    }
+
+    /// An endpoint that answers each request with the next of `statuses`, the last one for
+    /// ever after. A 200 carries one vector.
+    fn byo_endpoint_answering(statuses: &'static [u16]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind BYO test server");
+        let addr = listener.local_addr().expect("local addr");
+        std::thread::spawn(move || {
+            for (i, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let status = statuses[i.min(statuses.len() - 1)];
+                let body = serde_json::json!({ "embeddings": [[0.1, 0.2, 0.3]] }).to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    fn byo_route(url: String) -> EmbedRoute {
+        EmbedRoute::Byo {
+            url,
+            auth: ByoAuth::None,
+            declared_dim: 3,
+            declared_precision: proximadb_records::EmbeddingScalarType::Fp32,
+            batch_size: 8,
+            timeout_ms: 1_000,
+        }
+    }
+
+    /// One message of one record for `tenant`, whose route answers from `url`.
+    async fn send_record(queue: &Arc<QueueClient>, tenant: &str, url: String) -> u32 {
+        let route = byo_route(url);
+        proximadb_embedding::EmbeddingService::global().update_tenant_route(tenant, route.clone());
+        let payload = EmbedIngestPayload {
+            target_collection: "target".to_string(),
+            tenant_id: tenant.to_string(),
+            embedding_route_identity: (&route).into(),
+            expected_dimension: 3,
+            records: vec![EmbedIngestRecord {
+                oid: "doc-1".to_string(),
+                text: "must remain recoverable".to_string(),
+                metadata: HashMap::new(),
+            }],
+        };
+        queue
+            .producer()
+            .send(Message::new(
+                EMBED_INGEST_TOPIC,
+                tenant,
+                serde_json::to_vec(&payload).expect("serialize payload"),
+            ))
+            .await
+            .expect("send")
+            .partition
+    }
+
+    /// The messages set aside, once there are `count` of them.
+    async fn set_aside(queue: &Arc<QueueClient>, count: usize) -> Vec<Message> {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let stored = queue
+                    .stored_messages(EMBED_INGEST_DEAD_LETTERS)
+                    .await
+                    .expect("read the dead letters");
+                if stored.len() >= count {
+                    return stored.into_iter().map(|(_, _, message)| message).collect();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{count} messages were not set aside"))
+    }
+
+    async fn stop(handle: JoinHandle<anyhow::Result<()>>, shutdown: oneshot::Sender<()>) {
+        let _ = shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("a shutdown ends the drainer")
+            .expect("drainer task join")
+            .expect("the drainer was still up");
     }
 
     fn start_byo_test_endpoint(vectors: Vec<Vec<f32>>) -> String {
@@ -1198,21 +1471,175 @@ mod tests {
         queued.queue.shutdown().await.expect("queue shutdown");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn sink_failure_is_surfaced_to_the_supervisor() {
-        let queued = QueuedRecord::for_tenant("tenant-sink-failure").await;
-        let (handle, shutdown) = queued.drain_into(Arc::new(FailingSink));
+    /// Fails every batch with the error it is given, and counts them.
+    struct RefusingSink {
+        refusal: fn() -> anyhow::Error,
+        calls: AtomicUsize,
+    }
 
-        let task_result = tokio::time::timeout(Duration::from_secs(3), handle)
+    #[async_trait]
+    impl DrainerInsertSink for RefusingSink {
+        async fn insert(
+            &self,
+            _target_collection: &str,
+            _tenant_id: &str,
+            _records: Vec<EmbeddedRecord>,
+        ) -> anyhow::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err((self.refusal)())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_no_try_can_write_is_set_aside_and_the_drainer_stays_up() {
+        let refusals: [(&str, fn() -> anyhow::Error, usize); 2] = [
+            ("unclassified", || anyhow::anyhow!("injected"), 5),
+            ("final", || FinalRefusal("injected".to_string()).into(), 1),
+        ];
+        for (kind, refusal, tries) in refusals {
+            let tenant = format!("tenant-refused-{kind}");
+            let queued = QueuedRecord::for_tenant(&tenant).await;
+            let sink = Arc::new(RefusingSink {
+                refusal,
+                calls: AtomicUsize::new(0),
+            });
+            let (handle, shutdown) = queued.drain_into(sink.clone());
+
+            let aside = set_aside(&queued.queue, 1).await;
+            stop(handle, shutdown).await;
+
+            assert_eq!(sink.calls.load(Ordering::SeqCst), tries, "{kind}");
+            assert_eq!(aside[0].headers["reason"], "injected", "{kind}");
+            assert_eq!(aside[0].tenant_id, tenant, "{kind}");
+            assert_eq!(queued.delivered_again().await, 0, "{kind}: acknowledged");
+            queued.queue.shutdown().await.expect("queue shutdown");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_endpoint_that_answers_later_loses_nothing() {
+        ensure_embedding_singleton();
+        let tmp = TempDir::new().expect("tempdir");
+        let queue = QueueClient::open(queue_cfg(tmp.path())).await.unwrap();
+        let url = byo_endpoint_answering(&[503, 429, 200]);
+        let partition = send_record(&queue, "tenant-later", url).await;
+        let sink = Arc::new(RecordingSink::default());
+        let (handle, shutdown) = EmbeddingDrainer::new(
+            queue.clone(),
+            proximadb_embedding::EmbeddingService::global(),
+            sink.clone(),
+            EmbeddingDrainerConfig::default(),
+        )
+        .start(vec![partition]);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while sink.calls.lock().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the row was written");
+        stop(handle, shutdown).await;
+        queue.shutdown().await.expect("queue shutdown");
+    }
+
+    /// An endpoint that refuses for good is not waited for, one that does not answer is
+    /// waited for only so long, and the next tenant's message is written after either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_tenants_endpoint_does_not_hold_the_others_for_ever() {
+        for (statuses, retry_for) in [
+            (&[401u16][..], Duration::from_secs(600)),
+            (&[503u16][..], Duration::from_millis(500)),
+        ] {
+            ensure_embedding_singleton();
+            let tmp = TempDir::new().expect("tempdir");
+            let queue = QueueClient::open(queue_cfg(tmp.path())).await.unwrap();
+            let failing = format!("tenant-endpoint-{}", statuses[0]);
+            let first = send_record(&queue, &failing, byo_endpoint_answering(statuses)).await;
+            // A tenant of the same partition, whose message waits behind.
+            let next = (0..)
+                .map(|i| format!("tenant-behind-{}-{i}", statuses[0]))
+                .find(|tenant| proximadb_queue::partition_for(tenant, 2) == first)
+                .expect("a tenant of the partition");
+            send_record(&queue, &next, byo_endpoint_answering(&[200])).await;
+            let sink = Arc::new(RecordingSink::default());
+            let mut drainer = EmbeddingDrainer::new(
+                queue.clone(),
+                proximadb_embedding::EmbeddingService::global(),
+                sink.clone(),
+                EmbeddingDrainerConfig::default(),
+            );
+            drainer.endpoint_retry_for = retry_for;
+            let (handle, shutdown) = drainer.start(vec![first]);
+
+            let aside = set_aside(&queue, 1).await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while sink.calls.lock().await.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
             .await
-            .expect("sink failure must not leave a live consumer renewing its lease")
-            .expect("drainer task join");
-        let failure = task_result.expect_err("sink failure must reach supervisor");
-        assert!(
-            failure.to_string().contains("injected sink failure"),
-            "unexpected terminal error: {failure:#}"
-        );
-        drop(shutdown);
+            .expect("the next tenant's row was written");
+            stop(handle, shutdown).await;
+
+            assert_eq!(aside.len(), 1, "{statuses:?}");
+            assert_eq!(aside[0].tenant_id, failing, "{statuses:?}");
+            assert_eq!(sink.calls.lock().await[0].1, next, "{statuses:?}");
+            queue.shutdown().await.expect("queue shutdown");
+        }
+    }
+
+    /// Takes the first batch and refuses every later one for now.
+    struct OneThenBusySink {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DrainerInsertSink for OneThenBusySink {
+        async fn insert(
+            &self,
+            _target_collection: &str,
+            _tenant_id: &str,
+            _records: Vec<EmbeddedRecord>,
+        ) -> anyhow::Result<()> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(());
+            }
+            Err(RetryableRefusal("injected backpressure".to_string()).into())
+        }
+    }
+
+    /// A restart during a long wait must not give an already written message again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_is_written_is_acknowledged_before_a_wait() {
+        ensure_embedding_singleton();
+        let tmp = TempDir::new().expect("tempdir");
+        let queue = QueueClient::open(queue_cfg(tmp.path())).await.unwrap();
+        let url = byo_endpoint_answering(&[200]);
+        // Two messages of one tenant: one partition, in this order.
+        let partition = send_record(&queue, "tenant-ack-first", url.clone()).await;
+        send_record(&queue, "tenant-ack-first", url).await;
+        // One vector per request, so each message is embedded alone.
+        let queued = QueuedRecord {
+            _tmp: tmp,
+            queue,
+            partition,
+        };
+        let sink = Arc::new(OneThenBusySink {
+            calls: AtomicUsize::new(0),
+        });
+        let (handle, shutdown) = queued.drain_into(sink.clone());
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while sink.calls.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the second message is tried again");
+        stop(handle, shutdown).await;
+
+        assert_eq!(queued.delivered_again().await, 1, "only the second");
         queued.queue.shutdown().await.expect("queue shutdown");
     }
 

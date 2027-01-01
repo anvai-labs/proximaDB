@@ -10,6 +10,9 @@ embedding precision. Companion to `EMBEDDING_PRECISION_END_TO_END_2026_05_22.ado
 (HLD). All 14 open questions in the HLD are answered here with a single
 decision per question.
 
+NOTE: `PROXIMADB_EMBED_PRECISION_SCHEMA_V2` is removed (1 January 2027). The log takes the v2 record
+form for a batch that holds another precision than fp32; the flag's passages below are history.
+
 == Decision Index
 
 Every decision below was locked via the design Q&A on 2026-05-22.

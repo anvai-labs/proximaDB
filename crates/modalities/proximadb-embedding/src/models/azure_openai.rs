@@ -73,13 +73,12 @@ impl AzureOpenAiClient {
             .header("api-key", &self.key)
             .json(&body)
             .send()
-            .map_err(|e| EmbeddingError::Other(anyhow::anyhow!(e)))?;
+            .map_err(|e| EmbeddingError::ByoEndpoint(format!("azure openai: {e}")))?;
         if !resp.status().is_success() {
-            return Err(EmbeddingError::Inference(format!(
-                "azure openai {} status {}",
-                deployment,
-                resp.status()
-            )));
+            return Err(EmbeddingError::of_status(
+                resp.status().as_u16(),
+                format!("azure openai {} status {}", deployment, resp.status()),
+            ));
         }
         let body: AzureEmbedResponse = resp
             .json()
