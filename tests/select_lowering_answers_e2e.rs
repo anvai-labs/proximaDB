@@ -36,6 +36,8 @@ const SETUP: &[&str] = &[
     "INSERT INTO p VALUES (1,11), (2,12)",
     "INSERT INTO q VALUES (1,21), (2,22)",
     "INSERT INTO r VALUES (31,21), (32,22)",
+    "CREATE TABLE g (id BIGINT PRIMARY KEY, k BIGINT, n BIGINT)",
+    "INSERT INTO g VALUES (1,1,30), (2,1,20), (3,2,10), (4,9,5)",
 ];
 
 const CASES: &[Case] = &[
@@ -517,6 +519,30 @@ const CASES: &[Case] = &[
         postgres: Ok(&["1|1", "2|1", "3|1"]),
     },
     Case {
+        fault: "grouped-bigint",
+        before: &[],
+        sql: "SELECT k + 1 AS x, count(*) FROM g GROUP BY k",
+        postgres: Ok(&["10|1", "2|2", "3|1"]),
+    },
+    Case {
+        fault: "grouped-bigint",
+        before: &[],
+        sql: "SELECT id, count(*) FROM g GROUP BY k",
+        postgres: Err("42803"),
+    },
+    Case {
+        fault: "grouped-bigint",
+        before: &[],
+        sql: "SELECT k, count(*) FROM g GROUP BY 1",
+        postgres: Ok(&["1|2", "2|1", "9|1"]),
+    },
+    Case {
+        fault: "grouped-bigint",
+        before: &[],
+        sql: "SELECT k, count(*) AS c FROM g GROUP BY k HAVING count(*) >= (SELECT min(y.id) FROM g y WHERE y.k = g.k)",
+        postgres: Ok(&["1|2"]),
+    },
+    Case {
         fault: "unread-clause",
         before: &[],
         sql: "SELECT id FROM a TABLESAMPLE SYSTEM (0)",
@@ -684,7 +710,7 @@ async fn a_select_answers_postgresqls_rows_or_refuses() {
     let mut sinks = 0;
     for storage in ["native", "parquet"] {
         if storage == "parquet" {
-            for table in ["a", "b", "p", "q", "r"] {
+            for table in ["a", "b", "g", "p", "q", "r"] {
                 let sql = format!("ALTER TABLE {table} MATERIALIZE");
                 client.simple_query(&sql).await.expect("materialize");
             }
