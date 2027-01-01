@@ -6286,8 +6286,8 @@ impl PostgresProtocol {
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         let one_hour_ns = 3_600_000_000_000_i64;
 
-        // Extract time range from WHERE clause
-        let (start_time, end_time) = self.extract_time_range(query, now_ns, one_hour_ns);
+        // The last hour: no time range is read from the statement.
+        let (start_time, end_time) = (now_ns - one_hour_ns, now_ns);
         let limit = self.extract_limit(query).unwrap_or(100) as u32;
 
         // Extract severity filter
@@ -6355,7 +6355,8 @@ impl PostgresProtocol {
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         let one_hour_ns = 3_600_000_000_000_i64;
 
-        let (start_time, end_time) = self.extract_time_range(query, now_ns, one_hour_ns);
+        // The last hour: no time range is read from the statement.
+        let (start_time, end_time) = (now_ns - one_hour_ns, now_ns);
 
         // Extract metric name from WHERE clause
         let metric_name = self
@@ -6407,24 +6408,6 @@ impl PostgresProtocol {
                 self.send_empty_result().await
             }
         }
-    }
-
-    /// Extract time range from WHERE clause
-    fn extract_time_range(
-        &self,
-        query: &str,
-        default_start: i64,
-        default_range: i64,
-    ) -> (i64, i64) {
-        // Look for BETWEEN ... AND ...
-        if let Some(_between_pos) = find_ascii_ci(query, "BETWEEN") {
-            // Complex parsing - for now use defaults
-            return (default_start - default_range, default_start);
-        }
-
-        // Look for timestamp > 'value' or timestamp >= 'value'
-        // For now, use last hour as default
-        (default_start - default_range, default_start)
     }
 
     /// Extract LIMIT value from query
