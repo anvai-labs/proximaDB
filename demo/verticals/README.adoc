@@ -4,9 +4,8 @@
 :toc: macro
 
 A family of industry demos for a public demos gallery. Each tells the same story from a
-different domain: **ProximaDB unifies vector + graph + timeseries + relational + RAG
-in one engine**, and **a governance/control layer governs it** (per-tenant metering, entitlement, PII
-redaction) — fronted by a plain-language **MCP copilot**.
+different domain: a plain-language question is answered from
+vectors, a graph, time series and documents that live in one engine.
 
 They share one shape so a vertical is a *dataset + config swap*, not a rewrite:
 
@@ -24,16 +23,11 @@ toc::[]
 | **Insurance** (FSI, built) | timeseries + vector + graph + RAG | SIU claims-fraud copilot: claimed-amount burst → fraud-typology match → Cypher staged-ring trace through shared provider → SIU playbook.
 | **Market surveillance & trading** (FSI, built) | timeseries + vector + graph + RAG | Trade-surveillance copilot: order-message burst → manipulation-typology match → Cypher coordination-ring trace through shell → MAR/MiFID STOR playbook.
 | **D&B / commercial risk** (built) | timeseries + vector + graph + RAG | Credit & KYB copilot: delinquency burst → risk-typology match → Cypher related-party cluster trace to UBO → concentration-aware credit playbook.
-| **Energy** | timeseries + vector + graph | Grid copilot: meter/sensor anomaly + forecast → topology-aware outage impact → maintenance-log RAG.
-| **Social media** | graph + vector + hybrid RRF | Feed/reco copilot: semantic post search + social-graph proximity + community/influence; taste memory (ADR-022).
 | **Internet / web** (built) | timeseries + vector + graph + RAG | Incident copilot: 5xx error burst → incident-typology match → Cypher dependency-chain trace ∩ failing set → root cause → postmortem playbook.
-| **Chip / semiconductor** | vector + graph + timeseries + RAG | Design/verification copilot: spec & sim-log RAG + defect/waveform similarity + netlist-graph traversal + yield timeseries.
 |===
 
 **Manufacturing** (the template), **Fraud & AML**, **Insurance**, **Market surveillance** (FSI),
-**D&B / commercial risk**, and **Internet / web** are built out and verified live against a
-code-aligned engine. The rest
-reuse their harness — see below.
+**D&B / commercial risk** and **Internet / web** share one harness, described below.
 
 == The reusable shape
 
@@ -43,21 +37,18 @@ Each vertical directory holds three things:
 |===
 | `generate_data.py` | A deterministic, **stdlib-only** synthetic dataset generator — no network, no proprietary data (these are public-site demos). Seeded, so it is reproducible.
 | `copilot_live.py`  | The **verified** copilot — issues real ProximaDB v2 REST calls against a running engine (a code-aligned Docker image, data mounted) and prints each call. This is the "it actually ran through the product" artifact.
-| `copilot_demo.py`  | A **self-contained** offline transcript. Runs the analysis locally (no server) so it always works in a talk, and prints the equivalent ProximaDB operation per step.
-| `README.adoc`      | The site narrative + the Docker run + production wiring + the governance framing.
+| `copilot_demo.py`  | Only in `manufacturing`: an offline transcript that runs the analysis without a server.
+| `README.adoc`      | The site narrative + the Docker run .
 |===
 
 NOTE: build the image from the *same* commit as the demo (`cargo build --release -p
 proximadb-server` → `docker build -f Dockerfile.prebuilt -t proximadb:develop .`) so
 the v2 API the demo calls matches the engine — a published/older image can drift.
 
-Two design rules keep them honest and safe:
+One rule keeps them safe to show:
 
 * **Synthetic or public data only** — outward-facing on a public site; never
   proprietary data, credentials, or secrets.
-* **Runs without a server** — the transcript is verifiable on its own; the ProximaDB
-  SDK/MCP calls are shown as the production path (and can be executed against a live
-  ProximaDB when one is available).
 
 == The through-line: the MCP copilot
 
@@ -65,21 +56,28 @@ Every vertical's copilot speaks the same **reference MCP surface** — the agent
 catalog projected over the engine's existing affordances:
 
 * `search` — hybrid vector + BM25 retrieval (RAG, similarity)
-* `graph_walk` / `graph_step` — topology traversal (impact, proximity, reasoning)
 * `stats` — the statistics envelope (selectivity, freshness, cardinality)
 * `event` / `memory` — ADR-022 agent state (audit trail, operator context)
 
-Same tools, different domain — which is exactly why one harness serves all six
+The graph steps use the REST API. One harness serves all six
 (`demo/utils/copilot_harness.py`: the REST client, hash embedding, prop unwrap,
 dataset load and copilot printer; each vertical binds only its own constants).
+
+== In an application
+
+The demo embedding is a deterministic hash, so that a demo needs no model; an application uses a real
+embedder. Build the server from the same commit as the demo.
+
+Each `copilot_live.py` shows the REST calls to use. What is Supported, Beta or Experimental is said in
+the link:../../docs/SUPPORTED_SURFACE.adoc[support contract].
 
 == Add a vertical
 
 . `cp -r manufacturing <vertical>` and swap the dataset in `generate_data.py`
    (its nodes/edges/series/corpus).
-. Rewrite the four copilot hops in `copilot_demo.py` for the domain question.
-. Update `README.adoc` with the domain narrative + production wiring.
-. Keep it stdlib-only and runnable-without-a-server.
+. Rewrite the four copilot hops in `copilot_live.py` for the domain question.
+. Update `README.adoc` with the domain narrative.
+. Keep it stdlib-only.
 
 == Run the built one
 

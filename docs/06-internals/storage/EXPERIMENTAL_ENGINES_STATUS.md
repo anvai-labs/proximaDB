@@ -8,8 +8,10 @@ This document describes the current status of ProximaDB's experimental storage e
 > release v0.6. Do not start new work on them. Migrate to SST, the supported engine.
 >
 > **Update 2026-12-22:** SWIFT is deleted (#2764). Every SWIFT section below — its completion
-> roadmap, the migration example and the recommendations — is a historical record. RAPTOR's
-> deletion is still open.
+> roadmap, the migration example and the recommendations — is a historical record.
+>
+> **Update 2027-01-01:** RAPTOR and the `experimental-engines` feature are deleted too (#2863). This
+> whole page is history.
 
 ## Experimental Engines
 

@@ -1,6 +1,11 @@
 # ProximaDB Go Embedded
 
-Go bindings for ProximaDB embedded mode with zero network overhead.
+Go bindings that run ProximaDB inside the Go process.
+
+**Frozen ([ADR-105](../../docs/12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc)),
+and does not link as shipped:** the package asks for `-lproximadb`, the library is
+`libproximadb_embedded` ([TD-EXAMPLES-1](../../docs/10-quality/td/TD-EXAMPLES-1-example-and-demo-scripts-that-cannot-start.adoc)).
+For Go, use the REST or gRPC API of a server, or a PostgreSQL driver.
 
 ## Installation
 
@@ -8,7 +13,7 @@ First, build the ProximaDB native library:
 
 ```bash
 cd /path/to/proximadb
-cargo build --release --features c_ffi
+cargo build --release -p proximadb-embedded --features c_ffi
 ```
 
 Then add to your Go project:
@@ -116,7 +121,7 @@ db, err := proximadb.OpenMultiDisk(disks, config)
 ### Prerequisites
 
 - Go 1.21+
-- Rust 1.88+
+- Rust, the version in `rust-toolchain.toml`
 - CGO enabled
 
 ### Build Steps
@@ -124,14 +129,11 @@ db, err := proximadb.OpenMultiDisk(disks, config)
 ```bash
 # Build Rust library
 cd /path/to/proximadb
-cargo build --release --features c_ffi
+cargo build --release -p proximadb-embedded --features c_ffi
 
 # Build Go package
 cd clients/go-embedded
 go build
-
-# Run tests
-go test -v
 ```
 
 ## Environment Variables

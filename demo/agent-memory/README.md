@@ -59,8 +59,7 @@ performs on its ingest path.
   subsequent runs hit the cache.
 - Ranking above is carried by the BM25 leg of hybrid search; natively embedded
   vectors are stored (dim 384) and join fusion as the ANN index settles —
-  engine-build dependent. Verified full-fidelity numbers (31–37 ms hybrid search
-  behind the governed API + MCP server) are in [`transcript.md`](transcript.md).
+  engine-build dependent. One recorded run is in [`transcript.md`](transcript.md).
 - Corpus is fictional but faithful to real data-platform failure modes; edit it
   at the top of `seed_and_query.py`.
 

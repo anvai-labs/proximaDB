@@ -2,7 +2,7 @@
 
 This crate builds `libproximadb_spark_jni` for the JVM-side Spark connector
 smoke harness. It is a thin JNI wrapper around the Rust `spark_*` operations in
-`src/connectors/spark.rs`.
+`crates/binding/proximadb-embedded/src/spark.rs`.
 
 ## Lifecycle
 

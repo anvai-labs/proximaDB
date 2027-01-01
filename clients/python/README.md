@@ -1,8 +1,8 @@
 # proximadb
 
-Python client SDK for **ProximaDB** — a cloud-native vector + graph database engineered
-for AI-first applications (vector search, OLTP/OLAP, graph, document, multimodal) over
-REST, gRPC, Arrow Flight, and the PostgreSQL wire protocol.
+Python client SDK for **ProximaDB**, a SQL-first context engine on object storage: vectors, JSON
+documents, graphs and SQL over one record. What is Supported, Beta or Experimental is said in the
+[support contract](https://github.com/anvai-labs/proximaDB/blob/develop/docs/SUPPORTED_SURFACE.adoc).
 
 - **Distribution:** `proximadb` (PyPI) · **import:** `proximadb_sdk`
 - **In-process engine:** `proximadb_embedded` (native PyO3 wheels) — `pip install 'proximadb[embedded]'`
@@ -18,10 +18,10 @@ REST, gRPC, Arrow Flight, and the PostgreSQL wire protocol.
 pip install proximadb                 # client SDK (REST/gRPC/Flight)
 pip install 'proximadb[embedded]'     # + in-process native engine (no server)
 pip install 'proximadb[embeddings]'   # + local embedding providers
-pip install 'proximadb[codegraph]'    # + shared code->CPG chunker (victor-codegraph)
 ```
 
-Extras compose, e.g. `pip install 'proximadb[embeddings,langchain,llama_index]'`.
+Extras compose, e.g. `pip install 'proximadb[embeddings,langchain,llama_index]'`. Arrow Flight also
+needs `pip install pyarrow`.
 
 ## Quickstart
 
@@ -44,8 +44,8 @@ db = ProximaDB(data_dirs="./data")
 
 ## Transports
 
-The SDK speaks REST (ergonomics), gRPC (typed RPC), and Arrow Flight (zero-copy bulk) on
-ProximaDB's multiplexed port, plus standard PostgreSQL drivers via pgwire. The REST surface
+The SDK speaks REST, gRPC and Arrow Flight on the server's port 5678. For SQL, use a PostgreSQL
+driver on port 5433; the SDK does not wrap it. The REST surface
 is generated from the canonical OpenAPI spec behind an ergonomic facade.
 
 ## License

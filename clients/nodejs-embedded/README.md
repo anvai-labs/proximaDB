@@ -1,158 +1,56 @@
-# ProximaDB Embedded for Node.js
+# ProximaDB client for TypeScript and Node.js
 
-Zero-overhead embedded vector database for Node.js using NAPI-RS bindings to ProximaDB's Rust core.
+A client for a running ProximaDB server, over its REST API. Node.js 22.12 or newer.
 
-## Features
+The folder is called `nodejs-embedded` for historical reasons: this package does not contain the
+database. The in-process Node binding (the `nodejs` feature of `crates/binding/proximadb-embedded`)
+is frozen and not published ([ADR-105](../../docs/12-design/adr/ADR-105-product-shape-reconcile-one-identity-and-its-gates.adoc)).
 
-- **Zero Network Overhead** - Direct in-process access to Rust core
-- **Multi-Disk Support** - Configure multiple storage locations with weighted distribution
-- **SIMD Acceleration** - Automatic AVX2/NEON optimization
-- **Full Persistence** - WAL with configurable sync modes
-- **TypeScript Support** - Full type definitions included
-
-## Installation
+## Install
 
 ```bash
-npm install proximadb-embedded
+npm install @anvailabs/proximadb-client
 ```
 
-## Quick Start
-
-```javascript
-const { ProximaDB } = require('proximadb-embedded');
-
-// Create database with simple configuration
-const db = new ProximaDB({ dataDir: './my_database' });
-
-// Or with multi-disk support
-const dbMulti = new ProximaDB({
-  dataDirs: [
-    { path: '/nvme/data', weight: 2 },  // Fast SSD - gets more data
-    { path: '/hdd/data', weight: 1 },   // Slower HDD
-  ],
-  metadataDir: '/nvme/metadata',
-  cacheSizeMb: 2048,
-});
-
-// Create collection
-db.createCollection('embeddings', 768, 'sst');
-
-// Insert vectors
-const ids = ['doc_0', 'doc_1', 'doc_2'];
-const vectors = [
-  [0.1, 0.2, /* ... 768 dimensions */],
-  [0.3, 0.4, /* ... */],
-  [0.5, 0.6, /* ... */],
-];
-const metadata = [
-  { category: 'tech' },
-  { category: 'science' },
-  { category: 'tech' },
-];
-
-db.insert('embeddings', ids, vectors, metadata);
-
-// Search for similar vectors
-const query = [0.1, 0.2, /* ... */];
-const results = db.search('embeddings', query, 10);
-
-for (const r of results) {
-  console.log(`${r.id}: score=${r.score.toFixed(4)}`);
-}
-
-// Flush to ensure durability
-db.flush();
-```
-
-## TypeScript
+## Use
 
 ```typescript
-import { ProximaDB, SearchResult, CollectionInfo } from 'proximadb-embedded';
+import { connect, StorageEngine } from "@anvailabs/proximadb-client";
 
-const db = new ProximaDB({ dataDir: './data' });
+const client = connect("http://localhost:5678");
 
-db.createCollection('vectors', 128);
+await client.createCollection("docs").dimension(3).engine(StorageEngine.Sst).execute();
 
-const results: SearchResult[] = db.search('vectors', query, 10);
-const info: CollectionInfo | null = db.getCollection('vectors');
+await client
+  .collection("docs")
+  .insert()
+  .id("v1")
+  .vector([0.1, 0.2, 0.3])
+  .meta("category", "tech")
+  .execute();
+
+const results = await client
+  .collection("docs")
+  .search()
+  .vector([0.1, 0.2, 0.3])
+  .topK(10)
+  .filterEq("category", "tech")
+  .execute();
 ```
 
-## API Reference
+`src/index.ts` lists everything the package exports. Which server features are Supported, Beta or
+Experimental is said in the [support contract](../../docs/SUPPORTED_SURFACE.adoc).
 
-### Constructor
-
-```javascript
-new ProximaDB(config?: ProximaDBConfig)
-```
-
-Configuration options:
-- `dataDir` - Single data directory path
-- `dataDirs` - Array of disk configurations for multi-disk
-- `metadataDir` - Metadata storage path
-- `cacheSizeMb` - Cache size in MB (default: 512)
-- `defaultEngine` - Storage engine: "sst" (recommended), "nova", "helix", etc. (`viper` was REMOVED — see ADR-093)
-- `enableWal` - Enable write-ahead logging (default: true)
-- `walSyncMode` - WAL sync: "immediate", "batch", "async"
-
-### Methods
-
-#### createCollection(name, dimension, engine?)
-Create a new vector collection.
-
-#### deleteCollection(name)
-Delete a collection.
-
-#### getCollection(name)
-Get collection information or null.
-
-#### listCollections()
-List all collections.
-
-#### insert(collection, ids, vectors, metadata?)
-Insert vectors. Returns count inserted.
-
-#### search(collection, query, topK?, filter?)
-Search for similar vectors. Returns array of results.
-
-#### flush()
-Flush pending writes to disk.
-
-#### stats()
-Get storage statistics.
-
-### Storage Engines
-
-| Engine | Best For |
-|--------|----------|
-| `sst` | OLTP, real-time queries (default) |
-| `nova` | Mixed workloads, columnar analytics |
-| `helix` | High-dimensional vectors |
-
-## Building from Source
-
-### Prerequisites
-
-- Node.js 16+
-- Rust 1.88+
-- @napi-rs/cli
-
-### Build Steps
+## Build and test
 
 ```bash
-# Install NAPI CLI
-npm install -g @napi-rs/cli
-
-# Build the package
-cd clients/nodejs-embedded
-npm install
-npm run build
+npm ci
+npm run build   # TypeScript to dist/
+npm test
 ```
+
+The REST layer is generated from `docs/openapi/proximadb-openapi.yaml` (`npm run gen-sdk`).
 
 ## License
 
 Apache License 2.0
-
-## Links
-
-- [ProximaDB Repository](https://github.com/anvai-labs/proximaDB)
-- [Documentation](https://github.com/anvai-labs/proximaDB#readme)

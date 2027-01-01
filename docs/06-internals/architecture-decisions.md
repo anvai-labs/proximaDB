@@ -61,32 +61,23 @@ flowchart TB
 
 ### ADR-002: Specialized Storage Engines
 
-**Status**: Accepted (historical record; the engine list below is out of date — SWIFT and VIPER are removed, RAPTOR is experimental. Current tiers: `docs/SUPPORTED_SURFACE.adoc`)
+**Status**: Accepted; narrowed since by ADR-093, ADR-096 and ADR-105, which removed VIPER, SWIFT and RAPTOR.
 
 **Context**: Different workloads have different access patterns.
 
-**Decision**: Provide 6 specialized storage engines instead of one-size-fits-all.
+**Decision**: Several engines behind one trait, chosen per collection when it is created.
 
-**Rationale**:
-- Real-time workloads need fast writes → SST
-- Analytics need columnar scans → NOVA (vector) / DataFusion over Parquet (SQL)
-- Small datasets need ultra-low latency → SWIFT
+**Engines today** (tiers: [support contract](../SUPPORTED_SURFACE.adoc)):
+- **SST**: log-structured, the default, Supported
+- **HELIX**: ordered along a Hilbert curve, Experimental, fixes only
+- **NOVA**: columnar Parquet, Experimental, to merge into the shared Parquet dialect (ADR-108)
 
-**Trade-offs**:
-- ✅ Optimal performance per workload
-- ✅ User choice and control
-- ❌ More complex to maintain
-- ❌ Users must choose correctly
+Analytical SQL is not an engine of this kind: DataFusion runs it over Parquet (ADR-052).
 
-**Engines**:
-- **SST**: Write-optimized LSM-tree
-- **HELIX**: Locality-optimized (Hilbert curve)
-- **NOVA**: Columnar Parquet (analytics)
-- **SWIFT**: In-memory (small datasets)
-- **NOVA**: Progressive columnar (mixed)
-- **RAPTOR**: Adaptive (auto-tuning)
+**Trade-offs**: an engine can fit its workload, at the price of more code to keep correct. That price
+is why three engines were removed.
 
-**Implementation**: `src/storage/engines/impls/`
+**Implementation**: `src/storage/engines/`
 
 ---
 

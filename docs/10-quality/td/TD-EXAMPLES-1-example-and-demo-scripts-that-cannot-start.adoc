@@ -1,0 +1,32 @@
+= TD-EXAMPLES-1: Example and demo scripts that cannot start
+
+[cols="1,4"]
+|===
+| Status | **Open** (2027-01-01)
+| Priority | P3
+| Area | Python SDK examples, demos
+|===
+
+== Problem
+
+By reading, on develop `2064665f8`; no script was run.
+
+* 15 of the 19 scripts in `clients/python/examples/` import the package `proximadb`, which holds only
+  generated modules. The SDK is `proximadb_sdk`.
+* `demo/quickstart/`, `demo/showcases/` and `demo/setup.py` do the same in most files;
+  `demo/quickstart/unified_rest_api_demo.py` calls `/api/v1/collections`, which was removed.
+* `demo/run_benchmarks.sh` calls a script that does not exist.
+* The Go embedded package links `-lproximadb` (`clients/go-embedded/proximadb.go`) where the library is
+  `libproximadb_embedded`.
+
+The READMEs of these folders say so since 2027-01-01.
+
+== Wanted
+
+Decide per script: repair it and run it in the client test matrix of the next release, or remove it.
+A script that no job runs will break again.
+
+== Exit criteria
+
+Every script in `clients/python/examples/` and `demo/` is started by a CI job, or is gone; the
+"do not run today" sentences are gone from the READMEs.

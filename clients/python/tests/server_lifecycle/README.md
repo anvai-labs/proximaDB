@@ -100,7 +100,7 @@ pytest tests/server_lifecycle/ -v
 
 ## Current Tests
 
-- `test_grpc_vector_get.py` - Tests gRPC operations with server restart
+Every `test_*.py` in this folder; each starts and stops its own server.
 
 ## Adding New Server Lifecycle Tests
 

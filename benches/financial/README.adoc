@@ -68,7 +68,7 @@ production — only the URL scheme changes.
 
 === Python references (same Parquet, same box)
 
-Use the project venv (`/Users/vijaysingh/code/.venv/bin/python`).
+Use a Python environment with `pyarrow` and `numpy`.
 
 [source,bash]
 ----
@@ -79,28 +79,8 @@ python benches/financial/option_pricing_baseline.py --parquet /tmp/mc/options.pa
 python benches/financial/option_pricing_spark.py --parquet /tmp/mc/options.parquet --paths 100000 --cores 8
 ----
 
-== Results (fill in from your run)
+== What to report
 
-[cols="2,1,1,1,1"]
-|===
-| Runner | Wall (s) | options/sec | paths/sec | Notes
-
-| kernel-1thread       |  |  |  | Rust, 1 core (floor)
-| kernel-parallel      |  |  |  | Rust, rayon all cores (ceiling)
-| datafusion-1query    |  |  |  | Rust, single query (CPU UDF serialized)
-| datafusion-Nworkers  |  |  |  | Rust, N MPP worker queries (scales)
-| numpy-baseline       |  |  |  | Python, 1 process
-| pyspark (local[N])   |  |  |  | JVM, N cores
-|===
-
-Reference (debug build, 10 cores, 40k contracts × 2k paths): kernel-1thread 4.69s →
-kernel-parallel 0.65s (7.2×); datafusion-1query 4.69s → datafusion-10workers 0.65s (7.25×,
-matching the rayon ceiling); object-store reads ~1 GB/s through the `FileSystem` trait.
-Release builds price far more paths/sec — use `--release` for headline numbers.
-
-== Honest framing
-
-The guaranteed win is the *execution boundary*: no JVM, no per-row serialization, Arrow-
-native columnar I/O, rayon-parallel compute, and object-store reads through one trait. Report
+No result is recorded here; register one in the evidence ledger with its command and machine. Report
 I/O and compute separately and keep `paths` identical across runners. This is a single-box
 comparison; multi-node scale-out is future work (see the pseudo-distributed blueprint).
