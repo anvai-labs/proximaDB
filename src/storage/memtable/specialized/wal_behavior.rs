@@ -152,11 +152,8 @@ impl WALVectorBatch {
             // A filter reads the record's own fields too, where no property has the name
             // (`sql_value_filter::row_filter_literal`): the bloom holds their values, so a
             // batch is not skipped for a field the properties do not carry.
-            // Not `tenant_id`: a filter answers it from the collection's owner, which no row
-            // need carry, so no batch is skipped for it.
             for name in ProximaRecord::IDENTITY_FIELDS {
-                if name != "tenant_id"
-                    && !record.props.contains_key(name)
+                if !record.props.contains_key(name)
                     && let Some(value) = record.identity_field(name)
                 {
                     let key_value = metadata_bloom_key(name, value);

@@ -6787,7 +6787,11 @@ mod record_field_filter_tests {
         let mut unnamed = request();
         unnamed.collection = None;
         let refused = reader.search_with_filter_and_pruning(unnamed).await;
-        assert!(refused.is_err(), "{refused:?}");
+        let refused = refused.expect_err("no collection, no answer");
+        assert!(
+            format!("{refused:#}").contains("needs the record of its collection"),
+            "{refused:#}"
+        );
     }
 }
 
