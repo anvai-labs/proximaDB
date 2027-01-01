@@ -736,6 +736,20 @@ async fn pgwire_reads_only_the_authorized_pinned_snapshot() {
         assert_eq!(rows[0].get::<_, i64>(0), 7);
     }
 
+    // A clause that no engine reads is refused, not dropped, on both protocols.
+    for clause in ["TABLESAMPLE SYSTEM (0)", "FOR UPDATE"] {
+        let sql = format!("SELECT value FROM pinned_read {clause}");
+        let simple = client.simple_query(&sql).await.map(|answer| answer.len());
+        let prepared = client.query(&sql, &[]).await.map(|rows| rows.len());
+        for (protocol, answer) in [("simple", simple), ("prepared", prepared)] {
+            let error = answer.expect_err(&format!("{protocol}: {sql}"));
+            assert!(
+                pg_error(&error).contains("is not supported"),
+                "{protocol}: {sql}: {error:?}"
+            );
+        }
+    }
+
     let error = client
         .simple_query(
             "SELECT value FROM pinned_read \

@@ -678,6 +678,17 @@ async fn a_select_of_a_document_table_is_routed_by_the_kind_of_the_table() {
             ["d2"],
             "extended protocol: {extended}"
         );
+        // The alias of the table, as it is written and as it is read.
+        for statement in [
+            "SELECT \"D\".id FROM notes AS \"D\" WHERE \"D\".id = 'd2'",
+            "SELECT D.id FROM notes AS d WHERE D.id = 'd2'",
+        ] {
+            assert_eq!(
+                first_cells(&client, statement, extended).await,
+                Ok(vec!["d2".to_string()]),
+                "{statement}, extended protocol: {extended}"
+            );
+        }
         // With a JSON path: the same reader.
         assert_eq!(
             first_cells(&client, "SELECT * FROM notes WHERE $.n = 2", extended)

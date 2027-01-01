@@ -571,3 +571,66 @@ fn a_count_of_an_optional_row_is_refused() {
         Err(FrontendError::MissingFromEntry(_))
     ));
 }
+
+/// A caller that has lost the quotes of a name hands over the name itself.
+#[test]
+fn a_resolved_name_is_named_by_its_text_or_without_quotes_in_any_case() {
+    let schema = RelationalSchema::new(vec![ColumnInfo::new("age", ProximaType::Int64, true)]);
+    for (entry, written, named) in [
+        ("Users", "\"Users\"", true),
+        ("Users", "Users", true),
+        ("Users", "users", true),
+        ("Users", "\"users\"", false),
+        ("users", "USERS", true),
+        ("users", "\"Users\"", false),
+    ] {
+        let written = Parser::new(&GenericDialect {})
+            .try_with_sql(&format!("{written}.age"))
+            .and_then(|mut parser| parser.parse_expr())
+            .expect("an expression");
+        for (caller, lowered) in [
+            ("upsert", lower_on_conflict_expr(&written, entry, &schema)),
+            ("document", lower_table_expression(&written, entry, &schema)),
+        ] {
+            assert_eq!(
+                lowered.is_ok(),
+                named,
+                "{caller}: {written} of {entry}: {lowered:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_list_of_an_exists_is_left_out_when_it_has_one_value_for_each_row() {
+    for (item, joins) in [
+        ("coalesce(b.id, 0)", true),
+        ("nullif(b.id, 1)", true),
+        ("greatest(b.id, 1)", true),
+        ("abs(b.id) + 1", true),
+        ("b.id = a.id", true),
+        ("(SELECT 1)", true),
+        ("b", true),
+        ("array_agg(b.id)", false),
+        ("coalesce(array_agg(b.id), NULL)", false),
+        ("CASE WHEN bool_or(b.id > 1) THEN 1 END", false),
+        ("max(b.id)", false),
+        ("max(b.id) OVER ()", false),
+        ("nosuch", false),
+    ] {
+        let sql = format!("SELECT id FROM a WHERE EXISTS (SELECT {item} FROM b WHERE b.k = a.k)");
+        assert_eq!(lowered(&sql).is_ok(), joins, "{sql}: {:?}", lowered(&sql));
+    }
+}
+
+#[test]
+fn a_count_of_different_rows_is_refused() {
+    for sql in [
+        "SELECT count(DISTINCT x.*) FROM (SELECT k FROM b) AS x",
+        "SELECT k FROM a GROUP BY k HAVING COUNT(DISTINCT a.*) > 1",
+        "SELECT id FROM a WHERE n = (SELECT count(DISTINCT b.*) FROM b)",
+    ] {
+        assert_eq!(refusal(sql), Some("0A000"), "{sql}: {:?}", lowered(sql));
+    }
+    assert!(lowered("SELECT count(DISTINCT k) FROM b").is_ok());
+}
