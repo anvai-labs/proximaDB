@@ -304,3 +304,88 @@ async fn a_search_path_names_public_or_nothing() {
         }
     }
 }
+
+/// A column reference binds by all of its parts on both SQL surfaces: a table is
+/// exposed by its last part, and a part that names nothing is never dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_reference_binds_by_all_of_its_parts() {
+    let server = TestPgServer::start().await.expect("server");
+    let client = server.connect().await.expect("connect");
+    for sql in [
+        "CREATE TABLE parts (id INT PRIMARY KEY)",
+        "INSERT INTO parts VALUES (1)",
+    ] {
+        client.simple_query(sql).await.expect(sql);
+    }
+    let (http, rest) = server.rest_client().expect("REST client");
+    // The status, and the rows of a success.
+    let over_rest = |sql: &'static str| {
+        let request = http
+            .post(format!("{rest}/api/v2/sql"))
+            .header("x-tenant-id", "proximadb")
+            .json(&serde_json::json!({ "query": sql }));
+        async move {
+            let answer = request.send().await.expect("REST");
+            let status = answer.status().as_u16();
+            let body: serde_json::Value = answer.json().await.unwrap_or_default();
+            (status, body["rows"].clone())
+        }
+    };
+    let mut wrong = Vec::new();
+    for sql in [
+        "SELECT parts.id FROM public.parts",
+        "SELECT public.parts.id FROM public.parts",
+        "SELECT public.parts.id FROM parts",
+        "SELECT x.id FROM public.parts AS x",
+        "SELECT parts.id FROM public.parts ORDER BY public.parts.id",
+    ] {
+        let pg = answer(&client, sql).await;
+        if pg != Ok(Some(vec![vec![Some("1".to_string())]])) {
+            wrong.push(format!("pgwire {sql}: {pg:?}"));
+        }
+        let rest = over_rest(sql).await;
+        if rest != (200, serde_json::json!([{ "id": 1 }])) {
+            wrong.push(format!("REST {sql}: {rest:?}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+
+    // Neither surface answers a success. What each answers today is written here, so
+    // that another reader starting to answer rows turns this red. PostgreSQL's code
+    // stands beside each statement; the surfaces do not say it yet.
+    let mut refused = Vec::new();
+    for (sql, _postgres) in [
+        ("SELECT parts.id.nosuch FROM parts", "42P01"),
+        ("SELECT nosuch.id FROM parts", "42P01"),
+        ("SELECT public.x.id FROM public.parts AS x", "42P01"),
+        ("SELECT id FROM parts ORDER BY nosuch.id", "42P01"),
+        ("SELECT id FROM parts ORDER BY parts.id.id", "42P01"),
+    ] {
+        let pg = answer(&client, sql).await.map(|_| ()).err();
+        let (status, _) = over_rest(sql).await;
+        refused.push((sql, pg, status));
+    }
+    let observed = |sql| (sql, Some("ERROR 0A000".to_string()), 500);
+    assert_eq!(
+        refused,
+        [
+            observed("SELECT parts.id.nosuch FROM parts"),
+            observed("SELECT nosuch.id FROM parts"),
+            observed("SELECT public.x.id FROM public.parts AS x"),
+            observed("SELECT id FROM parts ORDER BY nosuch.id"),
+            observed("SELECT id FROM parts ORDER BY parts.id.id"),
+        ]
+    );
+
+    // A subquery that names the outer table is valid on both surfaces.
+    for sql in [
+        "SELECT (SELECT max(w.id) FROM parts w WHERE w.id = parts.id) AS id FROM parts",
+        "SELECT id FROM parts WHERE id = (SELECT max(w.id) FROM parts w WHERE w.id = parts.id)",
+        "SELECT id FROM parts WHERE EXISTS (SELECT 1 FROM parts w WHERE w.id = parts.id OR parts.id = 2)",
+    ] {
+        let pg = answer(&client, sql).await;
+        assert_eq!(pg, Ok(Some(vec![vec![Some("1".to_string())]])), "{sql}");
+        let rest = over_rest(sql).await;
+        assert_eq!(rest, (200, serde_json::json!([{ "id": 1 }])), "{sql}");
+    }
+}
