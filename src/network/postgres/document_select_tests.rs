@@ -561,5 +561,6 @@ fn a_qualified_column_resolves_by_the_table_or_its_alias() {
     let error = lower("SELECT * FROM notes WHERE other.id = 'c'")
         .err()
         .expect("a table the statement does not name");
-    assert_eq!(error.code, "42703", "{error:?}");
+    // PostgreSQL 19: missing FROM-clause entry for table "other".
+    assert_eq!(error.code, "42P01", "{error:?}");
 }

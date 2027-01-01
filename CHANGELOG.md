@@ -122,6 +122,16 @@ including that a name keeps the case it was created with, is listed in TD-PGSCHE
 table is published, a join or a subquery over it and a table whose name differs only in case can
 answer `0A000` (TD-OLAP-18).
 
+**Changed (pgwire, `log_<ns>` and `metric_<ns>`):** when no table or document collection has the
+name, a `SELECT` of it reads the log or metric namespace `<ns>` of the session's own tenant; it
+answers `42P01` when that tenant has no such namespace. A table of such a name is that table.
+
+**Fixed (SQL over pgwire and REST, column references):** a reference binds by all of its parts.
+`SELECT t.id.nosuch FROM t` answered `id` under the name `nosuch` over REST; a sort key with an
+unknown qualifier sorted by the column of that name. Both are errors now. A table written with its
+schema is exposed by its last part, so `SELECT t.id FROM public.t` answers. Over a table made with
+`USING DOCUMENT`, an unknown qualifier answers `42P01`, as PostgreSQL 19 does; it answered `42703`.
+
 **Fixed (pgwire, tables made with `USING DOCUMENT`):** a `SELECT` of such a table reached the
 document reader only when its text had a JSON path. `SELECT * FROM notes` and
 `SELECT * FROM notes WHERE id = 'a'` answered `42P01`, "Table 'notes' does not exist". They are
