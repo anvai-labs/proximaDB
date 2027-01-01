@@ -468,6 +468,11 @@ pub async fn rows_null_as(
         .simple_query(sql)
         .await
         .unwrap_or_else(|e| panic!("{sql}\n  {}", db_err(&e)));
+    message_rows(&msgs, null)
+}
+
+/// The rows among the messages of a simple query, with NULL written as `null` says.
+pub fn message_rows(msgs: &[tokio_postgres::SimpleQueryMessage], null: &str) -> Vec<Vec<String>> {
     msgs.iter()
         .filter_map(|m| match m {
             tokio_postgres::SimpleQueryMessage::Row(r) => Some(

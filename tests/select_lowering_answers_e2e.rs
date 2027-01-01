@@ -13,8 +13,8 @@ use pg_server::TestPgServer;
 use proximadb::proto::proximadb_v2::V2QueryRequest;
 use proximadb::proto::proximadb_v2::proxima_record_service_client::ProximaRecordServiceClient;
 use serde_json::{Value, json};
+use tokio_postgres::Row;
 use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::{Row, SimpleQueryMessage};
 
 struct Case {
     fault: &'static str,
@@ -1798,18 +1798,8 @@ async fn over_pgwire(client: &tokio_postgres::Client, sql: &str) -> Answer {
         .simple_query(sql)
         .await
         .map_err(|e| pg_server::db_err(&e))?;
-    let mut rows: Vec<String> = messages
-        .iter()
-        .filter_map(|message| match message {
-            SimpleQueryMessage::Row(row) => Some(
-                (0..row.len())
-                    .map(|cell| row.get(cell).unwrap_or("null"))
-                    .collect::<Vec<_>>()
-                    .join("|"),
-            ),
-            _ => None,
-        })
-        .collect();
+    let rows = pg_server::message_rows(&messages, "null");
+    let mut rows: Vec<String> = rows.iter().map(|row| row.join("|")).collect();
     rows.sort();
     Ok(rows)
 }

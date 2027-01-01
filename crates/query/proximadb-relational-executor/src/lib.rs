@@ -338,15 +338,7 @@ fn functions_are_known(plan: &PhysicalPlan) -> Result<(), ExecError> {
             having,
             ..
         } => {
-            let arguments = aggregates.iter().flat_map(|named| match &named.agg {
-                AggregateExpr::Count { arg, .. } => arg.iter().collect(),
-                AggregateExpr::Sum { arg, .. }
-                | AggregateExpr::Avg { arg, .. }
-                | AggregateExpr::Min { arg }
-                | AggregateExpr::Max { arg }
-                | AggregateExpr::StringAgg { arg, .. } => vec![arg],
-                AggregateExpr::Custom { args, .. } => args.iter().collect(),
-            });
+            let arguments = aggregates.iter().flat_map(|named| named.agg.inputs());
             let keys = group_by.iter().map(|key| &key.expr);
             keys.chain(arguments).chain(having).collect()
         }

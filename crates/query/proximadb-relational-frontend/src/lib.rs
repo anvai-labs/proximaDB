@@ -2373,13 +2373,7 @@ fn build_scalar_over_agg(
         ),
         SqlExpr::UnaryOp { op, expr } => {
             let inner = build(expr)?;
-            match lower_unary_op(op)? {
-                Some(u) => Ok(Expr::UnaryOp {
-                    op: u,
-                    expr: Box::new(inner),
-                }),
-                None => Ok(inner),
-            }
+            lower_unary(op, inner)
         }
         SqlExpr::Nested(e) => build(e),
         other => {
@@ -2477,10 +2471,7 @@ fn lower_expr(expr: &SqlExpr, scope: &Scope, ctx: &mut LoweringCtx) -> Result<Ex
         }
         SqlExpr::UnaryOp { op, expr } => {
             let inner = lower_expr(expr, scope, ctx)?;
-            match lower_unary_op(op)? {
-                Some(uop) => Ok(Expr::unary(uop, inner)),
-                None => Ok(inner), // unary +
-            }
+            lower_unary(op, inner)
         }
         SqlExpr::IsNull(e) => Ok(Expr::IsNull {
             expr: Box::new(lower_expr(e, scope, ctx)?),
@@ -3138,18 +3129,14 @@ fn names_a_column(written: &SqlExpr) -> bool {
     .is_break()
 }
 
-/// Lower a unary operator. SQL `+` is a no-op (returns
-/// `Ok(None)`); callers strip it. Unsupported operators return
-/// the matching error.
-fn lower_unary_op(op: &UnaryOperator) -> Result<Option<UnaryOp>, FrontendError> {
-    Ok(match op {
-        UnaryOperator::Not => Some(UnaryOp::Not),
-        UnaryOperator::Minus => Some(UnaryOp::Neg),
-        UnaryOperator::Plus => None, // identity
-        other => {
-            return Err(FrontendError::Unsupported(format!("unary op {:?}", other)));
-        }
-    })
+/// A unary operator over its lowered operand. SQL `+` is the operand itself.
+fn lower_unary(op: &UnaryOperator, operand: Expr) -> Result<Expr, FrontendError> {
+    match op {
+        UnaryOperator::Not => Ok(Expr::unary(UnaryOp::Not, operand)),
+        UnaryOperator::Minus => Ok(Expr::unary(UnaryOp::Neg, operand)),
+        UnaryOperator::Plus => Ok(operand),
+        other => Err(FrontendError::Unsupported(format!("unary op {other:?}"))),
+    }
 }
 
 fn lower_value(v: &SqlValue) -> Result<ProximaValue, FrontendError> {
@@ -3294,6 +3281,29 @@ fn lower_projection_with_aggregates(
     Ok((outputs, aggregates))
 }
 
+/// Adds the aggregate of a call to the grouping, and names its output slot after the keys.
+fn aggregate_slot(
+    call: &sqlparser::ast::Function,
+    scope: &Scope,
+    group_count: usize,
+    aggregates: &mut Vec<NamedAggregate>,
+) -> Result<Expr, FrontendError> {
+    let agg = lower_aggregate_call(call, scope)?;
+    let ordinal = group_count + aggregates.len();
+    // Internal, unique slot name so the post-aggregate scope and the
+    // planner's name-based projection-pushdown rebind stay consistent
+    // (`ColumnRef.name` must equal the Aggregate output slot's name).
+    let name = format!("__agg_{ordinal}");
+    let slot = ColumnRef {
+        name: name.clone(),
+        ordinal,
+        ty: agg.result_type(),
+        nullable: true,
+    };
+    aggregates.push(NamedAggregate { name, agg });
+    Ok(Expr::column(slot))
+}
+
 /// Lower a projection expression that CONTAINS one or more aggregate calls nested
 /// inside arithmetic (the "aggregate ratio / market-share" shapes — TPC-H Q8
 /// `sum(case…)/sum(vol)`, Q14 `100.0*sum(case…)/sum(…)`). Each nested aggregate is
@@ -3326,23 +3336,7 @@ fn lower_agg_projection_expr(
             lower_agg_projection_expr(inner, scope, group_by, group_count, aggregates)
         }
         SqlExpr::Function(f) if is_aggregate_call(f) => {
-            let agg = lower_aggregate_call(f, scope)?;
-            let slot = group_count + aggregates.len();
-            let ty = agg.result_type();
-            // Internal, unique slot name so the post-aggregate scope and the
-            // planner's name-based projection-pushdown rebind stay consistent
-            // (`ColumnRef.name` must equal the Aggregate output slot's name).
-            let name = format!("__agg_{slot}");
-            aggregates.push(NamedAggregate {
-                name: name.clone(),
-                agg,
-            });
-            Ok(Expr::column(ColumnRef {
-                name,
-                ordinal: slot,
-                ty,
-                nullable: true,
-            }))
+            aggregate_slot(f, scope, group_count, aggregates)
         }
         SqlExpr::BinaryOp { left, op, right } => {
             let l = lower_agg_projection_expr(left, scope, group_by, group_count, aggregates)?;
@@ -3351,13 +3345,7 @@ fn lower_agg_projection_expr(
         }
         SqlExpr::UnaryOp { op, expr } => {
             let inner = lower_agg_projection_expr(expr, scope, group_by, group_count, aggregates)?;
-            match lower_unary_op(op)? {
-                Some(u) => Ok(Expr::UnaryOp {
-                    op: u,
-                    expr: Box::new(inner),
-                }),
-                None => Ok(inner), // unary plus is identity
-            }
+            lower_unary(op, inner)
         }
         _ => Err(FrontendError::Unsupported(
             "aggregate nested inside an unsupported projection expression".into(),
@@ -3424,20 +3412,7 @@ fn lower_having(
         // correlated → decorrelated. Reuses the shared scalar-subquery helper.
         SqlExpr::Subquery(q) => lower_scalar_subquery(q, scope, ctx),
         SqlExpr::Function(f) if is_aggregate_call(f) => {
-            let agg = lower_aggregate_call(f, scope)?;
-            let slot = group_by.len() + aggregates.len();
-            let ty = agg.result_type();
-            let name = format!("__agg_{slot}");
-            aggregates.push(NamedAggregate {
-                name: name.clone(),
-                agg,
-            });
-            Ok(Expr::column(ColumnRef {
-                name,
-                ordinal: slot,
-                ty,
-                nullable: true,
-            }))
+            aggregate_slot(f, scope, group_by.len(), aggregates)
         }
         SqlExpr::BinaryOp { left, op, right } => {
             let l = lower_having(left, scope, names, group_by, aggregates, ctx)?;
@@ -3446,13 +3421,7 @@ fn lower_having(
         }
         SqlExpr::UnaryOp { op, expr } => {
             let inner = lower_having(expr, scope, names, group_by, aggregates, ctx)?;
-            match lower_unary_op(op)? {
-                Some(u) => Ok(Expr::UnaryOp {
-                    op: u,
-                    expr: Box::new(inner),
-                }),
-                None => Ok(inner),
-            }
+            lower_unary(op, inner)
         }
         // A subtree with neither aggregate nor subquery: a scalar over group keys /
         // literals — lower directly, remapping group-key refs to their post-agg slot.
