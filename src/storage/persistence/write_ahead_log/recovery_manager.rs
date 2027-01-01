@@ -1715,7 +1715,7 @@ mod tests {
             vec![temp_dir.path().to_str().unwrap().to_string()];
         recovery_manager
             .wal_context
-            .init_manifest(&wal_config)
+            .init_manifest(&wal_config, &wal_config.multi_disk.data_directories[0])
             .await
             .expect("a manifest on this test's runtime");
     }
@@ -2166,7 +2166,7 @@ mod tests {
                 crate::storage::persistence::write_ahead_log::config::WALConfig::default();
             wal_config.multi_disk.data_directories = vec![legacy_base.clone()];
             wal_context
-                .init_manifest(&wal_config)
+                .init_manifest(&wal_config, &wal_config.multi_disk.data_directories[0])
                 .await
                 .expect("a manifest on this test's runtime");
         }

@@ -514,7 +514,7 @@ impl ProximaDB {
 
         // Make the manifest of this server's engine for its log folder
         let _manifest_service = wal_context
-            .init_manifest(&wal_config)
+            .init_manifest(&wal_config, &config.storage.metadata_url)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to init WAL manifest: {}", e))?;
         tracing::info!("✅ ProximaDB::new - WAL manifest initialized");

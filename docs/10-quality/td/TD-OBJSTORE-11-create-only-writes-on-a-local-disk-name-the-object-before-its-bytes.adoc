@@ -1,0 +1,35 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-OBJSTORE-11: Create-only writes on a local disk name the object before its bytes
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2027-01-01).
+| Priority | **MEDIUM**.
+| Component | `src/storage/persistence/filesystem/local.rs` (`write_if_absent`).
+| Relates to | TD-WAL-7, TD-WAL-8.
+|===
+
+== Problem
+
+On an object store a create-only write appears whole or not at all. On a local disk
+`write_if_absent` creates the final name, then writes, then syncs. A process killed or a disk
+full in between leaves an empty or cut object under its final name.
+
+`temp_path` in the write options asks for a staged write. The metadata write strategy sets it for
+the WAL batch files and the manifest segments, and the local filesystem does not read it here.
+
+== Callers, by reading; none run
+
+* WAL batch files: a cut file stops the next start (TD-WAL-7's rule) until it is moved aside.
+  Its write was not acknowledged, but every collection is unavailable meanwhile.
+* Manifest segments, relational spill files and markers, the SST flush's recovery publication, the
+  centroid directory: what a cut object does at the next start or retry is not yet read.
+
+The manifest owner id does not use this path (`LocalFileSystem::create_whole`).
+
+== Wanted
+
+First, for each caller, what a cut final name does. Then create-only writes on a local disk
+publish a staged, synced file, as `create_whole` does, and a kill test shows it for the WAL batch.

@@ -32,6 +32,7 @@ pub(super) enum Fault {
     Read,
     BeforeWrite,
     AfterWrite,
+    Sync,
 }
 
 #[derive(Debug)]
@@ -75,9 +76,14 @@ forward_filesystem_impl! {
     impl FileSystem for ManifestTestStore => inner;
     forward [
         as_any, filesystem_type, metadata, append, delete, create_dir, create_dir_all,
-        sync, sync_file, sync_data, open_file,
+        sync, sync_data, open_file,
     ];
     {
+        async fn sync_file(&self, path: &str) -> FsResult<()> {
+            self.check(Fault::Sync, path)?;
+            self.inner.sync_file(path).await
+        }
+
         async fn exists(&self, path: &str) -> FsResult<bool> {
             self.check(Fault::Head, path)?;
             self.inner.exists(path).await
@@ -402,15 +408,14 @@ async fn retry_of_different_manifest_segment_names_conflicting_key() -> Result<(
     let manifest = fixture.open().await?;
     let key = manifest_segment_url(WAL, 1, 1);
 
-    // Both payloads claim this segment range. Only one is a replay of it.
+    // Both payloads claim this segment range. Only one is a replay of it, and the other
+    // never overwrites it: it is written beside it, and loading merges the two.
     let original = fixture.seed(&key, &active_entry(1))?;
-    let error = manifest
-        .append_sync(active_entry(1))
-        .await
-        .expect_err("an existing range with different payload must be rejected");
+    manifest.append_sync(active_entry(1)).await?;
 
-    assert!(format!("{error:#}").contains(&key), "{error:#}");
     assert_eq!(fixture.store.inner.object(&key), Some(original));
+    let entries = fixture.open().await?.get_all_entries().await;
+    assert_eq!(entries.len(), 2, "{entries:?}");
     Ok(())
 }
 
@@ -550,6 +555,61 @@ async fn an_entry_whose_write_failed_is_written_by_a_later_try() -> Result<()> {
     let entries = fixture.open().await?.get_all_entries().await;
     assert_eq!(entries.len(), 2, "{entries:?}");
     assert_eq!(entries[0].batch_id, batch);
+    Ok(())
+}
+
+/// A segment that was written and not synced may not survive a loss of power.
+#[tokio::test]
+async fn an_entry_whose_segment_was_not_synced_is_not_answered_as_written() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let manifest = fixture.open().await?;
+
+    fixture.store.interrupt_next_write(Fault::Sync);
+    let answer = manifest.append_sync(active_entry(1)).await;
+    fixture.store.assert_fault_delivered();
+    answer.expect_err("a failed sync must reach the caller that waits");
+
+    // The segment is kept and written again, this time with its sync.
+    manifest.append_sync(active_entry(2)).await?;
+    assert_eq!(fixture.open().await?.get_all_entries().await.len(), 2);
+    Ok(())
+}
+
+/// A log file that was acknowledged is named by an entry until its flush removes it, also
+/// when another writer holds the name of the segment that was to hold the entry.
+#[tokio::test]
+async fn an_entry_refused_for_a_taken_name_is_written_under_another() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let manifest = fixture.open().await?;
+    let key = manifest_segment_url(WAL, 1, 1);
+    let others = fixture.seed(&key, &active_entry(1))?;
+    let entry = active_entry(1);
+    let batch = entry.batch_id.clone();
+    let log_file = format!("{WAL}/{}", entry.file_path);
+    fixture
+        .store
+        .inner
+        .put_unrecorded(&log_file, b"rows".to_vec());
+
+    let answer = manifest.append_sync(entry).await;
+    manifest
+        .mark_flushed_and_delete_files(std::slice::from_ref(&batch))
+        .await?;
+
+    assert_eq!(
+        fixture.store.inner.object(&log_file),
+        None,
+        "the flushed batch's file stays, with nothing that says it was flushed"
+    );
+    answer?;
+    let entries = fixture.open().await?.get_all_entries().await;
+    assert!(
+        entries
+            .iter()
+            .any(|held| held.batch_id == batch && held.status == WalEntryStatus::Flushed),
+        "{entries:?}"
+    );
+    assert_eq!(fixture.store.inner.object(&key), Some(others));
     Ok(())
 }
 

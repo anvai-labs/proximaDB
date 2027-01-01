@@ -140,3 +140,16 @@ segment back and removing the whole folder. Until then the page names those two.
 An end-to-end test damages one collection's WAL file, starts the server, reads another
 tenant's collection, gets the error on the damaged one over REST and pgwire, and finds the
 damaged file unchanged after a further restart.
+
+== The entry checksum has no named algorithm (2027-01-01, by reading)
+
+`UnifiedWALEntry::calculate_checksum` hashes the operation's JSON form with
+`std::collections::hash_map::DefaultHasher`, whose algorithm Rust does not promise to keep.
+A mismatch stops the start, so a toolchain that changed it would stop every server with a log.
+No such change has been observed; the toolchain is pinned. An operation that serializes
+neither to JSON nor to bincode also gets the checksum of no bytes (`unwrap_or_default`);
+none has been shown to exist.
+
+Held now by `the_checksum_of_each_kind_of_operation_is_what_older_logs_hold`, which compares
+one fixed operation of each kind with a literal. Open for the next release: a named
+algorithm, with the old one still read.

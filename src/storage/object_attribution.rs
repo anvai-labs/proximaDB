@@ -52,7 +52,7 @@
 //! | 1 | `auditlog/…` (the event-log audit directory) | Operator, `AuditLog` | `eventlog::is_audit_log_key` |
 //! | 1 | (audit-storage base) `audit_{timestamp}_{id}.jsonl`, `audit_log_{timestamp}.jsonl` | Operator, `AuditLog` | `audit::storage::is_audit_storage_key` |
 //! | 1 | `_syscat/…`, `metadata/…` (the native catalog's own files) | Operator, `FallbackCatalog` | `proximadb_catalog::native::is_native_catalog_key` |
-//! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl`, `manifest_{min}_{max}_{id}.jsonl`, `checkpoint.state` | Operator, `GlobalManifest` | `parse_global_manifest_key` |
+//! | 1 | `global_manifest.log`, `manifest_{min}_{max}.jsonl`, `manifest_{min}_{max}_{id}.jsonl`, `checkpoint.state`, each also below `{id}/`, and `manifest-owner.id` | Operator, `GlobalManifest` | `parse_global_manifest_key`, `is_owner_file_key` |
 //! | 1 | `_proximadb_spill_owner.json`, `_proximadb_spill_manifest.json` | Operator, `SpillMarker` | `spill_root_marker` |
 //! | 2 | `document_wal/…`, `observability_wal/…` (shared WAL segments) | Unattributed, `SharedDocumentWal` / `SharedObservabilityWal` | `document::service::is_document_wal_key`, `observability::storage::is_observability_wal_key` |
 //! | 2 | (collection store) `[tenants/{tenant}/]queue/queue/{collection}/…`, also with the empty segment `tenants/{tenant}//queue/…` or `/queue/…` a base recorded with a trailing slash gives (the AXIS event log) | catalog, by collection id | `storage_path::parse_event_log_key` |
@@ -362,7 +362,9 @@ use crate::graph::cold_segment_store;
 use crate::services::mlflow_artifact_s3;
 use crate::services::record_store::parse_spill_partition_key;
 use crate::services::spill_placement::spill_root_marker;
-use crate::storage::persistence::write_ahead_log::manifest::parse_global_manifest_key;
+use crate::storage::persistence::write_ahead_log::manifest::{
+    is_owner_file_key, parse_global_manifest_key,
+};
 use crate::storage::trait_components::path_resolver::{
     DrCollectionPath, DrPathBuilder, DrTenantSystemPath, has_empty_segment,
     typed_identity_from_storage_assignment,
@@ -1807,7 +1809,12 @@ fn operator_reason(rel: &str, is_local: bool) -> Option<OperatorReason> {
     if proximadb_catalog::native::is_native_catalog_key(rel) {
         return Some(OperatorReason::FallbackCatalog);
     }
-    if parse_global_manifest_key(rel).is_some() {
+    // A manifest's objects lie in the folder its directory's id names (TD-WAL-8).
+    let in_its_folder = rel
+        .split_once('/')
+        .filter(|(folder, _)| uuid::Uuid::parse_str(folder).is_ok())
+        .map_or(rel, |(_, name)| name);
+    if parse_global_manifest_key(in_its_folder).is_some() || is_owner_file_key(rel) {
         return Some(OperatorReason::GlobalManifest);
     }
     if spill_root_marker(rel).is_some() {
@@ -2311,6 +2318,19 @@ mod tests {
                 operator(OperatorReason::GlobalManifest),
             ),
             (
+                "global manifest: a segment in a directory's folder",
+                under(
+                    "s3://b/data/wal",
+                    "6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d/manifest_00000000000000000001_00000000000000000999.jsonl",
+                ),
+                operator(OperatorReason::GlobalManifest),
+            ),
+            (
+                "global manifest: the id of the directory",
+                under(META, "manifest-owner.id"),
+                operator(OperatorReason::GlobalManifest),
+            ),
+            (
                 "global manifest: a segment",
                 key(manifest_segment_url("s3://b/data/wal", 1, 999)),
                 operator(OperatorReason::GlobalManifest),
@@ -2656,7 +2676,7 @@ mod tests {
         // object of the rows that have two. A dropped row fails here.
         assert_eq!(
             cases.len(),
-            if cfg!(feature = "axis") { 49 } else { 44 },
+            if cfg!(feature = "axis") { 51 } else { 46 },
             "the rule-table test lost or gained rows"
         );
         for (name, key, expected) in &cases {

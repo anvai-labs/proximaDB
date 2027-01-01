@@ -1289,7 +1289,7 @@ impl EmbeddedProximaDB {
 
         // The open fails without the manifest, as the server's does.
         wal_context
-            .init_manifest(&wal_config)
+            .init_manifest(&wal_config, &storage_config.metadata_url)
             .await
             .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
         tracing::info!("🗂️  Initialized the WAL manifest of this database");

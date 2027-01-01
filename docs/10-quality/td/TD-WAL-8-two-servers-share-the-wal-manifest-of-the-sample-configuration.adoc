@@ -5,7 +5,7 @@
 [cols="1,3", options="header"]
 |===
 | Field | Value
-| Status | **Open** (filed 2026-12-26).
+| Status | **Resolved (2027-01-01).** Filed 2026-12-26; see "What was done".
 | Priority | **MEDIUM**: it needs two servers on one machine, or a second start with other data directories, but then a server recovers from another server's WAL.
 | Component | `config/config.toml` (`global_manifest_url = "file:///tmp/proximadb/manifest"`), `src/storage/persistence/write_ahead_log/` (the global manifest).
 | Relates to | TD-WAL-4 (write buffer relative to the working directory: the same class of fault), TD-WAL-7.
@@ -34,3 +34,24 @@ wrong collection has not been tested.
 
 Two servers with different data directories and the sample configuration each create a
 collection, write, are killed and start again; each reads back its own rows only.
+
+== What was done
+
+The sample configuration sets no `global_manifest_url`. Each data directory makes an id at
+`{metadata_url}/manifest-owner.id` (published whole or not at all) and keeps its manifest in
+`{location}/{id}/`, where `location` is `global_manifest_url`, else the former default. Entries of
+two directories never meet, so nothing is checked or accepted at a start. Server and embedded
+library open the manifest by one path (`WalContext::init_manifest`).
+
+The first "Wanted" holds with a change: an unset path is `{first storage location}/wal/{id}`.
+
+No reader for a manifest at the former place: this release refuses every older data directory.
+
+A copied data directory is another matter: TD-WAL-10. Changing `global_manifest_url` and the
+local WAL directory in one restart leaves the former log files unread; the start warns, and the
+operations page says to stop cleanly first.
+
+One rest: a shared-read or follower open of the embedded library holds only a shared lock, so on
+a filesystem without hard links two first opens of a brand-new directory could each put an id in
+place. A reader that makes no id is not a small change: a follower promoted in the same process
+would then write without a manifest.

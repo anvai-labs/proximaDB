@@ -184,6 +184,8 @@ enum AppendRequest {
 struct PendingSegment {
     url: String,
     content: Vec<u8>,
+    /// The lowest and highest LSN of the entries in it.
+    lsns: (u64, u64),
     waiting: Vec<tokio::sync::oneshot::Sender<Result<()>>>,
 }
 
@@ -376,6 +378,7 @@ impl GlobalManifestService {
                 Ok(content) => backlog.segments.push_back(PendingSegment {
                     url: manifest_segment_url(&self.wal_base_url, min_lsn, max_lsn),
                     content,
+                    lsns: (min_lsn, max_lsn),
                     waiting,
                 }),
                 Err(error) => {
@@ -387,15 +390,23 @@ impl GlobalManifestService {
             }
         }
         while let Some(segment) = backlog.segments.front_mut() {
-            let written = manifest_io(self.write_segment(&segment.url, &segment.content)).await;
+            let mut written = manifest_io(self.write_segment(&segment.url, &segment.content)).await;
+            // A log file that was acknowledged is named by an entry until its flush removes
+            // it, so the entries take a name of their own, which loading merges by batch.
+            if let Err(error) = &written
+                && error.is::<SegmentTaken>()
+            {
+                error!("{error}");
+                let (min_lsn, max_lsn) = segment.lsns;
+                segment.url = status_update_url(&self.wal_base_url, min_lsn, max_lsn);
+                written = manifest_io(self.write_segment(&segment.url, &segment.content)).await;
+            }
             answer(&mut segment.waiting, written.as_ref().err());
             match written {
                 Ok(()) => {
                     backlog.failures = 0;
                     backlog.retry_at = None;
                 }
-                // No later try can end otherwise.
-                Err(error) if error.is::<SegmentTaken>() => error!("{error}"),
                 Err(error) => {
                     error!(
                         "{} WAL manifest segment(s) wait to be written: {error:#}",
@@ -458,8 +469,10 @@ impl GlobalManifestService {
                     .with_context(|| format!("cannot write the WAL manifest segment {url}"));
             }
         }
-        // Best-effort sync (no-op for cloud storage)
-        let _ = fs.sync_file(url).await;
+        // A no-op on object stores. A failure leaves the segment to be written again.
+        fs.sync_file(url)
+            .await
+            .with_context(|| format!("cannot sync the WAL manifest segment {url}"))?;
         Ok(())
     }
 
@@ -888,7 +901,9 @@ impl GlobalManifestService {
             .await
             .context("Failed to rewrite global manifest")?;
 
-        let _ = fs.sync_file(&url).await;
+        fs.sync_file(&url)
+            .await
+            .context("Failed to sync the rewritten global manifest")?;
 
         info!("✅ Rewrote global manifest with {} entries", entries.len());
 
@@ -974,7 +989,9 @@ impl GlobalManifestService {
             .await
             .context("Failed to write checkpoint")?;
 
-        let _ = fs.sync_file(&url).await;
+        fs.sync_file(&url)
+            .await
+            .context("Failed to sync the checkpoint")?;
 
         Ok(())
     }
@@ -1017,25 +1034,40 @@ impl GlobalManifestService {
 
     /// Delete the segments whose entries are all below `safe_to_delete_before_lsn`, and
     /// the status updates that no remaining segment needs: without its update, an entry
-    /// of a segment that stays would be active again.
+    /// of a segment that stays would be active again. A file whose range holds an entry that
+    /// is still active stays too: loading reads these files alone, and a log file that was
+    /// acknowledged is named by an entry until its flush removes it.
     async fn cleanup_old_manifest_segments(&self, safe_to_delete_before_lsn: u64) -> Result<()> {
         let fs = self.filesystem_factory.get_filesystem(&self.wal_base_url)?;
+        // Listed before the active entries are read: the worker remembers an entry and then
+        // writes its file, so whatever the list shows is in the set.
+        let files = self.list_segments().await?;
+        let active: std::collections::BTreeSet<u64> = self
+            .entries
+            .read()
+            .await
+            .iter()
+            .filter(|entry| entry.status == WalEntryStatus::Active)
+            .map(|entry| entry.global_lsn)
+            .collect();
         let mut updates = Vec::new();
         let mut needed_from = safe_to_delete_before_lsn;
         let mut deleted_count = 0;
-        for url in self.list_segments().await? {
-            match manifest_key(&url) {
-                Some(GlobalManifestKey::StatusUpdate { max_lsn, .. }) => {
-                    updates.push((url, max_lsn));
-                }
-                Some(GlobalManifestKey::Segment { min_lsn, max_lsn }) => {
-                    if max_lsn < safe_to_delete_before_lsn && delete_segment(&*fs, &url).await {
-                        deleted_count += 1;
-                    } else {
-                        needed_from = needed_from.min(min_lsn);
-                    }
-                }
-                _ => {}
+        for url in files {
+            let Some(key) = manifest_key(&url) else {
+                continue;
+            };
+            let Some((min_lsn, max_lsn)) = key.lsns() else {
+                continue;
+            };
+            if active.range(min_lsn..=max_lsn).next().is_some() {
+                needed_from = needed_from.min(min_lsn);
+            } else if matches!(key, GlobalManifestKey::StatusUpdate { .. }) {
+                updates.push((url, max_lsn));
+            } else if max_lsn < safe_to_delete_before_lsn && delete_segment(&*fs, &url).await {
+                deleted_count += 1;
+            } else {
+                needed_from = needed_from.min(min_lsn);
             }
         }
         for (url, max_lsn) in updates {
@@ -1543,7 +1575,7 @@ mod barrier_tests {
             // land with distinct LSN ranges and the watermark can strand the
             // oldest one (append_async may coalesce all three into a single
             // segment, which then legitimately cannot be reclaimed).
-            for id in ["b1", "b2", "b3"] {
+            for id in ["b0", "b1", "b2", "b3"] {
                 service.append_sync(mk_entry(id)).await.expect("append");
             }
             // Flush b1 and b2 (their .bcwal files don't exist; deletion of
@@ -1585,16 +1617,20 @@ mod barrier_tests {
         // still-active entry — never a duplicate or a resurrected flushed one.
         let reopened = service_for(&fs_factory, &wal_url).await;
         let entries = reopened.get_collection_entries("c1").await;
+        assert!(
+            entries.iter().any(|e| e.batch_id == "b0"),
+            "the active entry below the watermark is gone after restart: {entries:?}"
+        );
         let active: Vec<_> = entries
             .iter()
             .filter(|e| e.status == WalEntryStatus::Active)
             .collect();
         assert_eq!(
             active.len(),
-            1,
-            "exactly b3 must survive as active: {entries:?}"
+            2,
+            "b0 and b3 must survive as active: {entries:?}"
         );
-        assert_eq!(active[0].batch_id, "b3");
+        assert_eq!(active[1].batch_id, "b3");
         assert!(
             !entries.iter().any(|e| e.batch_id == "b1"),
             "b1 (below the watermark) must stay reaped after restart: {entries:?}"
@@ -1605,6 +1641,27 @@ mod barrier_tests {
                 "no duplicate {id} after reap+restart: {entries:?}"
             );
         }
+
+        // The kept segment goes once its last active entry is flushed.
+        let before = count_segments(temp_dir.path());
+        reopened
+            .mark_flushed_and_delete_files(&["b0".to_string()])
+            .await
+            .expect("flush b0");
+        reopened.create_checkpoint().await.expect("checkpoint");
+        reopened
+            .cleanup_checkpointed_entries()
+            .await
+            .expect("cleanup");
+        assert!(count_segments(temp_dir.path()) < before);
+        let last = service_for(&fs_factory, &wal_url).await;
+        let entries = last.get_collection_entries("c1").await;
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.status == WalEntryStatus::Active && e.batch_id == "b0"),
+            "{entries:?}"
+        );
     }
 }
 
