@@ -51,6 +51,8 @@ mod flush;
 mod resolver;
 
 // WAL-first, per-collection-engine point-read collaborator
+#[cfg(test)]
+pub(crate) mod fed_collection;
 mod read;
 #[cfg(test)]
 mod read_freshness_tests;
