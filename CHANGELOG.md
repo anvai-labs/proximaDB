@@ -4,6 +4,13 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (two servers, one log manifest):** the sample configuration kept the manifest of the WAL
+files at a fixed path in `/tmp`, so two servers started from it shared one, and a server could
+follow entries that named the other's files. The line is gone, and each data directory now keeps
+its manifest in a folder of its own below the configured location, named by an id it makes beside
+its system catalog. A manifest segment that could not be synced is no longer reported as written
+(TD-WAL-8).
+
 **Fixed (writes beside `ALTER TABLE`):** a record written over REST, gRPC or Arrow Flight while an `ALTER TABLE` added a
 column, or purged a dropped one, could be acknowledged and then overwritten with the older row. Such a write now waits for
 the statement. It waits as long as the statement takes to rewrite the rows, and the statement waits, with no bound, for
