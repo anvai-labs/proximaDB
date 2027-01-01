@@ -37,14 +37,15 @@ use proximadb_relational_types::{
 };
 use sqlparser::ast::{
     BinaryOperator, DataType as SqlDataType, Distinct, Expr as SqlExpr, FunctionArg,
-    FunctionArgExpr, FunctionArguments, GroupByExpr, JoinConstraint, JoinOperator, LimitClause,
-    ObjectName, OrderByKind, Query as SqlQuery, Select as SqlSelect, SelectItem, SetExpr,
-    SetOperator, SetQuantifier, Statement, TableAlias, TableFactor, UnaryOperator,
-    Value as SqlValue, ValueWithSpan,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
+    LimitClause, ObjectName, OrderByKind, Query as SqlQuery, Select as SqlSelect, SelectItem,
+    SetExpr, SetOperator, SetQuantifier, Statement, TableAlias, TableFactor, UnaryOperator,
+    Value as SqlValue, ValueWithSpan, Visit, Visitor,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 use thiserror::Error;
 
 // =========================================================================
@@ -936,8 +937,10 @@ fn lower_subquery_join_parts(
             // join ON (evaluated over the combined outer++inner row), keep inner-local
             // predicates as the inner Filter. Unsupported shape → decline to legacy.
             match decorrelate_subquery(subquery, scope, catalog)? {
-                Some(d) => Ok(Some((kind, Some(d.correlation), d.inner))),
-                None => Ok(None),
+                Some(d) if exists_list_binds(subquery, &d.inner_scope.within(scope)) => {
+                    Ok(Some((kind, Some(d.correlation), d.inner)))
+                }
+                _ => Ok(None),
             }
         }
         // Everything else is a normal predicate handled by the Filter.
@@ -1051,6 +1054,77 @@ fn decorrelate_subquery(
         inner_scope,
         correlation,
     }))
+}
+
+/// Whether the select list of a correlated EXISTS, which the join leaves out, names only
+/// what `scope` has. Not so for a list with an aggregate: that subquery has one row
+/// whatever it matches, which is no join.
+fn exists_list_binds(subquery: &SqlQuery, scope: &Scope) -> bool {
+    let SetExpr::Select(select) = subquery.body.as_ref() else {
+        return false;
+    };
+    let names_an_entry = |name: &Ident| {
+        let mut columns = scope.columns.iter();
+        columns.any(|c| part_names(&name.value, name.quote_style.is_some(), &c.table))
+    };
+    select.projection.iter().all(|item| match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+            let own = OwnNames::of(expr);
+            !own.aggregate
+                && own.references.iter().all(|reference| {
+                    lower_expr_sealed(reference, scope).is_ok()
+                        // `SELECT b FROM b` names the row.
+                        || matches!(reference, SqlExpr::Identifier(name) if names_an_entry(name))
+                })
+        }
+        SelectItem::Wildcard(_) => true,
+        _ => false,
+    })
+}
+
+/// What an expression names itself, a subquery in it aside.
+#[derive(Default)]
+struct OwnNames {
+    references: Vec<SqlExpr>,
+    aggregate: bool,
+    /// How many subqueries the visit is inside of.
+    depth: usize,
+}
+
+impl OwnNames {
+    fn of(expr: &SqlExpr) -> Self {
+        let mut names = Self::default();
+        let _ = expr.visit(&mut names);
+        names
+    }
+}
+
+impl Visitor for OwnNames {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &SqlQuery) -> ControlFlow<()> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &SqlQuery) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &SqlExpr) -> ControlFlow<()> {
+        match expr {
+            _ if self.depth > 0 => {}
+            SqlExpr::Identifier(_) | SqlExpr::CompoundIdentifier(_) => {
+                self.references.push(expr.clone());
+            }
+            SqlExpr::Function(call) if call.over.is_none() => {
+                self.aggregate |= is_aggregate_function_name(&call.name);
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Lower a correlated `expr [NOT] IN (SELECT col FROM … WHERE <correlation>)` to a

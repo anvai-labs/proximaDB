@@ -187,3 +187,34 @@ fn a_name_that_both_queries_have_is_the_inner_one() {
     assert!(of("b.k = a.n").is_ok());
     assert_eq!(of("k = n"), of("b.k = a.n"));
 }
+
+#[test]
+fn the_select_list_of_an_exists_is_read() {
+    let of = |list| {
+        lowered(&format!(
+            "SELECT id FROM a WHERE EXISTS (SELECT {list} FROM b WHERE b.k = a.k)"
+        ))
+    };
+    for list in [
+        "1",
+        "*",
+        "b.name, a.n",
+        "b",
+        "n",
+        "(SELECT 1)",
+        "some_function(b.id)",
+    ] {
+        assert!(of(list).is_ok(), "{list}: {:?}", of(list));
+    }
+    for list in [
+        "nosuch",
+        "b.n",
+        "some_function(nosuch)",
+        "CASE WHEN nosuch = 1 THEN 1 END",
+        // One row for every outer row, matched or not.
+        "count(*)",
+        "coalesce(max(b.id), 0)",
+    ] {
+        assert!(of(list).is_err(), "{list}");
+    }
+}
