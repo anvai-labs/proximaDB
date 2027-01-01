@@ -146,23 +146,18 @@ const MAX_ATTEMPTS: u32 = 5;
 /// A message set aside goes to the topic of this prefix and the topic it came from.
 const DEAD_LETTER_PREFIX: &str = "dlq.";
 
+// A counter that cannot be registered is not counted.
 lazy_static::lazy_static! {
-    static ref SET_ASIDE: prometheus::IntCounter = prometheus::register_int_counter!(
+    static ref SET_ASIDE: Option<prometheus::IntCounter> = prometheus::register_int_counter!(
         "proximadb_embed_ingest_set_aside_total",
         "Queued embedding messages set aside in the dead-letter topic"
     )
-    .unwrap_or_else(|_| unregistered("set_aside"));
-    static ref WAITS: prometheus::IntCounter = prometheus::register_int_counter!(
+    .ok();
+    static ref WAITS: Option<prometheus::IntCounter> = prometheus::register_int_counter!(
         "proximadb_embed_ingest_waits_total",
         "Times the embedding writer waited before trying again; every tenant waits with it"
     )
-    .unwrap_or_else(|_| unregistered("waits"));
-}
-
-#[allow(clippy::expect_used)] // a literal name and help are always valid
-fn unregistered(name: &str) -> prometheus::IntCounter {
-    prometheus::IntCounter::new(format!("proximadb_embed_ingest_{name}_unregistered"), name)
-        .expect("literal counter options")
+    .ok();
 }
 
 /// What one polled batch has dealt with, and the waits between its tries.
@@ -192,7 +187,9 @@ impl Progress<'_> {
     /// not leave an old message to be delivered again over a later write.
     async fn wait(&mut self, wait: &mut Duration) -> anyhow::Result<()> {
         self.acknowledge().await?;
-        WAITS.inc();
+        if let Some(waits) = WAITS.as_ref() {
+            waits.inc();
+        }
         tokio::select! {
             _ = &mut *self.shutdown => return Err(ShutdownRequested.into()),
             () = tokio::time::sleep(*wait) => {}
@@ -547,7 +544,9 @@ impl EmbeddingDrainer {
             );
             progress.wait(&mut wait).await?;
         }
-        SET_ASIDE.inc();
+        if let Some(set_aside) = SET_ASIDE.as_ref() {
+            set_aside.inc();
+        }
         error!(
             message_id = %delivery.message_id.0,
             tenant = %delivery.tenant_id,
