@@ -214,7 +214,7 @@ fn assert_values(db: &EmbeddedProximaDB, collection: &str, when: &str) {
 /// in the log only.
 #[test]
 fn unflushed_rows_of_two_precisions_are_there_after_a_kill() {
-    const DIR: &str = "PROXIMADB_TEST_FP16_KILL_DIR";
+    const DIR: &str = "FP16_KILL_TEST_DIR";
     const NAME: &str = "unflushed_rows_of_two_precisions_are_there_after_a_kill";
     if let Ok(dir) = std::env::var(DIR) {
         let db = open_at(std::path::Path::new(&dir));
