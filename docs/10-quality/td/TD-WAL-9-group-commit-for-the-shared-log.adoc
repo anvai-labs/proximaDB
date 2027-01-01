@@ -29,7 +29,8 @@ flush: a flush that fails is an error for every writer in it. A step that needs 
 the truncation, waits in the same queue: after all that arrived before it, and before all that
 arrived after it.
 
-The writers of one flush are answered in the order of the log. A writer gets a turn with its
+A writer returns from the log only when every writer before it in the log has given its turn
+back; the order in which callers then see their answers is not promised. A writer gets a turn with its
 answer (`LogTurn`) and gives it back when it has made the change its write stands for; the writer
 whose request is next in the log gets its answer only then. So a store changes its memory in the
 order of the log: two writes to one node, or to one document, that one flush carries end the same
