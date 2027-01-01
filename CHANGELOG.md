@@ -42,6 +42,10 @@ database stays open and keeps its folder: `close()` returns the collections stil
 package raises them) and can be called again. By reading, the engines
 that flush are still shared by the process and are given no database's catalog (TD-EMB-8).
 
+**Fixed (graph and vector fusion):** a vector or document record whose id is the plain node id (`n1`) and that node are one
+result, under the node's oid (`graph/<graph>/node/n1`). They were two results with one source each. This
+holds for nodes that the traversal reached; other ids come back as they are.
+
 **Known limit:** on an S3-compatible store that does not enforce conditional writes, such
 as Garage v1.1.0, let only one server write to a table. See the supported surface.
 

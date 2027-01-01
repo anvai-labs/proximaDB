@@ -392,6 +392,28 @@ pub(crate) fn normalize_source_keys(
     src
 }
 
+/// A vector or document record may have the plain node id (`n1`) instead of the canonical oid
+/// (`graph/{graph_id}/node/n1`). Such a hit already seeds the traversal as that node
+/// ([`FusionOidKey::seed_node_id`]), so where the traversal reached the node, the hit takes the
+/// node's oid and the two fuse into one item. An id that is no reached node stays as it is.
+pub(crate) fn plain_ids_to_node_oids(
+    mut src: SourceCandidates,
+    graph_id: &str,
+    nodes: &[Node],
+) -> SourceCandidates {
+    for node in nodes {
+        let Some(score) = src.scores.remove(&node.id) else {
+            continue;
+        };
+        let oid = GraphNodeKey::new(graph_id, node.id.clone()).canonical_oid();
+        src.scores
+            .entry(oid)
+            .and_modify(|best| *best = best.max(score))
+            .or_insert(score);
+    }
+    src
+}
+
 /// Whether graph expansion contributes node candidates, edge (relationship) candidates, or both.
 /// Edge-grain carries more relational signal (HELIOS: +6–12% over node-grain); node-grain is the
 /// default sweet spot (D8).
@@ -719,8 +741,15 @@ impl FusionService {
         // 3. Build the graph contribution at the requested grain (D8: edge-grain carries more
         //    relational signal; node-grain is the default). Node and edge `oid`s are disjoint, so
         //    `Both` simply adds two graph sources.
+        let node_grain = matches!(params.grain, GraphGrain::Nodes | GraphGrain::Both);
+        let join_plain_ids = node_grain && params.oid_key == FusionOidKey::Canonical;
+        let vector_source = if join_plain_ids {
+            plain_ids_to_node_oids(vector_source, &scoped_gid, &nodes)
+        } else {
+            vector_source
+        };
         let mut sources = vec![vector_source];
-        if matches!(params.grain, GraphGrain::Nodes | GraphGrain::Both) {
+        if node_grain {
             sources.push(normalize_source_keys(
                 traversal_nodes_to_source(&scoped_gid, &nodes, params.graph_weight),
                 params.oid_key,
@@ -765,7 +794,12 @@ impl FusionService {
                     spec.k.unwrap_or(limit),
                     spec.weight,
                 );
-                sources.push(normalize_source_keys(doc_source, params.oid_key));
+                let doc_source = normalize_source_keys(doc_source, params.oid_key);
+                sources.push(if join_plain_ids {
+                    plain_ids_to_node_oids(doc_source, &scoped_gid, &nodes)
+                } else {
+                    doc_source
+                });
             }
         }
 
@@ -784,7 +818,7 @@ impl FusionService {
         // #485: capture the reached node labels (node-grain only) before fusing, keyed by the same
         // fused oid, so we can attach the graph label to each hit post-fuse without re-touching the
         // node store and without polluting the modality-pure FusedItem.
-        let node_labels = if matches!(params.grain, GraphGrain::Nodes | GraphGrain::Both) {
+        let node_labels = if node_grain {
             node_labels_by_oid(&params.graph_id, &nodes, params.oid_key)
         } else {
             HashMap::new()
@@ -987,6 +1021,40 @@ mod tests {
         assert_eq!(
             fused.source_count, 2,
             "vector + graph hit on the same oid merge"
+        );
+    }
+
+    /// A vector hit with the plain node id and the node that the graph reached are one item. An id
+    /// that is no reached node keeps its name, and a record under both names keeps the better score.
+    #[test]
+    fn a_plain_node_id_fuses_with_its_graph_node() {
+        let nodes = [node("n1"), node("n2"), node("n1")];
+        let hits = [
+            hit("n1", 0.9),
+            hit("solo", 0.8),
+            hit("n2", 0.3),
+            hit("graph/g1/node/n2", 0.6),
+        ];
+        let vector = plain_ids_to_node_oids(vector_hits_to_source(&hits, 1.0), "g1", &nodes);
+        assert_eq!(vector.scores.len(), 3);
+        assert_eq!(vector.scores.get("graph/g1/node/n1"), Some(&0.9));
+        assert_eq!(vector.scores.get("graph/g1/node/n2"), Some(&0.6));
+        assert_eq!(vector.scores.get("solo"), Some(&0.8));
+
+        let graph = traversal_nodes_to_source("g1", &nodes, 1.0);
+        let (items, _stats) = Fuser::new(FusionPolicy::rrf()).fuse(vec![vector, graph], 10);
+        let mut counts: Vec<_> = items
+            .iter()
+            .map(|item| (item.oid.as_str(), item.source_count))
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(
+            counts,
+            vec![
+                ("graph/g1/node/n1", 2),
+                ("graph/g1/node/n2", 2),
+                ("solo", 1)
+            ]
         );
     }
 

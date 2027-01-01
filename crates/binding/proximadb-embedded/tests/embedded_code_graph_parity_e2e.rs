@@ -146,6 +146,61 @@ fn embedded_fusion_search_seeds_and_expands() {
     );
 }
 
+/// Records under the plain node ids (`main`) instead of the canonical oids: each node that the
+/// graph reached comes back once, and a record that is no node keeps its id.
+#[test]
+fn embedded_fusion_search_joins_plain_node_ids() {
+    let graph_id = "codegraph_plain_ids";
+    let db = build_db(graph_id);
+    db.create_collection("plain_vecs", 4, Some("sst"))
+        .expect("create vector collection");
+    db.insert(
+        "plain_vecs",
+        vec!["main".into(), "parse".into(), "solo".into()],
+        vec![
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![0.9, 0.1, 0.0, 0.0],
+            vec![0.8, 0.2, 0.0, 0.0],
+        ],
+        None,
+    )
+    .expect("insert vectors under plain ids");
+
+    for rrf in [true, false] {
+        let (items, _stats) = db
+            .fusion_search(
+                graph_id,
+                "plain_vecs",
+                vec![1.0, 0.0, 0.0, 0.0],
+                1,
+                vec!["CALLS".to_string()],
+                1,
+                10,
+                1.0,
+                1.0,
+                rrf,
+                "nodes",
+                None,
+                None,
+                None,
+            )
+            .expect("embedded fusion_search");
+        let mut found: Vec<(String, usize)> = items
+            .into_iter()
+            .map(|item| (item.oid, item.source_count))
+            .collect();
+        found.sort();
+        let mut want = vec![
+            (canonical_oid(graph_id, "main"), 2),
+            (canonical_oid(graph_id, "parse"), 2),
+            (canonical_oid(graph_id, "io"), 1),
+            ("solo".to_string(), 1),
+        ];
+        want.sort();
+        assert_eq!(found, want, "rrf: {rrf}");
+    }
+}
+
 /// TD-138 document modality over embedded fusion (parity with REST #508): supplying a
 /// `text_query` makes the document source contribute. A document-ONLY oid (not in the vector or
 /// graph) surfacing in the results proves the document modality is live end-to-end; a document
