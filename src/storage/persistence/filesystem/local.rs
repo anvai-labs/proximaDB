@@ -302,6 +302,35 @@ pub(super) fn local_path_identity(url: &str, root: Option<&std::path::Path>) -> 
         .into_owned())
 }
 
+/// Give the synced file `staged` the name `path` if nothing has it. A link does that in one
+/// step. A filesystem that has no links (some network and FUSE mounts and volume drivers)
+/// gets a check and a rename, which only the owner of the directory may do.
+async fn link_as_new(
+    staged: &Path,
+    path: &Path,
+    link: impl AsyncFnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match link(staged, path).await {
+        Ok(()) => fs::remove_file(staged).await,
+        Err(error) if links_are_refused(&error) => {
+            if fs::try_exists(path).await? {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            fs::rename(staged, path).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn links_are_refused(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, Unsupported};
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ENOTSUP) {
+        return true;
+    }
+    matches!(error.kind(), Unsupported | PermissionDenied)
+}
+
 impl LocalFileSystem {
     /// Fill a file under a staging name and rename it to `path`: a reader finds
     /// all of it, or what was there before.
@@ -336,9 +365,10 @@ impl LocalFileSystem {
             if replace {
                 fs::rename(&staged, path).await
             } else {
-                // A link fails where the name is taken, which a rename does not.
-                fs::hard_link(&staged, path).await?;
-                fs::remove_file(&staged).await
+                link_as_new(&staged, path, async |from, to| {
+                    fs::hard_link(from, to).await
+                })
+                .await
             }
         }
         .await;
@@ -361,6 +391,24 @@ impl LocalFileSystem {
             sync_new_entries(path, self.config.root_dir.as_deref(), false).await?;
         }
         Ok(())
+    }
+
+    /// Create the object at `url` whole or not at all, unlike `write_if_absent`, which
+    /// creates the name before its bytes. `AlreadyExists` where the name is taken. For
+    /// the few small objects that stop every later start when they are cut short. The
+    /// caller holds the ownership of the directory: see [`link_as_new`].
+    pub(crate) async fn create_whole(&self, url: &str, data: &[u8]) -> FsResult<()> {
+        let path = PathBuf::from(self.resolve_path(url)?);
+        let data = match &self.encryption_layer {
+            Some(encryption) => encryption.encrypt_file(url, data).map_err(|e| {
+                FilesystemError::Io(std::io::Error::other(format!(
+                    "Encryption failed for {url}: {e}"
+                )))
+            })?,
+            None => data.to_vec(),
+        };
+        self.publish(&path, false, async |staged| fs::write(staged, &data).await)
+            .await
     }
 
     /// Extract path from URL for stateless operations (uses centralized utility)
@@ -1029,15 +1077,6 @@ impl FileSystem for LocalFileSystem {
             data.to_vec()
         };
 
-        // `temp_path` asks for the object to appear whole or not at all.
-        if options.is_some_and(|o| o.temp_path.is_some()) {
-            return self
-                .publish(&resolved_path, false, async |staged| {
-                    fs::write(staged, &data_to_write).await
-                })
-                .await;
-        }
-
         let mut file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -1679,6 +1718,30 @@ mod tests {
         assert!(std::fs::read(path("segment")).unwrap() == content(2));
         let staged = std::fs::read_dir(path("___temp")).unwrap().count();
         assert_eq!(staged, 0, "a staged file is left");
+    }
+
+    /// Where links are refused the staged file is renamed, and a name that is taken
+    /// keeps what it holds.
+    #[tokio::test]
+    async fn without_links_a_new_object_is_renamed_into_a_free_name_only() {
+        let dir = TempDir::new().unwrap();
+        let (staged, path) = (dir.path().join("staged"), dir.path().join("object"));
+        let refused = |kind: std::io::ErrorKind| async move |_: &Path, _: &Path| Err(kind.into());
+        for kind in [
+            std::io::ErrorKind::Unsupported,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&staged, "first").unwrap();
+            link_as_new(&staged, &path, refused(kind)).await.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"first");
+            assert!(!staged.exists());
+
+            std::fs::write(&staged, "second").unwrap();
+            let taken = link_as_new(&staged, &path, refused(kind)).await;
+            assert_eq!(taken.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        }
     }
 
     /// ADR-030 / TD-158: the leaf `read_range` feeds the per-query I/O accumulator.

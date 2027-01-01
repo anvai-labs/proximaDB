@@ -8,7 +8,9 @@
 
 use anyhow::{Context as _, Result};
 
-use crate::storage::persistence::filesystem::{FileOptions, FilesystemError, FilesystemFactory};
+use crate::storage::persistence::filesystem::{
+    FileOptions, FilesystemError, FilesystemFactory, local::LocalFileSystem,
+};
 
 /// The object that holds the id, below the catalog's location.
 const OWNER_FILE: &str = "manifest-owner.id";
@@ -38,16 +40,22 @@ pub(super) async fn owner_of(
         Err(error) => return Err(error).with_context(|| format!("cannot read {url}")),
     }
     let id = uuid::Uuid::new_v4().to_string();
-    // A half-written id would stop every later start: it appears whole or not at all.
-    let options = FileOptions {
-        create_dirs: true,
-        temp_path: Some(format!("{url}.tmp")),
-        ..Default::default()
+    let line = format!("{id}\n");
+    // A half-written id would stop every later start, so it appears whole or not at all:
+    // by a link on a local disk, while an object store's create is whole by itself.
+    let made = match store.as_any().downcast_ref::<LocalFileSystem>() {
+        Some(local) => local.create_whole(&url, line.as_bytes()).await,
+        None => {
+            let options = FileOptions {
+                create_dirs: true,
+                ..Default::default()
+            };
+            store
+                .write_if_absent(&url, line.as_bytes(), Some(options))
+                .await
+        }
     };
-    match store
-        .write_if_absent(&url, format!("{id}\n").as_bytes(), Some(options))
-        .await
-    {
+    match made {
         Ok(()) | Err(FilesystemError::AlreadyExists(_)) => {}
         Err(error) => return Err(error).with_context(|| format!("cannot write {url}")),
     }

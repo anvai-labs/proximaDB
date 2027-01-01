@@ -47,10 +47,6 @@ The first "Wanted" holds with a change: an unset path is `{first storage locatio
 
 No reader for a manifest at the former place: this release refuses every older data directory.
 
-== Remaining
-
-* A copied data directory has the same id, and its entries name the original's storage: a server
-  on the copy, beside the original, can replay and delete the original's log files. The operations
-  page says never to run two copies. Older than this entry.
-* Changing `global_manifest_url` and the local WAL directory in one restart leaves the former log
-  files unread (a warning line says so).
+A copied data directory is another matter: TD-WAL-10. Changing `global_manifest_url` and the
+local WAL directory in one restart leaves the former log files unread; the start warns, and the
+operations page says to stop cleanly first.

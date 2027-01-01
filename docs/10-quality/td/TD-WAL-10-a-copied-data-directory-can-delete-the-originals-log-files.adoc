@@ -1,0 +1,26 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-WAL-10: A copied data directory can delete the original's log files
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2027-01-01).
+| Priority | **MEDIUM**: it needs a copy of a data directory served beside the original.
+| Component | `src/storage/persistence/write_ahead_log/recovery_manager.rs` (`wal_candidate_bases`, log file removal after replay).
+| Relates to | TD-WAL-8.
+|===
+
+== Problem
+
+A copy has the original's catalog, id and manifest entries, and the entries name the original's
+storage. Recovery lists every folder an entry names, replays the files it finds there and
+removes them. So a server on the copy, started while the original's log holds unflushed files,
+can replay them into the copy and delete them. By reading; not run. Older than TD-WAL-8.
+
+The operations page says to move or restore a data directory and never to run two copies.
+
+== Wanted
+
+A start does not remove a log file outside its own configured storage and log folders without
+being told to. A test runs an original and a copy.
