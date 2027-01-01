@@ -389,3 +389,236 @@ async fn a_column_reference_binds_by_all_of_its_parts() {
         assert_eq!(rest, (200, serde_json::json!([{ "id": 1 }])), "{sql}");
     }
 }
+
+/// `TRUNCATE` empties the table its name means, quotes included, and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn truncate_empties_the_table_that_is_named() {
+    let server = TestPgServer::start().await.expect("server");
+    let client = server.connect().await.expect("connect");
+    let tables = [
+        r#""Shop".solo"#,
+        r#""Shop.solo""#,
+        "a",
+        "b",
+        r#""a,b""#,
+        r#""Only""#,
+        r#""Shop"."Orders""#,
+    ];
+    let schema = [r#"CREATE SCHEMA "Shop""#.to_string()];
+    let creates = tables.map(|t| format!("CREATE TABLE {t} (id INT PRIMARY KEY)"));
+    let inserts = tables.map(|t| format!("INSERT INTO {t} VALUES (1)"));
+    for sql in schema.iter().chain(&creates).chain(&inserts) {
+        client.simple_query(sql).await.expect(sql);
+    }
+    // The statement, its answer, and the tables that are empty afterwards.
+    let steps: [(&str, Option<&str>, &[&str]); 7] = [
+        (r#"TRUNCATE "Shop.solo""#, None, &[r#""Shop.solo""#]),
+        (r#"TRUNCATE "a,b""#, None, &[r#""a,b""#]),
+        (r#"TRUNCATE "only""#, Some("ERROR 42P01"), &[]),
+        (r#"TRUNCATE "Shop"."Orders""#, None, &[r#""Shop"."Orders""#]),
+        ("TRUNCATE a, nosuch", Some("ERROR 42P01"), &[]),
+        ("TRUNCATE a,", Some("ERROR 42601"), &[]),
+        (
+            "TRUNCATE TABLE ONLY a, b RESTART IDENTITY CASCADE",
+            None,
+            &["a", "b"],
+        ),
+    ];
+    let mut empty = std::collections::BTreeSet::new();
+    let mut wrong = Vec::new();
+    for (sql, refused, emptied) in steps {
+        let got = answer(&client, sql).await.err();
+        if got.as_deref() != refused {
+            wrong.push(format!("{sql}: answered {got:?}"));
+        }
+        empty.extend(emptied.iter().copied());
+        for table in tables {
+            let rows = answer(&client, &format!("SELECT id FROM {table}")).await;
+            let found = rows.map(|rows| rows.map_or(0, |rows| rows.len()));
+            let expected = Ok(usize::from(!empty.contains(table)));
+            if found != expected {
+                wrong.push(format!("after {sql}: {table} holds {found:?}"));
+                empty.insert(table);
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// A reference means one column of one table, everywhere it stands. The expected answers
+/// are PostgreSQL 19's; a success must be that answer, on pgwire and on REST SQL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reference_never_answers_another_column() {
+    let server = TestPgServer::start().await.expect("server");
+    let client = server.connect().await.expect("connect");
+    for sql in [
+        "CREATE TABLE a (id INT PRIMARY KEY, k INT, n INT)",
+        "CREATE TABLE b (id INT PRIMARY KEY, k INT, name TEXT)",
+        "INSERT INTO a VALUES (1,1,30),(2,2,20),(3,3,10)",
+        "INSERT INTO b VALUES (1,3,'b1'),(2,2,'b2'),(3,1,'b3')",
+    ] {
+        client.simple_query(sql).await.expect(sql);
+    }
+    let (http, rest) = server.rest_client().expect("REST client");
+    // The rows of a success, in their order, each as its values joined with `|`.
+    let over_rest = |sql: &'static str| {
+        let request = http
+            .post(format!("{rest}/api/v2/sql"))
+            .header("x-tenant-id", "proximadb")
+            .json(&serde_json::json!({ "query": sql }));
+        async move {
+            let answer = request.send().await.expect("REST");
+            if !answer.status().is_success() {
+                return None;
+            }
+            let body: serde_json::Value = answer.json().await.unwrap_or_default();
+            let rows = body["rows"].as_array().cloned().unwrap_or_default();
+            let text = |value: &serde_json::Value| match value {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            Some(
+                rows.iter()
+                    .map(|row| match row.as_object() {
+                        Some(row) => row.values().map(text).collect::<Vec<_>>().join("|"),
+                        None => text(row),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
+    const REFUSES: Option<&[&str]> = None;
+    // Whether a server may refuse a statement PostgreSQL answers: a sort by a column
+    // that is not in the output is not built.
+    const DECLINES: bool = true;
+    let cases: [(&str, Option<&[&str]>, bool); 19] = [
+        (
+            "SELECT a.id, b.name FROM a JOIN b ON a.k = b.k ORDER BY b.id LIMIT 1",
+            Some(&["3|b1"]),
+            DECLINES,
+        ),
+        (
+            "SELECT a.n AS id FROM a ORDER BY a.id",
+            Some(&["30", "20", "10"]),
+            DECLINES,
+        ),
+        (
+            "SELECT a.id FROM a ORDER BY a.id DESC",
+            Some(&["3", "2", "1"]),
+            false,
+        ),
+        (
+            "SELECT a.id AS x FROM a ORDER BY a.id DESC",
+            Some(&["3", "2", "1"]),
+            false,
+        ),
+        (
+            "SELECT id FROM a ORDER BY public.a.id DESC",
+            Some(&["3", "2", "1"]),
+            false,
+        ),
+        (
+            "SELECT a.n AS id FROM a ORDER BY id",
+            Some(&["10", "20", "30"]),
+            false,
+        ),
+        (
+            "SELECT id FROM (SELECT a.id, b.id FROM a JOIN b ON a.k = b.k) x",
+            REFUSES,
+            false,
+        ),
+        (
+            "SELECT x.id FROM (SELECT a.id, b.id FROM a JOIN b ON a.k = b.k) x",
+            REFUSES,
+            false,
+        ),
+        (
+            "SELECT count(*) FROM (SELECT a.id, b.id FROM a JOIN b ON a.k = b.k) x WHERE id = 1",
+            REFUSES,
+            false,
+        ),
+        (
+            "SELECT count(*) FROM (SELECT a.id, b.id FROM a JOIN b ON a.k = b.k) x GROUP BY id",
+            REFUSES,
+            false,
+        ),
+        (
+            "SELECT id, name FROM (SELECT a.id, b.name FROM a JOIN b ON a.k = b.k) x ORDER BY id",
+            Some(&["1|b3", "2|b2", "3|b1"]),
+            false,
+        ),
+        (
+            "DELETE FROM a WHERE id = 1 RETURNING a.nosuch.id",
+            REFUSES,
+            false,
+        ),
+        (
+            "DELETE FROM a WHERE id = 1 RETURNING nosuch.a.id",
+            REFUSES,
+            false,
+        ),
+        (
+            "DELETE FROM a WHERE id = 1 RETURNING nosuch.a.*",
+            REFUSES,
+            false,
+        ),
+        (
+            r#"UPDATE a SET n = 31 WHERE id = 1 RETURNING "A".id"#,
+            REFUSES,
+            false,
+        ),
+        (
+            "DELETE FROM a AS x WHERE id = 1 RETURNING a.id",
+            REFUSES,
+            false,
+        ),
+        (
+            "UPDATE a SET n = 31 WHERE id = 1 RETURNING a.id, public.a.n",
+            Some(&["1|31"]),
+            false,
+        ),
+        (
+            "UPDATE a SET n = 32 WHERE id = 1 RETURNING public.a.*",
+            Some(&["1|1|32"]),
+            false,
+        ),
+        (
+            "UPDATE a AS x SET n = 33 WHERE id = 1 RETURNING x.n",
+            Some(&["33"]),
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, postgres, declines) in cases {
+        let expected = postgres.map(|rows| rows.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+        let pgwire = client.simple_query(sql).await.ok().map(|messages| {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    SimpleQueryMessage::Row(row) => Some(
+                        (0..row.len())
+                            .map(|cell| row.get(cell).unwrap_or("null"))
+                            .collect::<Vec<_>>()
+                            .join("|"),
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        for (surface, got) in [("pgwire", pgwire), ("REST", over_rest(sql).await)] {
+            if got != expected && !(got.is_none() && declines) {
+                wrong.push(format!("{surface} {sql}: {got:?}"));
+            }
+        }
+        let kept = answer(&client, "SELECT id FROM a").await;
+        let kept = kept.map(|rows| rows.map_or(0, |rows| rows.len()));
+        if kept != Ok(3) {
+            wrong.push(format!("after {sql}: a holds {kept:?}"));
+            client
+                .simple_query("INSERT INTO a VALUES (1,1,30)")
+                .await
+                .expect("the row back");
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
