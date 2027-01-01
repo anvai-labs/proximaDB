@@ -5707,6 +5707,52 @@ mod tests {
         crate::storage::engines::sst::retirement_ledger::mark_drained(&retired);
     }
 
+    /// A lookup by id decodes only the segments whose id map holds the id (item 28).
+    /// The rows of the other segment are destroyed here and its id map is not, so a
+    /// lookup that decodes it fails.
+    #[tokio::test]
+    async fn a_lookup_by_id_decodes_only_a_segment_that_holds_the_id() {
+        let cid = "key_read";
+        let (engine, collection) = file_backed_test_engine(cid, 768, Some("pax")).await;
+        let records = legacy_rotation_records(800, 768, 7);
+        let (first, second) = records.split_at(400);
+        flush_into(&engine, cid, &collection, first.to_vec()).await;
+        let other = flushed_segments(&collection)[0].clone();
+        flush_into(&engine, cid, &collection, second.to_vec()).await;
+        let mut bytes = std::fs::read(&other).expect("segment");
+        assert!(
+            bytes.len() > 1 << 20,
+            "not read whole on sight: {}",
+            bytes.len()
+        );
+        bytes[..64 * 1024].fill(0);
+        std::fs::write(&other, bytes).expect("overwrite");
+        forget_flushed_copy(&engine, &other);
+
+        let assignment = collection.storage_assignment.as_ref();
+        let identity =
+            crate::storage::trait_components::path_resolver::typed_identity_from_storage_assignment(
+                assignment,
+            );
+        let base = &assignment.expect("storage assignment").base_location;
+        let lookup = |id: String| {
+            let ids = [id];
+            let (engine, identity) = (&engine, identity.clone());
+            async move { engine.point_lookup(cid, base, &ids, identity).await }
+        };
+        let found = lookup(second[5].oid.clone()).await.expect("lookup");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].oid, second[5].oid);
+        assert!(
+            lookup("nowhere".to_string())
+                .await
+                .expect("lookup")
+                .is_empty()
+        );
+        // The segment that does hold the id is read, and its damage is not hidden.
+        assert!(lookup(first[5].oid.clone()).await.is_err());
+    }
+
     /// A lookup by id whose segments are replaced between its listing and its
     /// first read. Every request takes 100 ms, so 150 ms is between the two.
     #[tokio::test]

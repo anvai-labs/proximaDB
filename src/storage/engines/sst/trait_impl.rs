@@ -21,6 +21,7 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::StreamExt as _;
 use std::collections::HashMap;
 use tracing::info;
 
@@ -32,6 +33,95 @@ use crate::storage::traits::{
     CompactionParameters, CompactionResult, FlushParameters, FlushResult, StorageFormatStrategy,
     StorageQueryContext, UnifiedStorageFormat,
 };
+
+/// How many segments a lookup by id asks for their id maps at once.
+const SEGMENT_PROBES_AT_ONCE: usize = 8;
+
+impl SstEngine {
+    /// The published segment files under `storage_url`, each with its size in bytes.
+    async fn published_segments(&self, storage_url: &str) -> Result<Vec<(String, u64)>> {
+        let fs = self.filesystem().get_filesystem(storage_url)?;
+
+        // A listing failure must not read as "this collection is empty". Discarding
+        // the error here made an unreadable segment directory indistinguishable from
+        // a genuinely empty one, and every caller of this function — scan, and the
+        // TD-112 AXIS rebuild — would then report zero rows with no signal at all.
+        // That silence is expensive: it is usable as a false durability oracle, which
+        // is exactly how it was hit (anvai-labs/proximaDB#1524). Only a directory
+        // that does not exist is empty: nothing has been flushed yet.
+        let mut files = Vec::new();
+        let entries =
+            crate::storage::common::segment_read::list_segments(fs.as_ref(), storage_url).await?;
+        for entry in &entries {
+            if crate::storage::common::compaction_orchestrator::StagingDetector
+                .is_published_entry(storage_url, entry)
+                && (entry.url.ends_with(".sst")
+                    || entry.url.ends_with(".proximablock")
+                    || entry.url.ends_with(".pax"))
+            {
+                files.push((entry.url.clone(), entry.metadata.size));
+            }
+        }
+        tracing::debug!(
+            "sst.read_all_records: {} listed {} entries, {} segment files",
+            storage_url,
+            entries.len(),
+            files.len()
+        );
+        Ok(files)
+    }
+
+    /// Every record of `files`, which are segments under `storage_url`.
+    async fn read_segments(
+        &self,
+        collection_id: &str,
+        storage_url: &str,
+        files: &[String],
+    ) -> Result<Vec<proximadb_records::ProximaRecord>> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let fs = self.filesystem().get_filesystem(storage_url)?;
+        let reader = super::sst_reader::UnifiedSSTReader::for_compaction(
+            self.filesystem().clone(),
+            collection_id.to_string(),
+        )?;
+        let mut all = Vec::new();
+        for file in files {
+            if file.ends_with(".pax") {
+                // M1-1b (ADR-049): PAX segments decode via the mixed-format reader
+                // (`read_segment_records`, magic-detected) — the ProximaBlocks
+                // compaction reader (`read_batch`) cannot decode `.pax`. This is
+                // the path TD-112 AXIS-rebuild-from-SST uses, so it must read
+                // `.pax` or the index stays empty after a loss.
+                //
+                // TD-TIER-1 SC4: routed through the resident seam — a
+                // PERFORMANCE grant's pinned copy serves this whole-object read
+                // with zero GETs (this is the point-lookup / scan path: every
+                // get-by-id and list funnels through here).
+                let bytes = fs
+                    .read_resident(file)
+                    .await
+                    .with_context(|| format!("read_all_records: read pax {file}"))?;
+                all.extend(
+                    crate::storage::engines::sst::segment_format::read_segment_records(
+                        &bytes,
+                        &[],
+                        &[],
+                        None,
+                    )
+                    .map_err(|error| {
+                        anyhow::anyhow!("read_all_records: decode pax {file}: {error:#}")
+                    })?,
+                );
+            } else {
+                all.extend(reader.read_batch(file).await?);
+            }
+        }
+        Ok(all)
+    }
+}
 
 #[async_trait]
 impl UnifiedStorageFormat for SstEngine {
@@ -462,10 +552,9 @@ impl UnifiedStorageFormat for SstEngine {
         self.search_vectors_unified(ctx).await
     }
 
-    /// ADR-031 + point-lookup: batch ID-based record retrieval. One
-    /// `read_all_records` scan + ID filter (vs N stub `vector_by_id` calls
-    /// that each returned `None`). Uses the typed data path when identity is
-    /// present (Phase 4d).
+    /// ADR-031 + point-lookup: batch ID-based record retrieval. Reads the segments
+    /// that may hold one of the ids and keeps the records with those ids. Uses the
+    /// typed data path when identity is present (Phase 4d).
     async fn point_lookup(
         &self,
         collection_id: &str,
@@ -484,13 +573,23 @@ impl UnifiedStorageFormat for SstEngine {
 
         let data_path =
             collection_data_path_typed(base_path, collection_id, typed_path_identity(identity));
-        let all_records = crate::storage::common::segment_read::retry_missing_segment(|| {
-            self.read_all_records(collection_id, Some(&data_path))
+        let records = crate::storage::common::segment_read::retry_missing_segment(|| async {
+            let segments = self.published_segments(&data_path).await?;
+            let holding: Vec<String> = futures::stream::iter(segments)
+                .map(|(url, size)| async move {
+                    self.may_hold_any(&url, size, ids).await.then_some(url)
+                })
+                .buffered(SEGMENT_PROBES_AT_ONCE)
+                .filter_map(futures::future::ready)
+                .collect()
+                .await;
+            self.read_segments(collection_id, &data_path, &holding)
+                .await
         })
         .await?;
 
         let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
-        Ok(all_records
+        Ok(records
             .into_iter()
             .filter(|r| id_set.contains(r.oid.as_str()))
             .collect())
@@ -555,75 +654,13 @@ impl UnifiedStorageFormat for SstEngine {
         let Some(storage_url) = storage_url else {
             return Ok(Vec::new());
         };
-        let fs = self.filesystem().get_filesystem(storage_url)?;
-
-        // A listing failure must not read as "this collection is empty". Discarding
-        // the error here made an unreadable segment directory indistinguishable from
-        // a genuinely empty one, and every caller of this function — scan, and the
-        // TD-112 AXIS rebuild — would then report zero rows with no signal at all.
-        // That silence is expensive: it is usable as a false durability oracle, which
-        // is exactly how it was hit (anvai-labs/proximaDB#1524). Only a directory
-        // that does not exist is empty: nothing has been flushed yet.
-        let mut files = Vec::new();
-        let entries =
-            crate::storage::common::segment_read::list_segments(fs.as_ref(), storage_url).await?;
-        for entry in &entries {
-            if crate::storage::common::compaction_orchestrator::StagingDetector
-                .is_published_entry(storage_url, entry)
-                && (entry.url.ends_with(".sst")
-                    || entry.url.ends_with(".proximablock")
-                    || entry.url.ends_with(".pax"))
-            {
-                files.push(entry.url.clone());
-            }
-        }
-        tracing::debug!(
-            "sst.read_all_records: {} listed {} entries, {} segment files",
-            storage_url,
-            entries.len(),
-            files.len()
-        );
-        if files.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let reader = super::sst_reader::UnifiedSSTReader::for_compaction(
-            self.filesystem().clone(),
-            collection_id.to_string(),
-        )?;
-        let mut all = Vec::new();
-        for file in &files {
-            if file.ends_with(".pax") {
-                // M1-1b (ADR-049): PAX segments decode via the mixed-format reader
-                // (`read_segment_records`, magic-detected) — the ProximaBlocks
-                // compaction reader (`read_batch`) cannot decode `.pax`. This is
-                // the path TD-112 AXIS-rebuild-from-SST uses, so it must read
-                // `.pax` or the index stays empty after a loss.
-                //
-                // TD-TIER-1 SC4: routed through the resident seam — a
-                // PERFORMANCE grant's pinned copy serves this whole-object read
-                // with zero GETs (this is the point-lookup / scan path: every
-                // get-by-id and list funnels through here).
-                let bytes = fs
-                    .read_resident(file)
-                    .await
-                    .with_context(|| format!("read_all_records: read pax {file}"))?;
-                all.extend(
-                    crate::storage::engines::sst::segment_format::read_segment_records(
-                        &bytes,
-                        &[],
-                        &[],
-                        None,
-                    )
-                    .map_err(|error| {
-                        anyhow::anyhow!("read_all_records: decode pax {file}: {error:#}")
-                    })?,
-                );
-            } else {
-                all.extend(reader.read_batch(file).await?);
-            }
-        }
-        Ok(all)
+        let files: Vec<String> = self
+            .published_segments(storage_url)
+            .await?
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect();
+        self.read_segments(collection_id, storage_url, &files).await
     }
 
     /// Collect engine metrics

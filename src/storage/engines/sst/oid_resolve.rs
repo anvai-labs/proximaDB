@@ -49,7 +49,36 @@ pub(crate) fn normalize_segment_path(path: &str) -> String {
     collapsed
 }
 
+/// A segment up to this size is decoded without asking for its id map: loading the map
+/// takes three ranged reads, and reading the whole segment takes one.
+const READ_WHOLE_BYTES: u64 = 1 << 20;
+
 impl super::core::SstEngine {
+    /// Whether the segment at `path`, of `size` bytes, may hold one of `ids`. `false`
+    /// only when its id map says that it holds none. Without a usable map the answer is
+    /// yes, and the read of the segment reports what is wrong with it.
+    pub(crate) async fn may_hold_any(&self, path: &str, size: u64, ids: &[String]) -> bool {
+        if !path.ends_with(".pax") {
+            return true;
+        }
+        let cache = self.oid_resolver_cache.as_ref();
+        let cached = cache.and_then(|cache| cache.get(path));
+        let loaded = match (cached, cache) {
+            (Some(resolver), _) => Ok(Some(resolver)),
+            (None, _) if size <= READ_WHOLE_BYTES => return true,
+            (None, Some(cache)) => self.get_or_load_resolver(path, cache).await,
+            (None, None) => self.read_resolver(path).await,
+        };
+        match loaded {
+            Ok(Some(resolver)) => ids.iter().any(|id| resolver.position_of(id).is_some()),
+            Ok(None) => true,
+            Err(error) => {
+                tracing::debug!("{path}: no id map, reading the segment: {error:#}");
+                true
+            }
+        }
+    }
+
     /// Snapshot all currently published `.pax` segment URLs for `collection_id`.
     ///
     /// TD-DELVEC-2 Step 1: write paths call this BEFORE appending to the WAL so
