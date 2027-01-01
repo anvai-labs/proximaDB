@@ -1059,6 +1059,25 @@ mod tests {
         .unwrap_or_else(|_| panic!("{count} messages were not set aside"))
     }
 
+    fn drainer(queue: &Arc<QueueClient>, sink: Arc<RecordingSink>) -> EmbeddingDrainer {
+        EmbeddingDrainer::new(
+            queue.clone(),
+            proximadb_embedding::EmbeddingService::global(),
+            sink,
+            EmbeddingDrainerConfig::default(),
+        )
+    }
+
+    async fn written(sink: &RecordingSink) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while sink.calls.lock().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a row was written");
+    }
+
     async fn stop(handle: JoinHandle<anyhow::Result<()>>, shutdown: oneshot::Sender<()>) {
         let _ = shutdown.send(());
         tokio::time::timeout(Duration::from_secs(5), handle)
@@ -1323,40 +1342,12 @@ mod tests {
             let queue = QueueClient::open(queue_cfg(tmp.path()))
                 .await
                 .expect("queue open");
-            let route = EmbedRoute::Byo {
-                url: start_byo_test_endpoint(vec![vec![0.1, 0.2, 0.3]]),
-                auth: ByoAuth::None,
-                declared_dim: 3,
-                declared_precision: proximadb_records::EmbeddingScalarType::Fp32,
-                batch_size: 8,
-                timeout_ms: 1_000,
-            };
-            proximadb_embedding::EmbeddingService::global()
-                .update_tenant_route(tenant, route.clone());
-            let payload = EmbedIngestPayload {
-                target_collection: "target".to_string(),
-                tenant_id: tenant.to_string(),
-                embedding_route_identity: (&route).into(),
-                expected_dimension: 3,
-                records: vec![EmbedIngestRecord {
-                    oid: "doc-1".to_string(),
-                    text: "must remain recoverable".to_string(),
-                    metadata: HashMap::new(),
-                }],
-            };
-            let receipt = queue
-                .producer()
-                .send(Message::new(
-                    EMBED_INGEST_TOPIC,
-                    tenant,
-                    serde_json::to_vec(&payload).expect("serialize payload"),
-                ))
-                .await
-                .expect("send");
+            let url = start_byo_test_endpoint(vec![vec![0.1, 0.2, 0.3]]);
+            let partition = send_record(&queue, tenant, url).await;
             Self {
                 _tmp: tmp,
                 queue,
-                partition: receipt.partition,
+                partition,
             }
         }
 
@@ -1392,10 +1383,22 @@ mod tests {
         }
     }
 
-    /// Answers "not now" to the first `refusals` batches it is given.
+    /// Takes the first `takes` batches it is given, answers "not now" to the next
+    /// `refusals`, and takes the rest.
     struct BusySink {
+        takes: usize,
         refusals: usize,
         calls: AtomicUsize,
+    }
+
+    impl BusySink {
+        fn new(takes: usize, refusals: usize) -> Arc<Self> {
+            Arc::new(Self {
+                takes,
+                refusals,
+                calls: AtomicUsize::new(0),
+            })
+        }
     }
 
     #[async_trait]
@@ -1406,7 +1409,8 @@ mod tests {
             _tenant_id: &str,
             _records: Vec<EmbeddedRecord>,
         ) -> anyhow::Result<()> {
-            if self.calls.fetch_add(1, Ordering::SeqCst) < self.refusals {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call >= self.takes && call - self.takes < self.refusals {
                 return Err(RetryableRefusal("injected backpressure".to_string()).into());
             }
             Ok(())
@@ -1431,18 +1435,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_batch_refused_for_now_is_tried_again_and_acknowledged_once() {
         let queued = QueuedRecord::for_tenant("tenant-busy-once").await;
-        let sink = Arc::new(BusySink {
-            refusals: 1,
-            calls: AtomicUsize::new(0),
-        });
+        let sink = BusySink::new(0, 1);
         let (handle, shutdown) = queued.drain_into(sink.clone());
 
         called(&sink, 2).await;
-        let _ = shutdown.send(());
-        handle
-            .await
-            .expect("drainer task join")
-            .expect("the drainer stays up and stops cleanly");
+        stop(handle, shutdown).await;
 
         assert_eq!(sink.calls.load(Ordering::SeqCst), 2);
         assert_eq!(queued.delivered_again().await, 0, "acknowledged");
@@ -1452,19 +1449,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_shutdown_ends_the_tries_and_the_message_is_delivered_again() {
         let queued = QueuedRecord::for_tenant("tenant-busy-always").await;
-        let sink = Arc::new(BusySink {
-            refusals: usize::MAX,
-            calls: AtomicUsize::new(0),
-        });
+        let sink = BusySink::new(0, usize::MAX);
         let (handle, shutdown) = queued.drain_into(sink.clone());
 
         called(&sink, 2).await;
-        let _ = shutdown.send(());
-        tokio::time::timeout(Duration::from_secs(3), handle)
-            .await
-            .expect("a shutdown ends the tries")
-            .expect("drainer task join")
-            .expect("clean drainer shutdown");
+        stop(handle, shutdown).await;
 
         assert_eq!(queued.delivered_again().await, 1, "not acknowledged");
         queued.queue.shutdown().await.expect("queue shutdown");
@@ -1523,21 +1512,9 @@ mod tests {
         let url = byo_endpoint_answering(&[503, 429, 200]);
         let partition = send_record(&queue, "tenant-later", url).await;
         let sink = Arc::new(RecordingSink::default());
-        let (handle, shutdown) = EmbeddingDrainer::new(
-            queue.clone(),
-            proximadb_embedding::EmbeddingService::global(),
-            sink.clone(),
-            EmbeddingDrainerConfig::default(),
-        )
-        .start(vec![partition]);
+        let (handle, shutdown) = drainer(&queue, sink.clone()).start(vec![partition]);
 
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while sink.calls.lock().await.is_empty() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the row was written");
+        written(&sink).await;
         stop(handle, shutdown).await;
         queue.shutdown().await.expect("queue shutdown");
     }
@@ -1562,49 +1539,18 @@ mod tests {
                 .expect("a tenant of the partition");
             send_record(&queue, &next, byo_endpoint_answering(&[200])).await;
             let sink = Arc::new(RecordingSink::default());
-            let mut drainer = EmbeddingDrainer::new(
-                queue.clone(),
-                proximadb_embedding::EmbeddingService::global(),
-                sink.clone(),
-                EmbeddingDrainerConfig::default(),
-            );
+            let mut drainer = drainer(&queue, sink.clone());
             drainer.endpoint_retry_for = retry_for;
             let (handle, shutdown) = drainer.start(vec![first]);
 
             let aside = set_aside(&queue, 1).await;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while sink.calls.lock().await.is_empty() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("the next tenant's row was written");
+            written(&sink).await;
             stop(handle, shutdown).await;
 
             assert_eq!(aside.len(), 1, "{statuses:?}");
             assert_eq!(aside[0].tenant_id, failing, "{statuses:?}");
             assert_eq!(sink.calls.lock().await[0].1, next, "{statuses:?}");
             queue.shutdown().await.expect("queue shutdown");
-        }
-    }
-
-    /// Takes the first batch and refuses every later one for now.
-    struct OneThenBusySink {
-        calls: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl DrainerInsertSink for OneThenBusySink {
-        async fn insert(
-            &self,
-            _target_collection: &str,
-            _tenant_id: &str,
-            _records: Vec<EmbeddedRecord>,
-        ) -> anyhow::Result<()> {
-            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Ok(());
-            }
-            Err(RetryableRefusal("injected backpressure".to_string()).into())
         }
     }
 
@@ -1624,18 +1570,10 @@ mod tests {
             queue,
             partition,
         };
-        let sink = Arc::new(OneThenBusySink {
-            calls: AtomicUsize::new(0),
-        });
+        let sink = BusySink::new(1, usize::MAX);
         let (handle, shutdown) = queued.drain_into(sink.clone());
 
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while sink.calls.load(Ordering::SeqCst) < 3 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the second message is tried again");
+        called(&sink, 3).await;
         stop(handle, shutdown).await;
 
         assert_eq!(queued.delivered_again().await, 1, "only the second");
