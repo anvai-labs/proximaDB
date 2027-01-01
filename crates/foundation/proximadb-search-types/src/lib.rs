@@ -26,3 +26,4 @@ pub mod sql_value_filter;
 pub mod top_k_limit;
 
 pub use predicate_shortfall::PredicateShortfall;
+pub use proximadb_filter_expression::FilterExpression;

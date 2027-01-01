@@ -3,9 +3,9 @@
 //! This module provides types used by storage engines during query execution,
 //! including row-level security predicates, search parameters, and metadata.
 
-use proximadb_filter_expression::FilterExpression;
 use proximadb_proto::proximadb_v1::{Collection, CollectionConfig};
 pub use proximadb_quantization_types::QuantizationType;
+use proximadb_search_types::FilterExpression;
 use proximadb_search_types::block_prune::BlockPruneMode;
 use proximadb_search_types::sql_value_filter::{
     FilterContext, evaluate_filter_on_record, evaluate_filter_proxima_type_strict,
