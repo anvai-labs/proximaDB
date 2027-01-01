@@ -36,7 +36,8 @@ lookup is removed and this entry closes with it.
 A lookup by id asks each segment's id map before decoding it. A cold segment above 1 MiB costs two requests, one for the
 end of the file (the footer) and one for the map, because the map lies between the vector regions and the row blocks.
 Measured on local disk with segments of 1.6 MB, 100 segments, first lookup: 200 requests and 6.9 MB, where the full read
-took 100 requests and 162 MB; later lookups: none for an id that no segment holds, one for an id that one holds. Past the
+took 100 requests and 162 MB; later lookups: none for an id that no segment holds, one for an id that one holds. With a delay added to every request and 100 segments, a
+first lookup took 1.0-1.1 s at 30 ms (full read 3.7-4.0 s) and 2.8-2.9 s at 100 ms (full read 10.9-11.1 s). Past the
 cache's budget the map of a segment that holds the id is read again, two requests, each time it has made room.
 
 *Debt:* write the map beside the footer, so that one read gets both (a format change, ADR-108).
