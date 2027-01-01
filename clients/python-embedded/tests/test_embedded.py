@@ -3,6 +3,8 @@
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -18,6 +20,82 @@ from proximadb_embedded import (
     insert_arrow,
     insert_pandas,
 )
+
+
+class _Ticker:
+    """A second thread that counts while the interpreter lets it run."""
+
+    def __init__(self):
+        self.count, self._stop = 0, threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        while not self._stop.is_set():
+            self.count += 1
+            time.sleep(0.001)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self._stop.set()
+        self._thread.join()
+
+    def during(self, call):
+        """How often the other thread ran during the call, and what the call returned."""
+        before = self.count
+        result = call()
+        return self.count - before, result
+
+
+class TestOtherThreadsRun:
+    """A long call must not stop every other thread of the program."""
+
+    # With the interpreter lock held for the whole call, the other thread runs once or twice.
+    AT_LEAST = 5
+
+    def test_open_flush_and_close_release_the_interpreter_lock(self):
+        rows, dim = 3000, 64
+
+        def insert(db, prefix):
+            vectors = np.random.rand(rows, dim).astype(np.float32).tolist()
+            db.insert("vectors", [f"{prefix}{i}" for i in range(rows)], vectors)
+
+        with tempfile.TemporaryDirectory() as tmpdir, _Ticker() as ticker:
+            ticks = {}
+            ticks["open"], db = ticker.during(lambda: ProximaDB(data_dirs=tmpdir))
+            db.create_collection("vectors", dim)
+            insert(db, "a")
+            ticks["flush"], _ = ticker.during(db.flush)
+            insert(db, "b")
+            ticks["close"], _ = ticker.during(db.close)
+            assert all(n >= self.AT_LEAST for n in ticks.values()), ticks
+
+    def test_calls_beside_a_close_end(self):
+        """Neither thread may wait for the other: the calls work, or say that it is closed."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = ProximaDB(data_dirs=tmpdir)
+            db.create_collection("vectors", 4)
+            started, ended = threading.Event(), []
+
+            def use():
+                try:
+                    while True:
+                        db.list_collections()
+                        started.set()
+                except RuntimeError as error:
+                    ended.append(str(error))
+
+            users = [threading.Thread(target=use, daemon=True) for _ in range(4)]
+            for user in users:
+                user.start()
+            assert started.wait(30)
+            db.close()
+            for user in users:
+                user.join(30)
+            assert len(ended) == 4, "a call beside close() did not end"
+            db.close()  # a second close is fine
 
 
 class TestEmbeddedBasics:

@@ -1,0 +1,26 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-EMB-10: some calls of the embedded Python package stop every other thread
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2027-01-01). `open`, `flush` and `close` were found first and are fixed.
+| Priority | P3: no wrong result; other Python threads wait for the call.
+| Component | `crates/binding/proximadb-embedded/src/python.rs`
+|===
+
+== What was found
+
+A call that does not release the interpreter lock (`py.detach`) stops every other Python thread
+until it returns. In one measurement on a busy machine, opening a database stopped them for 3.0 seconds
+and a flush of 1,000 rows for 0.6 seconds, so a service with several threads stood still.
+
+By reading, these calls still hold the lock: creating and deleting a collection, `stats`,
+`checkpoint`, `save_delta`, `load_delta`, and the graph and document calls. `__del__` flushes with the
+lock held too. None was measured.
+
+== Exit criterion
+
+Each call that reads or writes storage releases the lock, and holds no mutex of the handle while it
+does. `test_open_flush_and_close_release_the_interpreter_lock` shows how to measure one.

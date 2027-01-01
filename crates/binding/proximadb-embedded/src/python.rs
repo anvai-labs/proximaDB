@@ -1302,7 +1302,9 @@ impl PyProximaDB {
             // leave ratio/min/max at safe exact defaults
         }
 
-        let db = EmbeddedProximaDB::new(config)
+        // An open reads the log and builds every service: other Python threads run meanwhile.
+        let db = py
+            .detach(move || EmbeddedProximaDB::new(config))
             .map_err(|e| PyRuntimeError::new_err(format!("Failed to create database: {}", e)))?;
 
         Ok(PyProximaDB {
@@ -2346,9 +2348,9 @@ impl PyProximaDB {
     ///
     /// This ensures all data is persisted to disk. Called automatically
     /// when the database is closed via close() or context manager exit.
-    fn flush(&self) -> PyResult<()> {
+    fn flush(&self, py: Python<'_>) -> PyResult<()> {
         if let Some(db) = self.db_opt() {
-            db.flush()
+            py.detach(move || db.flush())
                 .map_err(|e| PyRuntimeError::new_err(format!("Flush failed: {}", e)))
         } else {
             Ok(())
@@ -2367,32 +2369,39 @@ impl PyProximaDB {
     ///     db = ProximaDB("/tmp/mydb")
     ///     db.insert("collection", vectors, ids)
     ///     db.close()  # Flushes and closes gracefully
-    fn close(&self) -> PyResult<()> {
-        // Take the Arc out of the Option, dropping our reference.
-        // If this was the last Arc clone (all allow_threads closures have returned),
-        // EmbeddedProximaDB is dropped here → Tokio runtime shuts down → file handles closed.
-        let mut inner = self
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        // Take the Arc out of the Option, and let the mutex go at once. It must not be held while
+        // the interpreter lock is released: another thread would wait for the mutex with the
+        // interpreter lock in hand, and this one for the interpreter lock.
+        // While the close runs, other calls find the database closed.
+        let taken = self
             .inner
             .lock()
-            .map_err(|_| PyRuntimeError::new_err("Database mutex poisoned"))?;
-        if let Some(arc) = inner.take() {
-            let flush_result = arc
-                .flush()
-                .map_err(|e| PyRuntimeError::new_err(format!("Flush failed: {}", e)));
+            .map_err(|_| PyRuntimeError::new_err("Database mutex poisoned"))?
+            .take();
+        let Some(arc) = taken else {
+            return Ok(()); // already closed — idempotent
+        };
+        let (flushed, running, still_open) = py.detach(move || {
+            let flushed = arc.flush().map_err(|e| e.to_string());
             let running = arc.close();
-            if !running.is_empty() {
-                // Still open: the caller can close again.
-                *inner = Some(arc);
-                return Err(PyRuntimeError::new_err(format!(
-                    "not closed, still flushing: {}",
-                    running.join(", ")
-                )));
-            }
-            drop(arc);
-            flush_result
-        } else {
-            Ok(()) // already closed — idempotent
+            // If this was the last Arc clone (all other calls have returned), EmbeddedProximaDB is
+            // dropped here → Tokio runtime shuts down → file handles closed.
+            let still_open = (!running.is_empty()).then_some(arc);
+            (flushed, running, still_open)
+        });
+        if still_open.is_some() {
+            // Still open: the caller can close again.
+            *self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("Database mutex poisoned"))? = still_open;
+            return Err(PyRuntimeError::new_err(format!(
+                "not closed, still flushing: {}",
+                running.join(", ")
+            )));
         }
+        flushed.map_err(|e| PyRuntimeError::new_err(format!("Flush failed: {}", e)))
     }
 
     fn __del__(&self) {
@@ -2609,11 +2618,12 @@ impl PyProximaDB {
     /// Context manager exit - flushes and closes the database
     fn __exit__(
         &self,
+        py: Python<'_>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_val: Option<&Bound<'_, PyAny>>,
         _exc_tb: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
-        self.close()?;
+        self.close(py)?;
         Ok(false) // Don't suppress exceptions
     }
 
