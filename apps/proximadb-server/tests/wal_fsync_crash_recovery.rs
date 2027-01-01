@@ -905,3 +905,74 @@ async fn a_start_without_its_manifest_folder_reads_every_log_file() -> anyhow::R
     server.crash()?;
     Ok(())
 }
+
+/// Every file below the log folder of the collections (`{data}/wal`): batch files and what
+/// is staged for them. The manifest lies elsewhere.
+fn log_folder_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(log_folder_files(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// A server killed while it writes a large batch file starts again, serves what it had
+/// answered for, and leaves nothing staged (ITEM 31, TD-OBJSTORE-11). Each round kills as
+/// soon as a new file shows in the log's folder, which is while its bytes are being written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_killed_while_it_writes_a_batch_file_starts_again() -> anyhow::Result<()> {
+    const DIMENSION: usize = 768;
+    let http = client(None)?;
+    for round in 0..8 {
+        let sandbox = Sandbox::new()?;
+        let server = ServerProcess::start(&sandbox.root, &sandbox.data, &sandbox.config).await?;
+        let created = http
+            .post(format!("{}/api/v2/collections", server.base_url))
+            .json(
+                &json!({"name": "mine", "dimension": DIMENSION, "engine": "sst",
+                "distance_metric": "cosine", "canonical_embedding_precision": "fp32"}),
+            )
+            .send()
+            .await?;
+        assert!(created.status().is_success(), "{}", created.text().await?);
+        let first = ("v1".to_string(), vec![0.5_f32; DIMENSION]);
+        insert_batch(&http, &server.base_url, "mine", 0, &[first]).await?;
+
+        let before = log_folder_files(&sandbox.data.join("wal"));
+        let large: Vec<_> = (0..1500)
+            .map(|n| (format!("big{n}"), vec![0.25_f32; DIMENSION]))
+            .collect();
+        let (base, sender) = (server.base_url.clone(), http.clone());
+        let insert = tokio::spawn(async move {
+            // The kill ends this request without an answer.
+            let _ = insert_batch(&sender, &base, "mine", 1, &large).await;
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while log_folder_files(&sandbox.data.join("wal"))
+            .iter()
+            .all(|file| before.contains(file))
+        {
+            assert!(Instant::now() < deadline, "round {round}: no new log file");
+            std::hint::spin_loop();
+        }
+        server.crash()?;
+        insert.await?;
+
+        let server = ServerProcess::start(&sandbox.root, &sandbox.data, &sandbox.config)
+            .await
+            .map_err(|error| anyhow::anyhow!("round {round}: {error}"))?;
+        assert_eq!(held(&http, &server.base_url, &["v1"]).await?, ["v1"]);
+        let staged: Vec<_> = log_folder_files(&sandbox.data.join("wal"))
+            .into_iter()
+            .filter(|file| file.extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert!(staged.is_empty(), "round {round}: {staged:?}");
+        server.crash()?;
+    }
+    Ok(())
+}
