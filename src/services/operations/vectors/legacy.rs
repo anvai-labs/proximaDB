@@ -7601,7 +7601,7 @@ pub(crate) mod index_first_search_tests {
         let _manifest = service
             .wal_manager
             .wal_context()
-            .init_manifest(&manifest_wal_cfg)
+            .init_manifest(&manifest_wal_cfg, &temp_dir.path().display().to_string())
             .await?;
 
         let collection = service

@@ -308,6 +308,7 @@ impl LocalFileSystem {
     async fn publish(
         &self,
         path: &Path,
+        replace: bool,
         fill: impl AsyncFnOnce(&Path) -> std::io::Result<()>,
     ) -> FsResult<()> {
         let parent = path.parent().ok_or_else(|| {
@@ -332,7 +333,13 @@ impl LocalFileSystem {
             if self.config.sync_enabled {
                 fs::File::open(&staged).await?.sync_all().await?;
             }
-            fs::rename(&staged, path).await
+            if replace {
+                fs::rename(&staged, path).await
+            } else {
+                // A link fails where the name is taken, which a rename does not.
+                fs::hard_link(&staged, path).await?;
+                fs::remove_file(&staged).await
+            }
         }
         .await;
         if let Err(error) = published {
@@ -341,7 +348,12 @@ impl LocalFileSystem {
             {
                 warn!(path = %staged.display(), %cleanup_error, "Failed to remove staged file");
             }
-            return Err(FilesystemError::Io(error));
+            return Err(match error.kind() {
+                std::io::ErrorKind::AlreadyExists if !replace => {
+                    FilesystemError::AlreadyExists(path.display().to_string())
+                }
+                _ => FilesystemError::Io(error),
+            });
         }
         // A mapping of what was there before shows the old bytes.
         self.invalidate_mmap_cache(&path.to_path_buf());
@@ -986,7 +998,7 @@ impl FileSystem for LocalFileSystem {
         } else {
             data.to_vec()
         };
-        self.publish(&resolved_path, async |staged| {
+        self.publish(&resolved_path, true, async |staged| {
             fs::write(staged, data_to_write).await
         })
         .await
@@ -1016,6 +1028,15 @@ impl FileSystem for LocalFileSystem {
         } else {
             data.to_vec()
         };
+
+        // `temp_path` asks for the object to appear whole or not at all.
+        if options.is_some_and(|o| o.temp_path.is_some()) {
+            return self
+                .publish(&resolved_path, false, async |staged| {
+                    fs::write(staged, &data_to_write).await
+                })
+                .await;
+        }
 
         let mut file = fs::OpenOptions::new()
             .create_new(true)
@@ -1314,7 +1335,7 @@ impl FileSystem for LocalFileSystem {
 
         // Straight onto the final name, a reader that lists it meanwhile would
         // read half a file.
-        self.publish(&to_path, async |staged| {
+        self.publish(&to_path, true, async |staged| {
             fs::copy(&from_path, staged).await.map(|_| ())
         })
         .await

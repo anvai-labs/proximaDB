@@ -1132,6 +1132,7 @@ impl WalContext {
     pub async fn init_manifest(
         &self,
         config: &WALConfig,
+        metadata_url: &str,
     ) -> Result<Arc<manifest::GlobalManifestService>> {
         // Two opens of one engine make one manifest between them.
         let _opening = self.manifest_opening.lock().await;
@@ -1139,7 +1140,7 @@ impl WalContext {
             tracing::debug!("the manifest of this engine is made already");
             return Ok(service);
         }
-        let service = manifest::open(config).await?;
+        let service = manifest::open(config, metadata_url).await?;
         let mut slot = self
             .manifest
             .write()
