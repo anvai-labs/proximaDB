@@ -1,0 +1,531 @@
+//! What a SELECT answers where the lowering has a choice: HAVING and an alias of the
+//! select list, the column names of a table alias, the column order of `*`, names
+//! inside a correlated subquery, `FETCH FIRST`, and the select list of an EXISTS.
+//!
+//! Every expectation is PostgreSQL 19's answer to the same statement over the same
+//! rows. A statement that PostgreSQL answers and this server refuses is printed, not
+//! failed: the test is about a wrong answer behind a success.
+
+#[path = "common/pg_server.rs"]
+mod pg_server;
+
+use pg_server::TestPgServer;
+use serde_json::{Value, json};
+use tokio_postgres::SimpleQueryMessage;
+
+struct Case {
+    fault: &'static str,
+    /// Run first; `sink` stands for a table of this run's own.
+    before: &'static [&'static str],
+    sql: &'static str,
+    /// The rows, sorted, or the SQLSTATE.
+    postgres: Result<&'static [&'static str], &'static str>,
+}
+
+const SETUP: &[&str] = &[
+    "CREATE TABLE a (id INT PRIMARY KEY, k INT, n INT)",
+    "CREATE TABLE b (id INT PRIMARY KEY, k INT, name TEXT)",
+    "CREATE TABLE p (p1 INT PRIMARY KEY, p2 INT)",
+    "CREATE TABLE q (q1 INT PRIMARY KEY, q2 INT)",
+    "CREATE TABLE r (r1 INT PRIMARY KEY, r2 INT)",
+    "INSERT INTO a VALUES (1,1,30), (2,1,20), (3,2,10), (4,9,5)",
+    "INSERT INTO b VALUES (1,2,'b1'), (2,1,'b2'), (3,1,'b3')",
+    "INSERT INTO p VALUES (1,11), (2,12)",
+    "INSERT INTO q VALUES (1,21), (2,22)",
+    "INSERT INTO r VALUES (31,21), (32,22)",
+];
+
+const CASES: &[Case] = &[
+    Case {
+        fault: "having",
+        before: &[],
+        sql: "SELECT id, count(*) AS n FROM a GROUP BY id HAVING n > 1",
+        postgres: Ok(&["1|1", "2|1", "3|1", "4|1"]),
+    },
+    Case {
+        fault: "having",
+        before: &[],
+        sql: "SELECT k, count(*) AS n FROM a GROUP BY k HAVING n > 1",
+        postgres: Err("42803"),
+    },
+    Case {
+        fault: "having",
+        before: &[],
+        sql: "SELECT n AS k, count(*) FROM a GROUP BY a.k, a.n HAVING k > 1",
+        postgres: Ok(&["10|1", "5|1"]),
+    },
+    Case {
+        fault: "having",
+        before: &[],
+        sql: "SELECT k, sum(n) AS n FROM a GROUP BY k HAVING sum(n) > 10",
+        postgres: Ok(&["1|50"]),
+    },
+    Case {
+        fault: "having",
+        before: &[],
+        sql: "SELECT k, count(*) FROM a GROUP BY k HAVING k > 1",
+        postgres: Ok(&["2|1", "9|1"]),
+    },
+    Case {
+        fault: "having",
+        before: &[],
+        sql: "SELECT k, count(*) AS c FROM a GROUP BY k HAVING count(*) > 1",
+        postgres: Ok(&["1|2"]),
+    },
+    Case {
+        fault: "having",
+        before: &[],
+        sql: "SELECT k, count(*) AS c FROM a GROUP BY k HAVING c > 1",
+        postgres: Err("42703"),
+    },
+    Case {
+        fault: "alias-columns",
+        before: &[],
+        sql: "SELECT id FROM (SELECT id, n FROM a) AS x(n, id)",
+        postgres: Ok(&["10", "20", "30", "5"]),
+    },
+    Case {
+        fault: "alias-columns",
+        before: &[],
+        sql: "SELECT sum(id) FROM a AS x(n, id, k)",
+        postgres: Ok(&["13"]),
+    },
+    Case {
+        fault: "alias-columns",
+        before: &[],
+        sql: "SELECT id FROM a AS x(n, id, k)",
+        postgres: Ok(&["1", "1", "2", "9"]),
+    },
+    Case {
+        fault: "alias-columns",
+        before: &[],
+        sql: "SELECT x.id FROM a AS x(n, id, k) JOIN b ON b.id = x.n",
+        postgres: Ok(&["1", "1", "2"]),
+    },
+    Case {
+        fault: "alias-columns",
+        before: &[],
+        sql: "SELECT x.id FROM a AS x(n, id)",
+        postgres: Ok(&["1", "1", "2", "9"]),
+    },
+    Case {
+        fault: "alias-columns",
+        before: &[],
+        sql: "SELECT max(id) FROM (SELECT id, n FROM a) AS x(n, id) WHERE id > 15",
+        postgres: Ok(&["30"]),
+    },
+    Case {
+        fault: "alias-columns",
+        before: &[],
+        sql: "WITH x(n, id) AS (SELECT id, n FROM a) SELECT id FROM x",
+        postgres: Ok(&["10", "20", "30", "5"]),
+    },
+    Case {
+        fault: "alias-columns",
+        before: &[],
+        sql: "SELECT u FROM a AS x(u, v, w)",
+        postgres: Ok(&["1", "2", "3", "4"]),
+    },
+    Case {
+        fault: "alias-columns",
+        before: &[],
+        sql: "SELECT id FROM a AS x(s, t, u, v)",
+        postgres: Err("42P10"),
+    },
+    Case {
+        fault: "alias-columns",
+        before: &[],
+        sql: "SELECT max(n) FROM a AS x(s, t, u, v)",
+        postgres: Err("42P10"),
+    },
+    Case {
+        fault: "alias-columns",
+        before: &[],
+        sql: "SELECT max(n) FROM a AS x(s, t, u)",
+        postgres: Err("42703"),
+    },
+    Case {
+        fault: "alias-columns",
+        before: &[],
+        sql: "SELECT x.id, x.n FROM a AS x",
+        postgres: Ok(&["1|30", "2|20", "3|10", "4|5"]),
+    },
+    Case {
+        fault: "alias-columns",
+        before: &[],
+        sql: "SELECT id FROM (SELECT id, n FROM a) AS x",
+        postgres: Ok(&["1", "2", "3", "4"]),
+    },
+    Case {
+        fault: "star-order",
+        before: &[],
+        sql: "SELECT * FROM p, r, q WHERE p.p1 = q.q1 AND q.q2 = r.r2",
+        postgres: Ok(&["1|11|31|21|1|21", "2|12|32|22|2|22"]),
+    },
+    Case {
+        fault: "star-order",
+        before: &[],
+        sql: "SELECT * FROM p, r, q WHERE p.p1 = q.q1 AND q.q2 = r.r2 UNION ALL SELECT 0, 1, 2, 3, 4, 5",
+        postgres: Ok(&["0|1|2|3|4|5", "1|11|31|21|1|21", "2|12|32|22|2|22"]),
+    },
+    Case {
+        fault: "star-order",
+        before: &[],
+        sql: "SELECT * FROM (SELECT * FROM p, r, q WHERE p.p1 = q.q1 AND q.q2 = r.r2) AS x",
+        postgres: Ok(&["1|11|31|21|1|21", "2|12|32|22|2|22"]),
+    },
+    Case {
+        fault: "star-order",
+        before: &[
+            "CREATE TABLE sink (c1 INT PRIMARY KEY, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT)",
+            "INSERT INTO sink SELECT * FROM p, r, q WHERE p.p1 = q.q1 AND q.q2 = r.r2",
+        ],
+        sql: "SELECT * FROM sink",
+        postgres: Ok(&["1|11|31|21|1|21", "2|12|32|22|2|22"]),
+    },
+    Case {
+        fault: "star-order",
+        before: &[],
+        sql: "SELECT r.*, p.* FROM p, r, q WHERE p.p1 = q.q1 AND q.q2 = r.r2",
+        postgres: Ok(&["31|21|1|11", "32|22|2|12"]),
+    },
+    Case {
+        fault: "star-order",
+        before: &[],
+        sql: "SELECT p1, p2, r1, r2, q1, q2 FROM p, r, q WHERE p.p1 = q.q1 AND q.q2 = r.r2",
+        postgres: Ok(&["1|11|31|21|1|21", "2|12|32|22|2|22"]),
+    },
+    Case {
+        fault: "star-order",
+        before: &[],
+        sql: "SELECT * FROM p, q, r WHERE p.p1 = q.q1 AND q.q2 = r.r2",
+        postgres: Ok(&["1|11|1|21|31|21", "2|12|2|22|32|22"]),
+    },
+    Case {
+        fault: "star-order",
+        before: &[],
+        sql: "SELECT * FROM q, p WHERE p.p1 = q.q1",
+        postgres: Ok(&["1|21|1|11", "2|22|2|12"]),
+    },
+    Case {
+        fault: "star-order",
+        before: &[],
+        sql: "SELECT * FROM p JOIN q ON p.p1 = q.q1 JOIN r ON q.q2 = r.r2",
+        postgres: Ok(&["1|11|1|21|31|21", "2|12|2|22|32|22"]),
+    },
+    Case {
+        fault: "inner-ambiguity",
+        before: &[],
+        sql: "SELECT a.id, (SELECT max(x.n) FROM a x JOIN b y ON x.k = y.k WHERE id = x.id) FROM a",
+        postgres: Err("42702"),
+    },
+    Case {
+        fault: "inner-ambiguity",
+        before: &[],
+        sql: "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM a x JOIN b y ON x.k = y.k WHERE id = x.id)",
+        postgres: Err("42702"),
+    },
+    Case {
+        fault: "inner-ambiguity",
+        before: &[],
+        sql: "SELECT a.id FROM a WHERE a.n IN (SELECT x.n FROM a x JOIN b y ON x.k = y.k WHERE id = x.id)",
+        postgres: Err("42702"),
+    },
+    Case {
+        fault: "inner-ambiguity",
+        before: &[],
+        sql: "SELECT a.id, (SELECT max(x.n) FROM a x JOIN b y ON x.k = y.k WHERE x.id = a.id) FROM a",
+        postgres: Ok(&["1|30", "2|20", "3|10", "4|null"]),
+    },
+    Case {
+        fault: "inner-ambiguity",
+        before: &[],
+        sql: "SELECT a.id, (SELECT max(b.id) FROM b WHERE b.k = a.k) FROM a",
+        postgres: Ok(&["1|3", "2|3", "3|1", "4|null"]),
+    },
+    Case {
+        fault: "inner-ambiguity",
+        before: &[],
+        sql: "SELECT a.id, (SELECT max(r.r1) FROM r WHERE r2 = n + 1) FROM a",
+        postgres: Ok(&["1|null", "2|31", "3|null", "4|null"]),
+    },
+    Case {
+        fault: "inner-ambiguity",
+        before: &[],
+        sql: "SELECT a.id, (SELECT max(r.r1) FROM r WHERE r2 = n) FROM a",
+        postgres: Ok(&["1|null", "2|null", "3|null", "4|null"]),
+    },
+    Case {
+        fault: "fetch",
+        before: &[],
+        sql: "SELECT k, count(*) FROM a GROUP BY k ORDER BY k FETCH FIRST 1 ROW ONLY",
+        postgres: Ok(&["1|2"]),
+    },
+    Case {
+        fault: "fetch",
+        before: &[],
+        sql: "SELECT id FROM a ORDER BY id FETCH FIRST 2 ROWS ONLY",
+        postgres: Ok(&["1", "2"]),
+    },
+    Case {
+        fault: "fetch",
+        before: &[],
+        sql: "SELECT id FROM a ORDER BY id FETCH FIRST ROW ONLY",
+        postgres: Ok(&["1"]),
+    },
+    Case {
+        fault: "fetch",
+        before: &[],
+        sql: "SELECT id FROM a ORDER BY id OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY",
+        postgres: Ok(&["2"]),
+    },
+    Case {
+        fault: "fetch",
+        before: &[],
+        sql: "SELECT k FROM a ORDER BY k FETCH FIRST 1 ROW WITH TIES",
+        postgres: Ok(&["1", "1"]),
+    },
+    Case {
+        fault: "fetch",
+        before: &[],
+        sql: "SELECT count(*) FROM (SELECT id FROM a ORDER BY id FETCH FIRST 1 ROW ONLY) AS x",
+        postgres: Ok(&["1"]),
+    },
+    Case {
+        fault: "fetch",
+        before: &[],
+        sql: "SELECT id FROM b WHERE id IN (SELECT id FROM a ORDER BY id FETCH FIRST 1 ROW ONLY)",
+        postgres: Ok(&["1"]),
+    },
+    Case {
+        fault: "fetch",
+        before: &[],
+        sql: "SELECT k, count(*) FROM a GROUP BY k ORDER BY k LIMIT 1",
+        postgres: Ok(&["1|2"]),
+    },
+    Case {
+        fault: "fetch",
+        before: &[],
+        sql: "SELECT id FROM a ORDER BY id LIMIT 1 OFFSET 1",
+        postgres: Ok(&["2"]),
+    },
+    Case {
+        fault: "fetch",
+        before: &[],
+        sql: "SELECT count(*) FROM (SELECT id FROM a ORDER BY id LIMIT 1) AS x",
+        postgres: Ok(&["1"]),
+    },
+    Case {
+        fault: "exists-list",
+        before: &[],
+        sql: "SELECT id FROM a WHERE EXISTS (SELECT nosuch FROM b WHERE b.k = a.k)",
+        postgres: Err("42703"),
+    },
+    Case {
+        fault: "exists-list",
+        before: &[],
+        sql: "SELECT id FROM a WHERE NOT EXISTS (SELECT nosuch FROM b WHERE b.k = a.k)",
+        postgres: Err("42703"),
+    },
+    Case {
+        fault: "exists-list",
+        before: &[],
+        sql: "SELECT id FROM a WHERE EXISTS (SELECT nosuch FROM b)",
+        postgres: Err("42703"),
+    },
+    Case {
+        fault: "exists-list",
+        before: &[],
+        sql: "SELECT id FROM a WHERE EXISTS (SELECT count(*) FROM b WHERE b.k = a.k)",
+        postgres: Ok(&["1", "2", "3", "4"]),
+    },
+    Case {
+        fault: "exists-list",
+        before: &[],
+        sql: "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k LIMIT 0)",
+        postgres: Ok(&[]),
+    },
+    Case {
+        fault: "exists-list",
+        before: &[],
+        sql: "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k)",
+        postgres: Ok(&["1", "2", "3"]),
+    },
+    Case {
+        fault: "exists-list",
+        before: &[],
+        sql: "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k)",
+        postgres: Ok(&["1", "2", "3"]),
+    },
+    Case {
+        fault: "exists-list",
+        before: &[],
+        sql: "SELECT id FROM a WHERE EXISTS (SELECT b.name, a.n FROM b WHERE b.k = a.k)",
+        postgres: Ok(&["1", "2", "3"]),
+    },
+    Case {
+        fault: "exists-list",
+        before: &[],
+        sql: "SELECT id FROM a WHERE NOT EXISTS (SELECT b.name FROM b WHERE b.k = a.k)",
+        postgres: Ok(&["4"]),
+    },
+    Case {
+        fault: "hidden-alias",
+        before: &[],
+        sql: "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b AS a WHERE a.n = 5)",
+        postgres: Err("42703"),
+    },
+    Case {
+        fault: "hidden-alias",
+        before: &[],
+        sql: "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b AS a WHERE a.k = 1 AND a.n = 5)",
+        postgres: Err("42703"),
+    },
+    Case {
+        fault: "hidden-alias",
+        before: &[],
+        sql: "SELECT id, (SELECT max(a.id) FROM b AS a WHERE a.n = a.id) FROM a",
+        postgres: Err("42703"),
+    },
+    Case {
+        fault: "hidden-alias",
+        before: &[],
+        sql: "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b AS a WHERE a.name = 'b1')",
+        postgres: Ok(&["1", "2", "3", "4"]),
+    },
+    Case {
+        fault: "hidden-alias",
+        before: &[],
+        sql: "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b AS a WHERE a.k = 1)",
+        postgres: Ok(&["1", "2", "3", "4"]),
+    },
+    Case {
+        fault: "hidden-alias",
+        before: &[],
+        sql: "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM a AS x WHERE x.k = a.k AND x.id <> a.id)",
+        postgres: Ok(&["1", "2"]),
+    },
+];
+
+type Answer = Result<Vec<String>, String>;
+
+async fn over_pgwire(client: &tokio_postgres::Client, sql: &str) -> Answer {
+    let messages = client
+        .simple_query(sql)
+        .await
+        .map_err(|e| pg_server::db_err(&e))?;
+    let mut rows: Vec<String> = messages
+        .iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::Row(row) => Some(
+                (0..row.len())
+                    .map(|cell| row.get(cell).unwrap_or("null"))
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            ),
+            _ => None,
+        })
+        .collect();
+    rows.sort();
+    Ok(rows)
+}
+
+/// The values of each row in the order of the answer's `columns`.
+async fn over_rest(http: &reqwest::Client, base: &str, sql: &str) -> Answer {
+    let response = http
+        .post(format!("{base}/api/v2/sql"))
+        .json(&json!({ "query": sql }))
+        .send()
+        .await
+        .expect("HTTP request");
+    let status = response.status();
+    let body = response.text().await.expect("a body");
+    if !status.is_success() {
+        return Err(format!("{status} {body}"));
+    }
+    let body: Value = serde_json::from_str(&body).expect("JSON");
+    let columns = body["columns"].as_array().cloned().unwrap_or_default();
+    let mut rows: Vec<String> = body["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let cells =
+                columns
+                    .iter()
+                    .map(|name| match &row[name.as_str().expect("a column name")] {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    });
+            cells.collect::<Vec<_>>().join("|")
+        })
+        .collect();
+    rows.sort();
+    Ok(rows)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_select_answers_postgresqls_rows_or_refuses() {
+    let server = TestPgServer::start().await.expect("server start");
+    let client = server.connect().await.expect("pgwire");
+    let (http, base) = server.rest_client().expect("rest client");
+    for sql in SETUP {
+        client.simple_query(sql).await.expect(sql);
+    }
+    let mut wrong = Vec::new();
+    let mut sinks = 0;
+    for storage in ["native", "parquet"] {
+        if storage == "parquet" {
+            for table in ["a", "b", "p", "q", "r"] {
+                let sql = format!("ALTER TABLE {table} MATERIALIZE");
+                client.simple_query(&sql).await.expect("materialize");
+            }
+        }
+        for case in CASES {
+            for surface in ["pgwire", "REST"] {
+                sinks += 1;
+                let sink = format!("sink_{sinks}");
+                let ask = async |sql: &str| {
+                    let sql = sql.replace("sink", &sink);
+                    match surface {
+                        "pgwire" => over_pgwire(&client, &sql).await,
+                        _ => over_rest(&http, &base, &sql).await,
+                    }
+                };
+                let mut got = Ok(Vec::new());
+                for sql in case.before.iter().chain([&case.sql]) {
+                    got = ask(sql).await;
+                    if got.is_err() {
+                        break;
+                    }
+                }
+                let verdict = match (&case.postgres, &got) {
+                    (Ok(wants), Ok(rows)) if rows.iter().eq(wants.iter()) => "same",
+                    (Err(_), Err(_)) => "both refuse",
+                    (Ok(_), Err(_)) => "REFUSED",
+                    _ => "WRONG",
+                };
+                let Case {
+                    fault,
+                    sql,
+                    postgres,
+                    ..
+                } = case;
+                let line = format!(
+                    "{storage}|{fault}|{surface}|{verdict}|{sql}|{postgres:?}|{}",
+                    format!("{got:?}").chars().take(260).collect::<String>()
+                );
+                println!("ANSWER|{line}");
+                if verdict == "WRONG" {
+                    wrong.push(line);
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
