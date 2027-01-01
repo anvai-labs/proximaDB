@@ -135,7 +135,10 @@ def broken_links(path: Path, text: str, files: set[str]) -> list[str]:
     return broken
 
 
-CODE_REF_RE = re.compile(r"`([^`#\s]+)(?:#(\w+))?`")
+CODE_REF_RE = re.compile(r"([^`#\s]+)(?:#(\w+))?")
+MERMAID_RE = re.compile(
+    r"^[ \t]*(`{3,}|~{3,})[ \t]*mermaid\b.*?^[ \t]*\1[ \t]*$", re.M | re.S
+)
 
 
 def stale_diagrams(text: str, files: set[str], read) -> list[str]:
@@ -144,18 +147,25 @@ def stale_diagrams(text: str, files: set[str], read) -> list[str]:
     ``read(path)`` gives the content of a tracked file.
     """
     bad: list[str] = []
-    for place, block in enumerate(text.split("```mermaid\n")[1:], 1):
-        after = block.partition("\n```")[2].split("\n## ", 1)[0]
-        code = re.search(r"^\*\*Code:\*\*(.*)$", after, re.M)
-        refs = CODE_REF_RE.findall(code.group(1)) if code else []
+    for place, block in enumerate(MERMAID_RE.finditer(text), 1):
+        after = re.split(r"^## ", text[block.end() :], maxsplit=1, flags=re.M)[0]
+        code = re.search(r"^\*\*Code:\*\*(.*?)(?:\n\s*\n|\Z)", after, re.M | re.S)
+        refs = re.findall(r"`([^`]*)`", code.group(1)) if code else []
         if not refs:
             bad.append(f"diagram {place} names no code")
-        for path, name in refs:
+        for ref in refs:
+            parsed = CODE_REF_RE.fullmatch(ref)
+            if parsed is None:
+                bad.append(f"diagram {place}: cannot read `{ref}`")
+                continue
+            path, name = parsed.groups()
             if path not in files:
                 if name or not any(f.startswith(path.rstrip("/") + "/") for f in files):
                     bad.append(f"diagram {place}: no file {path}")
             elif name and not re.search(
-                rf"\b(?:struct|enum|trait|type|fn|const|mod)\s+{name}\b", read(path)
+                rf"^[^/\n]*\b(?:struct|enum|trait|type|fn|const|mod)\s+{name}\b",
+                read(path),
+                re.M,
             ):
                 bad.append(f"diagram {place}: {path} defines no {name}")
     return bad

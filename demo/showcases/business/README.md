@@ -6,6 +6,7 @@ import the former package name `proximadb`
 ([TD-EXAMPLES-1](../../../docs/10-quality/td/TD-EXAMPLES-1-example-and-demo-scripts-that-cannot-start.adoc)).
 
 ```bash
+pip install httpx numpy sentence-transformers
 cargo run --release --bin proximadb-server          # from the repository root
 python3 demo/showcases/business/hybrid_pov.py       # in another terminal
 ```

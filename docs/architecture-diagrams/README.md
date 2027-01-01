@@ -31,7 +31,7 @@ flowchart TB
   SDK["SDKs, services"] --> MUX["REST v2, gRPC v2, Arrow Flight<br/>port 5678"]
   AGENT["Agents"] --> MCP["MCP<br/>off unless a port is set"]
   EMB["Embedded library<br/>no server"]
-  subgraph ENGINE["One process"]
+  subgraph ENGINE[" "]
     SVC["Services<br/>records, SQL writes and DDL, collections,<br/>documents, graphs, logs and metrics"]
     Q["Queries<br/>ComputeScheduler picks the executor"]
     CAT["Catalog"]
@@ -71,32 +71,32 @@ The tenant is the `X-Tenant-ID` header on REST, its metadata twin on gRPC and Fl
 
 ```mermaid
 flowchart TB
-  S["SELECT over the PostgreSQL wire or REST"] --> L["Parse, bind, lower<br/>to one relational plan"]
-  L --> K{"Join, GROUP BY, aggregate<br/>or set operation?"}
-  K -->|no| V["Native row executor<br/>point reads and simple selects"]
+  S["SELECT"] --> K{"Join, GROUP BY, aggregate, set<br/>operation, WITH or window function?"}
+  K -->|"no, PostgreSQL wire"| OLD["Single-table reader<br/>over the live rows"]
+  K -->|"no, REST"| P
   K -->|yes| P{"Every table published<br/>as Parquet?"}
   P -->|yes| DF["DataFusion<br/>over the Parquet files"]
-  P -->|no| R{"Tables small enough<br/>to register?"}
-  R -->|yes| DN["DataFusion<br/>over the live rows"]
-  R -->|no| V2["Native row executor"]
+  P -->|no| V["Native row executor<br/>over the live rows"]
 ```
 
-`ALTER TABLE … MATERIALIZE` publishes a table as Parquet. A published table is read as of its last
-publication. `EXPLAIN` names the chosen executor.
+`ALTER TABLE … MATERIALIZE` publishes a table as Parquet. With a single-column primary key, rows written
+since then are merged in at read time; any other published table is read as of its last publication.
+DataFusion can also read the live rows of unpublished tables, but only with
+`PROXIMADB_NATIVE_TABLE_PROVIDER=1`; it is off by default.
 
-**Code:** `src/query/compute_scheduler.rs#route_select_inner` · `src/query/table_write_plan.rs#ComputeBackend` · `src/network/postgres/relational_pipeline.rs` · `crates/query/proximadb-relational-frontend/src/lib.rs#lower_query` · `src/query/execution/datafusion_engine.rs` · `src/query/execution/engine.rs`
+**Code:** `src/query/compute_scheduler.rs#route_select_inner` · `src/query/table_write_plan.rs#ComputeBackend` · `src/network/postgres/relational_pipeline.rs` · `src/network/postgres/relational_pipeline.rs#query_engages_relational_engine` · `src/query/execution/native_table_provider.rs#native_table_provider_enabled` · `crates/query/proximadb-relational-frontend/src/lib.rs#lower_query` · `src/query/execution/datafusion_engine.rs` · `src/query/execution/engine.rs`
 
 ## 4. Vector search
 
 ```mermaid
 flowchart TB
-  Q["Search<br/>vector, top k, filter"] --> C{"Cached answer?<br/>never for a Strong read"}
+  Q["Search<br/>vector, top k, filter"] --> C{"Cached answer?<br/>for a Strong read only if nothing<br/>was written since"}
   C -->|yes| OUT["Results"]
   C -->|no| U["Unflushed rows<br/>exact distance"]
   C -->|no| F["Files of the collection's engine<br/>SST, HELIX or NOVA"]
   F --> A{"Mode"}
   A -->|exact| X["Every row"]
-  A -->|approximate| I["Nearest cells by quantized codes,<br/>then the best again at full precision"]
+  A -->|approximate| I["Nearest cells by quantized codes,<br/>then the best again by more precise codes"]
   U & X & I --> M["Merge<br/>newest copy of a row wins,<br/>deleted and expired rows drop out"]
   M --> OUT
 ```
@@ -111,13 +111,19 @@ The engine is a property of the collection, chosen when it is created; SST is th
 sequenceDiagram
   participant C as Client
   participant S as Service
-  participant L as Log
   participant M as Memory
+  participant L as Log
   participant F as Files
   C->>S: insert, update, delete
-  S->>L: append and sync
-  L-->>S: on disk
-  S->>M: apply
+  alt SQL table
+    S->>L: append
+    L-->>S: on disk
+    S->>M: apply
+  else collection with vectors
+    S->>M: apply
+    S->>L: append
+    L-->>S: on disk
+  end
   S->>S: drop cached answers for the table
   S-->>C: acknowledged
   Note over M,F: later, by size, age or log volume
@@ -126,7 +132,8 @@ sequenceDiagram
   F->>F: compaction merges files, drops dead rows
 ```
 
-A delete is a row of its own (a tombstone) until compaction removes it and the copies it hides.
+"On disk" is the default; the sync mode of the collection log can be set to less. A delete is a row
+of its own (a tombstone) until compaction removes it and the copies it hides.
 
 **Code:** `src/storage/persistence/write_ahead_log/mod.rs#WriteAheadLogManager` · `src/storage/auto_flush_driver.rs#AutoFlushDriver` · `src/storage/persistence/write_ahead_log/flush_policy.rs#FlushPolicy` · `src/storage/flush_materializer.rs#materialize_collection` · `src/query/cache/invalidation_coordinator.rs#CacheInvalidationCoordinator` · `src/storage/common/compaction_orchestrator.rs#CompactionCoordinator`
 
@@ -134,35 +141,35 @@ A delete is a row of its own (a tombstone) until compaction removes it and the c
 
 ```mermaid
 flowchart LR
-  VW["Collections<br/>records with vectors"] --> VL["Log of the collection"]
-  TW["SQL tables, catalog changes"] --> TL["Framed table log<br/>one frame per commit"]
+  VW["Collections<br/>records with vectors"] --> VL["Log of the collection"] --> VF["SST, HELIX or NOVA files"]
+  TW["SQL tables"] --> TL["Table log<br/>framed"] --> TF["Parquet row files"]
+  CW["Catalog changes"] --> CL["Catalog log<br/>same frames, its own file"] --> CF["Catalog snapshot"]
+  GW["Graphs"] --> GL["Graph log"] --> GF["Graph snapshots"]
+  SW["Time series"] --> SL["Log of the tenant's series"] --> SF["Time partitions"]
   DW["Documents"] --> DL["Document log"]
-  GW["Graphs"] --> GL["Graph log"]
   OW["Logs, metrics, traces"] --> OL["Observability log"]
-  VL --> VF["SST, HELIX or NOVA files"]
-  TL --> TF["Parquet row files"]
-  GL --> GF["Graph snapshots"]
 ```
 
 The direction is one log for every kind of write (TD-WAL-2). Until then a new kind of write
 uses one of these and adds none.
 
-**Code:** `src/storage/persistence/write_ahead_log/wal_operations.rs#UnifiedWALOperation` · `src/storage/persistence/write_ahead_log/wal_operations.rs#SharedWalWriter` · `src/services/canonical_wal.rs` · `src/storage/document/service.rs#DocumentService` · `crates/modalities/proximadb-orion-engine/src/persistence.rs#OrionPersistence` · `src/observability/storage/mod.rs#observability_wal_dir` · `src/services/record_spill.rs#SpillRecordStorage`
+**Code:** `src/storage/persistence/write_ahead_log/wal_operations.rs#UnifiedWALOperation` · `src/storage/persistence/write_ahead_log/wal_operations.rs#SharedWalWriter` · `src/services/canonical_wal.rs` · `src/storage/document/service.rs#DocumentService` · `src/services/timeseries_service.rs` · `crates/modalities/proximadb-orion-engine/src/persistence.rs#OrionPersistence` · `src/observability/storage/mod.rs#observability_wal_dir` · `src/services/record_spill.rs#SpillRecordStorage`
 
 ## 7. Storage and files
 
 ```mermaid
 flowchart TB
   B["DrPathBuilder<br/>data / tenant / namespace / table"] --> PAX["PAX files<br/>vectors, codes, properties<br/>SST and HELIX"]
-  B --> PQ["Parquet files<br/>SQL rows, NOVA"]
+  B --> PQ["Parquet files<br/>NOVA"]
   B --> ICE["Published tables<br/>Parquet with an Iceberg manifest"]
-  PAX & PQ & ICE --> FS["Filesystem layer<br/>memory and disk cache, ranged reads,<br/>access tier, request metering"]
+  K["Row file key<br/>tenant / table / spill-N.parquet"] --> ROW["Parquet row files<br/>SQL tables"]
+  PAX & PQ & ICE & ROW --> FS["Filesystem layer<br/>ranged reads, caches,<br/>access tier, request metering"]
   FS --> D[("Local disk")]
   FS --> O[("S3, Azure Blob, GCS")]
   ICE -.-> EXT["Other engines<br/>through the Iceberg REST catalog"]
 ```
 
-**Code:** `src/storage/trait_components/path_resolver.rs#DrPathBuilder` · `crates/storage/proximadb-block-format` · `crates/storage/proximadb-storage-common/src/pax_block.rs#PaxSegmentScanner` · `crates/storage/proximadb-iceberg-engine` · `src/services/dml/mod.rs#materialize_table_to_parquet` · `src/storage/persistence/filesystem/caching_filesystem.rs#UnifiedCachingFilesystem` · `crates/storage/proximadb-storage-filesystem-types/src/lib.rs#ObjectAccessTier` · `crates/storage/proximadb-io-trace/src/io_trace.rs#IoTrace` · `src/network/rest/canonical/iceberg_rest_catalog.rs#IcebergRestState`
+**Code:** `src/storage/trait_components/path_resolver.rs#DrPathBuilder` · `src/services/record_store.rs#spill_partition_key` · `crates/storage/proximadb-block-format` · `crates/storage/proximadb-storage-common/src/pax_block.rs#PaxSegmentScanner` · `crates/storage/proximadb-iceberg-engine` · `src/services/dml/mod.rs#materialize_table_to_parquet` · `src/storage/persistence/filesystem/caching_filesystem.rs#UnifiedCachingFilesystem` · `crates/storage/proximadb-storage-filesystem-types/src/lib.rs#ObjectAccessTier` · `crates/storage/proximadb-io-trace/src/io_trace.rs#IoTrace` · `src/network/rest/canonical/iceberg_rest_catalog.rs#IcebergRestState`
 
 ## 8. Transactions
 
@@ -174,7 +181,7 @@ sequenceDiagram
   participant L as Table log
   participant R as Tables
   C->>T: BEGIN, statements
-  T->>T: lock every table the statement touches
+  T->>T: lock the tables a statement writes
   T->>S: writes are kept here, reads see them
   C->>T: COMMIT
   T->>L: one frame with all writes, one checksum
@@ -184,8 +191,9 @@ sequenceDiagram
   Note over S,L: an error before the frame leaves nothing behind
 ```
 
-A single statement is a transaction of one. Savepoints and DDL inside a transaction are refused
-(`0A000`).
+A single `INSERT`, `UPDATE` or `DELETE` is a transaction of one. `TRUNCATE` and `INSERT … SELECT` are not:
+they write as they go, and an error can leave part of the work. Savepoints and DDL inside a transaction
+are refused (`0A000`).
 
 **Code:** `src/services/atomic_txn.rs#AtomicStatement` · `src/services/txn_staging.rs#StagingTableRecordStore` · `src/services/record_store.rs#commit_atomic` · `src/services/canonical_wal.rs#FRAME_VERSION_GROUP`
 
@@ -196,16 +204,17 @@ flowchart TB
   A["Server starts"] --> O["Own the data directory<br/>lock on this host; with a durable volume<br/>also a writer epoch on the object store"]
   O -->|another owner| X["Stop"]
   O --> C["Load the catalog<br/>snapshot, then its log"]
-  C --> R["Replay the logs<br/>of tables, collections, graphs, documents"]
+  C --> R["Replay the logs<br/>of collections and tables"]
   R -->|a log cannot be read| Y["Stop and name the file"]
   R --> W["Start flush and compaction"]
-  W --> L["Open the ports"]
+  W --> G["Load the graphs<br/>snapshot, then log"]
+  G --> L["Open the ports"]
 ```
 
 A log that cannot be read stops the start, so a loss is never silent:
 [what to do then](../04-operations/unreadable-wal.md).
 
-**Code:** `apps/proximadb-server/src/storage_ownership.rs#StorageOwnershipLease` · `apps/proximadb-server/src/writer_epoch.rs#WriterEpochGuard` · `src/services/catalog_snapshot_store.rs#CatalogSnapshotStore` · `src/storage/log_replay.rs#replay` · `src/storage/persistence/write_ahead_log/unreadable_wal.rs#UnreadableWalFiles` · `src/storage/engine.rs#StorageEngine`
+**Code:** `apps/proximadb-server/src/storage_ownership.rs#StorageOwnershipLease` · `apps/proximadb-server/src/writer_epoch.rs#WriterEpochGuard` · `src/services/catalog_snapshot_store.rs#CatalogSnapshotStore` · `src/storage/log_replay.rs#replay` · `src/graph/service.rs#recover_all_graphs` · `src/storage/persistence/write_ahead_log/unreadable_wal.rs#UnreadableWalFiles` · `src/storage/engine.rs#StorageEngine`
 
 ## 10. Catalog
 

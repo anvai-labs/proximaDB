@@ -129,7 +129,7 @@ class ArchivedIdsResolve(unittest.TestCase):
 
 
 class StaleDiagrams(unittest.TestCase):
-    sources = {"src/a.rs": "pub struct Alive;\n// Gone was here\n", "src/b/c.rs": ""}
+    sources = {"src/a.rs": "pub struct Alive;\n// fn Gone was here\n", "src/b/c.rs": ""}
 
     def stale(self, code_line: str) -> list[str]:
         text = f"## One\n```mermaid\nflowchart LR\n  A --> B\n```\n\n{code_line}\n\n## Two\n"
@@ -146,6 +146,16 @@ class StaleDiagrams(unittest.TestCase):
 
     def test_a_diagram_without_a_code_line_is_reported(self) -> None:
         self.assertEqual(self.stale("Some text."), ["diagram 1 names no code"])
+
+    def test_a_reference_it_cannot_read_and_one_on_a_second_line_are_reported(self) -> None:
+        self.assertEqual(
+            self.stale("**Code:** `src/a.rs#Alive::new` ·\n`src/z.rs`"),
+            ["diagram 1: cannot read `src/a.rs#Alive::new`", "diagram 1: no file src/z.rs"],
+        )
+
+    def test_other_fences_are_diagrams_too(self) -> None:
+        for fence in ("~~~mermaid\nA\n~~~\n", "```mermaid \nA\n```\n"):
+            self.assertEqual(cdr.stale_diagrams(fence, set(), str), ["diagram 1 names no code"])
 
 
 if __name__ == "__main__":

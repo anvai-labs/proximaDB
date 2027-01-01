@@ -4,8 +4,8 @@
 the package is now imported as `proximadb_sdk`. Repairing or removing them is
 [TD-EXAMPLES-1](../../../docs/10-quality/td/TD-EXAMPLES-1-example-and-demo-scripts-that-cannot-start.adoc).
 
-Start with the quickstart in [the SDK's README](../README.md). `token_budgeted_open_rag.py` is the
-one script here that uses the current package name.
+Start with the quickstart in [the SDK's README](../README.md). `token_budgeted_open_rag.py`
+and `arrow_export_examples.py` use the current package name.
 
 ```bash
 pip install proximadb
