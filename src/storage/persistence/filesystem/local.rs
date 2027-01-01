@@ -302,6 +302,9 @@ pub(super) fn local_path_identity(url: &str, root: Option<&std::path::Path>) -> 
         .into_owned())
 }
 
+/// Where a file is filled before it takes its name, beside that name.
+const STAGING_DIR: &str = "___temp";
+
 /// Give the synced file `staged` the name `path` if nothing has it. A link does that in one
 /// step. A filesystem that has no links (some network and FUSE mounts and volume drivers)
 /// gets a check and a rename, which only the owner of the directory may do.
@@ -347,7 +350,7 @@ impl LocalFileSystem {
             ))
         })?;
         // Keep in-flight files outside the directory scanned by segment readers.
-        let staging_dir = parent.join("___temp");
+        let staging_dir = parent.join(STAGING_DIR);
         let staged = staging_dir.join(format!("{}.tmp", proximadb_kernel::uuid::Uuid::new_v4()));
         fs::create_dir_all(staging_dir)
             .await
@@ -395,7 +398,7 @@ impl LocalFileSystem {
 
     /// Create the object at `url` whole or not at all, unlike `write_if_absent`, which
     /// creates the name before its bytes. `AlreadyExists` where the name is taken. For
-    /// the few small objects that stop every later start when they are cut short. The
+    /// what stops every later start when it is cut short. The
     /// caller holds the ownership of the directory: see [`link_as_new`].
     pub(crate) async fn create_whole(&self, url: &str, data: &[u8]) -> FsResult<()> {
         let path = PathBuf::from(self.resolve_path(url)?);
@@ -409,6 +412,33 @@ impl LocalFileSystem {
         };
         self.publish(&path, false, async |staged| fs::write(staged, &data).await)
             .await
+    }
+
+    /// Remove what a process killed during a staged write below `folder_url` left behind:
+    /// the files of this filesystem's own staging names, nothing else. For a folder whose
+    /// owner calls this before it writes there.
+    pub(crate) async fn remove_staged(&self, folder_url: &str) -> FsResult<usize> {
+        let staging = PathBuf::from(self.resolve_path(folder_url)?).join(STAGING_DIR);
+        let mut entries = match fs::read_dir(&staging).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(FilesystemError::Io(error)),
+        };
+        let mut removed = 0;
+        while let Some(entry) = entries.next_entry().await.map_err(FilesystemError::Io)? {
+            let name = entry.file_name();
+            let own = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".tmp"))
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+            if own {
+                fs::remove_file(entry.path())
+                    .await
+                    .map_err(FilesystemError::Io)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Extract path from URL for stateless operations (uses centralized utility)
@@ -1718,6 +1748,26 @@ mod tests {
         assert!(std::fs::read(path("segment")).unwrap() == content(2));
         let staged = std::fs::read_dir(path("___temp")).unwrap().count();
         assert_eq!(staged, 0, "a staged file is left");
+    }
+
+    /// What a killed write left staged is removed; any other file there stays.
+    #[tokio::test]
+    async fn only_files_of_its_own_staging_names_are_removed() {
+        let dir = TempDir::new().unwrap();
+        let staging = dir.path().join(STAGING_DIR);
+        std::fs::create_dir_all(&staging).unwrap();
+        let own = staging.join(format!("{}.tmp", proximadb_kernel::uuid::Uuid::new_v4()));
+        let others = [staging.join("notes.tmp"), staging.join("batch.bcwal")];
+        for file in others.iter().chain([&own]) {
+            std::fs::write(file, "x").unwrap();
+        }
+        let fs = LocalFileSystem::new(LocalConfig::default()).await.unwrap();
+
+        let url = format!("file://{}", dir.path().display());
+        assert_eq!(fs.remove_staged(&url).await.unwrap(), 1);
+
+        assert!(!own.exists());
+        assert!(others.iter().all(|file| file.exists()));
     }
 
     /// Where links are refused the staged file is renamed, and a name that is taken

@@ -5,6 +5,7 @@
 //!
 //! It accepts a `WALEncryptionLayer`, which only tests pass: the WAL is not encrypted (TD-ENC-1).
 
+use crate::storage::persistence::filesystem::local::LocalFileSystem;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -325,16 +326,22 @@ impl WriteAheadLogDiskManager {
         data_to_write.extend_from_slice(&header);
         data_to_write.extend_from_slice(&payload);
 
-        // Write data atomically; for object stores this will write to a temp and
-        // then rename to the final path.
         let filesystem = self.filesystem_factory.get_filesystem(&file_url)?;
-        let strategy = crate::storage::persistence::filesystem::write_strategy::WriteStrategyFactory
-            ::create_metadata_strategy(&*filesystem, None)?;
-        let file_options = strategy.create_file_options(&*filesystem, &file_url)?;
-        filesystem
-            .write_if_absent(&file_url, &data_to_write, Some(file_options))
-            .await
-            .context("Failed to write WriteBuffer batch to disk")?;
+        // A batch file cut short stops every later start (TD-WAL-7), so it appears whole
+        // or not at all. An object store's create is whole by itself; a local disk's names
+        // the file before its bytes, so there it is staged, synced and linked into place.
+        let written = match filesystem.as_any().downcast_ref::<LocalFileSystem>() {
+            Some(local) => local.create_whole(&file_url, &data_to_write).await,
+            None => {
+                let strategy = crate::storage::persistence::filesystem::write_strategy::WriteStrategyFactory
+                    ::create_metadata_strategy(&*filesystem, None)?;
+                let file_options = strategy.create_file_options(&*filesystem, &file_url)?;
+                filesystem
+                    .write_if_absent(&file_url, &data_to_write, Some(file_options))
+                    .await
+            }
+        };
+        written.context("Failed to write WriteBuffer batch to disk")?;
 
         // Sync to disk if requested
         if sync_to_disk {
@@ -533,6 +540,23 @@ impl WriteAheadLogDiskManager {
             recovery_token: None,
             record_ordinals: Vec::new(),
         })
+    }
+
+    /// Remove what a process killed during a batch write left staged in the collection's
+    /// log folder. Only a start that may write calls this, before it writes there.
+    pub(crate) async fn remove_staged(&self, collection_id: &str) -> Result<()> {
+        let dir_url = self.collection_wal_url(collection_id);
+        let filesystem = self.filesystem_factory.get_filesystem(&dir_url)?;
+        if let Some(local) = filesystem.as_any().downcast_ref::<LocalFileSystem>() {
+            let removed = local
+                .remove_staged(&dir_url)
+                .await
+                .with_context(|| format!("cannot remove staged files below {dir_url}"))?;
+            if removed > 0 {
+                info!("removed {removed} unfinished batch file(s) below {dir_url}");
+            }
+        }
+        Ok(())
     }
 
     /// List all WAL files for a collection

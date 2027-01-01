@@ -39,6 +39,8 @@ struct CollectionLog {
     manifest_entries:
         Vec<crate::storage::persistence::write_ahead_log::manifest::GlobalManifestEntry>,
     files: Vec<WalFileInfo>,
+    /// The folders that were listed, as bases.
+    bases: Vec<String>,
 }
 
 /// Manager for WAL recovery operations
@@ -533,6 +535,7 @@ impl RecoveryManager {
             collection,
             manifest_entries,
             files,
+            bases: candidate_bases,
         })
     }
 
@@ -579,7 +582,14 @@ impl RecoveryManager {
             collection,
             manifest_entries,
             files: listed,
+            bases,
         } = Self::collection_log(wal_context, collection_id, &disk_manager, local_wal_dir).await?;
+        // A killed write left no batch file, only its staged bytes; nobody was answered.
+        for base in bases {
+            WriteAheadLogDiskManager::new(disk_manager.filesystem_factory().clone(), base)
+                .remove_staged(collection_id)
+                .await?;
+        }
         if listed.is_empty() {
             return Ok((0, 0));
         }
