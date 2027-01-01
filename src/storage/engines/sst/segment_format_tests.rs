@@ -3366,7 +3366,8 @@ async fn stage_f_parallel_decode_matches_serial_at_every_degree() {
         .collect();
     let ctx = std::sync::Arc::new(StageFDecodeCtx {
         path: "seg.pax".to_string(),
-        filter: partition_filter("p3"),
+        prune: partition_filter("p3"),
+        condition: Some(partition_filter("p3")),
         filter_context: crate::core::search::sql_value_filter::FilterContext::owned_by("t1"),
         strict_security: None,
         field_map,

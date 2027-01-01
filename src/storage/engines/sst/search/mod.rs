@@ -1152,13 +1152,14 @@ impl SstEngine {
                     // 2026-08-31, see `pax_filtered_cascade_enabled`); any stage-F
                     // failure or a non-coalesced segment falls back to the exact path
                     // (fail-safe, never an incorrect result).
-                    let effective_filter = filter_expression.or(strict_security_filter);
-                    let row_allow = match effective_filter {
-                        Some(filter) if pax_filtered_cascade_enabled() => {
+                    let restricted =
+                        filter_expression.is_some() || strict_security_filter.is_some();
+                    let row_allow = match restricted {
+                        true if pax_filtered_cascade_enabled() => {
                             match pax_filtered_row_allow_with_security(
                                 fs.as_ref(),
                                 sstable_path,
-                                filter,
+                                filter_expression,
                                 strict_security_filter,
                                 self.segment_invariants_cache.as_deref(),
                                 known_size,
@@ -1189,7 +1190,7 @@ impl SstEngine {
                     // header-prefix internally (cached) + returns Ok(None) for a non-
                     // coalesced segment, so no separate 4 B magic-detection GET is needed
                     // (collapses the redundant offset-0 prefix read the FS trace found).
-                    if effective_filter.is_none() || row_allow.is_some() {
+                    if !restricted || row_allow.is_some() {
                         // Boxed: the cascade future is large, and it is awaited
                         // under one of two scopes below.
                         let search = Box::pin(rabitq_search_segment_coalesced_allowed(

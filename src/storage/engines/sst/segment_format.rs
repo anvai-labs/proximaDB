@@ -1574,17 +1574,28 @@ pub(crate) async fn pax_filtered_row_allow(
     known_size: Option<u64>,
     filter_context: &crate::core::search::sql_value_filter::FilterContext,
 ) -> Result<Option<(proximadb_block_format::RowAllow, FilteredRowAllowStats)>> {
-    pax_filtered_row_allow_with_security(fs, path, filter, None, cache, known_size, filter_context)
-        .await
+    pax_filtered_row_allow_with_security(
+        fs,
+        path,
+        Some(filter),
+        None,
+        cache,
+        known_size,
+        filter_context,
+    )
+    .await
 }
 
 /// Variant of [`pax_filtered_row_allow`] that also enforces a strict 3-valued
 /// ABAC security predicate on every candidate row (both Region E and Region D)
 /// while building the pre-candidate allow-set (TD-SHAPE-1 S5 / ADR-105 D7).
+/// The caller's condition and the security predicate are apart, each with its own
+/// rule: the condition reads the owner, the predicate reads properties only. With
+/// neither there is no allow-set to build (`Ok(None)`).
 pub(crate) async fn pax_filtered_row_allow_with_security(
     fs: &dyn proximadb_storage_filesystem_types::FileSystem,
     path: &str,
-    filter: &proximadb_filter_expression::FilterExpression,
+    condition: Option<&proximadb_filter_expression::FilterExpression>,
     strict_security: Option<&proximadb_filter_expression::FilterExpression>,
     cache: Option<&SegmentInvariantsCache>,
     known_size: Option<u64>,
@@ -1593,6 +1604,11 @@ pub(crate) async fn pax_filtered_row_allow_with_security(
     use proximadb_block_format::{RowAllow, evaluate_block};
     use proximadb_storage_common::segment_layout::{SegmentFooterIndex, SegmentHeaderPrefix};
 
+    // What the block statistics are asked: either predicate alone admits a superset
+    // of the rows both admit, so a block it rules out holds no answer.
+    let Some(filter) = condition.or(strict_security) else {
+        return Ok(None);
+    };
     // TD-FPRUNE-1 PR-A: every GET here is attributed to the `FilterRowAllow`
     // tier, and the wall is split into time awaiting reads (`fetch_us`, the
     // wall of each wave) and time decoding + evaluating (`decode_us`).
@@ -1664,7 +1680,8 @@ pub(crate) async fn pax_filtered_row_allow_with_security(
     // `&dyn Fn` held across `.await` would make the future `!Send`).
     let ctx = std::sync::Arc::new(StageFDecodeCtx {
         path: path.to_string(),
-        filter: filter.clone(),
+        prune: filter.clone(),
+        condition: condition.cloned(),
         filter_context: filter_context.clone(),
         strict_security: strict_security.cloned(),
         field_map: footer
@@ -1708,7 +1725,7 @@ pub(crate) async fn pax_filtered_row_allow_with_security(
             stage_f_from_filter_region(
                 fs,
                 path,
-                filter,
+                condition,
                 strict_security,
                 &footer,
                 header.footer_off,
@@ -1940,7 +1957,7 @@ struct RegionEAllow {
 async fn stage_f_from_filter_region(
     fs: &dyn proximadb_storage_filesystem_types::FileSystem,
     path: &str,
-    filter: &proximadb_filter_expression::FilterExpression,
+    condition: Option<&proximadb_filter_expression::FilterExpression>,
     strict_security: Option<&proximadb_filter_expression::FilterExpression>,
     footer: &proximadb_storage_common::segment_layout::SegmentFooterIndex,
     footer_off: u64,
@@ -1960,15 +1977,17 @@ async fn stage_f_from_filter_region(
     // A comparison on a field of the record's own reads that field on a row without the
     // property. Region E holds what the properties resolved to on each row, so it cannot
     // answer for such a row: the segment is answered from Region D (TD-FILT-ID-1).
-    if proximadb_search_types::sql_value_filter::names_identity_field(filter) {
+    // The security predicate reads properties only, which is what Region E holds.
+    if condition.is_some_and(proximadb_search_types::sql_value_filter::names_identity_field) {
         return Ok(None);
     }
-    let mut fields = filter_fields(filter);
-    if let Some(sec) = strict_security {
-        fields.extend(filter_fields(sec));
-        fields.sort_unstable();
-        fields.dedup();
-    }
+    let mut fields: Vec<&str> = condition
+        .into_iter()
+        .chain(strict_security)
+        .flat_map(filter_fields)
+        .collect();
+    fields.sort_unstable();
+    fields.dedup();
     let mut ranges = Vec::with_capacity(fields.len());
     for field in &fields {
         let Some((off, len)) = region.column(field) else {
@@ -2019,7 +2038,7 @@ async fn stage_f_from_filter_region(
     let mut rows_matched = 0usize;
     match columns.as_slice() {
         [] => {
-            if evaluate_filter_resolved(filter, &|_| None)
+            if condition.is_none_or(|c| evaluate_filter_resolved(c, &|_| None))
                 && strict_security
                     .is_none_or(|sec| evaluate_filter_resolved_type_strict(sec, &|_| None))
             {
@@ -2031,7 +2050,7 @@ async fn stage_f_from_filter_region(
             let matches: Vec<bool> = (0..column.dict_len())
                 .map(|code| {
                     let resolve = |_: &str| column.entry(code).cloned();
-                    evaluate_filter_resolved(filter, &resolve)
+                    condition.is_none_or(|c| evaluate_filter_resolved(c, &resolve))
                         && strict_security
                             .is_none_or(|sec| evaluate_filter_resolved_type_strict(sec, &resolve))
                 })
@@ -2053,7 +2072,7 @@ async fn stage_f_from_filter_region(
                     let i = fields.iter().position(|f| *f == field)?;
                     columns.get(i)?.entry(*codes.get(i)?).cloned()
                 };
-                if evaluate_filter_resolved(filter, &resolve)
+                if condition.is_none_or(|c| evaluate_filter_resolved(c, &resolve))
                     && strict_security
                         .is_none_or(|sec| evaluate_filter_resolved_type_strict(sec, &resolve))
                 {
@@ -2131,7 +2150,9 @@ const STAGE_F_WAVE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Per-query state the Stage F decode workers share.
 struct StageFDecodeCtx {
     path: String,
-    filter: proximadb_filter_expression::FilterExpression,
+    /// What the block statistics are asked.
+    prune: proximadb_filter_expression::FilterExpression,
+    condition: Option<proximadb_filter_expression::FilterExpression>,
     filter_context: crate::core::search::sql_value_filter::FilterContext,
     strict_security: Option<proximadb_filter_expression::FilterExpression>,
     /// User shred columns only (R5): filter field name → PAX col-id.
@@ -2169,7 +2190,7 @@ fn stage_f_decode_block(
     let reader = PaxBlockReader::open(bytes)
         .map_err(|e| anyhow::anyhow!("filtered stage-F block open {path}: {e}"))?;
     let resolve_field = |field: &str| -> Option<i32> { ctx.field_map.get(field).copied() };
-    if evaluate_block(&reader, &ctx.filter, &resolve_field)
+    if evaluate_block(&reader, &ctx.prune, &resolve_field)
         == proximadb_block_format::PruneResult::Skip
     {
         return Ok(None);
@@ -2182,12 +2203,14 @@ fn stage_f_decode_block(
         let props = flat
             .props_tree()
             .map_err(|e| anyhow::anyhow!("filtered stage-F props {path}: {e}"))?;
-        if crate::core::search::sql_value_filter::evaluate_filter_on_row(
-            &ctx.filter,
-            &props,
-            &flat.oid,
-            &ctx.filter_context,
-        ) && ctx.strict_security.as_ref().is_none_or(|sec| {
+        if ctx.condition.as_ref().is_none_or(|condition| {
+            crate::core::search::sql_value_filter::evaluate_filter_on_row(
+                condition,
+                &props,
+                &flat.oid,
+                &ctx.filter_context,
+            )
+        }) && ctx.strict_security.as_ref().is_none_or(|sec| {
             crate::core::search::sql_value_filter::evaluate_filter_proxima_type_strict(sec, &props)
         }) {
             matched.push(job.start_ordinal + local);

@@ -3648,10 +3648,9 @@ impl VectorOperationsService {
         Option<crate::query::explain::VectorObjectEconomyExplain>,
     )> {
         // ABAC seam (cache-safe + pre-candidate — TD-SHAPE-1 S5 / ADR-105 D7):
-        // ALWAYS fold the subject's compiled security predicate into `filter`
-        // (for SST Stage F / exact scan / WAL pre-candidate generation) AND
-        // carry `strict_security` for strict 3-valued candidate admission and
-        // defense-in-depth refinement. Denied ⇒ fail-closed empty with 0 I/O.
+        // The subject's compiled security predicate goes down as `strict_security`,
+        // beside the caller's `filter`: it admits candidates by strict 3-valued
+        // logic and is applied again to the answer. Denied ⇒ fail-closed empty with 0 I/O.
         #[cfg(feature = "abac-policy")]
         let (filter, strict_security) = match self
             .records_read_context(subject, tenant_stable_id, auth_class, collection_id)
@@ -3966,9 +3965,9 @@ impl VectorOperationsService {
         proximadb_search_types::top_k_limit::check_top_k(k as u64)?;
         use std::time::Instant;
         let total_start = Instant::now();
-        // TD-SHAPE-1 S5 / ADR-105 D7: ALWAYS push the subject's security
-        // predicate into pre-candidate search (`filter`) AND carry
-        // `strict_security` for pre-candidate strict 3VL + defense-in-depth.
+        // TD-SHAPE-1 S5 / ADR-105 D7: the subject's security predicate goes down as
+        // `strict_security`, beside the caller's `filter`, for pre-candidate strict
+        // 3VL and defense-in-depth.
         #[cfg(feature = "abac-policy")]
         let (filter, strict_security) = self.apply_abac_vector_filter(filter, _read_context);
         #[cfg(not(feature = "abac-policy"))]
