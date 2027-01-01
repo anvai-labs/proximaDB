@@ -50,9 +50,9 @@ mod flush;
 // Collection-resolution + engine-resolution collaborator (Phase 2.1 decomposition)
 mod resolver;
 
-// WAL-first, per-collection-engine point-read collaborator
 #[cfg(test)]
 pub(crate) mod fed_collection;
+// WAL-first, per-collection-engine point-read collaborator
 mod read;
 #[cfg(test)]
 mod read_freshness_tests;

@@ -8,8 +8,8 @@
 //!
 //! * the WAL flush funnel (`flush_materializer`) adds the bytes it published;
 //! * SST compaction (`Compaction::retire_task_inputs`) applies output − inputs;
-//! * recovery materialization and bulk ingest, which bypass the funnel, add the
-//!   bytes they published.
+//! * recovery materialization, which bypasses the funnel, adds the bytes it
+//!   published.
 //!
 //! [`AtRestLedger`] is the authority for the figure. For each collection it
 //! holds the bytes this process last established (the target) and the deltas

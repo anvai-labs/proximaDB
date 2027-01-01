@@ -46,7 +46,7 @@ pub struct Config {
     ///
     /// When present, ProximaDB opens the queue subsystem at startup
     /// and async ingest (`/v2/documents?mode=async`) routes through
-    /// `producer.send` → background drainer → bulk-load. When absent,
+    /// `producer.send` → background drainer → upsert. When absent,
     /// async ingest degrades to inline embed.
     ///
     /// Override precedence (highest wins) — see

@@ -62,7 +62,7 @@ pub struct FlushParameters {
     /// review round 8): `Some(map)` — the catalog was consulted, and an EMPTY
     /// map means the collection set nothing, so server defaults apply as
     /// normal; `None` — this flush path never consulted the catalog
-    /// (bulk-ingest, the WAL flush coordinator, recovery), so a
+    /// (the WAL flush coordinator, recovery), so a
     /// per-collection opt-out would be invisible and the server's broader
     /// defaults must not be applied on its behalf. A bare `HashMap` forced
     /// an emptiness heuristic that either left the server default inert for

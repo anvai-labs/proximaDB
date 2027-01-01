@@ -48,7 +48,7 @@ pub struct ProximaDB {
     drainer: Option<DrainerTask>,
     /// Per-collection bytes at rest: the authority for `stats.data_size_bytes`.
     /// The storage layer reports each net durable-byte change (flush,
-    /// compaction, recovery, bulk ingest) here, and the KSU ticks project the
+    /// compaction, recovery) here, and the KSU ticks project the
     /// ledger's targets onto the catalog rows and report the targets.
     at_rest_ledger: Arc<storage::at_rest::AtRestLedger>,
 }

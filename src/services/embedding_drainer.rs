@@ -28,13 +28,13 @@
 //! `EmbeddingService::embed_sync`, and forwards the populated
 //! `ProximaRecord`s to the target collection through the
 //! [`DrainerInsertSink`] trait — which production wires to
-//! `UnifiedHandlers::handle_record_insert_batch_for_tenant`.
+//! `RecordUpsertSink` (`embedding_sink.rs`), an upsert of the record API.
 //!
 //! ## DrainerInsertSink trait
 //!
 //! Abstracts the insert target so tests can validate the drain logic
 //! without spinning up a full proximadb-server. Production has one
-//! impl (wrapping UnifiedHandlers); tests provide their own mock.
+//! impl (`RecordUpsertSink`); tests provide their own mock.
 //!
 //! ## What's still deferred
 //!
@@ -313,7 +313,6 @@ impl EmbeddingDrainer {
     }
 
     /// Process one polled batch: parse → embed → insert → ack.
-    ///
     async fn process_batch(
         &self,
         consumer: &proximadb_queue::Consumer,

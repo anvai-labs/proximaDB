@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use proximadb_data_model::ProximaValue;
-use proximadb_records::{EmbeddingCell, ProximaRecord, ProximaTreeNode};
+use proximadb_records::{EmbeddingCell, EmbeddingScalarType, ProximaRecord, ProximaTreeNode};
 use proximadb_runtime::CollectionPort;
 
 use crate::api_handlers::record_ops_service::RecordOpsService;
@@ -140,6 +140,15 @@ impl FedCollection {
 
     /// One batch of the background embedding writer.
     pub(crate) async fn embed_batch(&self, rows: &[(&str, &str)]) -> anyhow::Result<()> {
+        self.embed_batch_as(rows, None).await
+    }
+
+    /// The same, as the writer sends it for a collection of `precision`.
+    pub(crate) async fn embed_batch_as(
+        &self,
+        rows: &[(&str, &str)],
+        precision: Option<EmbeddingScalarType>,
+    ) -> anyhow::Result<()> {
         let rows = rows
             .iter()
             .map(|(id, c)| EmbeddedRecord {
@@ -148,7 +157,7 @@ impl FedCollection {
                 vector: vec![1.0, 0.0, 0.0],
                 vector_dim: 3,
                 metadata: [("c".to_string(), c.to_string())].into(),
-                target_precision: None,
+                target_precision: precision,
             })
             .collect();
         self.embedded

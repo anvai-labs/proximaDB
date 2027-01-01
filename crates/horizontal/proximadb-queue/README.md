@@ -86,8 +86,8 @@ respect them; deviations require explicit revision of this document.
    into a vector search result.
 8. **At-least-once delivery + idempotent consumer is the durability
    contract** (NOT exactly-once). Drainers may legitimately re-write
-   a record after a crash between SST commit and queue ack. The LSM
-   compaction in the target collection folds duplicates by oid, so
+   a record after a crash between the log append and the queue ack. The write
+   is an upsert by id, so
    customers see the record exactly once in search. Producers MUST
    supply a deterministic `source_record_id` for this to hold — fresh
    UUIDs per call defeat the dedup. This trade-off is deliberate;
@@ -101,10 +101,9 @@ respect them; deviations require explicit revision of this document.
 
 ## Architecture (LSM-aware)
 
-ProximaDB's storage engines (SST, VIPER, NOVA) are LSM-based. The sync
-write path and the async write path land at the same final storage layer
-(SSTs on disk) but take **deliberately different** routes there because
-the optimal LSM ingestion pattern differs by batch size.
+The sync write path and the async write path take the same way into a
+collection: an upsert into the unified log, and from there to memory,
+flush and compaction. They differ in where the embedding happens.
 
 ```
                                 customer
@@ -136,7 +135,7 @@ the optimal LSM ingestion pattern differs by batch size.
                           │             queue.poll(batch)
                           │                       │
                           │             embed batch in one shot
-                          │             sort by oid
+                          │
                           │                       │
                           ▼                       ▼
                           └───────────┬───────────┘
@@ -160,8 +159,14 @@ the optimal LSM ingestion pattern differs by batch size.
 | **Async** | 202 in <10ms; searchable in <5min | queue → batched embed → WAL → memtable → flush | The saving is in the batched inference; the storage write is the same |
 
 The queue's disk tier holds a message until the drainer has written it and
-acknowledged it. After a crash the drainer replays from its last
-acknowledgement; a row written twice is replaced, not duplicated.
+acknowledged it; with `sync_mode = "none"` the log is in memory only, and an
+acknowledged batch is lost in a crash before its flush. After a crash the
+drainer replays from its last acknowledgement; a row written twice is
+replaced, not duplicated.
+
+The row takes the time of the drainer's write, not of the request. A write or
+delete of the same id made after the 202 and before that write is overwritten,
+also when a message is delivered again.
 
 ### Storage isolation — queue files never reach the search index
 
@@ -235,18 +240,18 @@ The atomic boundary is `[C]`, the log's append of the batch.
 |---|---|
 | `[A]` and `[B]` | Message stays in queue; visibility timeout (or lease expiry) makes it available again; another consumer re-embeds + re-writes |
 | `[B]` and `[C]` | Same — inference is pure compute with no committed state; safe to redo |
-| `[C]` and `[D]` | SST is already in target collection; message still in queue (not yet ack'd); on restart, drainer re-embeds + writes again → **at-least-once duplicate** → LSM compaction folds records with the same oid |
+| `[C]` and `[D]` | The batch is in the log; message still in queue (not yet ack'd); on restart, drainer re-embeds + writes again → **at-least-once duplicate** → the upsert replaces the row of the same id |
 
 State is split deliberately:
 - **Queue state** (offset commits, in-flight tracking, lease metadata)
   lives in `{queue_root}/...`.
-- **Collection state** (SST segments, manifest) lives in the collection
+- **Collection state** (log, segments, manifest) lives in the collection
   service via `CatalogManager`.
 - The drainer is the **only** component that touches both.
 
 The queue's `Consumer::ack` is the single source of truth for "did
 processing complete." The collection service doesn't know about queue
-messages — it just sees SST writes arrive.
+messages — it just sees record writes arrive.
 
 #### Exactly-once vs at-least-once — picked at-least-once + idempotent consumer
 
@@ -259,7 +264,7 @@ the same observable behavior to customers:
 |---|---|
 | Message durability before delivery | Queue Strict-mode fsync before producer ack |
 | At-least-once delivery | Visibility timeout + lease expiry on crash means unacked messages are re-delivered |
-| Idempotent consumer | Drainer uses `tenant_id + source_record_id` as the SST oid; duplicate writes are folded by LSM compaction (same oid = single record) |
+| Idempotent consumer | Drainer uses `tenant_id + source_record_id` as the SST oid; a duplicate write replaces the row (same oid = single record) |
 | End-to-end exactly-once *behavior* | Customer sees the record exactly once in search because LSM dedup absorbs the duplicate writes from at-least-once delivery |
 
 **Producer contract.** The customer's `source_record_id` must be
@@ -294,8 +299,8 @@ cursor — segment retention is just storage, not state.
 
 ### Throughput economics — why the queue path is structurally cheaper
 
-The two paths take different LSM routes, but the larger cost difference
-lives in the embedding inference stage. The queue absorbs bursty
+The two paths write the same way; the cost difference lives in the
+embedding inference stage. The queue absorbs bursty
 customer traffic so the embedding worker runs at its optimal sustained
 throughput; the sync path has no such buffer.
 
@@ -313,7 +318,7 @@ A 32-record drainer batch costs ~1.5× a single-record inference (model
 load + tokenizer setup amortized) → **~21× more records per unit of
 compute** vs the sync path. This is the structural reason async ingest
 is roughly 5-10× cheaper per record at the inference layer. The storage
-write costs the same on both paths.
+write goes through the same path.
 
 This throughput differential is the architectural basis for the higher
 sync price tier in AnvaiOps pricing (the public-facing rate uses a +33%
@@ -324,7 +329,7 @@ business model that points back to this architectural cost profile.
 
 ### Per-tenant routing aligns queue partitions with storage assignment
 
-The drainer **must not** ship records to a different instance — the SST
+The drainer **must not** ship records to a different instance — the
 write needs to land on the instance that owns the target collection's
 storage. We achieve this by aligning the queue partition assignment with
 the tenant-to-instance assignment:
@@ -336,7 +341,7 @@ When partition_count == instance_count and instance K owns the partitions
 hashing to K:
   - Each drainer only consumes messages for tenants whose collection
     lives on the same instance
-  - SST writes are always local; no cross-instance RPC
+  - Writes are always local; no cross-instance RPC
   - Per-tenant FIFO is preserved across the instance boundary
 ```
 

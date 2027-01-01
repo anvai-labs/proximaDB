@@ -632,7 +632,7 @@ catalog.
 | Code-reasoned: the ABAC target table resolved the default tenant's `x`
 | Fusion resolves the vector collection once in the request tenant (`collection_id_in_tenant`); the ABAC target, the vector leg and the document leg act on the id. The port's native search resolves in its scope tenant before the ABAC context.
 
-| F6 bulk-load fast path (`src/services/bulk_load.rs`)
+| F6 bulk-load fast path (`src/services/bulk_load.rs`, removed by TD-EMBEDREAD-1)
 | Code-reasoned: `get_engine_for_collection(raw name)` picked the default tenant's engine
 | The engine is looked up by the id resolved in the caller's tenant; an unresolvable collection skips to the per-record path, which resolves in the tenant.
 |===

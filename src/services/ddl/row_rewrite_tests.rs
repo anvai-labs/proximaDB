@@ -170,7 +170,7 @@ async fn an_update_acknowledged_during_the_purge_of_a_dropped_column_is_there_af
     an_update_made_while_it_writes(table, "ALTER TABLE t DROP COLUMN gone").await
 }
 
-/// The background embedding writer writes a segment with its own times, and a read takes
+/// The background embedding writer writes a row as any record write does, and a read takes
 /// the later copy of a row: one that waited for the fill must not be older than it.
 #[tokio::test]
 async fn an_embedded_row_that_waited_for_the_fill_is_read_after_it() -> anyhow::Result<()> {
@@ -182,12 +182,16 @@ async fn an_embedded_row_that_waited_for_the_fill_is_read_after_it() -> anyhow::
         async move { table.embed("a", "new").await }
     });
     tokio::time::sleep(SETTLE).await;
-    assert!(!embedded.is_finished(), "the segment write did not wait");
+    assert!(!embedded.is_finished(), "the embedded write did not wait");
     table.door.open.add_permits(1);
     tokio::time::timeout(LIMIT, alter).await???;
     tokio::time::timeout(LIMIT, embedded).await???;
 
-    // Read as a scan reads it. A read by key does not see it yet (TD-EMBEDREAD-1).
+    assert_eq!(
+        prop(&table.row("a").await?, "c").as_deref(),
+        Some("new"),
+        "a read by id answers it"
+    );
     assert_eq!(
         prop(&table.scanned("a").await?, "c").as_deref(),
         Some("new"),

@@ -82,3 +82,25 @@ async fn an_embedded_batch_with_one_id_twice_keeps_the_later_row() -> anyhow::Re
     assert_eq!(prop(&rows.row("a").await?, "c").as_deref(), Some("second"));
     Ok(())
 }
+
+/// The log takes an embedded row of another precision than fp32, unflushed and flushed.
+#[tokio::test]
+async fn an_embedded_fp16_row_is_written_and_read() -> anyhow::Result<()> {
+    use proximadb_records::EmbeddingScalarType::Fp16;
+
+    for engine in ENGINES {
+        let rows = FedCollection::of(engine).await?;
+        rows.embed_batch_as(&[("a", "new")], Some(Fp16)).await?;
+        let unflushed = rows
+            .service
+            .vector(&rows.collection, "a", true, true)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no row a"))?;
+        assert_eq!(unflushed.embeddings[0].precision, Fp16, "{engine:?}");
+        rows.service
+            .force_flush_collection(&rows.collection)
+            .await?;
+        assert_eq!(read(&rows).await?, new_twice(), "{engine:?} [by id, scan]");
+    }
+    Ok(())
+}
