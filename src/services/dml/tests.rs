@@ -11623,11 +11623,11 @@ async fn a_catalog_that_cannot_be_read_does_not_say_a_table_is_absent() -> Resul
     // A table that is not there is no error: the statement itself reports it.
     assert!(dml.lock_table_for_ddl("nosuch", None).await.is_ok());
     let reserved = crate::storage::tenant::context::TenantContext::for_tenant_id("_operator");
+    assert!(dml.lock_table_for_ddl("t", Some(&reserved)).await.is_err());
     assert!(
         dml.table_visible_for_tenant("t", Some("_operator"))
             .await
             .is_err()
     );
-    assert!(dml.lock_table_for_ddl("t", Some(&reserved)).await.is_err());
     Ok(())
 }

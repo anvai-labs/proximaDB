@@ -897,6 +897,7 @@ async fn a_pod_binding_holds_for_every_spelling_of_its_table() {
             ("INSERT INTO PUBLIC.ORDERS VALUES (4, 4)", refused),
             ("UPDATE Orders SET v = 9 WHERE id = 1", refused),
             ("DELETE FROM public.Orders WHERE id = 1", refused),
+            ("TRUNCATE Orders", refused),
         ],
     )
     .await;
