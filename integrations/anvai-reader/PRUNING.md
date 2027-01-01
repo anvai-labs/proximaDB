@@ -3,7 +3,7 @@
 **Decision, 13 December 2026.** Pay for optional reads only on the surviving
 objects and only for a predicate that can use them. Compare both requests
 and bytes with ordinary projected decoding. Keep one implementation in the
-[shared reader](https://github.com/anvai-labs/pgdatalake/blob/033c0f8e5624204bf42b0c99c9b62a85983afd95/specs/lakehouse/modules/02g-predicate-evidence.md).
+[shared reader](https://github.com/anvai-labs/pgdatalake/blob/45bcee8cf28f1e1f27f36b20a9d357da0f999fff/specs/lakehouse/modules/02g-predicate-evidence.md).
 ProximaDB, PostgreSQL and embedded callers own binding, permission checks,
 a correct residual and their respective visibility contracts.
 
@@ -12,13 +12,13 @@ a correct residual and their respective visibility contracts.
 The [native adapter](README.md#bound-scan-predicates) accepts bound, signed
 32-bit and 64-bit comparisons, positive short lists and closed intervals.
 The shared reader uses compatible identity partitions, file bounds and
-group bounds. At #897 the reader can probe split-block Bloom filters for
+group bounds. At #925 the reader can probe split-block Bloom filters for
 up to two eligible equality or list conditions on distinct columns. It
 prefers the condition covering the most groups, then the fewest requests,
 then the first in input order. For 1 to 1,024 surviving groups, it can
 combine or split reads under an 8 MiB file budget. Each read costs at most
 a quarter of the covered column's compressed payload. See the
-[request limits](https://github.com/anvai-labs/pgdatalake/blob/033c0f8e5624204bf42b0c99c9b62a85983afd95/specs/lakehouse/modules/02g-predicate-evidence.md#implemented-optional-bloom-strategy)
+[request limits](https://github.com/anvai-labs/pgdatalake/blob/45bcee8cf28f1e1f27f36b20a9d357da0f999fff/specs/lakehouse/modules/02g-predicate-evidence.md#implemented-optional-bloom-strategy)
 for the minimum payload and gap rules. A missing offset or length leaves
 the group undecided.
 
