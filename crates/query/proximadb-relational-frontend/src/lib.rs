@@ -582,6 +582,7 @@ fn lower_select(
         let group_by: Vec<NamedExpr> = group_keys
             .iter()
             .map(|g| -> Result<NamedExpr, FrontendError> {
+                let g = grouped_item(g, &select.projection)?;
                 let expr = lower_expr_sealed(g, &scope)?;
                 let name = projection_alias_for_expr(g);
                 Ok(NamedExpr {
@@ -621,14 +622,10 @@ fn lower_select(
                 // column so their ordinals never collide.
                 let base_width = group_count + aggregates.len() + count_aggregates(expr);
                 let mut ctx = LoweringCtx::new(catalog, base_width);
-                let having_expr = lower_having(
-                    expr,
-                    &scope,
-                    &group_by,
-                    group_count,
-                    &mut aggregates,
-                    &mut ctx,
-                )?;
+                ctx.groups = Some(group_by.clone());
+                let names = post_aggregate_scope(&group_by, &aggregates);
+                let having_expr =
+                    lower_having(expr, &scope, &names, &group_by, &mut aggregates, &mut ctx)?;
                 plan = LogicalNode::Aggregate {
                     input: Box::new(plan),
                     group_by,
@@ -642,8 +639,8 @@ fn lower_select(
                 };
             }
             Some(expr) => {
-                let post_agg_scope = post_aggregate_scope(&group_by, &aggregates);
-                let having = Some(lower_expr_sealed(expr, &post_agg_scope)?);
+                let names = post_aggregate_scope(&group_by, &aggregates);
+                let having = Some(lower_over_groups(expr, &scope, &names, &group_by)?);
                 plan = LogicalNode::Aggregate {
                     input: Box::new(plan),
                     group_by,
@@ -1630,6 +1627,9 @@ struct LoweringCtx<'a> {
     /// Column width of the base relation, frozen BEFORE any hoist. Hoisted
     /// subquery columns are appended AFTER these, so base ordinals never shift.
     base_width: usize,
+    /// The group keys, where the base relation is a grouping: a subquery reads the outer
+    /// columns from them.
+    groups: Option<Vec<NamedExpr>>,
     /// Whether this is an expression of an `ON CONFLICT DO UPDATE`.
     upsert: bool,
     /// Subquery relations to `LEFT JOIN` onto the base relation, in allocation
@@ -1668,6 +1668,7 @@ impl<'a> LoweringCtx<'a> {
         Self {
             catalog: Some(catalog),
             base_width,
+            groups: None,
             upsert: false,
             hoisted: Vec::new(),
         }
@@ -1678,8 +1679,17 @@ impl<'a> LoweringCtx<'a> {
         Self {
             catalog: None,
             base_width: 0,
+            groups: None,
             upsert: false,
             hoisted: Vec::new(),
+        }
+    }
+
+    /// An expression of the outer query's FROM row, over the base relation.
+    fn over_base(&self, expr: Expr) -> Result<Expr, FrontendError> {
+        match &self.groups {
+            Some(group_by) => over_groups(expr, 0, group_by),
+            None => Ok(expr),
         }
     }
 
@@ -1901,17 +1911,19 @@ fn lower_correlated_scalar_aggregate(
         .iter()
         .enumerate()
         .map(|(i, (inner_key, outer_key))| {
-            Expr::bin(
+            Ok(Expr::bin(
                 BinaryOp::Eq,
-                Expr::column(outer_key.clone()),
+                ctx.over_base(Expr::column(outer_key.clone()))?,
                 Expr::column(ColumnRef {
                     name: inner_key.name.clone(),
                     ordinal: base + i,
                     ty: inner_key.ty.clone(),
                     nullable: true,
                 }),
-            )
+            ))
         })
+        .collect::<Result<Vec<_>, FrontendError>>()?
+        .into_iter()
         .reduce(|acc, e| Expr::bin(BinaryOp::And, acc, e))
         .ok_or_else(unsupported)?;
     let value_ty = agg.result_type();
@@ -1927,7 +1939,7 @@ fn lower_correlated_scalar_aggregate(
     // post-join value column. Non-aggregate leaves (literals, outer columns)
     // resolve against the outer scope — valid because the LEFT JOIN places the
     // outer columns first, so their ordinals are unchanged in the combined row.
-    build_scalar_over_agg(proj_sql, &agg_col, &inner_scope, outer_scope)
+    build_scalar_over_agg(proj_sql, &agg_col, &inner_scope, outer_scope, ctx)
 }
 
 /// The single aggregate call inside a scalar-subquery projection, which may be
@@ -1964,8 +1976,9 @@ fn build_scalar_over_agg(
     agg_col: &Expr,
     inner_scope: &Scope,
     outer_scope: &Scope,
+    ctx: &LoweringCtx,
 ) -> Result<Expr, FrontendError> {
-    let build = |sql: &SqlExpr| build_scalar_over_agg(sql, agg_col, inner_scope, outer_scope);
+    let build = |sql: &SqlExpr| build_scalar_over_agg(sql, agg_col, inner_scope, outer_scope, ctx);
     match sql {
         SqlExpr::Function(f) if is_aggregate_function_name(&f.name) => Ok(agg_col.clone()),
         SqlExpr::BinaryOp { left, op, right } => binary(
@@ -1991,7 +2004,7 @@ fn build_scalar_over_agg(
                     "a column of the subquery beside its aggregate".into(),
                 ));
             }
-            Ok(bound)
+            ctx.over_base(bound)
         }
     }
 }
@@ -2805,7 +2818,7 @@ fn lower_projection_with_aggregates(
                 for col in scope.all_columns() {
                     outputs.push(NamedExpr {
                         name: col.name.clone(),
-                        expr: Expr::column(col.clone()),
+                        expr: over_groups(Expr::column(col.clone()), 0, group_by)?,
                     });
                 }
                 continue;
@@ -2883,26 +2896,9 @@ fn lower_projection_with_aggregates(
                 // pre-aggregate ordinal — which would otherwise point into an
                 // aggregate column (wrong type/value) once the grouped column
                 // isn't the table's first column.
-                let ty = expr.result_type();
-                let output_expr = match group_by.iter().position(|g| g.expr == expr) {
-                    // Reference the group-key slot by the AGGREGATE OUTPUT's
-                    // declared name (the group-by key's name), NOT the projection
-                    // ALIAS. The alias belongs only on the enclosing `NamedExpr`
-                    // (the Project renames the column); the inner `ColumnRef` must
-                    // name the slot it indexes so name-based rebind in
-                    // `push_projections` resolves it. With the alias on the inner
-                    // ref, `SELECT g AS a … ORDER BY a` produced a `ColumnRef`
-                    // named `a` over an Aggregate output named `g`, and the
-                    // planner rebind failed (`column 'a' not in narrowed schema`,
-                    // TD-REL-LOWER-3 q3/q52).
-                    Some(slot) => Expr::column(ColumnRef {
-                        name: group_by[slot].name.clone(),
-                        ordinal: slot,
-                        ty,
-                        nullable: true,
-                    }),
-                    None => expr,
-                };
+                // The reference has the slot's declared name, not the select item's alias:
+                // a name-based rebind in `push_projections` looks for the former.
+                let output_expr = over_groups(expr, 0, group_by)?;
                 outputs.push(NamedExpr {
                     name,
                     expr: output_expr,
@@ -2938,7 +2934,7 @@ fn lower_agg_projection_expr(
     // occupy ordinals 0..group_count ahead of the aggregate slots).
     if !expr_contains_aggregate(sql) {
         let lowered = lower_expr_sealed(sql, scope)?;
-        return Ok(remap_group_key_refs(lowered, group_by));
+        return over_groups(lowered, 0, group_by);
     }
     match sql {
         SqlExpr::Nested(inner) => {
@@ -3022,7 +3018,7 @@ fn expr_contains_subquery(sql: &SqlExpr) -> bool {
 ///   above the Aggregate, via the shared [`lower_scalar_subquery`]) and replaced by
 ///   a `ColumnRef` to the hoisted column;
 /// - an aggregate-free / subquery-free leaf is a scalar over group keys / literals
-///   (`lower_expr_sealed` + [`remap_group_key_refs`]).
+///   ([`lower_over_groups`]).
 ///
 /// The result is a boolean expression over the combined
 /// `[group keys | aggregates | hoisted scalars]` schema, applied as a
@@ -3032,21 +3028,19 @@ fn expr_contains_subquery(sql: &SqlExpr) -> bool {
 fn lower_having(
     sql: &SqlExpr,
     scope: &Scope,
+    names: &Scope,
     group_by: &[NamedExpr],
-    group_count: usize,
     aggregates: &mut Vec<NamedAggregate>,
     ctx: &mut LoweringCtx,
 ) -> Result<Expr, FrontendError> {
     match sql {
-        SqlExpr::Nested(inner) => {
-            lower_having(inner, scope, group_by, group_count, aggregates, ctx)
-        }
+        SqlExpr::Nested(inner) => lower_having(inner, scope, names, group_by, aggregates, ctx),
         // Uncorrelated → hoisted `LEFT JOIN ON TRUE` over `AssertMaxOneRow`;
         // correlated → decorrelated. Reuses the shared scalar-subquery helper.
         SqlExpr::Subquery(q) => lower_scalar_subquery(q, scope, ctx),
         SqlExpr::Function(f) if is_aggregate_function_name(&f.name) => {
             let agg = lower_aggregate_call(f, scope)?;
-            let slot = group_count + aggregates.len();
+            let slot = group_by.len() + aggregates.len();
             let ty = agg.result_type();
             let name = format!("__agg_{slot}");
             aggregates.push(NamedAggregate {
@@ -3061,12 +3055,12 @@ fn lower_having(
             }))
         }
         SqlExpr::BinaryOp { left, op, right } => {
-            let l = lower_having(left, scope, group_by, group_count, aggregates, ctx)?;
-            let r = lower_having(right, scope, group_by, group_count, aggregates, ctx)?;
+            let l = lower_having(left, scope, names, group_by, aggregates, ctx)?;
+            let r = lower_having(right, scope, names, group_by, aggregates, ctx)?;
             written_binary(op, (left, l), (right, r))
         }
         SqlExpr::UnaryOp { op, expr } => {
-            let inner = lower_having(expr, scope, group_by, group_count, aggregates, ctx)?;
+            let inner = lower_having(expr, scope, names, group_by, aggregates, ctx)?;
             match lower_unary_op(op)? {
                 Some(u) => Ok(Expr::UnaryOp {
                     op: u,
@@ -3077,39 +3071,112 @@ fn lower_having(
         }
         // A subtree with neither aggregate nor subquery: a scalar over group keys /
         // literals — lower directly, remapping group-key refs to their post-agg slot.
-        _ => {
-            let lowered = lower_expr_sealed(sql, scope)?;
-            Ok(remap_group_key_refs(lowered, group_by))
-        }
+        _ => lower_over_groups(sql, scope, names, group_by),
     }
 }
 
-/// Remap every `Expr::Column` in `expr` that references a GROUP BY key to that
-/// key's post-aggregate slot (`ordinal` = its position in `group_by`, `name` =
-/// the group-key's declared name). Non-group columns and literals pass through
-/// unchanged. Used for the aggregate-free sub-expressions of a nested-aggregate
-/// projection (e.g. the `yr` in `sum(vol) + yr`), so they index the Aggregate
-/// output rather than a stale pre-aggregate ordinal.
-fn remap_group_key_refs(expr: Expr, group_by: &[NamedExpr]) -> Expr {
-    match &expr {
-        Expr::Column(c) => {
-            if let Some(slot) = group_by.iter().position(|g| g.expr == expr) {
-                return Expr::column(ColumnRef {
-                    name: group_by[slot].name.clone(),
-                    ordinal: slot,
-                    ty: c.ty.clone(),
-                    nullable: c.nullable,
-                });
-            }
-            expr
+/// Lower a part of HAVING that has neither aggregate nor subquery. A name is a column of
+/// the FROM clause, and only where that has none of this name an output (`names`).
+fn lower_over_groups(
+    sql: &SqlExpr,
+    scope: &Scope,
+    names: &Scope,
+    group_by: &[NamedExpr],
+) -> Result<Expr, FrontendError> {
+    let expr = lower_expr_sealed(sql, &scope.within(names))?;
+    over_groups(expr, names.columns.len(), group_by)
+}
+
+/// The expression that a GROUP BY item means: a number is a position in the select list.
+fn grouped_item<'a>(
+    written: &'a SqlExpr,
+    projection: &'a [SelectItem],
+) -> Result<&'a SqlExpr, FrontendError> {
+    let SqlExpr::Value(ValueWithSpan {
+        value: SqlValue::Number(position, _),
+        ..
+    }) = written
+    else {
+        return Ok(written);
+    };
+    let unsupported = |what| FrontendError::Unsupported(format!("GROUP BY {position}{what}"));
+    let index = position
+        .parse::<usize>()
+        .map_err(|_| unsupported(", which is no position"))?;
+    // A star before the position stands for more than one column.
+    let before = projection.iter().take(index);
+    if before.clone().any(|item| {
+        !matches!(
+            item,
+            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+        )
+    }) {
+        return Err(unsupported(" beside a star"));
+    }
+    match index.checked_sub(1).and_then(|index| projection.get(index)) {
+        Some(SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) => Ok(expr),
+        _ => Err(refused(
+            "42P10",
+            format!("GROUP BY position {position} is not in select list"),
+        )),
+    }
+}
+
+/// An expression of the FROM clause's row as it reads above the grouping, whose row is
+/// `[group keys | aggregates]`: a group key is its slot, by position and by the slot's
+/// own name, and an expression over group keys is over their slots. Any other column
+/// has no one value in a group, which is the statement's refusal.
+///
+/// The first `slots` ordinals of `expr` already are slots; the FROM row follows them.
+fn over_groups(expr: Expr, slots: usize, group_by: &[NamedExpr]) -> Result<Expr, FrontendError> {
+    if let Some(slot) = group_by
+        .iter()
+        .position(|key| moved_by(key.expr.clone(), slots) == expr)
+    {
+        return Ok(Expr::column(ColumnRef {
+            name: group_by[slot].name.clone(),
+            ordinal: slot,
+            ty: expr.result_type(),
+            nullable: true,
+        }));
+    }
+    if let Expr::Column(column) = &expr {
+        if column.ordinal < slots {
+            return Ok(expr);
         }
-        _ => map_expr_children(expr, &mut |child| remap_group_key_refs(child, group_by)),
+        return Err(refused(
+            "42803",
+            format!(
+                "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate \
+                 function",
+                column.name
+            ),
+        ));
+    }
+    let mut refusal = None;
+    let mapped = map_expr_children(expr, &mut |child| {
+        over_groups(child.clone(), slots, group_by).unwrap_or_else(|error| {
+            refusal.get_or_insert(error);
+            child
+        })
+    });
+    refusal.map_or(Ok(mapped), Err)
+}
+
+/// `expr` over a row that has `by` more columns in front.
+fn moved_by(expr: Expr, by: usize) -> Expr {
+    match expr {
+        Expr::Column(mut column) => {
+            column.ordinal += by;
+            Expr::Column(column)
+        }
+        other => map_expr_children(other, &mut |child| moved_by(child, by)),
     }
 }
 
 /// Structural map over an expression's immediate child expressions, rebuilding
 /// the node with each child passed through `f`. Leaves (Column/Literal) are
-/// returned unchanged. Keeps recursive rewrites (e.g. [`remap_group_key_refs`])
+/// returned unchanged. Keeps recursive rewrites (e.g. [`over_groups`])
 /// from having to enumerate every operator variant at each call site.
 fn map_expr_children(expr: Expr, f: &mut dyn FnMut(Expr) -> Expr) -> Expr {
     match expr {

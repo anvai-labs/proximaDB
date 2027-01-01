@@ -252,3 +252,110 @@ fn a_name_that_two_inner_entries_have_is_refused_everywhere() {
     let sql = format!("SELECT a.id, (SELECT max(x.id) {INNER} n = 1 AND x.id = a.id) FROM a");
     assert!(lowered(&sql).is_ok(), "{:?}", lowered(&sql));
 }
+
+/// The predicate over the grouped row, wherever the plan has it, and the joins' conditions.
+fn over_the_groups(sql: &str) -> (Option<Expr>, Vec<Expr>) {
+    let (mut having, mut joined) = (None, Vec::new());
+    let mut plan = lowered(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    loop {
+        plan = match plan {
+            LogicalNode::Project { input, .. } => *input,
+            LogicalNode::Filter { input, predicate } => {
+                having = Some(predicate);
+                *input
+            }
+            LogicalNode::Join { left, on, .. } => {
+                joined.extend(on);
+                *left
+            }
+            LogicalNode::Aggregate { having: own, .. } => return (own.or(having), joined),
+            other => panic!("{sql}: {other:?}"),
+        };
+    }
+}
+
+/// The ordinals of the columns that an expression reads.
+fn ordinals(expr: &Expr) -> Vec<usize> {
+    match expr {
+        Expr::Column(column) => vec![column.ordinal],
+        Expr::BinaryOp { left, right, .. } => [ordinals(left), ordinals(right)].concat(),
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn a_grouped_query_reads_its_group_keys() {
+    // The FROM row is (id, k, n), the grouped one (k, count).
+    for (list, expected) in [("k", 0), ("k + 1", 0), ("count(*)", 1), ("count(*) + 1", 2)] {
+        let sql = format!("SELECT count(*), {list} AS x FROM a GROUP BY k");
+        let Ok(LogicalNode::Project { outputs, .. }) = lowered(&sql) else {
+            panic!("{sql}: {:?}", lowered(&sql));
+        };
+        let read = ordinals(&outputs[1].expr);
+        // Each written aggregate has a slot of its own.
+        let expected = if list == "count(*)" { 2 } else { expected };
+        assert_eq!(read, [expected], "{sql}");
+    }
+    for (having, expected) in [
+        ("k > 1", vec![0]),
+        ("a.k > 1", vec![0]),
+        ("k + 1 > 2", vec![0]),
+        ("count(*) > k", vec![2, 0]),
+        // No column of the FROM clause has this name.
+        ("c > 1", vec![1]),
+        ("c > 1 AND count(*) > 1", vec![1, 2]),
+    ] {
+        let sql = format!("SELECT k, count(*) AS c FROM a GROUP BY k HAVING {having}");
+        let (predicate, _) = over_the_groups(&sql);
+        assert_eq!(predicate.as_ref().map(ordinals), Some(expected), "{sql}");
+    }
+}
+
+#[test]
+fn a_column_that_is_no_group_key_is_refused() {
+    for sql in [
+        "SELECT n, count(*) FROM a GROUP BY k",
+        "SELECT sum(n) + id FROM a GROUP BY k",
+        "SELECT * FROM a GROUP BY k",
+        "SELECT count(*), n FROM a",
+        // The output of this name is not what HAVING means.
+        "SELECT k, count(*) AS n FROM a GROUP BY k HAVING n > 1",
+        "SELECT k, count(*) AS n FROM a GROUP BY k HAVING n > 1 AND count(*) > 0",
+        "SELECT n FROM a GROUP BY n HAVING count(*) > (SELECT max(b.id) FROM b WHERE b.k = a.k)",
+        "SELECT n FROM a GROUP BY n HAVING n > (SELECT max(b.id) + a.k FROM b WHERE b.k = a.n)",
+    ] {
+        assert_eq!(refusal(sql), Some("42803"), "{sql}");
+    }
+}
+
+#[test]
+fn a_subquery_in_having_joins_the_groups() {
+    // (k, count, count) of the groups, then (k, max) of the subquery.
+    let sql = "SELECT k, count(*) FROM a GROUP BY k \
+               HAVING count(*) > (SELECT max(b.id) + a.k FROM b WHERE b.k = a.k)";
+    let (predicate, joined) = over_the_groups(sql);
+    assert_eq!(joined.iter().map(ordinals).collect::<Vec<_>>(), [[0, 3]]);
+    assert_eq!(predicate.as_ref().map(ordinals), Some(vec![2, 4, 0]));
+}
+
+#[test]
+fn a_number_in_group_by_is_a_position_of_the_select_list() {
+    for (number, name) in [
+        (
+            "SELECT k, count(*) FROM a GROUP BY 1",
+            "SELECT k, count(*) FROM a GROUP BY k",
+        ),
+        (
+            "SELECT count(*), k + n AS x FROM a GROUP BY 2",
+            "SELECT count(*), k + n AS x FROM a GROUP BY k + n",
+        ),
+    ] {
+        assert!(lowered(name).is_ok(), "{name}: {:?}", lowered(name));
+        assert_eq!(lowered(number), lowered(name), "{number}");
+    }
+    for position in ["0", "3"] {
+        let sql = format!("SELECT k, count(*) FROM a GROUP BY {position}");
+        assert_eq!(refusal(&sql), Some("42P10"), "{sql}");
+    }
+    assert_eq!(refusal("SELECT *, k FROM a GROUP BY 1"), None);
+}

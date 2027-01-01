@@ -484,6 +484,30 @@ const CASES: &[Case] = &[
         postgres: Ok(&["2|1", "9|1"]),
     },
     Case {
+        fault: "grouped-list",
+        before: &[],
+        sql: "SELECT k, count(*) FROM a GROUP BY 1",
+        postgres: Ok(&["1|2", "2|1", "9|1"]),
+    },
+    Case {
+        fault: "grouped-list",
+        before: &[],
+        sql: "SELECT count(*), k + n AS x FROM a GROUP BY 2",
+        postgres: Ok(&["1|12", "1|14", "1|21", "1|31"]),
+    },
+    Case {
+        fault: "grouped-list",
+        before: &[],
+        sql: "SELECT k, count(*) FROM a GROUP BY 3",
+        postgres: Err("42P10"),
+    },
+    Case {
+        fault: "grouped-list",
+        before: &[],
+        sql: "SELECT k + 1 AS x, count(*) FROM a GROUP BY x",
+        postgres: Ok(&["10|1", "2|2", "3|1"]),
+    },
+    Case {
         fault: "unread-clause",
         before: &[],
         sql: "SELECT id FROM a TABLESAMPLE SYSTEM (0)",
