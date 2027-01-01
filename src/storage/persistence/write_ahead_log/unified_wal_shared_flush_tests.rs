@@ -22,9 +22,10 @@ use super::wal_operations::{
 };
 use crate::storage::persistence::filesystem::FilesystemFactory;
 use proximadb_graph_engine_traits::GraphEngine;
-use proximadb_graph_model::{Node, PropertyValue};
+use proximadb_graph_model::{GraphOperation, Node, PropertyValue};
 use proximadb_storage_ports::{
     CanonicalWalReaderPort, FilesystemPort, GraphWalFactory, GraphWalPort, GraphWalReaderPort,
+    LogTurn,
 };
 
 const WAL: &str = "s3://shared-flush/graph";
@@ -622,8 +623,84 @@ async fn a_writer_that_arrives_after_a_truncation_is_written_after_it() -> Resul
     Ok(())
 }
 
+/// What each turn of a write of node `n` saw as it was given back, in the order the turns were
+/// given back: the value the write carried, and the value the engine held for `n` then.
+type TurnsGivenBack = Arc<std::sync::Mutex<Vec<(PropertyValue, Option<PropertyValue>)>>>;
+
+/// The record of the turns, and the engine they read.
+#[derive(Default)]
+struct TurnsSeen {
+    given_back: TurnsGivenBack,
+    engine: std::sync::OnceLock<std::sync::Weak<crate::graph::OrionGraphEngine>>,
+}
+
+/// The shared writer, handing out turns that record what they see when they are given back.
+/// The log orders the giving back, so the record does not depend on which task runs first.
+struct RecordingPort {
+    inner: SharedWalWriter,
+    seen: Arc<TurnsSeen>,
+}
+
+#[async_trait::async_trait]
+impl GraphWalPort for RecordingPort {
+    async fn append_graph_op(&self, op: GraphOperation) -> Result<(u64, Box<dyn LogTurn>)> {
+        let carried = match &op {
+            GraphOperation::CreateNode { node, .. } if node.id == "n" => {
+                node.properties.get("v").cloned()
+            }
+            _ => None,
+        };
+        let (lsn, turn) = GraphWalPort::append_graph_op(&self.inner, op).await?;
+        Ok((
+            lsn,
+            Box::new(RecordedTurn {
+                carried,
+                seen: Arc::clone(&self.seen),
+                _turn: turn,
+            }),
+        ))
+    }
+
+    async fn append_graph_marker(&self, marker: MarkerKind) -> Result<u64> {
+        GraphWalPort::append_graph_marker(&self.inner, marker).await
+    }
+
+    async fn truncate_through_canonical_marker(&self, checkpoint_lsn: u64) -> Result<u64> {
+        GraphWalPort::truncate_through_canonical_marker(&self.inner, checkpoint_lsn).await
+    }
+}
+
+/// A turn of the log that notes, as its holder gives it back, what the engine holds. The log's
+/// own turn is a field, so it goes back to the log after the note is made.
+struct RecordedTurn {
+    carried: Option<PropertyValue>,
+    seen: Arc<TurnsSeen>,
+    _turn: Box<dyn LogTurn>,
+}
+
+impl LogTurn for RecordedTurn {}
+
+impl Drop for RecordedTurn {
+    fn drop(&mut self) {
+        let Some(carried) = self.carried.take() else {
+            return;
+        };
+        let held = self
+            .seen
+            .engine
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|engine| engine.get_node(&"n".to_string()).ok().flatten())
+            .and_then(|node| node.properties.get("v").cloned());
+        if let Ok(mut given_back) = self.seen.given_back.lock() {
+            given_back.push((carried, held));
+        }
+    }
+}
+
 /// A factory of a graph engine whose writer is the shared writer over the log behind the door.
 struct EngineFactory {
+    seen: Arc<TurnsSeen>,
     writer: SharedWalWriter,
     wal: String,
     filesystem: Arc<FilesystemFactory>,
@@ -633,7 +710,10 @@ struct EngineFactory {
 #[async_trait::async_trait]
 impl GraphWalFactory for EngineFactory {
     async fn make_writer(&self, _wal_path: &str) -> anyhow::Result<Arc<dyn GraphWalPort>> {
-        Ok(Arc::new(self.writer.clone()))
+        Ok(Arc::new(RecordingPort {
+            inner: self.writer.clone(),
+            seen: Arc::clone(&self.seen),
+        }))
     }
 
     async fn make_reader(&self, _wal_path: &str) -> anyhow::Result<Arc<dyn GraphWalReaderPort>> {
@@ -657,6 +737,18 @@ struct GraphBehindADoor {
     engine: Arc<crate::graph::OrionGraphEngine>,
     writer: SharedWalWriter,
     door: Arc<FlushDoor>,
+    seen: Arc<TurnsSeen>,
+}
+
+impl GraphBehindADoor {
+    /// What the turns of the writes of node `n` saw, in the order they were given back.
+    fn turns_given_back(&self) -> Vec<(PropertyValue, Option<PropertyValue>)> {
+        self.seen
+            .given_back
+            .lock()
+            .map(|given_back| given_back.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// Open the graph `g` in `folder`, its log behind a door.
@@ -665,7 +757,9 @@ async fn open_the_graph(folder: &std::path::Path) -> Result<GraphBehindADoor> {
     let wal = format!("file://{}/wal/g", folder.display());
     let (filesystem, door) = FlushDoor::over_disk(&wal).await?;
     let writer = SharedWalWriter::new_with_filesystem(wal.clone(), filesystem.clone()).await?;
+    let seen = Arc::new(TurnsSeen::default());
     let factory = Arc::new(EngineFactory {
+        seen: Arc::clone(&seen),
         writer: writer.clone(),
         wal,
         filesystem,
@@ -679,10 +773,16 @@ async fn open_the_graph(folder: &std::path::Path) -> Result<GraphBehindADoor> {
     )
     .await
     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let engine = Arc::new(engine);
+    // The turns read this engine. A second set fails: the engine is set once, here.
+    seen.engine
+        .set(Arc::downgrade(&engine))
+        .map_err(|_| anyhow::anyhow!("the engine of the turns was set twice"))?;
     Ok(GraphBehindADoor {
-        engine: Arc::new(engine),
+        engine,
         writer,
         door,
+        seen,
     })
 }
 
@@ -748,6 +848,10 @@ fn update_then_read(
 /// the same read after a restart holds the same. Which of the two answers reaches its caller
 /// first is not part of the rule: each write gives its turn back before its caller runs again.
 /// No read is made as the first is answered: the other may then be changing the node.
+///
+/// The rule itself is read where it is kept, at the turn: each write's turn notes, as the engine
+/// gives it back, the value it carried and the value the engine holds. The log orders that, so
+/// the notes come in the order of the log, each with its own change made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_store_changes_its_memory_in_the_order_of_the_log() -> Result<()> {
     const ROUNDS: usize = 200;
@@ -807,6 +911,17 @@ async fn a_store_changes_its_memory_in_the_order_of_the_log() -> Result<()> {
         anyhow::ensure!(
             read_when_answered == second_value,
             "round {round}: the last writer of the log was answered while the node held {read_when_answered:?}"
+        );
+
+        // The turns were given back in the order of the log, each with its own change made.
+        let wanted: Vec<_> = [0, 9, 1, 2]
+            .into_iter()
+            .map(|value| (PropertyValue::from(value), Some(PropertyValue::from(value))))
+            .collect();
+        let given_back = graph.turns_given_back();
+        anyhow::ensure!(
+            given_back == wanted,
+            "round {round}: the turns were given back as (carried, held) {given_back:?}, and the order of the log with each change made is {wanted:?}"
         );
 
         // A read holds what the last write of the log says.
@@ -942,8 +1057,8 @@ async fn answered(holder: &Holder) {
     .expect("a writer was not answered");
 }
 
-/// The writers of one flush are answered in the order of the log. A writer that keeps its turn
-/// keeps the ones behind it from being answered, until it gives the turn back.
+/// A writer of a flush returns from the log only when every writer before it has given its turn
+/// back. A writer that keeps its turn keeps the ones behind it waiting, until it gives it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_writer_is_answered_after_the_writers_before_it_gave_their_turns_back() -> Result<()> {
     for on in EVERYWHERE {
