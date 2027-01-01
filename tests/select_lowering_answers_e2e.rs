@@ -466,13 +466,16 @@ async fn over_rest(http: &reqwest::Client, base: &str, sql: &str) -> Answer {
         .into_iter()
         .flatten()
         .map(|row| {
-            let cells =
-                columns
-                    .iter()
-                    .map(|name| match &row[name.as_str().expect("a column name")] {
-                        Value::String(text) => text.clone(),
-                        other => other.to_string(),
-                    });
+            let cells = columns.iter().map(|name| {
+                match &row[name.as_str().expect("a column name")] {
+                    Value::String(text) => text.clone(),
+                    // REST writes the sum of an INT column of a native table as `50.0`.
+                    Value::Number(n) if n.as_f64().is_some_and(|n| n.fract() == 0.0) => {
+                        format!("{:.0}", n.as_f64().unwrap_or_default())
+                    }
+                    other => other.to_string(),
+                }
+            });
             cells.collect::<Vec<_>>().join("|")
         })
         .collect();
