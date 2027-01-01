@@ -97,8 +97,7 @@ sequenceDiagram
 A write is acknowledged after the WAL append completes under the configured sync mode (per-write
 fsync gives the durable-on-acknowledge guarantee). A delete is a tombstone that supersedes the live
 version on every read surface until compaction removes both. A
-pgwire transaction commits as one checksummed WAL frame; `TRUNCATE` and `INSERT … SELECT` outside a
-transaction write as they go
+pgwire transaction commits as one checksummed WAL frame
 (link:../12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095]).
 
 == Query path

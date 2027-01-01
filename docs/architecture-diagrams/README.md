@@ -82,7 +82,8 @@ flowchart TB
 `ALTER TABLE … MATERIALIZE` publishes a table as Parquet. With a single-column primary key, rows written
 since then are merged in at read time; any other published table is read as of its last publication.
 DataFusion can also read the live rows of unpublished tables, but only with
-`PROXIMADB_NATIVE_TABLE_PROVIDER=1`; it is off by default.
+`PROXIMADB_NATIVE_TABLE_PROVIDER=1`; it is off by default. Without it, `WITH` and window functions over
+the PostgreSQL wire need every table published, and are refused (`0A000`) otherwise.
 
 **Code:** `src/query/compute_scheduler.rs#route_select_inner` · `src/query/table_write_plan.rs#ComputeBackend` · `src/network/postgres/relational_pipeline.rs` · `src/network/postgres/relational_pipeline.rs#query_engages_relational_engine` · `src/query/execution/native_table_provider.rs#native_table_provider_enabled` · `crates/query/proximadb-relational-frontend/src/lib.rs#lower_query` · `src/query/execution/datafusion_engine.rs` · `src/query/execution/engine.rs`
 
@@ -145,7 +146,7 @@ flowchart LR
   TW["SQL tables"] --> TL["Table log<br/>framed"] --> TF["Parquet row files"]
   CW["Catalog changes"] --> CL["Catalog log<br/>same frames, its own file"] --> CF["Catalog snapshot"]
   GW["Graphs"] --> GL["Graph log"] --> GF["Graph snapshots"]
-  SW["Time series"] --> SL["Log of the tenant's series"] --> SF["Time partitions"]
+  SW["Time series"] --> SL["Log of the tenant's series"]
   DW["Documents"] --> DL["Document log"]
   OW["Logs, metrics, traces"] --> OL["Observability log"]
 ```
@@ -191,9 +192,9 @@ sequenceDiagram
   Note over S,L: an error before the frame leaves nothing behind
 ```
 
-A single `INSERT`, `UPDATE` or `DELETE` is a transaction of one. `TRUNCATE` and `INSERT … SELECT` are not:
-they write as they go, and an error can leave part of the work. Savepoints and DDL inside a transaction
-are refused (`0A000`).
+A single `INSERT`, `UPDATE` or `DELETE` is a transaction of one. `TRUNCATE` and
+`INSERT … SELECT` cannot join a transaction and run on their own. Savepoints and DDL inside a
+transaction are refused (`0A000`).
 
 **Code:** `src/services/atomic_txn.rs#AtomicStatement` · `src/services/txn_staging.rs#StagingTableRecordStore` · `src/services/record_store.rs#commit_atomic` · `src/services/canonical_wal.rs#FRAME_VERSION_GROUP`
 
@@ -211,8 +212,9 @@ flowchart TB
   G --> L["Open the ports"]
 ```
 
-A log that cannot be read stops the start, so a loss is never silent:
-[what to do then](../04-operations/unreadable-wal.md).
+A collection, table or graph log that cannot be read stops the start:
+[what to do then](../04-operations/unreadable-wal.md). The log of a tenant's time series is not part of
+the start: it is read when the tenant first uses them, and a damaged entry is skipped with a warning.
 
 **Code:** `apps/proximadb-server/src/storage_ownership.rs#StorageOwnershipLease` · `apps/proximadb-server/src/writer_epoch.rs#WriterEpochGuard` · `src/services/catalog_snapshot_store.rs#CatalogSnapshotStore` · `src/storage/log_replay.rs#replay` · `src/graph/service.rs#recover_all_graphs` · `src/storage/persistence/write_ahead_log/unreadable_wal.rs#UnreadableWalFiles` · `src/storage/engine.rs#StorageEngine`
 

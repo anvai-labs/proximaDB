@@ -136,6 +136,8 @@ def broken_links(path: Path, text: str, files: set[str]) -> list[str]:
 
 
 CODE_REF_RE = re.compile(r"([^`#\s]+)(?:#(\w+))?")
+MERMAID_OPEN_RE = re.compile(r"^[ \t]*(?:`{3,}|~{3,})[ \t]*mermaid\b", re.M)
+DIAGRAM_END_RE = re.compile(r"^(?:## |[ \t]*(?:`{3,}|~{3,})[ \t]*mermaid\b)", re.M)
 MERMAID_RE = re.compile(
     r"^[ \t]*(`{3,}|~{3,})[ \t]*mermaid\b.*?^[ \t]*\1[ \t]*$", re.M | re.S
 )
@@ -147,8 +149,10 @@ def stale_diagrams(text: str, files: set[str], read) -> list[str]:
     ``read(path)`` gives the content of a tracked file.
     """
     bad: list[str] = []
+    if len(MERMAID_OPEN_RE.findall(text)) != len(MERMAID_RE.findall(text)):
+        bad.append("a diagram is not closed")
     for place, block in enumerate(MERMAID_RE.finditer(text), 1):
-        after = re.split(r"^## ", text[block.end() :], maxsplit=1, flags=re.M)[0]
+        after = DIAGRAM_END_RE.split(text[block.end() :], maxsplit=1)[0]
         code = re.search(r"^\*\*Code:\*\*(.*?)(?:\n\s*\n|\Z)", after, re.M | re.S)
         refs = re.findall(r"`([^`]*)`", code.group(1)) if code else []
         if not refs:

@@ -153,6 +153,16 @@ class StaleDiagrams(unittest.TestCase):
             ["diagram 1: cannot read `src/a.rs#Alive::new`", "diagram 1: no file src/z.rs"],
         )
 
+    def test_each_diagram_needs_its_own_code_line_and_a_closing_fence(self) -> None:
+        one = "```mermaid\nA\n```\n"
+        self.assertEqual(
+            cdr.stale_diagrams(one + one + "**Code:** `src/b`\n", set(self.sources), str),
+            ["diagram 1 names no code"],
+        )
+        self.assertEqual(
+            cdr.stale_diagrams("```mermaid\nA\n", set(), str), ["a diagram is not closed"]
+        )
+
     def test_other_fences_are_diagrams_too(self) -> None:
         for fence in ("~~~mermaid\nA\n~~~\n", "```mermaid \nA\n```\n"):
             self.assertEqual(cdr.stale_diagrams(fence, set(), str), ["diagram 1 names no code"])
