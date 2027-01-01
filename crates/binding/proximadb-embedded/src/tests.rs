@@ -1340,7 +1340,10 @@ mod tests {
 
         // A segment that is a folder is listed and cannot be read.
         let root = folder.path().to_string_lossy();
-        let segment = manifest_segment_url(&format!("{root}/manifest"), 1, 1);
+        // The manifest lies in the folder named by the directory's id (TD-WAL-8).
+        let id = std::fs::read_to_string(format!("{root}/metadata/manifest-owner.id"))
+            .expect("the id of the directory");
+        let segment = manifest_segment_url(&format!("{root}/manifest/{}", id.trim()), 1, 1);
         std::fs::create_dir_all(&segment).expect("a folder");
         let config = EmbeddedConfig::for_low_memory(root.as_ref());
         let Err(error) = EmbeddedProximaDB::new(config.clone()) else {
