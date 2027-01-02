@@ -1,5 +1,5 @@
 {
-  "total": 856,
+  "total": 855,
   "by_file": {
     "apps/proximadb-migrate/src/main.rs": 2,
     "crates/binding/proximadb-embedded/src/lib.rs": 7,
