@@ -66,7 +66,9 @@ disk: a start does not read them and no row of them is served. To remove one, de
 (TD-FLUSH-8).
 
 **Fixed (embedded library):** a trace span keeps the `service` it was written with, and `query_traces(service=...)` finds it.
-Before, the service was dropped on the way in. Spans written by an older version stay without one.
+Before, the service was dropped on the way in. Spans written by an older version stay without one. The service is stored
+as the attribute `service.name`, so a span written with one now has that attribute in answers, and a `service.name` of its
+own gives way to it.
 
 **Fixed (graph updates):** while a node or an edge was being updated, a read of it by id could
 find nothing: the engine took the old one out and put the new one in as two steps. An update now

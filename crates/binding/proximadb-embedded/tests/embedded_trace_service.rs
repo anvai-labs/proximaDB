@@ -53,10 +53,36 @@ fn a_span_keeps_its_service_and_is_found_by_it() {
         assert_eq!(found(&db, None), all);
         assert_eq!(found(&db, Some("api")), all[..1]);
         assert!(found(&db, Some("nobody")).is_empty());
-        db.close();
+        assert!(db.close().is_empty(), "the database closed");
     }
     let db =
         EmbeddedProximaDB::new(EmbeddedConfig::for_low_memory(path.as_str())).expect("open again");
     assert_eq!(found(&db, None), all, "after a restart");
     assert_eq!(found(&db, Some("worker")), all[1..2], "after a restart");
+}
+
+/// The service field wins over the span's own `service.name`; an empty field counts as none.
+#[test]
+fn the_service_field_wins_and_an_empty_one_counts_as_none() {
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().to_string_lossy().to_string();
+    let db = EmbeddedProximaDB::new(EmbeddedConfig::for_low_memory(path.as_str())).expect("open");
+    db.create_observability_namespace("app", Some(24))
+        .expect("create namespace");
+    let own = |trace_id: &str, service: &str| {
+        let mut span = span(trace_id, Some(service));
+        span.attributes
+            .insert("service.name".to_string(), serde_json::json!("own"));
+        span
+    };
+    let spans = vec![own("t1", "field"), own("t2", ""), span("t3", Some(""))];
+    assert_eq!(db.ingest_traces("app", spans).expect("ingest"), 3);
+    let t1 = ("t1".to_string(), Some("field".to_string()));
+    let t2 = ("t2".to_string(), Some("own".to_string()));
+    assert_eq!(
+        found(&db, None),
+        [t1.clone(), t2.clone(), ("t3".to_string(), None)]
+    );
+    assert_eq!(found(&db, Some("field")), [t1]);
+    assert_eq!(found(&db, Some("own")), [t2]);
 }
