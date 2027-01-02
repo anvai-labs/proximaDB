@@ -4,6 +4,16 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Changed (reading a record by id on SST):** a read by id (get, SQL `UPDATE` and `DELETE` by key, the duplicate check of
+an insert) skips the segments whose id map says they do not hold the id, where it decoded every segment. A segment is
+still read whole when it is 1 MiB or smaller, is an `.sst` or `.proximablock` file, or has no usable map: the map is
+written by the coalesced PAX layout (the default `rabitq` setting), not for `rawf32`, `sq8` or a segment without
+vectors. For a segment with a map, the first lookup after a start sends about two requests where it sent one, and later
+lookups send none unless the segment holds the id. Measured on 100 segments of 1.6 MB (768 dimensions), the first lookup
+read about a twentieth of the bytes. The maps are cached (`PROXIMADB_OID_RESOLVER_CACHE_MB`, 64 MiB by default, about a
+million ids by arithmetic); beyond that a segment's filter stays, and a segment that holds the id costs two requests more
+(TD-SST-3).
+
 **Fixed (a server killed during a write did not start again):** on a local disk a batch file of
 the write-ahead log was created under its name before its bytes were written. A server killed in
 between left a cut file, and every later start stopped on it until an operator moved it. The file

@@ -1,5 +1,5 @@
 {
-  "total": 856,
+  "total": 855,
   "by_file": {
     "apps/proximadb-migrate/src/main.rs": 2,
     "crates/binding/proximadb-embedded/src/lib.rs": 7,
@@ -358,7 +358,7 @@
     "src/storage/engines/sst/sst_reader.rs": 2,
     "src/storage/engines/sst/streaming_compaction.rs": 1,
     "src/storage/engines/sst/text_column_support.rs": 1,
-    "src/storage/engines/sst/trait_impl.rs": 2,
+    "src/storage/engines/sst/trait_impl.rs": 1,
     "src/storage/engines/sst/utils.rs": 1,
     "src/storage/engines/tst/extraction.rs": 1,
     "src/storage/engines/tst/mod.rs": 4,
