@@ -34,6 +34,17 @@ pub fn publish_projection_if_current(
                 == collection_id,
         "table changed before projection publication"
     );
+    if let Some(location) = projection
+        .location
+        .as_deref()
+        .filter(|loc| !loc.trim().is_empty())
+    {
+        schema.record_owned_prefix(crate::OwnedStoragePrefix::new(
+            location,
+            crate::CatalogAuthorityMode::ProjectionPublication,
+            crate::OwnedPrefixKind::DerivedIndexCache,
+        ));
+    }
     if let Some(current) = schema
         .projections
         .iter_mut()

@@ -2017,6 +2017,21 @@ pub fn create_router(state: AppState) -> axum::Router {
     // legacy `/api/v1/sql/execute` + `/api/v1/sql/explain` routes were removed
     // in the API standardization hard-rename.
 
+    // Shared DDL/drop coordinator (ADR-106 D1) wired into both the operator
+    // catalog REST API and the Iceberg REST catalog server so every drop routes
+    // through `decide_drop` and retires ProximaDB-owned prefixes.
+    let rest_ddl_service = state
+        .query_adapter
+        .as_ref()
+        .and_then(|adapter| adapter.ddl_service().cloned())
+        .unwrap_or_else(|| {
+            Arc::new(
+                crate::services::DdlService::new(state.catalog_manager.clone())
+                    .with_collections(state.collection_service.clone())
+                    .with_filesystem_factory(state.collection_service.filesystem_factory()),
+            )
+        });
+
     // Optional enterprise catalog endpoints
     #[cfg(feature = "enterprise-catalogs")]
     {
@@ -2025,10 +2040,7 @@ pub fn create_router(state: AppState) -> axum::Router {
 
             let catalog_state = CatalogApiState::new(
                 state.catalog_manager.clone(),
-                state
-                    .query_adapter
-                    .as_ref()
-                    .and_then(|adapter| adapter.ddl_service().cloned()),
+                Some(rest_ddl_service.clone()),
             );
             catalog::configure_routes().with_state(catalog_state)
         };
@@ -2049,7 +2061,8 @@ pub fn create_router(state: AppState) -> axum::Router {
             IcebergRestState, create_iceberg_rest_router,
         };
         let mut iceberg_state = IcebergRestState::with_defaults(state.catalog_manager.clone())
-            .with_segment_registry(state.segment_registry.clone());
+            .with_segment_registry(state.segment_registry.clone())
+            .with_ddl_service(rest_ddl_service);
         // TD-119: persist/serve a real metadata.json from the SAME warehouse root the
         // materialize/write path uses (the resolver's default
         // `file://{data_dir}/warehouse`, env-overridable — see

@@ -160,7 +160,8 @@ impl QueryFacadeAdapter {
         self
     }
 
-    /// The DDL service that SQL over the port path runs with.
+    /// The DDL service that SQL over the port path runs with, shared by REST
+    /// catalog surfaces so every drop uses one coordinator.
     pub fn ddl_service(&self) -> Option<&Arc<crate::services::DdlService>> {
         self.ddl_service.as_ref()
     }

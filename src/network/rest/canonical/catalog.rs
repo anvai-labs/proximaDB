@@ -57,7 +57,8 @@ use axum::Extension;
 pub struct CatalogApiState {
     /// Catalog manager
     pub catalog_manager: Arc<CatalogManager>,
-    /// The service that drops tables with their rows and files, for SQL and for REST.
+    /// Unified DDL/drop coordinator (ADR-106 D1) that drops tables with their
+    /// rows and ProximaDB-owned storage prefixes, for SQL and for REST.
     pub ddl_service: Option<Arc<crate::services::DdlService>>,
 }
 
@@ -435,6 +436,29 @@ pub async fn list_tables(
     Ok(Json(ListTablesResponse { tables: vec![] }))
 }
 
+/// Resolve the target catalog and `TableIdentifier` for `/{catalog}/tables/{table}`.
+async fn resolve_catalog_and_table(
+    state: &CatalogApiState,
+    catalog_name: &str,
+    table_str: &str,
+) -> ApiResult<(Arc<dyn proximadb_catalog::Catalog>, TableIdentifier)> {
+    let catalog = state
+        .catalog_manager
+        .get_catalog(catalog_name)
+        .await
+        .map_err(|e| ApiError::NotFound(format!("Catalog '{}': {}", catalog_name, e)))?;
+    let parts: Vec<String> = table_str.split('.').map(str::to_string).collect();
+    let identifier = if parts.len() > 1 {
+        TableIdentifier::new(
+            parts[..parts.len() - 1].to_vec(),
+            parts[parts.len() - 1].clone(),
+        )
+    } else {
+        TableIdentifier::new(vec![], table_str.to_string())
+    };
+    Ok((catalog, identifier))
+}
+
 /// Get table schema
 ///
 /// GET /api/v1/catalogs/{catalog}/tables/{table}
@@ -446,24 +470,7 @@ pub async fn get_table(
     let _operator = require_catalog_operator(user_context.as_ref().map(|e| &e.0))?;
     debug!("Getting table: {}.{}", catalog, table_str);
 
-    // Parse namespace.table format
-    let parts: Vec<String> = table_str.split('.').map(str::to_string).collect();
-    let (namespace, table_name) = if parts.len() > 1 {
-        (
-            parts[..parts.len() - 1].to_vec(),
-            parts[parts.len() - 1].clone(),
-        )
-    } else {
-        (vec![], table_str.clone())
-    };
-
-    let catalog = state
-        .catalog_manager
-        .get_catalog(&catalog)
-        .await
-        .map_err(|e| ApiError::NotFound(format!("Catalog '{}': {}", catalog, e)))?;
-
-    let identifier = TableIdentifier::new(namespace, table_name);
+    let (catalog, identifier) = resolve_catalog_and_table(&state, &catalog, &table_str).await?;
     let schema = catalog
         .get_table(&identifier)
         .await
@@ -486,28 +493,16 @@ pub async fn drop_table(
     let _operator = require_catalog_operator(user_context.as_ref().map(|e| &e.0))?;
     info!("Dropping table: {}.{}", catalog, table_str);
 
-    // Parse namespace.table format
-    let parts: Vec<String> = table_str.split('.').map(str::to_string).collect();
-    let (namespace, table_name) = if parts.len() > 1 {
-        (
-            parts[..parts.len() - 1].to_vec(),
-            parts[parts.len() - 1].clone(),
-        )
-    } else {
-        (vec![], table_str.clone())
-    };
-
-    let catalog = state
-        .catalog_manager
-        .get_catalog(&catalog)
-        .await
-        .map_err(|e| ApiError::NotFound(format!("Catalog '{}': {}", catalog, e)))?;
-
-    let identifier = TableIdentifier::new(namespace, table_name);
-    let dropped = catalog
-        .drop_table(&identifier, false)
-        .await
-        .map_err(|e| ApiError::Internal(format!("Failed to drop table: {}", e)))?;
+    let (catalog, identifier) = resolve_catalog_and_table(&state, &catalog, &table_str).await?;
+    let (dropped, ddl_result) =
+        crate::services::DdlService::or_default(state.ddl_service.as_ref(), &state.catalog_manager)
+            .drop_catalog_table(&catalog, &identifier, false, None)
+            .await
+            .map_err(|e| ApiError::Internal(format!("Failed to drop table: {}", e)))?;
+    let finished = ddl_result.finished().await;
+    for warning in &finished.warnings {
+        info!(table = %table_str, "{warning}");
+    }
 
     Ok(Json(DropTableResponse { dropped }))
 }
@@ -943,6 +938,133 @@ mod tests {
             resp.status().as_u16(),
             401,
             "no auth context must fail closed"
+        );
+    }
+
+    /// ADR-106 D1: operator Catalog REST table and namespace drops route
+    /// through `decide_drop`, deleting ProximaDB-owned prefixes while leaving
+    /// external locations untouched.
+    #[tokio::test]
+    async fn catalog_rest_drop_table_and_namespace_retire_owned_prefixes() {
+        use object_store::ObjectStoreExt;
+        use proximadb_catalog::{
+            CatalogAuthorityMode, CatalogPhysicalFormat, CatalogStorageLayout, OwnedPrefixKind,
+            OwnedStoragePrefix,
+        };
+
+        let (_dir, manager, store, ddl) = crate::services::ddl::test_ddl_with_in_memory_s3().await;
+        let state = CatalogApiState::new(manager.clone(), Some(ddl));
+        let op = Some(Extension(ctx_with_permissions(vec![
+            UnifiedPermission::SystemAdmin,
+        ])));
+
+        let catalog = manager.default_catalog().await.unwrap();
+        let ns = vec!["ops_ns".to_string()];
+        catalog
+            .create_namespace(&ns, std::collections::HashMap::new())
+            .await
+            .unwrap();
+
+        // Table 1: external table with derived prefix -> drop_table deletes derived, keeps external.
+        let mut t1 = CatalogTableSchema::new("t_ext")
+            .with_column(CatalogColumn::new(1, "id", ProximaType::Int64).nullable(false));
+        t1.storage_layouts = vec![CatalogStorageLayout::external_authoritative(
+            "ext",
+            CatalogPhysicalFormat::Parquet,
+            "s3://b/ext/t_ext",
+        )];
+        t1.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://b/own/t_ext",
+            CatalogAuthorityMode::RebuildableProjection,
+            OwnedPrefixKind::CollectionRoot,
+        ));
+        catalog
+            .create_table(&TableIdentifier::new(ns.clone(), "t_ext"), t1)
+            .await
+            .unwrap();
+        store
+            .put(&"ext/t_ext/data.parquet".into(), "keep".into())
+            .await
+            .unwrap();
+        store
+            .put(&"own/t_ext/L0.pax".into(), "drop".into())
+            .await
+            .unwrap();
+
+        let resp = drop_table(
+            op.clone(),
+            State(state.clone()),
+            Path(("default".to_string(), "ops_ns.t_ext".to_string())),
+        )
+        .await
+        .expect("drop_table succeeds");
+        assert!(resp.0.dropped);
+        assert!(store.head(&"ext/t_ext/data.parquet".into()).await.is_ok());
+        assert!(store.head(&"own/t_ext/L0.pax".into()).await.is_err());
+
+        // Table 2: managed table inside namespace -> drop_namespace deletes its owned prefix.
+        let mut t2 = CatalogTableSchema::new("t_ns")
+            .with_column(CatalogColumn::new(1, "id", ProximaType::Int64).nullable(false));
+        t2.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://b/own/t_ns",
+            CatalogAuthorityMode::ProximaAuthoritative,
+            OwnedPrefixKind::CollectionRoot,
+        ));
+        catalog
+            .create_table(&TableIdentifier::new(ns.clone(), "t_ns"), t2)
+            .await
+            .unwrap();
+        store
+            .put(&"own/t_ns/L0.pax".into(), "drop".into())
+            .await
+            .unwrap();
+
+        let ns_resp = drop_namespace(
+            op.clone(),
+            State(state.clone()),
+            Path(("default".to_string(), "ops_ns".to_string())),
+        )
+        .await
+        .expect("drop_namespace succeeds");
+        assert!(ns_resp.0.dropped);
+        assert!(store.head(&"own/t_ns/L0.pax".into()).await.is_err());
+
+        // Table 3: tenant-scoped table `acme.default.t_tenant` dropped via Catalog REST
+        // derives tenant "acme" (for write-lease, record purge, and billing scope).
+        let tenant_ns = vec!["acme".to_string(), "default".to_string()];
+        catalog
+            .create_namespace(&tenant_ns, std::collections::HashMap::new())
+            .await
+            .unwrap();
+        let mut t3 = CatalogTableSchema::new("t_tenant")
+            .with_column(CatalogColumn::new(1, "id", ProximaType::Int64).nullable(false));
+        t3.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://b/own/acme/t_tenant",
+            CatalogAuthorityMode::ProximaAuthoritative,
+            OwnedPrefixKind::CollectionRoot,
+        ));
+        catalog
+            .create_table(&TableIdentifier::new(tenant_ns, "t_tenant"), t3)
+            .await
+            .unwrap();
+        store
+            .put(&"own/acme/t_tenant/L0.pax".into(), "drop".into())
+            .await
+            .unwrap();
+
+        let t3_resp = drop_table(
+            op,
+            State(state),
+            Path(("default".to_string(), "acme.default.t_tenant".to_string())),
+        )
+        .await
+        .expect("tenant-scoped drop_table succeeds");
+        assert!(t3_resp.0.dropped);
+        assert!(
+            store
+                .head(&"own/acme/t_tenant/L0.pax".into())
+                .await
+                .is_err()
         );
     }
 }

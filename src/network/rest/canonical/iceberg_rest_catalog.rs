@@ -58,6 +58,9 @@ use crate::network::middleware::tenant::TenantContext;
 pub struct IcebergRestState {
     pub service: Arc<IcebergRestService>,
     pub segment_registry: Arc<crate::catalog::SegmentRegistry>,
+    /// Unified DDL/drop coordinator (ADR-106 D1) so Iceberg REST drops follow
+    /// `decide_drop` and honour `purgeRequested` according to catalog authority.
+    pub ddl_service: Option<Arc<crate::services::DdlService>>,
 }
 
 impl IcebergRestState {
@@ -75,7 +78,14 @@ impl IcebergRestState {
                 server_base_url,
             )),
             segment_registry: Arc::new(crate::catalog::SegmentRegistry::new()),
+            ddl_service: None,
         }
+    }
+
+    /// Attach the shared DDL/drop coordinator (ADR-106 D1).
+    pub fn with_ddl_service(mut self, ddl_service: Arc<crate::services::DdlService>) -> Self {
+        self.ddl_service = Some(ddl_service);
+        self
     }
 
     pub fn with_defaults(catalog_manager: Arc<CatalogManager>) -> Self {
@@ -482,28 +492,62 @@ async fn drop_table(
     Path((namespace_raw, table)): Path<(String, String)>,
     Query(params): Query<DropTableParams>,
 ) -> Response {
-    if params.purge_requested == Some(true)
-        || (params.purge_requested == Some(false) && params.purge == Some(true))
+    if (params.purge_requested == Some(false) && params.purge == Some(true))
+        || (params.purge_requested == Some(true) && params.purge == Some(false))
     {
         return err_to_response(anyhow::anyhow!(
-            "Bad request: Iceberg REST purge is unsupported for this request"
+            "Bad request: conflicting purge and purgeRequested query parameters"
         ));
     }
     let namespace = parse_namespace(&namespace_raw);
-    let purge = params.purge.unwrap_or(false);
+    let purge_requested = params.purge_requested.or(params.purge).unwrap_or(false);
     info!(
-        "Iceberg REST: drop_table {}.{} purge={}",
+        "Iceberg REST: drop_table {}.{} purge_requested={}",
         namespace.join("."),
         table,
-        purge
+        purge_requested
     );
-    match state
+    let (resolved, expected_object_id) = match state
         .service
-        .drop_table(&tenant.tenant_id, namespace, table, purge)
+        .resolve_droppable_table(&tenant.tenant_id, namespace, table.clone())
         .await
     {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (
+        Ok(Some((identifier, schema))) => (identifier, schema.object_id),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(IcebergErrorResponse::not_found("Table not found")),
+            )
+                .into_response();
+        }
+        Err(e) => return err_to_response(e),
+    };
+    let catalog = match state.service.catalog_manager().default_catalog().await {
+        Ok(catalog) => catalog,
+        Err(e) => return err_to_response(e),
+    };
+    let ddl = crate::services::DdlService::or_default(
+        state.ddl_service.as_ref(),
+        state.service.catalog_manager(),
+    );
+    match ddl
+        .drop_catalog_table_as_read(
+            &catalog,
+            &resolved,
+            expected_object_id,
+            purge_requested,
+            Some(&tenant.tenant_id),
+        )
+        .await
+    {
+        Ok((true, ddl_result)) => {
+            let finished = ddl_result.finished().await;
+            for warning in &finished.warnings {
+                info!(table = %table, "{warning}");
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok((false, _)) => (
             StatusCode::NOT_FOUND,
             Json(IcebergErrorResponse::not_found("Table not found")),
         )
@@ -567,4 +611,125 @@ async fn list_views(Path(_namespace_raw): Path<String>) -> impl IntoResponse {
     Json(EmptyViewsResponse {
         identifiers: vec![],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::ObjectStoreExt;
+    use proximadb_catalog::{
+        CatalogAuthorityMode, CatalogColumn, CatalogPhysicalFormat, CatalogStorageLayout,
+        CatalogTableSchema, OwnedPrefixKind, OwnedStoragePrefix, TableIdentifier,
+    };
+    use proximadb_data_model::ProximaType;
+
+    /// ADR-106 D1: Iceberg REST `DELETE .../tables/{table}?purgeRequested=true`
+    /// deletes owned prefixes for managed/published tables and keeps external
+    /// primary data untouched (while still deleting derived backing prefixes).
+    #[tokio::test]
+    async fn iceberg_rest_drop_table_honours_purge_requested_by_authority() {
+        let (_dir, manager, store, ddl) = crate::services::ddl::test_ddl_with_in_memory_s3().await;
+        let state = IcebergRestState::with_defaults(manager.clone()).with_ddl_service(ddl);
+        let tenant = TenantContext::new(
+            "acme",
+            crate::network::middleware::tenant::TenantIdSource::Header,
+        );
+        let ns = vec!["acme".to_string(), "lake".to_string()];
+
+        let catalog = manager.default_catalog().await.unwrap();
+        catalog
+            .create_namespace(&ns, std::collections::HashMap::new())
+            .await
+            .unwrap();
+
+        // 1. Managed table with WarehousePublication prefix + purgeRequested=true.
+        let mut managed = CatalogTableSchema::new("managed_ice")
+            .with_column(CatalogColumn::new(1, "id", ProximaType::Int64).nullable(false));
+        managed.properties.insert("owner".into(), "acme".into());
+        managed.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://wh/data/acme/managed_ice",
+            CatalogAuthorityMode::ProjectionPublication,
+            OwnedPrefixKind::WarehousePublication,
+        ));
+        catalog
+            .create_table(&TableIdentifier::new(ns.clone(), "managed_ice"), managed)
+            .await
+            .unwrap();
+        store
+            .put(&"data/acme/managed_ice/data/p0.parquet".into(), "m".into())
+            .await
+            .unwrap();
+
+        let resp = drop_table(
+            State(state.clone()),
+            Extension(tenant.clone()),
+            Path(("lake".to_string(), "managed_ice".to_string())),
+            Query(DropTableParams {
+                purge: None,
+                purge_requested: Some(true),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(
+            store
+                .head(&"data/acme/managed_ice/data/p0.parquet".into())
+                .await
+                .is_err(),
+            "managed table publication must be deleted"
+        );
+
+        // 2. External table with purgeRequested=true: external kept, derived deleted.
+        let mut external = CatalogTableSchema::new("external_ice")
+            .with_column(CatalogColumn::new(1, "id", ProximaType::Int64).nullable(false));
+        external.properties.insert("owner".into(), "acme".into());
+        external.storage_layouts = vec![CatalogStorageLayout::external_authoritative(
+            "ext",
+            CatalogPhysicalFormat::Parquet,
+            "s3://wh/outside/external_ice",
+        )];
+        external.record_owned_prefix(OwnedStoragePrefix::new(
+            "s3://wh/derived/external_ice",
+            CatalogAuthorityMode::RebuildableProjection,
+            OwnedPrefixKind::DerivedIndexCache,
+        ));
+        catalog
+            .create_table(&TableIdentifier::new(ns.clone(), "external_ice"), external)
+            .await
+            .unwrap();
+        store
+            .put(&"outside/external_ice/a.parquet".into(), "ext".into())
+            .await
+            .unwrap();
+        store
+            .put(&"derived/external_ice/idx.pax".into(), "der".into())
+            .await
+            .unwrap();
+
+        let resp_ext = drop_table(
+            State(state),
+            Extension(tenant),
+            Path(("lake".to_string(), "external_ice".to_string())),
+            Query(DropTableParams {
+                purge: None,
+                purge_requested: Some(true),
+            }),
+        )
+        .await;
+        assert_eq!(resp_ext.status(), StatusCode::NO_CONTENT);
+        assert!(
+            store
+                .head(&"outside/external_ice/a.parquet".into())
+                .await
+                .is_ok(),
+            "external table data must never be deleted even when purgeRequested=true"
+        );
+        assert!(
+            store
+                .head(&"derived/external_ice/idx.pax".into())
+                .await
+                .is_err(),
+            "derived cache prefix for external table must be deleted"
+        );
+    }
 }

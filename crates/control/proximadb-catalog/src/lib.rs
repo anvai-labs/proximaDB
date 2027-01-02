@@ -205,12 +205,14 @@ pub use proximadb_catalog_schema::{
     CatalogPhysicalFormat, CatalogPrimaryPod, CatalogPrimaryPodReason, CatalogProjection,
     CatalogProjectionKind, CatalogStorageConfig, CatalogStorageLayout, CatalogStorageLayoutKind,
     CatalogStorageSpecialization, CatalogTableSchema, CatalogWorkloadProfile, CatalogWriteMode,
-    ColumnConstraint, GRAPH_COLLECTIONS_NAMESPACE, LEGACY_SCHEMA_FINGERPRINT_SENTINEL,
-    ObservabilityCompressionHint, PrecisionMigrationState, ProjectionFreshness,
-    ProjectionFreshnessState, PropsAutoPromotionPolicy, PropsEvaluationCadence,
-    RebuildEstimateSource, RebuildRtoSpec, RecallSlo, RecallTargets, ReferentialAction,
-    RelationalCapabilities, StoragePoolClass, catalog_arrow_type, is_internal_graph_namespace,
-    same_column_set,
+    ColumnConstraint, DropDecision, GRAPH_COLLECTIONS_NAMESPACE,
+    LEGACY_SCHEMA_FINGERPRINT_SENTINEL, ObservabilityCompressionHint, OwnedPrefixKind,
+    OwnedStoragePrefix, PrecisionMigrationState, ProjectionFreshness, ProjectionFreshnessState,
+    PropsAutoPromotionPolicy, PropsEvaluationCadence, RebuildEstimateSource, RebuildRtoSpec,
+    RecallSlo, RecallTargets, ReferentialAction, RelationalCapabilities, StoragePoolClass,
+    base_ends_with_tenants_segment, catalog_arrow_type, decide_drop, is_internal_graph_namespace,
+    is_unsafe_root_prefix, is_unusable_collection_base, normalize_owned_prefix,
+    prefix_covers_location, prefixes_overlap, same_column_set,
 };
 
 /// Layout property recording the latest Iceberg metadata generation the
@@ -3083,6 +3085,22 @@ pub trait Catalog: Send + Sync {
         Err(anyhow::anyhow!(
             "storage layout mutation not supported by this catalog"
         ))
+    }
+
+    /// Record a storage prefix ProximaDB itself wrote for `identifier` (ADR-106 D1).
+    ///
+    /// Persists `prefix` into `schema.owned_prefixes` (deduplicated by normalized
+    /// prefix) without bumping `schema_version`. Native and system catalogs
+    /// override this to execute under their writer lock.
+    async fn record_owned_prefix(
+        &self,
+        identifier: &TableIdentifier,
+        prefix: OwnedStoragePrefix,
+    ) -> anyhow::Result<CatalogTableSchema> {
+        let mut schema = self.get_table(identifier).await?;
+        schema.record_owned_prefix(prefix);
+        self.replace_table(identifier, schema.clone()).await?;
+        Ok(schema)
     }
 
     /// Atomically apply one command to a typed `mlops.*` model-registry asset.

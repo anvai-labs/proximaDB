@@ -597,6 +597,11 @@ impl IcebergRestService {
         self
     }
 
+    /// Underlying catalog manager for surfaces routing drops through `DdlService`.
+    pub fn catalog_manager(&self) -> &Arc<CatalogManager> {
+        &self.catalog_manager
+    }
+
     // ---- Config ----
 
     pub fn get_config(&self) -> IcebergConfigResponse {
@@ -1235,6 +1240,27 @@ impl IcebergRestService {
             .is_some())
     }
 
+    /// Resolve a tenant-visible table that may be dropped over the Iceberg REST
+    /// surface (refusing pure vector collections owned by the collections API).
+    /// Returns `Ok(None)` when no visible table exists at that identifier.
+    pub async fn resolve_droppable_table(
+        &self,
+        tenant: &str,
+        namespace: Vec<String>,
+        table: String,
+    ) -> Result<Option<(TableIdentifier, CatalogTableSchema)>> {
+        let catalog = self.catalog_manager.default_catalog().await?;
+        let identifier =
+            TableIdentifier::new(Self::scoped_namespace(tenant, &namespace), table.clone());
+        let Some(schema) = Self::visible_entry(catalog.as_ref(), &identifier, tenant).await? else {
+            return Ok(None);
+        };
+        if Self::records_collection(&schema) {
+            return Err(Self::refuse_collection(&table));
+        }
+        Ok(Some((identifier, schema)))
+    }
+
     /// Drop a table the tenant can see. A collection's catalog entry is never
     /// dropped here (the collections API owns it).
     pub async fn drop_table(
@@ -1245,14 +1271,12 @@ impl IcebergRestService {
         purge: bool,
     ) -> Result<bool> {
         let catalog = self.catalog_manager.default_catalog().await?;
-        let identifier =
-            TableIdentifier::new(Self::scoped_namespace(tenant, &namespace), table.clone());
-        let Some(schema) = Self::visible_entry(catalog.as_ref(), &identifier, tenant).await? else {
+        let Some((identifier, _schema)) = self
+            .resolve_droppable_table(tenant, namespace, table)
+            .await?
+        else {
             return Ok(false);
         };
-        if Self::records_collection(&schema) {
-            return Err(Self::refuse_collection(&table));
-        }
         catalog.drop_table(&identifier, purge).await
     }
 

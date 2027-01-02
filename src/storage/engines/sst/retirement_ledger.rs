@@ -15,12 +15,20 @@
 //! NotFound-idempotent), never to loss — inputs are only ever deleted after
 //! their replacement is published.
 
-use anyhow::{Context, Result};
-use proximadb_storage_filesystem_types::{FileOptions, FileSystem, FilesystemError};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::Result;
+use proximadb_storage_filesystem_types::FileSystem;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{OnceLock, RwLock};
+
+#[cfg(test)]
+use crate::storage::retirement::write_json_sidecar_atomic;
+use crate::storage::retirement::{
+    SweepDebounce, cas_update_json_sidecar, load_json_sidecar_raw, now_unix_secs_string,
+};
 
 /// One recorded obligation: `output` was published; `inputs` (the failed
 /// deletes) must be retired by the reconciler.
@@ -55,23 +63,12 @@ pub(crate) fn global_known_collection_dirs() -> &'static RwLock<HashSet<String>>
 /// Bounded cross-pod / directory-lock CAS retries for `retire-pending.json`.
 const MAX_LEDGER_CAS_ATTEMPTS: usize = 12;
 
-fn ledger_cas_retry_backoff(dir: &str, attempt: usize) -> std::time::Duration {
-    use std::hash::{Hash, Hasher};
-    let base_ms = 5u64.saturating_mul(1u64 << attempt.min(4));
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    dir.hash(&mut h);
-    attempt.hash(&mut h);
-    let jitter_ms = h.finish() % 5;
-    std::time::Duration::from_millis(base_ms + jitter_ms)
-}
-
-/// True when `url` targets the local filesystem (bare path or `file://`).
-///
-/// Checked by URL scheme rather than `fs.filesystem_type() == "local"` so
-/// decorators such as `UnifiedCachingFilesystem` (whose `filesystem_type()` is
-/// `"UnifiedCaching"`) still use temp+rename atomic replacement on local disk.
-fn is_local_url(url: &str) -> bool {
-    url.starts_with("file://") || !url.contains("://")
+fn empty_ledger() -> LedgerFile {
+    LedgerFile {
+        version: 1,
+        updated_at: now_unix_secs_string(),
+        pending: Vec::new(),
+    }
 }
 
 /// Register a collection data dir for the reconciler sweep using an explicit
@@ -186,13 +183,7 @@ fn sidecar_url(collection_data_dir: &str) -> String {
 }
 
 fn now_iso() -> String {
-    // RFC3339-ish UTC stamp without pulling chrono formatting policy here; the
-    // field is advisory (ordering/attribution), attempts drives logic.
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("{secs}")
+    now_unix_secs_string()
 }
 
 /// Record failed input deletes as a durable obligation through `fs`. Inputs are
@@ -240,43 +231,14 @@ pub(crate) async fn record_pending(
     record_pending_with_fs(fs.as_ref(), &dir_str, &output_str, failed_inputs).await
 }
 
-/// Load the sidecar's pending obligations along with its raw serialized bytes
-/// (for CAS `expected` matching). A missing object/file is an empty ledger with
-/// `None` bytes; anything else that is not a clean parse is an error.
-///
-/// Fail closed: reading an unreadable or corrupt sidecar as empty let the next
-/// `record_pending` write a fresh ledger over it, silently discarding every
-/// obligation it held — and with them the only record that those superseded
-/// inputs must stop serving and be deleted.
-async fn load_ledger_raw_with_fs(
-    fs: &dyn FileSystem,
-    collection_data_dir: &str,
-) -> Result<(LedgerFile, Option<Vec<u8>>)> {
-    let url = sidecar_url(collection_data_dir);
-    match fs.read(&url).await {
-        Ok(bytes) => {
-            let parsed = serde_json::from_slice(&bytes)
-                .with_context(|| format!("parse retire-pending ledger {url}"))?;
-            Ok((parsed, Some(bytes)))
-        }
-        Err(FilesystemError::NotFound(_)) => Ok((
-            LedgerFile {
-                version: 1,
-                updated_at: now_iso(),
-                pending: Vec::new(),
-            },
-            None,
-        )),
-        Err(error) => Err(error).with_context(|| format!("read retire-pending ledger {url}")),
-    }
-}
-
-/// Load the sidecar's pending obligations via `fs`.
+/// Load the sidecar's pending obligations via `fs` (delegates to the shared
+/// `src/storage/retirement` sidecar loader; fails closed on corrupt JSON).
 pub(crate) async fn load_ledger_with_fs(
     fs: &dyn FileSystem,
     collection_data_dir: &str,
 ) -> Result<LedgerFile> {
-    let (ledger, _) = load_ledger_raw_with_fs(fs, collection_data_dir).await?;
+    let url = sidecar_url(collection_data_dir);
+    let (ledger, _) = load_json_sidecar_raw(fs, &url, empty_ledger).await?;
     Ok(ledger)
 }
 
@@ -291,10 +253,7 @@ pub(crate) async fn load_ledger(collection_data_dir: &Path) -> Result<LedgerFile
     load_ledger_with_fs(fs.as_ref(), &dir_str).await
 }
 
-/// Read-modify-write the sidecar via `compare_exchange` (bounded reload+merge
-/// retry loop with exponential backoff) whenever `fs` supports conditional
-/// replacement, falling back to `write_atomic` otherwise.
-///
+/// Read-modify-write the sidecar via the shared CAS sidecar primitive.
 /// Callers MUST hold [`ledger_lock`] across the call so same-process workers
 /// serialize cleanly.
 async fn update_ledger_with_fs(
@@ -303,35 +262,21 @@ async fn update_ledger_with_fs(
     mut mutate: impl FnMut(&mut LedgerFile),
 ) -> Result<()> {
     let final_url = sidecar_url(collection_data_dir);
-    if fs.supports_conditional_replace() {
-        for attempt in 0..MAX_LEDGER_CAS_ATTEMPTS {
-            let (mut ledger, expected_bytes) =
-                load_ledger_raw_with_fs(fs, collection_data_dir).await?;
-            mutate(&mut ledger);
+    cas_update_json_sidecar(
+        fs,
+        &final_url,
+        collection_data_dir,
+        MAX_LEDGER_CAS_ATTEMPTS,
+        empty_ledger,
+        |ledger| {
+            mutate(ledger);
             ledger.updated_at = now_iso();
-            let data =
-                serde_json::to_vec_pretty(&ledger).context("serialize retire-pending ledger")?;
-            let swapped = fs
-                .compare_exchange(&final_url, expected_bytes.as_deref(), &data, &[])
-                .await
-                .with_context(|| format!("compare_exchange retire-pending ledger {final_url}"))?;
-            if swapped {
-                return Ok(());
-            }
-            if attempt + 1 < MAX_LEDGER_CAS_ATTEMPTS {
-                tokio::time::sleep(ledger_cas_retry_backoff(collection_data_dir, attempt)).await;
-            }
-        }
-        anyhow::bail!(
-            "retire-pending ledger CAS conflict persisted after {MAX_LEDGER_CAS_ATTEMPTS} attempts for {final_url}"
-        );
-    }
-
-    let mut ledger = load_ledger_with_fs(fs, collection_data_dir).await?;
-    mutate(&mut ledger);
-    write_ledger_with_fs(fs, collection_data_dir, &ledger).await
+        },
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn write_ledger_with_fs(
     fs: &dyn FileSystem,
     collection_data_dir: &str,
@@ -339,27 +284,8 @@ async fn write_ledger_with_fs(
 ) -> Result<()> {
     let mut ledger = ledger.clone();
     ledger.updated_at = now_iso();
-    let data = serde_json::to_vec_pretty(&ledger).context("serialize retire-pending ledger")?;
     let final_url = sidecar_url(collection_data_dir);
-    // Atomic replace: local paths (even behind CachingFileSystem decorators)
-    // write to a sibling `.tmp` file and rename so a crash mid-write cannot
-    // truncate the obligation record. Cloud object stores commit single PUTs
-    // atomically without extra temp-copy-delete round trips.
-    let temp_path = if is_local_url(&final_url) {
-        Some(format!("{final_url}.tmp"))
-    } else {
-        None
-    };
-    let options = FileOptions {
-        create_dirs: true,
-        overwrite: true,
-        temp_path,
-        ..Default::default()
-    };
-    fs.write_atomic(&final_url, &data, Some(options))
-        .await
-        .with_context(|| format!("write retire-pending ledger {final_url}"))?;
-    Ok(())
+    write_json_sidecar_atomic(fs, &final_url, &ledger).await
 }
 
 /// Process-wide mutual exclusion for ledger read-modify-write sequences.
@@ -403,19 +329,9 @@ pub(crate) async fn apply_drain_results_with_fs(
 /// Reconciler sweep debounce (30s): the worker calls `sweep_due` after every
 /// task; only an elapsed debounce actually runs a sweep.
 pub(crate) fn sweep_due() -> bool {
-    static LAST: OnceLock<Mutex<std::time::Instant>> = OnceLock::new();
-    let last = LAST.get_or_init(|| {
-        Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(3600))
-    });
-    let Ok(mut last) = last.lock() else {
-        return false;
-    };
-    if last.elapsed() >= std::time::Duration::from_secs(30) {
-        *last = std::time::Instant::now();
-        true
-    } else {
-        false
-    }
+    static GATE: OnceLock<SweepDebounce> = OnceLock::new();
+    GATE.get_or_init(|| SweepDebounce::new(std::time::Duration::from_secs(30)))
+        .is_due()
 }
 
 /// Pending URLs plus unambiguous aliases returned by local LIST.
@@ -454,6 +370,8 @@ pub(crate) fn pending_paths() -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proximadb_storage_filesystem_types::{FileOptions, FilesystemError};
+    use std::sync::Mutex;
 
     /// TD-COMPACT-13 T4a: record → load → drain → cleared, and a lost update
     /// degrades to idempotent re-drain (deletes are NotFound-idempotent).

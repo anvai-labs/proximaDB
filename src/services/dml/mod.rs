@@ -4654,7 +4654,40 @@ impl DmlService {
         };
         let overtaken = match materialize_stream::plan_catalog_flip(existing_layouts, layout) {
             materialize_stream::CatalogFlip::Flip(layouts) => {
+                let primary_is_imported = layouts.first().is_some_and(|l| {
+                    l.authority == proximadb_catalog::CatalogAuthorityMode::ImportedSnapshot
+                });
                 catalog.set_storage_layouts(&table_id, layouts).await?;
+                // ADR-106 D1: record the exact warehouse publication prefix
+                // ProximaDB wrote (covering both `{prefix}/data` and
+                // `{prefix}/metadata`) so DROP TABLE removes it without ever
+                // trusting an unverified statement LOCATION.
+                let publication_prefix = format!(
+                    "{}/{}",
+                    warehouse_root_url.trim_end_matches('/'),
+                    prefix.trim_matches('/')
+                );
+                let (owned_authority, owned_kind) = if primary_is_imported {
+                    (
+                        proximadb_catalog::CatalogAuthorityMode::ImportedSnapshot,
+                        proximadb_catalog::OwnedPrefixKind::ImportedCopy,
+                    )
+                } else {
+                    (
+                        proximadb_catalog::CatalogAuthorityMode::ProjectionPublication,
+                        proximadb_catalog::OwnedPrefixKind::WarehousePublication,
+                    )
+                };
+                catalog
+                    .record_owned_prefix(
+                        &table_id,
+                        proximadb_catalog::OwnedStoragePrefix::new(
+                            publication_prefix,
+                            owned_authority,
+                            owned_kind,
+                        ),
+                    )
+                    .await?;
                 false
             }
             materialize_stream::CatalogFlip::Overtaken => {

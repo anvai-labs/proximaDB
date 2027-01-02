@@ -2654,21 +2654,16 @@ impl Compaction {
     /// inputs (empty on full success); `Err` only when the obligation itself
     /// cannot be recorded.
     async fn retire_inputs_with_retry(&self, output: &Path, inputs: &[PathBuf]) -> InputRetirement {
-        let mut failed = self.delete_inputs_attempt(inputs).await;
-        for attempt in 1..3u32 {
-            if failed.is_empty() {
-                break;
-            }
-            crate::metrics::operational_metrics::PAX_RETIREMENT_RETRIES_TOTAL
-                .inc_by(failed.len() as u64);
-            tokio::time::sleep(std::time::Duration::from_millis(if attempt == 1 {
-                100
-            } else {
-                300
-            }))
-            .await;
-            failed = self.delete_inputs_attempt(&failed).await;
-        }
+        let failed = crate::storage::retirement::retry_failed_items(
+            inputs.to_vec(),
+            &crate::storage::retirement::RetirementRetryPolicy::sst_compaction(),
+            |count| {
+                crate::metrics::operational_metrics::PAX_RETIREMENT_RETRIES_TOTAL
+                    .inc_by(count as u64);
+            },
+            |batch| async move { self.delete_inputs_attempt(&batch).await },
+        )
+        .await;
         if failed.is_empty() {
             return InputRetirement {
                 failed,

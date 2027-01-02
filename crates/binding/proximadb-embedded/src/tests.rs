@@ -2267,4 +2267,71 @@ mod tests {
         );
         assert_eq!(rows("SELECT id, d FROM t ORDER BY id"), filled);
     }
+
+    /// ADR-106 D1: tenant-configured embedded document collections use the same
+    /// tenant-scoped key across create, CRUD, list, and delete so dropping a
+    /// collection removes all inserted documents instead of leaving an unscoped
+    /// split-brain copy behind.
+    #[test]
+    fn tenant_scoped_document_collection_crud_and_drop_removes_documents() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = EmbeddedConfig::for_low_memory(dir.path().to_string_lossy().as_ref());
+        config.tenant_id = Some("acme".to_string());
+        let db = EmbeddedProximaDB::new(config).expect("open tenant-scoped embedded db");
+
+        db.create_document_collection("products", Some(vec!["$.category".to_string()]))
+            .expect("create document collection");
+        assert_eq!(
+            db.list_document_collections().expect("list"),
+            vec!["products".to_string()]
+        );
+
+        let (doc_id, _) = db
+            .insert_document(
+                "products",
+                Some("p1"),
+                serde_json::json!({"name": "Widget", "category": "tools", "price": 10}),
+            )
+            .expect("insert document");
+        assert_eq!(doc_id, "p1");
+        assert!(
+            db.get_document("products", "p1")
+                .expect("get document")
+                .is_some()
+        );
+        let queried = db
+            .query_documents("products", None, 10)
+            .expect("query documents");
+        assert_eq!(queried.len(), 1);
+
+        let mut updates = HashMap::new();
+        updates.insert("$.price".to_string(), serde_json::json!(20));
+        db.update_document("products", "p1", updates)
+            .expect("update document");
+
+        assert!(
+            db.delete_document_collection("products")
+                .expect("delete document collection")
+        );
+        assert!(
+            db.list_document_collections()
+                .expect("list after drop")
+                .is_empty(),
+            "dropped collection must disappear from tenant listing"
+        );
+        let after_drop = db.get_document("products", "p1");
+        assert!(
+            matches!(after_drop, Ok(None) | Err(_)),
+            "dropped tenant document collection must not return stale documents: {after_drop:?}"
+        );
+        // Recreating the same collection name starts empty (zero leftover documents).
+        db.create_document_collection("products", None)
+            .expect("recreate document collection");
+        assert!(
+            db.get_document("products", "p1")
+                .expect("get after recreate")
+                .is_none(),
+            "recreated tenant document collection must not see dropped documents"
+        );
+    }
 }

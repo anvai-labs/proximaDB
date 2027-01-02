@@ -272,13 +272,14 @@ async fn materialize_emits_readable_iceberg_table() {
         let body: serde_json::Value = response.json().await.expect("Iceberg error JSON");
         assert_eq!(body["error"]["type"], "BadRequestException");
     }
+    // Conflicting purge/purgeRequested parameters are still refused (400).
     let response = http
         .delete(&url)
-        .query(&[("purgeRequested", true)])
+        .query(&[("purgeRequested", false), ("purge", true)])
         .header("X-Tenant-ID", TENANT)
         .send()
         .await
-        .expect("purge refusal");
+        .expect("conflicting purge refusal");
     assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
 
     let alias = "region_external_alias";
@@ -303,6 +304,23 @@ async fn materialize_emits_readable_iceberg_table() {
         rest_metadata_location(server.rest_port, "region").await,
         head
     );
+    // ADR-106 D1: Iceberg REST accepts `purgeRequested=true`, drops the managed
+    // table through `decide_drop`, and removes its owned publication prefix.
+    let response = http
+        .delete(&url)
+        .query(&[("purgeRequested", true)])
+        .header("X-Tenant-ID", TENANT)
+        .send()
+        .await
+        .expect("Iceberg REST drop with purgeRequested=true");
+    assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+    let response = http
+        .head(&url)
+        .header("X-Tenant-ID", TENANT)
+        .send()
+        .await
+        .expect("dropped table existence check");
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
     eprintln!("✓ materialize emitted a readable Iceberg table");
 }
 

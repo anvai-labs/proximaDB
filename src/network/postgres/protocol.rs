@@ -113,6 +113,9 @@ pub struct PostgresProtocol {
     /// DDL service for CREATE/DROP/ALTER operations (optional, for catalog integration)
     #[allow(dead_code)]
     ddl_service: Option<Arc<DdlService>>,
+    /// Shared filesystem factory for retiring ProximaDB-owned prefixes on
+    /// configured object stores (S3/GCS/Azure/local) during SQL DROP (ADR-106).
+    filesystem_factory: Option<Arc<crate::storage::persistence::filesystem::FilesystemFactory>>,
     /// Catalog manager for SQL-facing xCatalog/information_schema introspection.
     catalog_manager: Option<Arc<CatalogManager>>,
     /// DML service for INSERT/UPDATE/DELETE operations (optional, for catalog integration)
@@ -2113,6 +2116,7 @@ impl PostgresProtocol {
             prepared_statements: HashMap::new(),
             portals: HashMap::new(),
             ddl_service: None,
+            filesystem_factory: None,
             catalog_manager: None,
             dml_service: None,
             document_service,
@@ -2496,15 +2500,34 @@ impl PostgresProtocol {
         self
     }
 
+    /// Attach the shared filesystem factory so per-connection DDL services
+    /// retire ProximaDB-owned prefixes on configured remote object stores
+    /// (S3/GCS/Azure/local) during SQL `DROP TABLE` / `DROP NAMESPACE CASCADE`.
+    pub fn with_filesystem_factory(
+        mut self,
+        filesystem_factory: Arc<crate::storage::persistence::filesystem::FilesystemFactory>,
+    ) -> Self {
+        if let Some(ddl) = self.ddl_service.as_mut().and_then(Arc::get_mut) {
+            ddl.set_filesystem_factory(filesystem_factory.clone());
+        }
+        self.filesystem_factory = Some(filesystem_factory);
+        self
+    }
+
     /// The DDL service of this connection, over its collections and vectors.
     fn ddl_over(&self, catalog_manager: &Arc<CatalogManager>) -> DdlService {
-        DdlService::new(catalog_manager.clone())
+        let ddl = DdlService::new(catalog_manager.clone())
             .with_collections(self.collection_port.clone())
             .with_collection_compactor(std::sync::Arc::new(
                 crate::services::operations::vectors::VectorOpsCollectionCompactor {
                     vector_ops: self.vector_ops.clone(),
                 },
-            ))
+            ));
+        if let Some(factory) = &self.filesystem_factory {
+            ddl.with_filesystem_factory(factory.clone())
+        } else {
+            ddl
+        }
     }
 
     /// Attach catalog-backed DDL/DML services to an existing protocol handler.

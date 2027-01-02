@@ -2613,6 +2613,21 @@ impl Catalog for NativeCatalog {
         Ok(meta.schema)
     }
 
+    async fn record_owned_prefix(
+        &self,
+        identifier: &TableIdentifier,
+        prefix: crate::OwnedStoragePrefix,
+    ) -> Result<CatalogTableSchema> {
+        let _guard = self.table_lifecycle_lock.lock().await;
+        let mut meta = self.load_table(identifier).await?;
+        meta.schema.record_owned_prefix(prefix);
+        meta.updated_at = proximadb_kernel::time::now_unix_ms();
+        self.save_table(&meta).await?;
+        self.cache
+            .invalidate_table_in_catalog(&self.name, identifier);
+        Ok(meta.schema)
+    }
+
     async fn apply_model_registry_mutation(
         &self,
         identifier: &TableIdentifier,

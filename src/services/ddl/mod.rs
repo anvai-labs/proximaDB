@@ -755,6 +755,10 @@ pub struct DdlService {
     /// The collection service. `DROP TABLE` hands it the collection behind the
     /// table, whose files it deletes.
     collections: Option<Arc<dyn proximadb_runtime::CollectionPort>>,
+    /// Shared filesystem factory for retiring ProximaDB-owned prefixes (such as
+    /// warehouse publications or derived caches) when a table has no backing
+    /// collection or is dropped through a catalog surface (ADR-106 D1).
+    filesystem_factory: Option<Arc<crate::storage::persistence::filesystem::FilesystemFactory>>,
 }
 
 impl DdlService {
@@ -772,6 +776,7 @@ impl DdlService {
             self_pod_id: None,
             record_store: None,
             collections: None,
+            filesystem_factory: None,
         }
     }
 
@@ -783,6 +788,36 @@ impl DdlService {
     ) -> Self {
         self.collections = Some(collections);
         self
+    }
+
+    /// Return the provided `DdlService` when wired, else a default instance over
+    /// `catalog_manager`. Shared by REST catalog and Iceberg REST states.
+    pub fn or_default(
+        wired: Option<&Arc<Self>>,
+        catalog_manager: &Arc<CatalogManager>,
+    ) -> Arc<Self> {
+        wired
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Self::new(Arc::clone(catalog_manager))))
+    }
+
+    /// Attach the shared filesystem factory so `DROP TABLE` / `DROP NAMESPACE CASCADE`
+    /// retire owned warehouse/derived prefixes on any configured store (local or S3/GCS/Azure).
+    pub fn with_filesystem_factory(
+        mut self,
+        filesystem_factory: Arc<crate::storage::persistence::filesystem::FilesystemFactory>,
+    ) -> Self {
+        self.filesystem_factory = Some(filesystem_factory);
+        self
+    }
+
+    /// Mutable variant of [`Self::with_filesystem_factory`] for builders that
+    /// attach the filesystem factory after constructing `DdlService`.
+    pub fn set_filesystem_factory(
+        &mut self,
+        filesystem_factory: Arc<crate::storage::persistence::filesystem::FilesystemFactory>,
+    ) {
+        self.filesystem_factory = Some(filesystem_factory);
     }
 
     /// Attach the table materializer. Required by `ALTER TABLE … MATERIALIZE`;
@@ -1476,9 +1511,116 @@ impl DdlService {
         self.check_lease_of(Some(own), &collection).await
     }
 
-    /// Remove one table's entry, its rows and the files of the collection behind it
-    /// (ADR-106 D1). A published or imported copy stays, and the answer says so: a
-    /// layout's location can come from a statement, so it proves no ownership.
+    /// Drop one catalog table through the unified ADR-106 D1 coordinator.
+    ///
+    /// Shared by SQL `DROP TABLE`, Catalog REST `DELETE /api/v2/catalogs/{catalog}/tables/{table}`,
+    /// and Iceberg REST `DELETE /iceberg/v1/namespaces/{ns}/tables/{table}`.
+    /// Returns `(false, DdlResult::not_found(...))` when the table does not exist.
+    pub async fn drop_catalog_table(
+        &self,
+        catalog: &Arc<dyn proximadb_catalog::Catalog>,
+        table_id: &proximadb_catalog::TableIdentifier,
+        purge: bool,
+        tenant: Option<&str>,
+    ) -> Result<(bool, DdlResult)> {
+        self.drop_catalog_table_as_read(catalog, table_id, None, purge, tenant)
+            .await
+    }
+
+    /// Variant of [`Self::drop_catalog_table`] that pins `expected_object_id`
+    /// when the caller pre-resolved the table schema (closing the TOCTOU window
+    /// if the table is dropped and recreated before the drop commits).
+    pub async fn drop_catalog_table_as_read(
+        &self,
+        catalog: &Arc<dyn proximadb_catalog::Catalog>,
+        table_id: &proximadb_catalog::TableIdentifier,
+        expected_object_id: Option<u64>,
+        purge: bool,
+        tenant: Option<&str>,
+    ) -> Result<(bool, DdlResult)> {
+        Self::ensure_not_internal_graph_namespace(&table_id.namespace)?;
+        if !catalog.table_exists(table_id).await? {
+            return Ok((false, DdlResult::not_found("Table", &table_id.name)));
+        }
+        // Mirror `drop_catalog_namespace`: when an operator REST surface omits
+        // an explicit tenant, derive it from the default catalog's leading
+        // namespace segment (or the external namespace's `tenant_id`) so write
+        // leases, record-tier purges, and billing stay tenant-scoped.
+        let derived_tenant = if tenant.is_none() {
+            let own = self.catalog_manager.default_catalog().await?;
+            if Arc::ptr_eq(&own, catalog) {
+                table_id.namespace.first().cloned()
+            } else {
+                catalog
+                    .get_namespace(&table_id.namespace)
+                    .await
+                    .ok()
+                    .and_then(|ns| ns.tenant_id)
+            }
+        } else {
+            None
+        };
+        let effective_tenant = tenant.or(derived_tenant.as_deref());
+        let result = self
+            .drop_entry_with_expected_id(
+                catalog,
+                table_id,
+                expected_object_id,
+                purge,
+                effective_tenant,
+            )
+            .await?;
+        Ok((true, result))
+    }
+
+    /// Spawn detached prefix retirement for non-collection tables (e.g.
+    /// materialized warehouse publications or derived prefixes) inside
+    /// `io_trace` billing scope using the shared `src/storage/retirement`
+    /// primitive.
+    async fn spawn_owned_prefix_retirement(
+        &self,
+        table_name: &str,
+        prefixes: Vec<String>,
+        owner: Option<String>,
+        tenant: Option<&str>,
+    ) -> Result<proximadb_runtime::service_ports::StorageRemoval> {
+        let filesystem_factory = match &self.filesystem_factory {
+            Some(factory) => Arc::clone(factory),
+            None => Arc::new(
+                crate::storage::persistence::filesystem::FilesystemFactory::create_default()
+                    .await?,
+            ),
+        };
+        let table_name = table_name.to_string();
+        let tenant_key = tenant.map(str::to_string);
+        let handle = tokio::spawn(async move {
+            // Post-commit metadata corpus-version bump inside the detached task
+            // so a client disconnect cannot skip cache invalidation.
+            let version_tenant = tenant_key
+                .as_deref()
+                .or(owner.as_deref())
+                .unwrap_or(proximadb_catalog::DEFAULT_CORPUS_VERSION_TENANT);
+            let _ = crate::catalog::CorpusVersionRegistry::global()
+                .bump(version_tenant, &table_name)
+                .await;
+
+            crate::storage::retirement::retire_dropped_prefixes_scoped(
+                filesystem_factory,
+                prefixes,
+                owner,
+            )
+            .await
+        });
+        Ok(Box::pin(async move {
+            match handle.await {
+                Ok(failures) => failures,
+                Err(error) => vec![format!("the removal of the table's files stopped: {error}")],
+            }
+        }))
+    }
+
+    /// Remove one table's entry, its rows, and every ProximaDB-owned storage
+    /// prefix decided by [`proximadb_catalog::decide_drop`] (ADR-106 D1 & D3).
     async fn drop_entry(
         &self,
         catalog: &Arc<dyn proximadb_catalog::Catalog>,
@@ -1486,17 +1628,36 @@ impl DdlService {
         purge: bool,
         tenant: Option<&str>,
     ) -> Result<DdlResult> {
+        self.drop_entry_with_expected_id(catalog, table_id, None, purge, tenant)
+            .await
+    }
+
+    async fn drop_entry_with_expected_id(
+        &self,
+        catalog: &Arc<dyn proximadb_catalog::Catalog>,
+        table_id: &proximadb_catalog::TableIdentifier,
+        expected_object_id: Option<u64>,
+        purge: bool,
+        tenant: Option<&str>,
+    ) -> Result<DdlResult> {
         let table_name = table_id.name.as_str();
         // Every drop of a table comes through here: none passes the write lease by.
         self.check_drop_lease(table_id, tenant).await?;
-        // Read BEFORE the catalog drop: the record purge keys partitions off the
-        // schema's stable identity + name.
+        // Read BEFORE the catalog drop: the drop policy and record purge key
+        // off the schema's stable identity, authority modes, and owned prefixes.
         let dropped_schema = catalog.get_table(table_id).await?;
+        if let Some(expected) = expected_object_id {
+            anyhow::ensure!(
+                dropped_schema.object_id == Some(expected),
+                "Table '{table_name}' was dropped or replaced meanwhile"
+            );
+        }
         // The properties of another catalog's table are its client's: whatever
-        // they say, they name no collection of this server.
+        // they say, they name no collection or prefix owned by this server.
         let kind = catalog.catalog_type();
         let own = Arc::ptr_eq(catalog, &self.catalog_manager.default_catalog().await?)
             && (kind == "native" || kind.starts_with("oltp"));
+        let decision = proximadb_catalog::decide_drop(&dropped_schema, own, purge);
         let collection = if own {
             crate::storage::metadata::collection_mapping::collection_from_catalog_schema(
                 table_id,
@@ -1513,14 +1674,34 @@ impl DdlService {
                 .storage_removals
                 .push(futures::FutureExt::shared(removal));
         } else {
-            // No purge is passed on: another system's files are never deleted.
+            // No purge is passed on to the catalog backend: deletion is driven
+            // solely by `decision.delete_prefixes`.
             anyhow::ensure!(
                 catalog
                     .drop_table_as_read(table_id, dropped_schema.object_id)
                     .await?,
                 "Table '{table_name}' was dropped or replaced meanwhile"
             );
-            if let Some(collection) = &collection {
+            let delete_prefixes: Vec<String> = decision
+                .delete_prefixes
+                .iter()
+                .map(|p| p.prefix.clone())
+                .collect();
+            if !delete_prefixes.is_empty() {
+                let owner = match proximadb_tenant::collection_entry_owner(
+                    dropped_schema.properties.get("owner").map(String::as_str),
+                    dropped_schema.properties.get("tags").map(String::as_str),
+                ) {
+                    proximadb_tenant::CollectionOwner::Tenant(t) => Some(t),
+                    _ => tenant.map(str::to_string),
+                };
+                let removal = self
+                    .spawn_owned_prefix_retirement(table_name, delete_prefixes, owner, tenant)
+                    .await?;
+                result
+                    .storage_removals
+                    .push(futures::FutureExt::shared(removal));
+            } else if let Some(collection) = &collection {
                 error!(table = %table_name, collection = %collection.id, "no collection service: the files of a dropped table stay");
                 result = result.with_warning(format!(
                     "not deleted: the files of collection {}",
@@ -1533,27 +1714,10 @@ impl DdlService {
                 "not deleted: files of catalog '{}' belong to another system",
                 catalog.name()
             ));
-        }
-        for layout in &dropped_schema.storage_layouts {
-            if (layout.authority.is_external_authoritative()
-                || layout.authority == CatalogAuthorityMode::FederatedRead)
-                && let Some(location) = &layout.location
-            {
-                info!(table = %table_name, %location, "a drop keeps another system's files");
-                result = result
-                    .with_warning(format!("not deleted: {location} belongs to another system"));
-            } else if matches!(
-                layout.authority,
-                CatalogAuthorityMode::ImportedSnapshot
-                    | CatalogAuthorityMode::ExportedPublication
-                    | CatalogAuthorityMode::ProjectionPublication
-            ) && let Some(location) = &layout.location
-            {
-                info!(table = %table_name, layout = %layout.name, %location, "a drop keeps a copy");
-                result = result.with_warning(format!(
-                    "not deleted: the files of the copy '{}'",
-                    layout.name
-                ));
+        } else {
+            for warning in decision.summary_warnings {
+                info!(table = %table_name, "{warning}");
+                result = result.with_warning(warning);
             }
         }
 
@@ -2428,7 +2592,10 @@ impl DdlService {
         for one in found {
             for table in &one.tables {
                 let what = format!("table {}.{}", one.name, table.name);
-                match self.drop_entry(&one.catalog, table, true, tenant).await {
+                // Namespace cascade runs without setting PURGE (ADR-106 D1:
+                // recorded ProximaDB-owned prefixes including publications are
+                // deleted; external data stays with a non-purge warning).
+                match self.drop_entry(&one.catalog, table, false, tenant).await {
                     Ok(table) => {
                         result.warnings.extend(table.warnings);
                         result.storage_removals.extend(table.storage_removals);
@@ -3624,6 +3791,30 @@ fn canonical_option_value(value: &str) -> String {
 mod embedded_read_tests;
 #[cfg(all(test, feature = "axis"))]
 mod row_rewrite_tests;
+
+#[cfg(test)]
+pub(crate) async fn test_ddl_with_in_memory_s3() -> (
+    tempfile::TempDir,
+    Arc<CatalogManager>,
+    Arc<object_store::memory::InMemory>,
+    Arc<DdlService>,
+) {
+    use crate::storage::persistence::filesystem::object_store_fs::test_support::over_store;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(CatalogManager::new());
+    manager
+        .create_native_catalog("default", &format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    manager.set_default_catalog("default").await.unwrap();
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let mut factory = crate::storage::persistence::filesystem::FilesystemFactory::create_default()
+        .await
+        .unwrap();
+    factory.register_test_backend("s3", Arc::new(over_store(store.clone())));
+    let ddl = Arc::new(DdlService::new(manager.clone()).with_filesystem_factory(Arc::new(factory)));
+    (dir, manager, store, ddl)
+}
 
 #[cfg(test)]
 mod tests {
@@ -5438,6 +5629,242 @@ mod tests {
         assert!(
             alter_err.to_string().contains("graph.metadata_json"),
             "unexpected error: {alter_err}"
+        );
+    }
+
+    /// ADR-106 D1 & D3:
+    /// 1. Dropping a table with a recorded warehouse publication removes the
+    ///    publication prefix with zero false "not deleted" warnings.
+    /// 2. Dropping an external table with a recorded derived backing prefix
+    ///    keeps the outside location, emits a D3 warning, and empties the
+    ///    derived prefix.
+    /// 3. `DROP NAMESPACE ... CASCADE` removes child tables' owned files too.
+    #[tokio::test]
+    async fn adr_106_sql_drop_table_and_namespace_cascade_follow_decide_drop() {
+        use object_store::ObjectStoreExt;
+        use proximadb_catalog::{
+            CatalogAuthorityMode, CatalogPhysicalFormat, CatalogStorageLayout, OwnedPrefixKind,
+            OwnedStoragePrefix, TableIdentifier,
+        };
+
+        let (_dir, manager, store, ddl) = super::test_ddl_with_in_memory_s3().await;
+        let catalog = manager.default_catalog().await.unwrap();
+
+        let create_tbl = |name: &str| {
+            let ddl = Arc::clone(&ddl);
+            let sql = format!("CREATE TABLE {name} (id BIGINT PRIMARY KEY)");
+            async move {
+                let stmt = crate::query::sql_frontend::SqlFrontendParser::new()
+                    .parse_ddl(&sql)
+                    .unwrap()
+                    .unwrap();
+                ddl.execute_scoped(stmt, Some("acme")).await.unwrap();
+            }
+        };
+
+        // 1. Table with recorded WarehousePublication prefix.
+        create_tbl("published_sales").await;
+        let pub_id = TableIdentifier::new(
+            vec!["acme".to_string(), "default".to_string()],
+            "published_sales",
+        );
+        let pub_prefix = "s3://wh/data/acme/ns_default/pub1";
+        catalog
+            .set_storage_layouts(
+                &pub_id,
+                vec![
+                    CatalogStorageLayout::proxima_authoritative_pax("primary"),
+                    CatalogStorageLayout::projection_publication(
+                        "parquet-snapshot",
+                        CatalogPhysicalFormat::Parquet,
+                        format!("{pub_prefix}/data"),
+                    ),
+                ],
+            )
+            .await
+            .unwrap();
+        catalog
+            .record_owned_prefix(
+                &pub_id,
+                OwnedStoragePrefix::new(
+                    pub_prefix,
+                    CatalogAuthorityMode::ProjectionPublication,
+                    OwnedPrefixKind::WarehousePublication,
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &"data/acme/ns_default/pub1/data/part0.parquet".into(),
+                "p".into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &"data/acme/ns_default/pub1/metadata/v1.metadata.json".into(),
+                "{}".into(),
+            )
+            .await
+            .unwrap();
+
+        let drop_pub = ddl
+            .execute_scoped(
+                DdlStatement::DropTable {
+                    table_name: "published_sales".to_string(),
+                    if_exists: false,
+                    purge: false,
+                },
+                Some("acme"),
+            )
+            .await
+            .unwrap()
+            .finished()
+            .await;
+        assert!(
+            drop_pub.warnings.is_empty(),
+            "warnings: {:?}",
+            drop_pub.warnings
+        );
+        assert!(
+            store
+                .head(&"data/acme/ns_default/pub1/data/part0.parquet".into())
+                .await
+                .is_err(),
+            "published Parquet data must be deleted"
+        );
+        assert!(
+            store
+                .head(&"data/acme/ns_default/pub1/metadata/v1.metadata.json".into())
+                .await
+                .is_err(),
+            "published Iceberg metadata must be deleted"
+        );
+
+        // 2. External table with derived backing prefix + purge=true.
+        create_tbl("ext_orders").await;
+        let ext_id = TableIdentifier::new(
+            vec!["acme".to_string(), "default".to_string()],
+            "ext_orders",
+        );
+        catalog
+            .set_storage_layouts(
+                &ext_id,
+                vec![CatalogStorageLayout::external_authoritative(
+                    "external",
+                    CatalogPhysicalFormat::Parquet,
+                    "s3://wh/lake/orders",
+                )],
+            )
+            .await
+            .unwrap();
+        catalog
+            .record_owned_prefix(
+                &ext_id,
+                OwnedStoragePrefix::new(
+                    "s3://wh/own/acme/99",
+                    CatalogAuthorityMode::RebuildableProjection,
+                    OwnedPrefixKind::CollectionRoot,
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .put(&"lake/orders/a.parquet".into(), "external".into())
+            .await
+            .unwrap();
+        store
+            .put(&"own/acme/99/data/L0.pax".into(), "derived".into())
+            .await
+            .unwrap();
+
+        let drop_ext = ddl
+            .execute_scoped(
+                DdlStatement::DropTable {
+                    table_name: "ext_orders".to_string(),
+                    if_exists: false,
+                    purge: true,
+                },
+                Some("acme"),
+            )
+            .await
+            .unwrap()
+            .finished()
+            .await;
+        assert!(
+            drop_ext
+                .warnings
+                .iter()
+                .any(|w| w.contains("s3://wh/lake/orders") && w.contains("purge ignored")),
+            "expected D3 warning naming external location, got {:?}",
+            drop_ext.warnings
+        );
+        assert!(
+            store.head(&"lake/orders/a.parquet".into()).await.is_ok(),
+            "external data must never be deleted even with PURGE"
+        );
+        assert!(
+            store.head(&"own/acme/99/data/L0.pax".into()).await.is_err(),
+            "derived backing prefix must be emptied on external table drop"
+        );
+
+        // 3. DROP NAMESPACE ... CASCADE deletes child table's owned files.
+        ddl.execute_scoped(
+            DdlStatement::CreateNamespace {
+                namespace: vec!["analytics".into()],
+                if_not_exists: false,
+                properties: HashMap::new(),
+            },
+            Some("acme"),
+        )
+        .await
+        .unwrap();
+        create_tbl("analytics.child_tbl").await;
+        let child_id = TableIdentifier::new(
+            vec!["acme".to_string(), "analytics".to_string()],
+            "child_tbl",
+        );
+        catalog
+            .record_owned_prefix(
+                &child_id,
+                OwnedStoragePrefix::new(
+                    "s3://wh/own/acme/child1",
+                    CatalogAuthorityMode::ProximaAuthoritative,
+                    OwnedPrefixKind::CollectionRoot,
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .put(&"own/acme/child1/data/L0.pax".into(), "child".into())
+            .await
+            .unwrap();
+
+        let drop_ns = ddl
+            .execute_scoped(
+                DdlStatement::DropNamespace {
+                    namespaces: vec![vec!["analytics".into()]],
+                    if_exists: false,
+                    cascade: true,
+                },
+                Some("acme"),
+            )
+            .await
+            .unwrap()
+            .finished()
+            .await;
+        assert!(drop_ns.success);
+        assert!(
+            !catalog.table_exists(&child_id).await.unwrap(),
+            "child table must be removed"
+        );
+        assert!(
+            store
+                .head(&"own/acme/child1/data/L0.pax".into())
+                .await
+                .is_err(),
+            "DROP NAMESPACE CASCADE must delete child table files"
         );
     }
 }

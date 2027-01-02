@@ -10465,6 +10465,13 @@ mod flip_fault {
         ) -> anyhow::Result<CatalogTableSchema> {
             self.inner.set_storage_layouts(identifier, layouts).await
         }
+        async fn record_owned_prefix(
+            &self,
+            identifier: &TableIdentifier,
+            prefix: proximadb_catalog::OwnedStoragePrefix,
+        ) -> anyhow::Result<CatalogTableSchema> {
+            self.inner.record_owned_prefix(identifier, prefix).await
+        }
         async fn apply_model_registry_mutation(
             &self,
             identifier: &TableIdentifier,

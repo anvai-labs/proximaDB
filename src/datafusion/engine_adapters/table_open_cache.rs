@@ -112,6 +112,18 @@ pub fn invalidate_location(location: &str) {
     cache().write().retain(|(_, loc), _| loc != location);
 }
 
+/// Invalidate every cached entry whose location equals or sits underneath
+/// `prefix` (segment-bounded via `prefix_covers_location`), e.g. evicting
+/// `{prefix}/data` when a table drop retires `{prefix}` (ADR-106).
+pub fn invalidate_prefix(prefix: &str) {
+    if cache().read().is_empty() {
+        return;
+    }
+    cache()
+        .write()
+        .retain(|(_, loc), _| !proximadb_catalog::prefix_covers_location(prefix, loc));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +162,33 @@ mod tests {
         assert!(
             map.contains_key(&("t1".to_string(), "loc/b".to_string())),
             "a different location is untouched"
+        );
+    }
+
+    #[test]
+    fn invalidate_prefix_evicts_children_without_aliasing_siblings() {
+        set_enabled(true);
+        let mut map = cache().write();
+        map.insert(
+            ("t1".into(), "s3://b/wh/t1/data".into()),
+            Arc::new(empty_discovery()),
+        );
+        map.insert(
+            ("t1".into(), "s3://b/wh/t10/data".into()),
+            Arc::new(empty_discovery()),
+        );
+        drop(map);
+
+        invalidate_prefix("s3://b/wh/t1");
+
+        let map = cache().read();
+        assert!(
+            !map.contains_key(&("t1".to_string(), "s3://b/wh/t1/data".to_string())),
+            "child layout under retired prefix must be evicted"
+        );
+        assert!(
+            map.contains_key(&("t1".to_string(), "s3://b/wh/t10/data".to_string())),
+            "sibling prefix s3://b/wh/t10 must stay"
         );
     }
 }
