@@ -322,6 +322,24 @@ impl QueueClient {
         self.topics.read().await.keys().cloned().collect()
     }
 
+    /// Every message of `topic` that is on the local disk, by partition and offset. This
+    /// is how a `disk_only` topic is read.
+    pub async fn stored_messages(&self, topic: &str) -> Result<Vec<(PartitionId, u64, Message)>> {
+        let Some(state) = self.topic_state(topic).await else {
+            return Ok(Vec::new());
+        };
+        let mut stored = Vec::new();
+        for (partition, writer) in (0..).zip(&state.disk_writers) {
+            for segment in writer.segments().await? {
+                let bytes = self.fs.read(&segment.path).await?;
+                for (offset, message) in recovery::frames(&bytes, &segment.path)? {
+                    stored.push((partition, offset, message));
+                }
+            }
+        }
+        Ok(stored)
+    }
+
     /// Auto-create a topic at first use with default config if it's not
     /// explicitly declared in `QueueConfig::topics`. Opens disk writers
     /// for every partition.

@@ -122,6 +122,9 @@ pub use agent_memory::{
 pub use streaming::{EmbeddedSearchIterator, StreamingSearchConfig, StreamingSearchResult};
 
 use proximadb::core::config::{AdvancedPruneConfig, PruneModeConfig};
+use proximadb::storage::persistence::write_ahead_log::serialization::{
+    BincodeSerializer, VectorBatchSerializer,
+};
 use proximadb_records::conversions::json_to_proxima;
 // FA-b: only referenced on the `#[cfg(feature = "abac-policy")]` trailing arg of
 // `unified_search_native`. Embedded mode is abac-OFF by default; this import is
@@ -3508,7 +3511,9 @@ impl EmbeddedProximaDB {
                             // Serialize canonical records - dereference Arc to get the Vec.
                             let records: &Vec<proximadb_records::ProximaRecord> =
                                 batch.vector_records.as_ref();
-                            let vector_data = bincode::serialize(records).map_err(
+                            // The log's record forms, which also take a precision
+                            // other than fp32.
+                            let vector_data = BincodeSerializer.serialize_batch(records).map_err(
                                 |e| -> Box<dyn std::error::Error + Send + Sync> {
                                     Box::new(std::io::Error::other(e.to_string()))
                                 },
@@ -3586,18 +3591,11 @@ impl EmbeddedProximaDB {
                 match entry.operation.as_str() {
                     "upsert" => {
                         if let Some(vector_data) = entry.vector_data {
-                            // Deserialize legacy VectorRecord delta data and convert to canonical
-                            // ProximaRecord envelopes at this storage migration boundary.
-                            let vr_records: Vec<proximadb::proto::proximadb_v1::VectorRecord> =
-                                bincode::deserialize(&vector_data).map_err(
-                                    |e| -> Box<dyn std::error::Error + Send + Sync> {
-                                        Box::new(std::io::Error::other(e.to_string()))
-                                    },
-                                )?;
-                            let records: Vec<proximadb_records::ProximaRecord> = vr_records
-                                .into_iter()
-                                .map(proximadb_records::ProximaRecord::from)
-                                .collect();
+                            let records = BincodeSerializer
+                                .deserialize_batch(&vector_data)
+                                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                                    Box::new(std::io::Error::other(e.to_string()))
+                                })?;
 
                             let records = std::sync::Arc::new(records);
                             self.shared_services

@@ -42,25 +42,9 @@ mod pg_server;
 use metrics_scrape::{INGESTED_BYTES, samples};
 use pg_server::TestPgServer;
 
-/// The shared in-process server with this file's env gate set before it boots.
-async fn start_server() -> anyhow::Result<TestPgServer> {
-    // Enable WAL schema v2 BEFORE anything touches the cached
-    // EmbeddingPrecisionConfig — the v1 EmbeddingCell serializer
-    // hard-refuses non-Fp32 records (INT-2.5b step 2 Q1). Without
-    // this, REST inserts into a fp16 collection silently fail at
-    // WAL flush and the per-precision metric stays empty.
-    // SAFETY: set before any threads inspect the OnceLock-backed
-    // cache. Each `tests/*.rs` file compiles as its own binary so
-    // the env var is isolated.
-    unsafe {
-        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-    }
-    TestPgServer::start().await
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_create_fp16_collection_round_trips_canonical_precision() {
-    let server = start_server().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()
@@ -164,7 +148,7 @@ async fn rest_create_fp16_collection_round_trips_canonical_precision() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_metrics_prometheus_endpoint_serves_precision_gauge_family() {
-    let server = start_server().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()
@@ -205,7 +189,7 @@ async fn rest_metrics_prometheus_endpoint_serves_precision_gauge_family() {
 /// is enough. The caller finds the series by the name it used.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
-    let server = start_server().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
@@ -312,7 +296,7 @@ async fn rest_insert_into_fp16_collection_increments_canonical_bytes_metric() {
 /// their own `docs` keep their own figures.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_named_collections_of_two_tenants_are_counted_apart() {
-    let server = start_server().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     let (client, base_url) = server.rest_client().expect("REST client");
     let post = |tenant: &'static str, path: &'static str, body: serde_json::Value| {
         let request = client

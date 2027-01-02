@@ -716,7 +716,7 @@ removal_delay_seconds = 300
 # When this section is present (with at least `root` set), ProximaDB opens
 # the tiered persistent queue at startup, threads the client into the v3
 # REST `/documents?mode=async` handler, and spawns the embedding drainer
-# with the production BulkLoadDrainerSink.
+# with the production RecordUpsertSink.
 #
 # Override precedence (highest wins):
 #   1. CLI flag (none today; reserved for future)

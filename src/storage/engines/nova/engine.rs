@@ -1447,44 +1447,6 @@ impl UnifiedStorageFormat for NovaEngine {
         Ok(result)
     }
 
-    /// NOVA's LSM bulk-load override (Phase 2F-b).
-    ///
-    /// Bypasses WAL + memtable entirely: the queue drainer hands us a
-    /// pre-sorted batch, and we write a single Parquet file directly
-    /// through `flush_ops.flush()` — the SAME writer the normal flush
-    /// path uses for memtable-to-disk promotion. Because the writer is
-    /// already record-shape-aware (`Vec<ProximaRecord>` in,
-    /// VectorRecord-on-the-fly conversion + Parquet out), no engine
-    /// refactor was needed — the trait method just builds a synthetic
-    /// `FlushParameters` and delegates.
-    ///
-    /// Returns `used_engine_specific_path = true` so the caller's
-    /// `BulkLoader` knows it doesn't need the per-record WAL fallback.
-    async fn ingest_sorted_segment(
-        &self,
-        collection_id: &str,
-        base_path: &str,
-        records: Vec<proximadb_records::ProximaRecord>,
-    ) -> Result<crate::storage::traits::SegmentIngestResult> {
-        use crate::storage::engines::core::ops::bulk_ingest::{
-            build_bulk_flush_parameters, empty_segment_result, segment_result_from_flush,
-        };
-
-        let count = records.len();
-        if count == 0 {
-            return Ok(empty_segment_result(collection_id));
-        }
-
-        let params = build_bulk_flush_parameters(collection_id, base_path, records, "NOVA")?;
-        let flush_result = self.flush_ops.flush(&params).await?;
-        Ok(segment_result_from_flush(
-            collection_id,
-            count,
-            &flush_result,
-            "nova",
-        ))
-    }
-
     async fn do_compact(&self, params: &CompactionParameters) -> Result<CompactionResult> {
         // Delegate to modularized compaction operations
         self.compaction_ops.compact(params).await

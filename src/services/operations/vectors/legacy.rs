@@ -42,10 +42,6 @@ use anyhow::{Context, Result};
 use proximadb_abac::ReadContext;
 use proximadb_records::ProximaRecord;
 use proximadb_records::conversions::sql_value_to_proxima;
-// PR 3b follow-up: ingest-edge guard so non-Fp32 records can't sneak
-// into a collection while the schema-v2 feature flag is off.
-use proximadb_config::EmbeddingPrecisionConfig;
-use proximadb_records::validate_records_for_schema_v1;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -336,16 +332,6 @@ pub(crate) fn rich_filters_to_filter_expression(
         1 => conditions.into_iter().next(),
         _ => Some(FilterExpression::And(conditions)),
     }
-}
-
-/// Thin alias to the centralized
-/// [`EmbeddingPrecisionConfig::cached`] singleton so the existing
-/// call sites in this module read like before. The shared singleton
-/// (PR 3b follow-up → INT-2b refactor) means every subsystem — ingest
-/// validator, WAL writer (INT-2b), future PAX writer (INT-3) — sees
-/// the same flag value.
-fn cached_precision_config() -> &'static EmbeddingPrecisionConfig {
-    EmbeddingPrecisionConfig::cached()
 }
 
 /// TD-064(a): Authoritative predicate-shortfall **after** the
@@ -2160,7 +2146,7 @@ impl VectorOperationsService {
         // REST / gRPC inserts into a non-fp32 collection produce the
         // right typed cells (and the right per-precision metric
         // accumulation at WAL flush). The queue-drainer path gets this
-        // via BulkLoadDrainerSink + CanonicalPrecisionResolver; this
+        // via RecordUpsertSink + CanonicalPrecisionResolver; this
         // is the equivalent for the direct insert path, using the
         // collection the request tenant resolved.
         if let Some(cfg) = collection.config.as_ref()
@@ -3135,20 +3121,6 @@ impl VectorOperationsService {
         if let Some(tenant_ctx) = tenant_context {
             ensure_tenant_on_records(&mut records, &tenant_ctx.tenant_id)
                 .map_err(rejected_before_append)?;
-        }
-
-        // PR 3b follow-up: while the precision-schema-v2 feature flag is
-        // off, reject any record carrying a non-Fp32 embedding cell. The
-        // validator's error tag (`unsupported_precision_schema_v1_only:`)
-        // is grep-able in logs + SDK responses per LLD §"Feature Flag
-        // and Rolling Deploy". When the flag is on, the catalog policy
-        // (PR 6a IngestMismatchPolicy) governs ingest behavior instead.
-        if !cached_precision_config().schema_v2_enabled
-            && let Err(e) = validate_records_for_schema_v1(records.iter())
-        {
-            return Err(crate::services::record_store::rejected_before_append(
-                anyhow::anyhow!(e),
-            ));
         }
 
         // Held from the check to the write, so that two inserts of one id under
@@ -6827,8 +6799,7 @@ pub(crate) mod index_first_search_tests {
 
     /// TD-COLLNAME-1 PR-2: a v1 batch addressed by NAME is resolved in the
     /// request tenant before anything acts on it. The default tenant holds a
-    /// same-named collection of another precision (bf16, which the direct WAL
-    /// writer cannot serialize): the batch is written under the request
+    /// same-named collection of another precision (bf16): the batch is written under the request
     /// tenant's collection id with that collection's precision (fp32 here),
     /// never coerced to the default tenant's; the default tenant's id is
     /// refused like a missing collection.

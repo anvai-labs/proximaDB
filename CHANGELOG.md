@@ -11,6 +11,39 @@ its manifest in a folder of its own below the configured location, named by an i
 its system catalog. A manifest segment that could not be synced is no longer reported as written
 (TD-WAL-8).
 
+**Fixed (background embedding):** after the background embedding writer replaced a row that was not yet flushed, a read
+by id and an SQL point lookup still answered the old row, and an SQL `UPDATE` of it wrote the old row back over the new
+one. The writer now writes through the unified log, as an upsert, as every other record write does. On the HELIX engine,
+where it went into the log already, it was refused a row whose id was held; it now replaces it.
+
+**Breaking:** the writer's direct segment path is removed, with `ingest_sorted_segment` of the storage engine trait. Its
+batches now pass the checks of a record write (ids, dimension, write-buffer limit), and are in the log before they are in
+a segment. What the write would refuse for an id is answered 400 where the batch is admitted.
+
+**Changed (background embedding failures):** no queued message stops the writer or the server any more. A lost,
+unreadable or unrenewable queue lease, and a failed poll or subscribe, still end it. A write refused
+for the write buffer, the write lane, the collection's lease or a log error is tried again until it is taken. An embedding
+provider that does not answer, or answers a 5xx, 408, 425 or 429, is tried for about ten minutes (no server
+configuration reaches a customer's own endpoint today: start-up selects BGE routes only). A message that cannot
+be written (the collection is gone, the endpoint refuses it, or five tries fail) goes to the queue topic
+`dlq.embed-ingest`, with the reason in its header, an error line and the counter
+`proximadb_embed_ingest_set_aside_total`. Limits:
+
+* **A message set aside is kept, and nothing plays it back.** No command or endpoint reads the topic today; the messages
+  are in the segment files under `<queue root>/dlq.embed-ingest/`. The topic is kept on disk only, so it has no bound.
+* **One waiting message holds back every tenant's embedding** (`proximadb_embed_ingest_waits_total` counts the waits,
+  TD-EMBEDQ-1).
+* The `embed-ingest` topic takes about 3,900 messages per partition in one server process; past that, admission answers
+  429 until a restart, whether or not the earlier ones were written.
+* A row takes the time of the writer's write, not of the request: a write or delete of the same id made after the 202 and
+  before that write is overwritten, also when a message is delivered again.
+
+**Fixed (fp16 and other non-fp32 embeddings):** a write of an fp16 embedding was refused unless
+`PROXIMADB_EMBED_PRECISION_SCHEMA_V2` was set, and with it set a server with unflushed writes, fp32 ones too, did not
+start again. The flag is gone: the log takes the v2 record form for a batch that holds another precision than fp32.
+A server from before this change cannot read unflushed fp16 batches: flush before going back to one. The embedded
+library's `save_delta` takes such rows, and `load_delta` reads what `save_delta` writes.
+
 **Fixed (writes beside `ALTER TABLE`):** a record written over REST, gRPC or Arrow Flight while an `ALTER TABLE` added a
 column, or purged a dropped one, could be acknowledged and then overwritten with the older row. Such a write now waits for
 the statement. It waits as long as the statement takes to rewrite the rows, and the statement waits, with no bound, for

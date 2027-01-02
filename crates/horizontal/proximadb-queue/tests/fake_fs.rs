@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -148,6 +148,7 @@ pub struct FakeFs {
     pub fsync_call_count: Arc<AtomicUsize>,
     pub append_call_count: Arc<AtomicUsize>,
     config: FakeFsConfig,
+    tear_next_append: AtomicBool,
 }
 
 impl FakeFs {
@@ -175,6 +176,7 @@ impl FakeFs {
             fsync_call_count: Arc::new(AtomicUsize::new(0)),
             append_call_count: Arc::new(AtomicUsize::new(0)),
             config: FakeFsConfig::default(),
+            tear_next_append: AtomicBool::new(false),
         })
     }
 
@@ -184,6 +186,7 @@ impl FakeFs {
             fsync_call_count: Arc::new(AtomicUsize::new(0)),
             append_call_count: Arc::new(AtomicUsize::new(0)),
             config,
+            tear_next_append: AtomicBool::new(false),
         })
     }
 
@@ -267,13 +270,17 @@ impl QueueFs for FakeFs {
         if let Some(parent) = path.parent() {
             Self::create_directories(&mut s, parent)?;
         }
+        let torn = !data.is_empty() && self.tear_next_append.swap(false, Ordering::Relaxed);
         s.entry(path.to_path_buf())
             .or_insert_with(|| Some(Vec::new()))
             .as_mut()
             .ok_or_else(|| {
                 QueueError::Persistence(format!("append target is a directory: {path:?}"))
             })?
-            .extend_from_slice(data);
+            .extend_from_slice(if torn { &data[..data.len() / 2] } else { data });
+        if torn {
+            return Err(QueueError::Persistence("fake torn append".into()));
+        }
         Ok(())
     }
 
@@ -364,4 +371,61 @@ impl QueueFs for FakeFs {
         }
         Err(QueueError::NotFound(format!("metadata missing {path:?}")))
     }
+}
+
+async fn open_on(fs: &Arc<FakeFs>) -> Arc<proximadb_queue::QueueClient> {
+    let topic = proximadb_queue::TopicConfig {
+        partition_count: 1,
+        ..Default::default()
+    };
+    let config = proximadb_queue::QueueConfig {
+        root: "file:///queue-torn".to_string(),
+        topics: [("work".to_string(), topic)].into(),
+        ..Default::default()
+    };
+    proximadb_queue::QueueClient::open_with_fs(config, Some(fs.clone()))
+        .await
+        .expect("open")
+}
+
+async fn try_send(queue: &Arc<proximadb_queue::QueueClient>, body: u8) -> bool {
+    let message = proximadb_queue::Message::new("work", "tenant", vec![body]);
+    queue.producer().send(message).await.is_ok()
+}
+
+async fn stored(queue: &Arc<proximadb_queue::QueueClient>) -> Vec<Vec<u8>> {
+    let messages = queue.stored_messages("work").await.expect("read");
+    messages.into_iter().map(|(_, _, m)| m.payload).collect()
+}
+
+#[tokio::test]
+async fn nothing_is_written_after_a_torn_frame() {
+    let fs = FakeFs::new();
+    let queue = open_on(&fs).await;
+    assert!(try_send(&queue, 1).await);
+    fs.tear_next_append.store(true, Ordering::Relaxed);
+    assert!(!try_send(&queue, 2).await);
+    assert!(try_send(&queue, 3).await);
+    queue.shutdown().await.expect("shutdown");
+
+    let queue = open_on(&fs).await;
+    assert_eq!(stored(&queue).await, [vec![1], vec![3]]);
+    queue.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_restart_goes_past_a_segment_that_holds_only_a_torn_frame() {
+    let fs = FakeFs::new();
+    let queue = open_on(&fs).await;
+    fs.tear_next_append.store(true, Ordering::Relaxed);
+    assert!(!try_send(&queue, 1).await);
+    queue.shutdown().await.expect("shutdown");
+
+    let queue = open_on(&fs).await;
+    assert!(try_send(&queue, 2).await);
+    queue.shutdown().await.expect("shutdown");
+
+    let queue = open_on(&fs).await;
+    assert_eq!(stored(&queue).await, [vec![2]]);
+    queue.shutdown().await.expect("shutdown");
 }

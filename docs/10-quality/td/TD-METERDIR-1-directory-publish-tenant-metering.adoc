@@ -488,7 +488,7 @@ during this check and it directly understates GB-month.
   (`src/storage/flush_materializer.rs:789`), SST compaction
   (`src/storage/engines/sst/compaction.rs:2836`), recovery materialization
   (`src/storage/persistence/write_ahead_log/recovery_manager.rs:1068`) and bulk ingest
-  (`src/storage/engines/core/ops/bulk_ingest.rs:95`); the metering tick folds the pending deltas
+  (`src/storage/engines/core/ops/bulk_ingest.rs:95`, removed by TD-EMBEDREAD-1); the metering tick folds the pending deltas
   into the catalog field through `CollectionService::apply_pending_data_size_bytes`
   (`src/services/collection/manager.rs:2588`). The bullets below describe the code before #2594.
 * There is a second path meant to do the same job: `MetadataOperation::UpdateStats`, handled in
@@ -1018,7 +1018,7 @@ design record, not in this TD.
 ** **It covers flush, SST compaction, recovery materialization and bulk ingest.** The WAL flush
    funnel, SST compaction, recovery re-flushes and bulk ingest all report their published (or
    retired) bytes (`src/storage/at_rest.rs`; call sites in `flush_materializer.rs`,
-   `sst/compaction.rs`, `recovery_manager.rs` and `core/ops/bulk_ingest.rs`). It does not cover
+   `sst/compaction.rs`, `recovery_manager.rs` and `core/ops/bulk_ingest.rs`, removed by TD-EMBEDREAD-1). It does not cover
    compaction in the other engines: HELIX compaction (`src/storage/engines/helix/compaction.rs`)
    reports nothing, so a compacted HELIX collection's figure keeps its pre-compaction bytes. It
    does not cover the small per-collection objects either (the ArrowBlock index sidecar,

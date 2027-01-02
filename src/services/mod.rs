@@ -174,7 +174,6 @@ pub mod agent_memory;
 pub mod atomic_txn;
 pub mod audit_sink;
 pub mod branch_base_store;
-pub mod bulk_load;
 pub mod canonical_wal;
 pub mod catalog_backend_choice;
 pub mod catalog_introspection;
@@ -186,6 +185,7 @@ pub mod discovery;
 pub mod dml;
 pub mod document_service;
 pub mod embedding_drainer;
+pub mod embedding_sink;
 pub mod entity_orchestrator;
 pub mod events;
 pub mod external_collection;
@@ -241,7 +241,7 @@ pub use dml::{
 };
 pub use embedding_drainer::{
     DrainerInsertSink, EMBED_INGEST_TOPIC, EmbedIngestPayload, EmbedIngestRecord, EmbeddedRecord,
-    EmbeddingDrainer, EmbeddingDrainerConfig,
+    EmbeddingDrainer, EmbeddingDrainerConfig, embed_ingest_topics,
 };
 pub use events::EventLog;
 pub use function_store::{

@@ -3,7 +3,12 @@
 //! Provides maximum performance for native Rust serialization.
 
 use anyhow::{Context, Result};
-use proximadb_records::ProximaRecord;
+use proximadb_records::wire_v2::ProximaRecordV2;
+use proximadb_records::{EmbeddingScalarType, EmbeddingValues, ProximaRecord, schema_version};
+
+use crate::storage::persistence::write_ahead_log::v2_segment_header::{
+    PWAL_MAGIC, PeekedSegmentVersion, V2SegmentHeader, peek_segment_version,
+};
 
 /// Bincode serializer - optimized for performance
 #[derive(Debug, Clone, Default)]
@@ -16,27 +21,61 @@ impl BincodeSerializer {
     }
 }
 
+/// The header of the v2 form of `records`, or none for a batch of fp32 embeddings only.
+fn v2_header_of(records: &[ProximaRecord]) -> Option<V2SegmentHeader> {
+    let precision: EmbeddingScalarType = records
+        .iter()
+        .flat_map(|record| &record.embeddings)
+        .find(|cell| !matches!(cell.values, EmbeddingValues::Fp32(_)))?
+        .values
+        .scalar_type();
+    let created_at_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as i64)
+        .unwrap_or(0);
+    Some(V2SegmentHeader {
+        flags: 0,
+        segment_id: 0,
+        created_at_ns,
+        canonical_default_precision: precision,
+        precision_epoch: 0,
+        policy_id: String::new(),
+        policy_version: 0,
+    })
+}
+
 impl super::VectorBatchSerializer for BincodeSerializer {
     fn serialize_batch(&self, records: &[ProximaRecord]) -> Result<Vec<u8>> {
-        bincode::serialize(records).context("Failed to serialize ProximaRecords to Bincode format")
+        let Some(header) = v2_header_of(records) else {
+            return bincode::serialize(records)
+                .context("Failed to serialize ProximaRecords to Bincode format");
+        };
+        let v2: Vec<ProximaRecordV2> = records.iter().map(Into::into).collect();
+        let mut bytes = header.encode();
+        bytes.extend(
+            bincode::serialize(&v2)
+                .context("Failed to serialize ProximaRecords to Bincode v2 format")?,
+        );
+        Ok(bytes)
     }
 
     fn deserialize_batch(&self, data: &[u8]) -> Result<Vec<ProximaRecord>> {
-        bincode::deserialize(data).context("Failed to deserialize Bincode ProximaRecords")
-    }
-
-    fn serialize_batch_v2(&self, records: &[ProximaRecord]) -> Result<Vec<u8>> {
-        let v2: Vec<proximadb_records::wire_v2::ProximaRecordV2> =
-            records.iter().map(Into::into).collect();
-        bincode::serialize(&v2).context(
-            "Failed to serialize ProximaRecords to Bincode v2 format (enum-aware embeddings)",
-        )
-    }
-
-    fn deserialize_batch_v2(&self, data: &[u8]) -> Result<Vec<ProximaRecord>> {
-        let v2: Vec<proximadb_records::wire_v2::ProximaRecordV2> = bincode::deserialize(data)
+        // A bare batch starts with its record count, which the magic is no plausible value of.
+        if !data.starts_with(PWAL_MAGIC) || peek_segment_version(data)? != PeekedSegmentVersion::V2
+        {
+            return bincode::deserialize(data)
+                .context("Failed to deserialize Bincode ProximaRecords");
+        }
+        let (_, consumed) = V2SegmentHeader::decode(data)?;
+        let v2: Vec<ProximaRecordV2> = bincode::deserialize(&data[consumed..])
             .context("Failed to deserialize Bincode v2 ProximaRecords")?;
-        Ok(v2.into_iter().map(Into::into).collect())
+        Ok(v2
+            .into_iter()
+            .map(|record| ProximaRecord {
+                schema_version: schema_version::V2,
+                ..record.into()
+            })
+            .collect())
     }
 
     fn format(&self) -> super::SerializationFormat {
@@ -157,204 +196,35 @@ mod tests {
     }
 
     #[test]
-    fn deserialize_batch_with_v1_hint_stamps_v1() {
+    fn a_typed_batch_has_a_header_that_names_its_precision() {
+        let mut record = create_test_vector();
+        record.embeddings = vec![EmbeddingCell::new_typed(
+            "default",
+            "vector",
+            2,
+            EmbeddingValues::from_fp32_lossy(&[0.5, -1.25], EmbeddingScalarType::Fp16),
+        )];
         let serializer = BincodeSerializer::new();
-        let bytes = serializer.serialize_batch(&[create_test_vector()]).unwrap();
-        let records = serializer
-            .deserialize_batch_with_schema_version(&bytes, proximadb_records::schema_version::V1)
+
+        let bytes = serializer
+            .serialize_batch(std::slice::from_ref(&record))
             .unwrap();
+
+        let (header, _) = V2SegmentHeader::decode(&bytes).unwrap();
         assert_eq!(
-            records[0].schema_version,
-            proximadb_records::schema_version::V1
+            header.canonical_default_precision,
+            EmbeddingScalarType::Fp16
         );
+        let read = serializer.deserialize_batch(&bytes).unwrap();
+        assert_eq!(read[0].schema_version, schema_version::V2);
+        assert_eq!(read[0].embeddings, record.embeddings);
     }
 
     #[test]
-    fn deserialize_batch_with_v2_hint_stamps_v2() {
-        // PR 2: on-disk format is unchanged (writer is still V1). The hint is
-        // what the caller (segment header in PR 4) declares the segment to
-        // be. Stamping V2 here is the dispatch site future PRs will use to
-        // pick a precision-aware decoder.
+    fn bytes_too_short_for_either_form_are_an_error() {
         let serializer = BincodeSerializer::new();
-        let bytes = serializer.serialize_batch(&[create_test_vector()]).unwrap();
-        let records = serializer
-            .deserialize_batch_with_schema_version(&bytes, proximadb_records::schema_version::V2)
-            .unwrap();
-        assert_eq!(
-            records[0].schema_version,
-            proximadb_records::schema_version::V2
-        );
-    }
-
-    // === INT-2a: v2 segment header round-trip via the generic trait helpers ===
-
-    fn sample_v2_header()
-    -> crate::storage::persistence::write_ahead_log::v2_segment_header::V2SegmentHeader {
-        crate::storage::persistence::write_ahead_log::v2_segment_header::V2SegmentHeader {
-            flags: 0,
-            segment_id: 0xDEAD_BEEF_CAFE_F00D_u128,
-            created_at_ns: 1_700_000_000_000_000_000,
-            canonical_default_precision: proximadb_records::EmbeddingScalarType::Fp16,
-            precision_epoch: 7,
-            policy_id: "tenant-acme/precision-fp16".to_string(),
-            policy_version: 3,
+        for data in [&b""[..], b"PWA", b"PWAL"] {
+            assert!(serializer.deserialize_batch(data).is_err(), "{data:?}");
         }
-    }
-
-    #[test]
-    fn serialize_with_v2_header_round_trips_via_auto_dispatch() {
-        let serializer = BincodeSerializer::new();
-        let header = sample_v2_header();
-        let records = vec![create_test_vector()];
-
-        let bytes = serializer
-            .serialize_batch_with_v2_segment_header(&records, &header)
-            .unwrap();
-        // Sanity: blob starts with PWAL magic so the auto-dispatch will
-        // route to the v2 path.
-        assert_eq!(
-            &bytes[..4],
-            crate::storage::persistence::write_ahead_log::v2_segment_header::PWAL_MAGIC,
-            "v2 header must prepend the PWAL magic"
-        );
-
-        let (decoded, parsed_header) = serializer.deserialize_batch_auto(&bytes).unwrap();
-        let parsed = parsed_header.expect("v2 segment must return a parsed header");
-        assert_eq!(parsed, header, "header must round-trip byte-identical");
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(
-            decoded[0].schema_version,
-            proximadb_records::schema_version::V2,
-            "v2 segment must stamp records as V2"
-        );
-        // Per-record bytes are unchanged in INT-2a; the values themselves
-        // round-trip identically to the v1 path.
-        assert_eq!(decoded[0].oid, records[0].oid);
-        assert_eq!(
-            decoded[0].embeddings[0].values,
-            records[0].embeddings[0].values,
-        );
-    }
-
-    #[test]
-    fn auto_dispatch_on_legacy_v1_bytes_stamps_v1() {
-        // Existing v1 WAL files have no PWAL prefix. The auto-dispatch
-        // must treat them as legacy and stamp V1.
-        let serializer = BincodeSerializer::new();
-        let bytes = serializer.serialize_batch(&[create_test_vector()]).unwrap();
-        let (decoded, header) = serializer.deserialize_batch_auto(&bytes).unwrap();
-        assert!(header.is_none(), "v1 bytes must not produce a header");
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(
-            decoded[0].schema_version,
-            proximadb_records::schema_version::V1,
-        );
-    }
-
-    #[test]
-    fn auto_dispatch_on_empty_input_treats_as_v1_error() {
-        // Empty input is too short for the PWAL peek; auto-dispatch
-        // routes to the legacy path which fails to deserialize. The
-        // failure must surface to the caller, not panic.
-        let serializer = BincodeSerializer::new();
-        assert!(serializer.deserialize_batch_auto(&[]).is_err());
-    }
-
-    #[test]
-    fn auto_dispatch_on_short_pwal_like_prefix_treats_as_v1() {
-        // Three bytes starting with "PWA" but not 4-byte aligned to
-        // PWAL must be treated as v1 (legacy) rather than crash.
-        let serializer = BincodeSerializer::new();
-        assert!(serializer.deserialize_batch_auto(b"PWA").is_err());
-    }
-
-    #[test]
-    fn v2_header_round_trip_preserves_canonical_precision_for_int3() {
-        // INT-3's PAX writer keys on the parsed header's
-        // canonical_default_precision. Verify that survives the
-        // round-trip — corruption here would cascade into mis-routed
-        // PAX writes.
-        let serializer = BincodeSerializer::new();
-        let mut header = sample_v2_header();
-        header.canonical_default_precision = proximadb_records::EmbeddingScalarType::Int8Scalar;
-        let records = vec![create_test_vector()];
-
-        let bytes = serializer
-            .serialize_batch_with_v2_segment_header(&records, &header)
-            .unwrap();
-        let (_, parsed) = serializer.deserialize_batch_auto(&bytes).unwrap();
-        let parsed = parsed.unwrap();
-        assert_eq!(
-            parsed.canonical_default_precision,
-            proximadb_records::EmbeddingScalarType::Int8Scalar,
-            "INT-3 reads this field to pick the PAX layout — it must round-trip exactly"
-        );
-        assert_eq!(parsed.precision_epoch, 7);
-        assert_eq!(parsed.policy_id, "tenant-acme/precision-fp16");
-        assert_eq!(parsed.policy_version, 3);
-    }
-
-    #[test]
-    fn mixed_v1_v2_files_read_independently_via_auto_dispatch() {
-        // The rolling-deploy contract: a single replay/recovery pass
-        // must handle both v1 files (pre-INT-2a writers) and v2 files
-        // (post-INT-2a writers with the flag on). Each file's records
-        // get stamped with the correct schema_version automatically.
-        let serializer = BincodeSerializer::new();
-        let v1_bytes = serializer.serialize_batch(&[create_test_vector()]).unwrap();
-        let v2_bytes = serializer
-            .serialize_batch_with_v2_segment_header(&[create_test_vector()], &sample_v2_header())
-            .unwrap();
-
-        let (v1_decoded, v1_header) = serializer.deserialize_batch_auto(&v1_bytes).unwrap();
-        let (v2_decoded, v2_header) = serializer.deserialize_batch_auto(&v2_bytes).unwrap();
-
-        assert!(v1_header.is_none());
-        assert!(v2_header.is_some());
-        assert_eq!(
-            v1_decoded[0].schema_version,
-            proximadb_records::schema_version::V1
-        );
-        assert_eq!(
-            v2_decoded[0].schema_version,
-            proximadb_records::schema_version::V2
-        );
-        // Per-record values are byte-identical between v1 and v2 in
-        // INT-2a (INT-3 is what changes that).
-        assert_eq!(
-            v1_decoded[0].embeddings[0].values,
-            v2_decoded[0].embeddings[0].values
-        );
-    }
-
-    #[test]
-    fn mixed_v1_v2_segments_read_independently() {
-        // Simulates PR 4's mixed-segment-reader contract: two batches written
-        // identically (PR 2 keeps the writer on V1), but each read dispatch
-        // can label them with their declared schema version.
-        let serializer = BincodeSerializer::new();
-        let bytes_a = serializer.serialize_batch(&[create_test_vector()]).unwrap();
-        let bytes_b = serializer.serialize_batch(&[create_test_vector()]).unwrap();
-
-        let v1_records = serializer
-            .deserialize_batch_with_schema_version(&bytes_a, proximadb_records::schema_version::V1)
-            .unwrap();
-        let v2_records = serializer
-            .deserialize_batch_with_schema_version(&bytes_b, proximadb_records::schema_version::V2)
-            .unwrap();
-        assert_eq!(
-            v1_records[0].schema_version,
-            proximadb_records::schema_version::V1
-        );
-        assert_eq!(
-            v2_records[0].schema_version,
-            proximadb_records::schema_version::V2
-        );
-        // Payload is structurally identical — PR 4 will change this when the
-        // v2 path swaps in the EmbeddingValues decoder.
-        assert_eq!(
-            v1_records[0].embeddings[0].values,
-            v2_records[0].embeddings[0].values
-        );
     }
 }

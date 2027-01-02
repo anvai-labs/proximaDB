@@ -14,6 +14,7 @@
 //! Reuses [`ProximaFlightService::embed_text_only_records`] so the REST and
 //! Arrow Flight paths share one dispatch implementation.
 
+use crate::proto::proximadb_v1::CollectionConfig;
 use axum::{
     Json,
     extract::{Extension, Path, State},
@@ -407,11 +408,12 @@ async fn ingest_documents_inner(
     if mode == "async"
         && embed_source == "native"
         && let Some(expected_dimension) = existing_dimension
+        && let Some(config) = collection_config.as_ref().and_then(|c| c.config.as_ref())
         && records.iter().all(|record| record.embeddings.is_empty())
         && let Some(queue) = state.queue_client.clone()
     {
         let embedding_route_identity =
-            admit_native_async(&records, &collection, &tenant_id, expected_dimension)?;
+            admit_native_async(&records, &collection, &tenant_id, config)?;
         let producer = queue.producer();
         // Build the EmbedIngestPayload directly from `records`'
         // props (where the text was hoisted during the build-loop
@@ -625,8 +627,9 @@ fn admit_native_async(
     records: &[ProximaRecord],
     collection: &str,
     tenant_id: &str,
-    expected_dimension: u32,
+    config: &CollectionConfig,
 ) -> ApiResult<proximadb_embedding::config::EmbedRouteIdentity> {
+    let expected_dimension = config.dimension;
     let missing_text: Vec<&str> = records
         .iter()
         .filter(|record| {
@@ -643,6 +646,15 @@ fn admit_native_async(
             missing_text.join(", ")
         )));
     }
+
+    // The write happens after the 202, where what it refuses cannot be answered. Ask the
+    // validator it uses, of the copies it keeps.
+    crate::services::operations::vectors::validate_records_for_insert(
+        collection,
+        config,
+        &proximadb_records::newest_copies(records.to_vec()),
+    )
+    .map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
 
     let embed_service = proximadb_embedding::EmbeddingService::try_global().ok_or_else(|| {
         ApiError::Internal("native embedding service is not initialized".to_string())
@@ -913,7 +925,7 @@ mod tests {
             ProximaValue::String("dimensionally checked before enqueue".to_string()),
         )]);
 
-        let result = admit_native_async(&[record], "docs", "tenant-admission", 1024);
+        let result = admit_native_async(&[record], "docs", "tenant-admission", &indexed(1024));
 
         assert!(matches!(result, Err(ApiError::InvalidArgument(_))));
     }
@@ -923,9 +935,47 @@ mod tests {
         ensure_embedding_singleton();
         let record = record_with_props(&[("text", ProximaValue::String("   ".to_string()))]);
 
-        let result = admit_native_async(&[record], "docs", "tenant-admission", 384);
+        let result = admit_native_async(&[record], "docs", "tenant-admission", &indexed(384));
 
         assert!(matches!(result, Err(ApiError::InvalidArgument(_))));
+    }
+
+    fn indexed(dimension: u32) -> CollectionConfig {
+        CollectionConfig {
+            dimension,
+            index_configs: vec![Default::default()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn async_native_admission_rejects_an_id_the_write_would_refuse() {
+        ensure_embedding_singleton();
+        let record = |oid: &str| {
+            let mut record = record_with_props(&[("text", ProximaValue::String("t".to_string()))]);
+            record.oid = oid.to_string();
+            record
+        };
+        let long = "x".repeat(257);
+        // Rows of these ids are not copies of one row, and the write takes one id once.
+        for ids in [
+            vec![""],
+            vec![long.as_str()],
+            vec!["null", "null"],
+            vec![" ", " "],
+        ] {
+            let records: Vec<_> = ids.iter().map(|oid| record(oid)).collect();
+
+            let result = admit_native_async(&records, "docs", "tenant-admission", &indexed(384));
+
+            assert!(
+                matches!(result, Err(ApiError::InvalidArgument(_))),
+                "the ids {ids:?} were admitted"
+            );
+        }
+        // The later of two rows of one id is written.
+        let twice = [record("a"), record("a")];
+        assert!(admit_native_async(&twice, "docs", "tenant-admission", &indexed(384)).is_ok());
     }
 
     // ── Binary ingest seam correctness tests ────────────────────────────────

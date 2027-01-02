@@ -30,18 +30,6 @@ mod pg_server;
 
 use pg_server::TestPgServer;
 
-/// The shared in-process server with this file's env gate set before it boots.
-async fn start_server() -> anyhow::Result<TestPgServer> {
-    // SCHEMA_V2 enables the v2 WAL serializer that accepts non-fp32
-    // records. For DDL-only tests this isn't strictly needed, but
-    // we set it so a follow-up INSERT path (when added) doesn't
-    // surprise the test with a v1 refuse-error.
-    unsafe {
-        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-    }
-    TestPgServer::start().await
-}
-
 /// Connect via a real Postgres wire-protocol client and verify that a
 /// `CREATE TABLE ... WITH (canonical_embedding_precision = 'fp16')`
 /// statement sent over TCP lands on the catalog with the right
@@ -50,7 +38,7 @@ async fn start_server() -> anyhow::Result<TestPgServer> {
 /// in-process API level.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pgwire_create_table_with_canonical_embedding_precision_fp16() {
-    let server = start_server().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
 
     // Connect via tokio-postgres. `connect` returns the client and a
     // future that drives the connection — spawn it onto the runtime.
@@ -158,7 +146,7 @@ async fn pgwire_create_table_with_canonical_embedding_precision_fp16() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pgwire_inserts_are_counted_once_on_every_vector_table_route() {
     const ATOMIC_COMMIT: &str = "PROXIMADB_OLTP_ATOMIC_COMMIT";
-    let server = start_server().await.expect("server start");
+    let server = TestPgServer::start().await.expect("server start");
     // `connect` retries until the pgwire listener is up; a plain connect would
     // race it on a loaded runner.
     drop(server.connect().await.expect("pgwire listener"));

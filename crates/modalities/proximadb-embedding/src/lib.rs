@@ -84,11 +84,28 @@ pub enum EmbeddingError {
     #[error("scheduler queue full ({queue}, depth={depth})")]
     QueueFull { queue: &'static str, depth: usize },
 
-    #[error("byo endpoint failure: {0}")]
+    /// An endpoint failure that a later try may pass.
+    #[error("embedding endpoint failure: {0}")]
     ByoEndpoint(String),
+
+    /// An endpoint's answer that will not change: a later try gets the same one.
+    #[error("embedding endpoint refused: {0}")]
+    EndpointRefused(String),
 
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
 
 pub type Result<T> = std::result::Result<T, EmbeddingError>;
+
+impl EmbeddingError {
+    /// The error for an endpoint's answer of HTTP `status`, which is not a success. A client
+    /// error stays as it is, but for a timeout, too early and too many requests.
+    pub(crate) fn of_status(status: u16, message: String) -> Self {
+        if (400..500).contains(&status) && ![408, 425, 429].contains(&status) {
+            Self::EndpointRefused(message)
+        } else {
+            Self::ByoEndpoint(message)
+        }
+    }
+}

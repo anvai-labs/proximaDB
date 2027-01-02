@@ -334,13 +334,6 @@ ALLOWED: list[tuple[str, str, int, str]] = [
         "the request tenant",
     ),
     (
-        "src/services/bulk_load.rs",
-        FUNNEL,
-        1,
-        "bulk-load fast path: the engine is looked up by the id collection_id_in_tenant "
-        "resolved in the caller's tenant",
-    ),
-    (
         "src/services/fusion_service.rs",
         FUNNEL,
         1,

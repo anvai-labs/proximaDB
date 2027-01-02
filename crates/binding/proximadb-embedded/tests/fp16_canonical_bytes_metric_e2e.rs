@@ -77,39 +77,11 @@ fn make_fp32_record(oid: &str, dim: usize) -> ProximaRecord {
 /// `proximadb_embedding_ingested_bytes_total{precision="fp16"}` by
 /// exactly its on-disk byte cost (2 B/elem × dim × record count).
 ///
-/// Routes:
-/// - `PROXIMADB_EMBED_PRECISION_SCHEMA_V2=true` flips the WAL bincode
-///   strategy to `serialize_batch_with_v2_segment_header`, which now
-///   uses the v2 wire shape (`ProximaRecordV2` with natural enum-aware
-///   embeddings serde) instead of the legacy fp32-refusing v1 impl.
-/// - The per-precision canonical_bytes counter at
-///   the WAL's accepted-batch boundary
-///   walks each cell's `.precision` field and accumulates
-///   `cell.values_byte_size()` keyed by `precision_label(cell.precision)`.
-///
-/// Earlier this test stood `#[ignore]`'d to surface the WAL v2 record
-/// encoding gap. The gap is now filled by the
-/// `proximadb_records::wire_v2` module and the
-/// `VectorBatchSerializer::serialize_batch_v2` trait method.
+/// The log keeps the batch in the v2 record form, and counts each cell's bytes under its
+/// precision at the accepted-batch boundary (`cell.values_byte_size()`, keyed by
+/// `precision_label`).
 #[test]
 fn fp16_records_increment_canonical_bytes_metric_at_flush() {
-    // Enable WAL schema v2 BEFORE anything touches the cached config —
-    // the v1 bincode serializer for EmbeddingCell deliberately refuses
-    // non-Fp32 variants (INT-2.5b step 2 Q1) so an fp16 record on the
-    // v1 path errors with "Failed to serialize batch for WAL". Schema
-    // v2 emits the v2 segment header and (once the per-record v2
-    // encoding lands) will accept typed records.
-    //
-    // `EmbeddingPrecisionConfig::cached()` reads the env var via
-    // OnceLock; each `tests/*.rs` file compiles as its own binary so
-    // the lock here is isolated to this test process.
-    // SAFETY: setting an env var before any threads are spawned by
-    // the embedded DB; the OnceLock read happens inside the WAL
-    // codepath we'll trigger below.
-    unsafe {
-        std::env::set_var("PROXIMADB_EMBED_PRECISION_SCHEMA_V2", "true");
-    }
-
     // Init the precision metrics registry — production does this at
     // server boot. The metric is process-global so tests sharing this
     // crate may see counts from other tests; that's OK since we
@@ -200,6 +172,104 @@ fn fp16_records_increment_canonical_bytes_metric_at_flush() {
             ),
             [expected],
             "{collection} ingested {expected} {precision} bytes. Full scrape:\n{scrape}"
+        );
+    }
+}
+
+const DIM: usize = 4;
+const ROWS: [&str; 2] = ["rec_fp16", "rec_fp32"];
+
+/// One fp16 row and one fp32 row: one batch of both precisions.
+fn mixed_batch() -> Vec<ProximaRecord> {
+    vec![
+        make_fp16_record(ROWS[0], DIM),
+        make_fp32_record(ROWS[1], DIM),
+    ]
+}
+
+fn open_at(path: &std::path::Path) -> EmbeddedProximaDB {
+    let mut config = EmbeddedConfig::for_low_memory(path.to_string_lossy().to_string());
+    config.enable_wal = true;
+    EmbeddedProximaDB::new(config).expect("open db")
+}
+
+/// Both rows with the values they were written with. The precision a row reads as is the
+/// log's until a flush, and a segment does not keep it.
+fn assert_values(db: &EmbeddedProximaDB, collection: &str, when: &str) {
+    for written in mixed_batch() {
+        let read = db
+            .get_vector(collection, &written.oid)
+            .expect("read")
+            .unwrap_or_else(|| panic!("{when}: no row {}", written.oid));
+        assert_eq!(
+            read.embeddings[0].values.to_fp32_owned(),
+            written.embeddings[0].values.to_fp32_owned(),
+            "{when}: {}",
+            written.oid
+        );
+    }
+}
+
+/// The rows are written by a process that ends without closing the database, so they are
+/// in the log only.
+#[test]
+fn unflushed_rows_of_two_precisions_are_there_after_a_kill() {
+    const DIR: &str = "FP16_KILL_TEST_DIR";
+    const NAME: &str = "unflushed_rows_of_two_precisions_are_there_after_a_kill";
+    if let Ok(dir) = std::env::var(DIR) {
+        let db = open_at(std::path::Path::new(&dir));
+        db.create_collection("mixed", DIM as u32, Some("sst"))
+            .expect("create");
+        db.insert_proxima_records("mixed", mixed_batch())
+            .expect("insert");
+        std::process::exit(7);
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let writer = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", NAME, "--nocapture"])
+        .env(DIR, dir.path())
+        .output()
+        .expect("start the writer");
+    assert_eq!(
+        writer.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&writer.stderr)
+    );
+
+    assert_values(&open_at(dir.path()), "mixed", "after the kill");
+}
+
+#[test]
+fn a_delta_keeps_rows_of_two_precisions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = open_at(&dir.path().join("db"));
+    db.create_collection("mixed", DIM as u32, Some("sst"))
+        .expect("create");
+    db.insert_proxima_records("mixed", vec![make_fp32_record("before", DIM)])
+        .expect("insert");
+    db.checkpoint("base").expect("checkpoint");
+    db.insert_proxima_records("mixed", mixed_batch())
+        .expect("insert");
+    let delta = dir.path().join("rows.delta");
+    let delta = delta.to_str().expect("utf-8 path");
+    let info = db.save_delta(delta).expect("save the delta");
+    assert!(info.entry_count > 0, "the delta holds nothing");
+    for id in ROWS {
+        db.delete_vector("mixed", id).expect("delete");
+    }
+
+    db.load_delta(delta).expect("load the delta");
+
+    assert_values(&db, "mixed", "after the delta");
+    // Loaded into the log and not yet flushed: each row has its precision again.
+    for written in mixed_batch() {
+        let read = db.get_vector("mixed", &written.oid).expect("read");
+        assert_eq!(
+            read.map(|row| row.embeddings[0].precision),
+            Some(written.embeddings[0].precision),
+            "{}",
+            written.oid
         );
     }
 }

@@ -7,13 +7,13 @@ toc::[]
 == What it is
 
 Each collection has a `canonical_embedding_precision` that controls the
-scalar type of the embedding column on disk and in memory. The default
-is `fp32` (32-bit float, the legacy behavior). Switching to a smaller
-type trades a small recall delta for substantial storage reduction:
+scalar type its embeddings are converted to on the writes listed below. The
+default is `fp32` (32-bit float). A smaller type trades a small recall delta
+for smaller values; how much smaller a segment gets is below.
 
 [cols="1,1,1,2", options="header"]
 |===
-| Type   | Bytes / element | Storage vs fp32 | Notes
+| Type   | Bytes / element | Value width vs fp32 | Notes
 
 | fp32   | 4 | baseline | Default; no change for existing collections.
 | fp16   | 2 | ~50%     | Common choice for embeddings; ~bit-exact for the typical range BGE / OpenAI / Cohere produce.
@@ -96,19 +96,28 @@ collection still gets created so a typo doesn't block deployment).
 
 == What happens after creation
 
-Once a collection is set to a non-fp32 precision, every ingest path
-coerces records to that precision before WAL append:
+In a collection of a non-fp32 precision these writes convert records to it
+before they go to the log:
 
-* REST / gRPC `POST /api/v1/vectors/batch` — coerced at
-  `VectorOperationsService::vector_batch_v1`.
-* Async embedding drainer (queue-driven ingest) — coerced at
-  `BulkLoadDrainerSink`.
-* Compaction read+rewrite — preserves the source precision via the
-  `precision_hint` channel from the compaction scheduler.
+* the record API writes (REST, gRPC and Arrow Flight), at the API handlers;
+* the background embedding writer.
 
-The on-disk Arrow column for an fp16 collection is `Float16Array`
-(native fp16 bytes, not fp32 padded). The byte savings are visible
-immediately at WAL flush and persist through compaction.
+SQL `INSERT` and `COPY` do not: they keep fp32, whatever the table declares.
+
+== What it saves at rest
+
+One run on 1 January 2027 (a debug build of this change), 3,000 rows of 128 dimensions written over REST and flushed once,
+segment size for an fp16 collection against an fp32 one:
+
+[cols="1,2,2", options="header"]
+|===
+| Engine | Segment | Vector column
+| NOVA | about 64 per cent smaller | 32-bit float (`vector_fp32`) in both
+| HELIX | about 34 per cent smaller | not read
+| SST (default) | about 2 per cent smaller | not read
+|===
+
+Nothing is claimed for other row counts or dimensions.
 
 == Verifying the storage win
 

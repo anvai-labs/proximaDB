@@ -48,7 +48,7 @@ pub struct ProximaDB {
     drainer: Option<DrainerTask>,
     /// Per-collection bytes at rest: the authority for `stats.data_size_bytes`.
     /// The storage layer reports each net durable-byte change (flush,
-    /// compaction, recovery, bulk ingest) here, and the KSU ticks project the
+    /// compaction, recovery) here, and the KSU ticks project the
     /// ledger's targets onto the catalog rows and report the targets.
     at_rest_ledger: Arc<storage::at_rest::AtRestLedger>,
 }
@@ -705,12 +705,10 @@ impl ProximaDB {
         // step 14); this call hands it to the network surfaces.
         let tenant_deployment_mode =
             resolve_server_tenant_mode(&config.server.tenant, security_config.as_ref())?;
-        // Capture the drainer's record + vector services BEFORE shared_services
-        // is moved into MultiServer below. The async-ingest drainer needs them
-        // as the production DrainerInsertSink target via the BulkLoadDrainerSink
-        // wrapper (TD-104 S3-e: passed directly, no root UnifiedHandlers handle).
+        // Capture the drainer's record service BEFORE shared_services is moved
+        // into MultiServer below. The async-ingest drainer writes through it
+        // (TD-104 S3-e: passed directly, no root UnifiedHandlers handle).
         let record_ops_for_drainer = shared_services.record_ops.clone();
-        let vector_ops_for_drainer = shared_services.vector_operations_service.clone();
         // Capture the catalog_manager Arc the same way — the drainer
         // needs it to construct CanonicalPrecisionResolver so per-payload
         // canonical_embedding_precision lookup populates
@@ -830,31 +828,12 @@ impl ProximaDB {
         // inline embed in the REST handler.
         let drainer = if let (Some(qc), Some(rq)) = (queue_client.as_ref(), resolved_queue.as_ref())
         {
-            // BulkLoader's per-engine bulk-load fallback uses this
-            // as the storage root when an override needs a base_path.
-            // The canonical source is `config.storage.storage_locations[0].url`
-            // — typically `adls://...`, `s3://...`, or `file:///tmp/proximadb`
-            // depending on deployment; reads from the TOML loaded at startup.
-            let default_storage_root = config
-                .storage
-                .storage_urls()
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| {
-                    tracing::warn!(
-                        "config.storage.storage_locations is empty; \
-                         BulkLoader falling back to data_dir for engine overrides"
-                    );
-                    format!("file://{}", config.server.data_dir.display())
-                });
             Some(
                 spawn_embedding_drainer_from_resolved(
                     qc.clone(),
                     record_ops_for_drainer,
-                    vector_ops_for_drainer,
                     catalog_manager_for_drainer,
                     rq,
-                    default_storage_root,
                 )
                 .await?,
             )
@@ -1914,11 +1893,7 @@ async fn open_queue_client_from_resolved(
         "Opening queue subsystem for async ingest"
     );
 
-    let mut topics = std::collections::HashMap::new();
-    topics.insert(
-        crate::services::EMBED_INGEST_TOPIC.to_string(),
-        proximadb_queue::TopicConfig::default(),
-    );
+    let topics = crate::services::embed_ingest_topics();
     let sync_mode = if rq.sync_mode == "lazy" {
         proximadb_queue::SyncMode::Lazy
     } else {
@@ -1961,21 +1936,14 @@ async fn open_queue_client_from_resolved(
 async fn spawn_embedding_drainer_from_resolved(
     queue: Arc<proximadb_queue::QueueClient>,
     record_ops: Arc<dyn proximadb_runtime::RecordOpsPort>,
-    vector_operations_service: Arc<crate::services::VectorOperationsService>,
     catalog_manager: Arc<crate::catalog::CatalogManager>,
     rq: &core::config::ResolvedQueueConfig,
-    default_storage_root: String,
 ) -> anyhow::Result<(
     tokio::task::JoinHandle<anyhow::Result<()>>,
     tokio::sync::oneshot::Sender<()>,
 )> {
-    let bulk_loader = Arc::new(crate::services::bulk_load::BulkLoader::new(
-        record_ops,
-        vector_operations_service,
-        default_storage_root,
-    ));
     let sink: Arc<dyn crate::services::DrainerInsertSink> = Arc::new(
-        crate::services::bulk_load::BulkLoadDrainerSink::new(bulk_loader),
+        crate::services::embedding_sink::RecordUpsertSink::new(record_ops),
     );
     let embed_service = proximadb_embedding::EmbeddingService::global();
     let drainer_cfg = crate::services::EmbeddingDrainerConfig::default();
@@ -2045,11 +2013,7 @@ async fn open_queue_client_if_configured()
     };
     tracing::info!(queue_root = %root, "Opening queue subsystem for async ingest");
 
-    let mut topics = std::collections::HashMap::new();
-    topics.insert(
-        crate::services::EMBED_INGEST_TOPIC.to_string(),
-        proximadb_queue::TopicConfig::default(),
-    );
+    let topics = crate::services::embed_ingest_topics();
     let mut queue_cfg = proximadb_queue::QueueConfig::from_env();
     queue_cfg.root = root;
     queue_cfg.topics = topics;
@@ -2059,47 +2023,6 @@ async fn open_queue_client_if_configured()
         .map_err(|e| anyhow::anyhow!("queue open: {}", e))?;
     tracing::info!("✅ Queue subsystem opened");
     Ok(Some(queue))
-}
-
-/// Spawn the embedding drainer with the production
-/// `BulkLoadDrainerSink`. The drainer subscribes to
-/// `0..partition_count` by default. For multi-replica deployments,
-/// `PROXIMADB_EMBED_DRAINER_PARTITIONS` carves out a per-pod range.
-///
-/// **DEPRECATED**: prefer `spawn_embedding_drainer_from_resolved`
-/// which reads `default_storage_root` from the TOML config rather
-/// than hard-defaulting.
-#[allow(dead_code)]
-async fn spawn_embedding_drainer(
-    queue: Arc<proximadb_queue::QueueClient>,
-    record_ops: Arc<dyn proximadb_runtime::RecordOpsPort>,
-    vector_operations_service: Arc<crate::services::VectorOperationsService>,
-) -> anyhow::Result<(
-    tokio::task::JoinHandle<anyhow::Result<()>>,
-    tokio::sync::oneshot::Sender<()>,
-)> {
-    // Legacy fallback path; the resolved-from-config helper supplies
-    // the canonical storage_locations URL instead of this hard default.
-    let default_storage_root = "file:///tmp/proximadb".to_string();
-    let bulk_loader = Arc::new(crate::services::bulk_load::BulkLoader::new(
-        record_ops,
-        vector_operations_service,
-        default_storage_root,
-    ));
-    let sink: Arc<dyn crate::services::DrainerInsertSink> = Arc::new(
-        crate::services::bulk_load::BulkLoadDrainerSink::new(bulk_loader),
-    );
-    let embed_service = proximadb_embedding::EmbeddingService::global();
-    let drainer_cfg = crate::services::EmbeddingDrainerConfig::default();
-    let drainer = crate::services::EmbeddingDrainer::new(queue, embed_service, sink, drainer_cfg);
-
-    let partitions: Vec<u32> = std::env::var("PROXIMADB_EMBED_DRAINER_PARTITIONS")
-        .ok()
-        .and_then(|s| parse_partition_list(&s))
-        .unwrap_or_else(|| (0..16u32).collect());
-    let pair = drainer.start(partitions);
-    tracing::info!("✅ Embedding drainer started");
-    Ok(pair)
 }
 
 /// Parse "0,1,2" or "0..4" or "0,3..6,9" into a Vec<u32>.

@@ -80,6 +80,9 @@ struct DiskWriterState {
     active_segment_id: u64,
     active_segment_path: PathBuf,
     active_segment_size: u64,
+    /// An append to the active segment did not succeed and may have left part of a frame.
+    /// Nothing is written after it: the next append goes to a new segment.
+    torn: bool,
 }
 
 impl PartitionDiskWriter {
@@ -126,6 +129,7 @@ impl PartitionDiskWriter {
                 active_segment_id,
                 active_segment_path,
                 active_segment_size,
+                torn: false,
             }),
             // Recovery overrides this via `set_next_offset` after
             // scanning existing segments; cold-start leaves it at 0.
@@ -201,7 +205,9 @@ impl PartitionDiskWriter {
         // Rotation check - if appending this frame would push past the
         // rotation threshold AND the segment is non-empty, seal + open new.
         let rotation_bytes = (self.config.disk_rotation_size_mb as u64) * 1024 * 1024;
-        if state.active_segment_size > 0 && state.active_segment_size + frame_len > rotation_bytes {
+        let full =
+            state.active_segment_size > 0 && state.active_segment_size + frame_len > rotation_bytes;
+        if state.torn || full {
             let new_id = state.active_segment_id + 1;
             let new_path = segment_path(
                 &self.root.join(&self.topic).join(self.partition.to_string()),
@@ -211,6 +217,7 @@ impl PartitionDiskWriter {
             state.active_segment_id = new_id;
             state.active_segment_path = new_path;
             state.active_segment_size = 0;
+            state.torn = false;
             trace!(
                 topic = %self.topic,
                 partition = self.partition,
@@ -220,7 +227,10 @@ impl PartitionDiskWriter {
         }
 
         let active_path = state.active_segment_path.clone();
+        // Set before the write, so that a failed or cancelled one leaves it set.
+        state.torn = true;
         self.fs.append(&active_path, &framed).await?;
+        state.torn = false;
         state.active_segment_size += frame_len;
         drop(state);
 

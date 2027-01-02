@@ -28,24 +28,21 @@ A lock per collection, in the service every record write goes through. The state
 alone from before it reads the rows to its end; each record write holds it shared. It serves
 its waiters in order, so writes that arrive while the statement waits go behind it.
 
-The background embedding writer writes a segment of its own, past the log, so it holds the lock
-too, and gives its rows the server's write time after the wait: with the time it had taken
-before, a read preferred the row the statement had written meanwhile (seen by a test).
+The background embedding writer is a record write (TD-EMBEDREAD-1): it holds the lock as one, and
+the log stamps its rows after the wait. A row stamped before the wait would lose, on a read, to the
+row the statement had written meanwhile (seen by a test, when the writer still wrote its own segment).
 
 == Limits
 
 * **SQL `UPDATE` and `INSERT … ON CONFLICT DO UPDATE`** also read a row and write it back, under
   the table's lock only. By reading, a record write of the same row made between the two is
   overwritten, as before this change. Not run.
-* **An upsert by the background embedding writer** of a row the log still holds is not seen by a
-  read by key, and an SQL `UPDATE` of the row then loses it, with or without an `ALTER TABLE`
-  (TD-EMBEDREAD-1).
 * **A record write checked before the statement and appended after it** was checked against the
   table's old columns. It leaves an added column `NULL`. By reading, it can also carry a dropped
   column's property again after the purge: the column is gone, the record holds the property, and a
   read over the record API returns it. A later `ADD COLUMN` of that name removes it from every row
   before it applies the DEFAULT, so it does not come back as the column's value. Not run.
-* **No bound in either direction.** The statement waits for the record writes and segment writes
+* **No bound in either direction.** The statement waits for the record writes
   under way while it holds the table's lock, so one slow write holds up SQL writes of the table, and
   every later record write of it, until it ends.
 * **One server process.** Another process that writes the same collection is not held off.
