@@ -3277,8 +3277,10 @@ impl EmbeddedProximaDB {
 
     /// Create a named checkpoint of the current database state
     ///
-    /// This captures the current state of all collections and allows restoration
-    /// to this point later. Checkpoints are persisted to disk and survive restarts.
+    /// This records the position in the log and the collections, as the start of the next
+    /// [`Self::save_delta`] while the database stays open. After a restart its name is still known,
+    /// but the next delta does not start from it. It holds no copy of the rows, so the database
+    /// cannot go back to it (TD-EMB-9).
     ///
     /// # Arguments
     /// * `name` - Name for the checkpoint (must be unique)
@@ -3290,12 +3292,6 @@ impl EmbeddedProximaDB {
     /// ```rust,ignore
     /// let info = db.checkpoint("before_experiment")?;
     /// println!("Checkpoint created at LSN {}", info.checkpoint_lsn);
-    ///
-    /// // Make changes...
-    /// db.insert("vectors", ids, vectors, None)?;
-    ///
-    /// // Restore to checkpoint
-    /// db.restore_checkpoint("before_experiment")?;
     /// ```
     pub fn checkpoint(
         &self,
@@ -3361,87 +3357,38 @@ impl EmbeddedProximaDB {
         })
     }
 
-    /// Restore the database to a named checkpoint
+    /// Restoring a checkpoint is not supported: this always returns an error and changes nothing.
     ///
-    /// This restores all collections to the state they were in when the checkpoint
-    /// was created. Any changes made after the checkpoint are discarded.
-    ///
-    /// WARNING: This is a destructive operation. All data added after the checkpoint
-    /// will be lost.
+    /// A checkpoint records a name, the position in the log and the collections, and no copy of
+    /// the rows, so there is nothing to go back to (TD-EMB-9).
     ///
     /// # Arguments
-    /// * `name` - Name of the checkpoint to restore
-    ///
-    /// # Example
-    /// ```rust,ignore
-    /// db.checkpoint("backup")?;
-    /// db.insert("vectors", ids, vectors, None)?;  // Add data
-    /// db.restore_checkpoint("backup")?;  // Restore - new data is discarded
-    /// ```
+    /// * `name` - Name of the checkpoint
     pub fn restore_checkpoint(
         &self,
         name: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Check write access before restoring checkpoint (this modifies data)
         self.check_write_access()?;
 
-        self.runtime.block_on(async {
-            // Get the checkpoint info
-            let checkpoint_info = self.checkpoint_manager
-                .get_checkpoint(name)
-                .await
-                .ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("Checkpoint '{}' not found", name),
-                    ))
-                })?;
-
-            tracing::info!(
-                "EMBEDDED: Restoring checkpoint '{}' (LSN {})",
-                name, checkpoint_info.checkpoint_lsn
-            );
-
-            // For a full restore, we would need to:
-            // 1. Clear all data after the checkpoint LSN
-            // 2. Rebuild collection state from storage engine data at checkpoint time
-            //
-            // For now, we implement a simplified restore that uses PITR if available,
-            // or logs a warning if full PITR is not set up
-
-            if let Some(manifest_service) = self.wal_context.manifest_service() {
-                // Use the manifest to mark entries after checkpoint as rolled back
-                match manifest_service.mark_entries_after_lsn_rolled_back(checkpoint_info.checkpoint_lsn).await {
-                    Ok(rolled_back) => {
-                        tracing::info!(
-                            "EMBEDDED: Rolled back {} entries after checkpoint LSN {}",
-                            rolled_back, checkpoint_info.checkpoint_lsn
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "EMBEDDED: Failed to rollback entries: {}. Manual cleanup may be required.",
-                            e
-                        );
-                    }
-                }
-            }
-
-            // Clear the write buffer for affected collections
-            if let Some(write_buffer) = self.wal_context.write_buffer() {
-                for collection_name in &checkpoint_info.collections {
-                    if let Err(e) = write_buffer.clear_flushed(collection_name).await {
-                        tracing::warn!(
-                            "EMBEDDED: Failed to clear write buffer for '{}': {}",
-                            collection_name, e
-                        );
-                    }
-                }
-            }
-
-            tracing::info!("EMBEDDED: Checkpoint '{}' restored", name);
-            Ok(())
-        })
+        let known = self
+            .runtime
+            .block_on(self.checkpoint_manager.get_checkpoint(name))
+            .is_some();
+        let error = if known {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "Checkpoint '{name}' cannot be restored: a checkpoint holds no copy of the rows \
+                     (TD-EMB-9). Nothing was changed"
+                ),
+            )
+        } else {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Checkpoint '{name}' not found"),
+            )
+        };
+        Err(Box::new(error))
     }
 
     /// Save incremental changes since the last checkpoint to a delta file
@@ -3555,15 +3502,14 @@ impl EmbeddedProximaDB {
     /// Load changes from a delta file
     ///
     /// Applies the changes from a delta file to the current database state.
-    /// This is typically used to replay changes after restoring from a checkpoint.
+    /// The database should hold what it held at the checkpoint the delta starts from, such as a copy
+    /// of the folder from that time.
     ///
     /// # Arguments
     /// * `path` - Path to the delta file to load
     ///
     /// # Example
     /// ```rust,ignore
-    /// // Restore to checkpoint, then apply delta
-    /// db.restore_checkpoint("baseline")?;
     /// db.load_delta("/backup/delta_001.delta")?;
     /// ```
     pub fn load_delta(&self, path: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

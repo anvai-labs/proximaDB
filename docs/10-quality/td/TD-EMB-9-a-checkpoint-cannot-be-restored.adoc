@@ -1,0 +1,44 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-EMB-9: a checkpoint of the embedded library cannot be restored
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2027-01-01). The call is refused; before, it answered success, did not go back, and could lose acknowledged rows at the next open.
+| Priority | P3: the library says that it cannot do this, and the refused call loses no row.
+| Component | `restore_checkpoint`, `checkpoint` in `crates/binding/proximadb-embedded/src/lib.rs`; `agent_memory.rs`
+| Relates to | TD-EMB-2, TD-LTAP-4
+|===
+
+== What was found
+
+`restore_checkpoint` was documented to discard every later change. On develop `d42db698e`, over the
+Python package with the NOVA engine, a row inserted after the checkpoint was still found after the
+restore: for a vector collection and for a SQL table, for the collection also after a flush, and for
+the table also after the process was killed and the database opened again. The call returned no error.
+
+By reading: it marked the log entries after the checkpoint as rolled back in the manifest and removed
+only batches of the write buffer that were already flushed. The unflushed rows in memory and the
+segments on disk stayed.
+
+Those rows were not safe. By reading, recovery does not replay an entry marked as rolled back and
+deletes its log file. Measured with a row before the checkpoint, one after it, the old call and a new
+open, ten rounds each on SST, NOVA and HELIX: the later row was missing in 18 of 30 rounds after a kill
+and in 19 of 30 after a clean close. With the call refused: in none of 60. A folder where the old call
+already ran, with rows not yet flushed, can still lose them at the next open.
+
+== What is missing
+
+A checkpoint is a name, a position in the log and a list of collections. To go back to it, the
+library needs the rows as they were: segments kept from retirement while a checkpoint names them, and
+a replay of the log up to that position, for every modality, or a copy of the folder that can be opened
+elsewhere.
+
+Also missing: after a restart the library finds the checkpoint by its name, but `save_delta` does not
+start from it; it reports no base and starts at 0.
+
+== Exit criterion
+
+After a restore a read by id, a search and SQL return what they returned at the checkpoint, also after
+a flush, a compaction and a restart.

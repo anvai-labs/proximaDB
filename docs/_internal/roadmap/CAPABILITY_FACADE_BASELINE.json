@@ -1,8 +1,8 @@
 {
-  "total": 857,
+  "total": 856,
   "by_file": {
     "apps/proximadb-migrate/src/main.rs": 2,
-    "crates/binding/proximadb-embedded/src/lib.rs": 8,
+    "crates/binding/proximadb-embedded/src/lib.rs": 7,
     "crates/binding/proximadb-embedded/src/spark.rs": 1,
     "crates/binding/proximadb-embedded/src/streaming.rs": 1,
     "crates/binding/proximadb-mongodb-parser/src/lib.rs": 1,
