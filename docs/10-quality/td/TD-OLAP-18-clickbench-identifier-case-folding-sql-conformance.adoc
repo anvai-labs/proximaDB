@@ -43,7 +43,12 @@ it in another case. So `CREATE SCHEMA Shop` beside `shop` makes a second schema,
 does so without a word, and a listing shows `CaseTbl` where PostgreSQL shows `casetbl`. The cases are the
 rows of `KNOWN_DIFFERENCES` in `tests/pgwire_schema_names_e2e.rs` that name this entry.
 
-A statement also shows the difference when it needs the engine's own SQL planner (a join or a subquery the
-shared lowering declines) over a published table and a table whose name differs from it only in case: that
-planner folds the two names together, so the statement answers `0A000`. It never reads the other table.
-`one_statement_reads_two_tables_of_one_name` in `tests/pgwire_same_table_name_e2e.rs` holds the case.
+Two tables whose names differ only in case stay two tables when a statement needs the engine's own SQL
+planner (a join or a subquery the shared lowering declines) over published tables: that planner gets each
+table under a name of its own. It answers `0A000` where a name has no one certain source (two tables that fit
+it, or one that fits only in another case while a query around has the spelling), and for the forms whose
+names are not read: a join with an alias, `USING`, `NATURAL`, `WITH RECURSIVE`, two aliases that
+differ only in case, `count(t.*)`, a field of a struct column, `FOR UPDATE`, and a
+qualified name of an outer table in a `SELECT` that has no named source of its own
+(`(SELECT Solo.id)`, or one over `unnest(…)` without an alias).
+`one_statement_reads_two_tables_of_one_name` in `tests/pgwire_same_table_name_e2e.rs` holds the cases.

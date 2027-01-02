@@ -504,21 +504,9 @@ impl DataFusionLocalEngine {
                 .await
                 .map_err(|e| ExecutionError::Context(format!("table_provider({name}): {e}")))?;
 
-            let cols: Vec<ColumnInfo> = provider
-                .schema()
-                .fields()
-                .iter()
-                .map(|f| {
-                    ColumnInfo::new(
-                        f.name(),
-                        arrow_type_to_proxima(f.data_type()),
-                        f.is_nullable(),
-                    )
-                })
-                .collect();
             schemas.insert(
                 SqlName::statement_key(name),
-                std::sync::Arc::new(RelationalSchema::new(cols)),
+                std::sync::Arc::new(relational_schema(&provider.schema())),
             );
         }
 
@@ -570,12 +558,24 @@ impl DataFusionLocalEngine {
 
         let df = match lowered_plan {
             None if context.names_differ_only_in_case => {
-                return Err(ExecutionError::Planning(
-                    "0A000: this query names two tables that differ only in case, which its \
-                     engine cannot tell apart"
-                        .into(),
-                )
-                .into());
+                // TD-OLAP-18: the engine's own SQL planner reads a name without quotes in
+                // lower case, and each table of this statement is registered once, under
+                // the name the statement writes. So the statement goes to it with every
+                // table name in quotes, as written. A statement this cannot be done for
+                // is refused, never answered from the other table.
+                let Some(quoted) = tables_quoted_as_written(sql) else {
+                    return Err(ExecutionError::Planning(
+                        "0A000: this query names two tables that differ only in case, which \
+                         its engine cannot tell apart"
+                            .into(),
+                    )
+                    .into());
+                };
+                let spellings = column_spellings(&ctx, context, &catalog.schemas).await;
+                let repaired = case_repair_sql_for_datafusion(&quoted, &spellings);
+                engine_sql(&ctx, &uuid_constants_as_text(&repaired))
+                    .await
+                    .map_err(|e| typed("sql", e))?
             }
             None if pinned_uses_engine_sql => engine_sql(&ctx, &uuid_constants_as_text(sql))
                 .await
@@ -601,32 +601,7 @@ impl DataFusionLocalEngine {
                 // A query mixing Parquet and native tables repairs against both
                 // sets of spellings, so a native column is never rewritten to a
                 // Parquet table's spelling (ADR-097 P3.1 PR 8).
-                let mut spellings = catalog.schemas.clone();
-                if !context.parquet_tables.is_empty()
-                    && let Some(native) = context.native_tables.as_ref()
-                {
-                    for name in native.tables.values() {
-                        if let Ok(provider) = ctx.table_provider(table_reference(name)).await {
-                            spellings.insert(
-                                SqlName::statement_key(name),
-                                std::sync::Arc::new(RelationalSchema::new(
-                                    provider
-                                        .schema()
-                                        .fields()
-                                        .iter()
-                                        .map(|f| {
-                                            ColumnInfo::new(
-                                                f.name(),
-                                                arrow_type_to_proxima(f.data_type()),
-                                                f.is_nullable(),
-                                            )
-                                        })
-                                        .collect(),
-                                )),
-                            );
-                        }
-                    }
-                }
+                let spellings = column_spellings(&ctx, context, &catalog.schemas).await;
                 let repaired = case_repair_sql_for_datafusion(sql, &spellings);
                 engine_sql(&ctx, &uuid_constants_as_text(&repaired))
                     .await
@@ -916,6 +891,488 @@ fn case_repair_sql_for_datafusion(
     } else {
         sql.to_string()
     }
+}
+
+/// The columns of a registered table, as the shared frontend reads them.
+#[cfg(feature = "datafusion-integration")]
+fn relational_schema(schema: &arrow_schema::Schema) -> RelationalSchema {
+    let column = |f: &arrow_schema::FieldRef| {
+        ColumnInfo::new(
+            f.name(),
+            arrow_type_to_proxima(f.data_type()),
+            f.is_nullable(),
+        )
+    };
+    RelationalSchema::new(schema.fields().iter().map(column).collect())
+}
+
+/// The declared column names of every table of a statement, Parquet and native, by the
+/// statement's key of the table.
+#[cfg(feature = "datafusion-integration")]
+async fn column_spellings(
+    ctx: &datafusion::prelude::SessionContext,
+    context: &QueryExecutionContext,
+    parquet: &HashMap<String, std::sync::Arc<RelationalSchema>>,
+) -> HashMap<String, std::sync::Arc<RelationalSchema>> {
+    let mut spellings = parquet.clone();
+    if !context.parquet_tables.is_empty()
+        && let Some(native) = context.native_tables.as_ref()
+    {
+        for name in native.tables.values() {
+            if let Ok(provider) = ctx.table_provider(table_reference(name)).await {
+                spellings.insert(
+                    SqlName::statement_key(name),
+                    std::sync::Arc::new(relational_schema(&provider.schema())),
+                );
+            }
+        }
+    }
+    spellings
+}
+
+/// `sql` with names that DataFusion's SQL planner cannot confuse. That planner reads a name
+/// without quotes in lower case, so two tables whose names differ only in case are one table
+/// to it. Here each table is named in quotes with its schema, as it is registered
+/// ([`table_reference`]), which no name of a `WITH` can capture; a table without an alias
+/// gets one that the statement does not hold; and each name in front of a column or of `.*`
+/// becomes the name of the one source it stands for.
+///
+/// `None` when the statement cannot be read, or holds a name whose source is not certain:
+/// the caller refuses the statement then.
+#[cfg(feature = "datafusion-integration")]
+fn tables_quoted_as_written(sql: &str) -> Option<String> {
+    use sqlparser::ast::{
+        AccessExpr, Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
+        JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, Select, SelectItem,
+        SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor,
+        TableWithJoins, VisitMut, VisitorMut,
+    };
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::parser::Parser;
+    use std::ops::ControlFlow;
+
+    /// The parts of a name as written; `None` for a part that is not an identifier.
+    fn parts_of(name: &ObjectName) -> Option<Vec<Part>> {
+        name.0
+            .iter()
+            .map(|part| match part {
+                ObjectNamePart::Identifier(ident) => Some(part_of(ident)),
+                ObjectNamePart::Function(_) => None,
+            })
+            .collect()
+    }
+
+    fn part_of(ident: &Ident) -> Part {
+        Part {
+            text: ident.value.clone(),
+            quoted: ident.quote_style.is_some(),
+        }
+    }
+
+    /// `written` without the default schema.
+    fn registered(written: &[Part]) -> &[Part] {
+        match written {
+            [schema, table] if schema.is_default_schema() => std::slice::from_ref(table),
+            _ => written,
+        }
+    }
+
+    /// How the planner reads a part: in lower case without quotes.
+    fn read(part: &Part) -> String {
+        if part.quoted {
+            part.text.clone()
+        } else {
+            part.text.to_lowercase()
+        }
+    }
+
+    fn in_quotes(text: &str) -> Ident {
+        Ident::with_quote('"', text)
+    }
+
+    /// One entry of a `FROM`.
+    struct Source {
+        /// What the statement may call it: an alias, or the parts of a table.
+        parts: Vec<Part>,
+        /// Whether it is a table under its own name, which may have its schema in front.
+        table: bool,
+        /// What the planner calls it.
+        name: String,
+    }
+
+    impl Source {
+        /// Whether `asked` stands for this source: a name alone for an alias or for a table
+        /// of any schema, a name with a schema for the table of that schema.
+        fn is(&self, asked: &[Part], same: fn(&Part, &Part) -> bool) -> bool {
+            let own = match asked {
+                [_] => &self.parts[self.parts.len().saturating_sub(1)..],
+                _ => &self.parts[..],
+            };
+            let whole = asked.len() == 1 || self.table;
+            let asked = registered(asked);
+            whole && own.len() == asked.len() && own.iter().zip(asked).all(|(a, b)| same(a, b))
+        }
+    }
+
+    struct QueryFrame {
+        /// The names its `WITH` defines, in order, as the planner reads them.
+        with: Vec<String>,
+        /// Queries directly inside it seen so far; the first ones are those of the `WITH`.
+        inside: usize,
+        /// How many names of the enclosing query's `WITH` it sees.
+        sees: usize,
+    }
+
+    struct Rename<'a> {
+        sql: &'a str,
+        queries: Vec<QueryFrame>,
+        /// The sources of each `SELECT` around the current place, innermost last.
+        scopes: Vec<Vec<Source>>,
+        /// The output expressions of each `SELECT` around the current place, as written.
+        outputs: Vec<Vec<String>>,
+        /// The aliases given here, with the tables they were given to.
+        given: HashMap<String, Vec<Part>>,
+        /// A name whose source is not certain was seen.
+        failed: bool,
+    }
+
+    impl Rename<'_> {
+        fn is_with(&self, written: &[Part]) -> bool {
+            let [one] = written else { return false };
+            let name = read(one);
+            let mut sees = usize::MAX;
+            for query in self.queries.iter().rev() {
+                if query.with.iter().take(sees).any(|with| *with == name) {
+                    return true;
+                }
+                sees = query.sees;
+            }
+            false
+        }
+
+        fn sources(&mut self, from: &mut [TableWithJoins], found: &mut Vec<Source>) {
+            for tables in from {
+                self.source(&mut tables.relation, found);
+                for join in &mut tables.joins {
+                    // The planner takes the shared column of a `USING` or a `NATURAL` join
+                    // from one side, and does not always find it.
+                    self.failed |= !matches!(
+                        join.join_operator,
+                        JoinOperator::CrossJoin(JoinConstraint::None)
+                            | JoinOperator::Join(JoinConstraint::On(_) | JoinConstraint::None)
+                            | JoinOperator::Inner(JoinConstraint::On(_) | JoinConstraint::None)
+                            | JoinOperator::Left(JoinConstraint::On(_))
+                            | JoinOperator::LeftOuter(JoinConstraint::On(_))
+                            | JoinOperator::Right(JoinConstraint::On(_))
+                            | JoinOperator::RightOuter(JoinConstraint::On(_))
+                            | JoinOperator::FullOuter(JoinConstraint::On(_))
+                    );
+                    self.source(&mut join.relation, found);
+                }
+            }
+        }
+
+        /// An alias that the statement does not hold, for a source named `name`.
+        fn give(&mut self, name: &str, parts: Vec<Part>) -> TableAlias {
+            let given = format!("{name}#{}", self.given.len());
+            self.failed |= self.sql.contains(&given);
+            self.given.insert(given.clone(), parts);
+            TableAlias {
+                explicit: true,
+                name: in_quotes(&given),
+                columns: Vec::new(),
+                at: None,
+            }
+        }
+
+        fn source(&mut self, factor: &mut TableFactor, found: &mut Vec<Source>) {
+            match factor {
+                TableFactor::Table {
+                    name, alias, args, ..
+                } => {
+                    let Some(written) = parts_of(name) else {
+                        self.failed = true;
+                        return;
+                    };
+                    let is_table = args.is_none() && !self.is_with(&written);
+                    let parts = registered(&written).to_vec();
+                    if is_table {
+                        let schema = (parts.len() == 1).then(|| in_quotes("public"));
+                        *name = ObjectName::from(
+                            schema
+                                .into_iter()
+                                .chain(parts.iter().map(|part| in_quotes(&part.text)))
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                    if let Some(alias) = alias {
+                        found.push(self.aliased(alias));
+                        return;
+                    }
+                    let Some(last) = parts.last() else {
+                        self.failed = true;
+                        return;
+                    };
+                    if !is_table {
+                        found.push(Source {
+                            name: read(last),
+                            parts: vec![last.clone()],
+                            table: false,
+                        });
+                        return;
+                    }
+                    let given = self.give(&last.text, parts.clone());
+                    found.push(self.aliased(&given));
+                    *alias = Some(given);
+                }
+                TableFactor::NestedJoin {
+                    table_with_joins,
+                    alias: None,
+                } => self.sources(std::slice::from_mut(table_with_joins), found),
+                // Without an alias the planner would know it by the aliases inside it.
+                TableFactor::Derived { alias, .. } => {
+                    if alias.is_none() {
+                        *alias = Some(self.give("derived", Vec::new()));
+                    }
+                    found.extend(alias.as_ref().map(|alias| self.aliased(alias)));
+                }
+                TableFactor::TableFunction { alias, .. }
+                | TableFactor::Function { alias, .. }
+                | TableFactor::UNNEST { alias, .. } => {
+                    if let Some(alias) = alias {
+                        found.push(self.aliased(alias));
+                    }
+                }
+                // A source this does not know, or a join whose alias hides its tables.
+                _ => self.failed = true,
+            }
+        }
+
+        fn aliased(&self, alias: &TableAlias) -> Source {
+            let part = part_of(&alias.name);
+            // An alias given here: a query's own sources are read again for its SELECT.
+            match self.given.get(&part.text) {
+                Some(table) => Source {
+                    parts: table.clone(),
+                    table: true,
+                    name: part.text,
+                },
+                None => Source {
+                    name: read(&part),
+                    parts: vec![part],
+                    table: false,
+                },
+            }
+        }
+
+        fn enter(&mut self, select: Option<&mut Select>) {
+            let mut found = Vec::new();
+            if let Some(select) = select {
+                self.sources(&mut select.from, &mut found);
+            }
+            // Two names that are one to the planner.
+            self.failed |= (1..found.len())
+                .any(|i| found[..i].iter().any(|source| source.name == found[i].name));
+            self.scopes.push(found);
+        }
+
+        /// The planner's name of the source that `asked` stands for: of the innermost
+        /// `SELECT` that has one, a spelling as written before one that differs in case.
+        /// None, or more than one, is not certain; nor is one that differs in case while a
+        /// `SELECT` around it has the spelling.
+        fn name_of(&mut self, asked: &[Part]) -> Option<String> {
+            let written = |a: &Part, b: &Part| a.text == b.text;
+            let folded = |a: &Part, b: &Part| read(a) == read(b);
+            // The `ORDER BY` of a query that is no `SELECT` has no sources to name; nor has a
+            // `SELECT` without a named one, which could only mean a table of a query around it.
+            self.failed |= self.scopes.last().is_none_or(Vec::is_empty);
+            let mut scopes = self.scopes.iter().rev();
+            while let Some(scope) = scopes.next() {
+                let fitting = |same: fn(&Part, &Part) -> bool| {
+                    let fits = scope.iter().filter(|source| source.is(asked, same));
+                    fits.map(|source| &source.name).collect::<Vec<_>>()
+                };
+                let exact = fitting(written);
+                let by_case = exact.is_empty();
+                match (if by_case { fitting(folded) } else { exact }).as_slice() {
+                    [] => {}
+                    [name]
+                        if !by_case
+                            || !scopes.any(|outer| {
+                                outer.iter().any(|source| source.is(asked, written))
+                            }) =>
+                    {
+                        return Some((*name).clone());
+                    }
+                    _ => break,
+                }
+            }
+            self.failed = true;
+            None
+        }
+    }
+
+    /// Whether `expr` is a column, which the planner calls after the column alone.
+    fn is_column(expr: &SqlExpr) -> bool {
+        match expr {
+            SqlExpr::CompoundIdentifier(_) => true,
+            SqlExpr::Nested(inner) => is_column(inner),
+            _ => false,
+        }
+    }
+
+    /// The `SELECT` a query consists of.
+    fn select_of(body: &mut SetExpr) -> Option<&mut Select> {
+        match body {
+            SetExpr::Select(select) => Some(select),
+            _ => None,
+        }
+    }
+
+    /// Whether `body` holds only the forms whose names are read here.
+    fn is_read(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::Select(_) | SetExpr::Values(_) => true,
+            SetExpr::Query(query) => is_read(&query.body),
+            SetExpr::SetOperation { left, right, .. } => is_read(left) && is_read(right),
+            _ => false,
+        }
+    }
+
+    impl VisitorMut for Rename<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            let sees = match self.queries.last_mut() {
+                Some(around) => {
+                    let place = around.inside;
+                    around.inside += 1;
+                    // A query of a `WITH` sees the names before its own.
+                    if place < around.with.len() {
+                        place
+                    } else {
+                        usize::MAX
+                    }
+                }
+                None => usize::MAX,
+            };
+            let with = query.with.as_ref();
+            let names: Vec<String> = with
+                .iter()
+                .flat_map(|with| &with.cte_tables)
+                .map(|cte| read(&part_of(&cte.alias.name)))
+                .collect();
+            // The planner compares a name of a `WITH` with the whole text of a table's name.
+            self.failed |= names.iter().any(|name| name.contains('.'));
+            // It reads a `WITH RECURSIVE` name as a table where the name is not defined yet.
+            self.failed |= with.is_some_and(|with| with.recursive);
+            self.failed |= !is_read(&query.body)
+                || !query.locks.is_empty()
+                || !query.pipe_operators.is_empty();
+            self.queries.push(QueryFrame {
+                with: names,
+                inside: 0,
+                sees,
+            });
+            // The query's ORDER BY stands outside its SELECT and reads the same names.
+            self.enter(select_of(&mut query.body));
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+            self.queries.pop();
+            self.scopes.pop();
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+            let outputs = select.projection.iter().map(ToString::to_string);
+            self.outputs.push(outputs.collect());
+            self.enter(Some(select));
+            for item in &mut select.projection {
+                let SelectItem::QualifiedWildcard(kind, _) = item else {
+                    continue;
+                };
+                match kind {
+                    SelectItemQualifiedWildcardKind::ObjectName(name) => {
+                        if let Some(source) = parts_of(name).and_then(|asked| self.name_of(&asked))
+                        {
+                            *name = ObjectName::from(vec![in_quotes(&source)]);
+                        }
+                    }
+                    SelectItemQualifiedWildcardKind::Expr(_) => self.failed = true,
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+            self.scopes.pop();
+            // An output is called after its expression: as the statement wrote it.
+            let outputs = self.outputs.pop().unwrap_or_default();
+            for (item, written) in select.projection.iter_mut().zip(outputs) {
+                if let SelectItem::UnnamedExpr(expr) = item
+                    && !is_column(expr)
+                    && expr.to_string() != written
+                {
+                    *item = SelectItem::ExprWithAlias {
+                        expr: expr.clone(),
+                        alias: in_quotes(&written),
+                    };
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &mut SqlExpr) -> ControlFlow<()> {
+            match expr {
+                SqlExpr::CompoundIdentifier(idents) => {
+                    if let Some((column, asked)) = idents.split_last() {
+                        let asked: Vec<Part> = asked.iter().map(part_of).collect();
+                        if let Some(source) = self.name_of(&asked) {
+                            *idents = vec![in_quotes(&source), column.clone()];
+                        }
+                    }
+                }
+                // `t.tags[1]` holds the table's name apart from the column's.
+                SqlExpr::CompoundFieldAccess { root, access_chain } => {
+                    if let SqlExpr::Identifier(source) = root.as_mut()
+                        && matches!(access_chain.first(), Some(AccessExpr::Dot(_)))
+                        && let Some(name) = self.name_of(&[part_of(source)])
+                    {
+                        *source = in_quotes(&name);
+                    }
+                }
+                SqlExpr::Function(function) => {
+                    if let FunctionArguments::List(list) = &function.args {
+                        self.failed |= list.args.iter().any(|arg| {
+                            let (FunctionArg::Named { arg, .. }
+                            | FunctionArg::ExprNamed { arg, .. }
+                            | FunctionArg::Unnamed(arg)) = arg;
+                            matches!(arg, FunctionArgExpr::QualifiedWildcard(_))
+                        });
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::Query(_)] = statements.as_slice() else {
+        return None;
+    };
+    let mut rename = Rename {
+        sql,
+        queries: Vec::new(),
+        scopes: Vec::new(),
+        outputs: Vec::new(),
+        given: HashMap::new(),
+        failed: false,
+    };
+    let _ = statements.visit(&mut rename);
+    (!rename.failed).then(|| statements[0].to_string())
 }
 
 #[cfg(all(test, feature = "datafusion-integration"))]
@@ -3296,6 +3753,114 @@ mod ordered_dv_base_tests {
                 want,
                 "opened={opened:?} recorded={recorded:?} enabled={enabled}"
             );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "datafusion-integration"))]
+mod quoted_table_tests {
+    use super::tables_quoted_as_written;
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::parser::Parser;
+
+    /// The statement as the parser writes it, so that spacing and `AS` do not matter.
+    fn as_parsed(sql: &str) -> String {
+        Parser::parse_sql(&GenericDialect {}, sql).expect(sql)[0].to_string()
+    }
+
+    #[test]
+    fn each_name_becomes_the_name_of_its_own_source() {
+        let mut wrong = Vec::new();
+        for (sql, renamed) in [
+            (
+                "SELECT a.N FROM Shop.solo a JOIN shop.solo b ON a.id = b.id",
+                r#"SELECT "a".N FROM "Shop"."solo" a JOIN "shop"."solo" b ON "a".id = "b".id"#,
+            ),
+            // The name of a table stands for it without its schema; the default schema may
+            // be written.
+            (
+                "SELECT Solo.id FROM public.Solo JOIN solo ON public.Solo.id = solo.id",
+                r#"SELECT "Solo#0".id FROM "public"."Solo" AS "Solo#0" JOIN "public"."solo" AS "solo#1" ON "Solo#0".id = "solo#1".id"#,
+            ),
+            (
+                "SELECT Shop.solo.* FROM Shop.solo ORDER BY solo.id",
+                r#"SELECT "solo#0".* FROM "Shop"."solo" AS "solo#0" ORDER BY "solo#0".id"#,
+            ),
+            // No table is written so: the one that differs in case is meant.
+            (
+                "SELECT SOLO.id FROM Shop.solo JOIN t ON t.id = SOLO.id",
+                r#"SELECT "solo#0".id FROM "Shop"."solo" AS "solo#0" JOIN "public"."t" AS "t#1" ON "t#1".id = "solo#0".id"#,
+            ),
+            // A table beside a `WITH` of its name; the query of the `WITH` reads the table.
+            (
+                "WITH Solo AS (SELECT Solo.id FROM Solo) SELECT Solo.id FROM Solo JOIN public.Solo p ON p.id = Solo.id",
+                r#"WITH Solo AS (SELECT "Solo#0".id FROM "public"."Solo" AS "Solo#0") SELECT "solo".id FROM Solo JOIN "public"."Solo" p ON "p".id = "solo".id"#,
+            ),
+            // A name in a subquery is the inner query's first, then the outer one's.
+            (
+                "SELECT Solo.id FROM Solo WHERE EXISTS (SELECT 1 FROM T solo WHERE solo.id = 1) \
+                 AND EXISTS (SELECT 1 FROM Shop.solo WHERE Shop.solo.id = public.Solo.id)",
+                r#"SELECT "Solo#0".id FROM "public"."Solo" AS "Solo#0" WHERE EXISTS (SELECT 1 FROM "public"."T" solo WHERE "solo".id = 1) AND EXISTS (SELECT 1 FROM "Shop"."solo" AS "solo#1" WHERE "solo#1".id = "Solo#0".id)"#,
+            ),
+            // Each side of a UNION has its own tables.
+            (
+                "SELECT Solo.id FROM Solo UNION ALL SELECT solo.id FROM Shop.solo",
+                r#"SELECT "Solo#0".id FROM "public"."Solo" AS "Solo#0" UNION ALL SELECT "solo#1".id FROM "Shop"."solo" AS "solo#1""#,
+            ),
+            (
+                "SELECT (Solo.id) FROM Solo, (SELECT a.id FROM Shop.solo a) WHERE Solo.id = 1",
+                r#"SELECT ("Solo#0".id) FROM "public"."Solo" AS "Solo#0", (SELECT "a".id FROM "Shop"."solo" a) AS "derived#1" WHERE "Solo#0".id = 1"#,
+            ),
+            (
+                "(SELECT Solo.id FROM Solo ORDER BY Solo.id LIMIT 1) UNION ALL (SELECT id FROM Shop.solo)",
+                r#"(SELECT "Solo#0".id FROM "public"."Solo" AS "Solo#0" ORDER BY "Solo#0".id LIMIT 1) UNION ALL (SELECT id FROM "Shop"."solo" AS "solo#1")"#,
+            ),
+            // An output is called as the statement wrote it.
+            (
+                "SELECT max(Solo.id) FROM Solo",
+                r#"SELECT max("Solo#0".id) AS "max(Solo.id)" FROM "public"."Solo" AS "Solo#0""#,
+            ),
+            (
+                "SELECT Solo.tags[1] FROM Solo",
+                r#"SELECT "Solo#0".tags[1] AS "Solo.tags[1]" FROM "public"."Solo" AS "Solo#0""#,
+            ),
+        ] {
+            let given = tables_quoted_as_written(sql);
+            if given.as_deref() != Some(as_parsed(renamed).as_str()) {
+                wrong.push(format!("{sql}\n  gave {given:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_name_without_one_certain_source_refuses_the_statement() {
+        for sql in [
+            "SELECT (",
+            // Either table; none; one in another case inside, the spelling outside.
+            "SELECT solo.id FROM Shop.solo JOIN shop.solo ON true",
+            "SELECT other.id FROM Shop.solo",
+            "SELECT 1 FROM Solo WHERE EXISTS (SELECT 1 FROM solo WHERE Solo.id = 1)",
+            // An alias hides the table.
+            "SELECT Shop.solo.id FROM Shop.solo a",
+            "SELECT public.solo.id FROM Shop.solo solo",
+            // Forms whose names are not read.
+            "SELECT 1 FROM (Shop.solo JOIN shop.solo ON Shop.solo.id = shop.solo.id) x",
+            "(SELECT id FROM Solo ORDER BY id) ORDER BY Solo.id",
+            "SELECT count(Solo.*) FROM Solo",
+            // Columns and names the planner would read from another source.
+            "SELECT * FROM Solo LEFT JOIN Shop.solo USING (id)",
+            "SELECT id FROM Solo JOIN Shop.solo USING (id)",
+            "SELECT 1 FROM Solo x WHERE EXISTS ((SELECT x.id FROM T x) ORDER BY x.n LIMIT 1)",
+            "SELECT 1 FROM Solo WHERE EXISTS (SELECT 1 FROM T NATURAL JOIN U WHERE id = 1)",
+            "SELECT 1 FROM T Solo JOIN U solo ON true",
+            "WITH RECURSIVE a AS (SELECT id FROM solo), solo AS (SELECT 1 AS id) SELECT id FROM a",
+            "SELECT id FROM Solo FOR UPDATE OF Solo",
+            r#"WITH "Shop.solo" AS (SELECT 1 AS id) SELECT id FROM Shop.solo"#,
+            // The alias that would be given is taken.
+            r#"SELECT "Solo#0".id FROM T "Solo#0", Solo"#,
+        ] {
+            assert_eq!(tables_quoted_as_written(sql), None, "{sql}");
         }
     }
 }

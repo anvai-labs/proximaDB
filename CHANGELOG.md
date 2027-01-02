@@ -158,9 +158,9 @@ tables, in every statement. `CREATE SCHEMA` and `DROP SCHEMA` answer as PostgreS
 in quotes is exact. A relation is found in the catalog or the document store, never by what its
 name begins with: a `SELECT` of a `graph_` or `doc_` name that neither knows answers `42P01`
 (for `log_` and `metric_` names, see below). `DROP TABLE a, b` is still refused (`0A000`). What still differs from PostgreSQL,
-including that a name keeps the case it was created with, is listed in TD-PGSCHEMA-1. Once a
-table is published, a join or a subquery over it and a table whose name differs only in case can
-answer `0A000` (TD-OLAP-18).
+including that a name keeps the case it was created with, is listed in TD-PGSCHEMA-1. A statement
+over two published tables whose names differ only in case answers, but for a few forms (`0A000`,
+TD-OLAP-18).
 
 **Fixed (pgwire, `TRUNCATE`):** a table name in quotes lost them before it was read, so
 `TRUNCATE "a,b"` emptied the tables `a` and `b`, and `TRUNCATE "Shop.solo"` the table `solo` of

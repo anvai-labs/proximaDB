@@ -316,8 +316,8 @@ async fn a_published_table_of_a_namespace_answers_aggregates() {
 }
 
 /// One statement over two tables of one name reads each of them, whether its rows are
-/// in the row store, published, or one of each (every answer is PostgreSQL 19's, the
-/// one refusal apart).
+/// in the row store, published, or one of each. Every answer is PostgreSQL 19's, but that
+/// a name without quotes is taken as written first (TD-OLAP-18).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_statement_reads_two_tables_of_one_name() {
     let (server, client) = connected().await;
@@ -388,17 +388,130 @@ async fn one_statement_reads_two_tables_of_one_name() {
             let statement = format!("ALTER TABLE {table} MATERIALIZE");
             check(&client, &[(statement.as_str(), None)]).await;
         }
-        let expected = queries.map(|(sql, rows)| {
-            // TD-OLAP-18: once `"Shop".solo` is published these two need the engine's own
-            // SQL planner, which cannot tell it from `shop.solo`: refused, never the other's
-            // rows.
-            let refused = publish == Some("\"Shop\".solo")
-                && sql.contains("\"Shop\".solo")
-                && !sql.contains("UNION");
-            (sql, Some(if refused { "ERROR 0A000" } else { rows }))
-        });
-        check(&client, &expected).await;
+        check(&client, &queries.map(|(sql, rows)| (sql, Some(rows)))).await;
     }
+    // All three are published: a statement that the shared lowering declines goes to the
+    // engine's own SQL planner, which reads a name without quotes in lower case.
+    check(
+        &client,
+        &[
+            (
+                "SELECT a.n AS an, b.n AS bn FROM Shop.solo a JOIN shop.solo b ON a.id = b.id",
+                Some("3000,300"),
+            ),
+            (
+                "SELECT \"Shop\".solo.n AS an, shop.solo.n AS bn FROM \"Shop\".solo \
+                 JOIN shop.solo ON \"Shop\".solo.id = shop.solo.id",
+                Some("3000,300"),
+            ),
+            (
+                "WITH solo AS (SELECT id FROM \"Shop\".solo) \
+                 SELECT solo.id FROM solo JOIN shop.solo s ON solo.id = s.id",
+                Some("3"),
+            ),
+            (
+                "SELECT a.n AS an FROM \"Shop\".solo a JOIN shop.solo b ON a.id = b.id",
+                Some("3000"),
+            ),
+            (
+                "SELECT a.* FROM \"Shop\".solo a JOIN shop.solo b ON a.id = b.id",
+                Some("3,3000"),
+            ),
+            (
+                "SELECT count(*) FROM \"Shop\".solo a JOIN shop.solo b ON a.id = b.id \
+                 JOIN \"Shop\".Solo c ON c.id = a.id",
+                Some("1"),
+            ),
+            (
+                "SELECT count(*) FROM public.solo a JOIN shop.solo b ON a.id = b.id \
+                 JOIN \"Shop\".solo c ON c.id > b.id",
+                Some("2"),
+            ),
+            (
+                "SELECT solo.n AS an FROM \"Shop\".solo WHERE EXISTS \
+                 (SELECT 1 FROM shop.solo s WHERE s.id = solo.id)",
+                Some("3000"),
+            ),
+            // A `WITH` of a table's name beside that table.
+            (
+                "WITH solo AS (SELECT a.id FROM \"Shop\".solo a JOIN shop.solo b ON a.id = b.id) \
+                 SELECT count(*) FROM solo JOIN public.solo p ON p.id = solo.id",
+                Some("0"),
+            ),
+            (
+                "WITH x AS (SELECT id FROM shop.solo) SELECT \"Shop\".solo.n \
+                 FROM public.solo CROSS JOIN \"Shop\".solo ORDER BY \"Shop\".solo.n",
+                Some("3000 3000 4000 4000"),
+            ),
+            // An alias of an inner query has the name of the outer query's table.
+            (
+                "WITH x AS (SELECT 1 AS one) SELECT count(*) FROM \"Shop\".solo WHERE EXISTS \
+                 (SELECT 1 FROM shop.solo solo WHERE solo.id = \"Shop\".solo.id)",
+                Some("1"),
+            ),
+            (
+                "WITH x AS (SELECT id FROM shop.solo) SELECT count(*) FROM public.solo WHERE EXISTS \
+                 (SELECT 1 FROM \"Shop\".solo WHERE \"Shop\".solo.id = public.solo.id)",
+                Some("0"),
+            ),
+            // A derived table without an alias does not show the alias inside it.
+            (
+                "SELECT count(*) FROM \"Shop\".solo a WHERE EXISTS \
+                 (SELECT 1 FROM (SELECT a.id FROM shop.solo a) WHERE a.id = 4)",
+                Some("1"),
+            ),
+            // A column in brackets keeps its name.
+            (
+                "WITH w AS (SELECT 1 AS one) SELECT count(*) FROM shop.solo WHERE EXISTS \
+                 (SELECT 1 FROM (SELECT (\"Shop\".solo.id) FROM \"Shop\".solo) x WHERE id = 3)",
+                Some("2"),
+            ),
+            (
+                "(SELECT n FROM \"Shop\".solo ORDER BY n DESC LIMIT 1) UNION ALL \
+                 (SELECT max(shop.solo.n) FROM shop.solo) ORDER BY 1",
+                Some("300 4000"),
+            ),
+            // The engine reads these from the wrong side, or a name of a `WITH RECURSIVE`
+            // as a table.
+            (
+                "SELECT * FROM \"Shop\".solo JOIN shop.solo USING (id)",
+                Some("ERROR 0A000"),
+            ),
+            (
+                "SELECT count(*) FROM (SELECT id FROM public.solo) WHERE EXISTS \
+                 (SELECT 1 FROM \"Shop\".solo JOIN shop.solo USING (id) WHERE id = 3) \
+                 UNION ALL SELECT 0",
+                Some("ERROR 0A000"),
+            ),
+            (
+                "WITH RECURSIVE solo AS (SELECT id FROM solo UNION ALL SELECT id + 10 FROM solo \
+                 WHERE id < 10) SELECT solo.id FROM solo JOIN shop.solo s ON true \
+                 JOIN \"Shop\".solo t ON true",
+                Some("ERROR 0A000"),
+            ),
+            (
+                "SELECT * FROM shop.solo RIGHT JOIN \"Shop\".solo USING (id)",
+                Some("ERROR 0A000"),
+            ),
+            (
+                "SELECT count(*) FROM public.solo WHERE EXISTS \
+                 (SELECT 1 FROM \"Shop\".solo JOIN shop.solo USING (id) WHERE id = 3)",
+                Some("ERROR 0A000"),
+            ),
+            (
+                "WITH RECURSIVE a AS (SELECT id FROM solo), solo AS (SELECT id FROM \"Shop\".solo) \
+                 SELECT a.id FROM a JOIN shop.solo s ON a.id = s.id",
+                Some("ERROR 0A000"),
+            ),
+            // The alias of a join hides its tables, which its own `ON` still names.
+            (
+                "SELECT count(*) FROM (\"Shop\".solo JOIN shop.solo \
+                 ON \"Shop\".solo.id = shop.solo.id) x",
+                Some("ERROR 0A000"),
+            ),
+        ],
+    )
+    .await;
     server.shutdown().await;
 }
 
