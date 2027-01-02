@@ -5753,6 +5753,31 @@ mod tests {
         assert!(lookup(first[5].oid.clone()).await.is_err());
     }
 
+    /// Where a lookup by id reads a collection: its base location, its identity and the
+    /// directory of its segments.
+    fn lookup_place(
+        collection: &crate::proto::proximadb_v1::Collection,
+        cid: &str,
+    ) -> (
+        String,
+        Option<crate::core::stable_id::CollectionIdentity>,
+        String,
+    ) {
+        use crate::storage::trait_components::path_resolver as paths;
+        let assignment = collection.storage_assignment.as_ref();
+        let identity = paths::typed_identity_from_storage_assignment(assignment);
+        let base = assignment
+            .expect("storage assignment")
+            .base_location
+            .clone();
+        let directory = paths::collection_data_path_typed(
+            &base,
+            cid,
+            paths::typed_path_identity(identity.clone()),
+        );
+        (base, identity, directory)
+    }
+
     /// A lookup by id answers what a read of every segment, filtered by the ids, answers:
     /// both copies of an upserted row, a row beside its tombstone, and nothing for an
     /// id that no segment holds. The second pass is answered from the cached id maps.
@@ -5805,17 +5830,7 @@ mod tests {
         std::fs::write(damaged, bytes).expect("damage the map");
         forget_flushed_copy(&engine, damaged);
 
-        let assignment = collection.storage_assignment.as_ref();
-        let identity =
-            crate::storage::trait_components::path_resolver::typed_identity_from_storage_assignment(
-                assignment,
-            );
-        let base = &assignment.expect("storage assignment").base_location;
-        let directory = crate::storage::trait_components::path_resolver::collection_data_path_typed(
-            base,
-            cid,
-            crate::storage::trait_components::path_resolver::typed_path_identity(identity.clone()),
-        );
+        let (base, identity, directory) = lookup_place(&collection, cid);
         let every = engine
             .read_all_records(cid, Some(&directory))
             .await
@@ -5850,7 +5865,7 @@ mod tests {
             let expected = by_copy(expected);
             for pass in 0..2 {
                 let found = engine
-                    .point_lookup(cid, base, &ids, identity.clone())
+                    .point_lookup(cid, &base, &ids, identity.clone())
                     .await
                     .expect("lookup");
                 assert_eq!(by_copy(found), expected, "pass {pass}: {ids:?}");
@@ -5878,7 +5893,7 @@ mod tests {
             );
         let base = &assignment.expect("storage assignment").base_location;
         let ids = ["nowhere".to_string()];
-        let lookup = || engine.point_lookup(cid, base, &ids, identity.clone());
+        let lookup = || engine.point_lookup(cid, &base, &ids, identity.clone());
         assert!(lookup().await.expect("cold").is_empty());
         for segment in flushed_segments(&collection) {
             std::fs::write(&segment, b"no segment").expect("overwrite");
@@ -5910,17 +5925,7 @@ mod tests {
         collection.config.as_mut().expect("config").pax_vector_quant = Some("rawf32".to_string());
         flush_into(&engine, cid, &collection, second.to_vec()).await;
 
-        let assignment = collection.storage_assignment.as_ref();
-        let identity =
-            crate::storage::trait_components::path_resolver::typed_identity_from_storage_assignment(
-                assignment,
-            );
-        let base = &assignment.expect("storage assignment").base_location;
-        let directory = crate::storage::trait_components::path_resolver::collection_data_path_typed(
-            base,
-            cid,
-            crate::storage::trait_components::path_resolver::typed_path_identity(identity.clone()),
-        );
+        let (base, identity, directory) = lookup_place(&collection, cid);
         let requests = || {
             let trace = io_trace::snapshot().expect("active trace");
             trace.get_ops + trace.range_gets
@@ -5938,7 +5943,7 @@ mod tests {
         for _ in 0..2 {
             sent.push(
                 io_trace::scope(async {
-                    let found = engine.point_lookup(cid, base, &ids, identity.clone());
+                    let found = engine.point_lookup(cid, &base, &ids, identity.clone());
                     assert!(found.await.expect("lookup").is_empty());
                     requests()
                 })

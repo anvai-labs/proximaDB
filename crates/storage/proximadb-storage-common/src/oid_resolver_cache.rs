@@ -126,25 +126,26 @@ impl OidResolverCache {
 
     /// Whether the segment is known not to hold `oid`, without its index.
     pub fn rules_out(&self, path: &str, oid: &str) -> bool {
-        let shard = self.shard_for(path).read();
-        shard.is_ok_and(|shard| {
-            shard.get(path).is_some_and(|entry| {
-                entry.last_hit.store(self.next_tick(), Ordering::Relaxed);
-                entry
-                    .filter
-                    .as_ref()
-                    .is_some_and(|filter| !filter.contains(oid))
-            })
+        self.entry_says(path, |entry| {
+            entry
+                .filter
+                .as_ref()
+                .is_some_and(|filter| !filter.contains(oid))
         })
     }
 
     /// Whether the segment is remembered to have no usable id map.
     pub fn is_without_map(&self, path: &str) -> bool {
+        self.entry_says(path, |entry| entry.filter.is_none())
+    }
+
+    /// What `says` answers of the entry for `path`, which counts as touched; `false` without one.
+    fn entry_says(&self, path: &str, says: impl FnOnce(&ResolverEntry) -> bool) -> bool {
         let shard = self.shard_for(path).read();
         shard.is_ok_and(|shard| {
             shard.get(path).is_some_and(|entry| {
                 entry.last_hit.store(self.next_tick(), Ordering::Relaxed);
-                entry.filter.is_none()
+                says(entry)
             })
         })
     }
