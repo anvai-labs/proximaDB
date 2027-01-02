@@ -528,6 +528,10 @@ class TestEmbeddedModalities:
             )
             assert len(spans) == 1
             assert spans[0]["trace_id"] == "trace-1"
+            assert spans[0]["service"] == "embedded"
+            by_service = db.query_traces("obs", start_ns - 1, end_ns, service="embedded")
+            assert [span["span_id"] for span in by_service] == ["span-1"]
+            assert db.query_traces("obs", start_ns - 1, end_ns, service="other") == []
 
             trace = db.get_trace("obs", "trace-1")
             assert trace["complete"] is True

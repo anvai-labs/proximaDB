@@ -4146,6 +4146,7 @@ jobs:
               --test embedded_checkpoint_restore \
               --test embedded_flush_recovery \
               --test embedded_port_free \
+              --test embedded_trace_service \
               --test embedded_unflushed_rows_e2e \
               --test financial_option_pricing_test \
               --test flight_bulk_search_e2e \
