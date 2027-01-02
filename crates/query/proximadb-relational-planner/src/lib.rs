@@ -2033,7 +2033,7 @@ fn rebind_columns(expr: Expr, schema: &RelationalSchema) -> Result<Expr, PlanErr
 /// Same as [`rebind_columns`] but for an [`AggregateExpr`]'s
 /// argument expressions (which reference the Aggregate node's
 /// INPUT schema, not the output schema). Mirrors the shape of
-/// [`aggregate_input_exprs`].
+/// [`AggregateExpr::inputs`].
 fn rebind_aggregate(
     agg: AggregateExpr,
     schema: &RelationalSchema,
@@ -2283,7 +2283,7 @@ fn push_projections_inner(
                 }
             }
             for a in &aggregates {
-                for e in aggregate_input_exprs(&a.agg) {
+                for e in a.agg.inputs() {
                     for c in collect_column_refs(e) {
                         if !needed.contains(&c) {
                             needed.push(c);
@@ -2462,18 +2462,6 @@ fn collect_into(expr: &Expr, out: &mut Vec<String>) {
                 collect_into(a, out);
             }
         }
-    }
-}
-
-fn aggregate_input_exprs(agg: &AggregateExpr) -> Vec<&Expr> {
-    match agg {
-        AggregateExpr::Count { arg, .. } => arg.iter().collect(),
-        AggregateExpr::Sum { arg, .. }
-        | AggregateExpr::Avg { arg, .. }
-        | AggregateExpr::Min { arg }
-        | AggregateExpr::Max { arg }
-        | AggregateExpr::StringAgg { arg, .. } => vec![arg],
-        AggregateExpr::Custom { args, .. } => args.iter().collect(),
     }
 }
 

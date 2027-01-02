@@ -2998,6 +2998,9 @@ fn plan_over_snapshot(
             return Some(Err(coded_error("42883", e)));
         }
         Err(e @ FrontendError::InvalidUuid(_)) => return Some(Err(coded_error("22P02", e))),
+        Err(FrontendError::Refused { sqlstate, message }) => {
+            return Some(Err(coded_error(sqlstate, message)));
+        }
         Err(e) => {
             tracing::debug!(
                 target: "proximadb::pgwire::new_pipeline",

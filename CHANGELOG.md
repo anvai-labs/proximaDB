@@ -187,6 +187,38 @@ answered no rows. A table written with its
 schema is exposed by its last part, so `SELECT t.id FROM public.t` answers. Over a table made with
 `USING DOCUMENT`, an unknown qualifier answers `42P01`, as PostgreSQL 19 does; it answered `42703`.
 
+**Fixed (SQL `SELECT`):** statements that answered wrong rows now answer as PostgreSQL does or are refused. `FETCH FIRST
+n ROWS ONLY` was ignored; it is read as `LIMIT` is. The column names of an alias, as in `FROM t AS x(a, b)`, were
+ignored. Over a table made with `USING DOCUMENT` both are refused with `0A000`. `SELECT *` over a comma-separated `FROM`
+could list the tables in another order than written. In a subquery, an alias that hides the outer table's name could
+read the outer table. `EXISTS` with an aggregate and no `GROUP BY` in its list left rows out, and a column that does not
+exist was accepted there. An alias in quotes, as in `FROM t AS "A"`, could be read as the table `a`. `HAVING` over a
+correlated subquery could compare with the wrong column. `HAVING n`, where `n` is a column of the table and an alias of
+the select list as well, read the alias. Over native tables, a call of a function that the registry does not know, such
+as `bit_or(n)`, answered as if it were right when no row reached it; it now fails as it does over rows.
+
+**Breaking (SQL `SELECT`, clauses that were ignored):** these statements answered as if the clause were absent, at least
+on some surfaces, and are now refused, in a `WITH` query, a subquery and a side of a `UNION` too. With `0A000`: `FOR UPDATE` and `FOR
+SHARE` (ORMs write them, for example Django's `select_for_update()`; no row was ever locked), `TABLESAMPLE`, `FETCH FIRST
+… WITH TIES` and `PERCENT`, `SELECT INTO`, a table version, `count(t.*)` of the optional side of an outer join, which
+counted rows that `t` has no part in, and `count(DISTINCT t.*)`, which counted equal rows more than once. Over Parquet
+tables, `count(t.*)` beside an outer join is refused for either side whenever the statement goes to the engine's own
+planner, for example with `WITH`, `USING`, a join in parentheses or a window function; that takes away right answers for
+the side that always has a row. With `42601`, as PostgreSQL has no such syntax: `SELECT
+TOP n`, `QUALIFY`, `GROUP BY … WITH ROLLUP` (`GROUP BY ROLLUP (…)` is read), `UNION … BY NAME`, and a `JOIN` without `ON`
+or `USING`. A selected column that is neither grouped nor in an aggregate is refused with `42803`.
+Over native tables, a correlated `EXISTS` is refused when its select list has an item that the lowering has no
+expression for, for example a call of a function that the registry does not know (`now()`, `md5(…)`), a window function
+or a subquery without `FROM`: the item may be an aggregate, which changes the answer. `EXISTS (SELECT 1 …)` says the
+same. Over native tables, a call of a function that the registry does not have (`now()`, `md5(…)`) is refused even where
+no row or branch would evaluate it, as in a `CASE` arm that no row reaches. `SELECT "Users".id FROM Users` was answered
+and is refused, as PostgreSQL does: a qualifier in quotes names only a table of that spelling. A prepared `SELECT` with
+an aggregate over a table whose alias renames its columns has no column types yet and fails in drivers that ask for
+them.
+
+**Known limit (`GROUP BY` a primary key):** PostgreSQL then accepts the table's other columns in the select list and in
+`HAVING`; ProximaDB refuses them with `42803`. Name them in `GROUP BY` (TD-SQLGROUP-1).
+
 **Fixed (pgwire, tables made with `USING DOCUMENT`):** a `SELECT` of such a table reached the
 document reader only when its text had a JSON path. `SELECT * FROM notes` and
 `SELECT * FROM notes WHERE id = 'a'` answered `42P01`, "Table 'notes' does not exist". They are

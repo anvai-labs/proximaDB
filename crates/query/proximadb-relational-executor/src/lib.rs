@@ -323,11 +323,46 @@ pub fn build_executor<F: ReaderFactory>(
     })
 }
 
+/// Refuses an operator with a call that the registry does not have, as its evaluation would.
+/// An operator without input rows evaluates nothing, and would answer as if the call were
+/// right: `bit_or(n)` over no rows as no rows, where it is an aggregate with one.
+fn functions_are_known(plan: &PhysicalPlan) -> Result<(), ExecError> {
+    let called: Vec<&Expr> = match plan {
+        PhysicalPlan::Scan { predicate, .. } => predicate.iter().collect(),
+        PhysicalPlan::Filter { predicate, .. } => vec![predicate],
+        PhysicalPlan::Project { outputs, .. } => outputs.iter().map(|o| &o.expr).collect(),
+        PhysicalPlan::Join { on, .. } => on.iter().collect(),
+        PhysicalPlan::Aggregate {
+            group_by,
+            aggregates,
+            having,
+            ..
+        } => {
+            let arguments = aggregates.iter().flat_map(|named| named.agg.inputs());
+            let keys = group_by.iter().map(|key| &key.expr);
+            keys.chain(arguments).chain(having).collect()
+        }
+        PhysicalPlan::Sort { keys, .. } => keys.iter().map(|key| &key.expr).collect(),
+        PhysicalPlan::Values { rows, .. } => rows.iter().flatten().collect(),
+        PhysicalPlan::Limit { .. }
+        | PhysicalPlan::Distinct { .. }
+        | PhysicalPlan::AssertMaxOneRow { .. }
+        | PhysicalPlan::Union { .. }
+        | PhysicalPlan::SetOp { .. } => Vec::new(),
+    };
+    let known = |name: &str| builtins().lookup_scalar(name).is_some();
+    match called.iter().find_map(|expr| expr.unknown_function(&known)) {
+        Some(name) => Err(ExprError::UnknownFunction { name: name.into() }.into()),
+        None => Ok(()),
+    }
+}
+
 fn build_executor_inner<F: ReaderFactory>(
     plan: PhysicalPlan,
     factory: &F,
     ctx: &ExecutionContext,
 ) -> Result<Box<dyn ExecNode>, ExecError> {
+    functions_are_known(&plan)?;
     // Allocate this operator's metric id BEFORE the match recurses into children, so
     // ids are assigned parent-first / left-to-right — exactly the pre-order the
     // planner's `explain_physical` renders, keeping metric[i] aligned with line[i].
@@ -4230,35 +4265,52 @@ mod tests {
         assert_eq!(rows[0][1], ProximaValue::String("xy".into()));
     }
 
-    #[tokio::test]
-    async fn unknown_scalar_function_errors_at_execution() {
-        // Unknown functions lower permissively in the frontend; the Volcano path raises a
-        // clear error at execution (not silently null).
-        let schema = RelationalSchema::new(vec![ColumnInfo::new("x", ProximaType::Int64, false)]);
-        let plan = PhysicalPlan::Project {
-            input: Box::new(PhysicalPlan::Values {
-                rows: vec![vec![Expr::literal(ProximaValue::Int64(0))]],
-                output_schema: schema,
-            }),
-            outputs: vec![NamedExpr::new(
-                "z",
-                Expr::FuncCall {
-                    name: "no_such_fn".into(),
-                    args: vec![],
-                    return_ty: ProximaType::String,
-                },
-            )],
+    /// Over no rows nothing would be evaluated, and the unknown call would pass.
+    #[test]
+    fn an_unknown_function_is_refused_before_the_plan_runs() {
+        let call = |name: &str| Expr::FuncCall {
+            name: name.into(),
+            args: vec![],
+            return_ty: ProximaType::String,
         };
-        let f = factory_with_users();
-        let ctx = ExecutionContext::default();
-        let mut exec = build_executor(plan, &f, &ctx).unwrap();
-        exec.open().await.unwrap();
-        let err = collect(&mut *exec).await.unwrap_err();
-        let msg = format!("{err:?}");
-        assert!(
-            msg.contains("no_such_fn") || msg.to_lowercase().contains("unknown"),
-            "expected UnknownFunction-style error, got {msg}"
-        );
+        for rows in [vec![], vec![vec![Expr::literal(ProximaValue::Int64(1))]]] {
+            let values = || {
+                let column = ColumnInfo::new("x", ProximaType::Int64, false);
+                Box::new(PhysicalPlan::Values {
+                    rows: rows.clone(),
+                    output_schema: RelationalSchema::new(vec![column]),
+                })
+            };
+            let nested = Expr::Coalesce(vec![call("no_such_fn")]);
+            for plan in [
+                PhysicalPlan::Project {
+                    input: values(),
+                    outputs: vec![NamedExpr::new("z", nested.clone())],
+                },
+                PhysicalPlan::Filter {
+                    input: values(),
+                    predicate: nested,
+                },
+                PhysicalPlan::Aggregate {
+                    input: values(),
+                    group_by: vec![],
+                    aggregates: vec![NamedAggregate::new(
+                        "n",
+                        AggregateExpr::Min {
+                            arg: call("no_such_fn"),
+                        },
+                    )],
+                    having: None,
+                    strategy: AggregateStrategy::Streaming,
+                },
+            ] {
+                let built = build_executor(plan, &factory_with_users(), &Default::default());
+                assert!(matches!(
+                    built.err(),
+                    Some(ExecError::Expr(ExprError::UnknownFunction { name })) if name == "no_such_fn"
+                ));
+            }
+        }
     }
 
     // ----- Union -------------------------------------------------------

@@ -99,6 +99,7 @@ fn from_frontend(error: &FrontendError) -> Refused {
         FrontendError::AmbiguousTable(_) => fault("42P09", error),
         FrontendError::UndefinedOperator(_) | FrontendError::Type(_) => fault("42883", error),
         FrontendError::InvalidUuid(_) => fault("22P02", error),
+        FrontendError::Refused { sqlstate, message } => fault(sqlstate, message),
         FrontendError::Unsupported(what) => {
             fault("0A000", format!("feature not supported: {what}"))
         }
@@ -211,6 +212,9 @@ fn read(sql: &str, stand_parameters: bool) -> Result<DocumentSelect, Refused> {
     }
     if query.with.is_some() {
         return Err(refused("WITH"));
+    }
+    if query.fetch.is_some() {
+        return Err(refused("FETCH FIRST"));
     }
     if !query.locks.is_empty() {
         return Err(refused("a locking clause"));
@@ -443,6 +447,12 @@ fn table_alias(relation: &TableFactor) -> Result<String, Refused> {
     };
     if sample.is_some() || args.is_some() {
         return Err(refused("TABLESAMPLE or a table function"));
+    }
+    if alias
+        .as_ref()
+        .is_some_and(|alias| !alias.columns.is_empty())
+    {
+        return Err(refused("column names in a table alias"));
     }
     Ok(match alias {
         Some(alias) => alias.name.value.clone(),

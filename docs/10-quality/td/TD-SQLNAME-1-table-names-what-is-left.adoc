@@ -48,6 +48,8 @@
   apply on every surface.
 . **A qualified sort key whose column is not selected is refused (`0A000`),** e.g.
   `SELECT a.id FROM a JOIN b ON … ORDER BY b.id`. It needs a hidden sort column.
-. **A table's qualifier is matched as written first** (TD-OLAP-18): `SELECT "A".id FROM a` answers, where
-  PostgreSQL refuses; `RETURNING` refuses it.
+. **An upsert does not know whether its target was written in quotes** (TD-OLAP-18): after
+  `INSERT INTO "Users" … ON CONFLICT`, `SET age = users.age + 1` answers, where PostgreSQL refuses it with `42P01`.
+  The same holds for the alias of a table made with `USING DOCUMENT`. In a `SELECT` of other tables a name in quotes
+  keeps its case; `SELECT "A".id FROM a` is refused, though with `0A000` over pgwire.
 . **`ALTER TABLE … RENAME TO` asks no write lease;** the pod assignment and the statistics stay under the old name.

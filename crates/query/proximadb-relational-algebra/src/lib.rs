@@ -242,6 +242,19 @@ impl AggregateExpr {
         }
     }
 
+    /// The argument expressions.
+    pub fn inputs(&self) -> Vec<&Expr> {
+        match self {
+            AggregateExpr::Count { arg, .. } => arg.iter().collect(),
+            AggregateExpr::Sum { arg, .. }
+            | AggregateExpr::Avg { arg, .. }
+            | AggregateExpr::Min { arg }
+            | AggregateExpr::Max { arg }
+            | AggregateExpr::StringAgg { arg, .. } => vec![arg],
+            AggregateExpr::Custom { args, .. } => args.iter().collect(),
+        }
+    }
+
     /// Type-check the aggregate's argument expressions against the
     /// input schema.
     pub fn type_check(&self, input: &RelationalSchema) -> Result<(), AlgebraError> {

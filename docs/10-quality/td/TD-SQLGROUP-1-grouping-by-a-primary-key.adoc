@@ -1,0 +1,49 @@
+// Copyright (C) 2026 ProximaDB
+// SPDX-License-Identifier: Apache-2.0
+= TD-SQLGROUP-1: a grouping by a primary key does not cover the table's other columns
+
+[cols="1,3", options="header"]
+|===
+| Field | Value
+| Status | **Open** (filed 2027-01-01)
+| Priority | **MEDIUM**. No wrong answer: the statement is refused with `42803`.
+| Component | `crates/query/proximadb-relational-frontend` (`over_groups`), `CatalogLookup`
+| Relates to | TD-REL-LOWER-4
+|===
+
+== What is missing
+
+PostgreSQL accepts a column that is not in `GROUP BY` when the grouping holds the primary key of the column's table,
+since a group then has one row of that table:
+
+[source,sql]
+----
+SELECT id, name, count(*) FROM orders GROUP BY id;
+SELECT o.id, o.name, count(*) FROM orders o JOIN items i ON i.order_id = o.id GROUP BY o.id;
+----
+
+ProximaDB refuses it, in the select list and in `HAVING`, on native and on Parquet-backed tables. The message is
+PostgreSQL's for a column that the grouping does not cover, and adds that a grouping by a primary key does not cover
+the table's other columns yet. Releases before 0.8.1 refused the select-list form as well, with an internal error.
+
+Statements that an ORM writes have this form. Django, for example, groups by the primary key alone on a database that
+it knows to support it, as it does for PostgreSQL.
+
+== Workaround
+
+Name every selected column in `GROUP BY`. The groups are the same.
+
+== Fix approach
+
+The lowering reads a table's columns through `CatalogLookup`, which does not say which of them are the primary key. It
+has to, and the scope has to keep for each `FROM` entry whether the grouping holds all of its key. A column of such an
+entry then becomes a further group key, which changes no group. An entry on the nullable side of an outer join needs
+no exception: where its key is NULL all its columns are.
+
+A derived table and a view have no primary key in this sense. PostgreSQL follows a key through neither.
+
+== Acceptance
+
+* The two statements above, and one with `HAVING` on such a column, answer as PostgreSQL on both storage forms over
+  pgwire and REST.
+* A grouping by a part of a composite key stays `42803`, and so does one by a unique column that is no primary key.
