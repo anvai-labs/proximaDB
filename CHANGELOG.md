@@ -58,7 +58,8 @@ the writes under way before it starts, while SQL writes of the table wait for it
 (TD-ALTERFILL-1).
 
 **Fixed (embedded Python package):** opening, flushing and closing a database no longer stop the other Python threads. While
-a `close()` runs, other calls on that database find it closed; a second `close()` returns at once (TD-EMB-10).
+a `close()` runs, other calls on that database find it closed; a `close()` in another thread waits until it has ended, as it did
+before (TD-EMB-10).
 
 **Fixed (dropping a collection):** a drop left the collection's unflushed rows in memory and its
 log on disk. It now removes both, trying once; a removal that fails is a warning in the server's

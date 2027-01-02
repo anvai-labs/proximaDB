@@ -37,7 +37,7 @@ use pyo3::types::{PyAny, PyDict, PyList, PyModule, PyTuple};
 use pyo3::{Bound, IntoPyObject, PyErr};
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 // Zero-copy numpy support
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
@@ -1102,6 +1102,21 @@ impl PyStorageStats {
 #[pyclass(name = "ProximaDB")]
 pub struct PyProximaDB {
     inner: Mutex<Option<Arc<EmbeddedProximaDB>>>,
+    /// Set while a `close()` runs in some thread. A `close()` in another thread waits for it.
+    closing: (Mutex<bool>, Condvar),
+}
+
+/// Ends the mark that a `close()` runs, also when the close panics, and wakes those who wait for it.
+struct Closing<'a>(&'a (Mutex<bool>, Condvar));
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        let (lock, wake) = self.0;
+        if let Ok(mut closing) = lock.lock() {
+            *closing = false;
+            wake.notify_all();
+        }
+    }
 }
 
 impl PyProximaDB {
@@ -1116,6 +1131,35 @@ impl PyProximaDB {
 
     fn db_opt(&self) -> Option<Arc<EmbeddedProximaDB>> {
         self.inner.lock().ok()?.as_ref().cloned()
+    }
+
+    /// Waits until a `close()` that runs in another thread has ended. The interpreter lock is
+    /// released while waiting, because that thread needs it to finish.
+    fn wait_while_closing(&self, py: Python<'_>) {
+        while self.is_closing() {
+            let (lock, wake) = &self.closing;
+            // The guard of that lock cannot cross into the code that runs without the interpreter
+            // lock, so it is taken and dropped inside.
+            py.detach(|| {
+                let Ok(mut closing) = lock.lock() else {
+                    return;
+                };
+                while *closing {
+                    closing = match wake.wait(closing) {
+                        Ok(closing) => closing,
+                        Err(_) => break,
+                    };
+                }
+            });
+        }
+    }
+
+    fn is_closing(&self) -> bool {
+        self.closing
+            .0
+            .lock()
+            .map(|closing| *closing)
+            .unwrap_or(false)
     }
 }
 
@@ -1309,6 +1353,7 @@ impl PyProximaDB {
 
         Ok(PyProximaDB {
             inner: Mutex::new(Some(Arc::new(db))),
+            closing: (Mutex::new(false), Condvar::new()),
         })
     }
 
@@ -2365,43 +2410,65 @@ impl PyProximaDB {
     /// - Avoiding WAL replay overhead on subsequent opens
     /// - Ensuring data durability
     ///
+    /// A `close()` in another thread waits until one that is running has ended, so its answer
+    /// means what it always did: closed, or still flushing.
+    ///
     /// Example:
     ///     db = ProximaDB("/tmp/mydb")
     ///     db.insert("collection", vectors, ids)
     ///     db.close()  # Flushes and closes gracefully
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        // Take the Arc out of the Option, and let the mutex go at once. It must not be held while
-        // the interpreter lock is released: another thread would wait for the mutex with the
-        // interpreter lock in hand, and this one for the interpreter lock.
-        // While the close runs, other calls find the database closed.
-        let taken = self
-            .inner
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("Database mutex poisoned"))?
-            .take();
-        let Some(arc) = taken else {
-            return Ok(()); // already closed — idempotent
-        };
-        let (flushed, running, still_open) = py.detach(move || {
-            let flushed = arc.flush().map_err(|e| e.to_string());
-            let running = arc.close();
-            // If this was the last Arc clone (all other calls have returned), EmbeddedProximaDB is
-            // dropped here → Tokio runtime shuts down → file handles closed.
-            let still_open = (!running.is_empty()).then_some(arc);
-            (flushed, running, still_open)
-        });
-        if still_open.is_some() {
-            // Still open: the caller can close again.
-            *self
-                .inner
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("Database mutex poisoned"))? = still_open;
-            return Err(PyRuntimeError::new_err(format!(
-                "not closed, still flushing: {}",
-                running.join(", ")
-            )));
+        loop {
+            self.wait_while_closing(py);
+            // The mark and the handle change together, so that no thread finds the one without the other.
+            // Both locks are let go before the interpreter lock is released further down: a mutex held
+            // across that can deadlock, with another thread waiting for it with the interpreter lock.
+            let mut begun_elsewhere = false;
+            let taken = {
+                let mut closing = self
+                    .closing
+                    .0
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("Database mutex poisoned"))?;
+                if *closing {
+                    begun_elsewhere = true;
+                    None
+                } else {
+                    *closing = true;
+                    self.inner
+                        .lock()
+                        .map_err(|_| PyRuntimeError::new_err("Database mutex poisoned"))?
+                        .take()
+                }
+            };
+            if begun_elsewhere {
+                continue; // a close began in between: wait for it
+            }
+            let _closing = Closing(&self.closing);
+            let Some(arc) = taken else {
+                return Ok(()); // already closed — idempotent
+            };
+            let (flushed, running, still_open) = py.detach(move || {
+                let flushed = arc.flush().map_err(|e| e.to_string());
+                let running = arc.close();
+                // If this was the last Arc clone (all other calls have returned), EmbeddedProximaDB is
+                // dropped here → Tokio runtime shuts down → file handles closed.
+                let still_open = (!running.is_empty()).then_some(arc);
+                (flushed, running, still_open)
+            });
+            if still_open.is_some() {
+                // Still open: the caller can close again.
+                *self
+                    .inner
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("Database mutex poisoned"))? = still_open;
+                return Err(PyRuntimeError::new_err(format!(
+                    "not closed, still flushing: {}",
+                    running.join(", ")
+                )));
+            }
+            return flushed.map_err(|e| PyRuntimeError::new_err(format!("Flush failed: {}", e)));
         }
-        flushed.map_err(|e| PyRuntimeError::new_err(format!("Flush failed: {}", e)))
     }
 
     fn __del__(&self) {

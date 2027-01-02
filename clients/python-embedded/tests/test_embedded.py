@@ -1,5 +1,6 @@
 """Tests for ProximaDB Embedded Mode"""
 
+import collections
 import subprocess
 import sys
 import tempfile
@@ -23,14 +24,19 @@ from proximadb_embedded import (
 
 
 class _Ticker:
-    """A second thread that counts while the interpreter lets it run."""
+    """A second thread that counts while the interpreter lets it run, and notes its longest pause."""
 
     def __init__(self):
-        self.count, self._stop = 0, threading.Event()
+        self.count, self.last, self.pause = 0, None, 0.0
+        self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self):
         while not self._stop.is_set():
+            now = time.perf_counter()
+            if self.last is not None:
+                self.pause = max(self.pause, now - self.last)
+            self.last = now
             self.count += 1
             time.sleep(0.001)
 
@@ -43,34 +49,70 @@ class _Ticker:
         self._thread.join()
 
     def during(self, call):
-        """How often the other thread ran during the call, and what the call returned."""
-        before = self.count
+        """What the call returned, how long it took, and the longest pause of this thread meanwhile."""
+        Measure = collections.namedtuple("Measure", "seconds pause")
+        self.pause, self.last = 0.0, time.perf_counter()
+        started = time.perf_counter()
         result = call()
-        return self.count - before, result
+        return Measure(time.perf_counter() - started, self.pause), result
 
 
 class TestOtherThreadsRun:
     """A long call must not stop every other thread of the program."""
 
-    # With the interpreter lock held for the whole call, the other thread runs once or twice.
-    AT_LEAST = 5
+    # With the interpreter lock held for the whole call, that thread's longest pause is the call
+    # itself. So the pause may be at most half of the call. A call shorter than 50 ms is too short
+    # to tell, and its pause is only held to this floor.
+    FLOOR = 0.025
 
     def test_open_flush_and_close_release_the_interpreter_lock(self):
-        rows, dim = 3000, 64
+        rows, dim = 10_000, 64
 
         def insert(db, prefix):
             vectors = np.random.rand(rows, dim).astype(np.float32).tolist()
             db.insert("vectors", [f"{prefix}{i}" for i in range(rows)], vectors)
 
         with tempfile.TemporaryDirectory() as tmpdir, _Ticker() as ticker:
-            ticks = {}
-            ticks["open"], db = ticker.during(lambda: ProximaDB(data_dirs=tmpdir))
+            calls = {}
+            calls["open"], db = ticker.during(lambda: ProximaDB(data_dirs=tmpdir))
             db.create_collection("vectors", dim)
             insert(db, "a")
-            ticks["flush"], _ = ticker.during(db.flush)
+            calls["flush"], _ = ticker.during(db.flush)
             insert(db, "b")
-            ticks["close"], _ = ticker.during(db.close)
-            assert all(n >= self.AT_LEAST for n in ticks.values()), ticks
+            calls["close"], _ = ticker.during(db.close)
+            for name, call in calls.items():
+                assert call.pause <= max(self.FLOOR, call.seconds / 2), (name, call)
+
+    def test_a_second_close_waits_for_the_one_running(self):
+        """A close() in another thread ends only when the first has ended, so its answer means "closed"."""
+        rows, dim = 10_000, 64
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = ProximaDB(data_dirs=tmpdir)
+            db.create_collection("vectors", dim)
+            vectors = np.random.rand(rows, dim).astype(np.float32).tolist()
+            db.insert("vectors", [f"r{i}" for i in range(rows)], vectors)
+            took = []
+
+            def first():
+                started = time.perf_counter()
+                db.close()
+                took.append(time.perf_counter() - started)
+
+            closer = threading.Thread(target=first)
+            closer.start()
+            while True:  # the first close has begun once the database is closed to everybody
+                try:
+                    db.list_collections()
+                except RuntimeError as error:
+                    assert "closed" in str(error), error
+                    break
+            started = time.perf_counter()
+            db.close()
+            second = time.perf_counter() - started
+            closer.join(60)
+            assert took, "the first close() did not end"
+            # The second began moments after the first. Without waiting it takes almost no time.
+            assert second >= took[0] / 2, (second, took[0])
 
     def test_calls_beside_a_close_end(self):
         """Neither thread may wait for the other: the calls work, or say that it is closed."""
