@@ -40,4 +40,13 @@ took 100 requests and 162 MB; later lookups: none for an id that no segment hold
 first lookup took 1.0-1.1 s at 30 ms (full read 3.7-4.0 s) and 2.8-2.9 s at 100 ms (full read 10.9-11.1 s). Past the
 cache's budget the map of a segment that holds the id is read again, two requests, each time it has made room.
 
+Only the coalesced layout, which the default `rabitq` setting writes, carries a map. A `rawf32` or `sq8` segment, one
+written with the coalesced layout switched off, and one without vectors (rows only, delete markers) has none: the first
+lookup after a start reads its end and then the file, and later lookups read the file, as every lookup did before. With
+`PROXIMADB_OID_RESOLVER_CACHE_MB=0` nothing is remembered, and every segment above 1 MiB costs two requests on every
+lookup (three where it has no map).
+
+*Debt:* a lookup of a very large batch of ids (an insert-only duplicate check) asks each map on the async worker without
+yielding; not measured.
+
 *Debt:* write the map beside the footer, so that one read gets both (a format change, ADR-108).

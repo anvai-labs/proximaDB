@@ -50,7 +50,7 @@ pub(crate) fn normalize_segment_path(path: &str) -> String {
 }
 
 /// A segment up to this size is decoded without asking for its id map: loading the map
-/// takes three ranged reads, and reading the whole segment takes one.
+/// takes two ranged reads, and reading the whole segment takes one.
 const READ_WHOLE_BYTES: u64 = 1 << 20;
 
 impl super::core::SstEngine {
@@ -80,6 +80,10 @@ impl super::core::SstEngine {
         if cache.is_some_and(|cache| ids.iter().all(|id| cache.rules_out(path, id))) {
             return false;
         }
+        // Nor is a segment asked again for a map that it does not have.
+        if cache.is_some_and(|cache| cache.is_without_map(path)) {
+            return true;
+        }
         let loaded = match cache.and_then(|cache| cache.get(path)) {
             Some(resolver) => Ok(Some(resolver)),
             None if size <= READ_WHOLE_BYTES => return true,
@@ -87,9 +91,21 @@ impl super::core::SstEngine {
         };
         match loaded {
             Ok(Some(resolver)) => ids.iter().any(|id| resolver.position_of(id).is_some()),
-            Ok(None) => true,
+            Ok(None) => {
+                if let Some(cache) = cache {
+                    cache.put_without_map(path.to_string());
+                }
+                true
+            }
             Err(error) => {
-                tracing::debug!("{path}: no id map, reading the segment: {error:#}");
+                // A damaged map stays damaged; a read that failed may succeed next time.
+                match cache.filter(|_| error.is::<UnusableMap>()) {
+                    Some(cache) => {
+                        tracing::warn!("{path}: lookups read the whole segment: {error:#}");
+                        cache.put_without_map(path.to_string());
+                    }
+                    None => tracing::debug!("{path}: no id map, reading the segment: {error:#}"),
+                }
                 true
             }
         }
@@ -293,11 +309,26 @@ async fn read_segment_resolver_of_size(
             .await
             .map_err(|e| anyhow!("resolver load: footer read for {storage_url}: {e:?}"))?,
     };
-    let footer = SegmentFooterIndex::parse(&footer_bytes)
-        .map_err(|e| anyhow!("resolver load: footer parse for {storage_url}: {e}"))?;
+    let footer = SegmentFooterIndex::parse(&footer_bytes).map_err(|e| {
+        UnusableMap(format!(
+            "resolver load: footer parse for {storage_url}: {e}"
+        ))
+    })?;
 
     read_resolver_region(fs.as_ref(), &storage_url, &footer).await
 }
+
+/// What the segment holds where its map should be does not read as one.
+#[derive(Debug)]
+struct UnusableMap(String);
+
+impl std::fmt::Display for UnusableMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnusableMap {}
 
 /// Read a resolver region that a parsed footer names. `None`: the footer names none.
 async fn read_resolver_region(
@@ -318,6 +349,6 @@ async fn read_resolver_region(
     // Sorts every id, so not on the async worker.
     let resolver = tokio::task::spawn_blocking(move || OidPositionResolver::deserialize(&region))
         .await?
-        .map_err(|e| anyhow!("resolver load: deserialize for {storage_url}: {e}"))?;
+        .map_err(|e| UnusableMap(format!("resolver load: deserialize for {storage_url}: {e}")))?;
     Ok(Some(Arc::new(resolver)))
 }

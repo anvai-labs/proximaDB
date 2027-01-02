@@ -5774,6 +5774,8 @@ mod tests {
         second.extend([upserted, deleted]);
         flush_into(&engine, cid, &collection, first.to_vec()).await;
         let good = flushed_segments(&collection)[0].clone();
+        // One id twice in one file.
+        second.push(second[5].clone());
         flush_into(&engine, cid, &collection, second.clone()).await;
         // A third segment in a layout that has no id map, and then a damaged map in the
         // second: both are read whole beside the segment whose map answers.
@@ -5832,8 +5834,8 @@ mod tests {
         for (ids, copies) in [
             (of(&[&first[3]]), Some(2)),
             (of(&[&first[7]]), Some(2)),
-            (of(&[&second[5]]), Some(1)),
-            (mixed, Some(7)),
+            (of(&[&second[5]]), Some(2)),
+            (mixed, Some(8)),
             (spread, None),
         ] {
             let expected: Vec<ProximaRecord> = every
@@ -5883,6 +5885,71 @@ mod tests {
             forget_flushed_copy(&engine, &segment);
         }
         assert!(lookup().await.expect("from the filters").is_empty());
+    }
+
+    /// A segment without a map, or with a damaged one, is asked for it once: the next
+    /// lookup sends the requests of a full read and no more.
+    #[tokio::test]
+    async fn a_lookup_by_id_asks_only_once_for_a_map_that_cannot_be_used() {
+        use crate::observability::io_trace;
+        let cid = "key_read_no_map";
+        let (engine, mut collection) = file_backed_test_engine(cid, 768, Some("pax")).await;
+        let records = legacy_rotation_records(800, 768, 7);
+        let (first, second) = records.split_at(400);
+        flush_into(&engine, cid, &collection, first.to_vec()).await;
+        let damaged = flushed_segments(&collection)[0].clone();
+        let mut bytes = std::fs::read(&damaged).expect("segment");
+        let opr_off =
+            proximadb_storage_common::segment_layout::SegmentFooterIndex::locate_in_segment(&bytes)
+                .expect("footer")
+                .expect("coalesced")
+                .opr_off as usize;
+        bytes[opr_off + 8] ^= 0xff;
+        std::fs::write(&damaged, bytes).expect("damage the map");
+        forget_flushed_copy(&engine, &damaged);
+        collection.config.as_mut().expect("config").pax_vector_quant = Some("rawf32".to_string());
+        flush_into(&engine, cid, &collection, second.to_vec()).await;
+
+        let assignment = collection.storage_assignment.as_ref();
+        let identity =
+            crate::storage::trait_components::path_resolver::typed_identity_from_storage_assignment(
+                assignment,
+            );
+        let base = &assignment.expect("storage assignment").base_location;
+        let directory = crate::storage::trait_components::path_resolver::collection_data_path_typed(
+            base,
+            cid,
+            crate::storage::trait_components::path_resolver::typed_path_identity(identity.clone()),
+        );
+        let requests = || {
+            let trace = io_trace::snapshot().expect("active trace");
+            trace.get_ops + trace.range_gets
+        };
+        let full = io_trace::scope(async {
+            engine
+                .read_all_records(cid, Some(&directory))
+                .await
+                .expect("full");
+            requests()
+        })
+        .await;
+        let ids = ["nowhere".to_string()];
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            sent.push(
+                io_trace::scope(async {
+                    let found = engine.point_lookup(cid, base, &ids, identity.clone());
+                    assert!(found.await.expect("lookup").is_empty());
+                    requests()
+                })
+                .await,
+            );
+        }
+        assert!(
+            full > 0 && sent[0] > full,
+            "the first lookup asks: {sent:?}, full {full}"
+        );
+        assert_eq!(sent[1], full, "the second lookup asks no more");
     }
 
     /// A lookup by id whose segments are replaced between its listing and its

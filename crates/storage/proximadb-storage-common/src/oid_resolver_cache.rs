@@ -28,6 +28,9 @@ use crate::oid_position_resolver::OidPositionResolver;
 
 const OID_RESOLVER_CACHE_SHARDS: usize = 16;
 
+/// What remembering a segment without a map counts against the budget: its path and entry.
+const NO_MAP_BYTES: usize = 256;
+
 /// How often the filter of a segment lets an oid pass that the segment does not hold.
 const FILTER_FALSE_POSITIVES: f64 = 1e-4;
 
@@ -44,7 +47,8 @@ pub struct OidResolverCache {
 struct ResolverEntry {
     /// `None` once the index had to make room.
     resolver: Option<Arc<OidPositionResolver>>,
-    filter: BloomFilter,
+    /// `None`: the segment has no usable id map, so nothing rules an id out of it.
+    filter: Option<BloomFilter>,
     /// Tick of the last `get`/`put` touch (recency for eviction). Atomic so a
     /// hit updates it under the shard READ lock.
     last_hit: AtomicU64,
@@ -59,14 +63,18 @@ impl ResolverEntry {
         }
         Self {
             resolver: Some(resolver),
-            filter,
+            filter: Some(filter),
             last_hit: AtomicU64::new(tick),
         }
     }
 
     fn bytes(&self) -> usize {
         let index = self.resolver.as_ref().map_or(0, |r| r.memory_bytes());
-        index + self.filter.memory_bytes()
+        let filter = self
+            .filter
+            .as_ref()
+            .map_or(NO_MAP_BYTES, BloomFilter::memory_bytes);
+        index + filter
     }
 }
 
@@ -122,9 +130,34 @@ impl OidResolverCache {
         shard.is_ok_and(|shard| {
             shard.get(path).is_some_and(|entry| {
                 entry.last_hit.store(self.next_tick(), Ordering::Relaxed);
-                !entry.filter.contains(oid)
+                entry
+                    .filter
+                    .as_ref()
+                    .is_some_and(|filter| !filter.contains(oid))
             })
         })
+    }
+
+    /// Whether the segment is remembered to have no usable id map.
+    pub fn is_without_map(&self, path: &str) -> bool {
+        let shard = self.shard_for(path).read();
+        shard.is_ok_and(|shard| {
+            shard.get(path).is_some_and(|entry| {
+                entry.last_hit.store(self.next_tick(), Ordering::Relaxed);
+                entry.filter.is_none()
+            })
+        })
+    }
+
+    /// Remember that the segment has no usable id map. [`invalidate`](Self::invalidate)
+    /// forgets it as it forgets a resolver.
+    pub fn put_without_map(&self, path: String) {
+        let entry = ResolverEntry {
+            resolver: None,
+            filter: None,
+            last_hit: AtomicU64::new(self.next_tick()),
+        };
+        self.insert(path, entry, 0);
     }
 
     /// Resident bytes currently held.
@@ -160,6 +193,11 @@ impl OidResolverCache {
     pub fn put(&self, path: String, resolver: Arc<OidPositionResolver>) {
         let index_bytes = resolver.memory_bytes();
         let entry = ResolverEntry::new(resolver, self.next_tick());
+        self.insert(path, entry, index_bytes);
+    }
+
+    /// `own_index` is what the entry may take beyond the budget.
+    fn insert(&self, path: String, entry: ResolverEntry, own_index: usize) {
         {
             let Some(mut shard) = self.shard_for(&path).write().ok() else {
                 return; // poisoned — best-effort cache, skip
@@ -170,7 +208,7 @@ impl OidResolverCache {
             }
         }
         while self.bytes_used() > self.byte_budget && self.drop_an_index(&path) {}
-        let limit = self.byte_budget.saturating_add(index_bytes);
+        let limit = self.byte_budget.saturating_add(own_index);
         while self.bytes_used() > limit && self.drop_a_filter(&path) {}
     }
 
