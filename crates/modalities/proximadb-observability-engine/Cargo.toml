@@ -28,15 +28,12 @@ proximadb-proto.workspace = true
 # These are root-only deps (not yet in workspace.dependencies) — declared
 # explicitly with the same version specs as the root crate so cargo unifies
 # them. A future chore can promote them to workspace.dependencies.
-crossbeam = "0.8"
 chrono-tz = "0.10"
 prometheus = "0.14"
 tantivy = "0.27"
 # Alerting notification channels (email + webhook) — root-only deps, same specs.
 lettre = "0.11"
 reqwest.workspace = true
-# Ingester worker sizing — root-only dep, same spec.
-num_cpus = "1.16"
 # Foundation types — the pure observability modules are foundation-clean
 # (they name data_model/kernel/records/tenant types, not proto messages and
 # not root storage/query/services).

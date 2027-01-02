@@ -4145,6 +4145,7 @@ jobs:
               --test drop_removes_the_log_e2e \
               --test embedded_checkpoint_restore \
               --test embedded_flush_recovery \
+              --test embedded_open_memory \
               --test embedded_port_free \
               --test embedded_trace_service \
               --test embedded_unflushed_rows_e2e \

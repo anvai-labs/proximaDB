@@ -1147,7 +1147,7 @@ graph TB
 
 === Observability Layer (src/observability)
 
-Legend: ingestion/ (http/otlp/syslog/cef_leef/ocsf/fluent adapters, parser.rs, buffer.rs),
+Legend: ingestion/ (http/otlp/syslog/cef_leef/ocsf/fluent adapters, parser.rs),
 query/ (logs.rs, metrics.rs, promql.rs, traces.rs, tantivy_log_index.rs), storage/ (partitioned.rs,
 metrics.rs, traces.rs, rollup_persistence.rs), alerting/ (engine/rules/notifications/escalation/
 history/persistence), trace_* (batcher/digest/fingerprint/retention/sampling), audit/schema_audit.rs,
@@ -1159,7 +1159,6 @@ metering_event.rs, rank_metrics.rs, route_explain.rs, tenant_label.rs.
 graph TB
   subgraph Ingest["Ingestion (ingestion/)"]
     AD["http/otlp/syslog/cef_leef/ocsf/fluent adapters"]
-    BUF["RingBuffer (buffer.rs)"]
     PAR["LogParser (parser.rs)"]
   end
   ING["ObservabilityIngester"]
@@ -1181,7 +1180,7 @@ graph TB
     NOT["NotificationManager (webhook/Slack/PagerDuty)"]
     ESC["escalation + history + persistence"]
   end
-  AD --> BUF --> PAR --> ING
+  AD --> PAR --> ING
   ING --> PART & MET & TRC
   PART & MET & TRC --> WAL
   ROL --> MET

@@ -51,6 +51,10 @@ start again. The flag is gone: the log takes the v2 record form for a batch that
 A server from before this change cannot read unflushed fp16 batches: flush before going back to one. The embedded
 library's `save_delta` takes such rows, and `load_delta` reads what `save_delta` writes.
 
+**Fixed (memory at start):** every server and every embedded database allocated 1.7 GB for a queue of logs and metrics that
+nothing filled. The queue is gone, and with it the public `RingBuffer`, `BufferedEvent` and `IngestionStats` of
+`proximadb-observability-engine`. Logs and metrics were never written through it.
+
 **Fixed (writes beside `ALTER TABLE`):** a record written over REST, gRPC or Arrow Flight while an `ALTER TABLE` added a
 column, or purged a dropped one, could be acknowledged and then overwritten with the older row. Such a write now waits for
 the statement. It waits as long as the statement takes to rewrite the rows, and the statement waits, with no bound, for

@@ -392,7 +392,6 @@
     "RestoreResult": 1,
     "RetentionPolicy": 3,
     "RetryPolicy": 1,
-    "RingBuffer": 1,
     "RiskLevel": 1,
     "RollbackConfig": 1,
     "ScalarPredicate": 1,
