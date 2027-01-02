@@ -4,6 +4,13 @@ All notable changes to ProximaDB will be documented in this file.
 
 ## [Unreleased]
 
+**Fixed (a server killed during a write did not start again):** on a local disk a batch file of
+the write-ahead log was created under its name before its bytes were written. A server killed in
+between left a cut file, and every later start stopped on it until an operator moved it. The file
+is now written and synced under a temporary name and appears whole; a start removes what a killed
+write left. A file cut by an earlier version is still moved by the operator
+(docs/04-operations/unreadable-wal.md).
+
 **Fixed (two servers, one log manifest):** the sample configuration kept the manifest of the WAL
 files at a fixed path in `/tmp`, so two servers started from it shared one, and a server could
 follow entries that named the other's files. The line is gone, and each data directory now keeps

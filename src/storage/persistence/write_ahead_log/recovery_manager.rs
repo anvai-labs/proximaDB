@@ -39,6 +39,8 @@ struct CollectionLog {
     manifest_entries:
         Vec<crate::storage::persistence::write_ahead_log::manifest::GlobalManifestEntry>,
     files: Vec<WalFileInfo>,
+    /// The folders that were listed, as bases.
+    bases: Vec<String>,
 }
 
 /// Manager for WAL recovery operations
@@ -533,6 +535,7 @@ impl RecoveryManager {
             collection,
             manifest_entries,
             files,
+            bases: candidate_bases,
         })
     }
 
@@ -579,7 +582,18 @@ impl RecoveryManager {
             collection,
             manifest_entries,
             files: listed,
+            bases,
         } = Self::collection_log(wal_context, collection_id, &disk_manager, local_wal_dir).await?;
+        // A killed write left no batch file, only its staged bytes; nobody was answered.
+        for base in bases {
+            if let Err(error) =
+                WriteAheadLogDiskManager::new(disk_manager.filesystem_factory().clone(), base)
+                    .remove_staged(collection_id)
+                    .await
+            {
+                warn!("{error:#}");
+            }
+        }
         if listed.is_empty() {
             return Ok((0, 0));
         }
@@ -604,7 +618,7 @@ impl RecoveryManager {
                     .map(|name| (name.to_string(), entry))
             })
             .collect();
-        // Every file is read before anything is changed: a file that cannot be read stops
+        // Every log file is read before any is changed: a file that cannot be read stops
         // the start, and the collection must then be as it was.
         let mut replay = Vec::with_capacity(listed.len());
         let mut finished = Vec::new();
@@ -1934,6 +1948,44 @@ mod tests {
         let after: Vec<_> = read().into_iter().map(|file| file.ok()).collect();
         assert!(before == after, "a file of the collection was changed");
         assert!(flushes.lock().await.is_empty(), "nothing was flushed");
+    }
+
+    /// What a killed write left staged is removed at a start, and the rows are there.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_start_removes_what_a_killed_write_left_staged() {
+        let (disk_manager, _flush_coordinator, recovery_manager, temp_dir) =
+            create_test_managers().await;
+        open_manifest_of(&recovery_manager, &temp_dir).await;
+        let collection_id = "42641";
+        let (engine, _flushes) = create_mock_storage_engine(None);
+        recovery_manager
+            .register_storage_engine(collection_id, engine)
+            .await
+            .expect("an engine");
+        let format = SerializationFormat::ProtocolBuffers;
+        let data = SerializerFactory::create(format)
+            .serialize_batch(&[create_test_vector("kept")])
+            .expect("a batch");
+        let file = disk_manager
+            .write_batch(collection_id, &BatchId::new(), &data, format, 1)
+            .await
+            .expect("a WAL file");
+        let folder = std::path::Path::new(file.file_url.trim_start_matches("file://"))
+            .parent()
+            .expect("the log folder")
+            .join("___temp");
+        std::fs::create_dir_all(&folder).expect("a staging folder");
+        let left = folder.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&left, "cut").expect("a leftover");
+
+        let recovered = recovery_manager
+            .recover_collection(collection_id)
+            .await
+            .expect("recover");
+
+        assert!(!left.exists(), "the leftover is still there");
+        assert_eq!(recovered.total_vectors_recovered, 1);
     }
 
     /// A log that was read and whose rows cannot be written is not a damaged log: the error

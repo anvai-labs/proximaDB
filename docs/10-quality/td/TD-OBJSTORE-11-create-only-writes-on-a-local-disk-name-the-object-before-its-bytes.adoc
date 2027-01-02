@@ -18,18 +18,24 @@ On an object store a create-only write appears whole or not at all. On a local d
 full in between leaves an empty or cut object under its final name.
 
 `temp_path` in the write options asks for a staged write. The metadata write strategy sets it for
-the WAL batch files and the manifest segments, and the local filesystem does not read it here.
+the manifest segments, and the local filesystem does not read it here.
+
+The WAL batch files no longer use this path: they are staged and linked into place
+(`LocalFileSystem::create_whole`, 0.8.1).
+Cost per batch write: a check of the staging folder, an open, a link and an unlink; no further sync.
+Measured end to end on macOS (release server, `sync_mode` `PerBatch`, single-record inserts, medians
+of six alternating rounds): one sender p50 15.4 to 23.5 ms; 64 senders 814 to 840 ms, within the
+spread between rounds. A bare probe of the file operations adds 2 to 3 ms there; the rest is not
+explained. Not measured on Linux end to end.
 
 == Callers, by reading; none run
 
-* WAL batch files: a cut file stops the next start (TD-WAL-7's rule) until it is moved aside.
-  Its write was not acknowledged, but every collection is unavailable meanwhile.
 * Manifest segments, relational spill files and markers, the SST flush's recovery publication, the
   centroid directory: what a cut object does at the next start or retry is not yet read.
 
-The manifest owner id does not use this path (`LocalFileSystem::create_whole`).
+The manifest owner id and the WAL batch files do not use this path.
 
 == Wanted
 
 First, for each caller, what a cut final name does. Then create-only writes on a local disk
-publish a staged, synced file, as `create_whole` does, and a kill test shows it for the WAL batch.
+publish a staged, synced file, as `create_whole` does, and a kill test shows it for each.
