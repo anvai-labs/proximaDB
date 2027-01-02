@@ -11,6 +11,8 @@ later lookups ask only the segments that hold the id. The maps are cached (`PROX
 default, about a million ids by arithmetic); beyond that a segment's filter stays, so a segment without the id still
 costs nothing, and a segment with it costs two requests more (TD-SST-3).
 
+
+
 **Fixed (a server killed during a write did not start again):** on a local disk a batch file of
 the write-ahead log was created under its name before its bytes were written. A server killed in
 between left a cut file, and every later start stopped on it until an operator moved it. The file
