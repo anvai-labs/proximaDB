@@ -22,6 +22,11 @@ the manifest segments, and the local filesystem does not read it here.
 
 The WAL batch files no longer use this path: they are staged and linked into place
 (`LocalFileSystem::create_whole`, 0.8.1).
+Cost per batch write: a check of the staging folder, an open, a link and an unlink; no further sync.
+Measured end to end on macOS (release server, `sync_mode` `PerBatch`, single-record inserts, medians
+of six alternating rounds): one sender p50 15.4 to 23.5 ms; 64 senders 814 to 840 ms, within the
+spread between rounds. A bare probe of the file operations adds 2 to 3 ms there; the rest is not
+explained. Not measured on Linux end to end.
 
 == Callers, by reading; none run
 
