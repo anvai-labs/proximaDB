@@ -9,13 +9,13 @@ This directory contains comprehensive tests for all embedding providers in the P
 - Tests provider interfaces and configurations
 - Tests SimulatedEmbeddingProvider (no external dependencies)
 - Tests EmbeddingProviderFactory
-- **27 tests** - All can run without downloading models
+- All can run without downloading models
 
 ### `test_real_embedding_providers.py`
 **Real model tests** - Requires model downloads
 - Tests actual embedding models from HuggingFace
 - Tests all 5 provider implementations (gte-Qwen, SFR, BGE, E5, Sentence-Transformers)
-- **50+ tests** covering:
+- Covering:
   - Model initialization
   - Embedding generation
   - Query vs document embeddings
@@ -199,7 +199,7 @@ Models are cached in `~/.cache/huggingface/` and load much faster:
 
 ### Check Model Availability
 ```python
-from proximadb.embedding_providers import BGEEmbeddingProvider, EmbeddingConfig
+from proximadb_sdk.embedding_providers import BGEEmbeddingProvider, EmbeddingConfig
 
 config = EmbeddingConfig(model_name="BAAI/bge-small-en-v1.5", dimension=384)
 provider = BGEEmbeddingProvider(config)
@@ -224,7 +224,8 @@ print('Model loaded successfully')
 ### Test Individual Functions
 ```python
 import pytest
-from proximadb.embedding_providers import BGEEmbeddingProvider, EmbeddingConfig
+import numpy as np
+from proximadb_sdk.embedding_providers import BGEEmbeddingProvider, EmbeddingConfig
 
 config = EmbeddingConfig(model_name="BAAI/bge-small-en-v1.5", dimension=384, normalize=True)
 provider = BGEEmbeddingProvider(config)
@@ -241,7 +242,7 @@ print(f"Norms: {np.linalg.norm(embeddings, axis=1)}")
 
 When adding new providers:
 
-1. Add provider implementation in `src/proximadb/embedding_providers/`
+1. Add provider implementation in `src/proximadb_sdk/embedding_providers/`
 2. Register in `factory.py`
 3. Export in `__init__.py`
 4. Add tests to `test_real_embedding_providers.py`:

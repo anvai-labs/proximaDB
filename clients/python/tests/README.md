@@ -22,7 +22,7 @@ Setup
 - Install dependencies before running tests:
   - `cd clients/python && pip install -e .[dev] && pip install sentence-transformers`
 - Run tests:
-  - `pytest -q clients/python/tests`
+  - `pytest -q tests` (from `clients/python`)
 
 Notes
 - Some compression tests intentionally keep sparse Gaussian noise to simulate data shapes. Embedding helpers are used for query and dense sets where appropriate.

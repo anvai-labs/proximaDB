@@ -9,7 +9,7 @@ ProximaDB Embedded provides direct in-process access to ProximaDB's Rust service
 - **No Local Port Required**: Direct in-process calls into shared Rust services and facades
 - **Multi-Disk Support**: Configure multiple storage locations with weighted distribution
 - **SIMD Acceleration**: Automatic AVX2/NEON vector operation optimization
-- **Full Persistence**: Write-ahead logging with configurable sync modes
+- **Full Persistence**: Write-ahead logging (batch sync)
 - **NumPy Integration**: Fast NumPy ingestion paths that avoid Python list conversion
 - **Context Manager**: Automatic resource cleanup
 
@@ -37,16 +37,8 @@ pip install proximadb_embedded
 Requires Rust toolchain and maturin:
 
 ```bash
-# Install maturin
-/Users/vijaysingh/code/.venv/bin/python -m pip install maturin
-
-# Build and install
-cd clients/python-embedded
-# Build from the REPO ROOT — its pyproject.toml points maturin at the
-# binding crate (crates/binding/proximadb-embedded). The old command here
-# passed `--features python,pylib`; `pylib` no longer exists and the build
-# could never work (#1675).
-cd ../.. && maturin develop --release --features python
+pip install maturin
+maturin develop --release --features python   # from the repository root
 ```
 
 Canonical import:
@@ -108,7 +100,6 @@ ProximaDB(
     cache_size_mb=512,        # Cache size in MB
     default_engine="sst",     # Storage engine type
     enable_wal=True,          # Enable write-ahead logging
-    wal_sync_mode="batch",    # WAL sync: "immediate", "batch", "async"
 )
 ```
 
@@ -119,7 +110,7 @@ ProximaDB(
 - `get_collection(name)` - Get collection info
 - `list_collections()` - List all collections
 - `insert(collection, ids, vectors, metadata=None)` - Insert vectors
-- `search(collection, query, top_k=10, filter=None)` - Search for similar vectors
+- `search(collection, query, top_k=10, filter=None, search_mode=None)` - Search for similar vectors
 - `flush()` - Flush pending writes to disk
 - `stats()` - Get storage statistics
 
@@ -137,13 +128,14 @@ DiskConfig(
 
 ### Storage Engines
 
-ProximaDB supports multiple storage engines optimized for different workloads:
+Use `sst`. The tiers are those of the
+[support contract](https://github.com/anvai-labs/proximaDB/blob/develop/docs/SUPPORTED_SURFACE.adoc).
 
-| Engine | Best For | Characteristics |
+| Engine | For | Tier |
 |--------|----------|-----------------|
-| `sst` | OLTP, real-time | Hybrid columnar, fast queries (default) |
-| `nova` | Mixed workloads, analytics | Hybrid quantized, columnar |
-| `helix` | High-dimensional | PCA + Hilbert clustering |
+| `sst` | Everything; the default | Supported |
+| `nova` | Experiments only | Experimental |
+| `helix` | Experiments only | Experimental |
 
 ## Multi-Disk Configuration
 
@@ -165,9 +157,7 @@ db = ProximaDB(
 )
 ```
 
-Data is distributed based on weights:
-- NVMe disks (weight=3 each) get 75% of data
-- HDD (weight=1) gets 25% of data
+A weight is a share of the sum: here 3 of 7 for each NVMe disk and 1 of 7 for the HDD.
 
 ## Context Manager
 
@@ -182,11 +172,9 @@ with ProximaDB(data_dirs="./data") as db:
 
 ## Performance Tips
 
-1. **Use NumPy arrays**: Pass `np.float32` arrays directly for zero-copy transfer
+1. **Use NumPy arrays**: `db.insert_numpy(...)` takes a `np.float32` array without building Python lists
 2. **Batch inserts**: Insert vectors in batches of 1000-10000 for best throughput
-3. **Choose the right engine**: Use `sst` for real-time, `nova` for analytics/mixed workloads (`viper` was REMOVED — ADR-093)
-4. **Enable batch WAL**: Use `wal_sync_mode="batch"` for better write throughput
-5. **Size cache appropriately**: Larger cache = better read performance
+3. **Size cache appropriately**: Larger cache = better read performance
 
 ## Comparison with Client SDK
 
@@ -195,8 +183,8 @@ with ProximaDB(data_dirs="./data") as db:
 | Hot path | Direct PyO3 service calls | REST/gRPC/Arrow Flight/pgwire |
 | Network overhead | None | Protocol dependent |
 | Deployment | In-process | Separate server |
-| Scaling | Single node | Multi-node |
-| Use case | Local apps, agents, notebooks, embedded runtimes | Distributed systems and external clients |
+| Scaling | One process | One server; distributed mode is Experimental |
+| Use case | Local apps, agents, notebooks, embedded runtimes | Several applications on one database |
 
 ## License
 

@@ -30,7 +30,7 @@ pipelines between them. ProximaDB's approach:
   and time series are projections of it, not copies.
 * **Standard outside, co-designed inside.** Clients speak pgwire, REST, gRPC or Arrow Flight.
   Inside, storage format, cache, engine and network are optimised together against the cost that
-  dominates in the cloud: **object-store round trips and egress**, not CPU
+  a trace of the query shows: object-store requests, bytes moved or processor time
   (link:docs/12-design/CODESIGN_DIMENSIONAL_ARCHITECTURE_2026_06_19.adoc[co-design architecture]).
 * **The engine routes; the client does not choose.** One SQL statement goes to the engine that
   fits it.
@@ -110,7 +110,7 @@ transactions over pgwire work today at Beta._
 
 | PostgreSQL wire (pgwire)
 | Beta
-| ANSI SQL for psql and other simple-query clients (extended-protocol drivers fail on many queries today: asyncpg on relational SELECTs, psycopg 3 on parameterized and repeated queries; JDBC untested; TD-PGEXT-1), SCRAM-SHA-256 auth; `ORDER BY embedding <-> '<literal>'::vector LIMIT k` over REST-created collections (Beta). Tables with a `VECTOR(n)` column are searched the same way, and the distance can be projected; `vector_search()` is roadmap gate G2 work (TD-XMODAL-4). `BEGIN` / `COMMIT` / `ROLLBACK` run per ADR-018 P2.D. COMMIT is all-or-nothing (one WAL group frame, ADR-095) with no setting, and a transaction reads its own writes; releases up to v0.8.0 need the opt-in `[oltp] atomic_commit` for the first and do not have the second _(superseded 2026-12-25, ADR-105 §3.2 R4)_. Savepoints and DDL inside a transaction return `0A000`. OLTP parity is planned in link:docs/12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095].
+| SQL for psql and other simple-query clients (drivers that prepare statements, such as asyncpg, psycopg 3 and JDBC, work for plain SELECTs; some shapes, a join among them, are not described to the driver yet: TD-PGEXT-1, link:scripts/pgwire_drivers/README.md[driver checks]), SCRAM-SHA-256 auth; `ORDER BY embedding <-> '<literal>'::vector LIMIT k` over REST-created collections (Beta). Tables with a `VECTOR(n)` column are searched the same way, and the distance can be projected; `vector_search()` is roadmap gate G2 work (TD-XMODAL-4). `BEGIN` / `COMMIT` / `ROLLBACK` run per ADR-018 P2.D. COMMIT is all-or-nothing (one WAL group frame, ADR-095) with no setting, and a transaction reads its own writes; releases up to v0.8.0 need the opt-in `[oltp] atomic_commit` for the first and do not have the second _(superseded 2026-12-25, ADR-105 §3.2 R4)_. Savepoints and DDL inside a transaction return `0A000`. OLTP parity is planned in link:docs/12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095].
 
 | SQL analytics (DataFusion over Parquet / Iceberg)
 | Beta
@@ -118,7 +118,7 @@ transactions over pgwire work today at Beta._
 
 | Federated SQL functions (`VECTOR_SEARCH`, `GRAPH_QUERY`, `DOCUMENT_QUERY`, `LOGS`, `METRICS`)
 | Beta
-| Through `POST /api/v2/unified/federated`. Only `VECTOR_SEARCH` and `DOCUMENT_QUERY` run; `VECTOR_SEARCH` repeats a collection's first result (TD-FEDVEC-1).
+| Through `POST /api/v2/unified/federated`. `VECTOR_SEARCH`, `DOCUMENT_QUERY` and `LOGS` run, with limits: `VECTOR_SEARCH` was seen to repeat a collection's first result (TD-FEDVEC-1); `LOGS` reads at most 1,000 rows of the last hour (TD-OBSSTORE-2).
 
 | Document, graph (ORION), observability, time series / events
 | Beta
@@ -385,8 +385,8 @@ SELECT * FROM VECTOR_SEARCH('products', '[0.1, 0.2, 0.3]', 10);
 SELECT * FROM DOCUMENT_QUERY('orders', 'status = "pending"');
 ----
 
-`GRAPH_QUERY`, `LOGS`, `METRICS` and cross-model joins through this endpoint do not work as
-documented today.
+`LOGS('namespace')` reads what the REST log API wrote, at most 1,000 rows of the last hour
+(TD-OBSSTORE-2). Do not rely on `GRAPH_QUERY`, `METRICS` or cross-model joins through this endpoint.
 
 ---
 
@@ -408,6 +408,7 @@ SQL editor (Monaco), graph explorer (Cytoscape.js), system metrics, dark/light t
 * link:docs/current/VISION.adoc[Vision]: the Context Database
 * link:docs/12-design/README.adoc[Architecture index] and
   link:docs/12-design/SYSTEM_MAP_2026_05_30.adoc[system map]
+* link:docs/architecture-diagrams/README.md[Architecture diagrams]: twelve drawings of the system as the code has it
 * link:docs/12-design/adr/README.adoc[Architecture decision records], including
   link:docs/12-design/adr/ADR-094-unified-storage-substrate-and-compute-seam.adoc[ADR-094 (storage substrate)] and
   link:docs/12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095 (Postgres-compatible OLTP)]

@@ -339,66 +339,30 @@ in-flight messages before the new owner picks up. Combined with the
 queue's `Consumer::nack` retry semantics, this gives at-least-once
 delivery with no cross-instance traffic in the steady state.
 
-## Phase 1B scope
+## What is in the crate
 
-| Layer | Status |
+| Part | Module |
 |---|---|
-| Memory tier — lock-free `ArrayQueue` per partition with soft/hard pressure | ✅ |
-| Producer / Consumer / QueueClient public API | ✅ |
-| `partition_for(tenant_id)` xxhash64-based routing | ✅ |
-| Topic auto-create on first send | ✅ |
-| Lazy mode (memory-only ack) | ✅ |
-| Disk tier — segment writer + group-commit fsync via `FilesystemFactory` | 🔜 |
-| Object tier — sealed-segment upload to `adls://` / `s3://` / `gcs://` | 🔜 |
-| Offset store — durable per-partition committed-offset metadata | 🔜 |
-| Recovery — startup replay from disk + object store | 🔜 |
-| Cross-process partition leases | 🔜 (currently in-process via DashMap) |
-| Strict-mode `fsync_at` is *guaranteed* (currently approximated) | 🔜 |
-| Embedding drainer wired to `embed-ingest` topic | 🔜 |
-| REST `/v2/documents?mode=async` rewires to `producer.send` | 🔜 |
+| Producer, consumer, topics, back-pressure | `producer.rs`, `consumer.rs`, `topic.rs`, `memory_tier.rs` |
+| Segments on disk, offsets, recovery, leases, reaping | `disk_tier.rs`, `offset_store.rs`, `recovery.rs`, `leases.rs`, `reaper.rs` |
+| Sealed segments on an object store | `object_tier.rs` |
 
-The first four columns ship as focused follow-up commits; each integration
-piece (drainer, REST async-mode rewire) lands after the disk tier is
-durable.
-
-## Test coverage
+The server starts the embedding drainer (`src/services/embedding_drainer.rs`) only when a queue root
+is configured; without one, asynchronous ingest is off.
 
 ```bash
-cargo test -p proximadb-queue
+cargo nextest run -p proximadb-queue
 ```
-
-19 tests, 0 failures:
-
-- **roundtrip (3)** — produce → consume → ack happy path; Lazy mode
-  receipt shape; partition determinism.
-- **inline topic (2)** — `partition_for` stability + distribution.
-- **edge cases (14)** — soft pressure at 75%; hard pressure at 95%; FIFO
-  within partition; concurrent producers (8 tasks × 32 sends);
-  `max_batch` cap; `poll` timeout returns empty; subscribe to unknown
-  partition errors cleanly; auto-create topic on first send; ack of
-  unknown message id is no-op; `partition_for` always in range; poll
-  without subscription returns promptly; second consumer in same group
-  sees remaining messages; `shutdown` is idempotent; handle creation is
-  cheap.
 
 ## Config
 
 ```toml
 [queue]
-root = "file:///var/lib/proximadb/queue"     # or adls://anvaiops/queue
-object_archive = "adls://anvaiops/queue-cold" # optional cold tier
-default_sync_mode = "strict"                  # or "lazy"
-
-[queue.topics.embed-ingest]
-partition_count = 16
-memory_capacity = 4096                        # entries per partition
-disk_rotation_size_mb = 16
-archive_after = "1h"
-max_attempts = 5                              # then → DLQ
-group_commit_max_wait = "5ms"
-group_commit_max_batch = 64
+root = "file:///var/lib/proximadb/queue"     # or adls://example/queue
+object_archive = "adls://example/queue-cold" # optional cold tier
+sync_mode = "strict"                          # or "lazy"
 ```
 
 Env-var overrides: `PROXIMADB_QUEUE_ROOT`, `PROXIMADB_QUEUE_OBJECT_ARCHIVE`,
-`PROXIMADB_QUEUE_SYNC_MODE`. Per-topic overrides via the config file or
-the runtime API only.
+`PROXIMADB_QUEUE_SYNC_MODE`. Per-topic settings are made through the
+crate's own API.

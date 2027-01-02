@@ -128,5 +128,45 @@ class ArchivedIdsResolve(unittest.TestCase):
         self.assertNotIn("TD-007", uniq.td_ids())
 
 
+class StaleDiagrams(unittest.TestCase):
+    sources = {"src/a.rs": "pub struct Alive;\n// fn Gone was here\n", "src/b/c.rs": ""}
+
+    def stale(self, code_line: str) -> list[str]:
+        text = f"## One\n```mermaid\nflowchart LR\n  A --> B\n```\n\n{code_line}\n\n## Two\n"
+        return cdr.stale_diagrams(text, set(self.sources), self.sources.__getitem__)
+
+    def test_files_folders_and_names_that_exist_pass(self) -> None:
+        self.assertEqual(self.stale("**Code:** `src/a.rs#Alive` · `src/a.rs` · `src/b`"), [])
+
+    def test_a_missing_file_or_name_is_reported(self) -> None:
+        self.assertEqual(
+            self.stale("**Code:** `src/a.rs#Gone` · `src/z.rs`"),
+            ["diagram 1: src/a.rs defines no Gone", "diagram 1: no file src/z.rs"],
+        )
+
+    def test_a_diagram_without_a_code_line_is_reported(self) -> None:
+        self.assertEqual(self.stale("Some text."), ["diagram 1 names no code"])
+
+    def test_a_reference_it_cannot_read_and_one_on_a_second_line_are_reported(self) -> None:
+        self.assertEqual(
+            self.stale("**Code:** `src/a.rs#Alive::new` ·\n`src/z.rs`"),
+            ["diagram 1: cannot read `src/a.rs#Alive::new`", "diagram 1: no file src/z.rs"],
+        )
+
+    def test_each_diagram_needs_its_own_code_line_and_a_closing_fence(self) -> None:
+        one = "```mermaid\nA\n```\n"
+        self.assertEqual(
+            cdr.stale_diagrams(one + one + "**Code:** `src/b`\n", set(self.sources), str),
+            ["diagram 1 names no code"],
+        )
+        self.assertEqual(
+            cdr.stale_diagrams("```mermaid\nA\n", set(), str), ["a diagram is not closed"]
+        )
+
+    def test_other_fences_are_diagrams_too(self) -> None:
+        for fence in ("~~~mermaid\nA\n~~~\n", "```mermaid \nA\n```\n"):
+            self.assertEqual(cdr.stale_diagrams(fence, set(), str), ["diagram 1 names no code"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,7 @@ NC='\033[0m' # No Color
 
 # Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 ENVIRONMENT="dev"
 REGION="${AWS_REGION:-us-east-1}"
 TF_DIR="${PROJECT_ROOT}/deploy/infrastructure/terraform/environments/${ENVIRONMENT}"

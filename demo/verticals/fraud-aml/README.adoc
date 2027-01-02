@@ -88,58 +88,6 @@ single Cypher `*1..4` query walks the *whole* ring — placement → the three m
 - **RAG** — semantic search over the case-note + sanctions corpus returns the matching SAR
   playbook.
 
-The demo embedding is a deterministic hash for portability; production uses a real embedder.
-The timeseries + graph endpoints require a ProximaDB built from the same code (they landed in
-#651). This demo also surfaced — and drove the fix for — two engine correctness gaps:
-per-collection timeseries isolation (partitions keyed by `(collection, time)`) and Cypher
-variable-length multi-hop traversal (`*1..N` now walks depth `1..N`, not just the first hop);
-see `TD-GRAPH-3`. The Docker steps above build exactly that engine.
-
-== Production wiring (ProximaDB SDK + the MCP surface)
-
-In production the four hops are ProximaDB operations behind the reference **MCP** copilot
-(the `search` / `stats` / `event` / `memory` tools). Sketch:
-
-[source,python]
-----
-from proximadb import ProximaDBClient
-from proximadb_sdk.integrations.graph_walk_client import GraphWalkClient
-
-client = ProximaDBClient(url="http://localhost:5678")
-
-# 1. TIMESERIES — transacted-amount stream per account; burst via bucket aggregate
-bursts = client.timeseries_aggregate(
-    "acct-007", metric="amount", aggregation="sum", bucket="30m")
-
-# 2. VECTOR — AML typology library; nearest known typology to the behaviour signature
-typology = client.search("aml_typologies", query_vector=behaviour_features, top_k=1)
-
-# 3. GRAPH — trace the laundering ring with a Cypher path query
-ring = client.graph_query(
-    "aml", "MATCH (a:Account {id:'acct-007'})-[:sent_to*1..4]->(x) RETURN x")
-
-# 4. RAG — semantic search over the case-note / sanctions corpus
-playbook = client.search("aml_casenotes", query_text="structuring smurfing", top_k=1)
-----
-
-Over the **MCP** transport it is the same, tool-shaped — the copilot calls `search`
-(steps 2 & 4), a graph query (step 3), and can persist the disposition with `event` /
-recall prior case context with `memory` (ADR-022):
-
-[source,jsonc]
-----
-// tools/call → search (case-note RAG)
-{ "name": "search", "arguments": { "collection_id": "aml_casenotes",
-                                   "query": "structuring smurfing", "k": 1 } }
-----
-
-== Why a governance layer
-
-The engine exposes the affordances; **a governance/control layer governs them**. Every copilot call is metered
-per tenant (KRU read/compute, KEU egress), entitlement-checked, and PII-redacted at the
-gateway — table stakes for a regulated FSI workload where transaction data can never leak
-across tenants. Governance is the product; the multi-modal engine is the moat.
-
 == Files
 
 [cols="1,3"]

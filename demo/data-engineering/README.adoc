@@ -18,7 +18,7 @@ gives together:
 
 toc::[]
 
-== Why this is the moat
+== Why it matters
 
 The copilot demos resolve a question by making N calls from the client and stitching the results
 together in application code — a client-side fan-out + join. That is the anti-pattern a warehouse

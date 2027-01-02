@@ -13,6 +13,11 @@ spine, ADR-098, 2026-11-19):
   per-file TD heading, no legacy ``TECHNICAL_DEBT.adoc`` row and no ADR file —
   a hallucinated id, a typo, or a pointer left behind by a renumbering.
 
+* **Diagrams of parts that are gone.** In ``docs/architecture-diagrams/`` every
+  Mermaid diagram is followed by a ``**Code:**`` line with the files (``path``) and
+  names (``path#Name``) it was drawn from. A missing line, file or name fails; there
+  is no baseline for these.
+
 The ratchet is PER FILE and bidirectional, like
 ``count_type_name_collisions.py``: ``--mode no-regression`` fails when any
 file's count rises above its baseline (a fix elsewhere cannot pay for a new
@@ -130,6 +135,46 @@ def broken_links(path: Path, text: str, files: set[str]) -> list[str]:
     return broken
 
 
+CODE_REF_RE = re.compile(r"([^`#\s]+)(?:#(\w+))?")
+MERMAID_OPEN_RE = re.compile(r"^[ \t]*(?:`{3,}|~{3,})[ \t]*mermaid\b", re.M)
+DIAGRAM_END_RE = re.compile(r"^(?:## |[ \t]*(?:`{3,}|~{3,})[ \t]*mermaid\b)", re.M)
+MERMAID_RE = re.compile(
+    r"^[ \t]*(`{3,}|~{3,})[ \t]*mermaid\b.*?^[ \t]*\1[ \t]*$", re.M | re.S
+)
+
+
+def stale_diagrams(text: str, files: set[str], read) -> list[str]:
+    """What is wrong with the `**Code:**` lines of the diagrams in `text`.
+
+    ``read(path)`` gives the content of a tracked file.
+    """
+    bad: list[str] = []
+    if len(MERMAID_OPEN_RE.findall(text)) != len(MERMAID_RE.findall(text)):
+        bad.append("a diagram is not closed")
+    for place, block in enumerate(MERMAID_RE.finditer(text), 1):
+        after = DIAGRAM_END_RE.split(text[block.end() :], maxsplit=1)[0]
+        code = re.search(r"^\*\*Code:\*\*(.*?)(?:\n\s*\n|\Z)", after, re.M | re.S)
+        refs = re.findall(r"`([^`]*)`", code.group(1)) if code else []
+        if not refs:
+            bad.append(f"diagram {place} names no code")
+        for ref in refs:
+            parsed = CODE_REF_RE.fullmatch(ref)
+            if parsed is None:
+                bad.append(f"diagram {place}: cannot read `{ref}`")
+                continue
+            path, name = parsed.groups()
+            if path not in files:
+                if name or not any(f.startswith(path.rstrip("/") + "/") for f in files):
+                    bad.append(f"diagram {place}: no file {path}")
+            elif name and not re.search(
+                rf"^[^/\n]*\b(?:struct|enum|trait|type|fn|const|mod)\s+{name}\b",
+                read(path),
+                re.M,
+            ):
+                bad.append(f"diagram {place}: {path} defines no {name}")
+    return bad
+
+
 def _adr_key(num: str) -> str:
     """`ADR-0053` and `ADR-053` name the same record: compare without leading zeros."""
     digits = num.rstrip("abcdefghijklmnopqrstuvwxyz")
@@ -195,6 +240,23 @@ def main() -> int:
     ap.add_argument("--mode", choices=("no-regression", "baseline", "report"), default="no-regression")
     ap.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
     args = ap.parse_args()
+
+    files = tracked_files()
+    stale = [
+        f"{path}: {what}"
+        for path in sorted(files)
+        if path.startswith("docs/architecture-diagrams/") and path.endswith(".md")
+        for what in stale_diagrams(
+            (ROOT / path).read_text(encoding="utf-8"),
+            files,
+            lambda f: (ROOT / f).read_text(encoding="utf-8", errors="replace"),
+        )
+    ]
+    if stale:
+        print("doc-references: diagrams that no longer match the code:", file=sys.stderr)
+        print("\n".join(f"  {line}" for line in stale), file=sys.stderr)
+        if args.mode != "report":
+            return 1
 
     links, ids = scan()
     current = {"links": counts(links), "ids": counts(ids)}

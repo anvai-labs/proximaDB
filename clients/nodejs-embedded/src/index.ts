@@ -5,7 +5,7 @@
  *
  * @example
  * ```typescript
- * import { connect, FilterBuilder } from "@proximadb/client";
+ * import { connect, StorageEngine } from "@anvailabs/proximadb-client";
  *
  * // Connect to ProximaDB
  * const client = connect("http://localhost:5678");

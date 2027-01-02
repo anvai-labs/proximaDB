@@ -7,8 +7,8 @@ This directory contains deployment configurations for ProximaDB across multiple 
 ```
 deploy/
 ├── docker/              # Docker and Docker Compose configurations
-│   ├── Dockerfile       # Multi-stage production build (~150MB)
-│   ├── Dockerfile.alpine # Ultra-minimal Alpine build (~80MB)
+│   ├── Dockerfile       # Multi-stage production build
+│   ├── Dockerfile.alpine # Ultra-minimal Alpine build
 │   ├── docker-compose.yml # Local development stack
 │   └── prometheus.yml   # Prometheus configuration
 ├── helm/
@@ -100,11 +100,7 @@ docker-compose --profile monitoring up -d
 ### Kubernetes with Helm
 
 ```bash
-# Add repository (when published)
-helm repo add proximadb https://charts.proximadb.io
-helm repo update
-
-# Or install from local chart
+# From the chart in this repository; no chart repository is published
 cd deploy/helm
 helm install proximadb ./proximadb \
   --namespace proximadb \
@@ -281,90 +277,42 @@ refuses the listener and the server exits 1. Tracked in
 
 ### Storage Engines
 
-| Engine | Best For | Performance |
-|--------|----------|-------------|
-| `sst` | Write-optimized, real-time | ~5ms (10K vectors) |
-| `helix` | Locality-optimized | ~13ms |
-| `nova` | Progressive columnar | ~100ms |
+| Engine | Tier |
+|--------|------|
+| `sst` | Supported; the default |
+| `helix`, `nova` | Experimental; see the [support contract](../docs/SUPPORTED_SURFACE.adoc) |
 
 `swift` (#2764) and `raptor` (ADR-105 D3 / TD-152) were removed; a server rejects their wire values.
 
 ## Production Recommendations
 
-### Resource Sizing
+### One server
 
-| Workload | CPU | Memory | Storage |
-|----------|-----|--------|---------|
-| Small (<100K vectors) | 2 cores | 4GB | 50GB SSD |
-| Medium (<1M vectors) | 4 cores | 16GB | 200GB SSD |
-| Large (<10M vectors) | 8 cores | 32GB | 500GB NVMe |
-| XLarge (>10M vectors) | 16+ cores | 64GB+ | 1TB+ NVMe |
+Run one replica (`replicaCount: 1`, the default). Only one server may write a table; distributed mode
+is Experimental ([support contract](../docs/SUPPORTED_SURFACE.adoc)). Do not turn on `autoscaling`.
 
-### High Availability
-
-For production deployments:
-
-```yaml
-# Helm values for HA
-replicaCount: 3
-
-podDisruptionBudget:
-  enabled: true
-  minAvailable: 2
-
-autoscaling:
-  enabled: true
-  minReplicas: 3
-  maxReplicas: 10
-  targetCPU: 70
-  targetMemory: 80
-
-persistence:
-  storageClass: "gp3"  # AWS
-  size: 200Gi
-
-resources:
-  requests:
-    cpu: 2000m
-    memory: 8Gi
-  limits:
-    cpu: 4000m
-    memory: 16Gi
-```
+The data volume must persist in every mode (`persistence.enabled: true`): it holds the log of SQL and
+document tables also when vectors go to an object store. Size processors, memory and disk by a test
+with your own data; no measured sizing table exists.
 
 ### Security
 
-1. **Network Policies**: Enable in Helm values
-2. **Pod Security**: Runs as non-root by default
-3. **Secrets**: Use Kubernetes secrets for sensitive config
-4. **TLS**: Configure ingress with TLS certificates
-5. **RBAC**: Service account with minimal permissions
+1. **Pod Security**: Runs as non-root by default
+2. **Secrets**: Use Kubernetes secrets for sensitive config
+3. **TLS**: Configure ingress with TLS certificates
+4. **RBAC**: Service account with minimal permissions
 
 ### Monitoring
 
 Enable ServiceMonitor for Prometheus:
 
 ```yaml
-serviceMonitor:
-  enabled: true
-  interval: 15s
-  labels:
-    release: prometheus
+metrics:
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: prometheus
 ```
-
-## Marketplace Deployments
-
-### AWS Marketplace
-
-Coming soon - EKS add-on and AMI offerings.
-
-### Azure Marketplace
-
-Coming soon - AKS extension and VM offerings.
-
-### GCP Marketplace
-
-Coming soon - GKE application and VM offerings.
 
 ## Troubleshooting
 

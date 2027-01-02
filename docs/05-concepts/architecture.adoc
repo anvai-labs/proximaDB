@@ -73,7 +73,7 @@ flowchart TB
   `TenantContext` to every I/O boundary; every object key is built by `DrPathBuilder` under
   `data/{tenant}/{namespace}/…`.
 * **Co-designed for object storage.** Format, cache, engine and network are tuned together against
-  object-store round trips and egress, measured per query.
+  the cost that a trace of the query shows: requests, bytes or processor time.
 
 == Write path
 
@@ -87,21 +87,18 @@ sequenceDiagram
   participant MEM as Memtable
   participant OBJ as Object storage
   C->>API: INSERT / UPDATE / DELETE (or COMMIT)
-  API->>WAL: append (one group frame per commit when atomic commit is on)
+  API->>WAL: append (one frame per commit)
   WAL-->>API: durable
-  API->>MEM: apply
+  API->>MEM: apply (collections with vectors: before the log)
   API-->>C: acknowledge
   MEM->>OBJ: flush to Parquet / PAX segments (async)
 ----
 
 A write is acknowledged after the WAL append completes under the configured sync mode (per-write
-fsync gives the durable-on-acknowledge guarantee). A delete is a tombstone meant to supersede the
-live version on every read surface until compaction removes both; one known gap remains open
-(TD-MEMTABLE-MVCC-1: the in-memory version order is not total). With the
-`[oltp] atomic_commit` gate on, a transaction commits as one checksummed WAL frame
+fsync gives the durable-on-acknowledge guarantee). A delete is a tombstone that supersedes the live
+version on every read surface until compaction removes both. A
+pgwire transaction commits as one checksummed WAL frame
 (link:../12-design/adr/ADR-095-postgres-compatible-oltp-on-object-storage.adoc[ADR-095]).
-_Superseded 2026-12-24 (ADR-105 §3.2 R4): no gate is needed. Every pgwire transaction, explicit or
-implicit, commits as one frame, whatever `[oltp] atomic_commit` says._
 
 == Query path
 
@@ -129,11 +126,11 @@ surface table in link:../SUPPORTED_SURFACE.adoc[SUPPORTED_SURFACE.adoc].
 * link:../12-design/SYSTEM_MAP_2026_05_30.adoc[System Map] — crates, modules, write and read paths
   in depth.
 * link:storage-engines.adoc[Storage engines] — which vector engine to use and why.
-* link:../architecture-diagrams/README.md[Architecture diagrams] — per-subsystem drill-downs.
+* link:../architecture-diagrams/README.md[Architecture diagrams] — twelve drawings, each with the code it was drawn from.
 * link:../current/VISION.adoc[Vision] and
   link:../current/ROADMAP.adoc[Roadmap] — where it is going and in what order.
 
 '''
-_Last Updated_: 2026-10-17 — rewritten for ADR-096. Removed: the "8-model" target, the phase and
+_Last Updated_: 2027-01-01; rewritten for ADR-096 on 2026-10-17. Removed: the "8-model" target, the phase and
 stability tables (status belongs to the support contract), "pgwire is experimental" and the
 VIPER-as-supported engine list. Earlier text is in git history.

@@ -14,7 +14,7 @@ For up-to-date REST/Graph endpoints and example requests, refer to:
 [WARNING]
 ====
 **Engine inventory out of date (reviewed 2026-12-22, ADR-105).** This page describes six storage
-engines. Today SST is the only Supported engine, NOVA, HELIX and RAPTOR are experimental,
+engines. Today SST is the only Supported engine, NOVA and HELIX are experimental, RAPTOR was removed on 2026-12-30 (#2863),
 and VIPER and SWIFT are removed. The authoritative inventory is the Storage Engine Matrix in
 link:../../SUPPORTED_SURFACE.adoc[the support contract]; read the sections below as design history
 for the removed engines.
@@ -570,7 +570,7 @@ pub struct MatrixTrinityLayout {
 
 === Design Characteristics (RAPTOR — Experimental)
 
-NOTE: RAPTOR is Experimental and feature-gated behind `experimental-engines`; no measured figures are published in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
+NOTE: RAPTOR was removed (#2863); this section is history. No measured figures are published in `docs/_internal/roadmap/BENCHMARK_EVIDENCE.toml`.
 
 * **Matrix Trinity structure**: Precomputed centroid-to-centroid (K²), vector-to-centroid (P×K), and intra-rowgroup (P²) distance tables trade storage/build cost for direct distance lookup.
 * **Parallelism**: Independent centroid and rowgroup scoring enables parallel execution across partitions.
