@@ -644,14 +644,14 @@ fn a_count_of_different_rows_is_refused() {
 /// What goes to an engine's own planner: a text that the lowering declines or never sees.
 #[test]
 fn a_text_for_an_engines_own_planner_is_checked_too() {
-    let state = |sql: &str| match refuse_for_engine_planner(sql) {
+    let state = |sql: &str| match refuse_for_engine_planner(sql, false) {
         Err(FrontendError::Refused { sqlstate, .. }) => Some(sqlstate),
         _ => None,
     };
     let with = "WITH c AS (SELECT 1) ";
     for (sql, refused) in [
-        ("SELECT count(b.*) FROM a LEFT JOIN b USING (id)", true),
-        ("SELECT count(a.*) FROM a LEFT JOIN b USING (id)", true),
+        ("SELECT count(b.*) FROM a LEFT JOIN b ON a.id = b.id", true),
+        ("SELECT count(a.*) FROM a LEFT JOIN b ON a.id = b.id", true),
         (
             "SELECT count(b.*) FROM a LEFT JOIN (b JOIN p ON true) ON true",
             true,
@@ -661,33 +661,36 @@ fn a_text_for_an_engines_own_planner_is_checked_too() {
             true,
         ),
         (
-            "SELECT a.k FROM a LEFT JOIN b USING (id) GROUP BY a.k ORDER BY count(b.*)",
+            "SELECT a.k FROM a LEFT JOIN b ON a.id = b.id GROUP BY a.k ORDER BY count(b.*)",
             true,
         ),
         (
-            "SELECT 1 UNION ALL SELECT count(b.*) FROM a RIGHT JOIN b USING (id)",
+            "SELECT 1 UNION ALL SELECT count(b.*) FROM a RIGHT JOIN b ON a.id = b.id",
             true,
         ),
         (
-            "SELECT id FROM (SELECT count(b.*) AS id FROM a LEFT JOIN b USING (id)) AS t",
+            "SELECT id FROM (SELECT count(b.*) AS id FROM a LEFT JOIN b ON a.id = b.id) AS t",
             true,
         ),
-        ("SELECT count(b.*) FROM a JOIN b USING (id)", false),
+        ("SELECT count(b.*) FROM a JOIN b ON a.id = b.id", false),
         (
-            "SELECT count(b.id), count(*) FROM a LEFT JOIN b USING (id)",
+            "SELECT count(b.id), count(*) FROM a LEFT JOIN b ON a.id = b.id",
             false,
         ),
         (
-            "SELECT count(t.*) FROM (SELECT b.id FROM a LEFT JOIN b USING (id)) AS t",
+            "SELECT count(t.*) FROM (SELECT b.id FROM a LEFT JOIN b ON a.id = b.id) AS t",
             false,
         ),
         (
-            "SELECT (SELECT count(p.*) FROM p) FROM a LEFT JOIN b USING (id)",
+            "SELECT (SELECT count(p.*) FROM p) FROM a LEFT JOIN b ON a.id = b.id",
             false,
         ),
-        ("SELECT \"count\"(b.*) FROM a LEFT JOIN b USING (id)", true),
         (
-            "SELECT pg_catalog.count(b.*) FROM a LEFT JOIN b USING (id)",
+            "SELECT \"count\"(b.*) FROM a LEFT JOIN b ON a.id = b.id",
+            true,
+        ),
+        (
+            "SELECT pg_catalog.count(b.*) FROM a LEFT JOIN b ON a.id = b.id",
             true,
         ),
         ("SELECT count(DISTINCT b.*) FROM b", true),
@@ -759,4 +762,199 @@ fn a_counted_entry_is_found_by_its_schema() {
         };
         assert_eq!(refused, state, "{sql}: {lowered:?}");
     }
+}
+
+/// What `select` lists: each output's name and the expression behind it.
+fn listed(sql: &str) -> Vec<(String, Expr)> {
+    match lowered(sql) {
+        Ok(LogicalNode::Project { outputs, .. }) => {
+            outputs.into_iter().map(|o| (o.name, o.expr)).collect()
+        }
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+#[test]
+fn a_star_lists_a_merged_column_once_and_first() {
+    for (sql, names) in [
+        ("SELECT * FROM a JOIN b USING (id)", "id k n k name"),
+        ("SELECT * FROM b RIGHT JOIN a USING (k)", "k id name id n"),
+        ("SELECT * FROM a JOIN b USING (k, id)", "k id n name"),
+        ("SELECT * FROM a NATURAL JOIN b", "id k n name"),
+        ("SELECT * FROM p NATURAL JOIN q", "p1 p2 q1 q2"),
+        (
+            "SELECT * FROM a JOIN b USING (id) JOIN b AS c USING (id)",
+            "id k n k name k name",
+        ),
+    ] {
+        let listed: Vec<_> = listed(sql).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(listed.join(" "), names, "{sql}");
+    }
+}
+
+#[test]
+fn a_merged_column_has_the_value_of_the_side_with_a_row() {
+    let merged = |join: &str| {
+        let sql = format!("SELECT id FROM a {join} b USING (id)");
+        match lowered(&sql) {
+            Ok(LogicalNode::Project { input, .. }) => match *input {
+                LogicalNode::Project { outputs, .. } => outputs[0].expr.clone(),
+                other => panic!("{sql}: {other:?}"),
+            },
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    let ordinal = |expr: Expr| match expr {
+        Expr::Column(column) => column.ordinal,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ordinal(merged("JOIN")), 0);
+    assert_eq!(ordinal(merged("LEFT JOIN")), 0);
+    assert_eq!(ordinal(merged("RIGHT JOIN")), 3);
+    let Expr::Coalesce(sides) = merged("FULL JOIN") else {
+        panic!("a full join takes either side");
+    };
+    assert_eq!(sides.into_iter().map(ordinal).collect::<Vec<_>>(), [0, 3]);
+}
+
+#[test]
+fn the_sides_of_a_merged_column_answer_to_their_table() {
+    let sql = "SELECT id, a.id, b.id, b.k FROM a FULL JOIN b USING (id)";
+    let ordinals: Vec<_> = listed(sql)
+        .into_iter()
+        .map(|(_, expr)| match expr {
+            Expr::Column(column) => column.ordinal,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    // id, a.k, a.n, b.k, b.name, then the sides a.id and b.id.
+    assert_eq!(ordinals, [0, 5, 6, 3]);
+    assert_eq!(
+        refusal("SELECT n FROM a JOIN b USING (id, id)"),
+        Some("42701")
+    );
+    // The side that gives the value is the merged column; the other side is not.
+    for (sql, same) in [
+        ("SELECT id FROM a JOIN b USING (id) GROUP BY a.id", true),
+        (
+            "SELECT a.id FROM a LEFT JOIN b USING (id) GROUP BY id",
+            true,
+        ),
+        (
+            "SELECT id FROM a RIGHT JOIN b USING (id) GROUP BY b.id",
+            true,
+        ),
+        (
+            "SELECT id FROM a JOIN b USING (id) JOIN (SELECT n FROM a) x USING (n) GROUP BY a.id",
+            true,
+        ),
+        (
+            "SELECT id FROM a JOIN b USING (id) JOIN b AS c USING (id) GROUP BY a.id",
+            true,
+        ),
+        (
+            "SELECT id FROM a RIGHT JOIN b USING (id) GROUP BY a.id",
+            false,
+        ),
+        (
+            "SELECT id FROM a FULL JOIN b USING (id) GROUP BY a.id",
+            false,
+        ),
+        ("SELECT id FROM a JOIN b USING (id) GROUP BY b.id", false),
+    ] {
+        let expected = if same { None } else { Some("42803") };
+        assert_eq!(refusal(sql), expected, "{sql}");
+    }
+    assert!(matches!(
+        lowered("SELECT k FROM a JOIN b USING (id)"),
+        Err(FrontendError::AmbiguousColumn(_))
+    ));
+    for (sql, state) in [
+        ("SELECT 1 FROM a JOIN b USING (n)", "42703"),
+        ("SELECT 1 FROM b JOIN a USING (n)", "42703"),
+        (
+            "SELECT 1 FROM a JOIN b ON true JOIN b AS c USING (id)",
+            "42702",
+        ),
+        (
+            "SELECT 1 FROM (SELECT id, K FROM a) x NATURAL JOIN b",
+            "0A000",
+        ),
+        (
+            "SELECT 1 FROM a NATURAL JOIN (SELECT id AS ID FROM b) y",
+            "0A000",
+        ),
+        (
+            "SELECT 1 FROM (SELECT k AS \"K\" FROM a) x NATURAL JOIN (SELECT k AS K FROM b) y",
+            "0A000",
+        ),
+    ] {
+        assert_eq!(refusal(sql), Some(state), "{sql}");
+    }
+}
+
+/// Published tables' statements that this lowering declines go to the engine's planner.
+#[test]
+fn a_merged_column_never_goes_to_the_engines_planner() {
+    for (sql, refused) in [
+        ("SELECT id, n FROM a JOIN b USING (id)", true),
+        ("SELECT id, n FROM a LEFT JOIN b USING (id)", true),
+        ("SELECT p1 FROM p NATURAL LEFT JOIN q", true),
+        ("SELECT * FROM a RIGHT JOIN b ON a.id = b.id", false),
+        (
+            "SELECT a.id FROM a JOIN (b RIGHT JOIN c USING (id)) ON a.id = b.id",
+            true,
+        ),
+        (
+            "SELECT n FROM a WHERE EXISTS (SELECT 1 FROM b JOIN c USING (id) WHERE id = 3)",
+            true,
+        ),
+        (
+            "SELECT x.id FROM (SELECT id FROM a JOIN b USING (id)) x",
+            true,
+        ),
+        (
+            "WITH x AS (SELECT id FROM a NATURAL JOIN b) SELECT id FROM x",
+            true,
+        ),
+        (
+            "SELECT n FROM a, LATERAL (SELECT name FROM b JOIN c USING (id) WHERE id = 3) x",
+            true,
+        ),
+        (
+            "SELECT n FROM a, LATERAL (SELECT 1 FROM (SELECT b.id FROM b) WHERE a.id = 4) x",
+            true,
+        ),
+        ("SELECT x FROM (SELECT id AS x FROM a)", false),
+        (
+            "SELECT n FROM a WHERE EXISTS (SELECT 1 FROM (SELECT b.id FROM b) y WHERE y.id = 4)",
+            false,
+        ),
+        (
+            "SELECT n FROM a WHERE EXISTS (SELECT 1 FROM (SELECT b.id FROM b) WHERE a.id = 4)",
+            true,
+        ),
+    ] {
+        for read_whole in [false, true] {
+            let answer = refuse_for_engine_planner(sql, read_whole);
+            assert_eq!(answer.is_err(), refused, "{sql}: {answer:?}");
+        }
+    }
+}
+
+/// The catalog's spelling of a name is its own, so two tables that share one with a capital
+/// letter share the column, in a chain of joins too.
+#[test]
+fn tables_join_naturally_over_a_name_with_a_capital_letter() {
+    let mut catalog = InMemoryCatalog::new();
+    for (table, own) in [("u", "a"), ("v", "b"), ("w", "c")] {
+        let column = |name: &str| ColumnInfo::new(name, ProximaType::Int64, true);
+        let columns = vec![column("userId"), column(own)];
+        catalog.register(table, RelationalSchema::new(columns));
+    }
+    let plan = lower_sql("SELECT * FROM u NATURAL JOIN v NATURAL JOIN w", &catalog)
+        .expect("the three tables share userId");
+    let schema = plan.output_schema();
+    let names: Vec<_> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["userId", "a", "b", "c"]);
 }

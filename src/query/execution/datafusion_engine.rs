@@ -564,8 +564,8 @@ impl DataFusionLocalEngine {
             }
         };
 
-        if lowered_plan.is_none() && !read_whole {
-            refuse_for_engine_planner(sql).map_err(planning_refusal)?;
+        if lowered_plan.is_none() {
+            refuse_for_engine_planner(sql, read_whole).map_err(planning_refusal)?;
         }
 
         let df = match lowered_plan {

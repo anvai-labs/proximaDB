@@ -454,11 +454,11 @@ async fn one_statement_reads_two_tables_of_one_name() {
                  (SELECT 1 FROM \"Shop\".solo WHERE \"Shop\".solo.id = public.solo.id)",
                 Some("0"),
             ),
-            // A derived table without an alias does not show the alias inside it.
+            // The engine shows the alias inside a derived table that has none of its own.
             (
                 "SELECT count(*) FROM \"Shop\".solo a WHERE EXISTS \
                  (SELECT 1 FROM (SELECT a.id FROM shop.solo a) WHERE a.id = 4)",
-                Some("1"),
+                Some("ERROR 0A000"),
             ),
             // A column in brackets keeps its name.
             (
@@ -471,12 +471,16 @@ async fn one_statement_reads_two_tables_of_one_name() {
                  (SELECT max(shop.solo.n) FROM shop.solo) ORDER BY 1",
                 Some("300 4000"),
             ),
-            // The engine reads these from the wrong side, or a name of a `WITH RECURSIVE`
-            // as a table.
             (
                 "SELECT * FROM \"Shop\".solo JOIN shop.solo USING (id)",
-                Some("ERROR 0A000"),
+                Some("3,3000,300,y"),
             ),
+            (
+                "SELECT * FROM shop.solo RIGHT JOIN \"Shop\".solo USING (id)",
+                Some("3,300,y,3000 4,NULL,NULL,4000"),
+            ),
+            // The engine reads these from the wrong side, or a name of a `WITH RECURSIVE`
+            // as a table.
             (
                 "SELECT count(*) FROM (SELECT id FROM public.solo) WHERE EXISTS \
                  (SELECT 1 FROM \"Shop\".solo JOIN shop.solo USING (id) WHERE id = 3) \
@@ -487,10 +491,6 @@ async fn one_statement_reads_two_tables_of_one_name() {
                 "WITH RECURSIVE solo AS (SELECT id FROM solo UNION ALL SELECT id + 10 FROM solo \
                  WHERE id < 10) SELECT solo.id FROM solo JOIN shop.solo s ON true \
                  JOIN \"Shop\".solo t ON true",
-                Some("ERROR 0A000"),
-            ),
-            (
-                "SELECT * FROM shop.solo RIGHT JOIN \"Shop\".solo USING (id)",
                 Some("ERROR 0A000"),
             ),
             (

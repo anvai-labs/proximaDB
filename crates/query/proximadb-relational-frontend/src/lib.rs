@@ -348,21 +348,122 @@ fn refuse_unread(query: &SqlQuery) -> Result<(), FrontendError> {
 }
 
 /// Refuses a statement that an engine's own SQL planner would answer as another one. Called
-/// before a text goes to that planner: this lowering declined it, or was not asked.
-pub fn refuse_for_engine_planner(sql: &str) -> Result<(), FrontendError> {
+/// before a text goes to that planner: this lowering declined it, or was not asked. Or, with
+/// `read_whole`, it lowered it and the engine cannot run that plan: then its clauses and its
+/// `count(t.*)` are checked already, and only what that planner misreads is left.
+pub fn refuse_for_engine_planner(sql: &str, read_whole: bool) -> Result<(), FrontendError> {
     // What this parser does not read, the engine's planner reports.
     let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) else {
         return Ok(());
     };
     for statement in &statements {
-        if let Statement::Query(query) = statement {
-            refuse_unread(query)?;
+        if !read_whole {
+            if let Statement::Query(query) = statement {
+                refuse_unread(query)?;
+            }
+            if let ControlFlow::Break(refusal) = statement.visit(&mut OuterJoinRowCounts::default())
+            {
+                return Err(refusal);
+            }
         }
-        if let ControlFlow::Break(refusal) = statement.visit(&mut OuterJoinRowCounts::default()) {
+        if let ControlFlow::Break(refusal) = statement.visit(&mut MisreadSources::default()) {
             return Err(refusal);
         }
     }
     Ok(())
+}
+
+/// Refuses every `USING` and `NATURAL` join, and a derived table without an alias inside a
+/// subquery. That planner gives a merged column the left side's value and type, whichever side
+/// has the row; lists it at the left side's place under `*`; joins every row where a `NATURAL
+/// LEFT JOIN` has no common column; and inside a subquery lets its name, and the names within
+/// an unnamed derived table, reach the wrong table.
+#[derive(Default)]
+struct MisreadSources {
+    /// How many subqueries that see another query's columns are around the visited node.
+    subqueries: usize,
+}
+
+impl Visitor for MisreadSources {
+    type Break = FrontendError;
+
+    fn pre_visit_expr(&mut self, expr: &SqlExpr) -> ControlFlow<FrontendError> {
+        self.subqueries += usize::from(is_subquery(expr));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &SqlExpr) -> ControlFlow<FrontendError> {
+        self.subqueries -= usize::from(is_subquery(expr));
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &SqlSelect) -> ControlFlow<FrontendError> {
+        select.from.iter().try_for_each(no_merged_column)
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<FrontendError> {
+        match factor {
+            TableFactor::Derived { alias: None, .. } if self.subqueries > 0 => {
+                return ControlFlow::Break(refused(
+                    "0A000",
+                    "a subquery in FROM without an alias is not supported inside a subquery",
+                ));
+            }
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => no_merged_column(table_with_joins)?,
+            _ => {}
+        }
+        self.subqueries += usize::from(is_lateral(factor));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<FrontendError> {
+        self.subqueries -= usize::from(is_lateral(factor));
+        ControlFlow::Continue(())
+    }
+}
+
+const fn is_lateral(factor: &TableFactor) -> bool {
+    matches!(factor, TableFactor::Derived { lateral: true, .. })
+}
+
+fn no_merged_column(table: &sqlparser::ast::TableWithJoins) -> ControlFlow<FrontendError> {
+    let merges = |operator: &JoinOperator| {
+        matches!(
+            operator,
+            JoinOperator::Inner(c)
+            | JoinOperator::Join(c)
+            | JoinOperator::Left(c)
+            | JoinOperator::LeftOuter(c)
+            | JoinOperator::Right(c)
+            | JoinOperator::RightOuter(c)
+            | JoinOperator::FullOuter(c)
+            | JoinOperator::CrossJoin(c)
+            | JoinOperator::Semi(c)
+            | JoinOperator::LeftSemi(c)
+            | JoinOperator::RightSemi(c)
+            | JoinOperator::Anti(c)
+            | JoinOperator::LeftAnti(c)
+            | JoinOperator::RightAnti(c)
+                if matches!(c, JoinConstraint::Using(_) | JoinConstraint::Natural)
+        )
+    };
+    if table.joins.iter().any(|join| merges(&join.join_operator)) {
+        return ControlFlow::Break(refused(
+            "0A000",
+            "this statement with a USING or NATURAL join is not supported; write the condition \
+             with ON",
+        ));
+    }
+    ControlFlow::Continue(())
+}
+
+const fn is_subquery(expr: &SqlExpr) -> bool {
+    matches!(
+        expr,
+        SqlExpr::Exists { .. } | SqlExpr::InSubquery { .. } | SqlExpr::Subquery(_)
+    )
 }
 
 /// Refuses `count(t.*)` beside an outer join: that planner counts every row, and so the
@@ -1774,6 +1875,7 @@ fn lower_table_with_joins(
             side.iter_mut()
                 .for_each(|column| column.optional |= optional);
         }
+        let mut merged = None;
         let on = match &j.join_operator {
             JoinOperator::Inner(c)
             | JoinOperator::Join(c)
@@ -1783,16 +1885,26 @@ fn lower_table_with_joins(
             | JoinOperator::Right(c)
             | JoinOperator::FullOuter(c) => match c {
                 JoinConstraint::On(expr) => Some(lower_expr_sealed(expr, &combined)?),
-                JoinConstraint::Using(_) => {
-                    return Err(FrontendError::Unsupported("USING constraint".into()));
-                }
-                JoinConstraint::Natural => {
-                    return Err(FrontendError::Unsupported("NATURAL JOIN".into()));
+                JoinConstraint::Using(_) | JoinConstraint::Natural => {
+                    let pairs = merged_pairs(c, &scope, &right_scope)?;
+                    let on = equal_pairs(&pairs)?;
+                    merged = Some(pairs);
+                    on
                 }
                 JoinConstraint::None => None,
             },
             JoinOperator::CrossJoin(_) => None,
             _ => None,
+        };
+        // A NATURAL join of tables that share no name has no condition.
+        let kind = match (&merged, &on) {
+            (Some(_), None) if kind == JoinKind::Inner => JoinKind::Cross,
+            (Some(_), None) => {
+                return Err(FrontendError::Unsupported(
+                    "NATURAL outer join of tables without a common column".into(),
+                ));
+            }
+            _ => kind,
         };
         plan = LogicalNode::Join {
             left: Box::new(plan),
@@ -1802,8 +1914,218 @@ fn lower_table_with_joins(
             strategy: JoinStrategy::Auto,
         };
         scope = combined;
+        if let Some(pairs) = merged {
+            (plan, scope) = merge_columns(plan, scope, kind, &pairs);
+        }
     }
     Ok((plan, scope))
+}
+
+/// The columns that a `USING` or a `NATURAL` join makes one, as a pair of each side's: the
+/// right one at its place in the joined row.
+fn merged_pairs(
+    constraint: &JoinConstraint,
+    left: &Scope,
+    right: &Scope,
+) -> Result<Vec<(ColumnRef, ColumnRef)>, FrontendError> {
+    // `K` and `k`, or two `K` of which one had quotes, may be one column to PostgreSQL or two.
+    let in_doubt = |l: &&ScopeColumn| {
+        let lower = l.column.name.to_lowercase();
+        right.visible().any(|r| {
+            let same = r.column.name == l.column.name;
+            let known = l.case_known && r.case_known || l.column.name == lower;
+            r.column.name.to_lowercase() == lower && !(same && known)
+        })
+    };
+    if matches!(constraint, JoinConstraint::Natural)
+        && let Some(column) = left.visible().find(in_doubt)
+    {
+        return Err(refused(
+            "0A000",
+            format!(
+                "NATURAL JOIN over column \"{}\", whose case is not known on both sides, is not \
+                 supported; write the condition with ON",
+                column.column.name
+            ),
+        ));
+    }
+    let names: Vec<Ident> = match constraint {
+        JoinConstraint::Using(names) => names
+            .iter()
+            .map(|name| match name.0.as_slice() {
+                [part] => part.as_ident().cloned(),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| FrontendError::Unsupported("a qualified name in USING".into()))?,
+        _ => left
+            .visible()
+            .filter(|l| right.visible().any(|r| r.column.name == l.column.name))
+            .map(|l| Ident::with_quote('"', l.column.name.clone()))
+            .collect(),
+    };
+    let mut pairs: Vec<(ColumnRef, ColumnRef)> = Vec::with_capacity(names.len());
+    for name in names {
+        let quoted = name.quote_style.is_some();
+        // Each side is known whole here, so a name that it lacks is the statement's fault.
+        let of = |side: &Scope, which: &str| {
+            side.resolve_unqualified(&name.value, quoted)
+                .map_err(|error| match error {
+                    FrontendError::ColumnNotFound(name) => refused(
+                        "42703",
+                        format!(
+                            "column \"{name}\" specified in USING clause does not exist in \
+                             {which} table"
+                        ),
+                    ),
+                    FrontendError::AmbiguousColumn(name) => refused(
+                        "42702",
+                        format!(
+                            "common column name \"{name}\" appears more than once in {which} table"
+                        ),
+                    ),
+                    other => other,
+                })
+        };
+        let l = of(left, "left")?;
+        let mut r = of(right, "right")?;
+        r.ordinal += left.columns.len();
+        if pairs.iter().any(|(other, _)| other.ordinal == l.ordinal) {
+            return Err(refused(
+                "42701",
+                format!(
+                    "column name \"{}\" appears more than once in USING clause",
+                    name.value
+                ),
+            ));
+        }
+        if merged_type(&l.ty, &r.ty).is_none() {
+            return Err(FrontendError::Unsupported(format!(
+                "USING over column {} of two types",
+                name.value
+            )));
+        }
+        pairs.push((l, r));
+    }
+    Ok(pairs)
+}
+
+/// The type of a column made of an `l` and an `r`: the wider of two integers; of other types
+/// that differ, none is read yet.
+fn merged_type(l: &ProximaType, r: &ProximaType) -> Option<ProximaType> {
+    let width = |ty: &ProximaType| match ty {
+        ProximaType::Int16 => Some(2),
+        ProximaType::Int32 => Some(4),
+        ProximaType::Int64 => Some(8),
+        _ => None,
+    };
+    if l == r {
+        return Some(l.clone());
+    }
+    let wider = if width(l)? < width(r)? { r } else { l };
+    Some(wider.clone())
+}
+
+/// `l = r` for every pair.
+fn equal_pairs(pairs: &[(ColumnRef, ColumnRef)]) -> Result<Option<Expr>, FrontendError> {
+    let mut on = None;
+    for (l, r) in pairs {
+        let side = |column: &ColumnRef| Operand::typed(Expr::column(column.clone()));
+        let equal = binary(BinaryOp::Eq, side(l), side(r))?;
+        on = Some(match on {
+            None => equal,
+            Some(others) => binary(BinaryOp::And, Operand::typed(others), Operand::typed(equal))?,
+        });
+    }
+    Ok(on)
+}
+
+/// The join's row as SQL gives it: each merged column once and first, then the others of
+/// the left and of the right side. A merged column has the value of the side that has a row.
+/// The two it was made of come last, where only the name of their table reaches them.
+fn merge_columns(
+    join: LogicalNode,
+    joined: Scope,
+    kind: JoinKind,
+    pairs: &[(ColumnRef, ColumnRef)],
+) -> (LogicalNode, Scope) {
+    let mut outputs = Vec::with_capacity(joined.columns.len() + pairs.len());
+    let mut columns = Vec::with_capacity(outputs.capacity());
+    // The ordinal of the column that each merged one is, where it is no other value.
+    let mut sources = Vec::with_capacity(pairs.len());
+    for (l, r) in pairs {
+        let ty = merged_type(&l.ty, &r.ty).unwrap_or_else(|| l.ty.clone());
+        let value = |side: &ColumnRef| cast_to(Expr::column(side.clone()), ty.clone(), None);
+        let side = match kind {
+            JoinKind::Full => None,
+            JoinKind::Right => Some(r),
+            // Either side has the value: the one that needs no cast.
+            JoinKind::Inner if l.ty != ty => Some(r),
+            _ => Some(l),
+        };
+        let (value, nullable) = match side {
+            Some(side) => (value(side), side.nullable),
+            None => (Expr::Coalesce(vec![value(l), value(r)]), true),
+        };
+        sources.push(side.filter(|side| side.ty == ty).map(|side| side.ordinal));
+        columns.push(ScopeColumn {
+            entry: None,
+            optional: false,
+            column: ColumnInfo::new(l.name.clone(), ty.clone(), nullable),
+            ordinal: columns.len(),
+            qualified_only: false,
+            schema: None,
+            case_known: joined
+                .columns
+                .iter()
+                .filter(|column| column.ordinal == l.ordinal || column.ordinal == r.ordinal)
+                .all(|column| column.case_known),
+        });
+        outputs.push(NamedExpr {
+            name: l.name.clone(),
+            expr: value,
+        });
+    }
+    let is_merged = |column: &ScopeColumn| {
+        pairs
+            .iter()
+            .any(|(l, r)| column.ordinal == l.ordinal || column.ordinal == r.ordinal)
+    };
+    let (hidden, shown): (Vec<_>, Vec<_>) = joined
+        .columns
+        .into_iter()
+        .partition(|column| column.qualified_only || is_merged(column));
+    // Each column's place in the joined row and in this one.
+    let mut moved: Vec<(usize, usize)> = Vec::with_capacity(outputs.capacity());
+    let shown = shown.into_iter().map(|column| (column, false));
+    for (mut column, hide) in shown.chain(hidden.into_iter().map(|column| (column, true))) {
+        outputs.push(NamedExpr {
+            name: column.column.name.clone(),
+            expr: Expr::column(column.column_ref()),
+        });
+        // The side that a merged column is has its place, as `GROUP BY` asks; and what an
+        // earlier join made one column stays one.
+        let before = column.ordinal;
+        let same = sources.iter().position(|source| *source == Some(before));
+        let listed = || moved.iter().find(|(from, _)| *from == before);
+        column.ordinal = same
+            .or_else(|| listed().map(|(_, to)| *to))
+            .unwrap_or(columns.len());
+        moved.push((before, column.ordinal));
+        column.qualified_only = hide;
+        columns.push(column);
+    }
+    let plan = LogicalNode::Project {
+        input: Box::new(join),
+        outputs,
+    };
+    (
+        plan,
+        Scope {
+            columns,
+            outer: None,
+        },
+    )
 }
 
 /// A table's name as [`CatalogLookup::lookup_table`] reads it, and without its quotes.
@@ -1854,7 +2176,10 @@ fn lower_table_factor(
                 predicate: None,
             };
             let (plan, scope) = exposed_as(plan, &scope_name, alias.as_ref())?;
-            Ok((plan, scope.of_table(exposed_schema)))
+            let renamed = alias
+                .as_ref()
+                .is_some_and(|alias| !alias.columns.is_empty());
+            Ok((plan, scope.of_table(exposed_schema, renamed)))
         }
         TableFactor::Derived {
             lateral,
@@ -3543,7 +3868,7 @@ fn moved_by(expr: Expr, by: usize) -> Expr {
 /// the node with each child passed through `f`. Leaves (Column/Literal) are
 /// returned unchanged. Keeps recursive rewrites (e.g. [`over_groups`])
 /// from having to enumerate every operator variant at each call site.
-fn map_expr_children(expr: Expr, f: &mut dyn FnMut(Expr) -> Expr) -> Expr {
+pub fn map_expr_children(expr: Expr, f: &mut dyn FnMut(Expr) -> Expr) -> Expr {
     match expr {
         Expr::Column(_) | Expr::Literal { .. } => expr,
         Expr::Cast { expr, ty } => Expr::Cast {
@@ -3645,6 +3970,7 @@ fn post_aggregate_scope(
             ordinal,
             qualified_only: false,
             schema: None,
+            case_known: false,
         });
         ordinal += 1;
     }
@@ -3660,6 +3986,7 @@ fn post_aggregate_scope(
             ordinal,
             qualified_only: !is_alias(&a.name),
             schema: None,
+            case_known: false,
         });
         ordinal += 1;
     }
@@ -4245,6 +4572,9 @@ struct ScopeColumn {
     /// The schema `table` may be written with: none for an alias, a derived table
     /// or an output column.
     schema: Option<String>,
+    /// Whether its name is the catalog's own spelling. An output column of a subquery, or one
+    /// that an alias names, keeps the case it was written in and not whether it had quotes.
+    case_known: bool,
 }
 
 /// The name of a FROM entry, by where it comes from.
@@ -4363,6 +4693,7 @@ impl Scope {
                     ordinal: i,
                     qualified_only: false,
                     schema: None,
+                    case_known: false,
                 })
                 .collect(),
             outer: None,
@@ -4380,9 +4711,10 @@ impl Scope {
 
     /// The scope of a table named without an alias, which may also be written
     /// with its schema.
-    fn of_table(mut self, schema: Option<String>) -> Self {
+    fn of_table(mut self, schema: Option<String>, renamed: bool) -> Self {
         for column in &mut self.columns {
             column.schema = schema.clone();
+            column.case_known = !renamed;
         }
         self
     }
@@ -4400,6 +4732,7 @@ impl Scope {
                     ordinal: i,
                     qualified_only: false,
                     schema: None,
+                    case_known: false,
                 })
                 .collect(),
             outer: None,
@@ -4427,14 +4760,19 @@ impl Scope {
                 ordinal: sc.ordinal + offset,
                 qualified_only: sc.qualified_only,
                 schema: sc.schema.clone(),
+                case_known: sc.case_known,
             });
         }
         combined
     }
 
+    /// The columns that a name without its table reaches, which `*` lists.
+    fn visible(&self) -> impl Iterator<Item = &ScopeColumn> {
+        self.columns.iter().filter(|column| !column.qualified_only)
+    }
+
     fn all_columns(&self) -> Vec<ColumnRef> {
-        self.columns
-            .iter()
+        self.visible()
             .map(|sc| ColumnRef {
                 name: sc.column.name.clone(),
                 ordinal: sc.ordinal,

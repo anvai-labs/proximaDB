@@ -37,6 +37,7 @@ use proximadb_relational_algebra::{
 };
 use proximadb_relational_types::{BinaryOp as RBinOp, Expr as RExpr, UnaryOp as RUnOp};
 
+mod by_position;
 #[cfg(feature = "native-sql-tiles")]
 mod published;
 pub(crate) mod result_labels;
@@ -55,7 +56,11 @@ pub async fn lower_logical_node(ctx: &SessionContext, node: &LogicalNode) -> DFR
     // Resolve CTEs first (inline each `CteRef` with its bound body) so `lower`
     // only ever sees a `CteBind`/`CteRef`-free tree.
     let inlined = inline_ctes(node, &[])?;
-    lower(ctx, &inlined).await
+    if !by_position::needed(&inlined) {
+        return lower(ctx, &inlined).await;
+    }
+    let renamed = by_position::Names::default().rename(&inlined)?;
+    by_position::restore(lower(ctx, &renamed).await?, &inlined.output_schema())
 }
 
 /// Resolve `WITH` CTEs by inlining: substitute every `CteRef` with a clone of its
@@ -712,6 +717,63 @@ mod tests {
             ]),
             projected_columns: None,
             predicate: None,
+        }
+    }
+
+    /// The plan of the shared frontend for joins whose sides share a name. The expected
+    /// rows are PostgreSQL's.
+    #[tokio::test]
+    async fn a_merged_join_column_reaches_the_engine_by_position() {
+        let ctx = SessionContext::new();
+        for sql in [
+            "CREATE TABLE l AS SELECT * FROM (VALUES (2, 200), (3, 300)) v(id, n)",
+            "CREATE TABLE r AS SELECT * FROM (VALUES (3, 3000), (4, 4000)) v(id, m)",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        let table = |value: &str| {
+            let column = |name: &str| ColumnInfo::new(name, ProximaType::Int64, true);
+            RelationalSchema::new(vec![column("id"), column(value)])
+        };
+        let mut catalog = proximadb_relational_frontend::InMemoryCatalog::new();
+        catalog.register("l", table("n"));
+        catalog.register("r", table("m"));
+        for (sql, expected) in [
+            (
+                "SELECT * FROM l RIGHT JOIN r USING (id) ORDER BY m",
+                "id,n,m|3,300,3000|4,,4000",
+            ),
+            (
+                "SELECT id, n, m FROM l FULL JOIN r USING (id) ORDER BY id",
+                "id,n,m|2,200,|3,300,3000|4,,4000",
+            ),
+            (
+                "SELECT * FROM r LEFT JOIN l USING (id) ORDER BY m",
+                "id,m,n|3,3000,300|4,4000,",
+            ),
+            (
+                "SELECT id, l.id, r.id, m FROM l NATURAL RIGHT JOIN r ORDER BY m",
+                "id,id,id,m|3,3,3,3000|4,,4,4000",
+            ),
+            (
+                "SELECT id + 1 AS k, count(l.id) AS c FROM l RIGHT JOIN r USING (id) \
+                 GROUP BY id + 1 HAVING count(*) > 0 ORDER BY k",
+                "k,c|4,1|5,0",
+            ),
+        ] {
+            let node = proximadb_relational_frontend::lower_sql(sql, &catalog).unwrap();
+            let plan = lower_logical_node(&ctx, &node).await;
+            let plan = plan.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let batches = ctx.execute_logical_plan(plan).await.unwrap();
+            let batches = batches.collect().await.unwrap();
+            let csv = {
+                let mut out = Vec::new();
+                let mut writer = datafusion::arrow::csv::Writer::new(&mut out);
+                batches.iter().for_each(|b| writer.write(b).unwrap());
+                drop(writer);
+                String::from_utf8(out).unwrap()
+            };
+            assert_eq!(csv.trim_end().replace('\n', "|"), expected, "{sql}");
         }
     }
 

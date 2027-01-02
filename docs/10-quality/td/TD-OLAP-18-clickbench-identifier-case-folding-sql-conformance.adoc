@@ -47,8 +47,26 @@ Two tables whose names differ only in case stay two tables when a statement need
 planner (a join or a subquery the shared lowering declines) over published tables: that planner gets each
 table under a name of its own. It answers `0A000` where a name has no one certain source (two tables that fit
 it, or one that fits only in another case while a query around has the spelling), and for the forms whose
-names are not read: a join with an alias, `USING`, `NATURAL`, `WITH RECURSIVE`, two aliases that
+names are not read: a join with an alias, `WITH RECURSIVE`, a `USING` or `NATURAL` join that the lowering declines, two aliases that
 differ only in case, `count(t.*)`, a field of a struct column, `FOR UPDATE`, and a
 qualified name of an outer table in a `SELECT` that has no named source of its own
 (`(SELECT Solo.id)`, or one over `unnest(…)` without an alias).
 `one_statement_reads_two_tables_of_one_name` in `tests/pgwire_same_table_name_e2e.rs` holds the cases.
+
+== Open: joins with merged columns
+
+The shared lowering reads `USING` and `NATURAL`. Over published tables none of these joins goes to the
+engine's own planner, which answers some of them wrongly. Still refused, each an explicit error (most are rows
+named `merged-column` in `tests/select_lowering_answers_e2e.rs`):
+
+* `ORDER BY` a column that is not selected, over a join;
+* a merge of two types that differ, unless both are integers;
+* `NATURAL` where the two sides have a column name in different cases, as `(SELECT K FROM a) x NATURAL JOIN b`: a
+  name does not keep whether it had quotes. Nor where they share one with a capital letter that a
+  subquery or an alias's column list gives;
+* a `NATURAL` outer join of tables without a common column, and over native tables the inner one, a cross join;
+* the merged `id` of a full join beside `GROUP BY a.id, b.id`, and that of another outer join beside the column
+  it takes its value from, where that is the narrower of two integer types;
+* over published tables, such a join inside an expression subquery or in `LATERAL`, and whatever else the
+  shared lowering does not read;
+* `WITH RECURSIVE` with a name that is used before it is defined (no test).

@@ -222,7 +222,7 @@ SHARE` (ORMs write them, for example Django's `select_for_update()`; no row was 
 … WITH TIES` and `PERCENT`, `SELECT INTO`, a table version, `count(t.*)` of the optional side of an outer join, which
 counted rows that `t` has no part in, and `count(DISTINCT t.*)`, which counted equal rows more than once. Over Parquet
 tables, `count(t.*)` beside an outer join is refused for either side whenever the statement goes to the engine's own
-planner, for example with `WITH`, `USING`, a join in parentheses or a window function; that takes away right answers for
+planner, for example with `WITH`, a join in parentheses or a window function; that takes away right answers for
 the side that always has a row. With `42601`, as PostgreSQL has no such syntax: `SELECT
 TOP n`, `QUALIFY`, `GROUP BY … WITH ROLLUP` (`GROUP BY ROLLUP (…)` is read), `UNION … BY NAME`, and a `JOIN` without `ON`
 or `USING`. A selected column that is neither grouped nor in an aggregate is refused with `42803`.
@@ -234,6 +234,28 @@ no row or branch would evaluate it, as in a `CASE` arm that no row reaches. `SEL
 and is refused, as PostgreSQL does: a qualifier in quotes names only a table of that spelling. A prepared `SELECT` with
 an aggregate over a table whose alias renames its columns has no column types yet and fails in drivers that ask for
 them.
+
+**Fixed (SQL, `JOIN … USING` and `NATURAL JOIN`):** over Parquet tables an outer join of these forms answered wrong
+rows: the merged column came from the wrong side, so it was `NULL` for a row that only the other side has, and `SELECT *`
+listed the columns in another order than PostgreSQL. The merged column is now the left side's value for an inner or left
+join, the right side's for a right join and the first that is not `NULL` for a full join, and it is listed first. Native
+tables refused both forms and now answer them.
+
+**Breaking (SQL, `USING` and `NATURAL` over Parquet tables):** a statement that the shared lowering does not read goes to
+the engine's own planner, and there every join of these forms is refused with `0A000`. Examples are `ORDER BY` a column
+that is not selected, a merge of two types other than integers, a table function such as `vector_search`, `LATERAL`, and
+such a join inside an expression subquery. Some of them were answered rightly before. Write the condition with `ON`. A subquery in `FROM` without an
+alias is refused there inside an expression subquery or a `LATERAL` one.
+
+**Known limit (`GROUP BY` beside a merged column):** two forms that PostgreSQL answers are refused with `42803`:
+`SELECT id … a FULL JOIN b USING (id) GROUP BY a.id, b.id`, and `SELECT id … a LEFT JOIN g USING (id) GROUP BY a.id` where
+`a.id` is the narrower of two integer types. Group by `id`.
+
+**Known limit (`NATURAL JOIN`):** it is refused with `0A000` where the two sides have a column name in different cases, as
+in `(SELECT id, K FROM a) x NATURAL JOIN b`, or share a name with a
+capital letter that a subquery or an alias's column list gives.
+
+**Known limit (prepared statements):** one with a join still has no column types, so drivers that ask for them fail.
 
 **Known limit (`GROUP BY` a primary key):** PostgreSQL then accepts the table's other columns in the select list and in
 `HAVING`; ProximaDB refuses them with `42803`. Name them in `GROUP BY` (TD-SQLGROUP-1).
