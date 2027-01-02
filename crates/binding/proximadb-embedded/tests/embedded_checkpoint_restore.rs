@@ -1,5 +1,6 @@
-//! Going back to a checkpoint is not supported, and says so. It used to answer "done" and leave
-//! every later row in place, after it had marked log entries as rolled back.
+//! Going back to a checkpoint is not supported, and says so. It used to answer "done" without
+//! going back, and marked the later log entries as rolled back: those rows were often missing after
+//! the next open. That loss did not happen every time, so the refusal is what this test relies on.
 
 use proximadb_embedded::{EmbeddedConfig, EmbeddedProximaDB};
 use tempfile::TempDir;
@@ -37,7 +38,7 @@ fn a_restore_is_refused_and_changes_nothing() {
         let error = db.restore_checkpoint("other").expect_err("no such one");
         assert!(error.to_string().contains("not found"), "{error}");
         assert_both_rows(&db);
-        db.close();
+        assert!(db.close().is_empty(), "the database closed");
     }
     assert_both_rows(&open(&path));
 }

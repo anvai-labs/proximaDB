@@ -3278,7 +3278,8 @@ impl EmbeddedProximaDB {
     /// Create a named checkpoint of the current database state
     ///
     /// This records the position in the log and the collections, as the start of the next
-    /// [`Self::save_delta`]. It survives a restart. It holds no copy of the rows, so the database
+    /// [`Self::save_delta`] while the database stays open. After a restart its name is still known,
+    /// but the next delta does not start from it. It holds no copy of the rows, so the database
     /// cannot go back to it (TD-EMB-9).
     ///
     /// # Arguments
