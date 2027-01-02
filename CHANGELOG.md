@@ -42,9 +42,13 @@ database stays open and keeps its folder: `close()` returns the collections stil
 package raises them) and can be called again. By reading, the engines
 that flush are still shared by the process and are given no database's catalog (TD-EMB-8).
 
-**Fixed (graph and vector fusion):** a vector or document record whose id is the plain node id (`n1`) and that node are one
-result, under the node's oid (`graph/<graph>/node/n1`). They were two results with one source each. This
-holds for nodes that the traversal reached; other ids come back as they are.
+**Changed for callers (graph and vector fusion):** a vector or document record whose id is the plain node id (`n1`) and
+that node are one result. They were two, with one source each: `n1` and `graph/<graph>/node/n1`. Now only
+`graph/<graph>/node/n1` comes back (`graph/<tenant>/<graph>/node/n1` for a named tenant). **That is not the id of the
+record**: to get or delete it, use the part after `/node/`. A delete of one vector with the long id reports success and
+leaves the record. Stored data and its ids do not change. The join takes the same id to mean the same thing, so use ids
+that are no node id for records that are something else. It holds for nodes that the traversal reached, at the `nodes`
+and `both` grain; other ids come back as they are.
 
 **Known limit:** on an S3-compatible store that does not enforce conditional writes, such
 as Garage v1.1.0, let only one server write to a table. See the supported surface.

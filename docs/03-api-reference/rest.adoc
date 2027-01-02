@@ -274,6 +274,11 @@ Vector-seed -> bounded graph-expand -> calibrated fuse-by-`oid`. This is the
 v2 REST instance of the shared cross-modal fusion seam; it is not the deprecated
 v1 `GraphService.ExecuteHybridQuery` RPC.
 
+A reached node comes back as `graph/<graph>/node/<id>` (`graph/<tenant>/<graph>/node/<id>` for a named
+tenant). A vector or document record stored under the plain `<id>` is joined with that node and comes back
+under the same long id. To get or delete such a record, use the plain `<id>`, the part after `/node/`.
+A record whose id is no reached node keeps its id.
+
 [source,bash]
 ----
 curl -X POST http://localhost:5678/api/v2/graphs/topology/fusion-search \
